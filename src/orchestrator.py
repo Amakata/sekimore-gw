@@ -899,10 +899,7 @@ class SecurityGatewayOrchestrator:
             # holding every request rather than relaying the upstream's 407
             hold = self._store_holds_the_credential()
             if hold:
-                log_system_event(
-                    "Upstream proxy credential: the secret store is locked, so Squid answers "
-                    "503 (the store is locked; sgw unlock) instead of relaying the upstream's 407"
-                )
+                log_system_event(self._hold_message())
             denied_destinations, allowed_destinations = self._squid_destinations(self.config)
             self.proxy_manager = ProxyManager(
                 hold_for_store=hold,
@@ -1106,33 +1103,15 @@ class SecurityGatewayOrchestrator:
             literal(self.config.proxy.upstream_proxy_password),
             False,
         )
-        try:
-            state, credential = read_proxy_credential(
-                self.config.proxy.upstream_proxy_username,
-                self.config.proxy.upstream_proxy_password,
-            )
-        except SecretStoreError as e:
-            # Either there is no relay at all — `config.yml` need not declare a git-relay handler,
-            # and then there is no store and never will be — or the relay has not finished
-            # starting. entrypoint.sh launches it and the Python side together, so at this point
-            # the socket may simply not be bound yet. The two are indistinguishable from here, so
-            # whether to come back and look again is decided by the config, not by this error.
-            log_system_event(f"Secret store not reachable ({e}); using the configured credential")
-            self._proxy_credential_state = "unreachable"
+        # #533: the same reading the watcher makes on every tick, so an unusable stored
+        # credential holds from the first moment rather than from the first tick
+        state, credential = self._read_proxy_credential_state(at_start=True)
+        self._proxy_credential_state = state
+        if state == "unreachable":
             return configured
         if state == "set" and credential is not None:
-            self._proxy_credential_state = "set"
             log_system_event("Upstream proxy credential read from the secret store")
             return credential[0], credential[1], True
-        if state == "unusable":
-            log_error(
-                ComponentType.PROXY,
-                "the stored upstream proxy credential is not usable; "
-                "re-run `sgw proxy-credential set`",
-            )
-            self._proxy_credential_state = "none"
-            return configured
-        self._proxy_credential_state = state
         if state == "locked":
             if any(configured[:2]):
                 # Configured both ways. The store is the one that will win once it opens, so say
@@ -1290,7 +1269,8 @@ class SecurityGatewayOrchestrator:
         """#275: whether Squid should refuse everything until the store opens.
 
         True when an upstream proxy is configured, no credential is readable outside the store
-        (config.yml / the environment), none has been applied to Squid yet, and the store is
+        (both fields literal in config.yml / the environment; a `{key}` field names a value in
+        the store, #533), none has been applied to Squid yet, and the store is
         locked — or not reachable while a git-relay handler is declared, which is the few
         seconds before the relay binds its socket. A store that answers `none` releases the
         hold: nothing stored anywhere is how an upstream without authentication is configured.
@@ -1300,7 +1280,8 @@ class SecurityGatewayOrchestrator:
         proxy = self.config.proxy
         if not proxy.upstream_proxy:
             return False
-        if proxy.upstream_proxy_username and proxy.upstream_proxy_password:
+        # The same test `_upstream_proxy_credential` uses for what Squid is given
+        if literal(proxy.upstream_proxy_username) and literal(proxy.upstream_proxy_password):
             return False
         if self._proxy_credential_applied is not None:
             return False
@@ -1311,6 +1292,19 @@ class SecurityGatewayOrchestrator:
             # it would relay exactly the 407 the hold exists to stop
             return True
         return self._proxy_credential_state == "unreachable" and self.config.has_git_relay()
+
+    def _hold_message(self) -> str:
+        """What the log says when Squid goes into the hold, by why it does."""
+        if self._proxy_credential_unusable_logged:
+            why = "the stored one cannot be used (see the error above)"
+        elif self._proxy_credential_state == "unreachable":
+            why = "the secret store is not reachable yet"
+        else:
+            why = "the secret store is locked"
+        return (
+            f"Upstream proxy credential: {why}, so Squid answers 503 "
+            "(the store is locked; sgw unlock) instead of relaying the upstream's 407"
+        )
 
     def _follow_store_hold(self, *, reload: bool) -> None:
         """Put Squid into the hold, or take it out, when the store's state says so (#275)."""
@@ -1329,44 +1323,50 @@ class SecurityGatewayOrchestrator:
             pm.hold_for_store = not want
             return
         if want:
-            log_system_event(
-                "Upstream proxy credential: the secret store is locked, so Squid answers 503 "
-                "(the store is locked; sgw unlock) instead of relaying the upstream's 407"
-            )
+            log_system_event(self._hold_message())
         else:
             log_system_event("Upstream proxy credential: the hold is lifted; Squid forwards again")
 
     def _read_proxy_credential_state(
-        self,
+        self, *, at_start: bool = False
     ) -> tuple[str, tuple[str, str] | None]:
         """The store's state now: `unreachable` / `locked` / `none` / `set`, and the credential.
 
         Four states rather than a bool because the operator's next step differs for each
-        (#194): unlock, `gw:proxy-credential set`, or nothing at all.
+        (#194): unlock, `gw:proxy-credential set`, or nothing at all. Start-up and the watcher
+        both read through here (#533).
         """
         try:
-            state, credential = read_proxy_credential(
+            state, value = read_proxy_credential(
                 self.config.proxy.upstream_proxy_username,
                 self.config.proxy.upstream_proxy_password,
             )
-        except SecretStoreError:
-            # The relay may not have finished starting, or may have been restarted under us.
-            # Either way the answer next tick may differ, so this is not worth a log line.
+        except SecretStoreError as e:
+            # Either there is no relay at all — `config.yml` need not declare a git-relay handler,
+            # and then there is no store and never will be — or the relay has not finished
+            # starting (entrypoint.sh launches it and the Python side together), or it was
+            # restarted under us. Whether to look again is decided by the config, not by this
+            # error. Said once at start; on a tick it is not worth a log line.
+            if at_start:
+                log_system_event(
+                    f"Secret store not reachable ({e}); using the configured credential"
+                )
             return "unreachable", None
         if state == "unusable":
             # Its own flag rather than a state: the state it reports is `none`, so tracking it
             # there would flap between the two and say this on every tick.
             if not self._proxy_credential_unusable_logged:
+                # #533: what is wrong, never the value
                 log_error(
                     ComponentType.PROXY,
-                    "the stored upstream proxy credential is not usable; "
+                    f"the stored upstream proxy credential is not usable: {value}; "
                     "re-run `sgw proxy-credential set`",
                 )
                 self._proxy_credential_unusable_logged = True
             # Unusable is not a credential. Treated as `none`, so Squid keeps what it has.
             return "none", None
         self._proxy_credential_unusable_logged = False
-        return state, credential
+        return state, value if isinstance(value, tuple) else None
 
     def _apply_proxy_credential(self, credential: tuple[str, str]) -> bool:
         """Write the credential into Squid's config and reload it. True when Squid took it."""
