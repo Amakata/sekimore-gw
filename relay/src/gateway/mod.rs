@@ -20,6 +20,10 @@
 //! (`static_ips`) and the host-side rules (`host_enforcement`), driving the same binaries as the
 //! Python ones through `runner`. The Python orchestrator keeps driving the firewall until the core
 //! switches over.
+//!
+//! The DNS server is here too (`dns`, with its codec `dns_wire`, its cache `dns_cache` and the
+//! address filter `resolved_ips`; Issue #523), not yet run either: it decides through `Rules`,
+//! admits through the firewall's owner, and writes the same rows as the Python server.
 
 #![deny(
     clippy::unwrap_used,
@@ -28,6 +32,9 @@
     clippy::panic
 )]
 
+pub mod dns;
+pub mod dns_cache;
+pub mod dns_wire;
 pub mod firewall;
 pub mod firewall_log;
 pub mod firewall_owner;
@@ -39,6 +46,7 @@ pub mod pyfmt;
 pub mod pytext;
 pub mod ready;
 pub mod reload_window;
+pub mod resolved_ips;
 pub mod runner;
 pub mod static_ips;
 

@@ -89,6 +89,101 @@ pub fn is_network(s: &str) -> bool {
     false
 }
 
+/// What `ipaddress.ip_network(s, strict=False)` returns, for asking what it contains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Network {
+    pub v6: bool,
+    /// The network address, host bits cleared (IPv4 in the low 32 bits)
+    pub bits: u128,
+    pub prefix: u32,
+}
+
+impl Network {
+    /// `addr in net`: the same version, and the address under the netmask is the network. A
+    /// scope id plays no part.
+    pub fn contains(&self, addr: &Address) -> bool {
+        match (self.v6, addr) {
+            (false, Address::V4(a)) => u128::from(*a) & mask(self.prefix, 32) == self.bits,
+            (true, Address::V6(a, _)) => *a & mask(self.prefix, 128) == self.bits,
+            _ => false,
+        }
+    }
+}
+
+/// The netmask of `prefix` bits (at most `width`) in a `width`-bit address.
+fn mask(prefix: u32, width: u32) -> u128 {
+    if prefix == 0 {
+        return 0;
+    }
+    let all = if width == 128 {
+        u128::MAX
+    } else {
+        (1u128 << width) - 1
+    };
+    let host = width - prefix.min(width);
+    all & !((1u128 << host) - 1)
+}
+
+/// `_prefix_from_ip_int`: the prefix of a netmask (ones, then zeros), or None.
+fn netmask_prefix(m: u32) -> Option<u32> {
+    let zeros = m.trailing_zeros();
+    let prefix = 32 - zeros;
+    (m.checked_shr(zeros).unwrap_or(0).count_ones() == prefix && m.leading_ones() == prefix)
+        .then_some(prefix)
+}
+
+/// `ipaddress.ip_network(s, strict=False)`, or None where it raises: IPv4 first, then IPv6. An
+/// IPv4 prefix is a decimal length, a netmask, or a hostmask (tried in that order); an IPv6 one
+/// only a decimal length. The scope id of an IPv6 address is accepted and plays no part.
+pub fn parse_network(s: &str) -> Option<Network> {
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() > 2 {
+        return None;
+    }
+    let (addr, prefix) = (parts[0], parts.get(1).copied());
+    if let Some(a) = v4(addr) {
+        let len = match prefix {
+            None => 32,
+            Some(p) if prefix_len(p, 32) => p.parse::<u32>().ok()?,
+            // a netmask, else a hostmask (`_prefix_from_ip_string`)
+            Some(p) => {
+                let m = v4(p)?;
+                netmask_prefix(m).or_else(|| netmask_prefix(!m))?
+            }
+        };
+        return Some(Network {
+            v6: false,
+            bits: u128::from(a) & mask(len, 32),
+            prefix: len,
+        });
+    }
+    if let Some(Address::V6(a, _)) = parse_address(addr) {
+        let len = match prefix {
+            None => 128,
+            Some(p) if prefix_len(p, 128) => p.parse::<u32>().ok()?,
+            Some(_) => return None,
+        };
+        return Some(Network {
+            v6: true,
+            bits: a & mask(len, 128),
+            prefix: len,
+        });
+    }
+    None
+}
+
+/// `ipaddress.ip_network(s)` (`strict=True`): as [`parse_network`], and None when the address has
+/// bits set past the prefix.
+pub fn parse_network_strict(s: &str) -> Option<Network> {
+    let net = parse_network(s)?;
+    let addr = s.split('/').next().and_then(parse_address)?;
+    let bits = match addr {
+        Address::V4(a) => u128::from(a),
+        Address::V6(a, _) => a,
+    };
+    (bits == net.bits).then_some(net)
+}
+
 /// A decimal prefix length: ASCII digits (leading zeros allowed), at most `max`.
 fn prefix_len(p: &str, max: u32) -> bool {
     !p.is_empty()
@@ -118,6 +213,44 @@ mod tests {
         assert!(!is_address(" 1.2.3.4"));
         assert!(!is_address("fe80::1%"));
         assert!(!is_address("not.an.ip.address"));
+    }
+
+    #[test]
+    fn network_values() {
+        let n = parse_network("10.1.2.3/8").unwrap();
+        assert_eq!((n.v6, n.bits, n.prefix), (false, 0x0a00_0000, 8));
+        assert_eq!(parse_network("10.0.0.0/255.0.0.0").unwrap().prefix, 8);
+        assert_eq!(parse_network("10.0.0.0/0.0.255.255").unwrap().prefix, 16);
+        assert_eq!(parse_network("0.0.0.0/0.0.0.0").unwrap().prefix, 0);
+        assert_eq!(parse_network("1.2.3.4").unwrap().prefix, 32);
+        assert!(parse_network("10.0.0.0/255.0.255.0").is_none());
+        assert!(parse_network("fe80::/255.0.0.0").is_none());
+        let v6 = parse_network("fe80::1%eth0/10").unwrap();
+        assert_eq!((v6.v6, v6.prefix), (true, 10));
+        assert!(v6.contains(&parse_address("fe80::2").unwrap()));
+        assert!(!v6.contains(&parse_address("fec0::2").unwrap()));
+        assert!(!v6.contains(&parse_address("10.0.0.1").unwrap()));
+        assert!(parse_network_strict("10.1.0.0/16").is_some());
+        assert!(parse_network_strict("10.1.2.0/16").is_none());
+        assert!(parse_network_strict("garbage").is_none());
+        let all6 = parse_network("::/0").unwrap();
+        assert!(all6.contains(&parse_address("2001:db8::1").unwrap()));
+        let host = parse_network("192.0.2.7/32").unwrap();
+        assert!(host.contains(&parse_address("192.0.2.7").unwrap()));
+        assert!(!host.contains(&parse_address("192.0.2.8").unwrap()));
+        // every string is_network accepts parses, and only those
+        for s in [
+            "192.168.1.0/24",
+            "10.0.0.0/08",
+            "fc00::/7",
+            "192.168.1.0/999",
+            "1.2.3.4/8/8",
+            "",
+            "x",
+            "::ffff:1.2.3.4/120",
+        ] {
+            assert_eq!(parse_network(s).is_some(), is_network(s), "{s}");
+        }
     }
 
     #[test]
