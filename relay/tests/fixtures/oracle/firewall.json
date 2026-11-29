@@ -17435,6 +17435,18 @@
             [
               "ipset",
               "add",
+              "allow_static_ips",
+              "fe80::1%eth0"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "fe80::2"
+            ],
+            [
+              "ipset",
+              "add",
               "block_static_ips",
               "198.51.100.7"
             ]

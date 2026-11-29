@@ -67,6 +67,8 @@ pub struct FirewallHandle {
 /// Moves the tables into their owner thread. The thread ends when the last handle is dropped,
 /// and gives the tables back through the join handle.
 pub fn spawn(mut tables: Netfilter) -> std::io::Result<(FirewallHandle, JoinHandle<Netfilter>)> {
+    // Unbounded: every caller waits for its own answer, so the queue never holds more jobs than
+    // there are callers waiting.
     let (jobs, mut rx) = mpsc::unbounded_channel::<Job>();
     let thread = std::thread::Builder::new()
         .name("firewall".into())
@@ -81,6 +83,8 @@ pub fn spawn(mut tables: Netfilter) -> std::io::Result<(FirewallHandle, JoinHand
 
 impl FirewallHandle {
     /// Runs `f` in the owner thread, after every job sent before it, and waits for its answer.
+    /// A caller that stops waiting (a cancelled task) does not stop the job: it runs to its end,
+    /// so no bracket is left half done.
     async fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Netfilter) -> R + Send + 'static,
@@ -139,6 +143,9 @@ impl FirewallHandle {
     /// `_withdraw_refused_admissions`, as one job: every tracked domain that `refused` names a
     /// reason for is removed, in the order they were admitted. A removal that fails keeps the
     /// domain tracked, so the next reload tries it again. Nothing is admitted in between.
+    ///
+    /// `refused` runs in the owner thread: it must not wait on anything that may itself be
+    /// waiting on the firewall.
     pub async fn withdraw(
         &self,
         refused: impl Fn(&str) -> Option<String> + Send + 'static,
