@@ -231,6 +231,27 @@ DNS_BRANCHES = {
 }
 
 
+def dns_server_for(cfg: Config, firewall: Any) -> dns_server.DNSServer:
+    """A `DNSServer` built as the orchestrator builds it (src/orchestrator.py:809-822)."""
+    server = dns_server.DNSServer(
+        upstream_dns="127.0.0.11",
+        port=53,
+        blocked_domains=set(cfg.block_domains),
+        allowed_domains=cfg.allow_domains,
+        db_path=":memory:",
+        firewall_manager=firewall,
+        lan_subnets=["10.100.0.0/16"],
+        ignored_domains=cfg.ignore_domains,
+        domain_handlers=orchestrator._domain_handlers_of(cfg),
+        resolve_deny_cidrs=cfg.resolve_deny_cidrs,
+        resolve_allow_cidrs=cfg.resolve_allow_cidrs,
+        direct_egress_denied=cfg.proxy.direct_egress_denied(),
+        cache_enabled=False,
+    )
+    server.gateway_hostname = None
+    return server
+
+
 def decisions_of(cfg: Config, probes: list[str]) -> dict[str, list[str]]:
     """Each probe through the real `DNSServer.handle_query`, built as the orchestrator builds it
     (src/orchestrator.py:809-822), from a client in dev and from the gateway itself.
@@ -241,22 +262,7 @@ def decisions_of(cfg: Config, probes: list[str]) -> dict[str, list[str]]:
     events: list[str] = []
     dns_server.log_system_event = lambda msg, **_kw: events.append(msg)  # type: ignore[assignment]
     firewall = _Firewall()
-    server = dns_server.DNSServer(
-        upstream_dns="127.0.0.11",
-        port=53,
-        blocked_domains=set(cfg.block_domains),
-        allowed_domains=cfg.allow_domains,
-        db_path=":memory:",
-        firewall_manager=firewall,  # type: ignore[arg-type]
-        lan_subnets=["10.100.0.0/16"],
-        ignored_domains=cfg.ignore_domains,
-        domain_handlers=orchestrator._domain_handlers_of(cfg),
-        resolve_deny_cidrs=cfg.resolve_deny_cidrs,
-        resolve_allow_cidrs=cfg.resolve_allow_cidrs,
-        direct_egress_denied=cfg.proxy.direct_egress_denied(),
-        cache_enabled=False,
-    )
-    server.gateway_hostname = None
+    server = dns_server_for(cfg, firewall)
     server.gateway_ip = "10.100.0.2"
 
     async def record_query(**_kw: Any) -> None:
@@ -387,7 +393,152 @@ def reload_state_case(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# One entry per kind of comparison. Later steps add theirs here ("dns", "firewall", "squid"),
+FAKE = ROOT / "relay/tests/fixtures/firewall/fake-netfilter"
+FAKE_NAMES = ("iptables-legacy", "ipset", "nsenter", "docker", "ip", "fake-control")
+
+
+def _fake_log(fake_dir: Path) -> list[list[str]]:
+    path = fake_dir / "log"
+    if not path.exists():
+        return []
+    return [line.split("\x1f") for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def firewall_case(case: dict[str, Any]) -> dict[str, Any]:
+    """A config and a script of calls, run by the real FirewallManager, StaticIPManager and
+    HostEnforcement (src/firewall.py, src/ip_manager.py, src/host_enforcement.py) against the
+    recording fake of their binaries (relay/tests/fixtures/firewall/fake-netfilter), first on
+    PATH. The reload's withdrawal is the orchestrator's own `_withdraw_refused_admissions`,
+    asking a DNSServer built from the config, with the three lists a reload swaps in.
+
+    Only `host_netns_reachable` is answered by the case (nothing here runs with `pid: host`), and
+    `watch` runs one turn (its sleep returns once, then cancels it).
+    """
+    import subprocess
+    import tempfile
+
+    import src.firewall as firewall
+    import src.host_enforcement as host_enforcement
+    import src.ip_manager as ip_manager
+
+    for module in (firewall, ip_manager, host_enforcement, orchestrator):
+        module.log_system_event = _quiet  # type: ignore[attr-defined]
+        module.log_error = _quiet  # type: ignore[attr-defined]
+
+    saved_path = os.environ.get("PATH", "")
+    saved_reachable = host_enforcement.HostEnforcement.host_netns_reachable
+    saved_asyncio = host_enforcement.asyncio
+    with tempfile.TemporaryDirectory() as tmp:
+        bin_dir, fake_dir = Path(tmp) / "bin", Path(tmp) / "state"
+        bin_dir.mkdir()
+        for name in FAKE_NAMES:
+            (bin_dir / name).symlink_to(FAKE)
+        os.environ["PATH"] = f"{bin_dir}:{saved_path}"
+        os.environ["SEKIMORE_FAKE_DIR"] = str(fake_dir)
+        try:
+            cfg = Config.from_yaml(ROOT / case["config"])
+            fw = firewall.FirewallManager(
+                wan_interface="eth0",
+                lan_interface="eth1",
+                relay_ports=orchestrator._relay_ports_of(cfg),
+                allowed_ports=orchestrator._allowed_ports_of(cfg),
+            )
+            ipm = ip_manager.StaticIPManager()
+            server = dns_server_for(cfg, fw)
+            stub = types.SimpleNamespace(firewall=fw, dns_server=server)
+            he: host_enforcement.HostEnforcement | None = None
+            reachable = [True]
+            host_enforcement.HostEnforcement.host_netns_reachable = staticmethod(  # type: ignore[method-assign]
+                lambda: reachable[0]
+            )
+
+            def host() -> host_enforcement.HostEnforcement:
+                nonlocal he
+                if he is None:
+                    he = host_enforcement.HostEnforcement("proj", "internal-net")
+                return he
+
+            def one_turn() -> None:
+                turns = [0]
+
+                async def sleep(_interval: float) -> None:
+                    turns[0] += 1
+                    if turns[0] > 1:
+                        raise asyncio.CancelledError
+
+                host_enforcement.asyncio = types.SimpleNamespace(  # type: ignore[assignment]
+                    sleep=sleep, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError
+                )
+                try:
+                    asyncio.run(host().watch())
+                except asyncio.CancelledError:
+                    pass
+                finally:
+                    host_enforcement.asyncio = saved_asyncio
+
+            steps = []
+            for step in case["steps"]:
+                op = step["op"]
+                before = len(_fake_log(fake_dir))
+                returned: Any = None
+                try:
+                    if op == "initialize":
+                        returned = fw.initialize_firewall()
+                    elif op == "static_ips":
+                        returned = ipm.setup_static_ips(cfg.allow_ips, cfg.block_ips)
+                    elif op == "static_ip_rules":
+                        returned = fw.setup_static_ip_rules(
+                            ipm.allow_ipset_name, ipm.block_ipset_name
+                        )
+                    elif op == "block_logging":
+                        returned = fw.enable_block_logging()
+                    elif op == "setup_domain":
+                        returned = fw.setup_domain(step["domain"], step["ips"])
+                    elif op == "remove_domain":
+                        returned = fw.remove_domain(step["domain"])
+                    elif op == "tracked":
+                        returned = fw.tracked_domains()
+                    elif op == "reload":
+                        # what reload_config swaps into the DNS server (src/orchestrator.py)
+                        cfg = Config.from_yaml(ROOT / step["config"])
+                        server.allowed_domains = cfg.allow_domains
+                        server.blocked_domains = set(cfg.block_domains)
+                        server.ignored_domains = cfg.ignore_domains
+                    elif op == "withdraw":
+                        orchestrator.SecurityGatewayOrchestrator._withdraw_refused_admissions(
+                            stub  # type: ignore[arg-type]
+                        )
+                    elif op == "cleanup":
+                        # the orchestrator's order (src/orchestrator.py cleanup)
+                        fw.cleanup()
+                        ipm.cleanup()
+                    elif op == "fake":
+                        subprocess.run(["fake-control", *step["args"]], check=True)
+                    elif op == "host_apply":
+                        reachable[0] = step.get("reachable", True)
+                        returned = host().apply()
+                    elif op == "host_verify":
+                        returned = host().verify()
+                    elif op == "host_watch":
+                        one_turn()
+                    else:
+                        raise SystemExit(f"{case['name']}: unknown step {op}")
+                except (ValueError, TypeError, AttributeError, IndexError):
+                    returned = {"raised": True}
+                steps.append(
+                    {"op": op, "returned": returned, "commands": _fake_log(fake_dir)[before:]}
+                )
+            dump = subprocess.run(
+                ["fake-control", "dump"], check=True, capture_output=True, text=True
+            ).stdout
+        finally:
+            os.environ["PATH"] = saved_path
+            os.environ.pop("SEKIMORE_FAKE_DIR", None)
+            host_enforcement.HostEnforcement.host_netns_reachable = saved_reachable  # type: ignore[method-assign]
+    return {"id": case["id"], "steps": steps, "state": dump.splitlines()}
+
+
+# One entry per kind of comparison. Later steps add theirs here ("dns", "squid"),
 # each answering in the shape its relay/tests/equivalence/<kind>.rs builds.
 #
 # "webui" was here until the Python Web UI was removed (0.3.0-alpha.4), "followers" and "maint"
@@ -398,6 +549,7 @@ def reload_state_case(case: dict[str, Any]) -> dict[str, Any]:
 KINDS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "config": config_case,
     "reload_state": reload_state_case,
+    "firewall": firewall_case,
 }
 
 

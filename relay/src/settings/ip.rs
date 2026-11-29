@@ -37,6 +37,30 @@ fn v6(s: &str) -> bool {
     addr.parse::<Ipv6Addr>().is_ok()
 }
 
+/// What `ipaddress.ip_address(s)` returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    V4(u32),
+    /// The address, and the scope id written after `%`
+    V6(u128, Option<String>),
+}
+
+/// `ipaddress.ip_address(s)`, or None where it raises.
+pub fn parse_address(s: &str) -> Option<Address> {
+    if let Some(a) = v4(s) {
+        return Some(Address::V4(a));
+    }
+    if !v6(s) {
+        return None;
+    }
+    let (addr, scope) = match s.split_once('%') {
+        Some((a, scope)) => (a, Some(scope.to_string())),
+        None => (s, None),
+    };
+    let a: Ipv6Addr = addr.parse().ok()?;
+    Some(Address::V6(u128::from(a), scope))
+}
+
 /// `ipaddress.ip_address(s)` does not raise.
 pub fn is_address(s: &str) -> bool {
     v4(s).is_some() || v6(s)

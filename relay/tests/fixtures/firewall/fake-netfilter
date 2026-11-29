@@ -1,0 +1,271 @@
+#!/bin/sh
+# A recording fake of the binaries the gateway's firewall drives: iptables-legacy, ipset,
+# nsenter (with iptables / iptables-nft / iptables-legacy behind it), docker and ip.
+#
+# The equivalence harness (relay/tests/equivalence/firewall.rs) links this file under each of
+# those names in a directory put first on PATH, and runs the Python and the Rust firewall against
+# it. It does what the real tools would do to a small model of the tables, so both
+# implementations get the same answers to the same commands — a delete fails when no rule
+# matches, a set in use cannot be destroyed, an element already in a set is "already added" —
+# and records every command line.
+#
+# State lives in $SEKIMORE_FAKE_DIR:
+#   log      one line per command: the program's name and its arguments, separated by \037
+#   rules    one line per rule: <ns>|<table>|<chain>|<the rule's arguments, space-separated>.
+#            ns is `gw` (the gateway's own tables) or `host` (what nsenter reaches)
+#   policies <ns>|<chain>|<policy>
+#   sets/    one file per ipset, one member per line
+#   fail     injected failures: <shell pattern>\t<stderr>, matched against the command line
+#            joined by spaces; a match fails the command with exit status 1
+#   inspect  what `docker network inspect` prints; without it the network is not found
+#
+# Linked as `fake-control` it changes that state instead, and records nothing:
+#   fake-control fail <pattern> <stderr>    add an injected failure
+#   fake-control heal                       drop every injected failure
+#   fake-control seed <ns|table|chain|rule> add a rule as if it were there before
+#   fake-control forget <ns>                drop every rule of a namespace (a Docker restart)
+#   fake-control inspect <json>             set what `docker network inspect` prints
+#   fake-control dump                       print the tables and the sets
+
+set -u
+D=${SEKIMORE_FAKE_DIR:?SEKIMORE_FAKE_DIR is not set}
+prog=${0##*/}
+US=$(printf '\037')
+TAB=$(printf '\t')
+mkdir -p "$D/sets"
+touch "$D/rules" "$D/policies" "$D/log"
+
+# One command at a time: the state is read and rewritten whole.
+while ! mkdir "$D/lock" 2>/dev/null; do sleep 0.01; done
+trap 'rmdir "$D/lock"' EXIT
+
+fail() { # status, message
+    printf '%s\n' "$2" >&2
+    exit "$1"
+}
+
+if [ "$prog" = fake-control ]; then
+    op=$1
+    shift
+    case $op in
+    fail) printf '%s\t%s\n' "$1" "$2" >>"$D/fail" ;;
+    heal) rm -f "$D/fail" ;;
+    seed) printf '%s\n' "$1" >>"$D/rules" ;;
+    forget)
+        awk -F'|' -v n="$1" '$1 != n' "$D/rules" >"$D/rules.new"
+        mv "$D/rules.new" "$D/rules"
+        ;;
+    inspect) printf '%s\n' "$1" >"$D/inspect" ;;
+    dump)
+        sed 's/^/policy /' "$D/policies"
+        sed 's/^/rule /' "$D/rules"
+        for f in "$D"/sets/*; do
+            [ -f "$f" ] || continue
+            printf 'set %s:' "${f##*/}"
+            tr '\n' ' ' <"$f"
+            printf '\n'
+        done
+        ;;
+    *) fail 2 "fake-control: unknown operation $op" ;;
+    esac
+    exit 0
+fi
+
+line=$prog
+for a in "$@"; do line="$line$US$a"; done
+printf '%s\n' "$line" >>"$D/log"
+
+joined="$prog $*"
+if [ -f "$D/fail" ]; then
+    while IFS="$TAB" read -r pat err; do
+        # shellcheck disable=SC2254 # the pattern is meant to match
+        case $joined in $pat) fail 1 "$err" ;; esac
+    done <"$D/fail"
+fi
+
+# rules_op <op> <ns|table|chain|> <rule> <position>: append, insert, delete, check, list, flush.
+# Prints the new table for append/insert/delete/flush; exits 3 when an insert position is too
+# big, 4 when no rule matches.
+rules_op() {
+    awk -v op="$1" -v key="$2" -v rule="$3" -v pos="$4" '
+        BEGIN { n = 0; done = 0 }
+        {
+            mine = index($0, key) == 1
+            if (mine) n++
+            if (op == "insert" && mine && n == pos && !done) { print key rule; done = 1 }
+            if (op == "delete" && mine && !done && $0 == key rule) { done = 1; next }
+            if (op == "check" && mine && $0 == key rule) { done = 1 }
+            if (op == "list") { if (mine) print substr($0, length(key) + 1); next }
+            if (op == "flush" && mine) next
+            if (op != "check") print
+        }
+        END {
+            if (op == "append") print key rule
+            if (op == "insert" && !done) { if (pos == n + 1) print key rule; else exit 3 }
+            if ((op == "delete" || op == "check") && !done) exit 4
+        }' "$D/rules"
+}
+
+replace_rules() { # the arguments are rules_op's
+    if rules_op "$@" >"$D/rules.new"; then
+        mv "$D/rules.new" "$D/rules"
+        return 0
+    else
+        status=$?
+        rm -f "$D/rules.new"
+        return $status
+    fi
+}
+
+iptables() { # ns, then iptables' own arguments
+    ns=$1
+    shift
+    table=filter
+    while [ $# -gt 0 ]; do
+        case $1 in
+        -w) shift ;;
+        -t) table=$2; shift 2 ;;
+        *) break ;;
+        esac
+    done
+    cmd=${1:-}
+    [ $# -gt 0 ] && shift
+    chain=${1:-}
+    [ $# -gt 0 ] && shift
+    pos=1
+    case $cmd in -I)
+        case ${1:-} in '' | *[!0-9]*) ;; *) pos=$1; shift ;; esac
+    esac
+    rule=$*
+    # a rule naming a set that is not there is refused, as the set match does
+    if [ "$cmd" = -A ] || [ "$cmd" = -I ]; then
+        prev=
+        for a in "$@"; do
+            if [ "$prev" = --match-set ] && [ ! -f "$D/sets/$a" ]; then
+                fail 2 "iptables v1.8.11 (legacy): Set $a doesn't exist."
+            fi
+            prev=$a
+        done
+    fi
+    case $cmd in
+    -F)
+        if [ -n "$chain" ]; then key="$ns|$table|$chain|"; else key="$ns|$table|"; fi
+        replace_rules flush "$key" "" 0
+        ;;
+    -X) ;;
+    -P)
+        awk -F'|' -v c="$chain" -v n="$ns" '!($1 == n && $2 == c)' "$D/policies" >"$D/policies.new"
+        printf '%s|%s|%s\n' "$ns" "$chain" "$rule" >>"$D/policies.new"
+        mv "$D/policies.new" "$D/policies"
+        ;;
+    -A) replace_rules append "$ns|$table|$chain|" "$rule" 0 ;;
+    -I)
+        replace_rules insert "$ns|$table|$chain|" "$rule" "$pos" ||
+            fail 1 "iptables: Index of insertion too big."
+        ;;
+    -D)
+        replace_rules delete "$ns|$table|$chain|" "$rule" 0 ||
+            fail 1 "iptables: Bad rule (does a matching rule exist in that chain?)."
+        ;;
+    -C)
+        rules_op check "$ns|$table|$chain|" "$rule" 0 ||
+            fail 1 "iptables: Bad rule (does a matching rule exist in that chain?)."
+        ;;
+    -S)
+        case $chain in
+        DOCKER-USER) echo "-N DOCKER-USER" ;;
+        *)
+            policy=$(awk -F'|' -v c="$chain" -v n="$ns" '$1 == n && $2 == c { p = $3 } END { print p }' "$D/policies")
+            echo "-P $chain ${policy:-ACCEPT}"
+            ;;
+        esac
+        rules_op list "$ns|$table|$chain|" "" 0 | sed "s/^/-A $chain /"
+        ;;
+    *) fail 2 "iptables: unknown command $cmd (fake)" ;;
+    esac
+}
+
+no_set() { fail 1 "ipset v7.22: The set with the given name does not exist"; }
+
+ipset() {
+    exist=0
+    args=
+    for a in "$@"; do
+        if [ "$a" = -exist ]; then exist=1; else args="$args $a"; fi
+    done
+    # shellcheck disable=SC2086 # split back into words: no argument here has a space
+    set -- $args
+    op=${1:-}
+    name=${2:-}
+    f="$D/sets/$name"
+    case $op in
+    create)
+        if [ -f "$f" ]; then
+            [ $exist = 1 ] && return 0
+            fail 1 "ipset v7.22: Set cannot be created: set with the same name already exists"
+        fi
+        : >"$f"
+        ;;
+    destroy)
+        [ -f "$f" ] || no_set
+        if grep -q -F -e "--match-set $name " "$D/rules"; then
+            fail 1 "ipset v7.22: Set cannot be destroyed: it is in use by a kernel component"
+        fi
+        rm -f "$f"
+        ;;
+    flush)
+        [ -f "$f" ] || no_set
+        : >"$f"
+        ;;
+    add)
+        [ -f "$f" ] || no_set
+        case $3 in *:*)
+            fail 1 "ipset v7.22: Syntax error: cannot parse $3: resolving to IPv4 address failed"
+        esac
+        if grep -q -F -x -e "$3" "$f"; then
+            [ $exist = 1 ] && return 0
+            fail 1 "ipset v7.22: Element cannot be added to the set: it's already added"
+        fi
+        printf '%s\n' "$3" >>"$f"
+        ;;
+    del)
+        [ -f "$f" ] || no_set
+        grep -q -F -x -e "$3" "$f" ||
+            fail 1 "ipset v7.22: Element cannot be deleted from the set: it's not added"
+        grep -v -F -x -e "$3" "$f" >"$f.new" || true
+        mv "$f.new" "$f"
+        ;;
+    list)
+        [ -f "$f" ] || no_set
+        printf 'Name: %s\nMembers:\n' "$name"
+        cat "$f"
+        ;;
+    *) fail 1 "ipset v7.22: unknown command $op (fake)" ;;
+    esac
+}
+
+case $prog in
+iptables-legacy) iptables gw "$@" ;;
+ipset) ipset "$@" ;;
+nsenter)
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+    [ $# -gt 1 ] || fail 1 "nsenter: no command (fake)"
+    shift
+    tool=$1
+    shift
+    case $tool in
+    iptables | iptables-nft | iptables-legacy) iptables host "$@" ;;
+    *) fail 127 "nsenter: failed to execute $tool: No such file or directory" ;;
+    esac
+    ;;
+docker)
+    if [ "${1:-} ${2:-}" = "network inspect" ]; then
+        [ -f "$D/inspect" ] || fail 1 "Error response from daemon: network ${3:-} not found"
+        cat "$D/inspect"
+    else
+        fail 1 "docker: unexpected command (fake)"
+    fi
+    ;;
+ip) ;;
+*) fail 127 "fake-netfilter: linked under an unknown name: $prog" ;;
+esac

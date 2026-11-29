@@ -14,6 +14,12 @@
 //!
 //! Also here, for the operator: `maint` (`src/maint.py`: the reload window and the log database)
 //! and `ready` (does the Web UI answer; what `sgw` waits on after a recreate).
+//!
+//! The core's first parts are here too, not yet run by anything (0.3.0 plan, "α6"; Issue #511):
+//! the firewall (`firewall`, owned by one thread: `firewall_owner`), the static addresses
+//! (`static_ips`) and the host-side rules (`host_enforcement`), driving the same binaries as the
+//! Python ones through `runner`. The Python orchestrator keeps driving the firewall until the core
+//! switches over.
 
 #![deny(
     clippy::unwrap_used,
@@ -22,7 +28,10 @@
     clippy::panic
 )]
 
+pub mod firewall;
 pub mod firewall_log;
+pub mod firewall_owner;
+pub mod host_enforcement;
 pub mod logdb;
 pub mod maint;
 pub mod proxy_log;
@@ -30,6 +39,8 @@ pub mod pyfmt;
 pub mod pytext;
 pub mod ready;
 pub mod reload_window;
+pub mod runner;
+pub mod static_ips;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

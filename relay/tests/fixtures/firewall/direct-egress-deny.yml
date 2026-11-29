@@ -1,0 +1,10 @@
+# The firewall's comparison: proxy.direct_egress: deny, so DNS admits nothing; allow_ips stay.
+name: firewall-deny
+allow_domains:
+  - example.com
+allow_ips:
+  - 192.0.2.10
+proxy:
+  enabled: true
+  upstream_proxy: http://proxy.example.com:3128
+  direct_egress: deny

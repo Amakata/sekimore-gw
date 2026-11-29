@@ -1,0 +1,1571 @@
+{
+ "comment": "The firewall's comparison (relay/tests/equivalence/firewall.rs): a config and a script of calls, run by the Python and the Rust firewall against the fake binaries in this directory. Generated once by hand; edit freely.",
+ "cases": [
+  {
+   "name": "initialize",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-with-the-relay",
+   "config": "relay/tests/fixtures/firewall/relay.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-with-allowed-ports",
+   "config": "relay/tests/fixtures/firewall/ports.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "start-up",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "start-up-with-allowed-ports",
+   "config": "relay/tests/fixtures/firewall/ports.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    }
+   ]
+  },
+  {
+   "name": "start-up-direct-egress-deny",
+   "config": "relay/tests/fixtures/firewall/direct-egress-deny.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "initialize-when-flush-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -F",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-when-input-drop-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -P INPUT DROP",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-when-forward-drop-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -P FORWARD DROP",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-when-masquerade-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -t nat -A POSTROUTING *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-when-delete-chains-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -X",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-when-loopback-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -A INPUT -i lo -j ACCEPT",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "initialize-when-dns-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -A INPUT -i eth1 -p udp --dport 53 -j ACCEPT",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "static-rules-when-the-block-rule-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -I FORWARD 1 *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "static_ip_rules"
+    }
+   ]
+  },
+  {
+   "name": "static-rules-without-the-sets",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ip_rules"
+    }
+   ]
+  },
+  {
+   "name": "static-rules-when-an-allow-rule-fails",
+   "config": "relay/tests/fixtures/firewall/ports.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -A FORWARD -p tcp --dport 80 *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "static_ip_rules"
+    }
+   ]
+  },
+  {
+   "name": "static-sets-when-a-create-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "ipset create -exist block_static_ips *",
+      "ipset v7.22: Kernel error received"
+     ]
+    },
+    {
+     "op": "static_ips"
+    }
+   ]
+  },
+  {
+   "name": "static-sets-when-an-add-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "ipset add allow_static_ips 192.0.2.10",
+      "ipset v7.22: Kernel error received"
+     ]
+    },
+    {
+     "op": "static_ips"
+    }
+   ]
+  },
+  {
+   "name": "block-logging-when-it-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -A FORWARD -j NFLOG *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "block_logging"
+    }
+   ]
+  },
+  {
+   "name": "ranges",
+   "config": "relay/tests/fixtures/firewall/ranges.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    }
+   ]
+  },
+  {
+   "name": "a-range-across-families",
+   "config": "relay/tests/fixtures/firewall/range-mismatch.yml",
+   "steps": [
+    {
+     "op": "static_ips"
+    }
+   ]
+  },
+  {
+   "name": "a-range-past-the-last-address",
+   "config": "relay/tests/fixtures/firewall/range-past-the-end.yml",
+   "steps": [
+    {
+     "op": "static_ips"
+    }
+   ]
+  },
+  {
+   "name": "admit-change-remove-plain",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1",
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.3",
+      "2001:db8::1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "2001:db8::2"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "intranet.lan",
+     "ips": [
+      "10.100.0.9"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "dev",
+     "ips": [
+      "10.100.0.5"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "objects-origin.example-cdn.example.net",
+     "ips": [
+      "198.51.100.20"
+     ]
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "example.com"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "example.com"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "intranet.lan"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "dev"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "objects-origin.example-cdn.example.net"
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "cleanup"
+    }
+   ]
+  },
+  {
+   "name": "admit-change-remove-ports",
+   "config": "relay/tests/fixtures/firewall/ports.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1",
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.3",
+      "2001:db8::1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "2001:db8::2"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "intranet.lan",
+     "ips": [
+      "10.100.0.9"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "dev",
+     "ips": [
+      "10.100.0.5"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "objects-origin.example-cdn.example.net",
+     "ips": [
+      "198.51.100.20"
+     ]
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "example.com"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "example.com"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "intranet.lan"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "dev"
+    },
+    {
+     "op": "remove_domain",
+     "domain": "objects-origin.example-cdn.example.net"
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "cleanup"
+    }
+   ]
+  },
+  {
+   "name": "admit-without-block-logging",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.2"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "admit-when-the-set-cannot-be-created",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "ipset create allow_example_com *",
+      "ipset v7.22: Kernel error received"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "admit-when-an-add-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "ipset add allow_example_com 192.0.2.2",
+      "ipset v7.22: Kernel error received"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1",
+      "192.0.2.2",
+      "192.0.2.3"
+     ]
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "change-when-the-old-rule-cannot-be-deleted",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -D FORWARD -i eth1 -o eth0 -m set --match-set allow_example_com *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "wildcard-admitted-names",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "b.example.net",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.3"
+     ]
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "remove-when-the-rule-delete-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -D FORWARD -i eth1 -o eth0 -m set --match-set allow_example_com *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "remove_domain",
+     "domain": "example.com"
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "heal"
+     ]
+    },
+    {
+     "op": "remove_domain",
+     "domain": "example.com"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "cleanup-when-a-removal-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "ipset destroy allow_example_com",
+      "ipset v7.22: Set cannot be destroyed: it is in use by a kernel component"
+     ]
+    },
+    {
+     "op": "cleanup"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "reload-drops-a-wildcard",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "b.example.net",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.3"
+     ]
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain-wildcard-dropped.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "reload-blocks-an-admitted-name",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.3"
+     ]
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain-blocked.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "reload-with-allowed-ports-drops-a-wildcard",
+   "config": "relay/tests/fixtures/firewall/ports.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "intranet.lan",
+     "ips": [
+      "10.100.0.9"
+     ]
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain-wildcard-dropped.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "a-failed-removal-is-retried-on-the-next-reload",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "b.example.net",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "ipset destroy allow_a_example_net",
+      "ipset v7.22: Set cannot be destroyed: it is in use by a kernel component"
+     ]
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain-wildcard-dropped.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "heal"
+     ]
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain-wildcard-dropped.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "reload-back-and-forth",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain-blocked.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "the-relay-answers-for-a-name",
+   "config": "relay/tests/fixtures/firewall/relay.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "git.example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "host-apply",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "host_verify"
+    },
+    {
+     "op": "host_watch"
+    }
+   ]
+  },
+  {
+   "name": "host-not-reachable",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply",
+     "reachable": false
+    },
+    {
+     "op": "host_verify"
+    }
+   ]
+  },
+  {
+   "name": "host-without-the-network",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "host_apply"
+    }
+   ]
+  },
+  {
+   "name": "host-custom-bridge",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"x\", \"Options\": {\"com.docker.network.bridge.name\": \"sgw0\"}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    }
+   ]
+  },
+  {
+   "name": "host-short-id",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abc\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    }
+   ]
+  },
+  {
+   "name": "host-falls-back-to-iptables-nft",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "nsenter -t 1 -m -n -- iptables *",
+      "nsenter: failed to execute iptables: No such file or directory"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "host_verify"
+    }
+   ]
+  },
+  {
+   "name": "host-falls-back-to-iptables-legacy",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "nsenter -t 1 -m -n -- *",
+      "no"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "nsenter -t 1 -n -- iptables-nft *",
+      "no"
+     ]
+    },
+    {
+     "op": "host_apply"
+    }
+   ]
+  },
+  {
+   "name": "host-no-iptables",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "nsenter *",
+      "no"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "host_verify"
+    }
+   ]
+  },
+  {
+   "name": "host-stale-rules",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "seed",
+      "host|filter|DOCKER-USER|-i br-0ld0ld0ld0ld -o br-0ld0ld0ld0ld -m comment --comment sekimore:proj -j RETURN"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "seed",
+      "host|filter|DOCKER-USER|-i br-0ld0ld0ld0ld -m comment --comment sekimore:proj -j DROP"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "seed",
+      "host|filter|DOCKER-USER|-i br-0ther0ther0 -m comment --comment sekimore:other -j DROP"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "seed",
+      "host|filter|DOCKER-USER|-j RETURN"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "seed",
+      "host|filter|INPUT|-i br-0ld0ld0ld0ld -m comment --comment sekimore:proj -j DROP"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "host_verify"
+    }
+   ]
+  },
+  {
+   "name": "host-insert-fails",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "nsenter -t 1 -m -n -- iptables -w -I INPUT 1 *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "host_verify"
+    },
+    {
+     "op": "host_watch"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "heal"
+     ]
+    },
+    {
+     "op": "host_watch"
+    },
+    {
+     "op": "host_verify"
+    }
+   ]
+  },
+  {
+   "name": "host-docker-restart",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "forget",
+      "host"
+     ]
+    },
+    {
+     "op": "host_verify"
+    },
+    {
+     "op": "host_watch"
+    },
+    {
+     "op": "host_verify"
+    }
+   ]
+  },
+  {
+   "name": "host-bridge-changed",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"fedcba9876540000000000000000000000000000000000000000000000000000\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_watch"
+    },
+    {
+     "op": "host_verify"
+    }
+   ]
+  },
+  {
+   "name": "host-unsplittable-listing",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "seed",
+      "host|filter|INPUT|-i br-x -m comment --comment \"broken -j DROP"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "host_watch"
+    }
+   ]
+  },
+  {
+   "name": "host-comment-without-a-value",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "seed",
+      "host|filter|DOCKER-USER|-i br-x --comment"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[{\"Id\": \"abe36c21b0f00123456789abcdef0123456789abcdef0123456789abcdef0123\", \"Options\": {}}]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    }
+   ]
+  },
+  {
+   "name": "host-inspect-not-a-list-of-objects",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[\"x\"]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    },
+    {
+     "op": "host_watch"
+    }
+   ]
+  },
+  {
+   "name": "host-inspect-empty",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "[]"
+     ]
+    },
+    {
+     "op": "host_apply"
+    }
+   ]
+  },
+  {
+   "name": "host-inspect-not-json",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "fake",
+     "args": [
+      "inspect",
+      "garbage"
+     ]
+    },
+    {
+     "op": "host_apply"
+    }
+   ]
+  }
+ ]
+}
