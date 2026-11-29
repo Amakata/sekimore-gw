@@ -293,6 +293,9 @@ pub struct Core {
     reload_serial: tokio::sync::Mutex<()>,
     upstream_watch: tokio::sync::Mutex<Option<UpstreamNameWatch>>,
     tasks: Mutex<Tasks>,
+    seeding_began: std::sync::atomic::AtomicBool,
+    /// The upstream proxy's name and the relay's port the watchers were started for
+    watched: Mutex<(String, i128)>,
     assemble: Mutex<Box<dyn Assemble>>,
     surroundings: Surroundings,
     system: Mutex<Box<dyn Runner>>,
@@ -446,6 +449,8 @@ impl Core {
             reload_serial: tokio::sync::Mutex::new(()),
             upstream_watch: tokio::sync::Mutex::new(None),
             tasks: Mutex::new(Tasks::default()),
+            seeding_began: std::sync::atomic::AtomicBool::new(false),
+            watched: Mutex::new((String::new(), 0)),
             assemble: Mutex::new(assemble),
             surroundings,
             system: Mutex::new(system),
@@ -554,6 +559,7 @@ impl Core {
         }
         // 6c. The upstream proxy's name (#456)
         if let Some(host) = upstream_host {
+            lock(&self.watched).0 = host.clone();
             let me = self.clone();
             lock(&self.tasks).upstream_name = Some(tokio::spawn(async move {
                 me.upstream_name_begin(&host).await;
@@ -566,6 +572,7 @@ impl Core {
         // 7. Is the relay listening (only when git-relay is configured)
         let ports = relay_ports(&settings);
         if let Some(port) = ports.first().copied() {
+            lock(&self.watched).1 = port;
             let me = self.clone();
             lock(&self.tasks).relay_check = Some(tokio::spawn(async move {
                 tokio::time::sleep(me.timing.relay_check_delay).await;
@@ -662,11 +669,54 @@ impl Core {
         }));
         self.journal
             .info("Configuration file monitoring started", &[]);
+        Ok(())
+    }
+
+    /// The seeding (#481), behind DNS: started once port 53 is open, never in front of it.
+    pub fn start_seeding(self: &Arc<Self>) {
+        self.seeding_began
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let me = self.clone();
         lock(&self.tasks).seed = Some(tokio::spawn(async move {
             me.seed_allow_list().await;
         }));
-        Ok(())
+    }
+
+    /// Whether the seeding was started (DNS opened).
+    pub fn seeding_began(&self) -> bool {
+        self.seeding_began.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits for the seeding to end (the harness).
+    pub async fn seeding_done(&self) {
+        let seed = lock(&self.tasks).seed.take();
+        if let Some(t) = seed {
+            let _ = t.await;
+        }
+    }
+
+    /// The watchers running now: `credential`, `upstream_name:<host>`, `relay_check:<port>`,
+    /// `host_watch`, `config_watch`.
+    pub fn watchers(&self) -> Vec<String> {
+        let t = lock(&self.tasks);
+        let running = |h: &Option<JoinHandle<()>>| h.as_ref().is_some_and(|h| !h.is_finished());
+        let mut out = Vec::new();
+        if running(&t.credential) {
+            out.push("credential".to_string());
+        }
+        if running(&t.upstream_name) {
+            out.push(format!("upstream_name:{}", lock(&self.watched).0));
+        }
+        if running(&t.relay_check) {
+            out.push(format!("relay_check:{}", lock(&self.watched).1));
+        }
+        if running(&t.host_watch) {
+            out.push("host_watch".to_string());
+        }
+        if running(&t.config_watch) {
+            out.push("config_watch".to_string());
+        }
+        out
     }
 
     /// The whole `start()`: initialize, the services, DNS, then wait for `stop` and clean up.
@@ -689,8 +739,8 @@ impl Core {
         }
         match self.dns.start().await {
             Ok(()) => {
+                self.start_seeding();
                 stop.await;
-                self.journal.info("Shutdown signal received", &[]);
             }
             Err(e) => self.journal.error(&format!("Fatal error: {e}")),
         }

@@ -248,6 +248,11 @@ impl Rules {
         }
     }
 
+    /// `allow_domains`, as written.
+    pub fn allow_domains(&self) -> &[String] {
+        &self.allow_domains
+    }
+
     /// The names resolved into the ipsets at start-up: the `allow_domains` entries that do not
     /// start with `.` and that the relay does not answer for, in file order. None at all with
     /// `direct_egress: deny`. (`*.x` is not skipped, as today.)

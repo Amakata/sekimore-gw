@@ -13,6 +13,7 @@ mod dns;
 mod firewall;
 mod gateway;
 mod harness;
+mod orchestrator;
 mod squid;
 mod webui;
 
@@ -117,6 +118,25 @@ fn the_squid_properties_catch_what_they_guard() {
     ]});
     let problems = squid::check_properties(&case, &answer);
     assert_eq!(problems.len(), 5, "{problems:#?}");
+}
+
+#[test]
+fn the_orchestrator_drives_its_parts_as_python_does() {
+    harness::run_cases(&orchestrator::OrchestratorCmp, &orchestrator::cases());
+}
+
+/// S1 on every Rust answer: DNS starts only after the default deny was asked for and given, and
+/// never when a step the isolation rests on failed; nothing is admitted after the cleanup.
+#[test]
+fn the_orchestrator_keeps_its_properties() {
+    let cmp = orchestrator::OrchestratorCmp;
+    let mut problems = Vec::new();
+    for case in orchestrator::cases() {
+        let request = cmp.request(&case);
+        let answer = cmp.rust(&case, &request);
+        problems.extend(orchestrator::check_properties(&request, &answer));
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
 }
 
 #[test]

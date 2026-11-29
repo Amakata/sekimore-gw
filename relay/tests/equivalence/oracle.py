@@ -803,10 +803,12 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
                             cfg,
                         )
 
-                    async def together(qs: list[dict[str, Any]]) -> list[Any]:
+                    async def together(
+                        qs: list[dict[str, Any]], during: dict[str, Any] | None
+                    ) -> list[Any]:
                         reload = (
-                            asyncio.ensure_future(reload_during(step["reload"]))
-                            if "reload" in step
+                            asyncio.ensure_future(reload_during(during))
+                            if during is not None
                             else None
                         )
                         replies = await asyncio.gather(
@@ -822,7 +824,7 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
                             await reload
                         return replies
 
-                    replies = loop.run_until_complete(together(step["queries"]))
+                    replies = loop.run_until_complete(together(step["queries"], step.get("reload")))
                     delay[0] = 0.0
                     out["replies"] = [
                         r.hex() if isinstance(r, (bytes, bytearray)) else None for r in replies
@@ -889,7 +891,6 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
         ),
         **tail,
     }
-
 
 
 SQUID_FAKE = ROOT / "relay/tests/fixtures/squid/fake-squid"
@@ -1266,6 +1267,495 @@ def squid_case(case: dict[str, Any]) -> dict[str, Any]:
                 os.environ[k] = v
     return json.loads(text)  # type: ignore[no-any-return]
 
+
+class _Answers:
+    """The case's scripted answers of the parts: `name -> [answer, ...]`, one per call, then True."""
+
+    def __init__(self, table: dict[str, list[Any]]) -> None:
+        self.table = {k: list(v) for k, v in table.items()}
+
+    def next(self, name: str) -> Any:
+        queue = self.table.get(name)
+        return queue.pop(0) if queue else True
+
+
+def orchestrator_case(case: dict[str, Any]) -> dict[str, Any]:
+    """A config, the system's answers and a script of steps, run by the real orchestrator
+    (src/orchestrator.py: `__init__`, `start()`, `reload_config()`, the config file handler,
+    `_warn_if_relay_not_listening`, `cleanup()`), with its parts replaced by recording fakes:
+
+    - `FirewallManager` and `StaticIPManager`: record each call, answer from the case, keep the
+      tracked domains and their addresses (the withdrawal asks the real question of them)
+    - `DNSServer`: the real class, built by `__init__` (its lists, filter and question are real);
+      `start` records and serves until the case stops it, `stop` and `_resolve_domain` record (the
+      lookup answers from the case), `set_address_filter` records what a reload hands it
+    - `ProxyManager`: records `generate_config` (with the destinations it holds), `reload_config`,
+      `start`, `stop`. The orchestrator's own proxy methods — the credential, the hold, the egress
+      line, the two watchers — are Squid's management in Rust and have their own comparison
+      (`squid`): here they record that they were called
+    - `HostEnforcement`: records `apply` (answered from the case) and that it is watched
+    - `subprocess.run` (Docker detection, the route, `ip`, `ss`), `time.sleep`,
+      `socket.gethostbyname`: from the case's tables; `watchdog`'s observer: records its start
+
+    Compared per step: what it returned, the parts' calls in order, the orchestrator's log lines,
+    and the watchers running. A seeding step's calls and lines are compared as sets (its names run
+    concurrently).
+    """
+    import functools
+    import socket as socket_module
+    import subprocess as subprocess_module
+    import tempfile
+
+    from watchdog.events import FileModifiedEvent
+
+    import src.constants as constants
+
+    o = orchestrator
+    Orch = o.SecurityGatewayOrchestrator  # noqa: N806
+    calls: list[list[Any]] = []
+    events: list[list[Any]] = []
+    answers = _Answers(case.get("answers", {}))
+    system: dict[str, Any] = case.get("system", {})
+    flags: dict[str, Any] = {"observer": False, "host_watch": False}
+
+    def fields(kw: dict[str, Any]) -> dict[str, str]:
+        return {k: str(v) for k, v in kw.items()}
+
+    def info(msg: str, **kw: Any) -> None:
+        events.append(["info", msg, fields(kw)])
+
+    def warning(_c: Any, msg: str, **kw: Any) -> None:
+        events.append(["warning", msg, fields(kw)])
+
+    def error(_c: Any, msg: str, **kw: Any) -> None:
+        events.append(["error", msg, fields(kw)])
+
+    def answer(name: str, exc: BaseException) -> Any:
+        a = answers.next(name)
+        if a == "raise":
+            raise exc
+        return a
+
+    class Firewall:
+        def __init__(self, **kw: Any) -> None:
+            calls.append(
+                [
+                    "firewall.new",
+                    kw["wan_interface"],
+                    kw["lan_interface"],
+                    kw["relay_ports"],
+                    kw["allowed_ports"],
+                ]
+            )
+            self.tracked: dict[str, list[str]] = {}
+
+        def initialize_firewall(self) -> Any:
+            calls.append(["firewall.initialize"])
+            return answers.next("firewall.initialize")
+
+        def setup_static_ip_rules(self, **_kw: Any) -> Any:
+            calls.append(["firewall.static_rules"])
+            return answers.next("firewall.static_rules")
+
+        def enable_block_logging(self) -> Any:
+            calls.append(["firewall.block_logging"])
+            return answers.next("firewall.block_logging")
+
+        def setup_domain(self, domain: str, ips: list[str]) -> Any:
+            calls.append(["firewall.setup_domain", domain, list(ips)])
+            ok = answers.next("firewall.setup_domain")
+            if ok:
+                self.tracked[domain] = [ip for ip in ips if ":" not in ip]
+            return ok
+
+        def tracked_domains(self) -> list[str]:
+            return list(self.tracked)
+
+        def admitted_addresses(self, domain: str) -> list[str]:
+            return list(self.tracked.get(domain, []))
+
+        def remove_domain(self, domain: str) -> Any:
+            calls.append(["firewall.remove", domain])
+            ok = answers.next("firewall.remove")
+            if ok:
+                self.tracked.pop(domain, None)
+            return ok
+
+        def cleanup(self) -> None:
+            calls.append(["firewall.cleanup"])
+
+    class StaticIPs:
+        allow_ipset_name = "allow_static_ips"
+        block_ipset_name = "block_static_ips"
+
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def setup_static_ips(self, allow_ips: list[str], block_ips: list[str]) -> Any:
+            calls.append(["static.setup", list(allow_ips), list(block_ips)])
+            return answer("static.setup", TypeError("unsupported operand type(s)"))
+
+        def cleanup(self) -> None:
+            calls.append(["static.cleanup"])
+
+    class Proxy:
+        def __init__(self, **kw: Any) -> None:
+            calls.append(["squid.new"])
+            self.hold_for_store = kw.get("hold_for_store", False)
+            self.denied_destinations = list(kw["denied_destinations"])
+            self.allowed_destinations = list(kw["allowed_destinations"])
+            self.upstream_proxy_username = kw.get("upstream_proxy_username")
+            self.upstream_proxy_password = kw.get("upstream_proxy_password")
+
+        def generate_config(self, allow: list[str], denied: list[str]) -> Any:
+            calls.append(
+                [
+                    "squid.generate",
+                    list(allow),
+                    list(denied),
+                    list(self.denied_destinations),
+                    list(self.allowed_destinations),
+                ]
+            )
+            return answers.next("squid.generate")
+
+        def reload_config(self) -> Any:
+            calls.append(["squid.reload"])
+            return answer("squid.reload", PermissionError(13, "Permission denied"))
+
+        def start(self) -> Any:
+            calls.append(["squid.start"])
+            return answer("squid.start", PermissionError(13, "Permission denied"))
+
+        def stop(self) -> Any:
+            calls.append(["squid.stop"])
+            return answer("squid.stop", PermissionError(13, "Permission denied"))
+
+    class Host:
+        def __init__(self, project: str, network: str) -> None:
+            calls.append(["host.new", project, network])
+
+        def apply(self) -> Any:
+            calls.append(["host.apply"])
+            return answer("host.apply", RuntimeError("cannot apply"))
+
+        async def watch(self) -> None:
+            flags["host_watch"] = True
+            try:
+                await asyncio.Event().wait()
+            finally:
+                flags["host_watch"] = False
+
+    class Observer:
+        def schedule(self, handler: Any, *_a: Any, **_k: Any) -> None:
+            flags["handler"] = handler
+
+        def start(self) -> None:
+            flags["observer"] = True
+
+        def stop(self) -> None:
+            flags["observer"] = False
+
+        def is_alive(self) -> bool:
+            return False
+
+        def join(self) -> None:
+            pass
+
+    def run(cmd: list[str], **kw: Any) -> Any:
+        calls.append(["system", *cmd])
+        spec = system.get(" ".join(cmd), {"returncode": 0, "stdout": ""})
+        if spec.get("missing"):
+            raise FileNotFoundError(2, "No such file or directory", cmd[0])
+        if spec.get("timeout"):
+            raise subprocess_module.TimeoutExpired(cmd, kw.get("timeout"))
+        rc = spec.get("returncode", 0)
+        out = spec.get("stdout", "")
+        err = spec.get("stderr", "")
+        if kw.get("check") and rc != 0:
+            raise subprocess_module.CalledProcessError(rc, cmd, out, err)
+        return types.SimpleNamespace(returncode=rc, stdout=out, stderr=err)
+
+    def gethostbyname(host: str) -> str:
+        found = case.get("hostbyname", {}).get(host)
+        if found is None:
+            raise socket_module.gaierror(-2, "Name or service not known")
+        return str(found)
+
+    saved = {
+        (o, "log_system_event"): o.log_system_event,
+        (o, "log_warning"): o.log_warning,
+        (o, "log_error"): o.log_error,
+        (o, "setup_logging"): o.setup_logging,
+        (o, "FirewallManager"): o.FirewallManager,
+        (o, "StaticIPManager"): o.StaticIPManager,
+        (o, "DNSServer"): o.DNSServer,
+        (o, "ProxyManager"): o.ProxyManager,
+        (o, "HostEnforcement"): o.HostEnforcement,
+        (o, "Observer"): o.Observer,
+        (o, "subprocess"): o.subprocess,
+        (o, "time"): o.time,
+        (o, "socket"): o.socket,
+        (constants, "RELOAD_STATE_PATH"): constants.RELOAD_STATE_PATH,
+    }
+    env_keys = ("PROJECT_NAME", "INTERNAL_NETWORK_NAME", "INTERNET_NETWORK_NAME")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    steps: list[dict[str, Any]] = []
+    loop = asyncio.new_event_loop()
+    try:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            config_path = tmp / "config.yml"
+            config_path.write_text(case["config"], encoding="utf-8")
+            constants.RELOAD_STATE_PATH = str(tmp / "reload-window.json")  # type: ignore[misc]
+            for k in env_keys:
+                os.environ.pop(k, None)
+            os.environ.update(case.get("env", {}))
+            o.log_system_event = info  # type: ignore[assignment]
+            o.log_warning = warning  # type: ignore[assignment]
+            o.log_error = error  # type: ignore[assignment]
+            o.setup_logging = lambda: None  # type: ignore[assignment]
+            o.FirewallManager = Firewall  # type: ignore[assignment,misc]
+            o.StaticIPManager = StaticIPs  # type: ignore[assignment,misc]
+            o.ProxyManager = Proxy  # type: ignore[assignment,misc]
+            o.HostEnforcement = Host  # type: ignore[assignment,misc]
+            o.Observer = Observer  # type: ignore[assignment,misc]
+            o.subprocess = types.SimpleNamespace(  # type: ignore[assignment]
+                run=run,
+                CalledProcessError=subprocess_module.CalledProcessError,
+                TimeoutExpired=subprocess_module.TimeoutExpired,
+                SubprocessError=subprocess_module.SubprocessError,
+            )
+            o.time = types.SimpleNamespace(  # type: ignore[assignment]
+                sleep=lambda _s: None, time=time.time, monotonic=time.monotonic
+            )
+            o.socket = types.SimpleNamespace(  # type: ignore[assignment]
+                gethostbyname=gethostbyname, SOCK_STREAM=socket_module.SOCK_STREAM
+            )
+            resolve_table: dict[str, Any] = case.get("resolve", {})
+            dns_state: dict[str, Any] = {}
+
+            def make_dns(**kw: Any) -> Any:
+                calls.append(["dns.new", list(kw["lan_subnets"])])
+                server = dns_server.DNSServer(**kw)
+                lan = list(kw["lan_subnets"])
+                real_filter = server.set_address_filter
+
+                def set_address_filter(deny: list[str], allow: list[str]) -> bool:
+                    calls.append(
+                        [
+                            "dns.reload",
+                            {
+                                "allow": list(server.allowed_domains),
+                                "block": sorted(server.blocked_domains),
+                                "ignore": list(server.ignored_domains),
+                                "deny_cidrs": list(deny),
+                                "allow_cidrs": list(allow),
+                            },
+                        ]
+                    )
+                    return real_filter(deny, allow)
+
+                async def start() -> None:
+                    calls.append(["dns.start"])
+                    if answers.next("dns.start") == "raise":
+                        raise OSError(98, "Address already in use")
+                    dns_state["marks"] = (len(calls), len(events))
+                    dns_state["started"].set()
+                    await dns_state["stop"]
+
+                async def stop() -> None:
+                    calls.append(["dns.stop"])
+
+                async def resolve(domain: str, _query_type: str = "A", **_kw: Any) -> Any:
+                    calls.append(["dns.resolve", domain])
+                    found = resolve_table.get(domain)
+                    if found == "hang":
+                        await asyncio.Event().wait()
+                    if not found:
+                        return None
+                    return (list(found), 300)
+
+                server.set_address_filter = set_address_filter  # type: ignore[method-assign]
+                server.start = start  # type: ignore[method-assign]
+                server.stop = stop  # type: ignore[method-assign]
+                server._resolve_domain = resolve  # type: ignore[method-assign]
+                del lan
+                return server
+
+            o.DNSServer = make_dns  # type: ignore[assignment,misc]
+
+            orch: Any = None
+            run_task: asyncio.Task[Any] | None = None
+            dirty = [False]
+            exit_code: list[int | None] = [None]
+
+            def fatal(e: BaseException) -> None:
+                # main.py's line for what start() let out
+                events.append(["error", f"Fatal error: {e}", {}])
+
+            def patch_proxy_part(x: Any) -> None:
+                # the orchestrator's proxy methods: Squid's management in Rust
+                x._upstream_proxy_credential = lambda: (None, None, False)
+                x._store_holds_the_credential = lambda: False
+                x._log_egress_mode = lambda: calls.append(["squid.egress_mode"])
+
+                async def credential_watch() -> None:
+                    await asyncio.Event().wait()
+
+                async def name_watch(host: str) -> None:
+                    flags["upstream_name"] = host
+                    await asyncio.Event().wait()
+
+                relay_check = x._warn_if_relay_not_listening
+
+                async def relay_watch(port: int) -> None:
+                    flags["relay_port"] = port
+                    await asyncio.Event().wait()
+
+                x._watch_proxy_credential = credential_watch
+                x._watch_upstream_proxy_dns = name_watch
+                x._warn_if_relay_not_listening = relay_watch
+                flags["relay_check"] = relay_check
+                x._seed_allow_list = functools.partial(
+                    x._seed_allow_list, timeout=case.get("seed_timeout", 15.0)
+                )
+
+            # `__init__` calls _upstream_proxy_credential / _store_holds_the_credential
+            saved_cls = {
+                n: Orch.__dict__[n]
+                for n in ("_upstream_proxy_credential", "_store_holds_the_credential")
+            }
+            Orch._upstream_proxy_credential = lambda _self: (None, None, False)  # type: ignore[method-assign,assignment]
+            Orch._store_holds_the_credential = lambda _self: False  # type: ignore[method-assign,assignment]
+
+            def watchers() -> list[str]:
+                out = []
+                live = lambda t: t is not None and not t.done()  # noqa: E731
+                if live(orch._proxy_credential_task):
+                    out.append("credential")
+                if live(orch._upstream_dns_task):
+                    out.append(f"upstream_name:{flags.get('upstream_name')}")
+                if live(orch._relay_check_task):
+                    out.append(f"relay_check:{flags.get('relay_port')}")
+                if flags["host_watch"]:
+                    out.append("host_watch")
+                if flags["observer"]:
+                    out.append("config_watch")
+                return out
+
+            cursor = (0, 0)
+            try:
+                for step in case["steps"]:
+                    op = step["op"]
+                    out: dict[str, Any] = {"op": op}
+                    returned: Any = None
+                    if op == "build":
+                        try:
+                            orch = Orch(config_path=config_path)
+                            patch_proxy_part(orch)
+                            returned = True
+                        except Exception as e:  # noqa: BLE001
+                            fatal(e)
+                            returned = False
+                    elif op == "run":
+                        dns_state["started"] = asyncio.Event()
+                        dns_state["stop"] = loop.create_future()
+
+                        async def until_up(task: asyncio.Task[Any]) -> None:
+                            waiter = asyncio.ensure_future(dns_state["started"].wait())
+                            await asyncio.wait([waiter, task], return_when=asyncio.FIRST_COMPLETED)
+                            waiter.cancel()
+
+                        async def started_up(x: Any) -> tuple[str, Any]:
+                            # SystemExit out of a task stops the loop; catch it in the task
+                            try:
+                                await x.start()
+                            except SystemExit as e:
+                                return ("exit", int(e.code or 0))
+                            except Exception as e:  # noqa: BLE001
+                                return ("error", e)
+                            return ("exit", 0)
+
+                        run_task = loop.create_task(started_up(orch))
+                        loop.run_until_complete(until_up(run_task))
+                        if run_task.done():
+                            kind, value = run_task.result()
+                            if kind == "error":
+                                fatal(value)
+                                value = 1
+                            exit_code[0] = value
+                            out["exit"] = exit_code[0]
+                        else:
+                            out["marks"] = True
+                    elif op == "seeded":
+                        if orch._seed_task is not None:
+                            loop.run_until_complete(asyncio.wait([orch._seed_task]))
+                    elif op == "save":
+                        config_path.write_text(step["config"], encoding="utf-8")
+                        dirty[0] = True
+                    elif op == "watch":
+                        if dirty[0]:
+                            dirty[0] = False
+                            handler = flags["handler"]
+                            handler._last_reload_time = 0.0
+                            event = FileModifiedEvent(str(config_path))
+
+                            loop.run_until_complete(
+                                loop.run_in_executor(None, handler.on_modified, event)
+                            )
+                    elif op == "reload":
+                        returned = loop.run_until_complete(orch.reload_config())
+                    elif op == "window":
+                        (tmp / "reload-window.json").write_text(step["state"])
+                    elif op == "admit":
+                        orch.firewall.setup_domain(step["domain"], step["ips"])
+                    elif op == "relay_check":
+                        returned = loop.run_until_complete(
+                            flags["relay_check"](step["port"], delay=0)
+                        )
+                    elif op == "stop":
+                        assert run_task is not None
+                        dns_state["stop"].set_result(None)
+                        kind, value = loop.run_until_complete(run_task)
+                        if kind == "error":
+                            fatal(value)
+                            value = 1
+                        exit_code[0] = value
+                        out["exit"] = exit_code[0]
+                    else:
+                        raise SystemExit(f"{case['name']}: unknown step {op}")
+                    if returned is not None:
+                        out["returned"] = returned
+                    end = (len(calls), len(events))
+                    if op == "run" and "marks" in out:
+                        end = dns_state["marks"]
+                        del out["marks"]
+                    # what the seeding did after DNS opened belongs to the next step
+                    out["calls"] = calls[cursor[0] : end[0]]
+                    out["events"] = events[cursor[1] : end[1]]
+                    cursor = end
+                    if orch is not None and exit_code[0] is None and op != "stop":
+                        out["watchers"] = watchers()
+                    steps.append(out)
+            finally:
+                for n, v in saved_cls.items():
+                    setattr(Orch, n, v)
+                for task in asyncio.all_tasks(loop):
+                    task.cancel()
+                loop.run_until_complete(asyncio.sleep(0))
+    finally:
+        loop.close()
+        for (owner, name), value in saved.items():
+            setattr(owner, name, value)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return {"id": case["id"], "steps": steps}
+
+
 # One entry per kind of comparison. Later steps add theirs here ("squid"),
 # each answering in the shape its relay/tests/equivalence/<kind>.rs builds.
 #
@@ -1280,6 +1770,7 @@ KINDS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "firewall": firewall_case,
     "dns": dns_case,
     "squid": squid_case,
+    "orchestrator": orchestrator_case,
 }
 
 

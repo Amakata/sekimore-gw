@@ -1,0 +1,2909 @@
+{
+ "comment": "The orchestrator's comparison (relay/tests/equivalence/orchestrator.rs). Addresses are RFC 5737 / RFC 1918; names example.*. Edit freely.",
+ "cases": [
+  {
+   "name": "start-static-detection",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "resolve": {
+    "example.com": [
+     "192.0.2.20"
+    ],
+    "api.example.net": [
+     "192.0.2.21",
+     "2001:db8::21"
+    ]
+   }
+  },
+  {
+   "name": "start-static-two-lans-two-wans",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n4: eth2@if23: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.1.2/16 brd 10.100.255.255 scope global eth2\n5: eth3@if24: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 203.0.113.2/24 brd 203.0.113.255 scope global eth3\n"
+    }
+   }
+  },
+  {
+   "name": "start-static-detection-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "missing": true
+    }
+   }
+  },
+  {
+   "name": "start-static-detection-times-out",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n  lan_subnets: ['10.20.0.0/24']\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "timeout": true
+    }
+   }
+  },
+  {
+   "name": "start-static-detection-no-lan",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n  lan_subnets: ['10.30.0.0/16']\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-static-detection-a-subnet-with-host-bits",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n  lan_subnets: ['10.100.0.1/16']\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_internal-net\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 16}, \"demo_internet\": {\"IPAddress\": \"198.51.100.2\", \"IPPrefixLen\": 24}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "resolve": {
+    "example.com": [
+     "192.0.2.20"
+    ],
+    "api.example.net": [
+     "192.0.2.21",
+     "2001:db8::21"
+    ]
+   }
+  },
+  {
+   "name": "start-docker-api-custom-networks",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo",
+    "INTERNAL_NETWORK_NAME": "lan",
+    "INTERNET_NETWORK_NAME": "wan"
+   },
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_lan\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 24}, \"demo_wan\": {\"IPAddress\": \"198.51.100.2\"}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api-hostname-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "system": {
+    "hostname": {
+     "returncode": 1,
+     "stderr": "no"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_internal-net\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 16}, \"demo_internet\": {\"IPAddress\": \"198.51.100.2\", \"IPPrefixLen\": 24}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api-inspect-missing",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "missing": true
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api-inspect-not-json",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "not json"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api-inspect-empty",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api-no-internet-ip",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_internal-net\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 16}, \"demo_internet\": {\"IPAddress\": \"\"}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api-interfaces-not-found",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_internal-net\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 16}, \"demo_internet\": {\"IPAddress\": \"198.51.100.2\", \"IPPrefixLen\": 24}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": ""
+    },
+    "ip addr show eth1": {
+     "stdout": ""
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-docker-api-route-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_internal-net\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 16}, \"demo_internet\": {\"IPAddress\": \"198.51.100.2\", \"IPPrefixLen\": 24}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ip route add default via 198.51.100.1 dev eth1": {
+     "returncode": 2,
+     "stderr": "RTNETLINK answers: File exists\n"
+    }
+   }
+  },
+  {
+   "name": "start-with-the-relay",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "relay_check",
+     "port": 22
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ss -tln": {
+     "stdout": "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n"
+    }
+   },
+   "resolve": {
+    "example.com": [
+     "192.0.2.20"
+    ],
+    "api.example.net": [
+     "192.0.2.21",
+     "2001:db8::21"
+    ]
+   }
+  },
+  {
+   "name": "start-with-the-relay-not-listening",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "relay_check",
+     "port": 22
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ss -tln": {
+     "stdout": "LISTEN 0 128 0.0.0.0:8080 0.0.0.0:*\n"
+    }
+   }
+  },
+  {
+   "name": "start-with-the-relay-no-ss",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "relay_check",
+     "port": 22
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    },
+    "ss -tln": {
+     "missing": true
+    }
+   }
+  },
+  {
+   "name": "start-proxy-upstream-and-relay",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   },
+   "resolve": {
+    "example.com": [
+     "192.0.2.20"
+    ],
+    "api.example.net": [
+     "192.0.2.21",
+     "2001:db8::21"
+    ]
+   }
+  },
+  {
+   "name": "start-proxy-upstream-inside-our-subnet",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "10.100.0.9"
+   }
+  },
+  {
+   "name": "start-proxy-upstream-name-does-not-resolve",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-direct-egress-deny",
+   "config": "allow_domains:\n  - example.com\nproxy:\n  enabled: true\n  upstream_proxy: 192.0.2.50:3128\n  direct_egress: deny\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "resolve": {
+    "example.com": [
+     "192.0.2.20"
+    ],
+    "api.example.net": [
+     "192.0.2.21",
+     "2001:db8::21"
+    ]
+   }
+  },
+  {
+   "name": "start-host-enforcement-without-project",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "start-host-enforcement-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_internal-net\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 16}, \"demo_internet\": {\"IPAddress\": \"198.51.100.2\", \"IPPrefixLen\": 24}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "answers": {
+    "host.apply": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "start-host-enforcement-raises",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    }
+   ],
+   "system": {
+    "hostname": {
+     "stdout": "c0ffee\n"
+    },
+    "docker inspect c0ffee": {
+     "stdout": "[{\"NetworkSettings\": {\"Networks\": {\"demo_internal-net\": {\"IPAddress\": \"10.100.0.2\", \"IPPrefixLen\": 16}, \"demo_internet\": {\"IPAddress\": \"198.51.100.2\", \"IPPrefixLen\": 24}}}}]"
+    },
+    "ip addr show eth0": {
+     "stdout": "2: ethX: <UP>\n    inet 10.100.0.2/16 scope global ethX\n"
+    },
+    "ip addr show eth1": {
+     "stdout": "2: ethX: <UP>\n    inet 198.51.100.2/24 scope global ethX\n"
+    },
+    "ip addr show eth2": {
+     "returncode": 1,
+     "stderr": "Device \"eth2\" does not exist."
+    },
+    "ip addr show eth3": {
+     "returncode": 1,
+     "stderr": "Device \"eth3\" does not exist."
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "env": {
+    "PROJECT_NAME": "demo"
+   },
+   "answers": {
+    "host.apply": [
+     "raise"
+    ]
+   }
+  },
+  {
+   "name": "start-default-deny-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "firewall.initialize": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "start-static-sets-fail",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "static.setup": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "start-static-sets-raise",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "static.setup": [
+     "raise"
+    ]
+   }
+  },
+  {
+   "name": "start-static-rules-fail",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "firewall.static_rules": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "start-block-logging-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "firewall.block_logging": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "start-squid-config-fails",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "squid.generate": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "start-squid-does-not-start",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "squid.start": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "start-squid-cannot-run",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "squid.start": [
+     "raise"
+    ]
+   }
+  },
+  {
+   "name": "start-dns-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "dns.start": [
+     "raise"
+    ]
+   }
+  },
+  {
+   "name": "stop-squid-cannot-be-stopped",
+   "config": "allow_domains:\n  - example.com\n  - github.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: demo\n    repos: []\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "answers": {
+    "squid.stop": [
+     "raise"
+    ]
+   }
+  },
+  {
+   "name": "build-refused-config",
+   "config": "allow_domains: example.com\n",
+   "steps": [
+    {
+     "op": "build"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "stop-with-admitted-domains",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30"
+     ]
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "seeding-asks-the-dns-question",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\n  - blocked.example.net\n  - ignored.example.net\n  - denied.example.net\n  - fails.example.net\n  - hangs.example.net\n  - v6only.example.net\n  - bad.example.net\n  - rejected.example.net\n  - private.example.net\nblock_domains: [blocked.example.net]\nignore_domains: [ignored.example.net]\ndomain_handlers:\n  github.com: {handler: github}\n  denied.example.net: {handler: deny}\nrelay:\n  project: {name: demo, repos: []}\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "resolve": {
+    "example.com": [
+     "192.0.2.20"
+    ],
+    "github.com": [
+     "192.0.2.40"
+    ],
+    "hangs.example.net": "hang",
+    "v6only.example.net": [
+     "2001:db8::1"
+    ],
+    "bad.example.net": [
+     "not-an-address",
+     "192.0.2.41"
+    ],
+    "rejected.example.net": [
+     "192.0.2.42"
+    ],
+    "private.example.net": [
+     "10.0.0.7",
+     "192.0.2.43"
+    ]
+   },
+   "seed_timeout": 0.3,
+   "answers": {
+    "firewall.setup_domain": [
+     true,
+     true,
+     true,
+     true
+    ]
+   }
+  },
+  {
+   "name": "seeding-a-failed-admission",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "resolve": {
+    "example.com": [
+     "192.0.2.20"
+    ],
+    "api.example.net": [
+     "192.0.2.21",
+     "2001:db8::21"
+    ]
+   },
+   "answers": {
+    "firewall.setup_domain": [
+     false,
+     false
+    ]
+   }
+  },
+  {
+   "name": "reload-unchanged",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-adds-and-drops-allow-entries",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - www.example.org\n  - new.example.net\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-blocks-an-admitted-name",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org, api.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-ignores-an-admitted-name",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org, .example.com]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-static-addresses",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10, 198.51.100.0/24]\nblock_ips: []\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-denies-a-range",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\nresolve_deny_cidrs: [192.0.2.30/32]\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-adds-an-exception",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\nresolve_allow_cidrs: [10.0.0.0/24]\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-switches-to-direct-egress-deny",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\n  direct_egress: deny\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-needs-a-restart",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - added.example.net\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 200\nnetwork:\n  host_enforcement: true\n  allowed_ports: [443]\n  lan_subnets: ['10.20.0.0/16']\ndatabase_path: /tmp/elsewhere.db\nreload: 30m\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-changes-a-handler",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: deny}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-changes-the-project",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: [{name: example/one}]}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-invalid-file",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains: [example.com\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-refused-file",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [not-an-address]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   }
+  },
+  {
+   "name": "reload-squid-config-fails",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   },
+   "answers": {
+    "squid.generate": [
+     true,
+     false
+    ]
+   }
+  },
+  {
+   "name": "reload-static-sets-fail-midway",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   },
+   "answers": {
+    "static.setup": [
+     true,
+     false
+    ]
+   }
+  },
+  {
+   "name": "reload-static-sets-raise",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   },
+   "answers": {
+    "static.setup": [
+     true,
+     "raise"
+    ]
+   }
+  },
+  {
+   "name": "reload-squid-does-not-reload",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   },
+   "answers": {
+    "squid.reload": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "reload-squid-cannot-reload",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   },
+   "answers": {
+    "squid.reload": [
+     "raise"
+    ]
+   }
+  },
+  {
+   "name": "reload-a-failed-removal-is-retried",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.20"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30",
+      "10.0.0.5"
+     ]
+    },
+    {
+     "op": "admit",
+     "domain": "api.example.org",
+     "ips": [
+      "192.0.2.31"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - github.com\nblock_domains: [bad.example.org]\nignore_domains: [noise.example.org]\nallow_ips: [192.0.2.10]\nblock_ips: [203.0.113.200]\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project: {name: demo, repos: []}\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  cache_size_mb: 100\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   },
+   "hostbyname": {
+    "proxy.example.net": "192.0.2.50"
+   },
+   "answers": {
+    "firewall.remove": [
+     false
+    ]
+   }
+  },
+  {
+   "name": "reload-without-a-proxy",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "admit",
+     "domain": "www.example.org",
+     "ips": [
+      "192.0.2.30"
+     ]
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "reload"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-auto-applies-a-save",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n1.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-manual-does-not-apply",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-a-window-open-applies",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: 30m\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: 30m\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-frozen-does-not-apply",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "window",
+     "state": "{\"frozen\": true}"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-follow-opens-manual",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "window",
+     "state": "{\"until\": 4102444800.0}"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-an-expired-follow-keeps-it-shut",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "window",
+     "state": "{\"until\": 1000.0}"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-an-unreadable-window-state",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "window",
+     "state": "not json"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-a-window-state-not-an-object",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "window",
+     "state": "[1]"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-a-window-state-without-until",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "window",
+     "state": "{\"x\": 1}"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - n0.example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\nreload: manual\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-a-failed-reload-is-reported",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains: [x\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-without-a-save-does-nothing",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  },
+  {
+   "name": "watch-frozen-after-start",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n",
+   "steps": [
+    {
+     "op": "build"
+    },
+    {
+     "op": "run"
+    },
+    {
+     "op": "seeded"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.net\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "window",
+     "state": "{\"frozen\": true}"
+    },
+    {
+     "op": "save",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - api.example.net\nallow_ips:\n  - 192.0.2.10\nblock_ips:\n  - 203.0.113.200\nnetwork:\n  host_enforcement: false\n"
+    },
+    {
+     "op": "watch"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "system": {
+    "ip -4 addr show": {
+     "stdout": "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0@if21: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\n       valid_lft forever preferred_lft forever\n3: eth1@if22: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP group default\n    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\n       valid_lft forever preferred_lft forever\n"
+    },
+    "ip -o -4 addr show": {
+     "stdout": "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n2: eth0    inet 10.100.0.2/16 brd 10.100.255.255 scope global eth0\\       valid_lft forever preferred_lft forever\n3: eth1    inet 198.51.100.2/24 brd 198.51.100.255 scope global eth1\\       valid_lft forever preferred_lft forever\n"
+    }
+   }
+  }
+ ]
+}
