@@ -82,6 +82,12 @@ are in [base/CHANGELOG.md](base/CHANGELOG.md).
 - `GET /relays` lists each relay and its commands. `sgw-agent setup` saves it and adds the sidecars' guides to the skill file; `sgw-agent <sidecar> <words>` runs a command sidecar's commands (#368)
 - `docs/sidecar-protocol.md` describes the command sidecar protocol; `examples/sidecar-template` is a working sidecar in standard-library Python (#369)
 
+## 0.2.82 (2026-11-29)
+
+### Enhancement
+
+- the gateway image no longer holds `uv`, `pip`, `dig` or `nslookup` (uv runs only during the build; no `bind9-dnsutils`): about 122 MB -> 101 MB compressed on arm64. In `sgw shell`, `getent hosts` answers what `dig` did (#543)
+
 ## 0.2.81 (2026-11-29)
 
 ### Security

@@ -81,6 +81,12 @@ base イメージは 0.2.45 まで独立したリポジトリで、版番号も�
 - `GET /relays` が各 relay とそのコマンドを返す。`sgw-agent setup` がそれを保存し、サイドカーのガイドをスキルファイルに足す。`sgw-agent <sidecar> <words>` でコマンドサイドカーのコマンドを実行する (#368)
 - `docs/sidecar-protocol.md` にコマンドサイドカーのプロトコルを書いた。`examples/sidecar-template` は標準ライブラリだけの Python で動くサイドカー (#369)
 
+## 0.2.82（2026-11-29）
+
+### Enhancement
+
+- gateway イメージは `uv`、`pip`、`dig`、`nslookup` を持たない。uv はイメージのビルド中だけ使い、`bind9-dnsutils` は入れない。arm64 の圧縮サイズは約 122MB -> 101MB。`sgw shell` では `dig` の代わりに `getent hosts` が同じことを答える (#543)
+
 ## 0.2.81（2026-11-29）
 
 ### Security
