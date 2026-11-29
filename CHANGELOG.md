@@ -12,6 +12,24 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0-alpha.6 (2026-11-29)
+
+### Security
+
+- Merged 0.2.81: a reload applies `resolve_deny_cidrs`, `resolve_allow_cidrs` and `proxy.direct_egress`; it kept the old ones until a restart, the first two without saying so. Update (#534)
+- Merged 0.2.81: a reload withdraws domains admitted with an address that is denied now and empties the DNS cache when the ranges change; a key it cannot apply is logged by name and keeps its old value everywhere (#534)
+- Correction to 0.3.0-alpha.5: it said a reload withdraws every admission after a switch to `direct_egress: deny`. It did not: the reload never passed the switch on to DNS, so nothing was withdrawn until this release (#534)
+- Merged 0.2.81: the upstream proxy credential's hold stays on with `{key}` references and a locked or unavailable store; an unusable stored credential holds from start, not from the first check about 5 seconds later (#536)
+- Merged 0.2.81: the upstream proxy user name and password are written into Squid's configuration escaped, and Squid's error output is masked before it is logged, as it quotes the password (#536)
+
+### Enhancement
+
+- Merged 0.2.80: the gateway image installs `docker-cli` instead of `docker.io`, without Recommends: 646 MB -> 308 MB installed. `git`, the Docker engine, Debian's `python3` and `less` are gone from `sgw shell` (#528)
+- Merged 0.2.82: the gateway image no longer holds `uv`, `pip`, `dig` or `nslookup`; in `sgw shell`, `getent hosts` answers what `dig` did (#545)
+- The firewall, the static addresses and the host-side rules are written in Rust beside the Python and held to it by the equivalence harness; not wired into the running gateway yet, so nothing changes in a running gateway (#522)
+- The DNS server is written in Rust beside the Python and held to it by the equivalence harness; not wired into the running gateway yet, so nothing changes in a running gateway (#529)
+- Squid's management is written in Rust beside the Python and held to it by the equivalence harness; not wired into the running gateway yet, so nothing changes in a running gateway (#539)
+
 ## 0.3.0-alpha.5 (2026-11-28)
 
 ### Security

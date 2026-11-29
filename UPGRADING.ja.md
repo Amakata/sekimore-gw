@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.5 -->
+<!-- reviewed-up-to: 0.3.0-alpha.6 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -48,6 +48,7 @@
 | 0.3.0-alpha.2 | 下の 0.3.0-alpha.3。**コマンドサイドカーを使う、または Actions のストレージがプライベートアドレスにある GitHub Enterprise Server を使う場合だけ** |
 | 0.3.0-alpha.3 | 下の 0.3.0-alpha.4。**Web UI の `/docs` や `/openapi.json` を使う、または Web UI のアクセスログに頼る場合だけ** |
 | 0.3.0-alpha.4 | 下の 0.3.0-alpha.5。**dev コンテナを Debian 13 にしたい場合、または `python -m src.maint` の `--help` や拒否の文言を読むスクリプトがある場合だけ** |
+| 0.3.0-alpha.5 | 下の 0.3.0-alpha.6。**`sgw shell` で `git`、`uv`、`pip`、`dig`、`nslookup` を手で実行していた場合、または reload が `proxy.direct_egress` と `proxy.no_proxy` を反映しない前提で運用していた場合だけ** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1035,3 +1036,21 @@ Dockerfile で何も入れていないプロジェクトは、することはあ
   同じですが、`--help` と拒否の文言は argparse のものではなくなります。`sgw` は gateway が持っていれば
   Rust の入口を使い、古い gateway には従来の入口を使います。プロジェクトで変えるものはありません。
   `maint` の `--help` や拒否の文言を解析するスクリプトだけ確認してください。
+
+## 0.3.0-alpha.6 gateway イメージが小さくなり、reload が反映するものが増える（プレリリース）
+
+**`config.yml`、compose ファイル、Dockerfile で変えるものはありません。**
+
+- **gateway イメージの道具が減る。** `git`、Docker エンジン（`docker` クライアントは残る）、Debian の
+  `python3`、`less`、`uv`、`pip`、`dig`、`nslookup` がなくなります。`sgw shell` で手で実行していた人だけに
+  関わります。`dig` が答えたことは `getent hosts <名前>` が答えます。gateway 自身はこれらを使いません。
+- **reload が反映するものが増え、反映できないものは名前を出す。** `proxy.direct_egress`、`proxy.no_proxy`、
+  `resolve_deny_cidrs`、`resolve_allow_cidrs` を反映します（いま拒否されるアドレスで許可した名前は取り下げます）。
+  再起動が要るキーは gateway のログに名前が出て、古い値がすべての箇所で保たれます。これまでは、反映された
+  ように見えて反映されていませんでした。reload のあとも古い値が残ることを当てにしていたなら、再起動してください。
+- **プロジェクトを新しい版に移すには `sgw recreate` と Rebuild Container の両方が要る。** Rebuild Container
+  だけでは古い gateway が動き続けます（見えるようにする件は Issue #521）。
+- **0.3.0-alpha.5（と 0.2.79）の訂正:** その changelog は「`direct_egress: deny` への切り替え後、reload が
+  すべての許可を取り下げる」と書きましたが、この版まで取り下げられていませんでした。
+- **組み込み前:** この版ではファイアウォール、DNS サーバー、Squid の管理も Rust で書かれ、検査で Python と
+  突き合わせていますが、動いている gateway はまだ使いません。
