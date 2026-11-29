@@ -7163,6 +7163,155 @@
         }
       ]
     },
+    "dns/the-root-allowed-by-a-bare-star": {
+      "cache_stats": {
+        "hit_rate": 33.33,
+        "hits": 1,
+        "misses": 2,
+        "size": 2
+      },
+      "cache_stats_row": null,
+      "id": "dns/the-root-allowed-by-a-bare-star",
+      "init_events": [
+        "info: DNS mapping database initialized"
+      ],
+      "schema": [
+        "CREATE TABLE dns_queries ( timestamp REAL, client_ip TEXT, query_domain TEXT, response_ips TEXT, ttl INTEGER, query_type TEXT, status TEXT DEFAULT 'allowed' )",
+        "CREATE INDEX idx_dns_status_timestamp ON dns_queries(status, timestamp)",
+        "CREATE INDEX idx_dns_timestamp ON dns_queries(timestamp)",
+        "CREATE INDEX idx_query_domain ON dns_queries(query_domain)",
+        "CREATE INDEX idx_response_ips ON dns_queries(response_ips)"
+      ],
+      "steps": [
+        {
+          "events": [
+            "info: DNS resolved via system resolver (127.0.0.11) domain= ip_count=2 query_type=A ttl=300",
+            "warning: ❌ DENIED: dns → 169.254.169.254:0 action=DENIED dst_ip=169.254.169.254 dst_port=0 reason=an allowed name may not resolve into this range (#178) src_ip=dns",
+            "info: DNS cache stored domain= ip_count=1 query_type=A ttl=300",
+            "info: Firewall rule dynamically added domain= ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain= response_ips=192.0.2.1 status=allowed ttl=300"
+          ],
+          "firewall": [
+            [
+              "",
+              [
+                "192.0.2.1"
+              ]
+            ]
+          ],
+          "op": "raw",
+          "reply": {
+            "answers": [
+              "00000100010000012c0004c0000201"
+            ],
+            "decoded": [
+              "A 192.0.2.1 300"
+            ],
+            "flags": "8580",
+            "head": "4242858000010001000000000000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [
+            [
+              1700000000.0,
+              "10.100.0.5",
+              "",
+              "192.0.2.1",
+              300,
+              "A",
+              "allowed"
+            ]
+          ],
+          "upstream": [
+            " A"
+          ]
+        },
+        {
+          "events": [
+            "info: DNS cache hit domain= query_type=A ttl_remaining=300",
+            "info: Firewall rule dynamically added domain= ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain= response_ips=192.0.2.1 status=allowed ttl=300"
+          ],
+          "firewall": [
+            [
+              "",
+              [
+                "192.0.2.1"
+              ]
+            ]
+          ],
+          "op": "raw",
+          "reply": {
+            "answers": [
+              "00000100010000012c0004c0000201"
+            ],
+            "decoded": [
+              "A 192.0.2.1 300"
+            ],
+            "flags": "8580",
+            "head": "4242858000010001000000000000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [
+            [
+              1700000000.0,
+              "10.100.0.5",
+              "",
+              "192.0.2.1",
+              300,
+              "A",
+              "allowed"
+            ]
+          ],
+          "upstream": []
+        },
+        {
+          "events": [
+            "info: DNS resolved via system resolver (127.0.0.11) domain= ip_count=1 query_type=AAAA ttl=300",
+            "info: DNS cache stored domain= ip_count=1 query_type=AAAA ttl=300",
+            "info: Firewall rule dynamically added domain= ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain= response_ips=2001:db8::1 status=allowed ttl=300"
+          ],
+          "firewall": [
+            [
+              "",
+              [
+                "2001:db8::1"
+              ]
+            ]
+          ],
+          "op": "raw",
+          "reply": {
+            "answers": [
+              "00001c00010000012c001020010db8000000000000000000000001"
+            ],
+            "decoded": [
+              "AAAA 2001:db8::1 300"
+            ],
+            "flags": "8580",
+            "head": "42428580000100010000000000001c0001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [
+            [
+              1700000000.0,
+              "10.100.0.5",
+              "",
+              "2001:db8::1",
+              300,
+              "AAAA",
+              "allowed"
+            ]
+          ],
+          "upstream": [
+            " AAAA"
+          ]
+        }
+      ]
+    },
     "dns/upstream-failures": {
       "cache_stats": {
         "hit_rate": 0.0,
