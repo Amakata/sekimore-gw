@@ -122,8 +122,8 @@ def describe_proxy_manager():
         assert "tls" not in result
         assert "login=user:pass" in result
 
-    def it_doubles_a_percent_in_the_login_credential():
-        """#271: Squid reads URL escapes in login=, so a literal % must be doubled."""
+    def it_escapes_a_percent_in_the_login_credential():
+        """#271: Squid reads URL escapes in login=, so a literal % must be escaped."""
         pm = ProxyManager(
             upstream_proxy="proxy.example.com:8080",
             upstream_proxy_username="ama%kata",
@@ -132,10 +132,27 @@ def describe_proxy_manager():
 
         result = pm._generate_upstream_proxy_config()
 
-        assert "login=ama%%kata:p%%40ss" in result
+        assert "login=ama%25kata:p%2540ss" in result
+
+    def it_holds_instead_of_writing_a_credential_squid_cannot_carry():
+        """#533: a NUL (from config.yml, say) has no escape Squid decodes; hold, name it."""
+        pm = ProxyManager(
+            upstream_proxy="proxy.example.com:8080",
+            upstream_proxy_username="alice",
+            upstream_proxy_password="SENTINEL\x00pw",
+        )
+
+        with patch("src.proxy_manager.log_error") as error:
+            result = pm._generate_upstream_proxy_config()
+
+        assert "login=" not in result
+        assert "http_access deny sekimore_store_locked" in pm._generate_store_hold()
+        said = str(error.call_args)
+        assert "password contains a NUL character" in said
+        assert "SENTINEL" not in said
 
     def it_leaves_a_credential_without_a_percent_alone():
-        """The doubling touches nothing else."""
+        """The escaping touches nothing else."""
         pm = ProxyManager(
             upstream_proxy="proxy.example.com:8080",
             upstream_proxy_username="user",
