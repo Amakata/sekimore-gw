@@ -1566,6 +1566,156 @@
      "op": "host_apply"
     }
    ]
+  },
+  {
+   "name": "reload-denies-a-range-admitted-addresses-are-withdrawn",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "a.example.net",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "b.example.net",
+     "ips": [
+      "192.0.2.2",
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.3"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "api.example.org",
+     "ips": [
+      "2001:db8::1",
+      "192.0.2.0"
+     ]
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain-range-denied.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "b.example.net",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "reload-removes-an-exception",
+   "config": "relay/tests/fixtures/firewall/plain-exception.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "intranet.lan",
+     "ips": [
+      "10.20.0.5"
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "10.100.0.7"
+     ]
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    },
+    {
+     "op": "reload",
+     "config": "relay/tests/fixtures/firewall/plain.yml"
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
+   "name": "reload-to-direct-egress-deny-with-a-denied-address",
+   "config": "relay/tests/fixtures/firewall/direct-egress-deny.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "10.1.2.3"
+     ]
+    },
+    {
+     "op": "withdraw"
+    },
+    {
+     "op": "tracked"
+    }
+   ]
   }
  ]
 }

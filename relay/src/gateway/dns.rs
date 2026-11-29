@@ -202,11 +202,55 @@ pub fn not_admitted_because(rules: &Rules, name: &str) -> Option<&'static str> {
         Decision::Resolve { admit: false } if rules.is_relayed(name) => {
             Some("the relay answers for it")
         }
-        Decision::Resolve { admit: false } => Some("direct egress denied"),
+        Decision::Resolve { admit: false } => Some(DIRECT_EGRESS_DENIED),
         Decision::Resolve { admit: true } => None,
         // decide(_, true) never answers with the gateway's address
         Decision::AnswerGateway => Some("the relay answers for it"),
     }
+}
+
+/// The lists and the address filter in force at one moment: the one question every path that
+/// admits asks — the query, the cache's refresh, the start-up seeding — and the reload's
+/// withdrawal asks of what was admitted (`_not_admitted_because(domain, addresses)`).
+#[derive(Debug, Clone)]
+pub struct AdmissionCheck {
+    pub rules: Arc<Rules>,
+    filter: AddressFilter,
+}
+
+impl AdmissionCheck {
+    pub fn new(rules: Arc<Rules>, filter: AddressFilter) -> AdmissionCheck {
+        AdmissionCheck { rules, filter }
+    }
+
+    /// Why `name`'s `addresses` may not enter the allow ipset, or None when they may. Python's
+    /// order: blocked, ignored, a `deny` handler, not in the allow list, relayed, an address in
+    /// a denied range (#530), direct egress denied. No addresses skips the address check.
+    pub fn refusal(&self, name: &str, addresses: &[String]) -> Option<String> {
+        match not_admitted_because(&self.rules, name) {
+            Some(reason) if reason != DIRECT_EGRESS_DENIED => Some(reason.to_string()),
+            by_name => {
+                refused_addresses(&self.filter, addresses).or_else(|| by_name.map(String::from))
+            }
+        }
+    }
+}
+
+/// `not_admitted_because`'s reason under `proxy.direct_egress: deny`: the one the address check
+/// comes before.
+const DIRECT_EGRESS_DENIED: &str = "direct egress denied";
+
+/// The addresses of `ips` that `filter` refuses, as `_not_admitted_because` names them.
+fn refused_addresses(filter: &AddressFilter, ips: &[String]) -> Option<String> {
+    let (_, mut refused) = filter.filter(ips.to_vec());
+    if refused.is_empty() {
+        return None;
+    }
+    refused.sort();
+    Some(format!(
+        "resolves into a denied range: {}",
+        refused.join(",")
+    ))
 }
 
 /// One line of the server's log.
@@ -454,18 +498,18 @@ impl DnsServer {
         rules
     }
 
-    /// The addresses of `ips` the filter in force refuses, as `_not_admitted_because` names them:
-    /// an answer resolved before a reload denied its range is not admitted after it (#530).
-    fn refused_addresses(&self, ips: &[String]) -> Option<String> {
-        let (_, mut refused) = lock(&self.filter).filter(ips.to_vec());
-        if refused.is_empty() {
-            return None;
-        }
-        refused.sort();
-        Some(format!(
-            "resolves into a denied range: {}",
-            refused.join(",")
-        ))
+    /// The lists and the filter in force now, as one [`AdmissionCheck`]: an answer resolved
+    /// before a reload denied its range is not admitted after it (#530). The reload's withdrawal
+    /// takes one after [`DnsServer::reload`] has returned.
+    pub async fn admission_check(&self) -> AdmissionCheck {
+        let rules = self.rules.read().await;
+        self.check_under(&rules)
+    }
+
+    /// The check for `rules`, the lists whose read lock the caller holds (the filter is swapped
+    /// under the write side, so the two belong together).
+    fn check_under(&self, rules: &Arc<Rules>) -> AdmissionCheck {
+        AdmissionCheck::new(rules.clone(), lock(&self.filter).clone())
     }
 
     /// `get_cache_stats`, or None with the cache off.
@@ -626,10 +670,7 @@ impl DnsServer {
     /// the module's documentation).
     async fn admit(&self, domain: &str, ips: &[String]) -> Result<(), QueryError> {
         let rules = self.rules.read().await;
-        let refused = match not_admitted_because(&rules, domain) {
-            Some(reason) => Some(reason.to_string()),
-            None => self.refused_addresses(ips),
-        };
+        let refused = self.check_under(&rules).refusal(domain, ips);
         match refused {
             Some(reason) => self.journal.info(
                 &format!("Firewall rule skipped ({reason})"),
@@ -875,8 +916,10 @@ impl DnsServer {
                 ],
             );
             let rules = self.rules.read().await;
-            if not_admitted_because(&rules, &entry.domain).is_none()
-                && self.refused_addresses(&new_ips).is_none()
+            if self
+                .check_under(&rules)
+                .refusal(&entry.domain, &new_ips)
+                .is_none()
             {
                 match self
                     .firewall

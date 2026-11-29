@@ -18884,6 +18884,929 @@
         }
       ]
     },
+    "firewall/reload-denies-a-range-admitted-addresses-are-withdrawn": {
+      "id": "firewall/reload-denies-a-range-admitted-addresses-are-withdrawn",
+      "state": [
+        "policy gw|INPUT|DROP",
+        "policy gw|OUTPUT|ACCEPT",
+        "policy gw|FORWARD|DROP",
+        "rule gw|nat|POSTROUTING|-o eth0 -j MASQUERADE",
+        "rule gw|filter|INPUT|-i lo -j ACCEPT",
+        "rule gw|filter|OUTPUT|-o lo -j ACCEPT",
+        "rule gw|filter|INPUT|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|OUTPUT|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|FORWARD|-m set --match-set block_static_ips dst -j DROP",
+        "rule gw|filter|FORWARD|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p icmp -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p udp --dport 53 -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p tcp --dport 53 -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p tcp --dport 3128 -j ACCEPT",
+        "rule gw|filter|INPUT|-p tcp --dport 8080 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-d 127.0.0.11 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p udp --dport 53 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 80 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 443 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 3128 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 8080 -j ACCEPT",
+        "rule gw|filter|FORWARD|-m set --match-set allow_static_ips dst -j ACCEPT",
+        "rule gw|filter|FORWARD|-i eth1 -o eth0 -m set --match-set allow_example_com dst -j ACCEPT",
+        "rule gw|filter|FORWARD|-i eth1 -o eth0 -m set --match-set allow_b_example_net dst -j ACCEPT",
+        "rule gw|filter|FORWARD|-j NFLOG --nflog-group 1 --nflog-prefix [FIREWALL-BLOCK] ",
+        "set allow_b_example_net:192.0.2.2 ",
+        "set allow_example_com:192.0.2.3 ",
+        "set allow_static_ips:192.0.2.10 198.51.100.0/24 203.0.113.1 203.0.113.2 203.0.113.3 ",
+        "set block_static_ips:203.0.113.200 "
+      ],
+      "steps": [
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-F"
+            ],
+            [
+              "iptables-legacy",
+              "-X"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "INPUT",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "OUTPUT",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "FORWARD",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-t",
+              "nat",
+              "-A",
+              "POSTROUTING",
+              "-o",
+              "eth0",
+              "-j",
+              "MASQUERADE"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "lo",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-o",
+              "lo",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "icmp",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "udp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "tcp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "tcp",
+              "--dport",
+              "3128",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "8080",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-d",
+              "127.0.0.11",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "udp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "80",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "443",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "3128",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "8080",
+              "-j",
+              "ACCEPT"
+            ]
+          ],
+          "op": "initialize",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "ipset",
+              "flush",
+              "allow_static_ips"
+            ],
+            [
+              "ipset",
+              "flush",
+              "block_static_ips"
+            ],
+            [
+              "ipset",
+              "create",
+              "-exist",
+              "allow_static_ips",
+              "hash:net",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "create",
+              "-exist",
+              "block_static_ips",
+              "hash:net",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "192.0.2.10"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "198.51.100.0/24"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "203.0.113.1"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "203.0.113.2"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "203.0.113.3"
+            ],
+            [
+              "ipset",
+              "add",
+              "block_static_ips",
+              "203.0.113.200"
+            ]
+          ],
+          "op": "static_ips",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-I",
+              "FORWARD",
+              "1",
+              "-m",
+              "set",
+              "--match-set",
+              "block_static_ips",
+              "dst",
+              "-j",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_static_ips",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ]
+          ],
+          "op": "static_ip_rules",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "block_logging",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_a_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_a_example_net"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_a_example_net",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_a_example_net",
+              "192.0.2.1"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_a_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_b_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_b_example_net"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_b_example_net",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_b_example_net",
+              "192.0.2.2"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_b_example_net",
+              "192.0.2.1"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_b_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_example_com",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_example_com"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_example_com",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_example_com",
+              "192.0.2.3"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_example_com",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_api_example_org",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_api_example_org"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_api_example_org",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_api_example_org",
+              "192.0.2.0"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_api_example_org",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [],
+          "op": "reload",
+          "returned": null
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_a_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_a_example_net"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_b_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_b_example_net"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_api_example_org",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_api_example_org"
+            ]
+          ],
+          "op": "withdraw",
+          "returned": null
+        },
+        {
+          "commands": [],
+          "op": "tracked",
+          "returned": [
+            "example.com"
+          ]
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_b_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_b_example_net"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_b_example_net",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_b_example_net",
+              "192.0.2.2"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_b_example_net",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [],
+          "op": "withdraw",
+          "returned": null
+        },
+        {
+          "commands": [],
+          "op": "tracked",
+          "returned": [
+            "example.com",
+            "b.example.net"
+          ]
+        }
+      ]
+    },
     "firewall/reload-drops-a-wildcard": {
       "id": "firewall/reload-drops-a-wildcard",
       "state": [
@@ -19634,6 +20557,1064 @@
           "returned": [
             "example.com"
           ]
+        }
+      ]
+    },
+    "firewall/reload-removes-an-exception": {
+      "id": "firewall/reload-removes-an-exception",
+      "state": [
+        "policy gw|INPUT|DROP",
+        "policy gw|OUTPUT|ACCEPT",
+        "policy gw|FORWARD|DROP",
+        "rule gw|nat|POSTROUTING|-o eth0 -j MASQUERADE",
+        "rule gw|filter|INPUT|-i lo -j ACCEPT",
+        "rule gw|filter|OUTPUT|-o lo -j ACCEPT",
+        "rule gw|filter|INPUT|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|OUTPUT|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|FORWARD|-m set --match-set block_static_ips dst -j DROP",
+        "rule gw|filter|FORWARD|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p icmp -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p udp --dport 53 -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p tcp --dport 53 -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p tcp --dport 3128 -j ACCEPT",
+        "rule gw|filter|INPUT|-p tcp --dport 8080 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-d 127.0.0.11 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p udp --dport 53 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 80 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 443 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 3128 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 8080 -j ACCEPT",
+        "rule gw|filter|FORWARD|-m set --match-set allow_static_ips dst -j ACCEPT",
+        "rule gw|filter|FORWARD|-i eth1 -o eth0 -m set --match-set allow_example_com dst -j ACCEPT",
+        "rule gw|filter|FORWARD|-j NFLOG --nflog-group 1 --nflog-prefix [FIREWALL-BLOCK] ",
+        "set allow_example_com:10.100.0.7 ",
+        "set allow_static_ips:192.0.2.10 198.51.100.0/24 203.0.113.1 203.0.113.2 203.0.113.3 ",
+        "set block_static_ips:203.0.113.200 "
+      ],
+      "steps": [
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-F"
+            ],
+            [
+              "iptables-legacy",
+              "-X"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "INPUT",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "OUTPUT",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "FORWARD",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-t",
+              "nat",
+              "-A",
+              "POSTROUTING",
+              "-o",
+              "eth0",
+              "-j",
+              "MASQUERADE"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "lo",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-o",
+              "lo",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "icmp",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "udp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "tcp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "tcp",
+              "--dport",
+              "3128",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "8080",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-d",
+              "127.0.0.11",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "udp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "80",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "443",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "3128",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "8080",
+              "-j",
+              "ACCEPT"
+            ]
+          ],
+          "op": "initialize",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "ipset",
+              "flush",
+              "allow_static_ips"
+            ],
+            [
+              "ipset",
+              "flush",
+              "block_static_ips"
+            ],
+            [
+              "ipset",
+              "create",
+              "-exist",
+              "allow_static_ips",
+              "hash:net",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "create",
+              "-exist",
+              "block_static_ips",
+              "hash:net",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "192.0.2.10"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "198.51.100.0/24"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "203.0.113.1"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "203.0.113.2"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "203.0.113.3"
+            ],
+            [
+              "ipset",
+              "add",
+              "block_static_ips",
+              "203.0.113.200"
+            ]
+          ],
+          "op": "static_ips",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-I",
+              "FORWARD",
+              "1",
+              "-m",
+              "set",
+              "--match-set",
+              "block_static_ips",
+              "dst",
+              "-j",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_static_ips",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ]
+          ],
+          "op": "static_ip_rules",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "block_logging",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_intranet_lan",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_intranet_lan"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_intranet_lan",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_intranet_lan",
+              "10.20.0.5"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_intranet_lan",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_example_com",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_example_com"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_example_com",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_example_com",
+              "10.100.0.7"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_example_com",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [],
+          "op": "withdraw",
+          "returned": null
+        },
+        {
+          "commands": [],
+          "op": "tracked",
+          "returned": [
+            "intranet.lan",
+            "example.com"
+          ]
+        },
+        {
+          "commands": [],
+          "op": "reload",
+          "returned": null
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_intranet_lan",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_intranet_lan"
+            ]
+          ],
+          "op": "withdraw",
+          "returned": null
+        },
+        {
+          "commands": [],
+          "op": "tracked",
+          "returned": [
+            "example.com"
+          ]
+        }
+      ]
+    },
+    "firewall/reload-to-direct-egress-deny-with-a-denied-address": {
+      "id": "firewall/reload-to-direct-egress-deny-with-a-denied-address",
+      "state": [
+        "policy gw|INPUT|DROP",
+        "policy gw|OUTPUT|ACCEPT",
+        "policy gw|FORWARD|DROP",
+        "rule gw|nat|POSTROUTING|-o eth0 -j MASQUERADE",
+        "rule gw|filter|INPUT|-i lo -j ACCEPT",
+        "rule gw|filter|OUTPUT|-o lo -j ACCEPT",
+        "rule gw|filter|INPUT|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|OUTPUT|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|FORWARD|-m set --match-set block_static_ips dst -j DROP",
+        "rule gw|filter|FORWARD|-m state --state RELATED,ESTABLISHED -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p icmp -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p udp --dport 53 -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p tcp --dport 53 -j ACCEPT",
+        "rule gw|filter|INPUT|-i eth1 -p tcp --dport 3128 -j ACCEPT",
+        "rule gw|filter|INPUT|-p tcp --dport 8080 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-d 127.0.0.11 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p udp --dport 53 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 80 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 443 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 3128 -j ACCEPT",
+        "rule gw|filter|OUTPUT|-p tcp --dport 8080 -j ACCEPT",
+        "rule gw|filter|FORWARD|-m set --match-set allow_static_ips dst -j ACCEPT",
+        "rule gw|filter|FORWARD|-j NFLOG --nflog-group 1 --nflog-prefix [FIREWALL-BLOCK] ",
+        "set allow_static_ips:192.0.2.10 ",
+        "set block_static_ips:"
+      ],
+      "steps": [
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-F"
+            ],
+            [
+              "iptables-legacy",
+              "-X"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "INPUT",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "OUTPUT",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-P",
+              "FORWARD",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-t",
+              "nat",
+              "-A",
+              "POSTROUTING",
+              "-o",
+              "eth0",
+              "-j",
+              "MASQUERADE"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "lo",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-o",
+              "lo",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-m",
+              "state",
+              "--state",
+              "RELATED,ESTABLISHED",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "icmp",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "udp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "tcp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-i",
+              "eth1",
+              "-p",
+              "tcp",
+              "--dport",
+              "3128",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "INPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "8080",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-d",
+              "127.0.0.11",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "udp",
+              "--dport",
+              "53",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "80",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "443",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "3128",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "OUTPUT",
+              "-p",
+              "tcp",
+              "--dport",
+              "8080",
+              "-j",
+              "ACCEPT"
+            ]
+          ],
+          "op": "initialize",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "ipset",
+              "flush",
+              "allow_static_ips"
+            ],
+            [
+              "ipset",
+              "flush",
+              "block_static_ips"
+            ],
+            [
+              "ipset",
+              "create",
+              "-exist",
+              "allow_static_ips",
+              "hash:net",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "create",
+              "-exist",
+              "block_static_ips",
+              "hash:net",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_static_ips",
+              "192.0.2.10"
+            ]
+          ],
+          "op": "static_ips",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-I",
+              "FORWARD",
+              "1",
+              "-m",
+              "set",
+              "--match-set",
+              "block_static_ips",
+              "dst",
+              "-j",
+              "DROP"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_static_ips",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ]
+          ],
+          "op": "static_ip_rules",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "block_logging",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_example_com",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_example_com"
+            ],
+            [
+              "ipset",
+              "create",
+              "allow_example_com",
+              "hash:ip",
+              "family",
+              "inet"
+            ],
+            [
+              "ipset",
+              "add",
+              "allow_example_com",
+              "10.1.2.3"
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_example_com",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "iptables-legacy",
+              "-A",
+              "FORWARD",
+              "-j",
+              "NFLOG",
+              "--nflog-group",
+              "1",
+              "--nflog-prefix",
+              "[FIREWALL-BLOCK] "
+            ]
+          ],
+          "op": "setup_domain",
+          "returned": true
+        },
+        {
+          "commands": [
+            [
+              "iptables-legacy",
+              "-D",
+              "FORWARD",
+              "-i",
+              "eth1",
+              "-o",
+              "eth0",
+              "-m",
+              "set",
+              "--match-set",
+              "allow_example_com",
+              "dst",
+              "-j",
+              "ACCEPT"
+            ],
+            [
+              "ipset",
+              "destroy",
+              "allow_example_com"
+            ]
+          ],
+          "op": "withdraw",
+          "returned": null
+        },
+        {
+          "commands": [],
+          "op": "tracked",
+          "returned": []
         }
       ]
     },

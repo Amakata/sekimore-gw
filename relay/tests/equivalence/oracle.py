@@ -791,8 +791,25 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
                 elif op == "concurrent":
                     delay[0] = step.get("delay", 0.0)
 
+                    async def reload_during(spec: dict[str, Any]) -> None:
+                        # a reload `after` seconds into the lookups, on the same loop
+                        nonlocal cfg
+                        await asyncio.sleep(spec["after"])
+                        new_path = Path(tmp) / "reloaded.yml"
+                        new_path.write_text(spec["config"], encoding="utf-8")
+                        cfg, _ = orchestrator._keep_restart_values(cfg, Config.from_yaml(new_path))
+                        orchestrator.SecurityGatewayOrchestrator._apply_to_dns(
+                            types.SimpleNamespace(dns_server=server),  # type: ignore[arg-type]
+                            cfg,
+                        )
+
                     async def together(qs: list[dict[str, Any]]) -> list[Any]:
-                        return await asyncio.gather(
+                        reload = (
+                            asyncio.ensure_future(reload_during(step["reload"]))
+                            if "reload" in step
+                            else None
+                        )
+                        replies = await asyncio.gather(
                             *(
                                 server.handle_query(
                                     bytes.fromhex(q["data"]), (q.get("from", "10.100.0.5"), 5353)
@@ -801,6 +818,9 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
                             ),
                             return_exceptions=True,
                         )
+                        if reload is not None:
+                            await reload
+                        return replies
 
                     replies = loop.run_until_complete(together(step["queries"]))
                     delay[0] = 0.0

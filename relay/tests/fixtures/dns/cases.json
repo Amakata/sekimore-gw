@@ -3002,6 +3002,41 @@
    ],
    "transport": true,
    "cache": false
+  },
+  {
+   "name": "a-reload-during-the-lookup-denies-the-answer",
+   "config": "allow_domains:\n  - example.com\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ]
+   },
+   "steps": [
+    {
+     "op": "concurrent",
+     "delay": 0.4,
+     "queries": [
+      {
+       "op": "query",
+       "name": "example.com",
+       "type": "A"
+      }
+     ],
+     "reload": {
+      "after": 0.1,
+      "config": "allow_domains:\n  - example.com\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.net:3128\n  direct_egress: deny\nresolve_deny_cidrs:\n  - 192.0.2.0/24\n"
+     }
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    }
+   ]
   }
  ]
 }

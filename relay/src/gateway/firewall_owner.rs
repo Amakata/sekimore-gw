@@ -140,20 +140,28 @@ impl FirewallHandle {
         self.call(|t| t.firewall.tracked_domains()).await
     }
 
+    /// `admitted_addresses`.
+    pub async fn admitted_addresses(&self, domain: String) -> Result<Vec<String>, OwnerGone> {
+        self.call(move |t| t.firewall.admitted_addresses(&domain))
+            .await
+    }
+
     /// `_withdraw_refused_admissions`, as one job: every tracked domain that `refused` names a
-    /// reason for is removed, in the order they were admitted. A removal that fails keeps the
-    /// domain tracked, so the next reload tries it again. Nothing is admitted in between.
+    /// reason for — asked with the addresses its set was programmed with (#530) — is removed, in
+    /// the order they were admitted. A removal that fails keeps the domain tracked, so the next
+    /// reload tries it again. Nothing is admitted in between.
     ///
     /// `refused` runs in the owner thread: it must not wait on anything that may itself be
     /// waiting on the firewall.
     pub async fn withdraw(
         &self,
-        refused: impl Fn(&str) -> Option<String> + Send + 'static,
+        refused: impl Fn(&str, &[String]) -> Option<String> + Send + 'static,
     ) -> Result<Vec<Withdrawal>, OwnerGone> {
         self.call(move |t| {
             let mut out = Vec::new();
             for domain in t.firewall.tracked_domains() {
-                if let Some(reason) = refused(&domain) {
+                let addresses = t.firewall.admitted_addresses(&domain);
+                if let Some(reason) = refused(&domain, &addresses) {
                     let removal = t.firewall.remove_domain(&domain);
                     if removal.succeeded() {
                         log::info!("Domain admission withdrawn domain={domain} reason={reason}");
@@ -372,7 +380,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let refuse = |d: &str| (d != "a.example.com").then(|| "not in allowlist".to_string());
+            let refuse = |d: &str, _: &[String]| {
+                (d != "a.example.com").then(|| "not in allowlist".to_string())
+            };
             let w = fw.withdraw(refuse).await.unwrap();
             assert_eq!(
                 w.iter()

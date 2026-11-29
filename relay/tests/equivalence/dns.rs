@@ -5,7 +5,8 @@
 //!
 //! - `query` (a name, a type, a class, the client's address) and `raw` (a packet in hex): one
 //!   query through `handle_query` — the Rust server's and the real `DNSServer.handle_query`
-//! - `concurrent`: several queries at once, the upstream taking `delay` seconds to answer each
+//! - `concurrent`: several queries at once, the upstream taking `delay` seconds to answer each;
+//!   with `reload` (`after`, `config`), a reload `after` seconds into the lookups
 //! - `time`: the clock moves on (`time.time()` on the Python side, the server's clock here)
 //! - `refresh`: one turn of the cache's refresh worker
 //! - `reload`: what a reload hands the server (`domain_handlers`, `network` and the proxy but
@@ -355,7 +356,20 @@ pub fn run(request: &Value) -> Value {
                     })
                     .collect();
                 let s = server.clone();
+                // a reload while the lookups are out: `after` seconds into them
+                let during = step.get("reload").map(|r| {
+                    let mut next = settings_of(r["config"].as_str().unwrap());
+                    keep_restart_keys(&mut next, &first);
+                    (r["after"].as_f64().unwrap(), Rules::build(&next, None))
+                });
                 let replies: Vec<Value> = rt.block_on(async move {
+                    let reload = during.map(|(after, rules)| {
+                        let s = s.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs_f64(after)).await;
+                            s.reload(rules).await;
+                        })
+                    });
                     let handles: Vec<_> = queries
                         .into_iter()
                         .map(|(b, from)| {
@@ -369,6 +383,9 @@ pub fn run(request: &Value) -> Value {
                             Ok(r) => json!(hex::encode(r)),
                             Err(_) => Value::Null,
                         });
+                    }
+                    if let Some(r) = reload {
+                        r.await.unwrap();
                     }
                     out
                 });
