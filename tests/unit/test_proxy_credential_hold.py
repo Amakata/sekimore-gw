@@ -133,6 +133,11 @@ def _login(orch):
     return None
 
 
+def _said(log_error):
+    """What a patched `log_error` was told about the upstream proxy credential."""
+    return [c for c in log_error.call_args_list if "credential" in str(c.args)]
+
+
 def _store_values(user_kind, password_kind):
     """The store holding the credential under the keys the config names, or the defaults."""
     ku = "corp_user" if user_kind == "reference" else "proxy_user"
@@ -193,3 +198,17 @@ def test_referenced_fields_and_a_locked_store_write_the_hold_into_squid(tmp_path
     text = (tmp_path / "squid.conf").read_text()
     assert "http_access deny sekimore_store_locked" in text
     assert "login=" not in text
+
+
+def test_an_unusable_stored_credential_holds_from_the_start(tmp_path, store):
+    # A user name with a space cannot go into `login=`. Forwarding without it relays the 407
+    # the hold exists to stop, and the first few seconds after start are no exception.
+    store({("var", "proxy_user"): "al ice", ("var", "proxy_password"): "stored-pw"})
+    with patch("src.orchestrator.log_error") as error:
+        orch = _start(_config(tmp_path, None, None), tmp_path)
+    assert (_login(orch), orch.proxy_manager.hold_for_store) == (None, True), "at start"
+    assert len(_said(error)) == 1, "the problem is said at start"
+    with patch("src.orchestrator.log_error") as error:
+        _check(orch)
+    assert (_login(orch), orch.proxy_manager.hold_for_store) == (None, True), "after a check"
+    assert _said(error) == [], "and not again on every check"
