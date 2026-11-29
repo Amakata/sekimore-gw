@@ -104,14 +104,17 @@ impl Default for Timing {
     }
 }
 
+/// A lookup by name: an environment variable, or a host's address.
+pub type Lookup = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// What the core reads from its surroundings, other than through its parts and the system's
 /// commands: the environment, the clock and the resolver.
 pub struct Surroundings {
-    pub env: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    pub env: Lookup,
     /// `time.sleep`, for the two seconds the Docker detection waits
     pub sleep: Box<dyn Fn(Duration) + Send + Sync>,
     /// `socket.gethostbyname`
-    pub gethostbyname: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    pub gethostbyname: Lookup,
     /// `time.monotonic()`, in seconds (the upstream-name watcher)
     pub monotonic: Box<dyn Fn() -> f64 + Send + Sync>,
     /// `/data/reload-window.json`
@@ -480,7 +483,7 @@ impl Core {
         f: impl FnOnce(&mut Box<dyn SquidPort>) -> R + Send + 'static,
     ) -> R {
         let mut guard = self.squid.clone().lock_owned().await;
-        match tokio::task::spawn_blocking(move || f(&mut *guard)).await {
+        match tokio::task::spawn_blocking(move || f(&mut guard)).await {
             Ok(r) => r,
             // a panic aborts the process (`panic = "abort"`); a cancelled blocking task cannot be
             Err(e) => std::panic::resume_unwind(e.into_panic()),

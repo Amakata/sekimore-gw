@@ -423,6 +423,33 @@ mod tests {
         });
     }
 
+    /// After the cleanup nothing is admitted: a DNS query still out when the core shuts down
+    /// cannot put a rule back after the flush.
+    #[test]
+    fn nothing_is_admitted_after_the_cleanup() {
+        let rec = Recording::ok();
+        let (fw, _thread) = spawn(tables(&rec)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(fw
+                .setup_domain("a.example.com".into(), vec!["192.0.2.1".into()])
+                .await
+                .unwrap());
+            fw.cleanup().await.unwrap();
+            rec.clear();
+            let late = fw.clone();
+            assert!(!late
+                .setup_domain("b.example.com".into(), vec!["192.0.2.2".into()])
+                .await
+                .unwrap());
+            assert!(rec.calls().is_empty(), "{:?}", rec.lines());
+            assert!(fw.tracked_domains().await.unwrap().is_empty());
+        });
+    }
+
     #[test]
     fn a_gone_owner_is_reported() {
         let rec = Recording::ok();
