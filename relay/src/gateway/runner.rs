@@ -44,6 +44,10 @@ impl std::fmt::Display for RunError {
 /// Runs one command line to its end.
 pub trait Runner: Send {
     fn run(&mut self, argv: &[String], timeout: Option<Duration>) -> Result<Output, RunError>;
+
+    /// Starts one command line and does not wait for it: `subprocess.Popen(cmd, stdout=PIPE,
+    /// stderr=PIPE)`, as Squid is started in the foreground (`squid -N`).
+    fn spawn(&mut self, argv: &[String]) -> Result<(), RunError>;
 }
 
 /// Spawns the binary, as `subprocess.run(cmd, capture_output=True, text=True)` does.
@@ -109,6 +113,46 @@ impl Runner for ProcessRunner {
             stderr: collect(err),
         })
     }
+
+    fn spawn(&mut self, argv: &[String]) -> Result<(), RunError> {
+        let child = self
+            .command(argv)?
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => RunError::NotFound,
+                _ => RunError::Spawn(e.to_string()),
+            })?;
+        reap(child);
+        Ok(())
+    }
+}
+
+impl ProcessRunner {
+    fn command(&self, argv: &[String]) -> Result<Command, RunError> {
+        let Some((program, args)) = argv.split_first() else {
+            return Err(RunError::Spawn("an empty command".into()));
+        };
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        Ok(cmd)
+    }
+}
+
+/// The child of [`Runner::spawn`]: its pipes are kept open and never read, as the `Popen` object
+/// Python dropped kept them (CPython keeps a running child's `Popen` alive until it is reaped),
+/// and it is reaped when it exits.
+fn reap(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 fn drain(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
@@ -193,6 +237,11 @@ pub mod testing {
         fn run(&mut self, argv: &[String], _: Option<Duration>) -> Result<Output, RunError> {
             self.calls.lock().unwrap().push(argv.to_vec());
             (self.answer.lock().unwrap())(argv)
+        }
+
+        /// Recorded like `run`; the answer's status is ignored, its error is not
+        fn spawn(&mut self, argv: &[String]) -> Result<(), RunError> {
+            self.run(argv, None).map(|_| ())
         }
     }
 }

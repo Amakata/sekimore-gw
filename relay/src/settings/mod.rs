@@ -72,6 +72,11 @@ pub type PyInt = i128;
 pub struct Secret(String);
 
 impl Secret {
+    /// A credential read from elsewhere (the secret store, for Squid).
+    pub fn new(value: String) -> Secret {
+        Secret(value)
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
