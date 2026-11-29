@@ -12,6 +12,28 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0-alpha.7 (2026-11-29)
+
+### Security
+
+- Merged 0.2.83: start-up seeding admitted a name in `allow_domains` that is also blocked, ignored or given a `deny` handler; it now asks the DNS server's own question (#551)
+- Merged 0.2.84: the generated `squid.conf` allowed any request to an address in `resolve_allow_cidrs` or on the gateway's own network, whatever the name; the exception now only lifts the address deny (#560)
+- Merged 0.2.84: a project's Squid template that carries `http_access allow allowed_destinations` is refused, with the line named; remove that line (#560)
+
+### Fix
+
+- Merged 0.2.84: a project made from the template had its Squid template mounted where the gateway did not read it; the gateway reads that path too, and `sgw verify` checks that Squid runs the generated configuration (#562)
+
+### Enhancement
+
+- The gateway's core (DNS, the firewall, Squid's management, start-up, reload and the watchers) runs in Rust by default, as `sekimore-relay gateway --core`, held to the Python core by the equivalence harness (#565)
+- The core is the Python orchestrator written in Rust inside `sekimore-relay gateway`, with a new comparison in the equivalence harness; `gateway --core` runs it (#556)
+- `SEKIMORE_CORE=python` in the gateway service's compose environment (never `config.yml`) keeps the Python core for this version; the next version removes it. An unknown value refuses to start (#565)
+- A saved `config.yml` is noticed however the editor wrote it; the Python watcher missed a save made by rename. Two saves within a second are applied as one (#565)
+- `docker stop` and `sgw recreate` end the gateway in about a second instead of ten, with a clean-up and nothing forwarded meanwhile (#565)
+- If the core exits it is restarted with the default deny held in between, where the container used to stop; it stops for good only when the default deny cannot be set (#565)
+- Merged 0.2.83: an entry of `repos[].bases` may be a glob (`bases: [main, "feat/*"]`) (#555)
+
 ## 0.3.0-alpha.6 (2026-11-29)
 
 ### Security
