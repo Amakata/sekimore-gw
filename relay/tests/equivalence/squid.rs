@@ -495,8 +495,7 @@ pub fn run(case: &Value) -> Value {
         }
         let mut out = json!({"op": op, "returned": returned});
         let conf = std::fs::read(&output).ok();
-        if conf.is_some() && conf != last_conf {
-            let bytes = conf.as_ref().unwrap();
+        if let Some(bytes) = conf.as_ref().filter(|_| conf != last_conf) {
             let mode = std::fs::metadata(&output).unwrap().permissions().mode() & 0o777;
             out["conf"] = json!({
                 "text": String::from_utf8(bytes.clone()).unwrap(),
