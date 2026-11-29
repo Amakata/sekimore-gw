@@ -12,6 +12,12 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.80 (2026-11-29)
+
+### Enhancement
+
+- the gateway image installs `docker-cli` instead of `docker.io`, without Recommends: 90 packages fewer, 646 MB -> 308 MB installed. `git`, the Docker engine, Debian's `python3` and `less` are gone from `sgw shell` (#525)
+
 ## 0.2.79 (2026-11-28)
 
 ### Security
