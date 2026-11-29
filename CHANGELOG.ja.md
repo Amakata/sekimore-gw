@@ -81,6 +81,12 @@ base イメージは 0.2.45 まで独立したリポジトリで、版番号も�
 - `GET /relays` が各 relay とそのコマンドを返す。`sgw-agent setup` がそれを保存し、サイドカーのガイドをスキルファイルに足す。`sgw-agent <sidecar> <words>` でコマンドサイドカーのコマンドを実行する (#368)
 - `docs/sidecar-protocol.md` にコマンドサイドカーのプロトコルを書いた。`examples/sidecar-template` は標準ライブラリだけの Python で動くサイドカー (#369)
 
+## 0.2.80（2026-11-29）
+
+### Enhancement
+
+- gateway イメージは `docker.io` の代わりに `docker-cli` を入れ、Recommends も入れない。パッケージ 90 個減、展開後 646MB -> 308MB。`sgw shell` から `git`、Docker エンジン、Debian の `python3`、`less` は消える (#525)
+
 ## 0.2.79（2026-11-28）
 
 ### Security
