@@ -11,6 +11,19 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.2.84（2026-11-29）
+
+### Security
+
+- 生成した `squid.conf` は、`resolve_allow_cidrs` の範囲や gateway 自身のネットワークにあるアドレスへのリクエストを、名前が `allow_domains` にあるかどうかにかかわらず、またアドレス直指定でも許可していた。この例外はアドレスの拒否を外すだけにした (#559)
+- 影響を受けるのは、proxy を有効にしたすべての gateway（gateway 自身のネットワーク上のホストへ）と、`resolve_allow_cidrs` を使うプロジェクト（その範囲のホストへ）。更新すること (#559)
+- `http_access allow allowed_destinations` を自分で書いたプロジェクトのテンプレートは拒否され、ログにその行が示される (#559)
+
+### Fix
+
+- 雛形から作ったプロジェクトは Squid のテンプレートを `/etc/squid/templates/` にマウントするが、gateway はそこを読まず、Squid がすべてのリクエストを拒否していた。`/etc/squid/squid.conf.template` が無いとき、gateway はこのパスも読む (#561)
+- `sgw verify` が、Squid が生成した設定で動いているかを確かめる (#561)
+
 ## 0.2.83（2026-11-29）
 
 ### Security

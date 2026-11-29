@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.2.83 -->
+<!-- reviewed-up-to: 0.2.84 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -43,6 +43,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.2.64 – 0.2.65 | [0.2.66](#0266-sgw-check-exits-1-on-a-missing-value), **only if a script runs `sgw check`** |
 | 0.2.66 – 0.2.68 | [0.2.69](#0269-the-hosts-credentials-stay-out-of-dev), **only if you edited `devcontainer.json` or `post-create.sh`** |
 | 0.2.69 – 0.2.70 | [0.2.71](#0271-claude-code-codex-and-the-skills-come-from-your-image), **everyone: check the Dockerfile has `sgw-install-ai`, then Rebuild Container** |
+| 0.2.71 – 0.2.83 | [0.2.84](#0284-the-squid-template-is-read-from-where-the-template-mounts-it), **only if you have your own Squid template** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -975,3 +976,23 @@ USER vscode
 Without them the dev container has no `claude` and no `codex`, and `sgw verify` warns.
 `sgw-install-ai claude codex skills` installs only the ones you name. To go without them, remove
 the lines after the update; `sgw update` adds them only once.
+
+## 0.2.84 The Squid template is read from where the template mounts it
+
+Two changes to the Squid configuration the gateway generates from your Squid template
+(`.devcontainer/config/squid/squid.conf.template`, a file you own).
+
+The gateway now also reads the template from `/etc/squid/templates/squid.conf.template`, where the
+template's compose mounts it. Before, it looked only at `/etc/squid/squid.conf.template`, so a
+project made from the template ran Squid on the distribution's default configuration, which
+refuses every request. After the update, Squid runs the generated configuration and the proxy
+starts to work; `sgw verify` now checks it.
+
+A request to an address in `resolve_allow_cidrs`, or on the gateway's own network, is now
+decided by `allow_domains` like a request to any other address. The generated rule is
+`http_access deny denied_destinations !allowed_destinations`, an exception to the address deny only.
+
+**Only if your template contains `http_access allow allowed_destinations`:** remove that line. The
+gateway refuses a template that has it, names the line in its log, and does not write Squid's
+configuration. The `http_access` lines for destinations come from the generated block, so a
+template that does not write them needs nothing.
