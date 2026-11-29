@@ -234,7 +234,8 @@ database_path: "/data/security_gateway.db"
 #     repos:
 #       - name: Org/Repo
 #         mode: read-write        # read-only | read-write
-#         bases: [main]           # branches allowed as a PR base (omit = any). Direct pushes go to sekimore/* only, by default
+#         bases: [main]           # branches allowed as a PR base (omit = any). An entry may be a glob, as push and tags are:
+#                                 # [main, "feat/*"] (`*` crosses `/`). Direct pushes go to sekimore/* only, by default
 #         # push: ["feature/*", "fix/*", "chore/*"]   # 0.2.32+ branch name globs this repo accepts, for a direct push
 #                                   # and for refs/pr/<branch>. Replaces the default sekimore/*
 #     # upstreams:                # 0.2.1+ a per-upstream layer between the project defaults and the repos. permissions are a diff; push/tags/delete are that upstream's defaults

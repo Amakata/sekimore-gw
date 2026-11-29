@@ -2720,6 +2720,149 @@ mod tests {
         }
     }
 
+    /// #549: a plan for `LibOrg/awesome-lib` with `bases` as given and everything else default.
+    fn plan_bases(lines: &[String], bases: &[&str]) -> Result<PushPlan, Denied> {
+        let mut p = project();
+        for r in &mut p.repos {
+            r.bases = bases.iter().map(|s| s.to_string()).collect();
+        }
+        let auth = p
+            .authorize_git(GitVerb::ReceivePack, "LibOrg/awesome-lib.git")
+            .unwrap();
+        let data = section_of(lines);
+        let sec = parse_receive_pack(&data).unwrap();
+        plan_push(&p, &auth, &sec, &HashMap::new())
+    }
+
+    /// #549: `refs/for/<base>` takes everything after the prefix as the base, slashes and all, so
+    /// `refs/for/feat/login` opens against `feat/login` where a glob in `bases` allows it. The
+    /// head it names keeps the base's slashes, stays a valid ref name and stays inside the
+    /// default `push` namespace (`sekimore/*`, whose `*` crosses `/`). Nothing is written to the
+    /// base side: the only command is the head branch.
+    #[test]
+    fn refs_for_a_base_with_slashes_under_a_glob() {
+        let pl = plan_bases(
+            &[format!("{ZERO} {SHA} refs/for/feat/login")],
+            &["main", "feat/*"],
+        )
+        .unwrap();
+        assert_eq!(pl.prs.len(), 1);
+        assert_eq!(pl.prs[0].base.as_deref(), Some("feat/login"));
+        assert_eq!(pl.prs[0].head_branch, "sekimore/feat/login-abcdef1");
+        assert_eq!(
+            pl.prs[0].upstream_ref,
+            "refs/heads/sekimore/feat/login-abcdef1"
+        );
+        assert!(validate_ref_name(&pl.prs[0].upstream_ref).is_ok());
+        assert!(crate::policy::RepoPolicy::new("Org/Repo", Mode::ReadWrite)
+            .allows_push(&pl.prs[0].head_branch));
+        assert_eq!(
+            pl.commands,
+            vec![OwnedCommand::Update {
+                old: ZERO.into(),
+                new: SHA.into(),
+                name: "refs/heads/sekimore/feat/login-abcdef1".into()
+            }]
+        );
+        // `*` crosses `/`, as it does for `push`
+        let pl = plan_bases(&[format!("{ZERO} {SHA} refs/for/feat/x/y")], &["feat/*"]).unwrap();
+        assert_eq!(pl.prs[0].base.as_deref(), Some("feat/x/y"));
+        assert_eq!(pl.prs[0].head_branch, "sekimore/feat/x/y-abcdef1");
+    }
+
+    /// #549: the neighbours just outside `feat/*`. Each is refused as a base, before anything is
+    /// sent upstream.
+    #[test]
+    fn refs_for_a_base_just_outside_the_glob_is_refused() {
+        for base in [
+            "feat",
+            "feature/x",
+            "xfeat/x",
+            "Feat/x",
+            "main/feat/x",
+            "develop",
+        ] {
+            match plan_bases(
+                &[format!("{ZERO} {SHA} refs/for/{base}")],
+                &["main", "feat/*"],
+            ) {
+                Err(Denied::BaseNotAllowed { branch }) => assert_eq!(branch, base),
+                other => panic!("refs/for/{base}: {other:?}"),
+            }
+        }
+        // a leading `-` is a ref name git accepts; the glob does not let it past a pattern that
+        // does not match it, and `*` lets it through exactly as an empty list always has
+        assert!(matches!(
+            plan_bases(&[format!("{ZERO} {SHA} refs/for/-x")], &["feat/*"]),
+            Err(Denied::BaseNotAllowed { .. })
+        ));
+        assert!(plan_bases(&[format!("{ZERO} {SHA} refs/for/-x")], &["*"]).is_ok());
+        assert!(plan_bases(&[format!("{ZERO} {SHA} refs/for/-x")], &[]).is_ok());
+    }
+
+    /// #549: a base that is not a ref name — the pattern text itself, an empty tail, `..` — is
+    /// refused when the command section is parsed, before `bases` is consulted at all. So a glob
+    /// that would match it (`feat/*` matches `feat/*` and `feat/`; `*` matches anything) is never
+    /// what lets it through.
+    #[test]
+    fn refs_for_a_base_that_is_not_a_ref_name_never_reaches_the_glob() {
+        for name in [
+            "refs/for/feat/*",
+            "refs/for/feat/?",
+            "refs/for/feat/",
+            "refs/for/feat/../main",
+            "refs/for/feat/x..y",
+            "refs/for/feat/.x",
+            "refs/for/feat/x.lock",
+            "refs/for/feat//x",
+        ] {
+            let data = section_of(&[format!("{ZERO} {SHA} {name}")]);
+            assert!(
+                parse_receive_pack(&data).is_err(),
+                "{name} must be refused at parse"
+            );
+        }
+    }
+
+    /// #549: `refs/pr/` is refused wherever `bases` is non-empty, glob or not — a list holding
+    /// only `*` allows every base for `refs/for/` and `pr create`, but it is still a list, and the
+    /// rule is about whether the operator wrote one (#158). Only an empty list opens `refs/pr/`.
+    #[test]
+    fn refs_pr_is_refused_under_any_non_empty_bases_even_a_lone_star() {
+        for bases in [&["*"][..], &["feat/*"][..]] {
+            let mut p = project();
+            for r in &mut p.repos {
+                r.push = vec!["feat/*".into()];
+                r.bases = bases.iter().map(|s| s.to_string()).collect();
+            }
+            let auth = p
+                .authorize_git(GitVerb::ReceivePack, "LibOrg/awesome-lib.git")
+                .unwrap();
+            let data = section_of(&[format!("{ZERO} {SHA} refs/pr/feat/login")]);
+            let sec = parse_receive_pack(&data).unwrap();
+            match plan_push(&p, &auth, &sec, &HashMap::new()).unwrap_err() {
+                Denied::RefNotAllowed { reason, .. } => {
+                    assert!(reason.contains("bases"), "{bases:?}: {reason}")
+                }
+                other => panic!("{bases:?}: {other:?}"),
+            }
+        }
+    }
+
+    /// #549: a glob in `bases` is no right to push to the branches it matches.
+    #[test]
+    fn a_glob_in_bases_is_not_a_push_to_the_branches_it_matches() {
+        match plan_bases(
+            &[format!("{ZERO} {SHA} refs/heads/feat/login")],
+            &["feat/*"],
+        ) {
+            Err(Denied::RefNotAllowed { reason, .. }) => {
+                assert!(reason.contains("push namespace"), "{reason}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// #158: a project that does not want the string `sekimore` in its history can say so.
     #[test]
     fn refs_for_follows_the_projects_template() {

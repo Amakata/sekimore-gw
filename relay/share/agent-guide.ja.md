@@ -18,6 +18,7 @@
   - `git push origin HEAD:refs/heads/<branch>` は作業ブランチへの push です。PR は `sgw-agent pr create` で作成します。これが推奨の手順です。
   - `git push origin HEAD:refs/pr/<branch>` は、その名前のブランチにコミットを置き、上流の既定ブランチを base とする PR を自動で作成します。案件が base を制限している場合は使えません。その場合は `whoami` の `refs` に表示されます。
   - `git push origin HEAD:refs/for/<base>` は、関所が名前を決めたブランチにコミットを置き、`<base>` を base とする PR を自動で作成します。
+  - `whoami` の `bases` は、PR の base にできるブランチです。glob で書かれていることがあります。`feat/*` は `feat/login` も `feat/a/b` も許します（`*` は `/` を含む任意の文字列に一致します）。
   - 自動で作成された PR のタイトルは定型文です。タイトルを自分で書く場合は `sgw-agent pr create` を使ってください。
   - 既定ブランチ以外を base にする場合は、PR を作成せずに push してから `sgw-agent pr create --head <branch> --base <base>` を実行してください。
 - 既定では、関所は `main` などへの直接 push、タグの push、ブランチの削除を拒否します。許可されたリポジトリでのみ成功します。`sgw-agent whoami` で確認してください。

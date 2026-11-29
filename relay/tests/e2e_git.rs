@@ -521,6 +521,73 @@ async fn clone_then_refs_for_push_creates_branch_and_pr() {
     );
 }
 
+/// #549: a glob in `bases` lets `refs/for/<base>` name a base with slashes. The head the relay
+/// writes keeps them, the PR is opened against the base as pushed, nothing is written on the base
+/// side, and a base just outside the glob is refused before anything reaches upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refs_for_a_base_with_slashes_under_a_bases_glob() {
+    require_tools!();
+    let e = setup_tuned(&["pr:create"], |p| {
+        for r in &mut p.repos {
+            r.bases = vec!["main".into(), "feat/*".into()];
+        }
+    })
+    .await;
+    seed_main(&e, "LibOrg/awesome-lib");
+    let seed = e.dir.path().join("seed-LibOrg_awesome-lib");
+    e.ok(
+        &seed,
+        &[
+            "push",
+            "-q",
+            e.bare("LibOrg/awesome-lib").to_str().unwrap(),
+            "HEAD:refs/heads/feat/login",
+        ],
+    );
+    let base_sha = e
+        .bare_ref("LibOrg/awesome-lib", "refs/heads/feat/login")
+        .unwrap();
+    let work = clone(&e, "LibOrg/awesome-lib", "work");
+    let sha = e.commit_file(&work, "login.txt", b"login\n");
+
+    let o = e.git(&work, &["push", "origin", "HEAD:refs/for/feat/login"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "push failed:\n{err}");
+    assert!(err.contains("sekimore: created PR #42"), "{err}");
+    let head = format!("sekimore/feat/login-{}", &sha[..7]);
+    assert_eq!(
+        e.bare_ref("LibOrg/awesome-lib", &format!("refs/heads/{head}"))
+            .as_deref(),
+        Some(sha.as_str())
+    );
+    assert_eq!(
+        e.bare_ref("LibOrg/awesome-lib", "refs/heads/feat/login")
+            .as_deref(),
+        Some(base_sha.as_str()),
+        "the base must not move"
+    );
+    let rec = common::recorded(&e.recorder);
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert_eq!(rec[0].body["head"], head);
+    assert_eq!(rec[0].body["base"], "feat/login");
+
+    for base in ["feature/login", "feat", "Feat/login"] {
+        let o = e.git(&work, &["push", "origin", &format!("HEAD:refs/for/{base}")]);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success(), "{base} must be refused:\n{err}");
+        assert!(
+            err.contains(&format!("base branch {base} is not allowed")),
+            "{base}: {err}"
+        );
+    }
+    // the pattern text is not a ref name, so git or the relay refuses it before `bases` is read
+    let o = e.git(&work, &["push", "origin", "HEAD:refs/for/feat/*"]);
+    assert!(!o.status.success());
+    assert_eq!(common::recorded(&e.recorder).len(), 1, "no further PR");
+    let out = e.ok(&work, &["ls-remote", "origin"]);
+    assert_eq!(out.matches("refs/heads/sekimore/").count(), 1, "{out}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn multiple_refs_for_and_push_options_and_atomic() {
     require_tools!();

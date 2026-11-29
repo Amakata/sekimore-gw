@@ -232,7 +232,7 @@ so these tools read it automatically. For other tools, place the output of `sgw-
 `sgw-agent` is `sekimore-relay agent` with the env file and the token refresh built in; `sekimore` is its former name and still works. Specify a repository with `--repo Org/Repo`. When there is more than one upstream, you can also write `host/Org/Repo`.
 If the value of `--body` starts with `-`, write it as `--body="…"`.
 
-The following are denied by default: repositories outside the project, pushes to a read-only repository, `refs/for` to a base that is not in `bases`, direct pushes and `refs/pr/` branch names outside `push`, tags, deletions, and any API action that the configuration does not allow. The reason is printed to stderr as `sgw-agent: …`.
+The following are denied by default: repositories outside the project, pushes to a read-only repository, `refs/for` to a base that `bases` does not match, direct pushes and `refs/pr/` branch names outside `push`, tags, deletions, and any API action that the configuration does not allow. The reason is printed to stderr as `sgw-agent: …`.
 
 For each read-write repository, `sgw-agent whoami` prints the branch names that the repository accepts (`push`), the bases it allows, and the branch and base that each ref form resolves to. The agent can therefore check these rules before its first push.
 
@@ -296,7 +296,7 @@ Each key is a fully qualified domain name and must match exactly. Configuring `g
 |---|---|---|
 | `name` | required | `Org/Repo` (the host is not needed inside `upstreams.<domain>.repos`) |
 | `mode` | required | `read-only` or `read-write`. `read-only` blocks every write operation. |
-| `bases` | all | The branches allowed for `refs/for/<base>` and as a PR base. If it is omitted, the agent can choose the base. `refs/pr/` requires it to be omitted. |
+| `bases` | all | The branches allowed for `refs/for/<base>` and as a PR base. An entry may be a glob, matched as `push` and `tags` are (`feat/*` allows `feat/login` and `feat/a/b`); an entry without `*` or `?` is one branch name. If it is omitted, the agent can choose the base. `refs/pr/` requires it to be omitted. |
 | `push` / `tags` / `delete` | the value from the layer above | Overrides for this repository only |
 | `permissions` | no delta | `{allow, deny}` adds or removes permissions. A plain list adds to `allow`. |
 

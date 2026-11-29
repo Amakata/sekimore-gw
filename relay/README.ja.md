@@ -220,7 +220,7 @@ AI エージェント向けの使い方は `sgw-agent guide` で表示できま�
 `sgw-agent` は `sekimore-relay agent` に env ファイルの読み込みとトークンの更新を組み込んだものです。旧名の `sekimore` もまだ使えます。リポジトリは `--repo Org/Repo` で指定します。上流が複数あるときは `host/Org/Repo` とも書けます。
 `--body` の値が `-` で始まるときは、`--body="…"` の形で書いてください。
 
-既定で拒否されるものは、プロジェクト外のリポジトリ、read-only のリポジトリへの push、`bases` に無い base への `refs/for`、`push` の範囲外への直接 push と `refs/pr/` のブランチ名、タグ、削除、設定で許可していない API 操作です。拒否の理由は stderr に `sgw-agent: …` として出力されます。
+既定で拒否されるものは、プロジェクト外のリポジトリ、read-only のリポジトリへの push、`bases` に一致しない base への `refs/for`、`push` の範囲外への直接 push と `refs/pr/` のブランチ名、タグ、削除、設定で許可していない API 操作です。拒否の理由は stderr に `sgw-agent: …` として出力されます。
 
 `sgw-agent whoami` は、read-write のリポジトリごとに、受け付けるブランチ名（`push`）、許可する base、各 ref の書き方がどのブランチと base になるかを表示します。そのため、エージェントは最初の push の前にこれらの規則を確認できます。
 
@@ -284,7 +284,7 @@ AI エージェント向けの使い方は `sgw-agent guide` で表示できま�
 |---|---|---|
 | `name` | 必須 | `Org/Repo`（`upstreams.<domain>.repos` の中では host は不要） |
 | `mode` | 必須 | `read-only` または `read-write`。`read-only` はすべての書き込み操作を止めます。 |
-| `bases` | すべて | `refs/for/<base>` と PR の base に許すブランチ。省略すると、エージェントが base を選べます。`refs/pr/` を使うには省略する必要があります。 |
+| `bases` | すべて | `refs/for/<base>` と PR の base に許すブランチ。`push` や `tags` と同じく glob で書けます（`feat/*` は `feat/login` も `feat/a/b` も許します）。`*` も `?` も含まない項目は、ブランチ名そのものです。省略すると、エージェントが base を選べます。`refs/pr/` を使うには省略する必要があります。 |
 | `push` / `tags` / `delete` | 上位の層の値 | このリポジトリだけの上書き |
 | `permissions` | 差分なし | `{allow, deny}` で権限を追加または削除します。リストで書くと `allow` への追加になります。 |
 

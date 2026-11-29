@@ -2822,6 +2822,68 @@ async fn a_pull_request_cannot_be_retargeted_at_a_forbidden_base() {
     assert_eq!(rec[0].body["base"], "main");
 }
 
+/// #549: a glob in `bases` holds for `pr create` and for `pr update --base` alike, and `whoami`
+/// prints the entries as written. The head is still held to `push`.
+#[tokio::test]
+async fn a_bases_glob_holds_for_pr_create_update_and_whoami() {
+    let mut p = project_case_a(&["pr:create"]);
+    for r in &mut p.repos {
+        if r.full_name == "LibOrg/awesome-lib" {
+            r.bases = vec!["main".into(), "feat/*".into()];
+        }
+    }
+    let f = start_api(p, BootstrapMode::Auto, true).await;
+    let pr = |head: &str, base: &str| ApiRequest {
+        head: head.into(),
+        base: base.into(),
+        title: "t".into(),
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(
+        f.addr,
+        "/pr/create",
+        Some(&f.token),
+        &pr("sekimore/x", "feat/login"),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    for (head, base) in [
+        ("sekimore/x", "feature/login"),
+        ("sekimore/x", "feat"),
+        ("sekimore/x", "Feat/login"),
+        // the base's own namespace is no head
+        ("feat/other", "feat/login"),
+    ] {
+        let (code, resp) = post(f.addr, "/pr/create", Some(&f.token), &pr(head, base)).await;
+        assert_eq!(code, 403, "{head} -> {base}: {:?}", resp.error);
+    }
+    let update = |base: &str| ApiRequest {
+        number: 42,
+        base: base.into(),
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/update", Some(&f.token), &update("feat/a/b")).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, _) = post(f.addr, "/pr/update", Some(&f.token), &update("xfeat/a")).await;
+    assert_eq!(code, 403);
+    let rec = recorded(&f.recorder);
+    assert_eq!(rec.len(), 2, "{rec:?}");
+    assert_eq!(rec[0].body["base"], "feat/login");
+    assert_eq!(rec[1].body["base"], "feat/a/b");
+
+    let (code, resp) = post(f.addr, "/whoami", Some(&f.token), &ApiRequest::default()).await;
+    assert_eq!(code, 200);
+    let msg = resp.message.unwrap();
+    assert!(
+        msg.lines().any(|l| l.trim() == "bases  main feat/*"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("refs/pr/<branch>   not available here"),
+        "{msg}"
+    );
+}
+
 #[tokio::test]
 async fn pr_update_needs_something_to_change() {
     let f = start_api(project_case_a(&["pr:create"]), BootstrapMode::Auto, true).await;
