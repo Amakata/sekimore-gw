@@ -1,0 +1,5 @@
+# The firewall's comparison: a range ending at the last IPv4 address, which the expansion walks
+# past (into IPv6) and then cannot compare.
+name: firewall-range-end
+block_ips:
+  - 255.255.255.254-255.255.255.255

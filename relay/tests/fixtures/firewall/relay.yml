@@ -1,0 +1,13 @@
+# The firewall's comparison: a git-relay, so the relay's ports open in INPUT on the LAN side.
+name: firewall-relay
+allow_domains:
+  - example.com
+  - git.example.com
+domain_handlers:
+  git.example.com:
+    handler: git-relay
+    ssh_port: 2222
+relay:
+  ssh_listen: 0.0.0.0:22
+  api_listen: 0.0.0.0:8420
+  https: passthrough

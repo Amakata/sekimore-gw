@@ -1,0 +1,11 @@
+# plain.yml without the `.example.net` wildcard, and with one address fewer in allow_ips.
+name: firewall-plain
+allow_domains:
+  - example.com
+  - api.example.org
+  - intranet.lan
+allow_ips:
+  - 192.0.2.10
+  - 198.51.100.0/24
+block_ips:
+  - 203.0.113.200

@@ -2,11 +2,13 @@
 //! not depend on either language (0.3.0 plan, "挙動が変わっていないことの確かめ方").
 //!
 //! It compares the two readings of `config.yml` (Issue #498), the two Web UIs (Issue #493), and the
-//! periphery (Issue #505): the log followers, `maint`, and the reload window's state file.
+//! periphery (Issue #505): the log followers, `maint`, and the reload window's state file; and the
+//! firewall, the static addresses and the host-side rules (Issue #511).
 //! `harness.rs` says how the later steps plug in, how the Python side is reached, and when it is
 //! required.
 
 mod config;
+mod firewall;
 mod gateway;
 mod harness;
 mod webui;
@@ -37,6 +39,29 @@ fn maint_answers_as_python_did() {
 #[test]
 fn the_orchestrator_reads_the_window_maint_writes() {
     harness::run_cases(&gateway::ReloadState, &gateway::reload_state_cases());
+}
+
+#[test]
+fn the_firewall_issues_the_commands_python_issues() {
+    harness::run_cases(&firewall::FirewallCmp, &firewall::cases());
+}
+
+/// S1 (default deny before anything is admitted) and the NFLOG rule staying last, on every Rust
+/// answer, whatever Python says.
+#[test]
+fn the_firewall_keeps_its_properties() {
+    let cmp = firewall::FirewallCmp;
+    let mut problems = Vec::new();
+    for case in firewall::cases() {
+        let answer = cmp.rust(&case, &cmp.request(&case));
+        problems.extend(firewall::check_properties(&case.id, &answer));
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn the_firewalls_fake_answers_as_the_real_tools_do() {
+    firewall::fake_self_check();
 }
 
 #[test]

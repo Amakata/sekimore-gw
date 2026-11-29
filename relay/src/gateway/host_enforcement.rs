@@ -369,8 +369,13 @@ impl HostEnforcement {
     /// Puts another answer in place of [`host_netns_reachable`] (tests and the harness: they do
     /// not run with `pid: host`).
     pub fn with_netns_probe(mut self, probe: fn() -> bool) -> HostEnforcement {
-        self.netns_reachable = probe;
+        self.set_netns_probe(probe);
         self
+    }
+
+    /// [`Self::with_netns_probe`] on a value already in use.
+    pub fn set_netns_probe(&mut self, probe: fn() -> bool) {
+        self.netns_reachable = probe;
     }
 
     fn exec(&mut self, cmd: &[String]) -> Result<Output, RunError> {

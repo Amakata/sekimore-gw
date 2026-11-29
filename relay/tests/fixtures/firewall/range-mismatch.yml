@@ -1,0 +1,6 @@
+# The firewall's comparison: a range across the two families, which the expansion raises on.
+name: firewall-range-mismatch
+allow_ips:
+  - 192.0.2.1
+  - 192.0.2.2-2001:db8::2
+  - 192.0.2.3

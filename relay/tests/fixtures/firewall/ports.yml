@@ -1,0 +1,12 @@
+# The firewall's comparison: network.allowed_ports, so one ACCEPT per port.
+name: firewall-ports
+allow_domains:
+  - example.com
+  - .example.net
+  - intranet.lan
+allow_ips:
+  - 192.0.2.10
+block_ips:
+  - 203.0.113.200
+network:
+  allowed_ports: [443, 80]

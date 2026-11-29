@@ -23,6 +23,7 @@
 #   fake-control fail <pattern> <stderr>    add an injected failure
 #   fake-control heal                       drop every injected failure
 #   fake-control seed <ns|table|chain|rule> add a rule as if it were there before
+#   fake-control forget <ns>                drop every rule of a namespace (a Docker restart)
 #   fake-control inspect <json>             set what `docker network inspect` prints
 #   fake-control dump                       print the tables and the sets
 
@@ -50,6 +51,10 @@ if [ "$prog" = fake-control ]; then
     fail) printf '%s\t%s\n' "$1" "$2" >>"$D/fail" ;;
     heal) rm -f "$D/fail" ;;
     seed) printf '%s\n' "$1" >>"$D/rules" ;;
+    forget)
+        awk -F'|' -v n="$1" '$1 != n' "$D/rules" >"$D/rules.new"
+        mv "$D/rules.new" "$D/rules"
+        ;;
     inspect) printf '%s\n' "$1" >"$D/inspect" ;;
     dump)
         sed 's/^/policy /' "$D/policies"
