@@ -483,7 +483,7 @@ mod start_and_shutdown {
         }
     }
 
-    struct WithSlow(Arc<Slow>, PathBuf);
+    struct WithSlow(Arc<Slow>, PathBuf, Arc<dyn Resolve>);
 
     impl Assemble for WithSlow {
         fn firewall(
@@ -498,7 +498,7 @@ mod start_and_shutdown {
         fn dns(&mut self, setup: DnsSetup, admit: Arc<dyn Admit>) -> Arc<dyn DnsPort> {
             let server = Arc::new(DnsServer::new(
                 setup,
-                Arc::new(Upstream),
+                self.2.clone(),
                 admit,
                 Arc::new(ManualClock::new(1000.0)),
             ));
@@ -565,7 +565,11 @@ mod start_and_shutdown {
                 config.clone(),
                 surroundings,
                 Box::new(Recording::new(|_| Ok(Output::default()))),
-                Box::new(WithSlow(slow.clone(), tmp.path().to_path_buf())),
+                Box::new(WithSlow(
+                    slow.clone(),
+                    tmp.path().to_path_buf(),
+                    Arc::new(Upstream),
+                )),
                 Timing::default(),
                 Journal::default(),
             )
@@ -594,5 +598,90 @@ mod start_and_shutdown {
         });
         assert_eq!(*slow.removed.lock().unwrap(), ["example.com"]);
         assert!(slow.tracked.lock().unwrap().is_empty());
+    }
+
+    /// An upstream that answers when the test lets it.
+    struct Held(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+    #[async_trait]
+    impl Resolve for Held {
+        async fn lookup(&self, _d: &str, family: Family) -> Result<Vec<String>, String> {
+            self.0.notify_one();
+            self.1.notified().await;
+            match family {
+                Family::V4 => Ok(vec!["192.0.2.10".into()]),
+                Family::V6 => Err("none".into()),
+            }
+        }
+    }
+
+    /// #481 / #548: a reload that drops a name while its start-up lookup is out; the answer is
+    /// asked about again and not admitted ("not in allowlist": counted as failed).
+    #[test]
+    fn a_name_a_reload_drops_during_its_lookup_is_not_admitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config.yml");
+        let write = |domains: &str| {
+            std::fs::write(
+                &config,
+                format!(
+                    "allow_domains: [{domains}]\nnetwork:\n  host_enforcement: false\ndatabase_path: {}\n",
+                    tmp.path().join("gw.db").display()
+                ),
+            )
+            .unwrap()
+        };
+        write("example.com");
+        let slow = Arc::new(Slow {
+            entered: Arc::default(),
+            release: Arc::default(),
+            tracked: Mutex::default(),
+            removed: Mutex::default(),
+        });
+        let (asked, answer) = (Arc::new(tokio::sync::Notify::new()), Arc::default());
+        let journal = Journal::recording();
+        let core = Arc::new(
+            Core::build(
+                config.clone(),
+                Surroundings {
+                    env: Box::new(|_| None),
+                    sleep: Box::new(|_| {}),
+                    gethostbyname: Box::new(|_| None),
+                    monotonic: Box::new(|| 0.0),
+                    reload_state: tmp.path().join("reload-window.json"),
+                },
+                Box::new(Recording::new(|_| Ok(Output::default()))),
+                Box::new(WithSlow(
+                    slow.clone(),
+                    tmp.path().to_path_buf(),
+                    Arc::new(Held(asked.clone(), Arc::clone(&answer))),
+                )),
+                Timing::default(),
+                journal.clone(),
+            )
+            .unwrap(),
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let c = core.clone();
+            let seeding = tokio::spawn(async move { c.seed_allow_list().await });
+            asked.notified().await;
+            write("example.org");
+            assert!(core.reload_config().await);
+            answer.notify_one();
+            seeding.await.unwrap();
+        });
+        assert!(slow.tracked.lock().unwrap().is_empty());
+        let lines: Vec<String> = journal.take().into_iter().map(|e| e.message).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "Domain rule refused: not in allowlist"),
+            "{lines:#?}"
+        );
     }
 }

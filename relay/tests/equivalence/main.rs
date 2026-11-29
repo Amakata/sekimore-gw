@@ -4,7 +4,8 @@
 //! It compares the two readings of `config.yml` (Issue #498), the two Web UIs (Issue #493), and the
 //! periphery (Issue #505): the log followers, `maint`, and the reload window's state file; and the
 //! firewall, the static addresses and the host-side rules (Issue #511); and the DNS server
-//! (Issue #523); and Squid's management (Issue #531).
+//! (Issue #523); and Squid's management (Issue #531); and the orchestrator that drives them
+//! (Issue #547).
 //! `harness.rs` says how the later steps plug in, how the Python side is reached, and when it is
 //! required.
 

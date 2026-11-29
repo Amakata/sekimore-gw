@@ -1,6 +1,5 @@
 //! Squid's management, moved to Rust beside the Python and held to it by the equivalence harness
-//! (0.3.0 plan, "α6"; Issue #531). Not yet run by anything: the Python orchestrator keeps managing
-//! Squid until the core switches over.
+//! (0.3.0 plan, "α6"; Issue #531). Run by the core (`gateway --core`).
 //!
 //! | here | Python |
 //! |---|---|

@@ -294,6 +294,15 @@ both servers on 127.0.0.1 and talks to them over UDP and TCP. The record is re-m
 current tree while the Python server is there
 (`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_dns_server_answers_as_python_does`).
 
+The orchestrator (#547) is compared through the calls it makes to its parts: the cases are
+`relay/tests/fixtures/orchestrator/cases.json`, each a config, its environment, the system's
+answers (`hostname`, `docker inspect`, `ip`, `ss`), the seeding's lookups, the parts' scripted
+answers and a script of steps (build, run, the seeding, saves and the config watcher, reloads,
+the reload window, the relay check, stop). The firewall, the static sets, Squid and the host-side
+rules are recording fakes on both sides, and DNS's lists and question are the real server's. The
+record is re-made from the current tree while the Python orchestrator is there
+(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_orchestrator_drives_its_parts_as_python_does`).
+
 ### The base image (`base/`)
 
 The dev-container base image and the files it distributes live in `base/` and are released

@@ -13,6 +13,7 @@
 //! | α6 | `dns` | a config, the gateway's name and address, upstream answers, a script of queries, clock steps, refreshes and reloads (`dns.rs`) | per step, the reply (header and question as bytes, the answers as a set), the firewall calls, the rows, the upstream lookups and the log lines |
 //! | α6 | `firewall` | a config and a script of calls (`firewall.rs`) | per call, what it returned and the `iptables-legacy` / `ipset` / `nsenter` command lines, recorded by a fake on PATH; the fake's tables at the end |
 //! | α6 | `squid` | a config and its environment, a template, the store's answers, the resolver's answers, a script of calls (`squid.rs`) | per step, what it returned, `squid.conf` (passwords masked, the real bytes hashed) and its mode, the hold page, the `squid` command lines, the lines sent to the control socket, the names resolved, the log lines |
+//! | α6 | `orchestrator` | a config, its environment, the system's answers, the seeding's lookups, the parts' scripted answers, a script of steps (`orchestrator.rs`) | per step, what it returned, the calls to the parts in order, the log lines, the watchers running, the exit code |
 //!
 //! Every comparison is checked against two oracles:
 //!

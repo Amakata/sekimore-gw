@@ -789,8 +789,9 @@ pub fn run(request: &Value) -> Value {
             }
             "seeded" => {
                 let c = core.clone().unwrap();
-                // started once `dns.start` has returned: wait for that first
-                for _ in 0..200 {
+                // started once `dns.start` has returned: wait for that first (it always comes
+                // when DNS started; the bound is for a loaded machine)
+                for _ in 0..3000 {
                     if exited || c.seeding_began() {
                         break;
                     }

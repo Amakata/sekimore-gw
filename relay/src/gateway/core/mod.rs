@@ -26,8 +26,8 @@
 //! failure ends the start: nothing after it runs, and DNS never opens — S1); the host-side
 //! rules; the static sets and their rules (a failure ends the start); the egress mode; block
 //! logging (a failure is logged); Squid's config; the credential, upstream-name and relay
-//! watchers. Then Squid starts, the host-side watcher, the config watcher and the seeding
-//! start, and DNS opens last.
+//! watchers. Then Squid starts, the host-side watcher and the config watcher start, DNS opens,
+//! and the seeding starts behind it (#481: port 53 never waits for a resolver).
 //!
 //! What ends the start: a failed default deny, static set or static rule (`Initialization failed,
 //! exiting`, exit 1), and what Python let out as an exception before DNS (an address range the
@@ -301,7 +301,7 @@ pub struct Core {
     watched: Mutex<(String, i128)>,
     assemble: Mutex<Box<dyn Assemble>>,
     surroundings: Surroundings,
-    system: Mutex<Box<dyn Runner>>,
+    system: Arc<Mutex<Box<dyn Runner>>>,
     timing: Timing,
     journal: Journal,
 }
@@ -456,7 +456,7 @@ impl Core {
             watched: Mutex::new((String::new(), 0)),
             assemble: Mutex::new(assemble),
             surroundings,
-            system: Mutex::new(system),
+            system: Arc::new(Mutex::new(system)),
             timing,
             journal,
         })
@@ -497,16 +497,20 @@ impl Core {
         j.info("Initializing Security Gateway...", &[]);
         let settings = self.settings();
 
-        // An upstream proxy inside our own bridge subnet fails like a firewall problem
+        // An upstream proxy inside our own bridge subnet fails like a firewall problem. A name
+        // lookup and a child process: on the blocking pool
         {
             let upstream = settings.proxy.upstream_proxy.clone();
-            let mut system = lock(&self.system);
-            detect::upstream_proxy_shadowed(
-                upstream.as_deref(),
-                system.as_mut(),
-                &self.surroundings.gethostbyname,
-                j,
-            );
+            let (system, journal, me) = (self.system.clone(), j.clone(), self.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                detect::upstream_proxy_shadowed(
+                    upstream.as_deref(),
+                    lock(&system).as_mut(),
+                    &me.surroundings.gethostbyname,
+                    &journal,
+                );
+            })
+            .await;
         }
 
         // 1. The default deny: nothing after this runs unless it is in place (S1)
@@ -677,12 +681,13 @@ impl Core {
 
     /// The seeding (#481), behind DNS: started once port 53 is open, never in front of it.
     pub fn start_seeding(self: &Arc<Self>) {
-        self.seeding_began
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         let me = self.clone();
         lock(&self.tasks).seed = Some(tokio::spawn(async move {
             me.seed_allow_list().await;
         }));
+        // after the task is in place, so that whoever sees the flag finds the task
+        self.seeding_began
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether the seeding was started (DNS opened).
@@ -854,8 +859,12 @@ impl Core {
 
     /// `_warn_if_relay_not_listening(port)` after its delay.
     pub async fn relay_check(&self, port: i128) -> bool {
-        let mut system = lock(&self.system);
-        detect::relay_listening(system.as_mut(), port, &self.journal)
+        let (system, journal) = (self.system.clone(), self.journal.clone());
+        tokio::task::spawn_blocking(move || {
+            detect::relay_listening(lock(&system).as_mut(), port, &journal)
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// One look of the config watcher: a change to `config.yml` since the last look is applied

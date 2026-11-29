@@ -15,19 +15,23 @@
 //! Also here, for the operator: `maint` (`src/maint.py`: the reload window and the log database)
 //! and `ready` (does the Web UI answer; what `sgw` waits on after a recreate).
 //!
-//! The core's first parts are here too, not yet run by anything (0.3.0 plan, "α6"; Issue #511):
+//! The core's parts are here too (0.3.0 plan, "α6"; Issue #511):
 //! the firewall (`firewall`, owned by one thread: `firewall_owner`), the static addresses
 //! (`static_ips`) and the host-side rules (`host_enforcement`), driving the same binaries as the
-//! Python ones through `runner`. The Python orchestrator keeps driving the firewall until the core
-//! switches over.
+//! Python ones through `runner`.
 //!
 //! The DNS server is here too (`dns`, with its codec `dns_wire`, its cache `dns_cache` and the
-//! address filter `resolved_ips`; Issue #523), not yet run either: it decides through `Rules`,
+//! address filter `resolved_ips`; Issue #523): it decides through `Rules`,
 //! admits through the firewall's owner, and writes the same rows as the Python server.
 //!
-//! Squid's management is here too (`squid`; Issue #531), not yet run either: `squid.conf` from the
-//! template, Squid driven through `runner`, the upstream proxy's credential read over the relay's
-//! control socket (never from the store itself: its key stays in `serve`), and the two watches.
+//! Squid's management is here too (`squid`; Issue #531): `squid.conf` from the template, Squid
+//! driven through `runner`, the upstream proxy's credential read over the relay's control socket
+//! (never from the store itself: its key stays in `serve`), and the two watches.
+//!
+//! The core (`core`; Issue #547) drives them: start-up in the orchestrator's order, the seeding,
+//! the config watcher with the reload window, the reload, the watchers and the cleanup. It runs
+//! only with `gateway --core`; until the image starts it that way, the Python orchestrator is the
+//! core and this process holds the log followers alone. The two never run together.
 
 #![deny(
     clippy::unwrap_used,
