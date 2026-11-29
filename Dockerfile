@@ -38,6 +38,13 @@ RUN T="$(cat /tmp/t)" \
     && install -m 0755 "target/$T/release/sekimore-relay" /sekimore-relay \
     && install -m 0755 "target/$T/release/sgw-agent" /sgw-agent
 
+# ---- uv ----
+# What installs the Python dependencies below. Only the build runs it: the two RUNs that need it
+# bind-mount the binary from this stage, so it is in no layer of the image (#540). Installed with
+# pip into the image, as it used to be, it was 32 MB that nothing ran after the build, at whatever
+# version PyPI served that day. Pinned here, Dependabot's docker updater moves it with the base image.
+FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+
 # ---- gateway ----
 FROM python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
 
@@ -72,6 +79,11 @@ ARG DEBIAN_SNAPSHOT=20261020T000000Z
 # What stays although nothing calls it, because a package below depends on it: Perl (squid ->
 #   libdbi-perl), squid-langpack (squid-common), logrotate and cron (squid), systemd
 #   (cron-daemon-common). ca-certificates (squid's Recommends) comes with the base image.
+#   squid-langpack's files stay too: they are Squid's error pages in each language a client may
+#   ask for, 0.4 MB compressed, and without them such a client gets the English page instead.
+# Not here, because nothing in the gateway, `sgw` or the docs runs it: bind9-dnsutils (`dig`,
+#   `nslookup`). It was kept for an operator in `sgw shell`; `getent hosts` and the gateway's
+#   own dnspython (`python -c "import dns.resolver; …"`) answer the same questions (#540).
 #
 # iptables: iptables-legacy (the gateway's own rules), iptables-nft / iptables-legacy (the host's
 #   rules, run through nsenter); ipset: the per-domain allow sets
@@ -79,7 +91,6 @@ ARG DEBIAN_SNAPSHOT=20261020T000000Z
 # procps: ps / top / pgrep, for an operator in `sgw shell`; nothing in the gateway calls them
 # squid: the HTTP proxy; ulogd2: the firewall's block log
 # openssh-client: ssh / ssh-add / ssh-keyscan / ssh-keygen, used when the relay reaches out to the upstream git
-# bind9-dnsutils: what `dnsutils` resolved to — the latter is a virtual name trixie has no package for
 # openssl: the CLI, for `sekimore-relay check` (#206). Where rustls gets HandshakeFailure from a
 #   TLS upstream proxy, `openssl s_client -brief` still completes — OpenSSL has the RSA key
 #   exchange rustls does not — and names the protocol and cipher the proxy actually offers. The
@@ -101,7 +112,6 @@ RUN set -eu \
         iptables=1.8.11-2 \
         ipset=7.22-1+b1 \
         iproute2=6.15.0-1 \
-        bind9-dnsutils=1:9.20.26-1~deb13u1 \
         procps=2:4.0.4-9 \
         squid=6.13-2+deb13u3 \
         ulogd2=2.0.8-3 \
@@ -127,9 +137,6 @@ RUN set -eu \
 # Working directory
 WORKDIR /app
 
-# Install uv
-RUN pip install --no-cache-dir --no-compile uv
-
 # Dependencies first, from the lock alone. The source arrives after, so editing it does not
 # rebuild site-packages — the same shape the relay-builder stage above uses for cargo.
 #
@@ -143,11 +150,20 @@ RUN pip install --no-cache-dir --no-compile uv
 # --no-cache keeps /root/.cache/uv out of the image. It is size-neutral — uv hardlinks from the
 # cache into site-packages, so the bytes were never duplicated — but a cache directory in an image
 # that never installs again is clutter, and one less thing to explain in a layer diff.
+#
+# uv itself is bind-mounted from its stage, like the manifests (#540). pip, which the base image
+# ships, goes here too: nothing in the image installs anything after this line. Its bytes stay in
+# the base image's layer, so this saves nothing to pull; it takes an unused installer off the
+# gateway's PATH.
 RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
     --mount=type=bind,source=uv.lock,target=/app/uv.lock \
     --mount=type=bind,source=README.md,target=/app/README.md \
+    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
     uv export --frozen --no-dev --no-emit-project --quiet -o /tmp/requirements.txt \
     && uv pip install --system --no-cache -r /tmp/requirements.txt \
+    && uv pip uninstall --system --no-cache pip \
+    # the base image's `pip -> pip3` link, which pip's own record does not list
+    && rm -f /usr/local/bin/pip \
     && rm -f /tmp/requirements.txt \
     # uv does not compile bytecode today; this holds if that default ever changes
     && find /usr/local/lib/python3.14/site-packages -name '__pycache__' -type d -prune -exec rm -rf {} +
@@ -167,7 +183,8 @@ COPY agent-setup.sh /usr/local/share/sekimore/agent-setup.sh
 # it) and includes it, so the tasks and the relay that serves them always come from one release.
 # Two languages, as with agent-guide.{en,ja}.md: the descriptions are what `mise tasks` prints on
 # the operator's terminal. The task set is the same in both, and a test holds them to that.
-RUN uv pip install --system --no-cache --no-deps . \
+RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
+    uv pip install --system --no-cache --no-deps . \
     && find /usr/local/lib/python3.14/site-packages /app/src -name '__pycache__' -type d -prune -exec rm -rf {} +
 
 # sekimore-relay binary (starts only when config.yml has a git-relay handler)
