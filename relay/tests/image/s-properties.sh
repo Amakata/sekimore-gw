@@ -181,12 +181,16 @@ print("marker in any response:", hits)
 PY
     echo "marker in the gateway's log: $(docker logs "$p-gw" 2>&1 | grep -c "$MARKER" || true)"
 
-    echo "== S9: the Web UI with the relay misconfigured"
+    echo "== S9: the relay misconfigured; serve started again (as after a crash) runs the Web UI alone"
+    docker exec "$p-gw" sed -i 's/repos: \[\]/repos: [{name: noslash}]/' /etc/sekimore/config.yml
     rc=0; docker exec "$p-gw" sekimore-relay needs-relay >/dev/null 2>&1 || rc=$?
     echo "needs-relay: rc=$rc"
+    docker exec "$p-gw" pkill -f "sekimore-relay --config /etc/sekimore/config.yml serve" || true
+    sleep 5
     rc=0; docker exec "$p-gw" sekimore-relay ready >/dev/null 2>&1 || rc=$?
     echo "ready: rc=$rc"
-    docker logs "$p-gw" 2>&1 | grep -E "serve|Web UI" | sed -E 's/^\[[^]]*\] *//' | head -5
+    docker logs "$p-gw" 2>&1 | grep -E "serving the Web UI only|serve exited" | sed -E 's/^\[[^]]*\] *//' | tail -2
+    dns "$p" web/A
 } >"$OUT/main.out" 2>&1
 docker logs "$p-gw" >"$OUT/main.log" 2>&1 || true
 cleanup "$p"
