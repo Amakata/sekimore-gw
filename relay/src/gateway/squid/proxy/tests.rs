@@ -256,6 +256,28 @@ fn the_login_is_escaped_so_squid_reads_it_back() {
     );
 }
 
+/// test_a_password_with_a_space_a_newline_or_a_backslash_is_escaped_not_refused: one token
+/// that decodes back to the password, byte for byte.
+#[test]
+fn an_escaped_login_decodes_back_to_itself() {
+    let pw = "not real p w\n#\\${service_name}\u{e9}%41\\";
+    let escaped = squid_login_escape(pw);
+    assert!(!escaped
+        .chars()
+        .any(|c| c.is_whitespace() || c == '\\' || c == '$'));
+    let mut bytes = Vec::new();
+    let mut it = escaped.bytes();
+    while let Some(b) = it.next() {
+        if b == b'%' {
+            let hex = [it.next().unwrap(), it.next().unwrap()];
+            bytes.push(u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap());
+        } else {
+            bytes.push(b);
+        }
+    }
+    assert_eq!(String::from_utf8(bytes).unwrap(), pw);
+}
+
 #[test]
 fn a_nul_is_never_written_and_holds_instead() {
     let f = Fixture::new();

@@ -699,6 +699,24 @@ mod tests {
         }
     }
 
+    // it_accepts_what_an_escape_carries, it_names_a_nul_or_a_lone_surrogate_and_not_the_value
+    #[test]
+    fn credential_problem_names_only_a_nul() {
+        for ok in ["p w", "a\nb", "#", "\\", "${x}", "\u{e9}", "%", "\u{7f}"] {
+            assert_eq!(credential_problem("alice", ok), None, "{ok:?}");
+        }
+        let said = credential_problem("alice", "sec\0ret").unwrap();
+        assert_eq!(
+            said,
+            "the password contains a NUL character, which Squid's login= cannot carry"
+        );
+        assert!(!said.contains("sec"));
+        assert_eq!(
+            credential_problem("al\0ice", "x").unwrap(),
+            "the user name contains a NUL character, which Squid's login= cannot carry"
+        );
+    }
+
     #[test]
     fn debug_never_shows_a_value() {
         let r = Reading::Set(Secret::new("alice".into()), Secret::new("hunter2".into()));

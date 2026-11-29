@@ -24,6 +24,10 @@
 //! The DNS server is here too (`dns`, with its codec `dns_wire`, its cache `dns_cache` and the
 //! address filter `resolved_ips`; Issue #523), not yet run either: it decides through `Rules`,
 //! admits through the firewall's owner, and writes the same rows as the Python server.
+//!
+//! Squid's management is here too (`squid`; Issue #531), not yet run either: `squid.conf` from the
+//! template, Squid driven through `runner`, the upstream proxy's credential read over the relay's
+//! control socket (never from the store itself: its key stays in `serve`), and the two watches.
 
 #![deny(
     clippy::unwrap_used,
