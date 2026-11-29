@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.2.83 -->
+<!-- reviewed-up-to: 0.2.84 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -43,6 +43,7 @@
 | 0.2.64 〜 0.2.65 | 下の 0.2.66。**`sgw check` をスクリプトが実行する場合だけ** |
 | 0.2.66 〜 0.2.68 | 下の 0.2.69。**`devcontainer.json` か `post-create.sh` を編集した場合だけ** |
 | 0.2.69 〜 0.2.70 | 下の 0.2.71。**すべてのプロジェクト: Dockerfile に `sgw-install-ai` の行があるか確かめ、Rebuild Container** |
+| 0.2.71 〜 0.2.83 | 下の 0.2.84。**自前の Squid テンプレートがある場合だけ** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -938,3 +939,23 @@ USER vscode
 この行が無いと dev コンテナに `claude` も `codex` も無く、`sgw verify` が警告します。
 `sgw-install-ai claude codex skills` は指定したものだけを入れます。どれも要らなければ、更新の後で
 この行を消してください。`sgw update` が足すのは 1 回だけです。
+
+## 0.2.84 Squid のテンプレートを、雛形がマウントする場所から読む
+
+gateway が Squid のテンプレート（`.devcontainer/config/squid/squid.conf.template`。あなたのファイル）
+から生成する Squid 設定に、2 つの変更があります。
+
+gateway は、テンプレートを `/etc/squid/templates/squid.conf.template` からも読むようになりました。
+雛形の compose はここにマウントします。以前は `/etc/squid/squid.conf.template` だけを見ていたため、
+雛形から作ったプロジェクトでは Squid がディストリビューション既定の設定で動き、すべてのリクエストを
+拒否していました。更新後は Squid が生成した設定で動き、proxy が使えるようになります。`sgw verify` が
+これを確かめます。
+
+`resolve_allow_cidrs` の範囲や gateway 自身のネットワークにあるアドレスへのリクエストは、ほかのアドレス
+と同じく `allow_domains` で決まります。生成するルールは
+`http_access deny denied_destinations !allowed_destinations` で、アドレスの拒否に対する例外だけです。
+
+**テンプレートに `http_access allow allowed_destinations` がある場合だけ:** その行を消してください。
+gateway はその行のあるテンプレートを拒み、ログに行を示し、Squid の設定を書きません。宛先の
+`http_access` は生成されるブロックから来るので、それを書いていないテンプレートは何もしなくて
+かまいません。
