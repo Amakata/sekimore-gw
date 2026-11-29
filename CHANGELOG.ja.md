@@ -11,6 +11,12 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.2.82（2026-11-29）
+
+### Enhancement
+
+- gateway イメージは `uv`、`pip`、`dig`、`nslookup` を持たない。uv はイメージのビルド中だけ使い、`bind9-dnsutils` は入れない。arm64 の圧縮サイズは約 122MB -> 101MB。`sgw shell` では `dig` の代わりに `getent hosts` が同じことを答える (#543)
+
 ## 0.2.81（2026-11-29）
 
 ### Security

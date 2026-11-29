@@ -12,6 +12,12 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.82 (2026-11-29)
+
+### Enhancement
+
+- the gateway image no longer holds `uv`, `pip`, `dig` or `nslookup` (uv runs only during the build; no `bind9-dnsutils`): about 122 MB -> 101 MB compressed on arm64. In `sgw shell`, `getent hosts` answers what `dig` did (#543)
+
 ## 0.2.81 (2026-11-29)
 
 ### Security
