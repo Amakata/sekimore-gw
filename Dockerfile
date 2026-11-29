@@ -60,7 +60,24 @@ ENV PYTHONDONTWRITEBYTECODE=1
 # on a schedule, not when something breaks; `test_supply_chain_pins.py` fails once it is stale.
 ARG DEBIAN_SNAPSHOT=20261020T000000Z
 
-# System package installation
+# System package installation. Only what something in this image runs (#520):
+#
+# --no-install-recommends: Recommends are what brought git, a second Python (Debian's 3.13 beside
+#   the image's own), xauth, exim and nftables in, none of which anything here calls. A package
+#   one of the lines below needs is named on it, not left to arrive as a Recommends.
+# docker-cli, not docker.io: the gateway runs two client commands against the socket it is given
+#   (`docker network inspect`, `docker inspect`); it never runs a daemon, a build or a container.
+#   docker.io is the engine (containerd, runc, buildx: ~220 MB) and depends on this same
+#   docker-cli, so the `docker` binary is the one the image always had.
+# What stays although nothing calls it, because a package below depends on it: Perl (squid ->
+#   libdbi-perl), squid-langpack (squid-common), logrotate and cron (squid), systemd
+#   (cron-daemon-common). ca-certificates (squid's Recommends) comes with the base image.
+#
+# iptables: iptables-legacy (the gateway's own rules), iptables-nft / iptables-legacy (the host's
+#   rules, run through nsenter); ipset: the per-domain allow sets
+# iproute2: ip (addresses, the default route), ss (the compose healthcheck)
+# procps: ps / top / pgrep, for an operator in `sgw shell`; nothing in the gateway calls them
+# squid: the HTTP proxy; ulogd2: the firewall's block log
 # openssh-client: ssh / ssh-add / ssh-keyscan / ssh-keygen, used when the relay reaches out to the upstream git
 # bind9-dnsutils: what `dnsutils` resolved to — the latter is a virtual name trixie has no package for
 # openssl: the CLI, for `sekimore-relay check` (#206). Where rustls gets HandshakeFailure from a
@@ -80,7 +97,7 @@ RUN set -eu \
         'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
         > /etc/apt/sources.list.d/snapshot.sources \
     && apt-get update \
-    && apt-get install -y \
+    && apt-get install -y --no-install-recommends \
         iptables=1.8.11-2 \
         ipset=7.22-1+b1 \
         iproute2=6.15.0-1 \
@@ -88,7 +105,7 @@ RUN set -eu \
         procps=2:4.0.4-9 \
         squid=6.13-2+deb13u3 \
         ulogd2=2.0.8-3 \
-        docker.io=26.1.5+dfsg1-9+deb13u1 \
+        docker-cli=26.1.5+dfsg1-9+deb13u1 \
         openssh-client=1:10.0p1-7+deb13u4 \
         openssl=3.5.7-1~deb13u3 \
     && rm -rf /var/lib/apt/lists/* \
@@ -99,9 +116,10 @@ RUN set -eu \
     # timestamp normalisation had done its half.
     #
     # machine-id must be *empty*, not absent: systemd and dbus treat an empty one as
-    # "first boot, generate at runtime", while a missing one is an error.
+    # "first boot, generate at runtime", while a missing one is an error. dbus is no longer
+    # installed (it came with docker.io), so its directory is only there if something brings it back.
     && : > /etc/machine-id \
-    && : > /var/lib/dbus/machine-id \
+    && { [ ! -d /var/lib/dbus ] || : > /var/lib/dbus/machine-id; } \
     && rm -f /var/log/alternatives.log /var/log/dpkg.log \
              /var/log/apt/history.log /var/log/apt/term.log \
              /var/cache/ldconfig/aux-cache
