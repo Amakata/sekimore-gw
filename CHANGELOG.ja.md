@@ -11,6 +11,18 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.2.83（2026-11-29）
+
+### Security
+
+- 起動時の seeding が、`allow_domains` にあって block、ignore、`deny` ハンドラのいずれかにも当たる名前を許可していた。DNS は拒んでも、そのアドレスは reload まで allow ipset に残った。DNS サーバー自身の判定を使うようにした (#550)
+- 影響を受けるのは、許可した名前が `block_domains`（完全一致またはワイルドカード）、`ignore_domains`、`deny` ハンドラにも当たる設定。更新すること。それまでは reload するか、その名前を `allow_domains` から外せば消える (#550)
+
+### Enhancement
+
+- `repos[].bases` の項目に glob を書ける。`push` や `tags` と同じ照合 (`bases: [main, "feat/*"]`)。`*` や `?` のない項目は従来どおりで、glob に合うブランチへ push する権利は生じない (#552)
+- `bases` が空でないとき、`refs/pr/<branch>` は glob の有無にかかわらず従来どおり拒否される (#552)
+
 ## 0.2.82（2026-11-29）
 
 ### Enhancement
