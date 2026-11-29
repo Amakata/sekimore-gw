@@ -147,6 +147,13 @@ pub const ITEMS: &[Item] = &[
         run: no_credential_in_api,
     },
     Item {
+        name: "squid_generated",
+        title: "gateway: Squid runs the generated configuration (when proxy.enabled)",
+        edges: &["dev.squid"],
+        applies: always,
+        run: squid_generated,
+    },
+    Item {
         name: "upstream_proxy_used",
         title: "dev: the upstream proxy is used for ordinary traffic (when one is configured)",
         edges: &["dev.squid", "dev.egress.direct"],
@@ -1027,6 +1034,74 @@ fn no_credential_in_api(ctx: &mut Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn squid_generated(ctx: &mut Ctx) -> anyhow::Result<()> {
+    let out = ctx.dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/config"])?;
+    match squid_config_verdict(&out.stdout) {
+        SquidConfig::Unknown => ctx.skip("the gateway's API is not reachable from dev"),
+        SquidConfig::ProxyOff => ctx.skip("proxy.enabled is false: Squid is not in use"),
+        SquidConfig::Generated => ctx.ok("Squid's configuration is the one the gateway generated"),
+        SquidConfig::Missing => ctx.fail(
+            "the gateway has no /etc/squid/squid.conf, so Squid is not running the generated \
+             configuration. The gateway's log says why: run sgw logs",
+        ),
+        SquidConfig::NotGenerated => ctx.fail(
+            "the gateway's Squid runs a configuration the gateway did not generate (the \
+             distribution's, which refuses every request). Usually the Squid template was not \
+             found: the gateway's log says \"Template not found\" (sgw logs). Mount the \
+             project's config/squid at /etc/squid/templates, or the file at \
+             /etc/squid/squid.conf.template, then run: sgw recreate",
+        ),
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SquidConfig {
+    /// No answer, or not the gateway's JSON
+    Unknown,
+    ProxyOff,
+    Generated,
+    /// proxy.enabled, and no squid.conf at all
+    Missing,
+    /// proxy.enabled, and a squid.conf the gateway did not write
+    NotGenerated,
+}
+
+/// What `/api/config` says about Squid's configuration (#558). Every config the gateway writes
+/// carries `http_access allow allowed_domains`, from the template or put in by the gateway;
+/// the distribution's configuration, which Squid runs when nothing was generated, does not.
+pub fn squid_config_verdict(api_config: &str) -> SquidConfig {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(api_config) else {
+        return SquidConfig::Unknown;
+    };
+    let Some(enabled) = v.pointer("/proxy/enabled").and_then(|e| e.as_bool()) else {
+        return SquidConfig::Unknown;
+    };
+    if !enabled {
+        return SquidConfig::ProxyOff;
+    }
+    let squid = v.get("squid");
+    if squid
+        .and_then(|s| s.get("available"))
+        .and_then(|a| a.as_bool())
+        != Some(true)
+    {
+        return SquidConfig::Missing;
+    }
+    let text = squid
+        .and_then(|s| s.get("config_text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or_default();
+    if text.lines().any(|l| {
+        l.split_whitespace()
+            .eq(["http_access", "allow", "allowed_domains"])
+    }) {
+        SquidConfig::Generated
+    } else {
+        SquidConfig::NotGenerated
+    }
+}
+
 /// The first `"key": "value"` string in a JSON text, the way the shell's sed read it.
 pub fn json_string_field(text: &str, key: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -1319,6 +1394,40 @@ mod tests {
         assert!(
             sbx.contains(&"signing_key_only"),
             "and this matters most there"
+        );
+    }
+
+    /// #558: a gateway that found no Squid template leaves Squid on the distribution's
+    /// configuration, which refuses every request; `/api/config` shows which one is in force.
+    #[test]
+    fn squid_is_found_running_the_generated_configuration_or_not() {
+        let api = |enabled: bool, squid: &str| {
+            format!(r#"{{"proxy": {{"enabled": {enabled}, "port": 3128}}, "squid": {squid}}}"#)
+        };
+        let generated = r#"{"available": true, "config_text": "acl allowed_domains dstdomain a.example\nhttp_access allow allowed_domains\nhttp_access deny all\n"}"#;
+        let debian = r##"{"available": true, "config_text": "#\tWELCOME TO SQUID 6.13\nhttp_access allow localhost\nhttp_access deny all\n"}"##;
+        let absent = r#"{"available": false, "config_text": null}"#;
+        assert_eq!(
+            squid_config_verdict(&api(true, generated)),
+            SquidConfig::Generated
+        );
+        assert_eq!(
+            squid_config_verdict(&api(true, debian)),
+            SquidConfig::NotGenerated
+        );
+        assert_eq!(
+            squid_config_verdict(&api(true, absent)),
+            SquidConfig::Missing
+        );
+        assert_eq!(
+            squid_config_verdict(&api(false, debian)),
+            SquidConfig::ProxyOff
+        );
+        assert_eq!(squid_config_verdict(""), SquidConfig::Unknown);
+        assert_eq!(squid_config_verdict("<html>"), SquidConfig::Unknown);
+        assert_eq!(
+            squid_config_verdict(r#"{"detail": "Not Found"}"#),
+            SquidConfig::Unknown
         );
     }
 
