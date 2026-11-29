@@ -18,7 +18,7 @@ from watchdog.observers import Observer
 
 from . import constants
 from .config import Config, load_config
-from .dns_server import DNSServer
+from .dns_server import NOT_IN_ALLOWLIST, DNSServer
 from .domains import domain_matches
 from .firewall import FirewallManager
 from .host_enforcement import HostEnforcement
@@ -987,28 +987,24 @@ class SecurityGatewayOrchestrator:
         name = domain.lower().rstrip(".")
         return name in {d.lower().rstrip(".") for d in self.config.relay_domains()}
 
-    def _admission_refused(self, domain: str) -> tuple[str, bool] | None:
+    def _admission_refused(
+        self, domain: str, addresses: list[str] | None = None
+    ) -> tuple[str, bool] | None:
         """Why `domain`'s addresses may not enter the allow ipset now, or None if they may.
 
-        Returns (reason, in force): `in force` is True when "no entry" is the rule working, as
-        for a relayed domain or `direct_egress: deny`, and False when the rule cannot be applied.
-        Reads only the live config, so a caller that awaited in between asks again.
+        Returns (reason, in force): `in force` is True when "no entry" is the configuration
+        working — a blocked, ignored or relayed name, a `deny` handler, `direct_egress: deny`, an
+        address in a denied range — and False when the rule cannot be applied (the name is not
+        on the allow list, as when a reload dropped it while its start-up lookup was out).
+
+        #548: the DNS server's own question, so seeding admits exactly what a query would. It
+        used to ask three questions of its own and admitted a name DNS blocks, ignores or denies.
+        Reads only the lists in force now, so a caller that awaited in between asks again.
         """
-        # A domain the relay answers for keeps its real address out of the allow ipset,
-        # whichever path got here. Reachable by address, it would bypass the relay entirely.
-        if self._is_relayed(domain):
-            return ("Domain rule refused: the relay answers for it", True)
-        # #212: `proxy.direct_egress: deny` keeps every allow_domains address out of the ipset,
-        # so dev's only route out is Squid and its upstream. DNS still answers, so the name
-        # resolves and a client that honours HTTP_PROXY works unchanged. Nothing to resolve or
-        # program here, and success is the honest answer: the rule is in force, as "no entry".
-        if self.config.proxy.direct_egress_denied():
-            return ("Domain rule skipped: direct egress denied", True)
-        # #481: the same list the DNS path admits by. A reload can drop the name while its
-        # start-up lookup is still out; programming the answer then would re-admit it.
-        if not self.dns_server._is_allowed(domain):
-            return ("Domain rule refused: not on the allow list", False)
-        return None
+        reason = self.dns_server._not_admitted_because(domain, addresses)
+        if reason is None:
+            return None
+        return (f"Domain rule refused: {reason}", reason != NOT_IN_ALLOWLIST)
 
     async def apply_domain_rule(
         self, domain: str, action: str = "allow", *, executor: Executor | None = None
@@ -1045,14 +1041,15 @@ class SecurityGatewayOrchestrator:
             )
             return False
 
+        ips, ttl = result
+
         # The lookup awaited, and a reload may have run meanwhile. Nothing awaits from here to
-        # setup_domain, so this check and the ipset write see the same config.
-        refused = self._admission_refused(domain)
+        # setup_domain, so this check and the ipset write see the same config. The addresses
+        # too: a range denied meanwhile refuses the answer, as on the query path (#530).
+        refused = self._admission_refused(domain, ips)
         if refused:
             log_system_event(refused[0], domain=domain)
             return refused[1]
-
-        ips, ttl = result
 
         # 2. Keep only IPv4 addresses (the ipset uses family inet, IPv4 only)
         ipv4_ips = []
@@ -1541,6 +1538,8 @@ class SecurityGatewayOrchestrator:
         """The allow_domains entries resolved at start-up: exact names the relay does not serve.
 
         A wildcard (leading ".") names no host to resolve; it is admitted when a query arrives.
+        Skipping a relayed name here only saves its lookup: apply_domain_rule asks the DNS
+        server's question of every name, before and after the lookup (#548).
         """
         out: list[str] = []
         for domain in self.config.allow_domains:

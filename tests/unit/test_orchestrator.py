@@ -2808,7 +2808,7 @@ def describe_direct_egress():
 
         # True, not False: the rule *is* in force, expressed as "no ipset entry". Returning
         # False would make initialize() log it as a failure on every allowed domain.
-        assert await orch.apply_domain_rule("example.com", action="allow") is True
+        assert await orch.apply_domain_rule("pypi.org", action="allow") is True
         orch.firewall.setup_domain.assert_not_called()
 
     @pytest.mark.asyncio
@@ -3435,3 +3435,138 @@ proxy:
         )
         assert str(DNSRecord.parse(data).rr[0].rdata) == "151.101.0.223"
         orch.firewall.setup_domain.assert_called_once_with("pypi.org", ["151.101.0.223"])
+
+
+def describe_seeding_admits_what_a_query_would():
+    """#548: start-up seeding asks the DNS server's question, so a name DNS refuses — blocked,
+    ignored, a `deny` handler — is not admitted by address either, and a late answer is judged
+    against the ranges in force when it arrives."""
+
+    allow = """
+allow_domains:
+  - api.example.com
+  - www.example.org
+network:
+  lan_subnets:
+    - "172.20.0.0/16"
+proxy:
+  enabled: false
+database_path: /tmp/test.db
+"""
+
+    def _tools(cmd, **_kw):
+        """iptables / ipset succeed; deleting the NFLOG rule reports "not found" (ends the loop)."""
+        if len(cmd) > 1 and cmd[1] == "-D" and "--nflog-prefix" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr="No such rule")
+        return Mock(returncode=0, stdout="", stderr="")
+
+    deny_direct_egress = (
+        "proxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:8080\n  direct_egress: deny\n"
+    )
+
+    def _orch(tmp_path, extra="", proxy=""):
+        config_file = tmp_path / "config.yml"
+        config_file.write_text(
+            allow.replace("proxy:\n  enabled: false\n", proxy) if proxy else allow + extra
+        )
+        with patch("subprocess.run", side_effect=_tools):
+            orch = SecurityGatewayOrchestrator(config_path=config_file)
+        orch.config_observer = None
+        orch.proxy_manager = None
+        answers = {"api.example.com": ["192.0.2.10"], "www.example.org": ["198.51.100.20"]}
+
+        async def lookup(domain, query_type="A", **kwargs):
+            return (answers[domain], 300)
+
+        orch.dns_server._resolve_domain = AsyncMock(side_effect=lookup)
+        return orch, config_file
+
+    async def _seed(orch):
+        with patch("subprocess.run", side_effect=_tools):
+            await orch._seed_allow_list()
+
+    @pytest.mark.parametrize(
+        "extra, reason",
+        [
+            ("block_domains:\n  - api.example.com\n", "blocked"),
+            ("block_domains:\n  - .example.com\n", "blocked"),
+            ("ignore_domains:\n  - api.example.com\n", "ignored"),
+            ("domain_handlers:\n  api.example.com:\n    handler: deny\n", "domain_handlers: deny"),
+        ],
+    )
+    @patch("src.orchestrator.log_warning")
+    @patch("src.orchestrator.log_system_event")
+    async def a_name_dns_refuses_is_not_seeded(mock_event, mock_warn, tmp_path, extra, reason):
+        orch, _ = _orch(tmp_path, extra)
+        assert orch.dns_server._not_admitted_because("api.example.com") == reason
+
+        await _seed(orch)
+
+        assert sorted(orch.firewall.domain_ipsets) == ["www.example.org"]
+        looked_up = [c.args[0] for c in orch.dns_server._resolve_domain.call_args_list]
+        assert looked_up == ["www.example.org"]
+        assert ((f"Domain rule refused: {reason}",), {"domain": "api.example.com"}) in [
+            (c.args, c.kwargs) for c in mock_event.call_args_list
+        ]
+        # The rule is in force as "no entry": not a failed seed
+        mock_warn.assert_not_called()
+        summary = mock_event.call_args_list[-1]
+        assert summary.args[0] == "Allow list seeded"
+        assert (summary.kwargs["applied"], summary.kwargs["failed"]) == ("2", "0")
+
+    async def a_relayed_name_is_refused_even_past_the_early_skip(tmp_path):
+        orch, _ = _orch(
+            tmp_path,
+            "domain_handlers:\n  api.example.com:\n    handler: github\n"
+            "relay:\n  project:\n    name: t\n    repos: []\n",
+        )
+        assert orch._domains_to_seed() == ["www.example.org"]
+        with patch.object(orch, "_domains_to_seed", return_value=list(orch.config.allow_domains)):
+            await _seed(orch)
+        assert sorted(orch.firewall.domain_ipsets) == ["www.example.org"]
+
+    async def nothing_is_admitted_under_direct_egress_deny(tmp_path):
+        orch, _ = _orch(tmp_path, proxy=deny_direct_egress)
+        with patch("subprocess.run", side_effect=_tools):
+            assert await orch.apply_domain_rule("www.example.org") is True
+        assert orch.firewall.domain_ipsets == {}
+
+    @patch("src.orchestrator.log_warning")
+    @patch("src.orchestrator.log_system_event")
+    async def a_late_answer_in_a_range_a_reload_denied_is_not_admitted(
+        mock_event, mock_warn, tmp_path
+    ):
+        orch, config_file = _orch(tmp_path)
+        answer = asyncio.Event()
+        lookup = orch.dns_server._resolve_domain.side_effect
+
+        async def slow(domain, query_type="A", **kwargs):
+            await answer.wait()
+            return await lookup(domain, query_type)
+
+        orch.dns_server._resolve_domain = slow
+        with patch("subprocess.run", side_effect=_tools):
+            task = asyncio.create_task(orch._seed_allow_list())
+            await asyncio.sleep(0.05)
+            # the reload runs on the same loop while both lookups are out; its withdrawal finds
+            # nothing to take back yet
+            config_file.write_text(allow + 'resolve_deny_cidrs:\n  - "192.0.2.0/24"\n')
+            assert await orch.reload_config() is True
+            answer.set()
+            await task
+
+        assert sorted(orch.firewall.domain_ipsets) == ["www.example.org"]
+        mock_warn.assert_not_called()
+        summary = mock_event.call_args_list[-1]
+        assert summary.args[0] == "Allow list seeded"
+        assert (summary.kwargs["applied"], summary.kwargs["failed"]) == ("2", "0")
+
+    async def a_seeded_name_a_reload_blocks_is_withdrawn(tmp_path):
+        orch, config_file = _orch(tmp_path)
+        await _seed(orch)
+        assert sorted(orch.firewall.domain_ipsets) == ["api.example.com", "www.example.org"]
+
+        config_file.write_text(allow + "block_domains:\n  - api.example.com\n")
+        with patch("subprocess.run", side_effect=_tools):
+            assert await orch.reload_config() is True
+        assert sorted(orch.firewall.domain_ipsets) == ["www.example.org"]

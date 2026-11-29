@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 # caller may hand us either, so accept both.
 RELAY_HANDLERS = ("github", "git-relay", "https-relay")
 
+# The one reason `_not_admitted_because` gives that is not the configuration refusing the name
+# on purpose: start-up seeding reports it as a rule it could not apply (#548).
+NOT_IN_ALLOWLIST = "not in allowlist"
+
 
 @dataclass
 class DNSCacheEntry:
@@ -526,8 +530,9 @@ class DNSServer:
         """Why a query for `domain` would not put its addresses into the allow ipset under the
         lists in force now, or None when it would.
 
-        The one question asked by every path that admits (the query handler, the cache refresh)
-        and by the reload, which withdraws whatever was admitted that this now refuses.
+        The one question asked by every path that admits (the query handler, the cache refresh,
+        start-up seeding) and by the reload, which withdraws whatever was admitted that this now
+        refuses.
         `addresses`, when given, are judged against the address filter in force now: an answer
         resolved before a reload denied its range must not be admitted after it (#530).
         """
@@ -538,7 +543,7 @@ class DNSServer:
         if self._handler_for(domain) == "deny":
             return "domain_handlers: deny"
         if not self._is_allowed(domain):
-            return "not in allowlist"
+            return NOT_IN_ALLOWLIST
         # A relayed name reaches the admission point only on the gateway's own query (or when
         # the gateway IP is unknown). It gets the real answer, which is what keeps the relay
         # from resolving to itself, but its address stays out of the allow ipset: reachable by
