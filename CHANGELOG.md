@@ -12,6 +12,19 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.81 (2026-11-29)
+
+### Security
+
+- A reload now applies `resolve_deny_cidrs`, `resolve_allow_cidrs` and `proxy.direct_egress`; it used to keep the old ones until a restart, the first two without saying so. Update (#532)
+- A reload withdraws the domains admitted with an address that is denied now, and empties the DNS cache when the ranges change (#532)
+- For a key a reload cannot apply, it logs the key by name and keeps the old value everywhere, instead of leaving the components and the running config disagreeing (#532)
+- Correction to 0.2.79: it said a reload withdraws every admission after a switch to `direct_egress: deny`. It did not: the reload never passed the switch on to DNS, so nothing was withdrawn until this release (#532)
+- The upstream proxy credential's hold stays on when the credential is given as `{key}` references and the store is locked or unavailable; it was off, so requests went upstream without the credential (#535)
+- An unusable stored upstream proxy credential now holds from start, not from the first check about 5 seconds later (#535)
+- The upstream proxy user name and password are written into Squid's configuration escaped, so any password reaches the upstream unchanged and cannot alter the configuration (#535)
+- Squid's error output is masked before it is logged: its "Bungled" message quotes the line, password included (#535)
+
 ## 0.2.80 (2026-11-29)
 
 ### Enhancement
