@@ -538,7 +538,336 @@ def firewall_case(case: dict[str, Any]) -> dict[str, Any]:
     return {"id": case["id"], "steps": steps, "state": dump.splitlines()}
 
 
-# One entry per kind of comparison. Later steps add theirs here ("dns", "squid"),
+def _dns_rows(db_path: Path, after: int) -> tuple[list[list[Any]], int]:
+    import sqlite3
+
+    if not db_path.exists():
+        return [], after
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT rowid, timestamp, client_ip, query_domain, response_ips, ttl, query_type,"
+            " status FROM dns_queries WHERE rowid > ? ORDER BY rowid",
+            (after,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return [], after
+    finally:
+        conn.close()
+    last = rows[-1][0] if rows else after
+    return [list(r[1:]) for r in rows], last
+
+
+def _dns_tail(db_path: Path) -> dict[str, Any]:
+    import sqlite3
+
+    conn = sqlite3.connect(db_path)
+    try:
+        schema = [
+            r[0]
+            for r in conn.execute(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name"
+            )
+        ]
+        try:
+            row = conn.execute(
+                "SELECT id, timestamp, size, hits, misses, hit_rate FROM cache_stats"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            row = None
+    finally:
+        conn.close()
+    return {"schema": schema, "cache_stats_row": list(row) if row else None}
+
+
+def dns_case(case: dict[str, Any]) -> dict[str, Any]:
+    """A config, upstream answers and a script of queries, run by the real DNSServer
+    (src/dns_server.py), built as the orchestrator builds it (src/orchestrator.py:807-820).
+
+    Stubbed where the server's own code ends: `socket.getaddrinfo` answers from the case's
+    table (so the de-duplication, the address filter and the cache run for real), `time.time()`
+    is a clock the case moves, and the firewall is a recorder. A `refresh` is one turn of
+    `_cache_refresh_worker` (its sleep returns once, then cancels it). A `reload` swaps the three
+    lists `reload_config` swaps. A `transport` case starts the server with `start()` on
+    127.0.0.1 (the bind address detection answering that) and sends bytes over sockets.
+    """
+    import socket
+    import tempfile
+    import threading
+
+    events: list[list[Any]] = []
+
+    def fields(kw: dict[str, Any]) -> dict[str, str]:
+        out = {}
+        for k, v in kw.items():
+            out[k] = ",".join(v) if isinstance(v, list) else str(v)
+        return out
+
+    def system_event(msg: str, **kw: Any) -> None:
+        events.append(["info", msg, fields(kw)])
+
+    def error(_component: Any, msg: str, **kw: Any) -> None:
+        events.append(["error", msg, fields(kw)])
+
+    def firewall_action(**kw: Any) -> None:
+        # the line and the fields src/logger.py writes
+        msg = f"❌ {kw['action']}: {kw['src_ip']} → "
+        if kw.get("domain"):
+            msg += f"{kw['domain']} ({kw['dst_ip']}:{kw['dst_port']})"
+        else:
+            msg += f"{kw['dst_ip']}:{kw['dst_port']}"
+        data = {k: kw[k] for k in ("action", "src_ip", "dst_ip", "dst_port")}
+        data.update({k: kw[k] for k in ("domain", "reason") if kw.get(k)})
+        events.append(["warning", msg, fields(data)])
+
+    def dns_query(**kw: Any) -> None:
+        events.append(["info", "DNS query", fields({**kw, "status": kw.get("status", "allowed")})])
+
+    now = [float(case["t0"])]
+    saved = {
+        name: getattr(dns_server, name)
+        for name in ("log_system_event", "log_error", "log_firewall_action", "log_dns_query")
+    }
+    saved_time, saved_asyncio = dns_server.time, dns_server.asyncio
+    saved_gai = socket.getaddrinfo
+    saved_hostname = os.environ.get("HOSTNAME")
+    dns_server.log_system_event = system_event  # type: ignore[assignment]
+    dns_server.log_error = error  # type: ignore[assignment]
+    dns_server.log_firewall_action = firewall_action  # type: ignore[assignment]
+    dns_server.log_dns_query = dns_query  # type: ignore[assignment]
+    dns_server.time = types.SimpleNamespace(time=lambda: now[0])  # type: ignore[assignment]
+
+    table: dict[str, Any] = dict(case.get("upstream", {}))
+    lookups: list[str] = []
+    delay = [0.0]
+
+    def getaddrinfo(host: Any, port: Any, family: int = 0, type: int = 0, *a: Any) -> Any:
+        if port is not None:
+            # not the DNS server's lookup (it asks with no port): the harness's own sockets
+            return saved_gai(host, port, family, type, *a)
+        key = f"{host} {'A' if family == socket.AF_INET else 'AAAA'}"
+        lookups.append(key)
+        if delay[0]:
+            time.sleep(delay[0])
+        ips = table.get(key)
+        if not isinstance(ips, list):
+            raise socket.gaierror(-2, "Name or service not known")
+        return [(family, type, 6, "", (ip, 0)) for ip in ips]
+
+    socket.getaddrinfo = getaddrinfo  # type: ignore[assignment]
+
+    class Firewall:
+        def __init__(self) -> None:
+            self.calls: list[list[Any]] = []
+
+        def setup_domain(self, domain: str, ips: list[str]) -> bool:
+            self.calls.append([domain, list(ips)])
+            return True
+
+    fw = Firewall()
+    loop = asyncio.new_event_loop()
+    server_thread: threading.Thread | None = None
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.yml"
+            cfg_path.write_text(case["config"], encoding="utf-8")
+            cfg = Config.from_yaml(cfg_path)
+            db_path = Path(tmp) / "gw.db"
+            gateway = case.get("gateway", {})
+            server = dns_server.DNSServer(
+                upstream_dns="127.0.0.11",
+                port=53,
+                blocked_domains=set(cfg.block_domains),
+                allowed_domains=cfg.allow_domains,
+                db_path=str(db_path),
+                firewall_manager=fw,  # type: ignore[arg-type]
+                lan_subnets=case.get("lan_subnets", ["10.100.0.0/16"]),
+                ignored_domains=cfg.ignore_domains,
+                domain_handlers=orchestrator._domain_handlers_of(cfg),
+                resolve_deny_cidrs=cfg.resolve_deny_cidrs,
+                resolve_allow_cidrs=cfg.resolve_allow_cidrs,
+                direct_egress_denied=cfg.proxy.direct_egress_denied(),
+                cache_enabled=case.get("cache", True),
+            )
+            server_loop: asyncio.AbstractEventLoop | None = None
+            port = 0
+            if case.get("transport"):
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    port = probe.getsockname()[1]
+                server.port = port
+                server._detect_dns_bind_ip = lambda: "127.0.0.1"  # type: ignore[method-assign]
+                os.environ["HOSTNAME"] = gateway.get("hostname") or "sekimore-gw"
+                server_loop = asyncio.new_event_loop()
+                sl = server_loop
+
+                def serve() -> None:
+                    import contextlib
+
+                    # start() returns or raises once it is stopped
+                    with contextlib.suppress(Exception):
+                        sl.run_until_complete(server.start())
+
+                server_thread = threading.Thread(target=serve, daemon=True)
+                server_thread.start()
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                        break
+                    except OSError:
+                        if time.monotonic() > deadline:
+                            raise
+                        time.sleep(0.05)
+                time.sleep(0.1)
+            else:
+                loop.run_until_complete(server.mapping.init_db())
+                server.gateway_hostname = gateway.get("hostname")
+                server.gateway_ip = gateway.get("ip")
+            init_events = list(events)
+            events.clear()
+
+            def ask(data: str, client: str) -> str | None:
+                try:
+                    return loop.run_until_complete(  # type: ignore[no-any-return]
+                        server.handle_query(bytes.fromhex(data), (client, 5353))
+                    ).hex()
+                except Exception:  # noqa: BLE001 - no answer
+                    return None
+
+            def one_turn() -> None:
+                turns = [0]
+
+                async def sleep(_interval: float) -> None:
+                    turns[0] += 1
+                    if turns[0] > 1:
+                        raise asyncio.CancelledError
+
+                dns_server.asyncio = types.SimpleNamespace(  # type: ignore[assignment]
+                    sleep=sleep, CancelledError=asyncio.CancelledError
+                )
+                server.running = True
+                try:
+                    loop.run_until_complete(server._cache_refresh_worker())
+                finally:
+                    dns_server.asyncio = saved_asyncio
+                    server.running = False
+
+            def udp(data: str) -> str | None:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.bind(("127.0.0.1", 0))
+                    s.settimeout(0.5)
+                    s.sendto(bytes.fromhex(data), ("127.0.0.1", port))
+                    try:
+                        return s.recvfrom(65535)[0].hex()
+                    except TimeoutError:
+                        return None
+
+            def tcp(data: str) -> Any:
+                with socket.create_connection(("127.0.0.1", port)) as s:
+                    s.settimeout(2)
+                    s.sendall(bytes.fromhex(data))
+                    out = b""
+                    try:
+                        while chunk := s.recv(65535):
+                            out += chunk
+                    except TimeoutError:
+                        return {"timeout": out.hex()}
+                    except ConnectionResetError:
+                        return {"reset": True}
+                    return out.hex()
+
+            steps = []
+            last_row = 0
+            for step in case["steps"]:
+                op = step["op"]
+                calls_before, lookups_before = len(fw.calls), len(lookups)
+                out: dict[str, Any] = {"op": op}
+                if op in ("query", "raw"):
+                    out["reply"] = ask(step["data"], step.get("from", "10.100.0.5"))
+                elif op == "concurrent":
+                    delay[0] = step.get("delay", 0.0)
+
+                    async def together(qs: list[dict[str, Any]]) -> list[Any]:
+                        return await asyncio.gather(
+                            *(
+                                server.handle_query(
+                                    bytes.fromhex(q["data"]), (q.get("from", "10.100.0.5"), 5353)
+                                )
+                                for q in qs
+                            ),
+                            return_exceptions=True,
+                        )
+
+                    replies = loop.run_until_complete(together(step["queries"]))
+                    delay[0] = 0.0
+                    out["replies"] = [
+                        r.hex() if isinstance(r, (bytes, bytearray)) else None for r in replies
+                    ]
+                elif op == "time":
+                    now[0] += step["advance"]
+                elif op == "refresh":
+                    one_turn()
+                elif op == "reload":
+                    new_path = Path(tmp) / "reloaded.yml"
+                    new_path.write_text(step["config"], encoding="utf-8")
+                    new = Config.from_yaml(new_path)
+                    # what reload_config swaps into the DNS server (src/orchestrator.py)
+                    server.allowed_domains = new.allow_domains
+                    server.blocked_domains = set(new.block_domains)
+                    server.ignored_domains = new.ignore_domains
+                elif op == "upstream":
+                    table.update(step["set"])
+                elif op == "udp":
+                    out["reply"] = udp(step["data"])
+                elif op == "tcp":
+                    out["received"] = tcp(step["data"])
+                else:
+                    raise SystemExit(f"{case['name']}: unknown step {op}")
+                if case.get("transport"):
+                    time.sleep(0.05)
+                rows, last_row = _dns_rows(db_path, last_row)
+                out["firewall"] = fw.calls[calls_before:]
+                out["upstream"] = lookups[lookups_before:]
+                out["rows"] = rows
+                out["events"] = list(events)
+                events.clear()
+                steps.append(out)
+
+            if server_loop is not None and server_thread is not None:
+                server.running = False
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.sendto(b"\0", ("127.0.0.1", port))
+                server_thread.join(timeout=5)
+                server_loop.run_until_complete(server.stop())
+                server_loop.close()
+            else:
+                loop.run_until_complete(server.mapping.close())
+            stats = server.get_cache_stats()
+            tail = _dns_tail(db_path)
+    finally:
+        loop.close()
+        for name, fn in saved.items():
+            setattr(dns_server, name, fn)
+        dns_server.time = saved_time  # type: ignore[assignment]
+        dns_server.asyncio = saved_asyncio
+        socket.getaddrinfo = saved_gai  # type: ignore[assignment]
+        if saved_hostname is None:
+            os.environ.pop("HOSTNAME", None)
+        else:
+            os.environ["HOSTNAME"] = saved_hostname
+    return {
+        "id": case["id"],
+        "init_events": init_events,
+        "steps": steps,
+        "cache_stats": (
+            None if stats is None else {k: stats[k] for k in ("size", "hits", "misses", "hit_rate")}
+        ),
+        **tail,
+    }
+
+
+# One entry per kind of comparison. Later steps add theirs here ("squid"),
 # each answering in the shape its relay/tests/equivalence/<kind>.rs builds.
 #
 # "webui" was here until the Python Web UI was removed (0.3.0-alpha.4), "followers" and "maint"
@@ -550,6 +879,7 @@ KINDS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "config": config_case,
     "reload_state": reload_state_case,
     "firewall": firewall_case,
+    "dns": dns_case,
 }
 
 

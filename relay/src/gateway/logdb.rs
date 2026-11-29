@@ -178,10 +178,178 @@ pub fn record_access(conn: &mut Connection, a: &Access<'_>) -> rusqlite::Result<
     tx.commit()
 }
 
+/// `DNSMapping.init_db`: the DNS server's table and its four indexes.
+pub fn init_dns(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS dns_queries (
+                timestamp REAL,
+                client_ip TEXT,
+                query_domain TEXT,
+                response_ips TEXT,
+                ttl INTEGER,
+                query_type TEXT,
+                status TEXT DEFAULT 'allowed'
+            );
+         CREATE INDEX IF NOT EXISTS idx_response_ips ON dns_queries(response_ips);
+         CREATE INDEX IF NOT EXISTS idx_query_domain ON dns_queries(query_domain);
+         CREATE INDEX IF NOT EXISTS idx_dns_timestamp ON dns_queries(timestamp);
+         CREATE INDEX IF NOT EXISTS idx_dns_status_timestamp ON dns_queries(status, timestamp);",
+    )
+}
+
+/// One row of `dns_queries` (`DNSMapping.record_query`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DnsRow<'a> {
+    pub timestamp: f64,
+    pub client_ip: &'a str,
+    pub domain: &'a str,
+    /// Written joined with `,` (`` when there are none)
+    pub ips: &'a [String],
+    pub ttl: u32,
+    pub query_type: &'a str,
+    pub status: &'a str,
+}
+
+pub fn record_dns_query(conn: &mut Connection, r: &DnsRow<'_>) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "INSERT INTO dns_queries (timestamp, client_ip, query_domain, response_ips, ttl, query_type, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)",
+        params![
+            r.timestamp,
+            r.client_ip,
+            r.domain,
+            r.ips.join(","),
+            r.ttl,
+            r.query_type,
+            r.status
+        ],
+    )?;
+    tx.commit()
+}
+
+/// The DNS cache's statistics (`DNSServer._save_cache_stats_to_db`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CacheStats {
+    pub size: i64,
+    pub hits: i64,
+    pub misses: i64,
+    pub hit_rate: f64,
+}
+
+/// `_save_cache_stats_to_db`: on a connection of its own, as Python opens one each time (no
+/// pragmas; the file's WAL mode is kept by the file), the table if it is missing, and its one
+/// row replaced.
+pub fn save_cache_stats(path: &Path, timestamp: f64, s: &CacheStats) -> rusqlite::Result<()> {
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cache_stats (
+                    id INTEGER PRIMARY KEY,
+                    timestamp REAL,
+                    size INTEGER,
+                    hits INTEGER,
+                    misses INTEGER,
+                    hit_rate REAL
+                )",
+    )?;
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM cache_stats", [])?;
+    tx.execute(
+        "INSERT INTO cache_stats (id, timestamp, size, hits, misses, hit_rate)
+                VALUES (1, ?, ?, ?, ?, ?)",
+        params![timestamp, s.size, s.hits, s.misses, s.hit_rate],
+    )?;
+    tx.commit()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    /// test_dns_server.py `describe_dns_mapping`: `it_initializes_database`, `it_records_dns_query`
+    #[test]
+    fn the_dns_table_has_pythons_columns_and_takes_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.db");
+        let mut conn = open(&path).unwrap();
+        init_dns(&conn).unwrap();
+        init_dns(&conn).unwrap();
+        assert_eq!(
+            columns(&conn, "dns_queries"),
+            [
+                ("timestamp".into(), "REAL".into(), None),
+                ("client_ip".into(), "TEXT".into(), None),
+                ("query_domain".into(), "TEXT".into(), None),
+                ("response_ips".into(), "TEXT".into(), None),
+                ("ttl".into(), "INTEGER".into(), None),
+                ("query_type".into(), "TEXT".into(), None),
+                ("status".into(), "TEXT".into(), Some("'allowed'".into())),
+            ]
+        );
+        assert_eq!(
+            indexes(&conn, "dns_queries"),
+            [
+                "idx_dns_status_timestamp",
+                "idx_dns_timestamp",
+                "idx_query_domain",
+                "idx_response_ips"
+            ]
+        );
+        let ips = ["93.184.216.34".to_string(), "93.184.216.35".to_string()];
+        let row = |timestamp, domain, ips, ttl, query_type, status| DnsRow {
+            timestamp,
+            client_ip: "10.0.0.5",
+            domain,
+            ips,
+            ttl,
+            query_type,
+            status,
+        };
+        record_dns_query(
+            &mut conn,
+            &row(1.5, "example.com", &ips, 300, "A", "allowed"),
+        )
+        .unwrap();
+        record_dns_query(&mut conn, &row(2.5, "x.example", &[], 0, "AAAA", "blocked")).unwrap();
+        let rows: Vec<(f64, String, String, String, i64, String, String)> = conn
+            .prepare("SELECT * FROM dns_queries ORDER BY timestamp")
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows[0].3, "93.184.216.34,93.184.216.35");
+        assert_eq!(rows[1].3, "");
+        assert_eq!((rows[1].4, rows[1].6.as_str()), (0, "blocked"));
+        let stats = CacheStats {
+            size: 3,
+            hits: 1,
+            misses: 2,
+            hit_rate: 33.33,
+        };
+        save_cache_stats(&path, 7.0, &stats).unwrap();
+        save_cache_stats(&path, 8.0, &stats).unwrap();
+        let (n, t, rate): (i64, f64, f64) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(timestamp), MAX(hit_rate) FROM cache_stats",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((n, t, rate), (1, 8.0, 33.33));
+    }
 
     fn columns(conn: &Connection, table: &str) -> Vec<(String, String, Option<String>)> {
         let mut st = conn

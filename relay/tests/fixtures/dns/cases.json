@@ -1,0 +1,2961 @@
+{
+ "comment": "The DNS server's comparison (relay/tests/equivalence/dns.rs): a config, the gateway's name and address, upstream answers and a script of steps, run by the Python and the Rust server. Generated once by a script; edit freely.",
+ "cases": [
+  {
+   "name": "decisions",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "bad.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "bad.example.org",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "noise.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "both.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "denied.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "elsewhere.test",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "evilexample.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "MX"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "TXT"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "ANY"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "HTTPS"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "TYPE999"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "a.b.example.net",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.net",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "spliced.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "WWW.Example.ORG",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "sub.spliced.example.org",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "relayed-from-dev",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "MX"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "ANY"
+    },
+    {
+     "op": "query",
+     "name": "api.github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "forge.example",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "GitHub.COM",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "api.github.com",
+     "type": "AAAA"
+    }
+   ]
+  },
+  {
+   "name": "relayed-from-the-gateway",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "10.100.0.2"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "127.0.0.1"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "127.1.2.3"
+    },
+    {
+     "op": "query",
+     "name": "api.github.com",
+     "type": "AAAA",
+     "from": "127.0.0.1"
+    },
+    {
+     "op": "query",
+     "name": "forge.example",
+     "type": "A",
+     "from": "10.100.0.2"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A",
+     "from": "10.100.0.2"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "10.100.0.3"
+    }
+   ]
+  },
+  {
+   "name": "relayed-not-allowed-after-a-reload",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "reload",
+     "config": "allow_domains: [example.com]\n"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "MX"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "10.100.0.2"
+    },
+    {
+     "op": "query",
+     "name": "api.github.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "gateway-hostname",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "MX"
+    },
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "TXT"
+    },
+    {
+     "op": "query",
+     "name": "SEKIMORE-GW",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "A",
+     "from": "127.0.0.1"
+    }
+   ]
+  },
+  {
+   "name": "gateway-hostname-blocked-or-denied",
+   "config": "allow_domains: [example.com]\nblock_domains: [sekimore-gw]\ndomain_handlers:\n  gw.example.org: {handler: deny}\n",
+   "gateway": {
+    "hostname": "gw.example.org",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "gw.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "gw.example.org",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "gw.example.org",
+     "type": "MX"
+    }
+   ]
+  },
+  {
+   "name": "gateway-hostname-allowed",
+   "config": "allow_domains: [.example.org]\n",
+   "gateway": {
+    "hostname": "gw.example.org",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "gw.example.org A": [
+     "198.51.100.99"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "gw.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "gw.example.org",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "gw.example.org",
+     "type": "MX"
+    }
+   ]
+  },
+  {
+   "name": "gateway-ip-unknown",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": null
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "api.github.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "MX"
+    }
+   ]
+  },
+  {
+   "name": "gateway-ip-zero",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "0.0.0.0"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "forge.example",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "AAAA"
+    }
+   ]
+  },
+  {
+   "name": "no-gateway-hostname",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": null,
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "no-gateway-at-all",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": null,
+    "ip": null
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "sekimore-gw",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "direct-egress-deny",
+   "config": "allow_domains: [example.com, .example.org, github.com]\ndomain_handlers:\n  github.com: {handler: github}\nproxy:\n  enabled: true\n  upstream_proxy: http://proxy.example.com:3128\n  direct_egress: deny\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "127.0.0.1"
+    },
+    {
+     "op": "time",
+     "advance": 250
+    },
+    {
+     "op": "refresh"
+    }
+   ]
+  },
+  {
+   "name": "direct-egress-allow-with-a-proxy",
+   "config": "allow_domains: [example.com, .example.org, github.com]\ndomain_handlers:\n  github.com: {handler: github}\nproxy:\n  enabled: true\n  upstream_proxy: http://proxy.example.com:3128\n  direct_egress: allow\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "upstream-failures",
+   "config": "allow_domains: [.example.com]\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "empty.example.com A": [],
+    "dup.example.com A": [
+     "192.0.2.1",
+     "192.0.2.1",
+     "192.0.2.2",
+     "192.0.2.1"
+    ],
+    "dup.example.com AAAA": [
+     "2001:db8::1",
+     "2001:db8::1"
+    ],
+    "v6only.example.com AAAA": [
+     "2001:db8::6"
+    ],
+    "v6only.example.com A": "error"
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "missing.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "empty.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "dup.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "dup.example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "v6only.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "v6only.example.com",
+     "type": "AAAA"
+    }
+   ]
+  },
+  {
+   "name": "filtered-addresses",
+   "config": "allow_domains: [.example.com]\nresolve_allow_cidrs: [10.20.0.0/16]\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "imds.example.com A": [
+     "169.254.169.254"
+    ],
+    "mixed.example.com A": [
+     "169.254.169.254",
+     "192.0.2.7",
+     "10.0.0.5",
+     "127.0.0.1",
+     "10.20.1.1"
+    ],
+    "lan.example.com A": [
+     "10.100.0.9"
+    ],
+    "v6.example.com AAAA": [
+     "fe80::1",
+     "fd00::1",
+     "::1",
+     "2001:db8::7"
+    ],
+    "mapped-imds.example.com AAAA": [
+     "::ffff:169.254.169.254"
+    ],
+    "mapped-public.example.com AAAA": [
+     "::ffff:192.0.2.9"
+    ],
+    "compat.example.com AAAA": [
+     "::192.0.2.9"
+    ],
+    "unreadable.example.com A": [
+     "not-an-address",
+     "192.0.2.8"
+    ],
+    "cgnat.example.com A": [
+     "100.64.1.1"
+    ],
+    "mirror.example.com A": [
+     "10.20.3.4"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "imds.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "mixed.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "lan.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "v6.example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "mapped-imds.example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "mapped-public.example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "compat.example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "unreadable.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "cgnat.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "mirror.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "mixed.example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "scoped-link-local-allowed",
+   "config": "allow_domains: [.example.com]\nresolve_allow_cidrs: ['fe80::/10']\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "ll.example.com AAAA": [
+     "fe80::1%eth0"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "ll.example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "ll.example.com",
+     "type": "AAAA"
+    }
+   ]
+  },
+  {
+   "name": "no-deny-ranges",
+   "config": "allow_domains: [.example.com]\nresolve_deny_cidrs: []\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "inside.example.com A": [
+     "10.0.0.5"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "inside.example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "malformed-deny-ranges",
+   "config": "allow_domains: [.example.com]\nresolve_deny_cidrs: ['10.0.0.0/8', ' 192.0.2.0/24 ']\nresolve_allow_cidrs: ['10.1.0.0/16']\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "inside.example.com A": [
+     "10.1.2.3",
+     "10.2.3.4"
+    ],
+    "other.example.com A": [
+     "192.0.2.5",
+     "198.51.100.5"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "inside.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "other.example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "cache-hit-and-expiry",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "time",
+     "advance": 100
+    },
+    {
+     "op": "upstream",
+     "set": {
+      "example.com A": [
+       "192.0.2.11"
+      ]
+     }
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A",
+     "from": "10.100.0.6"
+    },
+    {
+     "op": "time",
+     "advance": 199.5
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "time",
+     "advance": 0.5
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "AAAA"
+    }
+   ]
+  },
+  {
+   "name": "cache-keys-keep-the-case",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ],
+    "EXAMPLE.com A": [
+     "192.0.2.10"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "EXAMPLE.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "EXAMPLE.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "refresh-without-change",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "time",
+     "advance": 250
+    },
+    {
+     "op": "upstream",
+     "set": {
+      "example.com A": [
+       "192.0.2.11"
+      ]
+     }
+    },
+    {
+     "op": "refresh"
+    },
+    {
+     "op": "time",
+     "advance": 10
+    },
+    {
+     "op": "refresh"
+    }
+   ]
+  },
+  {
+   "name": "refresh-of-an-expired-entry",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "time",
+     "advance": 301
+    },
+    {
+     "op": "refresh"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "refresh-before-anything-expires",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "time",
+     "advance": 200
+    },
+    {
+     "op": "refresh"
+    }
+   ]
+  },
+  {
+   "name": "refresh-after-a-reload",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ],
+    "x.example.org A": [
+     "198.51.100.70"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "10.100.0.2"
+    },
+    {
+     "op": "query",
+     "name": "x.example.org",
+     "type": "A"
+    },
+    {
+     "op": "reload",
+     "config": "allow_domains: [example.com, github.com, api.github.com, forge.example]\nblock_domains: [example.com]\n"
+    },
+    {
+     "op": "upstream",
+     "set": {
+      "example.com A": [
+       "192.0.2.11"
+      ],
+      "www.example.org A": [
+       "198.51.100.29"
+      ],
+      "github.com A": [
+       "192.0.2.59"
+      ]
+     }
+    },
+    {
+     "op": "time",
+     "advance": 250
+    },
+    {
+     "op": "refresh"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A",
+     "from": "10.100.0.2"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "reload-between-queries",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ],
+    "x.example.org A": [
+     "198.51.100.70"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "x.example.org",
+     "type": "A"
+    },
+    {
+     "op": "reload",
+     "config": "allow_domains: [.example.org, github.com, api.github.com, forge.example]\nblock_domains: [www.example.org]\nignore_domains: [example.com]\n"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "x.example.org",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "reload",
+     "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\n"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "www.example.org",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "reload-keeps-the-address-filter",
+   "config": "allow_domains: [.example.com]\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "inside.example.com A": [
+     "10.0.0.5"
+    ],
+    "public.example.com A": [
+     "192.0.2.5"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "inside.example.com",
+     "type": "A"
+    },
+    {
+     "op": "reload",
+     "config": "allow_domains: [.example.com]\nresolve_allow_cidrs: [10.0.0.0/8]\n"
+    },
+    {
+     "op": "query",
+     "name": "inside.example.com",
+     "type": "A"
+    },
+    {
+     "op": "reload",
+     "config": "allow_domains: [.example.com]\nresolve_deny_cidrs: [192.0.2.0/24]\n"
+    },
+    {
+     "op": "query",
+     "name": "public.example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "cache-off",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "time",
+     "advance": 250
+    },
+    {
+     "op": "refresh"
+    }
+   ],
+   "cache": false
+  },
+  {
+   "name": "cache-statistics",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "query",
+     "name": "missing.example.org",
+     "type": "A"
+    },
+    {
+     "op": "time",
+     "advance": 270
+    },
+    {
+     "op": "refresh"
+    }
+   ]
+  },
+  {
+   "name": "concurrent-queries-for-one-name",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "concurrent",
+     "delay": 0.3,
+     "queries": [
+      {
+       "op": "query",
+       "name": "example.com",
+       "type": "A"
+      },
+      {
+       "op": "query",
+       "name": "example.com",
+       "type": "A",
+       "from": "10.100.0.6"
+      }
+     ]
+    },
+    {
+     "op": "query",
+     "name": "example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "concurrent-queries-for-different-names",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "concurrent",
+     "delay": 0.3,
+     "queries": [
+      {
+       "op": "query",
+       "name": "www.example.org",
+       "type": "A"
+      },
+      {
+       "op": "query",
+       "name": "example.com",
+       "type": "AAAA"
+      },
+      {
+       "op": "query",
+       "name": "github.com",
+       "type": "A"
+      },
+      {
+       "op": "query",
+       "name": "bad.example.org",
+       "type": "A"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "malformed-and-unusual-queries",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "raw",
+     "hex": "0001",
+     "comment": "shorter than a header"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000",
+     "comment": "a header counting a question that is not there"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000076578616d706c6503636f6d00",
+     "comment": "no type and class"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000076578616d706c6503636f6d0000",
+     "comment": "half a type"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000000000000000000",
+     "comment": "no question: a reply for the root"
+    },
+    {
+     "op": "raw",
+     "hex": "424200000000000000000000",
+     "comment": "no question, no RD"
+    },
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000000000010001",
+     "comment": "the root"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000002000000000000076578616d706c6503636f6d000001000109656c73657768657265047465737400001c0001",
+     "comment": "two questions: the first answered"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000200000000000009656c7365776865726504746573740000010001076578616d706c6503636f6d0000010001",
+     "comment": "two questions: the first refused"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000001076578616d706c6503636f6d000001000100002904d000000000000c000a00080101010101010101",
+     "comment": "EDNS with a cookie"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000001076578616d706c6503636f6d000001000100002904d0000000000006000a00090102",
+     "comment": "an EDNS option overrunning"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000001076578616d706c6503636f6d000001000100002904d0000000000004000a0000",
+     "comment": "four bytes of options, not read"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000001076578616d706c6503636f6d00000100010000010001000000000000",
+     "comment": "an A record with no rdata"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000001076578616d706c6503636f6d0000010001000001000100000000000401020304",
+     "comment": "an A record in the additional section"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000100000000076578616d706c6503636f6d0000010001c00c0001000100000000000401020304",
+     "comment": "an answer in a query, its name a pointer"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000001076578616d706c6503636f6d000001000100002904d000000000001400000000",
+     "comment": "rdata past the end"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000002fffe076578616d706c65036f72670000010001",
+     "comment": "a label that is not UTF-8"
+    },
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000000b7777772e6578616d706c65036f72670000010001",
+     "comment": "a dot inside a label"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000003612062076578616d706c65036f72670000010001",
+     "comment": "a space inside a label"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000002c3a9076578616d706c65036f72670000010001",
+     "comment": "UTF-8 in a label"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000006785c30333279076578616d706c65036f72670000010001",
+     "comment": "a backslash in a label"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000076578616d706c65046f72672e0000010001",
+     "comment": "a dot ending the last label"
+    },
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000003f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616139616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161036f72670000010001",
+     "comment": "a 253-byte name: the longest either reads"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000c00c00010001",
+     "comment": "a pointer to itself"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000c04000010001",
+     "comment": "a pointer forward"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000003777777c00c00010001",
+     "comment": "a pointer back into its own name"
+    },
+    {
+     "op": "raw",
+     "hex": "000301000001000000000000c00200010001",
+     "comment": "a pointer into the header"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000076578616d706c6503636f6d0000010001747261696c696e67206279746573",
+     "comment": "bytes after the question"
+    },
+    {
+     "op": "raw",
+     "hex": "424211000001000000000000076578616d706c6503636f6d0000010001",
+     "comment": "opcode STATUS"
+    },
+    {
+     "op": "raw",
+     "hex": "424203000001000000000000076578616d706c6503636f6d0000010001",
+     "comment": "TC set in the query"
+    },
+    {
+     "op": "raw",
+     "hex": "424201400001000000000000076578616d706c6503636f6d0000010001",
+     "comment": "the Z bit"
+    },
+    {
+     "op": "raw",
+     "hex": "424201300001000000000000076578616d706c6503636f6d0000010001",
+     "comment": "AD and CD"
+    },
+    {
+     "op": "raw",
+     "hex": "424201050001000000000000076578616d706c6503636f6d0000010001",
+     "comment": "rcode bits in the query"
+    },
+    {
+     "op": "raw",
+     "hex": "42420105000100000000000003626164076578616d706c65036f72670000010001",
+     "comment": "rcode bits, then NXDOMAIN"
+    },
+    {
+     "op": "raw",
+     "hex": "424285800001000000000000076578616d706c6503636f6d0000010001",
+     "comment": "a reply sent as a query"
+    },
+    {
+     "op": "raw",
+     "hex": "4242ffff0001000000000000076578616d706c6503636f6d0000010001",
+     "comment": "every flag"
+    },
+    {
+     "op": "raw",
+     "hex": "beef01000001000000000000076578616d706c6503636f6d0000010003",
+     "comment": "class CH"
+    },
+    {
+     "op": "raw",
+     "hex": "000001000001000000000000076578616d706c6503636f6d00000100ff",
+     "comment": "class ANY, id 0"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000074558414d504c4503434f4d0000010001",
+     "comment": "upper case, nothing upstream for it"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000003626164076578616d706c65036f72670000000001",
+     "comment": "type 0"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000076578616d706c6503636f6d0000290001",
+     "comment": "type OPT asked"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000076578616d706c6503636f6d0000370001",
+     "comment": "type 55 (dnslib calls it HIP too)"
+    }
+   ]
+  },
+  {
+   "name": "a-label-longer-than-63-bytes",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000004061616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161076578616d706c65036f72670000010001",
+     "comment": "allowed by the wildcard"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000001000000000000406161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616109656c7365776865726504746573740000010001",
+     "comment": "not allowed"
+    }
+   ],
+   "ledger": "dnslib reads a 64-byte label (length byte 0x40-0xBF) and the server decides and writes a row before the reply fails to encode; hickory refuses the query, so Rust writes no row. Neither answers."
+  },
+  {
+   "name": "a-name-longer-than-253-bytes",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000003f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613a61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161036f72670000010001",
+     "comment": "254 bytes as text"
+    },
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000003f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613f6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161613761616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161076578616d706c65036f72670000010001",
+     "comment": "259 bytes as text, under an allowed wildcard: Python asks upstream"
+    }
+   ],
+   "ledger": "dnslib reads a name longer than 255 bytes on the wire and the server decides (writes a row, or asks upstream) before the reply fails to encode; hickory refuses the query, so Rust does neither. Neither answers."
+  },
+  {
+   "name": "the-root-allowed-by-a-bare-star",
+   "config": "allow_domains: ['*.']\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    " A": [
+     "169.254.169.254",
+     "192.0.2.1"
+    ],
+    " AAAA": [
+     "2001:db8::1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000000000010001",
+     "comment": "the root, A: one address refused, one answered"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000000000000000000",
+     "comment": "no question: the root, A"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000000001c0001",
+     "comment": "the root, AAAA"
+    }
+   ]
+  },
+  {
+   "name": "over-udp-and-tcp",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "udp",
+     "name": "example.com",
+     "type": "A"
+    },
+    {
+     "op": "udp",
+     "name": "github.com",
+     "type": "A"
+    },
+    {
+     "op": "udp",
+     "name": "sekimore-gw",
+     "type": "A"
+    },
+    {
+     "op": "udp",
+     "name": "bad.example.org",
+     "type": "A"
+    },
+    {
+     "op": "udp",
+     "hex": "0102"
+    },
+    {
+     "op": "udp",
+     "hex": "424201000001000000000001076578616d706c6503636f6d000001000100002904d000000000025c000c0258000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+     "op": "udp",
+     "hex": "424201000001000000000000076578616d706c6503636f6d00000100016a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a"
+    },
+    {
+     "op": "tcp",
+     "name": "example.com",
+     "type": "AAAA"
+    },
+    {
+     "op": "tcp",
+     "hex": "0064424201000001000000000000076578616d706c6503636f6d00001c0001"
+    },
+    {
+     "op": "tcp",
+     "hex": "00"
+    },
+    {
+     "op": "tcp",
+     "hex": "0000"
+    },
+    {
+     "op": "tcp",
+     "hex": "0284424201000001000000000001076578616d706c6503636f6d000001000100002904d000000000025c000c0258000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+     "op": "tcp",
+     "hex": "00020102"
+    }
+   ],
+   "transport": true
+  },
+  {
+   "name": "a-tcp-client-that-sends-only-a-length",
+   "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "example.com A": [
+     "192.0.2.10"
+    ],
+    "example.com AAAA": [
+     "2001:db8::10"
+    ],
+    "www.example.org A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "WWW.Example.ORG A": [
+     "198.51.100.20",
+     "198.51.100.21"
+    ],
+    "example.org A": [
+     "198.51.100.22"
+    ],
+    "a.b.example.net A": [
+     "203.0.113.30"
+    ],
+    "example.net A": [
+     "203.0.113.31"
+    ],
+    "spliced.example.org A": [
+     "198.51.100.40"
+    ],
+    "github.com A": [
+     "192.0.2.50"
+    ],
+    "api.github.com A": [
+     "192.0.2.51"
+    ],
+    "forge.example A": [
+     "192.0.2.52"
+    ],
+    "denied.example.org A": [
+     "198.51.100.60"
+    ],
+    "bad.example.org A": [
+     "198.51.100.61"
+    ],
+    "noise.example.org A": [
+     "198.51.100.62"
+    ]
+   },
+   "steps": [
+    {
+     "op": "tcp",
+     "hex": "001d"
+    },
+    {
+     "op": "udp",
+     "name": "example.com",
+     "type": "A"
+    }
+   ],
+   "transport": true,
+   "cache": false
+  }
+ ]
+}

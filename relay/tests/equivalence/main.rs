@@ -3,11 +3,13 @@
 //!
 //! It compares the two readings of `config.yml` (Issue #498), the two Web UIs (Issue #493), and the
 //! periphery (Issue #505): the log followers, `maint`, and the reload window's state file; and the
-//! firewall, the static addresses and the host-side rules (Issue #511).
+//! firewall, the static addresses and the host-side rules (Issue #511); and the DNS server
+//! (Issue #523).
 //! `harness.rs` says how the later steps plug in, how the Python side is reached, and when it is
 //! required.
 
 mod config;
+mod dns;
 mod firewall;
 mod gateway;
 mod harness;
@@ -62,6 +64,24 @@ fn the_firewall_keeps_its_properties() {
 #[test]
 fn the_firewalls_fake_answers_as_the_real_tools_do() {
     firewall::fake_self_check();
+}
+
+#[test]
+fn the_dns_server_answers_as_python_does() {
+    harness::run_cases(&dns::DnsCmp, &dns::cases());
+}
+
+/// S2 and S4 on every Rust answer, whatever Python says.
+#[test]
+fn the_dns_server_keeps_its_properties() {
+    let cmp = dns::DnsCmp;
+    let mut problems = Vec::new();
+    for case in dns::cases() {
+        let request = cmp.request(&case);
+        let answer = cmp.rust(&case, &request);
+        problems.extend(dns::check_properties(&request, &answer));
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
 }
 
 #[test]
