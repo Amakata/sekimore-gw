@@ -250,6 +250,17 @@ impl Squid {
             );
             return Ok(false);
         }
+        // #557: a template that allows the exceptions outright (copied from a config generated
+        // before the fix) would serve any name at those addresses.
+        if allows_allowed_destinations(&config) {
+            self.journal.error(&format!(
+                "Squid template allows allowed_destinations outright, which serves any name \
+                 at those addresses; remove the line 'http_access allow allowed_destinations' \
+                 from {}. Refusing to write the config",
+                template_path.display()
+            ));
+            return Ok(false);
+        }
 
         let output = self.settings.paths.output.clone();
         if let Some(parent) = output.parent() {
@@ -428,6 +439,10 @@ impl Squid {
             .map(|c| format!("acl denied_destinations dst {c}"))
             .collect::<Vec<_>>()
             .join("\n");
+        // #557: the exceptions negate the deny, lifting it and nothing else. They used to be an
+        // `allow` placed first, which served any name at those addresses. No exceptions, no ACL:
+        // an ACL with no values is a Squid error.
+        let mut deny = String::from("http_access deny denied_destinations");
         let mut allowed = self.settings.allowed_destinations.clone();
         allowed.sort();
         if !allowed.is_empty() {
@@ -439,17 +454,13 @@ impl Squid {
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
+            deny.push_str(" !allowed_destinations");
         }
-        let mut rules = Vec::new();
-        if !allowed.is_empty() {
-            rules.push("http_access allow allowed_destinations");
-        }
-        rules.push(
+        let rule = format!(
             "# An allowed name is not an allowed destination: refuse IMDS, loopback and the\n\
-             # private ranges whatever an allowlisted domain resolves to (#178)",
+             # private ranges whatever an allowlisted domain resolves to (#178)\n{deny}"
         );
-        rules.push("http_access deny denied_destinations");
-        (acl, rules.join("\n"))
+        (acl, rule)
     }
 
     /// `_generate_cache_config`.
@@ -714,6 +725,15 @@ fn relayed_denial(relayed: &[String]) -> (String, &'static str) {
          # upstream with none of the project's policy applied\n\
          http_access deny relayed_domains",
     )
+}
+
+/// `_allows_allowed_destinations` (#557): a line beginning `http_access allow allowed_destinations`.
+fn allows_allowed_destinations(config: &str) -> bool {
+    config.lines().any(|line| {
+        line.split_whitespace()
+            .take(3)
+            .eq(["http_access", "allow", "allowed_destinations"])
+    })
 }
 
 /// `_relay_localhost_allow_is_placed` (#205): the allow above the denies it must outrank and
