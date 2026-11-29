@@ -1978,6 +1978,20 @@ def describe_upstream_credential_redaction():
         assert "pa:ss:word" not in out
         assert "login=bob:***" in out
 
+    def it_blanks_all_of_a_password_with_a_space_in_it():
+        """#533: written raw, the part after the space was outside the redaction; escaped, it is
+        one token."""
+        from src.proxy_manager import ProxyManager
+
+        pm = ProxyManager(
+            upstream_proxy="proxy.example.com:8080",
+            upstream_proxy_username="alice",
+            upstream_proxy_password="SENTINEL pw\nSENTINEL-next",
+        )
+        out = redact_squid_config(pm._generate_upstream_proxy_config())
+        assert "SENTINEL" not in out
+        assert "login=alice:***" in out
+
     def it_never_returns_the_password_from_the_api(tmp_path):
         conf = tmp_path / "squid.conf"
         conf.write_text(squid_conf, encoding="utf-8")
