@@ -24,6 +24,8 @@
 //! The host-side rules are not: they are in the host's tables, not ours, and one watcher task
 //! owns them (`HostEnforcement` takes `&mut self` the same way).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use tokio::sync::{mpsc, oneshot};
@@ -62,6 +64,9 @@ pub struct Withdrawal {
 #[derive(Clone)]
 pub struct FirewallHandle {
     jobs: mpsc::UnboundedSender<Job>,
+    /// Set by [`FirewallHandle::cleanup`]'s job. Read and written only in the owner thread, so
+    /// every job sent after the cleanup sees it: nothing is admitted once the rules are flushed
+    closed: Arc<AtomicBool>,
 }
 
 /// Moves the tables into their owner thread. The thread ends when the last handle is dropped,
@@ -78,7 +83,13 @@ pub fn spawn(mut tables: Netfilter) -> std::io::Result<(FirewallHandle, JoinHand
             }
             tables
         })?;
-    Ok((FirewallHandle { jobs }, thread))
+    Ok((
+        FirewallHandle {
+            jobs,
+            closed: Arc::new(AtomicBool::new(false)),
+        },
+        thread,
+    ))
 }
 
 impl FirewallHandle {
@@ -125,9 +136,20 @@ impl FirewallHandle {
     }
 
     /// `setup_domain`: what DNS calls for a name it admits, and awaits before it answers.
+    ///
+    /// After [`FirewallHandle::cleanup`] it admits nothing and answers false: a DNS query or a
+    /// seeding lookup still out when the core shuts down must not put a rule back after the
+    /// flush (Python's one loop could not run one then).
     pub async fn setup_domain(&self, domain: String, ips: Vec<String>) -> Result<bool, OwnerGone> {
-        self.call(move |t| t.firewall.setup_domain(&domain, &ips))
-            .await
+        let closed = self.closed.clone();
+        self.call(move |t| {
+            if closed.load(Ordering::SeqCst) {
+                log::error!("Firewall rule not added for {domain}: the gateway is shutting down");
+                return false;
+            }
+            t.firewall.setup_domain(&domain, &ips)
+        })
+        .await
     }
 
     /// `remove_domain`.
@@ -140,24 +162,29 @@ impl FirewallHandle {
         self.call(|t| t.firewall.tracked_domains()).await
     }
 
+    /// `admitted_addresses`.
+    pub async fn admitted_addresses(&self, domain: String) -> Result<Vec<String>, OwnerGone> {
+        self.call(move |t| t.firewall.admitted_addresses(&domain))
+            .await
+    }
+
     /// `_withdraw_refused_admissions`, as one job: every tracked domain that `refused` names a
-    /// reason for is removed, in the order they were admitted. A removal that fails keeps the
-    /// domain tracked, so the next reload tries it again. Nothing is admitted in between.
+    /// reason for — asked with the addresses its set was programmed with (#530) — is removed, in
+    /// the order they were admitted. A removal that fails keeps the domain tracked, so the next
+    /// reload tries it again. Nothing is admitted in between.
     ///
     /// `refused` runs in the owner thread: it must not wait on anything that may itself be
     /// waiting on the firewall.
     pub async fn withdraw(
         &self,
-        refused: impl Fn(&str) -> Option<String> + Send + 'static,
+        refused: impl Fn(&str, &[String]) -> Option<String> + Send + 'static,
     ) -> Result<Vec<Withdrawal>, OwnerGone> {
         self.call(move |t| {
             let mut out = Vec::new();
             for domain in t.firewall.tracked_domains() {
-                if let Some(reason) = refused(&domain) {
+                let addresses = t.firewall.admitted_addresses(&domain);
+                if let Some(reason) = refused(&domain, &addresses) {
                     let removal = t.firewall.remove_domain(&domain);
-                    if removal.succeeded() {
-                        log::info!("Domain admission withdrawn domain={domain} reason={reason}");
-                    }
                     out.push(Withdrawal {
                         domain,
                         reason,
@@ -172,7 +199,9 @@ impl FirewallHandle {
 
     /// The orchestrator's cleanup of the tables: the firewall's, then the static sets'.
     pub async fn cleanup(&self) -> Result<(), OwnerGone> {
-        self.call(|t| {
+        let closed = self.closed.clone();
+        self.call(move |t| {
+            closed.store(true, Ordering::SeqCst);
             t.firewall.cleanup();
             t.static_ips.cleanup();
         })
@@ -372,7 +401,9 @@ mod tests {
                     .await
                     .unwrap();
             }
-            let refuse = |d: &str| (d != "a.example.com").then(|| "not in allowlist".to_string());
+            let refuse = |d: &str, _: &[String]| {
+                (d != "a.example.com").then(|| "not in allowlist".to_string())
+            };
             let w = fw.withdraw(refuse).await.unwrap();
             assert_eq!(
                 w.iter()
@@ -392,12 +423,40 @@ mod tests {
         });
     }
 
+    /// After the cleanup nothing is admitted: a DNS query still out when the core shuts down
+    /// cannot put a rule back after the flush.
+    #[test]
+    fn nothing_is_admitted_after_the_cleanup() {
+        let rec = Recording::ok();
+        let (fw, _thread) = spawn(tables(&rec)).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert!(fw
+                .setup_domain("a.example.com".into(), vec!["192.0.2.1".into()])
+                .await
+                .unwrap());
+            fw.cleanup().await.unwrap();
+            rec.clear();
+            let late = fw.clone();
+            assert!(!late
+                .setup_domain("b.example.com".into(), vec!["192.0.2.2".into()])
+                .await
+                .unwrap());
+            assert!(rec.calls().is_empty(), "{:?}", rec.lines());
+            assert!(fw.tracked_domains().await.unwrap().is_empty());
+        });
+    }
+
     #[test]
     fn a_gone_owner_is_reported() {
         let rec = Recording::ok();
         let (fw, thread) = spawn(tables(&rec)).unwrap();
         let fw2 = FirewallHandle {
             jobs: fw.jobs.clone(),
+            closed: fw.closed.clone(),
         };
         drop(fw);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -406,7 +465,10 @@ mod tests {
             .unwrap();
         // a job that panics would end the thread; here the receiver is closed by hand
         let (tx, _) = mpsc::unbounded_channel::<Job>();
-        let gone = FirewallHandle { jobs: tx };
+        let gone = FirewallHandle {
+            jobs: tx,
+            closed: Arc::default(),
+        };
         rt.block_on(async {
             assert_eq!(gone.tracked_domains().await, Err(OwnerGone));
             assert_eq!(fw2.tracked_domains().await, Ok(vec![]));

@@ -4,7 +4,8 @@
 //! It compares the two readings of `config.yml` (Issue #498), the two Web UIs (Issue #493), and the
 //! periphery (Issue #505): the log followers, `maint`, and the reload window's state file; and the
 //! firewall, the static addresses and the host-side rules (Issue #511); and the DNS server
-//! (Issue #523); and Squid's management (Issue #531).
+//! (Issue #523); and Squid's management (Issue #531); and the orchestrator that drives them
+//! (Issue #547).
 //! `harness.rs` says how the later steps plug in, how the Python side is reached, and when it is
 //! required.
 
@@ -13,6 +14,7 @@ mod dns;
 mod firewall;
 mod gateway;
 mod harness;
+mod orchestrator;
 mod squid;
 mod webui;
 
@@ -117,6 +119,25 @@ fn the_squid_properties_catch_what_they_guard() {
     ]});
     let problems = squid::check_properties(&case, &answer);
     assert_eq!(problems.len(), 5, "{problems:#?}");
+}
+
+#[test]
+fn the_orchestrator_drives_its_parts_as_python_does() {
+    harness::run_cases(&orchestrator::OrchestratorCmp, &orchestrator::cases());
+}
+
+/// S1 on every Rust answer: DNS starts only after the default deny was asked for and given, and
+/// never when a step the isolation rests on failed; nothing is admitted after the cleanup.
+#[test]
+fn the_orchestrator_keeps_its_properties() {
+    let cmp = orchestrator::OrchestratorCmp;
+    let mut problems = Vec::new();
+    for case in orchestrator::cases() {
+        let request = cmp.request(&case);
+        let answer = cmp.rust(&case, &request);
+        problems.extend(orchestrator::check_properties(&request, &answer));
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
 }
 
 #[test]

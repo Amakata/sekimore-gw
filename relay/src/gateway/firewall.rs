@@ -91,8 +91,9 @@ pub struct Firewall {
     lan_if: String,
     relay_ports: Vec<String>,
     allowed_ports: Vec<u16>,
-    /// `domain_ipsets`: domain → set, in the order a dict keeps them
-    tracked: Vec<(String, String)>,
+    /// `domain_ipsets`: domain → set, in the order a dict keeps them, with `domain_addresses`:
+    /// the IPv4 addresses the set was last programmed with (#530)
+    tracked: Vec<(String, String, Vec<String>)>,
     runner: Box<dyn Runner>,
 }
 
@@ -295,16 +296,22 @@ impl Firewall {
         if !self.run(&[IPSET, "create", &set, "hash:ip", "family", "inet"]) {
             return false;
         }
-        for ip in ipv4 {
+        for ip in &ipv4 {
             self.run(&[IPSET, "add", &set, ip]);
         }
         self.remove_block_log_rule();
         let adds = self.forward_accept_rules(&set, iface, "-A");
         self.run_rules(adds);
         self.add_block_log_rule();
-        match self.tracked.iter_mut().find(|(d, _)| d == domain) {
-            Some(entry) => entry.1 = set.clone(),
-            None => self.tracked.push((domain.to_string(), set.clone())),
+        let addresses: Vec<String> = ipv4.iter().map(|ip| ip.to_string()).collect();
+        match self.tracked.iter_mut().find(|(d, _, _)| d == domain) {
+            Some(entry) => {
+                entry.1 = set.clone();
+                entry.2 = addresses;
+            }
+            None => self
+                .tracked
+                .push((domain.to_string(), set.clone(), addresses)),
         }
         log::info!(
             "Domain firewall rule added domain={domain} ipset={set} ip_count={} is_lan_only={}",
@@ -317,7 +324,17 @@ impl Firewall {
     /// `tracked_domains`: the domains whose addresses are admitted, in the order they were first
     /// admitted.
     pub fn tracked_domains(&self) -> Vec<String> {
-        self.tracked.iter().map(|(d, _)| d.clone()).collect()
+        self.tracked.iter().map(|(d, _, _)| d.clone()).collect()
+    }
+
+    /// `admitted_addresses`: the addresses `domain`'s set was last programmed with (empty when it
+    /// is not tracked). A reload asks the address filter about them (#530).
+    pub fn admitted_addresses(&self, domain: &str) -> Vec<String> {
+        self.tracked
+            .iter()
+            .find(|(d, _, _)| d == domain)
+            .map(|(_, _, a)| a.clone())
+            .unwrap_or_default()
     }
 
     /// `remove_domain`: deletes exactly the rules `setup_domain` added and destroys the set. A
@@ -326,8 +343,8 @@ impl Firewall {
         let Some(set) = self
             .tracked
             .iter()
-            .find(|(d, _)| d == domain)
-            .map(|(_, s)| s.clone())
+            .find(|(d, _, _)| d == domain)
+            .map(|(_, s, _)| s.clone())
         else {
             return Removal::NotTracked;
         };
@@ -346,7 +363,7 @@ impl Firewall {
                 set_destroyed,
             };
         }
-        self.tracked.retain(|(d, _)| d != domain);
+        self.tracked.retain(|(d, _, _)| d != domain);
         log::info!("Domain firewall rule removed domain={domain}");
         Removal::Removed
     }

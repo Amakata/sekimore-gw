@@ -16,25 +16,31 @@
 //! and the command lines it issued; at the end, the fake's tables and sets.
 //!
 //! The withdrawal asks, on the Python side, the orchestrator's `_withdraw_refused_admissions`
-//! with a `DNSServer` built from the config; on the Rust side, [`Rules::decide`] — the question
-//! the DNS part will ask. A reload keeps `domain_handlers` and `proxy` as they were (they need a
+//! with a `DNSServer` built from the config; on the Rust side, the DNS server's
+//! [`AdmissionCheck`] — the names and the addresses each domain was admitted with (#530). A reload keeps `domain_handlers` and `proxy` as they were (they need a
 //! restart), on both sides.
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use sekimore_relay::gateway::dns::AdmissionCheck;
 use sekimore_relay::gateway::firewall::Firewall;
 use sekimore_relay::gateway::firewall_owner::{self, Netfilter};
 use sekimore_relay::gateway::host_enforcement::HostEnforcement;
+use sekimore_relay::gateway::resolved_ips::AddressFilter;
 use sekimore_relay::gateway::runner::ProcessRunner;
 use sekimore_relay::gateway::static_ips::StaticIps;
-use sekimore_relay::settings::rules::{Decision, Rules};
+use sekimore_relay::settings::rules::Rules;
 use sekimore_relay::settings::{self, Settings};
 
 use crate::harness::{repo_root, Case, Comparison};
+
+/// `lan_subnets` of the DNS server `oracle.py` builds (`dns_server_for`).
+const ORACLE_LAN: &str = "10.100.0.0/16";
 
 const NAMES: [&str; 6] = [
     "iptables-legacy",
@@ -217,12 +223,17 @@ pub fn run(request: &Value) -> Value {
                 Value::Null
             }
             "withdraw" => {
+                // the DNS server's question, as `oracle.py`'s server is built: its LAN is an
+                // exception to the denied ranges
                 let rules = Rules::build(&current, None);
-                rt.block_on(fw.withdraw(move |d| {
-                    (rules.decide(d, true) != Decision::Resolve { admit: true })
-                        .then(|| format!("{:?}", rules.decide(d, true)))
-                }))
-                .unwrap();
+                let mut allow = current.resolve_allow_cidrs.clone();
+                allow.push(ORACLE_LAN.to_string());
+                let check = AdmissionCheck::new(
+                    Arc::new(rules),
+                    AddressFilter::new(&current.resolve_deny_cidrs, &allow),
+                );
+                rt.block_on(fw.withdraw(move |d, addresses| check.refusal(d, addresses)))
+                    .unwrap();
                 Value::Null
             }
             "cleanup" => {

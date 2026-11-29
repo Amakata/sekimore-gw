@@ -108,6 +108,71 @@
         }
       ]
     },
+    "dns/a-reload-during-the-lookup-denies-the-answer": {
+      "cache_stats": {
+        "hit_rate": 0.0,
+        "hits": 0,
+        "misses": 2,
+        "size": 0
+      },
+      "cache_stats_row": null,
+      "id": "dns/a-reload-during-the-lookup-denies-the-answer",
+      "init_events": [
+        "info: DNS mapping database initialized"
+      ],
+      "schema": [
+        "CREATE TABLE dns_queries ( timestamp REAL, client_ip TEXT, query_domain TEXT, response_ips TEXT, ttl INTEGER, query_type TEXT, status TEXT DEFAULT 'allowed' )",
+        "CREATE INDEX idx_dns_status_timestamp ON dns_queries(status, timestamp)",
+        "CREATE INDEX idx_dns_timestamp ON dns_queries(timestamp)",
+        "CREATE INDEX idx_query_domain ON dns_queries(query_domain)",
+        "CREATE INDEX idx_response_ips ON dns_queries(response_ips)"
+      ],
+      "steps": [
+        {
+          "events": [
+            "info: DNS cache cleared",
+            "info: DNS resolved via system resolver (127.0.0.11) domain=example.com ip_count=1 query_type=A ttl=300",
+            "warning: ❌ DENIED: dns → example.com (192.0.2.10:0) action=DENIED domain=example.com dst_ip=192.0.2.10 dst_port=0 reason=an allowed name may not resolve into this range (#178) src_ip=dns"
+          ],
+          "firewall": [],
+          "op": "concurrent",
+          "replies": [
+            {
+              "answers": [],
+              "decoded": [],
+              "flags": "8580",
+              "head": "424285800001000000000000076578616d706c6503636f6d0000010001",
+              "rcode": 0,
+              "rest": ""
+            }
+          ],
+          "rows": [],
+          "upstream": [
+            "example.com A"
+          ]
+        },
+        {
+          "events": [
+            "info: DNS resolved via system resolver (127.0.0.11) domain=example.com ip_count=1 query_type=A ttl=300",
+            "warning: ❌ DENIED: dns → example.com (192.0.2.10:0) action=DENIED domain=example.com dst_ip=192.0.2.10 dst_port=0 reason=an allowed name may not resolve into this range (#178) src_ip=dns"
+          ],
+          "firewall": [],
+          "op": "query",
+          "reply": {
+            "answers": [],
+            "decoded": [],
+            "flags": "8580",
+            "head": "424285800001000000000000076578616d706c6503636f6d0000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [],
+          "upstream": [
+            "example.com A"
+          ]
+        }
+      ]
+    },
     "dns/a-tcp-client-that-sends-only-a-length": {
       "cache_stats": null,
       "cache_stats_row": null,

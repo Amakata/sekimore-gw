@@ -158,6 +158,14 @@ fn splitlines(text: &str) -> Vec<&str> {
     out
 }
 
+/// What one turn of the name watcher saw: the addresses (None when the name does not resolve)
+/// and whether `cache.log` says Squid lost the peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    current: Option<BTreeSet<String>>,
+    squid_lost: bool,
+}
+
 /// `_watch_upstream_proxy_dns`'s state between turns.
 #[derive(Debug)]
 pub struct UpstreamNameWatch {
@@ -211,8 +219,29 @@ impl UpstreamNameWatch {
 
     /// One turn after the sleep. `now` is the monotonic clock in seconds.
     pub async fn tick(&mut self, resolver: &dyn ResolveHost, now: f64, squid: &mut Squid) {
+        let seen = self.observe(resolver).await;
+        self.act(seen, now, squid);
+    }
+
+    /// The first half of a turn: the lookup, then what `cache.log` says. Needs no Squid, so the
+    /// core makes it without holding Squid's management (a reload can run meanwhile, as it could
+    /// while Python's watcher awaited its lookup).
+    pub async fn observe(&mut self, resolver: &dyn ResolveHost) -> Observation {
         let current = resolve_upstream(resolver, &self.host).await;
         let squid_lost = self.squid_log.read();
+        Observation {
+            current,
+            squid_lost,
+        }
+    }
+
+    /// The second half of a turn: reconfigure Squid on a transition. `now` is the monotonic clock
+    /// in seconds.
+    pub fn act(&mut self, seen: Observation, now: f64, squid: &mut Squid) {
+        let Observation {
+            current,
+            squid_lost,
+        } = seen;
         let host = &self.host;
         if current == self.addresses {
             let Some(addresses) = &current else {

@@ -1,0 +1,16 @@
+# The firewall's comparison: plain.yml with an exception to the default denied ranges; a reload
+# back to plain.yml removes it (#530).
+name: firewall-plain
+allow_domains:
+  - example.com
+  - .example.net
+  - api.example.org
+  - intranet.lan
+resolve_allow_cidrs:
+  - 10.20.0.0/24
+allow_ips:
+  - 192.0.2.10
+  - 198.51.100.0/24
+  - 203.0.113.1-203.0.113.3
+block_ips:
+  - 203.0.113.200
