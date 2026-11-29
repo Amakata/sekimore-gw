@@ -654,6 +654,49 @@
    ]
   },
   {
+   "name": "change-when-the-old-rule-cannot-be-deleted",
+   "config": "relay/tests/fixtures/firewall/plain.yml",
+   "steps": [
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "static_ips"
+    },
+    {
+     "op": "static_ip_rules"
+    },
+    {
+     "op": "block_logging"
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.1"
+     ]
+    },
+    {
+     "op": "fake",
+     "args": [
+      "fail",
+      "iptables-legacy -D FORWARD -i eth1 -o eth0 -m set --match-set allow_example_com *",
+      "iptables: Permission denied (you must be root)."
+     ]
+    },
+    {
+     "op": "setup_domain",
+     "domain": "example.com",
+     "ips": [
+      "192.0.2.2"
+     ]
+    },
+    {
+     "op": "tracked"
+    }
+   ]
+  },
+  {
    "name": "wildcard-admitted-names",
    "config": "relay/tests/fixtures/firewall/plain.yml",
    "steps": [

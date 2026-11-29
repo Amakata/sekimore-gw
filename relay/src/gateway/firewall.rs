@@ -670,6 +670,30 @@ mod tests {
             assert!(n.chars().count() <= 31, "{n}");
         }
         assert!(b.starts_with("allow_h") && b.len() == 31);
+        let long = format!("{}.example.com", "x".repeat(200));
+        for d in [
+            "a.com",
+            "pkg-containers.githubusercontent.com",
+            "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+            &long,
+        ] {
+            assert!(ipset_name(d).chars().count() <= 31, "{d}");
+        }
+        // two names agreeing on their first 25 characters
+        assert_ne!(
+            ipset_name("pkg-containers.githubusercontent.com"),
+            ipset_name("pkg-containers.githubusercontentx.com")
+        );
+        let distinct: std::collections::BTreeSet<String> = [
+            "pkg-containers.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "raw.githubusercontent.com",
+        ]
+        .iter()
+        .map(|d| ipset_name(d))
+        .collect();
+        assert_eq!(distinct.len(), 4);
         // hashlib.sha256(b"a-very-long-name.example.com").hexdigest()[:24]
         assert_eq!(
             ipset_name("a-very-long-name.example.com"),

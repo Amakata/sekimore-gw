@@ -231,7 +231,8 @@ CI runs clippy and the tests with `--features test-hooks,host`. Its help and mes
 asks both implementations the same questions and compares the answers: how every config in
 `relay/tests/fixtures/corpus/` is read (#498), what the Web UI answers (#493), and what the log
 followers record, what `maint` answers and how the orchestrator reads the reload window's state
-file that `maint` writes (#505; the cases are `relay/tests/fixtures/gateway/`).
+file that `maint` writes (#505; the cases are `relay/tests/fixtures/gateway/`), and what commands
+the firewall issues (#511).
 
 ```bash
 cd relay
@@ -277,6 +278,13 @@ git worktree remove ../periphery-oracle
 
 `reload_state` is still compared with live Python, and re-recorded from the current tree
 (`… the_orchestrator_reads_the_window_maint_writes`), until the orchestrator moves.
+
+The firewall, the static addresses and the host-side rules (#511) are compared by running both
+implementations against the same recording fake of `iptables-legacy`, `ipset`, `nsenter`,
+`docker` and `ip` (`relay/tests/fixtures/firewall/fake-netfilter`, linked first on `PATH`): the
+cases are `relay/tests/fixtures/firewall/cases.json`, each a config and a script of calls, and
+the record is re-made from the current tree while the Python firewall is there
+(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_firewall_issues_the_commands_python_issues`).
 
 ### The base image (`base/`)
 
