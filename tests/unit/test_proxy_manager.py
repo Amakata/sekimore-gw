@@ -695,6 +695,78 @@ def describe_the_relay_reaches_the_upstream_proxy_through_squid():
         assert ok is False
 
 
+def describe_an_allowed_destination_lifts_the_address_deny_and_nothing_else():
+    """#557: the exceptions to #178's address deny (the gateway's own network and
+    `resolve_allow_cidrs`) used to be an `allow` placed first, which served any name at those
+    addresses whatever the allowlist said. They now negate the deny, and the domain rules below
+    decide as for any other address."""
+
+    template = Path("config/squid/squid.conf.template")
+    denied = ["10.0.0.0/8", "169.254.169.254/32", "172.16.0.0/12"]
+
+    def _generate(tmp_path, allowed, tpl=template):
+        out = tmp_path / "squid.conf"
+        pm = ProxyManager(
+            config_template_path=str(tpl),
+            config_output_path=str(out),
+            cache_enabled=False,
+            denied_destinations=denied,
+            allowed_destinations=allowed,
+        )
+        ok = pm.generate_config(["pypi.org"], ["github.com"])
+        return ok, (out.read_text() if out.exists() else "")
+
+    def _access_lines(content):
+        return [line for line in content.splitlines() if line.startswith("http_access")]
+
+    def no_exceptions_is_a_plain_deny(tmp_path):
+        ok, content = _generate(tmp_path, [])
+        assert ok is True
+        # An ACL with no values is a Squid error, so there is none to negate
+        assert "allowed_destinations" not in content
+        assert "http_access deny denied_destinations\n" in content
+
+    def the_gateway_network_alone_negates_the_deny(tmp_path):
+        ok, content = _generate(tmp_path, ["172.20.0.0/16"])
+        assert ok is True
+        assert "acl allowed_destinations dst 172.20.0.0/16" in content
+        lines = _access_lines(content)
+        assert "http_access deny denied_destinations !allowed_destinations" in lines
+        assert not any("allow allowed_destinations" in line for line in lines)
+
+    def resolve_allow_cidrs_join_the_exception_and_open_no_name(tmp_path):
+        ok, content = _generate(tmp_path, ["10.232.77.0/24", "172.20.0.0/16"])
+        assert ok is True
+        assert "acl allowed_destinations dst 10.232.77.0/24" in content
+        assert "acl allowed_destinations dst 172.20.0.0/16" in content
+        lines = _access_lines(content)
+        # The allowlist and the catch-all still decide for these addresses: the deny with its
+        # exception comes first, and the only allows after it are the domain rules.
+        deny = lines.index("http_access deny denied_destinations !allowed_destinations")
+        assert lines[deny + 1 :] == [
+            "http_access deny relayed_domains",
+            "http_access allow allowed_domains",
+            "http_access deny all",
+        ]
+        assert content.index("acl allowed_destinations") < content.index(
+            "http_access deny denied_destinations"
+        )
+
+    def a_template_that_allows_them_outright_is_refused(tmp_path):
+        # A template copied from a config generated before the fix carries the old allow; it
+        # would keep serving any name at those addresses. Squid is left on its previous config.
+        tpl = tmp_path / "squid.conf.template"
+        tpl.write_text(
+            template.read_text().replace(
+                "{DENIED_DESTINATIONS_RULE}",
+                "http_access allow allowed_destinations\n{DENIED_DESTINATIONS_RULE}",
+            )
+        )
+        ok, content = _generate(tmp_path, ["172.20.0.0/16"], tpl=tpl)
+        assert ok is False
+        assert content == ""
+
+
 def describe_the_store_hold():
     """#275: with the upstream proxy's credential sealed in a locked store, Squid refuses
     everything with a 503 that names `sgw unlock`, above every allow, so that nothing relays

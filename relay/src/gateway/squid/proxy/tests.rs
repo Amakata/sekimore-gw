@@ -496,6 +496,79 @@ fn a_misplaced_relay_allow_is_refused() {
     }
 }
 
+// describe_an_allowed_destination_lifts_the_address_deny_and_nothing_else (#557)
+#[test]
+fn an_allowed_destination_lifts_the_address_deny_and_nothing_else() {
+    let f = Fixture::new();
+    let mut st = f.settings(repo(DEFAULT_TEMPLATE));
+    st.denied_destinations = s(&["10.0.0.0/8", "169.254.169.254/32", "172.16.0.0/12"]);
+    let access = |c: &str| -> Vec<String> {
+        c.lines()
+            .filter(|l| l.starts_with("http_access"))
+            .map(String::from)
+            .collect()
+    };
+
+    // no exceptions: a plain deny, and no ACL with no values (a Squid error)
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    let c = f.written();
+    assert!(!c.contains("allowed_destinations"));
+    assert!(c.contains("http_access deny denied_destinations\n"));
+
+    // the gateway's network alone negates the deny; nothing allows it outright
+    st.allowed_destinations = s(&["172.20.0.0/16"]);
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    let c = f.written();
+    assert!(c.contains("acl allowed_destinations dst 172.20.0.0/16"));
+    let lines = access(&c);
+    assert!(lines.contains(&"http_access deny denied_destinations !allowed_destinations".into()));
+    assert!(!lines
+        .iter()
+        .any(|l| l.contains("allow allowed_destinations")));
+
+    // with resolve_allow_cidrs: the domain rules still decide for those addresses
+    st.allowed_destinations = s(&["172.20.0.0/16", "10.232.77.0/24"]);
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    let c = f.written();
+    assert!(c.contains(
+        "acl allowed_destinations dst 10.232.77.0/24\nacl allowed_destinations dst 172.20.0.0/16"
+    ));
+    let lines = access(&c);
+    let deny = lines
+        .iter()
+        .position(|l| l == "http_access deny denied_destinations !allowed_destinations")
+        .unwrap();
+    assert_eq!(
+        lines[deny + 1..],
+        s(&[
+            "http_access deny relayed_domains",
+            "http_access allow allowed_domains",
+            "http_access deny all",
+        ])
+    );
+
+    // a template that allows them outright (the old line) is refused, and nothing is written
+    let g = Fixture::new();
+    let text = std::fs::read_to_string(repo(DEFAULT_TEMPLATE))
+        .unwrap()
+        .replace(
+            "{DENIED_DESTINATIONS_RULE}",
+            "http_access allow allowed_destinations\n{DENIED_DESTINATIONS_RULE}",
+        );
+    let mut old = st.clone();
+    old.paths = g.settings(g.template(&text)).paths;
+    let mut q = g.squid(old);
+    assert!(!q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    assert!(!g.out().exists());
+    assert!(g
+        .messages()
+        .iter()
+        .any(|m| m.contains("remove the line 'http_access allow allowed_destinations'")));
+}
+
 // describe_the_store_hold
 #[test]
 fn the_hold_is_the_first_rule_with_its_own_page() {
