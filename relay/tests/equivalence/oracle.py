@@ -871,6 +871,381 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+
+SQUID_FAKE = ROOT / "relay/tests/fixtures/squid/fake-squid"
+# What the stubbed Docker detection answers: (internet_if, internal_if, internal_ip, internet_ip,
+# internet_gw, internal_subnet). The internal subnet is Squid's destination exception.
+SQUID_DETECTED = ("eth0", "eth1", "10.100.0.2", "172.20.0.2", "172.20.0.1", "10.100.0.0/24")
+SQUID_LOCKED = "the secret store is locked; ask a human to run: sgw unlock"
+
+
+class _FakeStore:
+    """A unix socket answering as the relay's control socket does (relay/src/store/control.rs).
+
+    The gateway connects to `path`, a symlink to the socket, so "absent" (nothing listening) is
+    the symlink removed. Modes: `values` (unlocked), `locked`, `absent`, `closed` (reads the
+    request and closes without answering). Every request line is recorded as received.
+    """
+
+    def __init__(self, tmp: Path, spec: dict[str, Any]) -> None:
+        import socket
+        import threading
+
+        self.real = tmp / "store.sock"
+        self.path = tmp / "control.sock"
+        self.mode = "values"
+        self.values: dict[str, str] = {}
+        self.requests: list[str] = []
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(str(self.real))
+        self._sock.listen(16)
+        self.update(spec)
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def update(self, spec: dict[str, Any]) -> None:
+        self.mode = spec.get("mode", self.mode)
+        self.values.update(spec.get("set", {}))
+        for key in spec.get("delete", []):
+            self.values.pop(key, None)
+        present = self.path.is_symlink()
+        if self.mode == "absent" and present:
+            self.path.unlink()
+        elif self.mode != "absent" and not present:
+            self.path.symlink_to(self.real)
+
+    def _answer(self, line: bytes) -> dict[str, Any]:
+        req = json.loads(line)
+        if req.get("op") == "status":
+            return {"ok": True, "message": "locked" if self.mode == "locked" else "unlocked"}
+        if self.mode == "locked":
+            return {"ok": False, "message": SQUID_LOCKED, "code": "locked"}
+        key = f"{req.get('namespace')}/{req.get('name')}"
+        if key in self.values:
+            return {"ok": True, "message": key, "data": self.values[key]}
+        return {"ok": False, "message": f"no secret {key}", "code": "not_found"}
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                return
+            with conn:
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                line = buf.split(b"\n", 1)[0]
+                self.requests.append(line.decode("utf-8", "replace"))
+                if self.mode == "closed":
+                    continue
+                conn.sendall(json.dumps(self._answer(line)).encode() + b"\n")
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+def squid_case(case: dict[str, Any]) -> dict[str, Any]:
+    """A config, a template, the store's answers, the resolver's answers for the upstream proxy's
+    name, and a script of calls, run by the real orchestrator's proxy part and ProxyManager
+    (src/orchestrator.py, src/proxy_manager.py, src/secret_store.py).
+
+    The orchestrator is the real class, built by its real `__init__` with what is not Squid's
+    stubbed: the Docker detection (answers SQUID_DETECTED), the firewall, the static addresses,
+    the DNS server, the reload window and the file watcher. The store is a fake control socket
+    (`_FakeStore`), `squid` a recording fake first on PATH, the resolver the case's table passed as
+    the watcher's `resolve`, `time.monotonic()` a clock the case moves. The name watcher is the
+    real coroutine, stepped one turn per `name_tick` (its sleep parks it). `initialize`, `start`
+    and `stop` are the three lines of `initialize()` / `start()` / `cleanup()` that concern Squid.
+    """
+    import contextlib
+    import functools
+    import hashlib
+    import tempfile
+
+    import src.secret_store as secret_store
+
+    events: list[list[Any]] = []
+
+    def fields(kw: dict[str, Any]) -> dict[str, str]:
+        return {k: str(v) for k, v in kw.items()}
+
+    def info(msg: str, **kw: Any) -> None:
+        events.append(["info", msg, fields(kw)])
+
+    def warning(_c: Any, msg: str, **kw: Any) -> None:
+        events.append(["warning", msg, fields(kw)])
+
+    def error(_c: Any, msg: str, **kw: Any) -> None:
+        events.append(["error", msg, fields(kw)])
+
+    o = orchestrator
+    Orch = o.SecurityGatewayOrchestrator
+    saved = {
+        (o, "log_system_event"): o.log_system_event,
+        (o, "log_warning"): o.log_warning,
+        (o, "log_error"): o.log_error,
+        (o, "FirewallManager"): o.FirewallManager,
+        (o, "StaticIPManager"): o.StaticIPManager,
+        (o, "DNSServer"): o.DNSServer,
+        (o, "ReloadWindow"): o.ReloadWindow,
+        (o, "Observer"): o.Observer,
+        (o, "read_proxy_credential"): o.read_proxy_credential,
+        (o, "asyncio"): o.asyncio,
+        (o, "time"): o.time,
+        (proxy_manager, "log_system_event"): proxy_manager.log_system_event,
+        (proxy_manager, "log_error"): proxy_manager.log_error,
+        (Orch, "_detect_network_interfaces_from_docker_api"): Orch.__dict__[
+            "_detect_network_interfaces_from_docker_api"
+        ],
+        (Orch, "_setup_default_route"): Orch.__dict__["_setup_default_route"],
+    }
+    saved_env = {k: os.environ.get(k) for k in (*ENV_KEYS, "PATH", "SEKIMORE_FAKE_DIR")}
+    now = [1000.0]
+    o.log_system_event = info  # type: ignore[assignment]
+    o.log_warning = warning  # type: ignore[assignment]
+    o.log_error = error  # type: ignore[assignment]
+    proxy_manager.log_system_event = info  # type: ignore[assignment]
+    proxy_manager.log_error = error  # type: ignore[assignment]
+    o.FirewallManager = lambda **_k: types.SimpleNamespace()  # type: ignore[assignment,misc]
+    o.StaticIPManager = lambda **_k: types.SimpleNamespace()  # type: ignore[assignment,misc]
+    o.DNSServer = lambda **_k: types.SimpleNamespace()  # type: ignore[assignment,misc]
+    o.ReloadWindow = lambda *_a, **_k: None  # type: ignore[assignment,misc]
+    o.Observer = lambda: types.SimpleNamespace(schedule=lambda *_a, **_k: None)  # type: ignore[assignment,misc]
+    Orch._detect_network_interfaces_from_docker_api = staticmethod(lambda: SQUID_DETECTED)  # type: ignore[method-assign,assignment]
+    Orch._setup_default_route = staticmethod(lambda *_a: True)  # type: ignore[method-assign,assignment]
+
+    loop = asyncio.new_event_loop()
+    store: _FakeStore | None = None
+    watcher: dict[str, Any] = {}
+    try:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            bin_dir, fake_dir = tmp / "bin", tmp / "fake"
+            bin_dir.mkdir()
+            fake_dir.mkdir()
+            (bin_dir / "squid").symlink_to(SQUID_FAKE)
+            (fake_dir / "secrets").write_text("".join(f"{x}\n" for x in case.get("secrets", [])))
+            os.environ["PATH"] = f"{bin_dir}:/usr/bin:/bin"
+            os.environ["SEKIMORE_FAKE_DIR"] = str(fake_dir)
+            store = _FakeStore(tmp, case.get("store", {}))
+            o.read_proxy_credential = functools.partial(  # type: ignore[assignment]
+                secret_store.read_proxy_credential, sock_path=str(store.path)
+            )
+            template = tmp / "squid.conf.template"
+            spec = case.get("template", "config/squid/squid.conf.template")
+            if isinstance(spec, dict):
+                template.write_text(spec["text"], encoding="utf-8")
+            else:
+                template.write_bytes((ROOT / spec).read_bytes())
+            output = tmp / "squid.conf"
+            errors_dir = tmp / "errors"
+            cache_log = tmp / "cache.log"
+            table: dict[str, Any] = dict(case.get("resolve", {}))
+            resolves: list[str] = []
+
+            async def resolve(host: str) -> frozenset[str]:
+                resolves.append(host)
+                addrs = table.get(host)
+                if addrs is None:
+                    raise OSError(-2, "Name or service not known")
+                return frozenset(addrs)
+
+            async def parked_sleep(_seconds: float) -> None:
+                fut = loop.create_future()
+                watcher["wake"] = fut
+                watcher["parked"].set_result(None)
+                await fut
+
+            def advance(start: bool) -> None:
+                watcher["parked"] = loop.create_future()
+                o.asyncio = types.SimpleNamespace(  # type: ignore[assignment]
+                    sleep=parked_sleep, CancelledError=asyncio.CancelledError
+                )
+                o.time = types.SimpleNamespace(monotonic=lambda: now[0])  # type: ignore[assignment]
+                try:
+                    if start:
+                        watcher["task"] = loop.create_task(
+                            orch._watch_upstream_proxy_dns(
+                                watcher["host"],
+                                resolve=resolve,
+                                squid_log=o._SquidPeerLog(watcher["host"], cache_log),
+                            )
+                        )
+                    else:
+                        watcher["wake"].set_result(None)
+                    loop.run_until_complete(
+                        asyncio.wait(
+                            [watcher["parked"], watcher["task"]],
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                    )
+                finally:
+                    o.asyncio = saved[(o, "asyncio")]  # type: ignore[assignment]
+                    o.time = saved[(o, "time")]  # type: ignore[assignment]
+
+            def log_lines() -> list[list[str]]:
+                return _fake_log(fake_dir)
+
+            def wait_for_spawned(before: int) -> None:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if any(line[1:] == ["-N"] for line in log_lines()[before:]):
+                        return
+                    time.sleep(0.01)
+
+            orch: Any = None
+            steps = []
+            last_conf: bytes | None = None
+            for step in case["steps"]:
+                op = step["op"]
+                before_log, before_req = len(log_lines()), len(store.requests)
+                before_res = len(resolves)
+                returned: Any = None
+                pm = orch.proxy_manager if orch is not None else None
+                try:
+                    if op == "init":
+                        cfg_path = tmp / "config.yml"
+                        cfg_path.write_text(case["config"], encoding="utf-8")
+                        for k in ENV_KEYS:
+                            os.environ.pop(k, None)
+                        for k, v in case.get("env", {}).items():
+                            os.environ[k] = v
+                        try:
+                            orch = Orch(config_path=cfg_path)
+                        finally:
+                            for k in ENV_KEYS:
+                                os.environ.pop(k, None)
+                        events[:] = [e for e in events if e[1] != "Using Docker API detection"]
+                        pm = orch.proxy_manager
+                        if pm is not None:
+                            pm.template_path = template
+                            pm.output_path = output
+                            pm.error_template_dir = errors_dir
+                        host = o._upstream_proxy_host_to_watch(
+                            orch.config.proxy.upstream_proxy if orch.config.proxy.enabled else None
+                        )
+                        returned = {
+                            "proxy": pm is not None,
+                            "state": orch._proxy_credential_state,
+                            "applied": orch._proxy_credential_applied is not None,
+                            "hold": bool(pm and pm.hold_for_store),
+                            "credential_watch": bool(pm and o._relay_ports_of(orch.config)),
+                            "name_watch": host if pm else None,
+                        }
+                    elif op == "egress":
+                        orch._log_egress_mode()
+                    elif op == "initialize":
+                        # initialize() step 6 (src/orchestrator.py)
+                        ok = pm.generate_config(
+                            orch.config.proxy_allow_domains(), orch.config.proxy_denied_domains()
+                        )
+                        if not ok:
+                            error(None, "Failed to generate Squid config")
+                        else:
+                            info("Squid proxy config generated")
+                        returned = ok
+                    elif op == "generate":
+                        returned = pm.generate_config(step["allowed"], step["relayed"])
+                    elif op == "regenerate":
+                        returned = orch._regenerate_squid()
+                    elif op == "start":
+                        # start(): `if self.proxy_manager and not self.proxy_manager.start()`
+                        returned = pm.start()
+                        if not returned:
+                            error(None, "Failed to start Squid proxy")
+                        else:
+                            wait_for_spawned(before_log)
+                    elif op == "stop":
+                        returned = pm.stop()
+                    elif op == "reconfigure":
+                        returned = pm.reload_config()
+                    elif op == "credential_tick":
+                        # _watch_proxy_credential's loop body
+                        try:
+                            orch._proxy_credential_tick()
+                        except Exception as e:  # noqa: BLE001
+                            error(None, f"upstream proxy credential watcher: {e}")
+                    elif op == "name_begin":
+                        watcher["host"] = step.get("host") or o._upstream_proxy_host_to_watch(
+                            orch.config.proxy.upstream_proxy
+                        )
+                        advance(start=True)
+                    elif op == "name_tick":
+                        advance(start=False)
+                    elif op == "store":
+                        store.update(step)
+                    elif op == "resolve":
+                        table[step["host"]] = step["addresses"]
+                    elif op == "cache_log":
+                        with cache_log.open("a", encoding="utf-8") as f:
+                            f.write(step["append"])
+                    elif op == "time":
+                        now[0] += step["advance"]
+                    elif op == "squid":
+                        for key, stderr in step.get("fail", {}).items():
+                            (fake_dir / f"fail-{key}").write_text(stderr, encoding="utf-8")
+                        for key in step.get("heal", []):
+                            (fake_dir / f"fail-{key}").unlink(missing_ok=True)
+                        link = bin_dir / "squid"
+                        if step.get("missing") and link.is_symlink():
+                            link.unlink()
+                        elif step.get("missing") is False and not link.is_symlink():
+                            link.symlink_to(SQUID_FAKE)
+                    elif op == "block_errors":
+                        errors_dir.write_text("not a directory", encoding="utf-8")
+                    elif op == "template":
+                        if step.get("remove"):
+                            template.unlink(missing_ok=True)
+                        else:
+                            template.write_text(step["text"], encoding="utf-8")
+                    else:
+                        raise SystemExit(f"{case['name']}: unknown step {op}")
+                except Exception as e:  # noqa: BLE001 - what the method let out
+                    returned = {"raised": str(e)}
+                out: dict[str, Any] = {"op": op, "returned": returned}
+                conf = output.read_bytes() if output.exists() else None
+                if conf != last_conf and conf is not None:
+                    out["conf"] = {
+                        "text": conf.decode("utf-8"),
+                        "sha256": hashlib.sha256(conf).hexdigest(),
+                        "mode": oct(output.stat().st_mode & 0o777),
+                    }
+                last_conf = conf
+                page = errors_dir / proxy_manager.ProxyManager.STORE_HOLD_PAGE
+                out["page"] = (
+                    hashlib.sha256(page.read_bytes()).hexdigest() if page.exists() else None
+                )
+                out["commands"] = log_lines()[before_log:]
+                out["store"] = store.requests[before_req:]
+                out["resolved"] = resolves[before_res:]
+                out["events"] = list(events)
+                events.clear()
+                steps.append(out)
+            leaks = fake_dir / "env-leaks"
+            env_leaks = leaks.read_text().split() if leaks.exists() else []
+            if watcher.get("task") is not None:
+                watcher["task"].cancel()
+                with contextlib.suppress(BaseException):
+                    loop.run_until_complete(watcher["task"])
+            root = str(tmp)
+            answer = {"id": case["id"], "steps": steps, "env_leaks": env_leaks}
+            text = json.dumps(answer, ensure_ascii=False).replace(root, "$ROOT")
+    finally:
+        if store is not None:
+            store.close()
+        loop.close()
+        for (owner, name), value in saved.items():
+            setattr(owner, name, value)
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    return json.loads(text)  # type: ignore[no-any-return]
+
 # One entry per kind of comparison. Later steps add theirs here ("squid"),
 # each answering in the shape its relay/tests/equivalence/<kind>.rs builds.
 #
@@ -884,6 +1259,7 @@ KINDS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "reload_state": reload_state_case,
     "firewall": firewall_case,
     "dns": dns_case,
+    "squid": squid_case,
 }
 
 

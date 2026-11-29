@@ -1,0 +1,1226 @@
+{
+ "comment": "The squid comparison's cases (relay/tests/equivalence/squid.rs). Every password here is a made-up placeholder.",
+ "cases": [
+  {
+   "name": "no_upstream",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n",
+   "store": {
+    "mode": "absent"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "reconfigure"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "proxy_disabled",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: false\n  upstream_proxy: proxy.example.com:3128\n",
+   "store": {
+    "mode": "absent"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "upstream_without_auth_no_relay",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n",
+   "store": {
+    "mode": "absent"
+   },
+   "resolve": {
+    "proxy.example.com": [
+     "10.0.0.1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "reconfigure"
+    },
+    {
+     "op": "name_begin"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "stop"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "upstream_without_auth_empty_store",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "reconfigure"
+    },
+    {
+     "op": "stop"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "auth_from_config_no_store",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: alice\n  upstream_proxy_password: not-a-real-password-1\n",
+   "store": {
+    "mode": "absent"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "reconfigure"
+    },
+    {
+     "op": "stop"
+    }
+   ]
+  },
+  {
+   "name": "auth_from_config_empty_store",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: alice\n  upstream_proxy_password: not-a-real-password-1\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "auth_from_config_locked_store",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: alice\n  upstream_proxy_password: not-a-real-password-1\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "auth_from_env",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: alice\n  upstream_proxy_password: not-a-real-password-1\n",
+   "env": {
+    "SEKIMORE_UPSTREAM_PROXY_USERNAME": "bob",
+    "SEKIMORE_UPSTREAM_PROXY_PASSWORD": "not-a-real-password-2"
+   },
+   "store": {
+    "mode": "absent"
+   },
+   "secrets": [
+    "not-a-real-password-1",
+    "not-a-real-password-2"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "reconfigure"
+    },
+    {
+     "op": "stop"
+    }
+   ]
+  },
+  {
+   "name": "store_set_at_start",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "var/proxy_user": "alice",
+     "var/proxy_password": "not-a-real-password-1"
+    }
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "store_user_without_password",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "var/proxy_user": "alice"
+    }
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "store_reference_keys",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: '{corp/u}'\n  upstream_proxy_password: '{corp/p}'\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "var/corp/u": "carol",
+     "var/corp/p": "not-a-real-password-1"
+    }
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "store_locked_then_unlocked",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "store",
+     "mode": "values",
+     "set": {
+      "var/proxy_user": "alice",
+      "var/proxy_password": "not-a-real-password-1"
+     }
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "store",
+     "mode": "locked"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "store",
+     "mode": "absent"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "references_locked_hold",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: '{u}'\n  upstream_proxy_password: '{p}'\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "store",
+     "mode": "values",
+     "set": {
+      "var/u": "dave",
+      "var/p": "not-a-real-password-1"
+     }
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "references_empty_store_lift_the_hold",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: '{u}'\n  upstream_proxy_password: '{p}'\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "store",
+     "mode": "values"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "literal_user_reference_password",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: erin\n  upstream_proxy_password: '{p}'\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "store",
+     "mode": "values",
+     "set": {
+      "var/proxy_user": "frank",
+      "var/p": "not-a-real-password-1"
+     }
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "unreachable_with_relay",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "absent"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "store",
+     "mode": "values"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "store",
+     "set": {
+      "var/proxy_user": "alice",
+      "var/proxy_password": "not-a-real-password-1"
+     }
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "store_closes_without_answering",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "closed"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "credential_changed_while_running",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "var/proxy_user": "alice",
+     "var/proxy_password": "not-a-real-password-1"
+    }
+   },
+   "secrets": [
+    "not-a-real-password-1",
+    "not-a-real-password-2"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "store",
+     "set": {
+      "var/proxy_password": "not-a-real-password-2"
+     }
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "reload_fails_then_retried",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "squid",
+     "fail": {
+      "reconfigure": "squid: ERROR: No running copy\n"
+     }
+    },
+    {
+     "op": "store",
+     "mode": "values"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "squid",
+     "heal": [
+      "reconfigure"
+     ]
+    },
+    {
+     "op": "credential_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "unusable_user_name",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "var/proxy_user": "al ice",
+     "var/proxy_password": "not-a-real-password-1"
+    }
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "unusable_old_record",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "proxy/upstream": "not json"
+    }
+   },
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "old_record",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "proxy/upstream": "{\"username\": \"bob\", \"password\": \"not real p w#\\\\${x}\\u00e9%41*\"}"
+    }
+   },
+   "secrets": [
+    "not real p w#\\${x}é%41*"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "nul_in_stored_password",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "var/proxy_user": "alice",
+     "var/proxy_password": "not real\u0000pw"
+    }
+   },
+   "secrets": [
+    "not real\u0000pw"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "credential_tick"
+    }
+   ]
+  },
+  {
+   "name": "nul_in_configured_password",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: alice\n  upstream_proxy_password: \"not real\\0pw\"\n",
+   "store": {
+    "mode": "absent"
+   },
+   "secrets": [
+    "not real\u0000pw"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "odd_password_escaped",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values",
+    "set": {
+     "var/proxy_user": "alice",
+     "var/proxy_password": "not real p w#\\${x}é%41*"
+    }
+   },
+   "secrets": [
+    "not real p w#\\${x}é%41*"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "squid",
+     "fail": {
+      "reconfigure": "FATAL: Bungled squid.conf line 3: cache_peer proxy.example.com parent 3128 0 no-query default login=alice:not real p w#\\${x}é%41*\nthe value as typed: not real p w#\\${x}é%41*; escaped, quoted: 'not%20real%20p%20w%23%5C%24%7Bx%7D%C3%A9%2541%2A'\n"
+     }
+    },
+    {
+     "op": "reconfigure"
+    }
+   ]
+  },
+  {
+   "name": "tls_to_the_proxy",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_tls: true\n  upstream_proxy_username: alice\n  upstream_proxy_password: not-a-real-password-1\n",
+   "store": {
+    "mode": "absent"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    }
+   ]
+  },
+  {
+   "name": "relayed_and_denied_domains",
+   "config": "allow_domains: [github.com, .github.com, api.example.com, bad.example.com, pypi.org, '*.pythonhosted.org']\ndomain_handlers:\n  github.com: {handler: github}\n  api.example.com: {handler: https-relay}\n  bad.example.com: {handler: deny}\n  files.example.com: {handler: splice}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\nresolve_deny_cidrs: [169.254.0.0/16, 10.0.0.0/8, 192.168.0.0/16]\nresolve_allow_cidrs: [10.20.0.0/16]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n",
+   "store": {
+    "mode": "values"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "generate",
+     "allowed": [
+      "pypi.org",
+      ".github.com",
+      "new.example.net"
+     ],
+     "relayed": [
+      "api.example.com",
+      "bad.example.com",
+      "github.com",
+      "old.example.com"
+     ]
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "direct_egress_deny",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  direct_egress: deny\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "cache_on",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  cache_enabled: true\n  cache_size_mb: 2048\n",
+   "store": {
+    "mode": "absent"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "cache_off_port_ignored",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  cache_enabled: false\n  port: 8888\n",
+   "store": {
+    "mode": "absent"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "project_template_locked",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "template": "relay/templates/devcontainer/.devcontainer/config/squid/squid.conf.template",
+   "store": {
+    "mode": "locked"
+   },
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "custom_templates",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values"
+   },
+   "template": {
+    "text": "{ALLOWED_DOMAINS_ACL}\n{CACHE_CONFIG}\n{UPSTREAM_PROXY_CONFIG}\ndns_nameservers {DNS_NAMESERVERS}\n"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "template",
+     "text": "acl x\nhttp_access allow allowed_domains\n{ALLOWED_DOMAINS_ACL}\n{NOPE}\n"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "template",
+     "text": "# a { brace\nhttp_access allow allowed_domains\n"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "template",
+     "text": "# }\nhttp_access allow allowed_domains\n"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "template",
+     "text": "{ALLOWED_DOMAINS_ACL}\nhttp_access allow allowed_domains\nhttp_port {PROXY_PORT:>6}|{DNS_NAMESERVERS!r}|{{literal}}|{CACHE_CONFIG:.5}\n{UPSTREAM_PROXY_CONFIG}\n"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "template",
+     "text": "{ALLOWED_DOMAINS_ACL}\nhttp_access allow allowed_domains\n{0}\n"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "template",
+     "text": "{ALLOWED_DOMAINS_ACL}\r\nhttp_access deny !Safe_ports\r\nhttp_access allow allowed_domains\r\n{UPSTREAM_PROXY_CONFIG}\r\n"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "template",
+     "remove": true
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "template_without_the_allow_rule",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "values"
+   },
+   "template": {
+    "text": "{ALLOWED_DOMAINS_ACL}\n{CACHE_CONFIG}\n{UPSTREAM_PROXY_CONFIG}\n"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "squid_fails",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: alice\n  upstream_proxy_password: not-a-real-password-1\n",
+   "store": {
+    "mode": "absent"
+   },
+   "secrets": [
+    "not-a-real-password-1"
+   ],
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "squid",
+     "fail": {
+      "z": "FATAL: cache_dir /var/spool/squid: (13) Permission denied\n",
+      "reconfigure": "FATAL: Bungled /etc/squid/squid.conf line 52: cache_peer proxy.example.com parent 3128 0 no-query default login=alice:not-a-real-password-1\r\n",
+      "shutdown": "squid: ERROR: Could not send signal 15 to process 7: (3) No such process\n"
+     }
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "reconfigure"
+    },
+    {
+     "op": "regenerate"
+    },
+    {
+     "op": "stop"
+    },
+    {
+     "op": "squid",
+     "heal": [
+      "z",
+      "reconfigure",
+      "shutdown"
+     ],
+     "missing": true
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "reconfigure"
+    },
+    {
+     "op": "regenerate"
+    },
+    {
+     "op": "stop"
+    }
+   ]
+  },
+  {
+   "name": "hold_page_blocked",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "credential": true,
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "block_errors"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "name_watch",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n",
+   "store": {
+    "mode": "absent"
+   },
+   "resolve": {
+    "proxy.example.com": null
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    },
+    {
+     "op": "start"
+    },
+    {
+     "op": "name_begin"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "resolve",
+     "host": "proxy.example.com",
+     "addresses": [
+      "10.0.0.1"
+     ]
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "cache_log",
+     "append": "2026/10/28 01:00:00 kid1| WARNING: DNS lookup for 'proxy.example.com' failed!\n"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "time",
+     "advance": 61
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "cache_log",
+     "append": "2026/10/28 01:00:05 kid1| Reconfiguring Squid Cache (version 6.13)...\n2026/10/28 01:00:00 kid1| WARNING: DNS lookup for 'proxy.example.com' failed!\n"
+    },
+    {
+     "op": "time",
+     "advance": 30
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "resolve",
+     "host": "proxy.example.com",
+     "addresses": [
+      "10.0.0.2",
+      "10.0.0.1"
+     ]
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "resolve",
+     "host": "proxy.example.com",
+     "addresses": []
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "squid",
+     "fail": {
+      "reconfigure": "squid: ERROR: No running copy\n"
+     }
+    },
+    {
+     "op": "resolve",
+     "host": "proxy.example.com",
+     "addresses": [
+      "10.0.0.3"
+     ]
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "squid",
+     "missing": true
+    },
+    {
+     "op": "resolve",
+     "host": "proxy.example.com",
+     "addresses": null
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "resolve",
+     "host": "proxy.example.com",
+     "addresses": [
+      "10.0.0.4"
+     ]
+    },
+    {
+     "op": "name_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "name_watch_resolving_at_start",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n",
+   "store": {
+    "mode": "absent"
+   },
+   "resolve": {
+    "proxy.example.com": [
+     "10.0.0.1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "name_begin"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "cache_log",
+     "append": "2026/10/28 01:00:00 kid1| WARNING: DNS lookup for 'proxy.example.com' failed!\n"
+    },
+    {
+     "op": "name_tick"
+    },
+    {
+     "op": "name_tick"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "upstream_ip_literal",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: 10.1.2.3:3128\n",
+   "store": {
+    "mode": "absent"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  },
+  {
+   "name": "upstream_without_a_port",
+   "config": "allow_domains: [github.com, pypi.org, .debian.org, deb.debian.org, '*.example.org', a.example.org]\nproxy:\n  enabled: true\n  upstream_proxy: proxy.example.com\ndomain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: t\n    repos:\n      - {name: Org/Repo, mode: read-write}\n",
+   "store": {
+    "mode": "locked"
+   },
+   "steps": [
+    {
+     "op": "init"
+    },
+    {
+     "op": "egress"
+    },
+    {
+     "op": "initialize"
+    }
+   ],
+   "secrets": []
+  }
+ ]
+}

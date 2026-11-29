@@ -4,7 +4,7 @@
 //! It compares the two readings of `config.yml` (Issue #498), the two Web UIs (Issue #493), and the
 //! periphery (Issue #505): the log followers, `maint`, and the reload window's state file; and the
 //! firewall, the static addresses and the host-side rules (Issue #511); and the DNS server
-//! (Issue #523).
+//! (Issue #523); and Squid's management (Issue #531).
 //! `harness.rs` says how the later steps plug in, how the Python side is reached, and when it is
 //! required.
 
@@ -13,6 +13,7 @@ mod dns;
 mod firewall;
 mod gateway;
 mod harness;
+mod squid;
 mod webui;
 
 use serde_json::{json, Value};
@@ -82,6 +83,40 @@ fn the_dns_server_keeps_its_properties() {
         problems.extend(dns::check_properties(&request, &answer));
     }
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+#[test]
+fn squid_is_managed_as_python_manages_it() {
+    harness::run_cases(&squid::SquidCmp, &squid::cases());
+}
+
+/// The password only in `squid.conf`, no relayed domain allowed, and nothing sent upstream
+/// without a configured credential (`login=` or the hold), on every Rust answer.
+#[test]
+fn squid_keeps_its_properties() {
+    let cmp = squid::SquidCmp;
+    let mut problems = Vec::new();
+    for case in squid::cases() {
+        let request = cmp.request(&case);
+        let answer = cmp.rust(&case, &request);
+        problems.extend(squid::check_properties(&request, &answer));
+    }
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The property check fails an answer that logs a password, allows a relayed name, or writes a
+/// peer with neither the login nor the hold.
+#[test]
+fn the_squid_properties_catch_what_they_guard() {
+    let case = json!({"id": "squid/x", "secrets": ["not a real pw"], "credential": true});
+    let conf = |text: &str| json!({"op": "initialize", "conf": {"text": text}});
+    let answer = json!({"env_leaks": ["N"], "steps": [
+        {"op": "start", "events": [["error", "Failed to reload Squid: login=alice:not%20a%20real%20pw", {}]]},
+        conf("acl allowed_domains dstdomain github.com\nacl relayed_domains dstdomain github.com\nhttp_access allow allowed_domains\nhttp_access deny relayed_domains\n"),
+        conf("x\ncache_peer p parent 1 0 no-query default\n"),
+    ]});
+    let problems = squid::check_properties(&case, &answer);
+    assert_eq!(problems.len(), 5, "{problems:#?}");
 }
 
 #[test]
