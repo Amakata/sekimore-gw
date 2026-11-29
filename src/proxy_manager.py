@@ -65,6 +65,9 @@ class ProxyManager:
             error_template_dir: Where Squid's error page for that 503 is written
         """
         self.template_path = Path(config_template_path or constants.SQUID_TEMPLATE_PATH)
+        # #558: where else the default template may be (the project template mounts a directory)
+        fallback = None if config_template_path else constants.SQUID_TEMPLATE_FALLBACK
+        self.template_fallback: Path | None = Path(fallback) if fallback else None
         self.output_path = Path(config_output_path or constants.SQUID_CONFIG_PATH)
         self.port = port
         self.cache_enabled = cache_enabled
@@ -103,14 +106,12 @@ class ProxyManager:
         """
         try:
             # Load the template
-            if not self.template_path.exists():
-                log_error(
-                    ComponentType.PROXY,
-                    f"Template not found: {self.template_path}",
-                )
+            template_path = self._template_to_read()
+            if template_path is None:
+                log_error(ComponentType.PROXY, self._template_missing())
                 return False
 
-            with open(self.template_path) as f:
+            with open(template_path) as f:
                 template = f.read()
 
             # Build the allowlist ACLs
@@ -190,6 +191,18 @@ class ProxyManager:
                 )
                 return False
 
+            # #557: the exception is generated as a negation on the deny. A template that writes
+            # it as an `allow` of its own (copied from a config generated before the fix) would
+            # serve every name at those addresses, so refuse it and say which line to remove.
+            if self._allows_allowed_destinations(config):
+                log_error(
+                    ComponentType.PROXY,
+                    "Squid template allows allowed_destinations outright, which serves any name "
+                    "at those addresses; remove the line 'http_access allow allowed_destinations' "
+                    f"from {template_path}. Refusing to write the config",
+                )
+                return False
+
             # Write out the config file
             self.output_path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.output_path, "w") as f:
@@ -209,6 +222,27 @@ class ProxyManager:
                 f"Failed to generate Squid config: {self._redacted(str(e))}",
             )
             return False
+
+    def _template_to_read(self) -> Path | None:
+        """The template's path: `template_path`, else the fallback (#558), else None."""
+        for path in (self.template_path, self.template_fallback):
+            if path is not None and path.exists():
+                return path
+        return None
+
+    def _template_missing(self) -> str:
+        """What to log when there is no template: where it was looked for, and the fix (#558).
+
+        Without a template nothing is generated and Squid runs on whatever configuration it has,
+        the distribution's at start, which refuses every request. Say so, and what to mount.
+        """
+        if self.template_fallback is None:
+            return f"Template not found: {self.template_path}"
+        return (
+            f"Template not found: {self.template_path} (nor {self.template_fallback}). Squid is "
+            "not running the generated configuration; mount the project's "
+            "config/squid/squid.conf.template at one of those paths"
+        )
 
     @staticmethod
     def _ensure_relay_placeholders(template: str) -> str:
@@ -438,6 +472,14 @@ class ProxyManager:
         # and so passes, as it should.
         return config.find("http_access deny denied_destinations") < allow
 
+    @staticmethod
+    def _allows_allowed_destinations(config: str) -> bool:
+        """True when a line of `config` begins `http_access allow allowed_destinations` (#557)."""
+        return any(
+            line.split()[:3] == ["http_access", "allow", "allowed_destinations"]
+            for line in config.splitlines()
+        )
+
     def _generate_denied_destinations(self) -> tuple[str, str]:
         """Build the ACL and the access rule that refuse a destination by address (#178).
 
@@ -455,21 +497,21 @@ class ProxyManager:
         acl = "\n".join(
             f"acl denied_destinations dst {c}" for c in sorted(self.denied_destinations)
         )
-        # An exception is written as its own ACL and allowed first: Squid takes the first rule
-        # that matches, so the project's own network survives the deny below it
+        # An exception is its own ACL, negated on the deny: it lifts the address deny for the
+        # project's own network and nothing else. #557: it used to be an `allow` placed first,
+        # which ended the evaluation, so any name at those addresses was served whatever the
+        # allowlist said. An ACL with no values is a Squid error, so no exceptions, no ACL.
+        deny = "http_access deny denied_destinations"
         if self.allowed_destinations:
             acl += "\n" + "\n".join(
                 f"acl allowed_destinations dst {c}" for c in sorted(self.allowed_destinations)
             )
-        rule_lines = []
-        if self.allowed_destinations:
-            rule_lines.append("http_access allow allowed_destinations")
-        rule_lines.append(
+            deny += " !allowed_destinations"
+        rule = (
             "# An allowed name is not an allowed destination: refuse IMDS, loopback and the\n"
-            "# private ranges whatever an allowlisted domain resolves to (#178)"
+            "# private ranges whatever an allowlisted domain resolves to (#178)\n" + deny
         )
-        rule_lines.append("http_access deny denied_destinations")
-        return acl, "\n".join(rule_lines)
+        return acl, rule
 
     def _generate_cache_config(self) -> str:
         """Build the cache configuration.

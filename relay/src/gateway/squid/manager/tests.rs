@@ -148,6 +148,7 @@ fn start(settings: Settings, store: Store) -> Started {
     let paths = SquidPaths {
         template: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../config/squid/squid.conf.template"),
+        template_fallback: None,
         output: dir.path().join("squid.conf"),
         error_templates: dir.path().join("errors"),
     };

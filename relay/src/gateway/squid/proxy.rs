@@ -27,17 +27,27 @@ an editor or an agent.</p>\n\
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SquidPaths {
     pub template: PathBuf,
+    /// `constants.SQUID_TEMPLATE_FALLBACK` (#558): read when nothing is at `template`
+    pub template_fallback: Option<PathBuf>,
     pub output: PathBuf,
     pub error_templates: PathBuf,
 }
 
+/// Where the project template's compose mounts `config/squid` (#558): a directory, not the file
+/// at the default `template`.
+pub const TEMPLATE_FALLBACK: &str = "/etc/squid/templates/squid.conf.template";
+
 impl SquidPaths {
     /// `constants.SQUID_TEMPLATE_PATH`, `SQUID_CONFIG_PATH`, `SQUID_ERROR_TEMPLATE_DIR`: the
-    /// environment variables, or the image's paths.
+    /// environment variables, or the image's paths. A template named by the environment is the
+    /// one place; the default has the project template's mount as its fallback.
     pub fn from_env() -> SquidPaths {
         let env = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
         SquidPaths {
             template: env("SEKIMORE_SQUID_TEMPLATE", "/etc/squid/squid.conf.template"),
+            template_fallback: std::env::var_os("SEKIMORE_SQUID_TEMPLATE")
+                .is_none()
+                .then(|| PathBuf::from(TEMPLATE_FALLBACK)),
             output: env("SEKIMORE_SQUID_CONFIG", "/etc/squid/squid.conf"),
             error_templates: env(
                 "SEKIMORE_SQUID_ERROR_TEMPLATES",
@@ -183,12 +193,17 @@ impl Squid {
     /// The body of `generate_config`'s `try`: Ok(false) where it returns False, Err(str(e))
     /// where an exception reaches its `except Exception`.
     fn try_generate(&mut self, allowed: &[String], relayed: &[String]) -> Result<bool, String> {
-        let template_path = self.settings.paths.template.clone();
-        if !template_path.exists() {
-            self.journal
-                .error(&format!("Template not found: {}", template_path.display()));
+        let paths = &self.settings.paths;
+        let Some(template_path) = std::iter::once(Some(&paths.template))
+            .chain(std::iter::once(paths.template_fallback.as_ref()))
+            .flatten()
+            .find(|p| p.exists())
+            .cloned()
+        else {
+            let message = self.template_missing();
+            self.journal.error(&message);
             return Ok(false);
-        }
+        };
         let bytes = std::fs::read(&template_path).map_err(|e| py_oserror_at(&e, &template_path))?;
         let template = decode_utf8(bytes)?;
 
@@ -250,6 +265,17 @@ impl Squid {
             );
             return Ok(false);
         }
+        // #557: a template that allows the exceptions outright (copied from a config generated
+        // before the fix) would serve any name at those addresses.
+        if allows_allowed_destinations(&config) {
+            self.journal.error(&format!(
+                "Squid template allows allowed_destinations outright, which serves any name \
+                 at those addresses; remove the line 'http_access allow allowed_destinations' \
+                 from {}. Refusing to write the config",
+                template_path.display()
+            ));
+            return Ok(false);
+        }
 
         let output = self.settings.paths.output.clone();
         if let Some(parent) = output.parent() {
@@ -295,6 +321,21 @@ impl Squid {
                 "{ALLOWED_DOMAINS_ACL}\n{RELAYED_DOMAINS_ACL}",
                 1,
             )
+    }
+
+    /// `_template_missing` (#558): where the template was looked for, and the fix.
+    fn template_missing(&self) -> String {
+        let paths = &self.settings.paths;
+        match &paths.template_fallback {
+            None => format!("Template not found: {}", paths.template.display()),
+            Some(f) => format!(
+                "Template not found: {} (nor {}). Squid is not running the generated \
+                 configuration; mount the project's config/squid/squid.conf.template at one of \
+                 those paths",
+                paths.template.display(),
+                f.display()
+            ),
+        }
     }
 
     /// `_ensure_destination_placeholders` (#178).
@@ -428,6 +469,10 @@ impl Squid {
             .map(|c| format!("acl denied_destinations dst {c}"))
             .collect::<Vec<_>>()
             .join("\n");
+        // #557: the exceptions negate the deny, lifting it and nothing else. They used to be an
+        // `allow` placed first, which served any name at those addresses. No exceptions, no ACL:
+        // an ACL with no values is a Squid error.
+        let mut deny = String::from("http_access deny denied_destinations");
         let mut allowed = self.settings.allowed_destinations.clone();
         allowed.sort();
         if !allowed.is_empty() {
@@ -439,17 +484,13 @@ impl Squid {
                     .collect::<Vec<_>>()
                     .join("\n"),
             );
+            deny.push_str(" !allowed_destinations");
         }
-        let mut rules = Vec::new();
-        if !allowed.is_empty() {
-            rules.push("http_access allow allowed_destinations");
-        }
-        rules.push(
+        let rule = format!(
             "# An allowed name is not an allowed destination: refuse IMDS, loopback and the\n\
-             # private ranges whatever an allowlisted domain resolves to (#178)",
+             # private ranges whatever an allowlisted domain resolves to (#178)\n{deny}"
         );
-        rules.push("http_access deny denied_destinations");
-        (acl, rules.join("\n"))
+        (acl, rule)
     }
 
     /// `_generate_cache_config`.
@@ -714,6 +755,15 @@ fn relayed_denial(relayed: &[String]) -> (String, &'static str) {
          # upstream with none of the project's policy applied\n\
          http_access deny relayed_domains",
     )
+}
+
+/// `_allows_allowed_destinations` (#557): a line beginning `http_access allow allowed_destinations`.
+fn allows_allowed_destinations(config: &str) -> bool {
+    config.lines().any(|line| {
+        line.split_whitespace()
+            .take(3)
+            .eq(["http_access", "allow", "allowed_destinations"])
+    })
 }
 
 /// `_relay_localhost_allow_is_placed` (#205): the allow above the denies it must outrank and

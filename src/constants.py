@@ -17,6 +17,12 @@ CONFIG_PATH = os.getenv("SEKIMORE_CONFIG_PATH", "/etc/sekimore/config.yml")
 # Squid configuration paths
 SQUID_CONFIG_PATH = os.getenv("SEKIMORE_SQUID_CONFIG", "/etc/squid/squid.conf")
 SQUID_TEMPLATE_PATH = os.getenv("SEKIMORE_SQUID_TEMPLATE", "/etc/squid/squid.conf.template")
+# #558: the project template's compose mounts `config/squid` as a directory here, not the file at
+# SQUID_TEMPLATE_PATH. Looked at when nothing is there, and only when SEKIMORE_SQUID_TEMPLATE is
+# unset: a path named explicitly is the one place.
+SQUID_TEMPLATE_FALLBACK: str | None = (
+    None if "SEKIMORE_SQUID_TEMPLATE" in os.environ else "/etc/squid/templates/squid.conf.template"
+)
 # #275: where Squid looks for an error page no language directory has (Debian's squid-common)
 SQUID_ERROR_TEMPLATE_DIR = os.getenv(
     "SEKIMORE_SQUID_ERROR_TEMPLATES", "/usr/share/squid/errors/templates"

@@ -49,6 +49,7 @@ impl Fixture {
         SquidSettings {
             paths: SquidPaths {
                 template,
+                template_fallback: None,
                 output: self.out(),
                 error_templates: self.dir.path().join("errors"),
             },
@@ -109,7 +110,15 @@ fn the_paths_come_from_the_environment_or_the_images_defaults() {
     {
         let p = SquidPaths::from_env();
         assert_eq!(p.template, PathBuf::from("/etc/squid/squid.conf.template"));
+        // #558: where the project template's compose mounts config/squid
+        assert_eq!(
+            p.template_fallback,
+            Some(PathBuf::from("/etc/squid/templates/squid.conf.template"))
+        );
         assert_eq!(p.output, PathBuf::from("/etc/squid/squid.conf"));
+    } else if std::env::var_os("SEKIMORE_SQUID_TEMPLATE").is_some() {
+        // a template named by the environment is the one place
+        assert_eq!(SquidPaths::from_env().template_fallback, None);
     }
 }
 
@@ -309,6 +318,39 @@ fn a_missing_template_writes_nothing() {
     );
 }
 
+// describe_the_template_is_found_where_the_project_template_mounts_it (#558)
+#[test]
+fn the_template_is_found_where_the_project_template_mounts_it() {
+    let body = "{ALLOWED_DOMAINS_ACL}\n{CACHE_CONFIG}\n{UPSTREAM_PROXY_CONFIG}\n{DNS_NAMESERVERS}";
+    let f = Fixture::new();
+    let primary = f.dir.path().join("squid.conf.template");
+    let fallback = f.dir.path().join("templates").join("squid.conf.template");
+    std::fs::create_dir(fallback.parent().unwrap()).unwrap();
+    let mut st = f.settings(primary.clone());
+    st.paths.template_fallback = Some(fallback.clone());
+
+    // neither: loud, both paths named, nothing written
+    let mut q = f.squid(st.clone());
+    assert!(!q.generate_config(&s(&["example.com"]), &[]));
+    assert!(!f.out().exists());
+    let said = f.messages().join("\n");
+    assert!(said.contains(&primary.display().to_string()));
+    assert!(said.contains(&fallback.display().to_string()));
+    assert!(said.contains("not running the generated configuration"));
+
+    // the directory mount is read when the file is not there
+    std::fs::write(&fallback, format!("# fallback\n{body}")).unwrap();
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["example.com"]), &[]));
+    assert!(f.written().starts_with("# fallback\n"));
+
+    // the file wins when both are there
+    std::fs::write(&primary, format!("# primary\n{body}")).unwrap();
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["example.com"]), &[]));
+    assert!(f.written().starts_with("# primary\n"));
+}
+
 #[test]
 fn a_template_python_cannot_format_is_refused_with_its_error() {
     let f = Fixture::new();
@@ -494,6 +536,79 @@ fn a_misplaced_relay_allow_is_refused() {
         assert!(!q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
         assert!(!f.out().exists());
     }
+}
+
+// describe_an_allowed_destination_lifts_the_address_deny_and_nothing_else (#557)
+#[test]
+fn an_allowed_destination_lifts_the_address_deny_and_nothing_else() {
+    let f = Fixture::new();
+    let mut st = f.settings(repo(DEFAULT_TEMPLATE));
+    st.denied_destinations = s(&["10.0.0.0/8", "169.254.169.254/32", "172.16.0.0/12"]);
+    let access = |c: &str| -> Vec<String> {
+        c.lines()
+            .filter(|l| l.starts_with("http_access"))
+            .map(String::from)
+            .collect()
+    };
+
+    // no exceptions: a plain deny, and no ACL with no values (a Squid error)
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    let c = f.written();
+    assert!(!c.contains("allowed_destinations"));
+    assert!(c.contains("http_access deny denied_destinations\n"));
+
+    // the gateway's network alone negates the deny; nothing allows it outright
+    st.allowed_destinations = s(&["172.20.0.0/16"]);
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    let c = f.written();
+    assert!(c.contains("acl allowed_destinations dst 172.20.0.0/16"));
+    let lines = access(&c);
+    assert!(lines.contains(&"http_access deny denied_destinations !allowed_destinations".into()));
+    assert!(!lines
+        .iter()
+        .any(|l| l.contains("allow allowed_destinations")));
+
+    // with resolve_allow_cidrs: the domain rules still decide for those addresses
+    st.allowed_destinations = s(&["172.20.0.0/16", "10.232.77.0/24"]);
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    let c = f.written();
+    assert!(c.contains(
+        "acl allowed_destinations dst 10.232.77.0/24\nacl allowed_destinations dst 172.20.0.0/16"
+    ));
+    let lines = access(&c);
+    let deny = lines
+        .iter()
+        .position(|l| l == "http_access deny denied_destinations !allowed_destinations")
+        .unwrap();
+    assert_eq!(
+        lines[deny + 1..],
+        s(&[
+            "http_access deny relayed_domains",
+            "http_access allow allowed_domains",
+            "http_access deny all",
+        ])
+    );
+
+    // a template that allows them outright (the old line) is refused, and nothing is written
+    let g = Fixture::new();
+    let text = std::fs::read_to_string(repo(DEFAULT_TEMPLATE))
+        .unwrap()
+        .replace(
+            "{DENIED_DESTINATIONS_RULE}",
+            "http_access allow allowed_destinations\n{DENIED_DESTINATIONS_RULE}",
+        );
+    let mut old = st.clone();
+    old.paths = g.settings(g.template(&text)).paths;
+    let mut q = g.squid(old);
+    assert!(!q.generate_config(&s(&["pypi.org"]), &s(&["github.com"])));
+    assert!(!g.out().exists());
+    assert!(g
+        .messages()
+        .iter()
+        .any(|m| m.contains("remove the line 'http_access allow allowed_destinations'")));
 }
 
 // describe_the_store_hold
