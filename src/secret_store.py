@@ -73,15 +73,34 @@ def literal(field: str | None) -> str | None:
     return field
 
 
+def credential_problem(username: str, password: str) -> str | None:
+    """Why Squid cannot present this credential, or None when it can (#533).
+
+    `ProxyManager` writes both values into `cache_peer ... login=` %-escaped, and Squid decodes
+    every escape back to its byte except `%00` (rfc1738_unescape), so a space, a newline, `#`, a
+    trailing `\\` or `${...}` all arrive intact. A NUL is the one byte that cannot. The answer
+    names the problem and never the value, so it can go into a log as it is.
+    """
+    for what, value in (("user name", username), ("password", password)):
+        if "\0" in value:
+            return f"the {what} contains a NUL character, which Squid's login= cannot carry"
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return f"the {what} is not valid Unicode (a lone surrogate)"
+    return None
+
+
 def read_proxy_credential(
     username_field: str | None,
     password_field: str | None,
     sock_path: str | Path = CONTROL_SOCK_PATH,
-) -> tuple[str, tuple[str, str] | None]:
+) -> tuple[str, tuple[str, str] | str | None]:
     """The upstream proxy credential in the store: `set` / `locked` / `none` / `unusable`.
 
     The per-person values first (the keys the config refers to, or proxy_user / proxy_password),
-    then the record from before them. Raises SecretStoreError when the store cannot be reached.
+    then the record from before them. With `set` comes the credential; with `unusable`, why it
+    cannot be used (never the value). Raises SecretStoreError when the store cannot be reached.
     """
     ku = reference(username_field) or VAR_PROXY_USER
     kp = reference(password_field) or VAR_PROXY_PASSWORD
@@ -89,13 +108,14 @@ def read_proxy_credential(
     if isinstance(user, Locked):
         return "locked", None
     if isinstance(user, str) and user:
-        # Squid puts the username into `cache_peer ... login=<user>:<pass>`, which has no quoting:
-        # a space ends the option. `proxy-credential set` refuses one when typed (#271); a value
-        # set with `sgw var set` is checked here, where it is used
+        # The same rule `proxy-credential set` applies when the username is typed (#271): it
+        # is what the relay and the Web UI hold a username to, and anything outside printable
+        # ASCII is an IME conversion that came along for the ride. A value set with
+        # `sgw var set` is checked here, where it is used
         if not all(c.isascii() and c.isprintable() and not c.isspace() for c in user):
-            return "unusable", None
+            return "unusable", "the user name is not printable ASCII (a space, a tab, or an IME)"
         password = get_secret(VAR_NAMESPACE, kp, sock_path)
-        return "set", (user, password if isinstance(password, str) else "")
+        return _usable(user, password if isinstance(password, str) else "")
     old = get_secret(PROXY_NAMESPACE, PROXY_NAME, sock_path)
     if isinstance(old, Locked):
         return "locked", None
@@ -105,10 +125,19 @@ def read_proxy_credential(
         parsed = json.loads(old)
         username, password = parsed["username"], parsed["password"]
     except (ValueError, KeyError, TypeError):
-        return "unusable", None
+        return "unusable", "the stored record is not a user name and a password"
     if not username:
         return "none", None
-    return "set", (username, password or "")
+    if not isinstance(username, str) or not isinstance(password or "", str):
+        return "unusable", "the stored record is not a user name and a password"
+    return _usable(username, password or "")
+
+
+def _usable(username: str, password: str) -> tuple[str, tuple[str, str] | str]:
+    problem = credential_problem(username, password)
+    if problem is not None:
+        return "unusable", problem
+    return "set", (username, password)
 
 
 # One reply is one line of JSON. A secret is small; this is only here so a socket that never

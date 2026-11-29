@@ -212,3 +212,90 @@ def test_an_unusable_stored_credential_holds_from_the_start(tmp_path, store):
         _check(orch)
     assert (_login(orch), orch.proxy_manager.hold_for_store) == (None, True), "after a check"
     assert _said(error) == [], "and not again on every check"
+
+
+# #533: a password Squid's `login=` cannot carry as it is. Raw, the space ends the option and
+# Squid quotes the rest back ("Ignoring unknown cache_peer option 'pw'"), the newline starts a
+# directive of its own, and the trailing backslash joins the next line (`never_direct`) onto it.
+SENTINEL_PASSWORD = "SENTINEL pw\nnext#x${service_name} caf\u00e9 50%\\"
+
+
+def _generate(orch):
+    orch.proxy_manager.template_path = TEMPLATE
+    assert orch.proxy_manager.generate_config(["github.com"])
+    return orch.proxy_manager.output_path.read_text()
+
+
+def test_a_password_with_a_space_a_newline_or_a_backslash_is_escaped_not_refused(tmp_path, store):
+    from urllib.parse import unquote
+
+    store({("var", "proxy_user"): "alice", ("var", "proxy_password"): SENTINEL_PASSWORD})
+    orch = _start(_config(tmp_path, None, None), tmp_path)
+    assert (_login(orch), orch.proxy_manager.hold_for_store) == (
+        ("alice", SENTINEL_PASSWORD),
+        False,
+    )
+    lines = [line for line in _generate(orch).splitlines() if line.startswith("cache_peer ")]
+    assert len(lines) == 1
+    login = lines[0].split(" login=", 1)[1]
+    assert " " not in login, "the option ends at the line's end"
+    # What Squid's rfc1738_unescape reads back
+    assert unquote(login) == "alice:" + SENTINEL_PASSWORD
+
+
+def test_a_stored_password_squid_cannot_carry_is_unusable_and_held(tmp_path, store):
+    # %00 is the one escape Squid does not decode: it would send the upstream a different password
+    store({("var", "proxy_user"): "alice", ("var", "proxy_password"): "SENTINEL\x00pw"})
+    with patch("src.orchestrator.log_error") as error:
+        orch = _start(_config(tmp_path, None, None), tmp_path)
+    assert (_login(orch), orch.proxy_manager.hold_for_store) == (None, True), "at start"
+    said = " ".join(str(c.args) for c in _said(error))
+    assert "password contains a NUL character" in said
+    assert "SENTINEL" not in said
+    _check(orch)
+    assert (_login(orch), orch.proxy_manager.hold_for_store) == (None, True), "after a check"
+    text = _generate(orch)
+    assert "login=" not in text
+    assert "http_access deny sekimore_store_locked" in text
+
+
+def test_the_password_reaches_no_log_and_no_file_but_squids_config(tmp_path, store, caplog, capsys):
+    import subprocess
+
+    from structlog.testing import capture_logs
+
+    store({("var", "proxy_user"): "alice", ("var", "proxy_password"): SENTINEL_PASSWORD})
+    with capture_logs() as records:
+        orch = _start(_config(tmp_path, None, None), tmp_path)
+        text = _generate(orch)
+        peer = next(line for line in text.splitlines() if line.startswith("cache_peer "))
+        # Squid quotes the line it chokes on, `login=` and all, and pieces of a broken one
+        stderr = (
+            f"FATAL: Bungled {orch.proxy_manager.output_path} line 12: {peer}\n"
+            f"ERROR: Ignoring unknown cache_peer option 'pw'\n"
+            f"unrecognized: '{SENTINEL_PASSWORD}'\n"
+        )
+        failure = subprocess.CalledProcessError(1, ["squid", "-k", "reconfigure"], "", stderr)
+        with patch("subprocess.run", side_effect=failure):
+            assert orch.proxy_manager.reload_config() is False
+        with patch("subprocess.run", side_effect=failure):
+            assert orch.proxy_manager.stop() is False
+        with (
+            patch("subprocess.run", return_value=Mock(returncode=1, stdout="", stderr=stderr)),
+            patch("subprocess.Popen"),
+        ):
+            orch.proxy_manager.start()
+        _check(orch)
+
+    assert any("Failed to reload Squid" in str(r) for r in records), "the log was captured"
+    logged = (
+        " ".join(str(r) for r in records)
+        + " ".join(r.getMessage() for r in caplog.records)
+        + "".join(capsys.readouterr())
+    )
+    assert "SENTINEL" not in logged
+    # The one place it is written: Squid's own config, once, escaped
+    assert text.count("SENTINEL") == 1
+    for path in tmp_path.rglob("*"):
+        if path.is_file() and path != orch.proxy_manager.output_path:
+            assert b"SENTINEL" not in path.read_bytes(), path

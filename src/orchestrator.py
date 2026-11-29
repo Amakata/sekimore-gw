@@ -1285,7 +1285,7 @@ class SecurityGatewayOrchestrator:
         both read through here (#533).
         """
         try:
-            state, credential = read_proxy_credential(
+            state, value = read_proxy_credential(
                 self.config.proxy.upstream_proxy_username,
                 self.config.proxy.upstream_proxy_password,
             )
@@ -1304,16 +1304,17 @@ class SecurityGatewayOrchestrator:
             # Its own flag rather than a state: the state it reports is `none`, so tracking it
             # there would flap between the two and say this on every tick.
             if not self._proxy_credential_unusable_logged:
+                # #533: what is wrong, never the value
                 log_error(
                     ComponentType.PROXY,
-                    "the stored upstream proxy credential is not usable; "
+                    f"the stored upstream proxy credential is not usable: {value}; "
                     "re-run `sgw proxy-credential set`",
                 )
                 self._proxy_credential_unusable_logged = True
             # Unusable is not a credential. Treated as `none`, so Squid keeps what it has.
             return "none", None
         self._proxy_credential_unusable_logged = False
-        return state, credential
+        return state, value if isinstance(value, tuple) else None
 
     def _apply_proxy_credential(self, credential: tuple[str, str]) -> bool:
         """Write the credential into Squid's config and reload it. True when Squid took it."""
