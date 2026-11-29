@@ -11,6 +11,24 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.0-alpha.6（2026-11-29）
+
+### Security
+
+- 0.2.81 から取り込んだ: reload が `resolve_deny_cidrs`、`resolve_allow_cidrs`、`proxy.direct_egress` を反映する。これまでは再起動まで古いままで、前の 2 つは何も言わなかった。更新すること (#534)
+- 0.2.81 から取り込んだ: reload が、いま拒否される範囲のアドレスで許可した名前の許可を取り下げ、範囲が変わったら DNS キャッシュを空にする。反映できないキーは、キー名をログに出し、古い値をすべての箇所で保つ (#534)
+- 0.3.0-alpha.5 の訂正: alpha.5 は「`direct_egress: deny` への切り替え後、reload がすべての許可を取り下げる」と書いたが、実際は取り下げなかった。reload が切り替えを DNS に渡していなかったため、この版まで何も取り下げられなかった (#534)
+- 0.2.81 から取り込んだ: 上流 proxy の資格情報の hold は、`{key}` 参照でストアが locked または使えないときも保たれる。ストアの資格情報が使えないときは、約 5 秒後の最初の確認ではなく起動時から hold する (#536)
+- 0.2.81 から取り込んだ: 上流 proxy のユーザー名とパスワードはエスケープして Squid の設定に書く。Squid のエラー出力はパスワードを引用するので、ログに出す前にマスクする (#536)
+
+### Enhancement
+
+- 0.2.80 から取り込んだ: gateway イメージは `docker.io` の代わりに `docker-cli` を入れ、Recommends も入れない。展開後 646MB -> 308MB。`sgw shell` から `git`、Docker エンジン、Debian の `python3`、`less` は消える (#528)
+- 0.2.82 から取り込んだ: gateway イメージは `uv`、`pip`、`dig`、`nslookup` を持たない。`sgw shell` では `dig` の代わりに `getent hosts` が同じことを答える (#545)
+- ファイアウォール、静的アドレス、ホスト側のルールを Python と並べて Rust で書き、同値性の検査で Python と突き合わせた。まだ動いている gateway には組み込んでおらず、動作は変わらない (#522)
+- DNS サーバーを Python と並べて Rust で書き、同値性の検査で Python と突き合わせた。まだ動いている gateway には組み込んでおらず、動作は変わらない (#529)
+- Squid の管理を Python と並べて Rust で書き、同値性の検査で Python と突き合わせた。まだ動いている gateway には組み込んでおらず、動作は変わらない (#539)
+
 ## 0.3.0-alpha.5（2026-11-28）
 
 ### Security

@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.5 -->
+<!-- reviewed-up-to: 0.3.0-alpha.6 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -48,6 +48,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.2 | [0.3.0-alpha.3](#030-alpha3-sidecar-text-is-checked-and-recreate-starts-sidecars-prerelease), **only if you run a command sidecar or a GitHub Enterprise Server whose Actions storage is on a private address** |
 | 0.3.0-alpha.3 | [0.3.0-alpha.4](#030-alpha4-the-web-ui-moves-into-sekimore-relay-serve-and-the-sidecar-template-is-go-prerelease), **only if you use the Web UI's `/docs` or `/openapi.json`, or rely on the Web UI's access log** |
 | 0.3.0-alpha.4 | [0.3.0-alpha.5](#030-alpha5-the-base-image-is-also-on-debian-13-prerelease), **only if you want Debian 13 in the dev container, or a script reads `python -m src.maint`'s `--help` or refusal text** |
+| 0.3.0-alpha.5 | [0.3.0-alpha.6](#030-alpha6-the-gateway-image-is-smaller-and-a-reload-applies-more-prerelease), **only if you ran `git`, `uv`, `pip`, `dig` or `nslookup` by hand in `sgw shell`, or relied on a reload not applying `proxy.direct_egress` or `proxy.no_proxy`** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1078,3 +1079,23 @@ stays plain, `-bookworm` stays `-bookworm`. Nothing moves a project to another D
   no longer argparse's. `sgw` uses the Rust entry points when the gateway has them and falls back
   for an older one. Nothing to change in a project; only a script that parses `maint`'s `--help`
   or refusal text needs a look.
+
+## 0.3.0-alpha.6 The gateway image is smaller, and a reload applies more (prerelease)
+
+**Nothing to change in `config.yml`, the compose files or the Dockerfile.**
+
+- **The gateway image has fewer tools.** It no longer has `git`, the Docker engine (the `docker`
+  client stays), Debian's `python3`, `less`, `uv`, `pip`, `dig` or `nslookup`. This matters only
+  to someone who ran them by hand in `sgw shell`; `getent hosts <name>` answers what `dig` did.
+ 
+- **A reload applies more, and says what it cannot.** It now applies `proxy.direct_egress` and
+  `proxy.no_proxy`, `resolve_deny_cidrs` and `resolve_allow_cidrs` (with the domains admitted
+  under an address that is denied now withdrawn). A key that needs a restart is named in the
+  gateway's log and keeps its old value everywhere. Before, those keys looked applied and were
+  not. If you relied on an old value surviving a reload, restart instead.
+- **Moving a project to a new version takes both `sgw recreate` and Rebuild Container.** Rebuild
+  Container alone leaves the old gateway running (Issue #521 tracks making that visible).
+- **A correction to 0.3.0-alpha.5** (and 0.2.79): its changelog said a reload withdraws every
+  admission after a switch to `direct_egress: deny`. It did not until this release.
+- **Not wired in:** the firewall, the DNS server and Squid's management are also written in Rust
+  in this release, held to the Python by a test harness, but the running gateway does not use them.
