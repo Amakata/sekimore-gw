@@ -29,8 +29,15 @@ LAN=10.231.$N
 WAN=10.232.$N
 GW_LAN=$LAN.2
 GW_WAN=$WAN.2
-WEB=$WAN.10
-FILES=$WAN.11
+# The targets: containers on the internet network, reached at addresses Docker does not manage
+# (10.233.N.x, a secondary address on each), because Docker drops traffic routed to a container's
+# own address from another bridge. The gateway knows them by name from /etc/hosts (--add-host),
+# and routes to them through their Docker address.
+EXT=10.233.$N
+WEB=$EXT.10
+FILES=$EXT.11
+WEB_DOCKER=$WAN.10
+FILES_DOCKER=$WAN.11
 CLIENT=$LAN.20
 DB=/data/security_gateway.db
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -39,12 +46,19 @@ CORES=${CORES:-rust python}
 mkdir -p "$OUT"
 echo "results in $OUT"
 
-config() { # the allow list
+config() { # the allow list; padded to one length, see save_in_place
+    local raw n
+    raw=$(raw_config "$1")
+    n=$((600 - ${#raw} - 4))
+    printf '%s\n# %s\n' "$raw" "$(printf '%*s' "$n" '' | tr ' ' .)"
+}
+
+raw_config() {
     cat <<EOF
 name: compare
 allow_domains: [$1]
 block_domains: [blocked.example]
-resolve_allow_cidrs: [$WAN.0/24]
+resolve_allow_cidrs: [$EXT.0/24]
 proxy:
   enabled: true
 network:
@@ -107,11 +121,15 @@ except Exception as e:
 ' "$GW_LAN" "$2"
 }
 
-# What the gateway holds now, into $2/<label>.*
+# What the gateway holds now, into $2/<label>.*. Docker numbers the interfaces in either order from
+# one start to the next, so they are written as <lan> and <wan>.
 snap() {
-    local p=$1 dir=$2 label=$3
-    docker exec "$p-gw" iptables-legacy -S >"$dir/$label.filter"
-    docker exec "$p-gw" iptables-legacy -t nat -S >"$dir/$label.nat"
+    local p=$1 dir=$2 label=$3 lan wan
+    lan=$(docker exec "$p-gw" ip -o -4 addr show | awk -v ip="$GW_LAN/" 'index($4, ip) == 1 {print $2}')
+    wan=$(docker exec "$p-gw" ip -o -4 addr show | awk -v ip="$GW_WAN/" 'index($4, ip) == 1 {print $2}')
+    local ifs="s/\b$lan\b/<lan>/g; s/\b$wan\b/<wan>/g"
+    docker exec "$p-gw" iptables-legacy -S | sed -E "$ifs" >"$dir/$label.filter"
+    docker exec "$p-gw" iptables-legacy -t nat -S | sed -E "$ifs" >"$dir/$label.nat"
     docker exec "$p-gw" ipset list | sed -E 's/ initval 0x[0-9a-f]+//; /^Size in memory:/d' >"$dir/$label.ipset"
     docker exec "$p-gw" sh -c 'cat /etc/squid/squid.conf 2>/dev/null || echo "(no squid.conf)"' >"$dir/$label.squid"
     docker exec -i "$p-gw" python - "$DB" >"$dir/$label.rows" <<'PY'
@@ -157,11 +175,75 @@ for path in ("/api/config", "/api/stats", "/api/domains/allowed", "/api/domains/
     except Exception as e:
         print(path, "error:", e)
 PY
+    sed -i -E "$ifs" "$dir/$label.webui"
 }
 
-save_in_place() { docker exec -i "$1-gw" sh -c 'cat > /etc/sekimore/config.yml'; }
+# An in-place save in one write, without truncating first: every config is padded to the same
+# length. `cat >` truncates, then writes, and the Python core's file watcher can read the file in
+# between (empty) and apply that (difference ledger O14); this comparison is about the cores, not
+# about that race.
+save_in_place() { docker exec -i "$1-gw" dd of=/etc/sekimore/config.yml conv=notrunc bs=4096 status=none; }
 save_by_rename() {
     docker exec -i "$1-gw" sh -c 'cat > /etc/sekimore/.config.yml.new && mv /etc/sekimore/.config.yml.new /etc/sekimore/config.yml'
+}
+
+core_pid() { docker exec "$1-gw" pgrep -f "sekimore-relay -v --config /etc/sekimore/config.yml gateway --core"; }
+squids() { docker exec "$1-gw" sh -c 'pgrep -x squid | sort | tr "\n" " "'; }
+
+# What the Rust core adds and the Python one cannot show the same way (written to
+# 10-rust-only.out, not compared): the core restarted after a kill (no second Squid, none on the old
+# configuration), the tables after its cleanup on SIGTERM, the core apart from serve (S8), one
+# process touching the firewall (S3).
+rust_only() {
+    local p=$1 dir=$2
+    {
+        echo "== S3: the processes"
+        docker exec "$p-gw" sh -c 'ps -eo pid,args | grep -E "src.main|sekimore-relay|squid -N" | grep -v grep | sed -E "s/^ *[0-9]+ //" | sort'
+        echo "threads of the core: $(docker exec "$p-gw" sh -c "cat /proc/$(core_pid "$p")/task/*/comm | sort | uniq -c | tr -s ' ' | tr '\n' ';'")"
+
+        echo "== S8: serve killed, DNS still answers"
+        docker exec "$p-gw" pkill -f "sekimore-relay --config /etc/sekimore/config.yml serve" || true
+        dns "$p" files/A
+        echo "the core's open files under /data/relay: $(docker exec "$p-gw" sh -c "ls -l /proc/$(core_pid "$p")/fd 2>/dev/null | grep -c /data/relay" || true)"
+
+        echo "== item 2: the core killed (no cleanup), config.yml changed meanwhile"
+        local before
+        before=$(squids "$p")
+        echo "Squid before: $before"
+        docker exec "$p-gw" kill -KILL "$(core_pid "$p")"
+        config "files, restarted.example" | save_in_place "$p"
+        for _ in $(seq 1 40); do
+            sleep 0.5
+            [ -n "$(core_pid "$p" 2>/dev/null)" ] && dns "$p" files/A 2>/dev/null | grep -q NOERROR && break
+        done
+        sleep 3
+        local after
+        after=$(squids "$p")
+        echo "Squid after: $after"
+        echo "a Squid from before still running: $(for x in $before; do case " $after " in *" $x "*) echo "$x";; esac; done)"
+        echo "Squid processes now: $(echo "$after" | wc -w)"
+        echo "squid.conf names the new entry: $(docker exec "$p-gw" grep -c 'dstdomain restarted.example' /etc/squid/squid.conf)"
+        echo "squid.conf written before the running Squid started: $(docker exec "$p-gw" sh -c 'p=$(pgrep -x squid | head -1); [ /etc/squid/squid.conf -ot /proc/$p ] && echo yes || echo no')"
+        docker logs "$p-gw" 2>&1 | grep -E "^\[gateway\]" | sed -E 's/pid [0-9 ]+/pid N/'
+
+        echo "== SIGTERM to the core: the tables after its cleanup (before the loop starts it again)"
+        local pid
+        pid=$(core_pid "$p")
+        docker exec "$p-gw" kill -TERM "$pid"
+        for _ in $(seq 1 50); do
+            docker exec "$p-gw" test -d "/proc/$pid" || break
+            sleep 0.1
+        done
+        docker exec "$p-gw" iptables-legacy -S
+        docker exec "$p-gw" iptables-legacy -t nat -S
+        echo "ipset: $(docker exec "$p-gw" ipset list -n | tr '\n' ' ')"
+        echo "Squid: $(squids "$p")"
+        for _ in $(seq 1 40); do
+            sleep 0.5
+            dns "$p" files/A 2>/dev/null | grep -q NOERROR && break
+        done
+        echo "back: $(dns "$p" files/A)"
+    } >"$dir/10-rust-only.out" 2>&1
 }
 
 run() {
@@ -170,25 +252,31 @@ run() {
     cleanup "$p"
     docker network create --subnet "$LAN.0/24" --gateway "$LAN.1" "${p}_internal-net" >/dev/null
     docker network create --subnet "$WAN.0/24" --gateway "$WAN.1" "${p}_internet" >/dev/null
-    for t in web:$WEB files:$FILES; do
-        docker run -d --name "$p-${t%%:*}" --network "${p}_internet" --ip "${t#*:}" \
-            --network-alias "${t%%:*}" --entrypoint python "$IMAGE" -m http.server 80 >/dev/null
+    for t in web:$WEB_DOCKER:$WEB files:$FILES_DOCKER:$FILES; do
+        IFS=: read -r name docker_ip ext_ip <<<"$t"
+        docker run -d --name "$p-$name" --cap-add NET_ADMIN --network "${p}_internet" \
+            --ip "$docker_ip" --entrypoint sh "$IMAGE" \
+            -c "ip addr add $ext_ip/32 dev eth0 && exec python -m http.server 80" >/dev/null
     done
     local env=()
     [ "$core" = python ] && env=(-e SEKIMORE_CORE=python)
     docker create --name "$p-gw" --privileged --sysctl net.ipv4.ip_forward=1 \
+        --add-host "web:$WEB" --add-host "files:$FILES" \
         -e "PROJECT_NAME=$p" "${env[@]}" -v /var/run/docker.sock:/var/run/docker.sock:ro \
         --network "${p}_internal-net" --ip "$GW_LAN" "$IMAGE" >/dev/null
     docker network connect --ip "$GW_WAN" "${p}_internet" "$p-gw"
     config "web" >"$dir/config.yml"
     docker cp "$dir/config.yml" "$p-gw:/etc/sekimore/config.yml"
-    # Squid's template, where the core reads it
-    docker cp "$ROOT/relay/templates/devcontainer/.devcontainer/config/squid/squid.conf.template" \
-        "$p-gw:/etc/squid/squid.conf.template"
+    # Squid's template where the project template's compose mounts it (the gateway reads it from
+    # there when /etc/squid/squid.conf.template is absent: #558)
+    docker exec "$p-web" true # (the targets are up)
+    docker cp "$ROOT/relay/templates/devcontainer/.devcontainer/config/squid/." "$p-gw:/etc/squid/templates/"
     docker start "$p-gw" >/dev/null
+    docker exec "$p-gw" ip route add "$WEB/32" via "$WEB_DOCKER"
+    docker exec "$p-gw" ip route add "$FILES/32" via "$FILES_DOCKER"
     docker run -d --name "$p-client" --cap-add NET_ADMIN --network "${p}_internal-net" \
         --ip "$CLIENT" --entrypoint sleep "$IMAGE" infinity >/dev/null
-    docker exec "$p-client" ip route add "$WAN.0/24" via "$GW_LAN"
+    docker exec "$p-client" ip route add "$EXT.0/24" via "$GW_LAN"
 
     for _ in $(seq 1 60); do
         dns "$p" web/A 2>/dev/null | grep -q NOERROR && break
@@ -210,6 +298,7 @@ run() {
     config "web, files" | save_in_place "$p"
     sleep 4
     { dns "$p" files/A; connect "$p" "$FILES" 80; proxied "$p" http://files/; } >"$dir/03-reload.out"
+    sleep 6
     snap "$p" "$dir" 03-reload
 
     # S7: with the window frozen, no save is applied, however it is written
@@ -231,6 +320,8 @@ run() {
     sleep 4
     snap "$p" "$dir" 07-open-in-place
 
+    [ "$core" = rust ] && rust_only "$p" "$dir"
+
     # what `sgw` (current and older) runs in the gateway
     {
         local probe="import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/config', timeout=3)"
@@ -251,6 +342,14 @@ sekimore-relay|config
 sekimore-relay|store-status
 sekimore-relay|needs-relay
 EOF
+        echo "\$ sgw verify: squid_generated (/api/config from the client)"
+        docker exec -i "$p-client" python - "$GW_LAN" <<'PY'
+import json, sys, urllib.request
+c = json.load(urllib.request.urlopen(f"http://{sys.argv[1]}:8080/api/config", timeout=5))
+text = (c.get("squid") or {}).get("config_text") or ""
+enabled = (c.get("proxy") or {}).get("enabled")
+print("proxy.enabled", enabled, "generated", "http_access allow allowed_domains" in text)
+PY
         echo "\$ sh -c cat config.yml"
         docker exec "$p-gw" sh -c 'f="${SEKIMORE_CONFIG_PATH:-/etc/sekimore/config.yml}"; [ -e "$f" ] || exit 0; cat "$f"'
         echo "\$ processes"
@@ -282,7 +381,7 @@ for core in $CORES; do run "$core"; done
 
 # What is expected to differ, by file: the Rust core applies a save by rename (ledger O1), stops
 # faster and forwards nothing during the stop (O5), and starts a different process tree.
-EXPECTED="06-open-rename 08-sgw.out 09-stop.out gateway.log"
+EXPECTED="06-open-rename 08-sgw.out 09-stop.out gateway.log 10-rust-only.out"
 status=0
 for f in "$OUT/rust"/*; do
     name=$(basename "$f")
