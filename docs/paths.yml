@@ -130,7 +130,7 @@ edges:
     verifies_peer: none (the answer comes from the default route set by sgw-agent setup)
     presents: none
     audit: sqlite dns log
-    impl: [src/dns_server.py, relay/src/agent_setup/discover.rs]
+    impl: [relay/src/gateway/dns.rs, src/dns_server.py, relay/src/agent_setup/discover.rs]
     tests: [tests/unit/test_dns_server.py]
 
   - id: dev.egress.direct
@@ -144,7 +144,7 @@ edges:
     audit: NFLOG for drops; nothing for accepts (the point of #212)
     switches: {direct_egress: allow}
     warned: true              # the gateway logs a WARN at start when an upstream proxy exists
-    impl: [src/firewall.py, src/dns_server.py, src/host_enforcement.py]
+    impl: [relay/src/gateway/firewall.rs, src/firewall.py, relay/src/gateway/dns.rs, src/dns_server.py, relay/src/gateway/host_enforcement.rs, src/host_enforcement.py]
     tests: [tests/unit/test_firewall.py, tests/unit/test_dns_server.py, tests/unit/test_host_enforcement.py]
     verify: "the upstream proxy is used for ordinary traffic"
 
@@ -158,7 +158,7 @@ edges:
     presents: none
     audit: none — the gateway never sees it
     blocked_by: host.forward
-    impl: [src/host_enforcement.py]
+    impl: [relay/src/gateway/host_enforcement.rs, src/host_enforcement.py]
     tests: [tests/unit/test_host_enforcement.py]
     verify: "a root process must not route past the gateway"
 
@@ -171,7 +171,7 @@ edges:
     presents: none
     audit: none
     blocked_by: host.input
-    impl: [src/host_enforcement.py]
+    impl: [relay/src/gateway/host_enforcement.rs, src/host_enforcement.py]
     tests: [tests/unit/test_host_enforcement.py]
     verify: "the host itself must not answer dev"
 
@@ -184,7 +184,7 @@ edges:
     presents: none
     audit: squid access.log → sqlite proxy log
     switches: {upstream_proxy: set, direct_egress: deny}
-    impl: [src/proxy_manager.py, relay/src/webui/config_api.rs, relay/src/agent_setup/proxy_env.rs]
+    impl: [relay/src/gateway/squid/proxy.rs, src/proxy_manager.py, relay/src/webui/config_api.rs, relay/src/agent_setup/proxy_env.rs]
     tests: [tests/unit/test_proxy_manager.py, relay/tests/equivalence/webui.rs]
     verify: "the upstream proxy is used for ordinary traffic"
 
@@ -198,7 +198,7 @@ edges:
     presents: upstream_proxy_password (login=, from the store via the watcher)
     audit: squid access.log
     switches: {upstream_proxy: set, upstream_proxy_tls: any}
-    impl: [src/proxy_manager.py, src/orchestrator.py]
+    impl: [relay/src/gateway/squid/proxy.rs, src/proxy_manager.py, relay/src/gateway/squid/manager.rs, src/orchestrator.py]
     tests: [tests/unit/test_proxy_manager.py, tests/unit/test_orchestrator.py]
     interop: passthrough.via_squid   # #205, the relay reaches a TLS proxy through this hop
 
@@ -211,7 +211,7 @@ edges:
     presents: none
     audit: squid access.log
     switches: {upstream_proxy: unset}
-    impl: [src/proxy_manager.py]
+    impl: [relay/src/gateway/squid/proxy.rs, src/proxy_manager.py]
     tests: [tests/unit/test_proxy_manager.py]
 
   # ---- git over the relay ------------------------------------------------------------------
@@ -306,7 +306,7 @@ edges:
     presents: none (Squid presents login= to the upstream)
     audit: audit.jsonl api_call / redirect_fetch / redirect_refused; squid access.log
     switches: {upstream_proxy: set, upstream_proxy_tls: true}
-    impl: [relay/src/config.rs, relay/src/github/http.rs, src/proxy_manager.py]
+    impl: [relay/src/config.rs, relay/src/github/http.rs, relay/src/gateway/squid/proxy.rs, src/proxy_manager.py]
     tests: [relay/src/config.rs, tests/unit/test_proxy_manager.py]
 
   # ---- the 443 passthrough ----------------------------------------------------------------
@@ -358,7 +358,7 @@ edges:
     presents: none (Squid presents login= to the upstream)
     audit: audit.jsonl https_passthrough / https_failed; squid access.log
     switches: {upstream_proxy: set, upstream_proxy_tls: true}
-    impl: [relay/src/netutil.rs, relay/src/config.rs, src/proxy_manager.py]
+    impl: [relay/src/netutil.rs, relay/src/config.rs, relay/src/gateway/squid/proxy.rs, src/proxy_manager.py]
     tests: [relay/src/netutil.rs, relay/src/config.rs, tests/unit/test_proxy_manager.py]
     check: "reach:"
 

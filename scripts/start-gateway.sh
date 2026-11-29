@@ -64,8 +64,11 @@ hold_default_deny() {
 }
 
 delay=2
+first=1
 while true; do
-    [ -n "$core" ] && stop_stray_squid
+    # not before the first start: entrypoint.sh's `squid -z` may still be at work
+    [ -n "$core" ] && [ -z "$first" ] && stop_stray_squid
+    first=""
     started=$SECONDS
     "$BIN" -v --config "$CFG" gateway $core &
     child=$!

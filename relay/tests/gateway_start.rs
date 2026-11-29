@@ -1,6 +1,6 @@
-//! `scripts/start-gateway.sh` and `entrypoint.sh`: which core starts, and how `sekimore-relay gateway` (the log
-//! followers) running — started again when it exits, with a line naming the exit code, never in
-//! a hot loop, and not at all once the script is told to stop. The same level as the tests of
+//! `entrypoint.sh` and `scripts/start-gateway.sh`: which core starts (`SEKIMORE_CORE`), and how
+//! `sekimore-relay gateway` (the log followers, and with `--core` the core) is kept running —
+//! started again when it exits, with a line naming the exit code, never in a hot loop, and not at all once the script is told to stop. The same level as the tests of
 //! `scripts/start-relay.sh` in `webui.rs`: the script run by bash with a stand-in binary.
 
 use std::io::Read;
@@ -240,7 +240,7 @@ fn start_gateway_core_restarts_it_with_the_default_deny_and_no_stray_squid() {
         "{err}"
     );
     let t = calls(&tools_log);
-    // before the first start: is a Squid left? (one is, here); after the exit: the deny
+    // after the exit: the deny; before the next start: a Squid left is stopped (one is, here)
     let kill = t
         .iter()
         .position(|l| l == "pkill -KILL -x squid")
@@ -253,7 +253,7 @@ fn start_gateway_core_restarts_it_with_the_default_deny_and_no_stray_squid() {
         t.contains(&"iptables-legacy -P INPUT DROP".to_string()),
         "{t:?}"
     );
-    assert!(kill < deny, "{t:?}");
+    assert!(deny < kill, "{t:?}");
     assert!(
         err.contains("stopping the Squid the last run left (pid 4242)"),
         "{err}"
