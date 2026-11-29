@@ -1238,7 +1238,8 @@ class SecurityGatewayOrchestrator:
         """#275: whether Squid should refuse everything until the store opens.
 
         True when an upstream proxy is configured, no credential is readable outside the store
-        (config.yml / the environment), none has been applied to Squid yet, and the store is
+        (both fields literal in config.yml / the environment; a `{key}` field names a value in
+        the store, #533), none has been applied to Squid yet, and the store is
         locked — or not reachable while a git-relay handler is declared, which is the few
         seconds before the relay binds its socket. A store that answers `none` releases the
         hold: nothing stored anywhere is how an upstream without authentication is configured.
@@ -1248,7 +1249,8 @@ class SecurityGatewayOrchestrator:
         proxy = self.config.proxy
         if not proxy.upstream_proxy:
             return False
-        if proxy.upstream_proxy_username and proxy.upstream_proxy_password:
+        # The same test `_upstream_proxy_credential` uses for what Squid is given
+        if literal(proxy.upstream_proxy_username) and literal(proxy.upstream_proxy_password):
             return False
         if self._proxy_credential_applied is not None:
             return False
