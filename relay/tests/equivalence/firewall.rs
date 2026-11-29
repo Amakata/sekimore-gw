@@ -212,8 +212,7 @@ pub fn run(request: &Value) -> Value {
             "reload" => {
                 // the keys that need a restart stay as they were
                 let mut next = load(step["config"].as_str().unwrap());
-                next.domain_handlers = first.domain_handlers.clone();
-                next.proxy = first.proxy.clone();
+                crate::harness::keep_restart_keys(&mut next, &first);
                 current = next;
                 Value::Null
             }

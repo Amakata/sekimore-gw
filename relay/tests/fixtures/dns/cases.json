@@ -1985,7 +1985,7 @@
    ]
   },
   {
-   "name": "reload-keeps-the-address-filter",
+   "name": "reload-applies-the-address-filter",
    "config": "allow_domains: [.example.com]\n",
    "gateway": {
     "hostname": "sekimore-gw",
@@ -2021,6 +2021,52 @@
     {
      "op": "query",
      "name": "public.example.com",
+     "type": "A"
+    }
+   ]
+  },
+  {
+   "name": "reload-switches-direct-egress-to-deny",
+   "config": "allow_domains: [.example.com]\nproxy:\n  enabled: true\n  upstream_proxy: http://proxy.example.com:3128\n  direct_egress: allow\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    "a.example.com A": [
+     "192.0.2.5"
+    ],
+    "b.example.com A": [
+     "192.0.2.6"
+    ]
+   },
+   "steps": [
+    {
+     "op": "query",
+     "name": "a.example.com",
+     "type": "A"
+    },
+    {
+     "op": "reload",
+     "config": "allow_domains: [.example.com]\nproxy:\n  enabled: true\n  upstream_proxy: http://proxy.example.com:3128\n  direct_egress: deny\n"
+    },
+    {
+     "op": "query",
+     "name": "b.example.com",
+     "type": "A"
+    },
+    {
+     "op": "query",
+     "name": "a.example.com",
+     "type": "A"
+    },
+    {
+     "op": "reload",
+     "config": "allow_domains: [.example.com]\nproxy:\n  enabled: true\n  upstream_proxy: http://proxy.example.com:3128\n  direct_egress: allow\n"
+    },
+    {
+     "op": "query",
+     "name": "b.example.com",
      "type": "A"
     }
    ]
