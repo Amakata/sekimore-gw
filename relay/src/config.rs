@@ -2440,6 +2440,26 @@ relay:
         assert_eq!(mixed.resolve().unwrap().upstreams.len(), 2);
     }
 
+    /// #549: a glob in `bases` loads as written and reaches `allows_base`. Like `push` and
+    /// `tags`, an entry is not checked for shape when the configuration loads.
+    #[test]
+    fn a_bases_glob_loads_as_written() {
+        let text = r#"
+domain_handlers:
+  github.com: { handler: git-relay }
+relay:
+  project:
+    name: case-a
+    repos:
+      - { name: Org/App, mode: read-write, bases: [main, "feat/*", "release-?"] }
+"#;
+        let r = p(text).unwrap().resolve().unwrap();
+        let app = r.project.find_repo("Org/App").unwrap();
+        assert_eq!(app.bases, vec!["main", "feat/*", "release-?"]);
+        assert!(app.allows_base("feat/login") && app.allows_base("release-2"));
+        assert!(!app.allows_base("feature/login") && !app.allows_base("release-10"));
+    }
+
     #[test]
     fn per_repo_permissions_tags_delete_and_legacy_allow_tags() {
         let text = r#"

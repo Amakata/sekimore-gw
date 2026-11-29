@@ -104,7 +104,7 @@
   "agent.pr.update": "Pull Request を編集する（タイトル、本文、base ブランチ）",
   "agent.pr.update.title": "新しいタイトル",
   "agent.pr.update.body": "新しい本文（- で始まるときは --body=\"…\" と書く）",
-  "agent.pr.update.base": "新しい base ブランチ（そのリポジトリで許可された base であること）",
+  "agent.pr.update.base": "新しい base ブランチ（そのリポジトリで許可された base に一致すること）",
   "agent.pr.status": "PR の状態と CI チェックを表示する",
   "agent.pr.status.json": "JSON をそのまま出す（既定は 1 行サマリ + チェック一覧）",
   "agent.pr.request_review": "Pull Request のレビューを依頼する",
