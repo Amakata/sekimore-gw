@@ -34,7 +34,10 @@ pub enum Command {
     #[command(about = t("cli.serve"))]
     Serve,
     #[command(about = t("cli.gateway"))]
-    Gateway,
+    Gateway {
+        #[arg(long, help = t("cli.gateway.core"))]
+        core: bool,
+    },
     /// `maint`'s own command line, read the way `python -m src.maint` read it
     #[command(about = t("cli.maint"), disable_help_flag = true)]
     Maint {
@@ -198,7 +201,7 @@ pub async fn run(cli: Cli) -> i32 {
     let result: anyhow::Result<i32> = match cli.cmd {
         Command::NeedsRelay => operator::needs_relay(&cli.config),
         Command::Serve => serve::serve(&cli.config).await.map(|_| 0),
-        Command::Gateway => crate::gateway::run(&cli.config).await,
+        Command::Gateway { core } => crate::gateway::run(&cli.config, core).await,
         Command::Maint { args } => {
             let raw: Vec<String> = std::env::args().collect();
             let args = crate::gateway::maint::raw_args(&raw).unwrap_or(args);

@@ -236,6 +236,12 @@ impl AdmissionCheck {
     }
 }
 
+/// An [`AdmissionCheck`] with the lists' read side held ([`DnsServer::hold_check`]).
+pub struct HeldCheck {
+    _guard: tokio::sync::OwnedRwLockReadGuard<Arc<Rules>>,
+    pub check: AdmissionCheck,
+}
+
 /// `not_admitted_because`'s reason under `proxy.direct_egress: deny`: the one the address check
 /// comes before.
 const DIRECT_EGRESS_DENIED: &str = "direct egress denied";
@@ -375,7 +381,7 @@ fn address_filter(rules: &Rules, lan_subnets: &[String]) -> AddressFilter {
 }
 
 pub struct DnsServer {
-    rules: RwLock<Arc<Rules>>,
+    rules: Arc<RwLock<Arc<Rules>>>,
     /// `resolve_deny_cidrs` / `resolve_allow_cidrs` and the gateway's own networks. Swapped by
     /// [`DnsServer::reload`] under the lists' write lock, so an admission sees the filter that
     /// goes with its lists (#530)
@@ -411,7 +417,7 @@ impl DnsServer {
         };
         DnsServer {
             filter: Mutex::new(address_filter(&setup.rules, &lan_subnets)),
-            rules: RwLock::new(Arc::new(setup.rules)),
+            rules: Arc::new(RwLock::new(Arc::new(setup.rules))),
             lan_subnets,
             gateway: Mutex::new(Gateway::default()),
             cache: setup.cache_enabled.then(|| Mutex::new(DnsCache::new())),
@@ -504,6 +510,18 @@ impl DnsServer {
     pub async fn admission_check(&self) -> AdmissionCheck {
         let rules = self.rules.read().await;
         self.check_under(&rules)
+    }
+
+    /// The check in force now, held: a reload waits until the returned value is dropped. The
+    /// start-up seeding holds it from its question after the lookup to the firewall's answer, as
+    /// the query path's admission holds the lists.
+    pub async fn hold_check(&self) -> HeldCheck {
+        let guard = self.rules.clone().read_owned().await;
+        let check = self.check_under(&guard);
+        HeldCheck {
+            _guard: guard,
+            check,
+        }
     }
 
     /// The check for `rules`, the lists whose read lock the caller holds (the filter is swapped

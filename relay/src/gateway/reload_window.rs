@@ -35,6 +35,8 @@ pub struct ReloadWindow {
     opened_at: Option<f64>,
     frozen: bool,
     state_path: PathBuf,
+    /// `_state_mtime`: the file's mtime when it was last read
+    state_mtime: Option<std::time::SystemTime>,
     /// What Python logged through `log_error` (structlog's default prints it on stdout)
     pub logged: Vec<String>,
 }
@@ -53,6 +55,7 @@ impl ReloadWindow {
             opened_at: window_seconds.filter(|s| *s != 0).map(|_| now()),
             frozen: false,
             state_path: state_path.to_path_buf(),
+            state_mtime: None,
             logged: Vec::new(),
         };
         w.refresh()?;
@@ -63,12 +66,18 @@ impl ReloadWindow {
         self.logged.push(msg);
     }
 
-    /// `_refresh_locked`. The mtime check that spares Python a read is not needed here: one
-    /// command reads once.
-    fn refresh(&mut self) -> Result<(), Raised> {
-        if std::fs::metadata(&self.state_path).is_err() {
+    /// `_refresh_locked`: picks up an override `maint reload-*` wrote. Stats the file first, and
+    /// reads it only when its mtime changed since the last read, so a window that lives as long
+    /// as the gateway (the core's config watcher) costs one stat per look. A command reads once.
+    pub fn refresh(&mut self) -> Result<(), Raised> {
+        let Ok(meta) = std::fs::metadata(&self.state_path) else {
+            return Ok(());
+        };
+        let mtime = meta.modified().ok();
+        if mtime.is_some() && mtime == self.state_mtime {
             return Ok(());
         }
+        self.state_mtime = mtime;
         let text = match std::fs::read(&self.state_path)
             .map_err(|e| e.to_string())
             .and_then(|b| String::from_utf8(b).map_err(|e| e.to_string()))
@@ -177,6 +186,24 @@ impl ReloadWindow {
         self.write_state("{\"frozen\": true}")
     }
 
+    /// `is_open()` as the running gateway asks it: the state file read again first when it
+    /// changed (a `reload-freeze` takes effect at the next save, not at the next restart).
+    pub fn is_open_now(&mut self) -> Result<bool, Raised> {
+        self.refresh()?;
+        Ok(self.is_open())
+    }
+
+    /// `describe()` as the running gateway asks it (see [`ReloadWindow::is_open_now`]).
+    pub fn describe_now(&mut self) -> Result<String, Raised> {
+        self.refresh()?;
+        self.describe()
+    }
+
+    /// The lines Python's `log_error` wrote since the last call.
+    pub fn take_logged(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.logged)
+    }
+
     /// `_write_state`: the parent made, a `.tmp` beside the file written and renamed over it.
     fn write_state(&mut self, payload: &str) -> bool {
         let result = (|| -> std::io::Result<()> {
@@ -190,7 +217,11 @@ impl ReloadWindow {
             std::fs::rename(&tmp, &self.state_path)
         })();
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                // force the next read to pick this up
+                self.state_mtime = None;
+                true
+            }
             Err(e) => {
                 self.log(format!("Cannot record the reload window: {e}"));
                 false
