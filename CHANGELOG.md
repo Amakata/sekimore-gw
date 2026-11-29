@@ -100,6 +100,19 @@ are in [base/CHANGELOG.md](base/CHANGELOG.md).
 - `GET /relays` lists each relay and its commands. `sgw-agent setup` saves it and adds the sidecars' guides to the skill file; `sgw-agent <sidecar> <words>` runs a command sidecar's commands (#368)
 - `docs/sidecar-protocol.md` describes the command sidecar protocol; `examples/sidecar-template` is a working sidecar in standard-library Python (#369)
 
+## 0.2.84 (2026-11-29)
+
+### Security
+
+- The generated `squid.conf` allowed any request to an address in `resolve_allow_cidrs` or on the gateway's own network, whatever name it was for, `allow_domains` or not, or a bare address. That exception now only lifts the address deny (#559)
+- Affected: every gateway with the proxy enabled, for hosts on the gateway's own network; projects with `resolve_allow_cidrs`, for hosts in those ranges. Update (#559)
+- A project template that carries `http_access allow allowed_destinations` itself is refused, with the line named in the log (#559)
+
+### Fix
+
+- A project made from the template mounts its Squid template at `/etc/squid/templates/`, which the gateway did not read, so Squid refused every request. The gateway reads that path too when `/etc/squid/squid.conf.template` is absent (#561)
+- `sgw verify` checks that Squid runs the generated configuration (#561)
+
 ## 0.2.83 (2026-11-29)
 
 ### Security
