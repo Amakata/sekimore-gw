@@ -229,4 +229,8 @@ fn a_whole_script_leaves_what_python_leaves() {
         text.push_str(&format!("$ {}\n{}", args.join(" "), out(args).1));
     }
     std::fs::write(dump, text).unwrap();
+    // leave the other tests a clean table (the policies stay DROP, as after a real cleanup)
+    fw.cleanup();
+    st.cleanup();
+    tidy(false);
 }
