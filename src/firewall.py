@@ -83,6 +83,9 @@ class FirewallManager:
         self.relay_ports: list[int] = list(relay_ports or [])
         self.allowed_ports: list[int] = list(allowed_ports or [])
         self.domain_ipsets: dict[str, str] = {}  # domain -> ipset_name
+        # #530: what each domain's set holds, so a reload that denies an address range can
+        # find the domains admitted with an address in it
+        self.domain_addresses: dict[str, list[str]] = {}
         # Guards domain_ipsets and the NFLOG bracket (see _serialized)
         self._rules_lock = threading.RLock()
 
@@ -566,6 +569,7 @@ class FirewallManager:
         self._add_block_log_rule()
 
         self.domain_ipsets[domain] = ipset_name
+        self.domain_addresses[domain] = ipv4_ips
 
         log_system_event(
             "Domain firewall rule added",
@@ -624,6 +628,7 @@ class FirewallManager:
 
         for ip in ips_to_remove:
             self._run_command([self.ipset_cmd, "del", ipset_name, ip])
+        self.domain_addresses[domain] = sorted(new_ips_set)
 
         if ips_to_add or ips_to_remove:
             log_system_event(
@@ -639,6 +644,11 @@ class FirewallManager:
     def tracked_domains(self) -> list[str]:
         """The domains whose addresses are admitted, as a snapshot taken under the lock."""
         return list(self.domain_ipsets)
+
+    @_serialized
+    def admitted_addresses(self, domain: str) -> list[str]:
+        """The addresses `domain`'s set was last programmed with (empty when not known)."""
+        return list(self.domain_addresses.get(domain, ()))
 
     @_serialized
     def remove_domain(self, domain: str) -> bool:
@@ -676,6 +686,7 @@ class FirewallManager:
             return False
 
         del self.domain_ipsets[domain]
+        self.domain_addresses.pop(domain, None)
 
         log_system_event("Domain firewall rule removed", domain=domain)
 
