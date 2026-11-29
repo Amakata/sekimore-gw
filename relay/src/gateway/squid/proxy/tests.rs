@@ -49,6 +49,7 @@ impl Fixture {
         SquidSettings {
             paths: SquidPaths {
                 template,
+                template_fallback: None,
                 output: self.out(),
                 error_templates: self.dir.path().join("errors"),
             },
@@ -109,7 +110,15 @@ fn the_paths_come_from_the_environment_or_the_images_defaults() {
     {
         let p = SquidPaths::from_env();
         assert_eq!(p.template, PathBuf::from("/etc/squid/squid.conf.template"));
+        // #558: where the project template's compose mounts config/squid
+        assert_eq!(
+            p.template_fallback,
+            Some(PathBuf::from("/etc/squid/templates/squid.conf.template"))
+        );
         assert_eq!(p.output, PathBuf::from("/etc/squid/squid.conf"));
+    } else if std::env::var_os("SEKIMORE_SQUID_TEMPLATE").is_some() {
+        // a template named by the environment is the one place
+        assert_eq!(SquidPaths::from_env().template_fallback, None);
     }
 }
 
@@ -307,6 +316,39 @@ fn a_missing_template_writes_nothing() {
         f.messages(),
         [format!("Template not found: {}", missing.display())]
     );
+}
+
+// describe_the_template_is_found_where_the_project_template_mounts_it (#558)
+#[test]
+fn the_template_is_found_where_the_project_template_mounts_it() {
+    let body = "{ALLOWED_DOMAINS_ACL}\n{CACHE_CONFIG}\n{UPSTREAM_PROXY_CONFIG}\n{DNS_NAMESERVERS}";
+    let f = Fixture::new();
+    let primary = f.dir.path().join("squid.conf.template");
+    let fallback = f.dir.path().join("templates").join("squid.conf.template");
+    std::fs::create_dir(fallback.parent().unwrap()).unwrap();
+    let mut st = f.settings(primary.clone());
+    st.paths.template_fallback = Some(fallback.clone());
+
+    // neither: loud, both paths named, nothing written
+    let mut q = f.squid(st.clone());
+    assert!(!q.generate_config(&s(&["example.com"]), &[]));
+    assert!(!f.out().exists());
+    let said = f.messages().join("\n");
+    assert!(said.contains(&primary.display().to_string()));
+    assert!(said.contains(&fallback.display().to_string()));
+    assert!(said.contains("not running the generated configuration"));
+
+    // the directory mount is read when the file is not there
+    std::fs::write(&fallback, format!("# fallback\n{body}")).unwrap();
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["example.com"]), &[]));
+    assert!(f.written().starts_with("# fallback\n"));
+
+    // the file wins when both are there
+    std::fs::write(&primary, format!("# primary\n{body}")).unwrap();
+    let mut q = f.squid(st.clone());
+    assert!(q.generate_config(&s(&["example.com"]), &[]));
+    assert!(f.written().starts_with("# primary\n"));
 }
 
 #[test]

@@ -27,17 +27,27 @@ an editor or an agent.</p>\n\
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SquidPaths {
     pub template: PathBuf,
+    /// `constants.SQUID_TEMPLATE_FALLBACK` (#558): read when nothing is at `template`
+    pub template_fallback: Option<PathBuf>,
     pub output: PathBuf,
     pub error_templates: PathBuf,
 }
 
+/// Where the project template's compose mounts `config/squid` (#558): a directory, not the file
+/// at the default `template`.
+pub const TEMPLATE_FALLBACK: &str = "/etc/squid/templates/squid.conf.template";
+
 impl SquidPaths {
     /// `constants.SQUID_TEMPLATE_PATH`, `SQUID_CONFIG_PATH`, `SQUID_ERROR_TEMPLATE_DIR`: the
-    /// environment variables, or the image's paths.
+    /// environment variables, or the image's paths. A template named by the environment is the
+    /// one place; the default has the project template's mount as its fallback.
     pub fn from_env() -> SquidPaths {
         let env = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
         SquidPaths {
             template: env("SEKIMORE_SQUID_TEMPLATE", "/etc/squid/squid.conf.template"),
+            template_fallback: std::env::var_os("SEKIMORE_SQUID_TEMPLATE")
+                .is_none()
+                .then(|| PathBuf::from(TEMPLATE_FALLBACK)),
             output: env("SEKIMORE_SQUID_CONFIG", "/etc/squid/squid.conf"),
             error_templates: env(
                 "SEKIMORE_SQUID_ERROR_TEMPLATES",
@@ -183,12 +193,17 @@ impl Squid {
     /// The body of `generate_config`'s `try`: Ok(false) where it returns False, Err(str(e))
     /// where an exception reaches its `except Exception`.
     fn try_generate(&mut self, allowed: &[String], relayed: &[String]) -> Result<bool, String> {
-        let template_path = self.settings.paths.template.clone();
-        if !template_path.exists() {
-            self.journal
-                .error(&format!("Template not found: {}", template_path.display()));
+        let paths = &self.settings.paths;
+        let Some(template_path) = std::iter::once(Some(&paths.template))
+            .chain(std::iter::once(paths.template_fallback.as_ref()))
+            .flatten()
+            .find(|p| p.exists())
+            .cloned()
+        else {
+            let message = self.template_missing();
+            self.journal.error(&message);
             return Ok(false);
-        }
+        };
         let bytes = std::fs::read(&template_path).map_err(|e| py_oserror_at(&e, &template_path))?;
         let template = decode_utf8(bytes)?;
 
@@ -306,6 +321,21 @@ impl Squid {
                 "{ALLOWED_DOMAINS_ACL}\n{RELAYED_DOMAINS_ACL}",
                 1,
             )
+    }
+
+    /// `_template_missing` (#558): where the template was looked for, and the fix.
+    fn template_missing(&self) -> String {
+        let paths = &self.settings.paths;
+        match &paths.template_fallback {
+            None => format!("Template not found: {}", paths.template.display()),
+            Some(f) => format!(
+                "Template not found: {} (nor {}). Squid is not running the generated \
+                 configuration; mount the project's config/squid/squid.conf.template at one of \
+                 those paths",
+                paths.template.display(),
+                f.display()
+            ),
+        }
     }
 
     /// `_ensure_destination_placeholders` (#178).
