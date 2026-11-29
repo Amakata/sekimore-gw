@@ -342,6 +342,55 @@ def describe_proxy_manager():
         assert result is False
 
 
+def describe_the_template_is_found_where_the_project_template_mounts_it():
+    """#558: the project template's compose mounts `config/squid` as a directory at
+    /etc/squid/templates; the gateway read only /etc/squid/squid.conf.template, so such a project
+    generated nothing and Squid ran the distribution's configuration."""
+
+    body = "{ALLOWED_DOMAINS_ACL}\n{CACHE_CONFIG}\n{UPSTREAM_PROXY_CONFIG}\n{DNS_NAMESERVERS}"
+
+    def _pm(tmp_path, monkeypatch, primary=False, fallback=False, env_set=False):
+        p, f = tmp_path / "squid.conf.template", tmp_path / "templates" / "squid.conf.template"
+        if primary:
+            p.write_text("# primary\n" + body)
+        if fallback:
+            f.parent.mkdir()
+            f.write_text("# fallback\n" + body)
+        monkeypatch.setattr("src.constants.SQUID_TEMPLATE_PATH", str(p))
+        monkeypatch.setattr("src.constants.SQUID_TEMPLATE_FALLBACK", None if env_set else str(f))
+        return ProxyManager(config_output_path=str(tmp_path / "squid.conf"), cache_enabled=False)
+
+    def the_directory_mount_is_read_when_the_file_is_not_there(tmp_path, monkeypatch):
+        pm = _pm(tmp_path, monkeypatch, fallback=True)
+        assert pm.generate_config(["example.com"]) is True
+        assert (tmp_path / "squid.conf").read_text().startswith("# fallback\n")
+
+    def the_file_wins_when_both_are_there(tmp_path, monkeypatch):
+        pm = _pm(tmp_path, monkeypatch, primary=True, fallback=True)
+        assert pm.generate_config(["example.com"]) is True
+        assert (tmp_path / "squid.conf").read_text().startswith("# primary\n")
+
+    def a_path_named_by_the_environment_is_the_only_place(tmp_path, monkeypatch):
+        pm = _pm(tmp_path, monkeypatch, fallback=True, env_set=True)
+        assert pm.template_fallback is None
+        assert pm.generate_config(["example.com"]) is False
+
+    def a_path_given_to_the_manager_is_the_only_place(tmp_path, monkeypatch):
+        _pm(tmp_path, monkeypatch, fallback=True)
+        pm = ProxyManager(config_template_path=str(tmp_path / "absent"))
+        assert pm.template_fallback is None
+
+    def neither_is_loud_and_names_both_paths(tmp_path, monkeypatch):
+        pm = _pm(tmp_path, monkeypatch)
+        with patch("src.proxy_manager.log_error") as log:
+            assert pm.generate_config(["example.com"]) is False
+        message = log.call_args.args[1]
+        assert str(tmp_path / "squid.conf.template") in message
+        assert str(tmp_path / "templates" / "squid.conf.template") in message
+        assert "not running the generated configuration" in message
+        assert not (tmp_path / "squid.conf").exists()
+
+
 def describe_relayed_domains_are_denied_before_the_allowlist():
     """Squid resolves names through Docker's DNS and never sees the DNS filter's answers,
     so a domain the relay owns must be refused here or `https_proxy=<gateway>:3128` reaches

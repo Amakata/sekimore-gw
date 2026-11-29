@@ -65,6 +65,9 @@ class ProxyManager:
             error_template_dir: Where Squid's error page for that 503 is written
         """
         self.template_path = Path(config_template_path or constants.SQUID_TEMPLATE_PATH)
+        # #558: where else the default template may be (the project template mounts a directory)
+        fallback = None if config_template_path else constants.SQUID_TEMPLATE_FALLBACK
+        self.template_fallback: Path | None = Path(fallback) if fallback else None
         self.output_path = Path(config_output_path or constants.SQUID_CONFIG_PATH)
         self.port = port
         self.cache_enabled = cache_enabled
@@ -103,14 +106,12 @@ class ProxyManager:
         """
         try:
             # Load the template
-            if not self.template_path.exists():
-                log_error(
-                    ComponentType.PROXY,
-                    f"Template not found: {self.template_path}",
-                )
+            template_path = self._template_to_read()
+            if template_path is None:
+                log_error(ComponentType.PROXY, self._template_missing())
                 return False
 
-            with open(self.template_path) as f:
+            with open(template_path) as f:
                 template = f.read()
 
             # Build the allowlist ACLs
@@ -198,7 +199,7 @@ class ProxyManager:
                     ComponentType.PROXY,
                     "Squid template allows allowed_destinations outright, which serves any name "
                     "at those addresses; remove the line 'http_access allow allowed_destinations' "
-                    f"from {self.template_path}. Refusing to write the config",
+                    f"from {template_path}. Refusing to write the config",
                 )
                 return False
 
@@ -221,6 +222,27 @@ class ProxyManager:
                 f"Failed to generate Squid config: {self._redacted(str(e))}",
             )
             return False
+
+    def _template_to_read(self) -> Path | None:
+        """The template's path: `template_path`, else the fallback (#558), else None."""
+        for path in (self.template_path, self.template_fallback):
+            if path is not None and path.exists():
+                return path
+        return None
+
+    def _template_missing(self) -> str:
+        """What to log when there is no template: where it was looked for, and the fix (#558).
+
+        Without a template nothing is generated and Squid runs on whatever configuration it has,
+        the distribution's at start, which refuses every request. Say so, and what to mount.
+        """
+        if self.template_fallback is None:
+            return f"Template not found: {self.template_path}"
+        return (
+            f"Template not found: {self.template_path} (nor {self.template_fallback}). Squid is "
+            "not running the generated configuration; mount the project's "
+            "config/squid/squid.conf.template at one of those paths"
+        )
 
     @staticmethod
     def _ensure_relay_placeholders(template: str) -> str:
