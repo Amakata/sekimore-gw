@@ -216,7 +216,7 @@ relay:
       # Fill in the repositories this project may touch. Everything else is denied.
       - name: Amakata/sgw-devcontainer-base
         mode: read-write        # read-only | read-write
-        bases: [main]           # branches a PR may target (push HEAD:refs/for/main)
+        bases: [main]           # branches a PR may target (push HEAD:refs/for/main); globs work: [main, "feat/*"]
         # Each repo may override the project defaults below. Unset means "take the project's".
         # push: ["sekimore/*"]          # branch globs a direct push may write
         # tags: ["v*"]                  # tag globs this repo may push ([] denies every tag)

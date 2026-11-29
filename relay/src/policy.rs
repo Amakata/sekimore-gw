@@ -338,7 +338,8 @@ pub struct RepoPolicy {
     /// 0.2.0: which upstream (git-relay domain) this repository lives on. Empty = the project's default upstream
     pub host: String,
     pub mode: Mode,
-    /// Branches allowed as the base of a PR. Empty = any
+    /// Branch globs allowed as the base of a PR, matched like `push` and `tags`. Empty = any.
+    /// An entry without `*` or `?` names one branch exactly, since git allows neither in a ref name
     pub bases: Vec<String>,
     /// Branch globs that direct pushes are allowed to, matched against the name with `refs/heads/` stripped
     pub push: Vec<String>,
@@ -390,8 +391,12 @@ impl RepoPolicy {
     pub fn allows_tag(&self, tag: &str) -> bool {
         self.tags.iter().any(|g| glob_match(g, tag))
     }
+    /// Whether a pull request may be opened against `branch` (#549: an entry may be a glob).
+    ///
+    /// This is the base only. It gives no right to push to the branch or to create it: the head
+    /// still has to satisfy `push`, and the base still has to exist upstream.
     pub fn allows_base(&self, branch: &str) -> bool {
-        self.bases.is_empty() || self.bases.iter().any(|b| b == branch)
+        self.bases.is_empty() || self.bases.iter().any(|g| glob_match(g, branch))
     }
     /// Whether a direct push to `refs/heads/<branch>` is allowed.
     pub fn allows_push(&self, branch: &str) -> bool {
@@ -1570,6 +1575,127 @@ mod tests {
         r.bases = vec!["main".into(), "develop".into()];
         assert!(r.allows_base("main"));
         assert!(!r.allows_base("production"));
+    }
+
+    /// #549: an entry of `bases` is a glob, matched as `push` and `tags` are. The neighbours just
+    /// outside the pattern are the cases that matter.
+    #[test]
+    fn allows_base_takes_a_glob() {
+        let mut r = RepoPolicy::new("Org/Repo", Mode::ReadWrite);
+        r.bases = vec!["main".into(), "feat/*".into()];
+        assert!(r.allows_base("main"));
+        assert!(r.allows_base("feat/login"));
+        // `*` crosses `/`, as it does for `push`: `feat/*` takes the whole tree under feat/
+        assert!(r.allows_base("feat/x/y"));
+        // `feat/` with an empty tail matches the glob, but it is not a branch name git accepts,
+        // so `refs/for/feat/` never reaches this check (see receive_pack's tests)
+        assert!(r.allows_base("feat/"));
+        // the pattern text itself matches too; a branch cannot carry `*`, so nothing can name it
+        assert!(r.allows_base("feat/*"));
+        for outside in [
+            "feat",
+            "feature/x",
+            "xfeat/x",
+            "Feat/x",
+            "FEAT/x",
+            "Main",
+            "mainline",
+            "develop",
+            "",
+        ] {
+            assert!(!r.allows_base(outside), "{outside:?} must not match");
+        }
+        r.bases = vec!["release-?".into()];
+        assert!(r.allows_base("release-1"));
+        assert!(!r.allows_base("release-10"));
+        assert!(!r.allows_base("release-"));
+    }
+
+    /// #549: `*` alone allows every base, as an empty list does. The two still differ in
+    /// whether `refs/pr/<branch>` is available — that rule reads "is the list empty", not
+    /// "does it match everything" (receive_pack).
+    #[test]
+    fn a_lone_star_in_bases_allows_every_base() {
+        let mut r = RepoPolicy::new("Org/Repo", Mode::ReadWrite);
+        r.bases = vec!["*".into()];
+        for b in ["main", "feat/x/y", "-x", "a"] {
+            assert!(r.allows_base(b), "{b:?}");
+        }
+    }
+
+    /// #549: git forbids `*` and `?` in a ref name, so an entry written before globs existed
+    /// cannot contain either, and `glob_match` on such an entry is plain equality. Every
+    /// configuration written before #549 therefore keeps its meaning.
+    #[test]
+    fn a_bases_entry_without_wildcards_means_exactly_that_branch() {
+        let names = [
+            "main",
+            "develop",
+            "release/1.2",
+            "feat/x/y",
+            "v1.0",
+            "a-b_c",
+            "-x",
+            "x+y",
+            "ブランチ",
+        ];
+        for entry in names {
+            assert!(
+                crate::pktline::validate_ref_name(&format!("refs/heads/{entry}")).is_ok(),
+                "{entry:?} is a branch name"
+            );
+            let mut r = RepoPolicy::new("Org/Repo", Mode::ReadWrite);
+            r.bases = vec![entry.to_string()];
+            for branch in
+                names
+                    .iter()
+                    .copied()
+                    .chain(["Main", "main/x", "xmain", "mai", "release/1x2"])
+            {
+                assert_eq!(
+                    r.allows_base(branch),
+                    entry == branch,
+                    "entry {entry:?} vs branch {branch:?}"
+                );
+            }
+        }
+        for wild in ["*", "?"] {
+            assert!(
+                crate::pktline::validate_ref_name(&format!("refs/heads/a{wild}")).is_err(),
+                "git refuses {wild} in a branch name"
+            );
+        }
+    }
+
+    /// #549: a glob in `bases` reaches `authorize_pr`, and with it `pr create`, `pr update --base`
+    /// and `refs/for/<base>`. It does not loosen the head: that is still `push`.
+    #[test]
+    fn authorize_pr_from_takes_a_base_glob_but_not_a_head_outside_push() {
+        let mut p = Project::new("case-a")
+            .with_repo("Org/App", Mode::ReadWrite, &["main", "feat/*"])
+            .grant("pr:create");
+        assert!(p.authorize_pr("Org/App", "feat/login").is_ok());
+        assert_eq!(
+            p.authorize_pr("Org/App", "feature/login").unwrap_err(),
+            Denied::BaseNotAllowed {
+                branch: "feature/login".into()
+            }
+        );
+        assert!(p
+            .authorize_pr_from("Org/App", "sekimore/x", "feat/login")
+            .is_ok());
+        // a head in the base's own namespace is not thereby allowed
+        assert_eq!(
+            p.authorize_pr_from("Org/App", "feat/other", "feat/login")
+                .unwrap_err(),
+            Denied::HeadNotAllowed {
+                branch: "feat/other".into()
+            }
+        );
+        // and a glob in bases is no push permission
+        assert!(!p.repos[0].allows_push("feat/login"));
+        p.repos[0].bases = vec![];
+        assert!(p.authorize_pr("Org/App", "anything").is_ok());
     }
 
     #[test]

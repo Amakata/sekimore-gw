@@ -18,6 +18,7 @@ Run `sgw-agent whoami` first. It shows your project, your permissions and the re
   - `git push origin HEAD:refs/heads/<branch>` pushes to a working branch. Open the pull request with `sgw-agent pr create`. This is the recommended path.
   - `git push origin HEAD:refs/pr/<branch>` puts the commits on a branch with that name and automatically opens a pull request against the upstream default branch. This ref is not available when the project restricts its bases; `whoami` shows this under `refs`.
   - `git push origin HEAD:refs/for/<base>` puts the commits on a branch that the relay names and automatically opens a pull request against `<base>`.
+  - `bases` in `whoami` lists the branches a pull request may target. An entry may be a glob: `feat/*` allows `feat/login` and `feat/a/b` (`*` matches any characters, `/` included).
   - A pull request that the relay opens automatically has a generated title. To write the title yourself, use `sgw-agent pr create`.
   - To open a pull request against a base other than the default branch, push without opening a pull request, then run `sgw-agent pr create --head <branch> --base <base>`.
 - By default, the relay refuses direct pushes to `main` and similar branches, tag pushes and branch deletions. They succeed only for repositories that allow them; check with `sgw-agent whoami`.

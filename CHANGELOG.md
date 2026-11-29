@@ -100,6 +100,18 @@ are in [base/CHANGELOG.md](base/CHANGELOG.md).
 - `GET /relays` lists each relay and its commands. `sgw-agent setup` saves it and adds the sidecars' guides to the skill file; `sgw-agent <sidecar> <words>` runs a command sidecar's commands (#368)
 - `docs/sidecar-protocol.md` describes the command sidecar protocol; `examples/sidecar-template` is a working sidecar in standard-library Python (#369)
 
+## 0.2.83 (2026-11-29)
+
+### Security
+
+- Start-up seeding admitted a name in `allow_domains` that is also blocked, ignored or given a `deny` handler: DNS refused it, but its address stayed in the allow ipset until a reload. It now asks the DNS server's own question (#550)
+- Affected: a configuration where an allowed name is also in `block_domains` (exact or wildcard), `ignore_domains` or a `deny` handler. Update; until then a reload, or removing the name from `allow_domains`, clears it (#550)
+
+### Enhancement
+
+- An entry of `repos[].bases` may be a glob, matched like `push` and `tags` (`bases: [main, "feat/*"]`). An entry without `*` or `?` means what it did; a glob gives no right to push to the branches it matches (#552)
+- `refs/pr/<branch>` stays refused whenever `bases` is not empty, glob or not (#552)
+
 ## 0.2.82 (2026-11-29)
 
 ### Enhancement
