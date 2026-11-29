@@ -11,6 +11,28 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.0-alpha.7（2026-11-29）
+
+### Security
+
+- 0.2.83 から取り込んだ: 起動時の事前解決が、`allow_domains` にあってもブロック、無視、または `deny` ハンドラーの対象になっている名前を許可していた。DNS サーバー自身の問いで判断する (#551)
+- 0.2.84 から取り込んだ: 生成される `squid.conf` が、`resolve_allow_cidrs` または gateway 自身のネットワークのアドレスへの要求を、名前に関わらず許可していた。例外はアドレスの拒否を外すだけになる (#560)
+- 0.2.84 から取り込んだ: プロジェクトの Squid テンプレートに `http_access allow allowed_destinations` があると、その行を示して拒否する。その行を消すこと (#560)
+
+### Fix
+
+- 0.2.84 から取り込んだ: 雛形から作ったプロジェクトは、Squid のテンプレートが gateway の読まない場所にマウントされていた。その場所も読み、`sgw verify` は Squid が生成された設定で動いているかを確かめる (#562)
+
+### Enhancement
+
+- gateway の中核（DNS、ファイアウォール、Squid の管理、起動、reload、監視）は既定で Rust（`sekimore-relay gateway --core`）で動く。同値性の検査で Python の中核と突き合わせてある (#565)
+- 中核は Python のオーケストレーターを `sekimore-relay gateway` の中に Rust で書いたもので、同値性の検査に比較を足した。`gateway --core` で動く (#556)
+- gateway サービスの compose の環境に `SEKIMORE_CORE=python` を書くと（`config.yml` には書かない）、この版だけ Python の中核を使える。次の版で消える。未知の値では起動しない (#565)
+- 保存した `config.yml` は、エディタの書き方に関わらず検知される。Python の監視は名前を変えて置き換える保存を見逃していた。1 秒以内の 2 回の保存は 1 回として反映される (#565)
+- `docker stop` と `sgw recreate` は、10 秒ではなく約 1 秒で gateway を終える。後始末をし、その間は何も転送しない (#565)
+- 中核が終了したら、既定の拒否を保ったまま再起動する（以前はコンテナが止まった）。既定の拒否を設定できないときだけ止まる (#565)
+- 0.2.83 から取り込んだ: `repos[].bases` の要素に glob を書ける（`bases: [main, "feat/*"]`） (#555)
+
 ## 0.3.0-alpha.6（2026-11-29）
 
 ### Security

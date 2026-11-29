@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.6 -->
+<!-- reviewed-up-to: 0.3.0-alpha.7 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -50,7 +50,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.3 | [0.3.0-alpha.4](#030-alpha4-the-web-ui-moves-into-sekimore-relay-serve-and-the-sidecar-template-is-go-prerelease), **only if you use the Web UI's `/docs` or `/openapi.json`, or rely on the Web UI's access log** |
 | 0.3.0-alpha.4 | [0.3.0-alpha.5](#030-alpha5-the-base-image-is-also-on-debian-13-prerelease), **only if you want Debian 13 in the dev container, or a script reads `python -m src.maint`'s `--help` or refusal text** |
 | 0.3.0-alpha.5 | [0.3.0-alpha.6](#030-alpha6-the-gateway-image-is-smaller-and-a-reload-applies-more-prerelease), **only if you ran `git`, `uv`, `pip`, `dig` or `nslookup` by hand in `sgw shell`, or relied on a reload not applying `proxy.direct_egress` or `proxy.no_proxy`** |
-| 0.3.0-alpha.6 | [0.3.0-alpha.7](#030-alpha7-the-rust-core-is-the-default-prerelease), **everyone on the prerelease: nothing to change, but check the points listed there after the upgrade** |
+| 0.3.0-alpha.6 | [0.3.0-alpha.7](#030-alpha7-the-rust-core-is-the-default-prerelease), **everyone on the prerelease: check the points listed there after the upgrade; and if you have your own Squid template, it must not contain `http_access allow allowed_destinations`** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1178,3 +1178,9 @@ and this variable.
   Rust binary's resolver (musl) instead of glibc's. Compose service names and ordinary names
   resolve the same way. If a split-DNS upstream proxy name stops resolving after the upgrade,
   report it.
+- **From 0.2.84** (see [0.2.84](#0284-the-squid-template-is-read-from-where-the-template-mounts-it)):
+  a project's own Squid template that contains `http_access allow allowed_destinations` is now
+  refused at start, with the line named. Remove that line; the generated configuration lifts the
+  address deny for an allowed destination by itself.
+- **Moving a project to this version takes both `sgw recreate` and Rebuild Container.** Rebuild
+  Container alone leaves the old gateway running (Issue #521).
