@@ -318,10 +318,24 @@ pub fn hostname_from_env() -> String {
     std::env::var("HOSTNAME").unwrap_or_else(|_| "sekimore-gw".to_string())
 }
 
+/// `resolve_deny_cidrs` against `resolve_allow_cidrs` plus the gateway's own networks (#178):
+/// they are exceptions of their own.
+fn address_filter(rules: &Rules, lan_subnets: &[String]) -> AddressFilter {
+    let allow: Vec<String> = rules
+        .resolve_allow_cidrs
+        .iter()
+        .chain(lan_subnets)
+        .cloned()
+        .collect();
+    AddressFilter::new(&rules.resolve_deny_cidrs, &allow)
+}
+
 pub struct DnsServer {
     rules: RwLock<Arc<Rules>>,
-    /// Built once: a reload does not change it (Python swaps only the three lists)
-    filter: AddressFilter,
+    /// `resolve_deny_cidrs` / `resolve_allow_cidrs` and the gateway's own networks. Swapped by
+    /// [`DnsServer::reload`] under the lists' write lock, so an admission sees the filter that
+    /// goes with its lists (#530)
+    filter: Mutex<AddressFilter>,
     lan_subnets: Vec<String>,
     gateway: Mutex<Gateway>,
     cache: Option<Mutex<DnsCache>>,
@@ -351,16 +365,8 @@ impl DnsServer {
         } else {
             setup.lan_subnets
         };
-        // #178: the gateway's own networks are exceptions of their own
-        let allow: Vec<String> = setup
-            .rules
-            .resolve_allow_cidrs
-            .iter()
-            .chain(&lan_subnets)
-            .cloned()
-            .collect();
         DnsServer {
-            filter: AddressFilter::new(&setup.rules.resolve_deny_cidrs, &allow),
+            filter: Mutex::new(address_filter(&setup.rules, &lan_subnets)),
             rules: RwLock::new(Arc::new(setup.rules)),
             lan_subnets,
             gateway: Mutex::new(Gateway::default()),
@@ -422,18 +428,44 @@ impl DnsServer {
         self.rules.read().await.clone()
     }
 
-    /// A reload's new lists (`reload_config` swapping `allowed_domains`, `blocked_domains` and
-    /// `ignored_domains`). Returns once every admission decided on the old lists has been
-    /// answered by the firewall; the caller then withdraws what the new ones refuse
-    /// ([`not_admitted_because`] on the returned rules).
+    /// A reload's new lists (`reload_config` handing the server `allowed_domains`,
+    /// `blocked_domains`, `ignored_domains`, the address filter and `direct_egress`). Returns
+    /// once every admission decided on the old lists has been answered by the firewall; the
+    /// caller then withdraws what the new ones refuse ([`not_admitted_because`] on the returned
+    /// rules).
     ///
-    /// The server reads only the decision from `rules`: the address filter stays as it was built,
-    /// as the Python server keeps its ranges. `domain_handlers` and `proxy` need a restart, so
-    /// the caller builds `rules` with the old ones, as the Python reload keeps them.
+    /// #530: a changed `resolve_deny_cidrs` / `resolve_allow_cidrs` replaces the filter and
+    /// empties the cache (`set_address_filter`): its entries were filtered under the old ranges.
+    /// The keys that need a restart (`domain_handlers`, the proxy but `direct_egress`) the caller
+    /// builds `rules` with as they were, as the Python reload keeps them.
     pub async fn reload(&self, rules: Rules) -> Arc<Rules> {
         let rules = Arc::new(rules);
-        *self.rules.write().await = rules.clone();
+        let mut current = self.rules.write().await;
+        if current.resolve_deny_cidrs != rules.resolve_deny_cidrs
+            || current.resolve_allow_cidrs != rules.resolve_allow_cidrs
+        {
+            *lock(&self.filter) = address_filter(&rules, &self.lan_subnets);
+            if let Some(cache) = &self.cache {
+                lock(cache).clear();
+                self.journal.info("DNS cache cleared", &[]);
+            }
+        }
+        *current = rules.clone();
         rules
+    }
+
+    /// The addresses of `ips` the filter in force refuses, as `_not_admitted_because` names them:
+    /// an answer resolved before a reload denied its range is not admitted after it (#530).
+    fn refused_addresses(&self, ips: &[String]) -> Option<String> {
+        let (_, mut refused) = lock(&self.filter).filter(ips.to_vec());
+        if refused.is_empty() {
+            return None;
+        }
+        refused.sort();
+        Some(format!(
+            "resolves into a denied range: {}",
+            refused.join(",")
+        ))
     }
 
     /// `get_cache_stats`, or None with the cache off.
@@ -544,7 +576,7 @@ impl DnsServer {
                 ("ip_count", ips.len().to_string()),
             ],
         );
-        let (ips, refused) = self.filter.filter(ips);
+        let (ips, refused) = lock(&self.filter).filter(ips);
         for bad in &refused {
             // `log_firewall_action`: the domain is left out of the line when it is empty
             let (message, mut fields) = if domain.is_empty() {
@@ -594,7 +626,11 @@ impl DnsServer {
     /// the module's documentation).
     async fn admit(&self, domain: &str, ips: &[String]) -> Result<(), QueryError> {
         let rules = self.rules.read().await;
-        match not_admitted_because(&rules, domain) {
+        let refused = match not_admitted_because(&rules, domain) {
+            Some(reason) => Some(reason.to_string()),
+            None => self.refused_addresses(ips),
+        };
+        match refused {
             Some(reason) => self.journal.info(
                 &format!("Firewall rule skipped ({reason})"),
                 &[
@@ -839,7 +875,9 @@ impl DnsServer {
                 ],
             );
             let rules = self.rules.read().await;
-            if not_admitted_because(&rules, &entry.domain).is_none() {
+            if not_admitted_because(&rules, &entry.domain).is_none()
+                && self.refused_addresses(&new_ips).is_none()
+            {
                 match self
                     .firewall
                     .setup_domain(entry.domain.clone(), new_ips.clone())

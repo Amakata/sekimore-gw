@@ -409,7 +409,7 @@ def firewall_case(case: dict[str, Any]) -> dict[str, Any]:
     HostEnforcement (src/firewall.py, src/ip_manager.py, src/host_enforcement.py) against the
     recording fake of their binaries (relay/tests/fixtures/firewall/fake-netfilter), first on
     PATH. The reload's withdrawal is the orchestrator's own `_withdraw_refused_admissions`,
-    asking a DNSServer built from the config, with the three lists a reload swaps in.
+    asking a DNSServer built from the config, given what a reload hands it (`_apply_to_dns`).
 
     Only `host_netns_reachable` is answered by the case (nothing here runs with `pid: host`), and
     `watch` runs one turn (its sleep returns once, then cancels it).
@@ -499,11 +499,14 @@ def firewall_case(case: dict[str, Any]) -> dict[str, Any]:
                     elif op == "tracked":
                         returned = fw.tracked_domains()
                     elif op == "reload":
-                        # what reload_config swaps into the DNS server (src/orchestrator.py)
-                        cfg = Config.from_yaml(ROOT / step["config"])
-                        server.allowed_domains = cfg.allow_domains
-                        server.blocked_domains = set(cfg.block_domains)
-                        server.ignored_domains = cfg.ignore_domains
+                        # what reload_config hands the DNS server (src/orchestrator.py)
+                        cfg, _ = orchestrator._keep_restart_values(
+                            cfg, Config.from_yaml(ROOT / step["config"])
+                        )
+                        orchestrator.SecurityGatewayOrchestrator._apply_to_dns(
+                            stub,  # type: ignore[arg-type]
+                            cfg,
+                        )
                     elif op == "withdraw":
                         orchestrator.SecurityGatewayOrchestrator._withdraw_refused_admissions(
                             stub  # type: ignore[arg-type]
@@ -587,8 +590,8 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
     Stubbed where the server's own code ends: `socket.getaddrinfo` answers from the case's
     table (so the de-duplication, the address filter and the cache run for real), `time.time()`
     is a clock the case moves, and the firewall is a recorder. A `refresh` is one turn of
-    `_cache_refresh_worker` (its sleep returns once, then cancels it). A `reload` swaps the three
-    lists `reload_config` swaps. A `transport` case starts the server with `start()` on
+    `_cache_refresh_worker` (its sleep returns once, then cancels it). A `reload` hands the server
+    what `reload_config` hands it (`_keep_restart_values`, then `_apply_to_dns`). A `transport` case starts the server with `start()` on
     127.0.0.1 (the bind address detection answering that) and sends bytes over sockets.
     """
     import socket
@@ -811,11 +814,12 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
                 elif op == "reload":
                     new_path = Path(tmp) / "reloaded.yml"
                     new_path.write_text(step["config"], encoding="utf-8")
-                    new = Config.from_yaml(new_path)
-                    # what reload_config swaps into the DNS server (src/orchestrator.py)
-                    server.allowed_domains = new.allow_domains
-                    server.blocked_domains = set(new.block_domains)
-                    server.ignored_domains = new.ignore_domains
+                    # what reload_config hands the DNS server (src/orchestrator.py)
+                    cfg, _ = orchestrator._keep_restart_values(cfg, Config.from_yaml(new_path))
+                    orchestrator.SecurityGatewayOrchestrator._apply_to_dns(
+                        types.SimpleNamespace(dns_server=server),  # type: ignore[arg-type]
+                        cfg,
+                    )
                 elif op == "upstream":
                     table.update(step["set"])
                 elif op == "udp":
