@@ -423,3 +423,6 @@ impl SquidManager {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
