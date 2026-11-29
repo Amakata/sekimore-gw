@@ -1,7 +1,8 @@
 //! `entrypoint.sh` and `scripts/start-gateway.sh`: which core starts (`SEKIMORE_CORE`), and how
 //! `sekimore-relay gateway` (the log followers, and with `--core` the core) is kept running —
-//! started again when it exits, with a line naming the exit code, never in a hot loop, and not at all once the script is told to stop. The same level as the tests of
-//! `scripts/start-relay.sh` in `webui.rs`: the script run by bash with a stand-in binary.
+//! started again when it exits, with a line naming the exit code, never in a hot loop, and not at
+//! all once the script is told to stop. The same level as the tests of `scripts/start-relay.sh`
+//! in `webui.rs`: the script run by bash with stand-ins.
 
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
