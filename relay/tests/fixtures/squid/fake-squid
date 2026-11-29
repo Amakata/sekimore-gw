@@ -1,0 +1,39 @@
+#!/bin/sh
+# A recording fake of `squid`, for the equivalence harness's `squid` comparison
+# (relay/tests/equivalence/squid.rs). Both the Python ProxyManager and the Rust one run it from a
+# directory put first on PATH, so both are answered the same and recorded the same way.
+#
+# State lives in $SEKIMORE_FAKE_DIR:
+#   log         one line per run: `squid` and its arguments, separated by \037
+#   fail-<key>  when present, the run prints this file to stderr and exits 1. <key> is `z` for
+#               `squid -z`, `N` for `squid -N`, and the action for `squid -k <action>`
+#   secrets     one string per line that must never reach Squid's environment; a run that finds
+#               one appends its key to `env-leaks`
+
+set -u
+dir="$SEKIMORE_FAKE_DIR"
+mkdir -p "$dir"
+
+sep=$(printf '\037')
+line="squid"
+for a in "$@"; do
+    line="$line$sep$a"
+done
+printf '%s\n' "$line" >> "$dir/log"
+
+case "${1:-}" in
+    -k) key="${2:-}" ;;
+    -z) key="z" ;;
+    -N) key="N" ;;
+    *) key="other" ;;
+esac
+
+if [ -s "$dir/secrets" ] && env | grep -qF -f "$dir/secrets"; then
+    printf '%s\n' "$key" >> "$dir/env-leaks"
+fi
+
+if [ -f "$dir/fail-$key" ]; then
+    cat "$dir/fail-$key" >&2
+    exit 1
+fi
+exit 0
