@@ -2743,6 +2743,40 @@
    "ledger": "dnslib reads a name longer than 255 bytes on the wire and the server decides (writes a row, or asks upstream) before the reply fails to encode; hickory refuses the query, so Rust does neither. Neither answers."
   },
   {
+   "name": "the-root-allowed-by-a-bare-star",
+   "config": "allow_domains: ['*.']\n",
+   "gateway": {
+    "hostname": "sekimore-gw",
+    "ip": "10.100.0.2"
+   },
+   "upstream": {
+    " A": [
+     "169.254.169.254",
+     "192.0.2.1"
+    ],
+    " AAAA": [
+     "2001:db8::1"
+    ]
+   },
+   "steps": [
+    {
+     "op": "raw",
+     "hex": "4242010000010000000000000000010001",
+     "comment": "the root, A: one address refused, one answered"
+    },
+    {
+     "op": "raw",
+     "hex": "424201000000000000000000",
+     "comment": "no question: the root, A"
+    },
+    {
+     "op": "raw",
+     "hex": "42420100000100000000000000001c0001",
+     "comment": "the root, AAAA"
+    }
+   ]
+  },
+  {
    "name": "over-udp-and-tcp",
    "config": "allow_domains:\n  - example.com\n  - .example.org\n  - '*.example.net'\n  - github.com\n  - api.github.com\n  - forge.example\nblock_domains:\n  - bad.example.org\n  - both.example.org\nignore_domains:\n  - noise.example.org\n  - both.example.org\ndomain_handlers:\n  github.com: {handler: github}\n  api.github.com: {handler: https-relay}\n  forge.example: {handler: git-relay, ssh_port: 2222}\n  denied.example.org: {handler: deny}\n  spliced.example.org: {handler: splice}\n",
    "gateway": {

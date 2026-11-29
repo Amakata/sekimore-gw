@@ -813,17 +813,16 @@ fn cache_options_read_as_python_reads_them() {
         .unwrap(),
         (true, Duration::from_secs(45))
     );
-    assert_eq!(
-        cache_options_from_env(&env(&[("SEKIMORE_DNS_CACHE_ENABLED", "yes")]))
+    assert!(
+        !cache_options_from_env(&env(&[("SEKIMORE_DNS_CACHE_ENABLED", "yes")]))
             .unwrap()
-            .0,
-        false
+            .0
     );
     assert_eq!(
         cache_options_from_env(&env(&[("SEKIMORE_DNS_CACHE_REFRESH", "0")]))
             .unwrap()
             .1,
-        Duration::from_secs(30)
+        Duration::ZERO
     );
     assert!(cache_options_from_env(&env(&[("SEKIMORE_DNS_CACHE_REFRESH", "x")])).is_err());
 }
@@ -964,4 +963,49 @@ async fn a_reload_during_the_lookup_is_seen_by_the_admission() {
     assert_eq!((rcode, answers), (0, vec!["A 192.0.2.10 300".to_string()]));
     assert!(firewall.calls().is_empty());
     assert!(messages(&s).contains(&"Firewall rule skipped (not in allowlist)".to_string()));
+}
+
+/// Refuses every admission (the owner thread gone).
+struct Gone;
+
+#[async_trait]
+impl Admit for Gone {
+    async fn setup_domain(&self, _domain: String, _ips: Vec<String>) -> Result<bool, OwnerGone> {
+        Err(OwnerGone)
+    }
+}
+
+// it_handles_refresh_errors_gracefully: a failure is logged and the walk goes on; a query whose
+// admission fails gets no answer
+#[tokio::test]
+async fn a_failing_firewall_fails_the_query_and_not_the_refresh() {
+    let clock = Arc::new(Script(Mutex::new(VecDeque::new()), Mutex::new(0.0)));
+    let up = basic_upstream();
+    let (s, _dir) = fixture_with(BASIC, up.clone(), Arc::new(Gone), clock.clone(), true);
+    for name in ["example.com", "www.example.org"] {
+        assert!(s
+            .handle_query(&q(name, 1), DEV.parse().unwrap())
+            .await
+            .is_err());
+    }
+    // each row was written before its admission failed, as in Python
+    assert_eq!(rows(&s).len(), 2);
+    up.set("example.com A", &["192.0.2.99"]);
+    up.set("www.example.org A", &["198.51.100.99"]);
+    // the stats and the walk at 250, the lookups at 300 (expired: resolved again)
+    lock(&clock.0).extend([250.0, 250.0, 300.0]);
+    s.take_events();
+    s.refresh_once().await;
+    let ev = messages(&s);
+    let failed: Vec<&String> = ev
+        .iter()
+        .filter(|m| m.starts_with("Failed to refresh cache entry for"))
+        .collect();
+    assert_eq!(
+        failed,
+        [
+            "Failed to refresh cache entry for example.com: the firewall's owner thread is gone",
+            "Failed to refresh cache entry for www.example.org: the firewall's owner thread is gone"
+        ]
+    );
 }

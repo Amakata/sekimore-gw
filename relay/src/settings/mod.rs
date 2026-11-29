@@ -1179,4 +1179,38 @@ mod tests {
             defaults(&no_env).relay_fingerprint
         );
     }
+
+    /// test_dns_server.py `describe_domain_matching_stops_at_label_boundaries`
+    #[test]
+    fn domain_matching_stops_at_label_boundaries() {
+        let m = |d: &str, p: &[&str]| {
+            domain_matches(d, &p.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        for d in ["github.com", "sub.github.com", "a.b.github.com"] {
+            assert!(m(d, &[".github.com"]), "{d}");
+        }
+        for d in [
+            "evilgithub.com",
+            "attacker-github.com",
+            "xgithub.com",
+            "my-github.com",
+        ] {
+            assert!(!m(d, &[".github.com"]), "{d}");
+        }
+        assert!(m("sub.test.org", &["*.test.org"]));
+        assert!(m("test.org", &["*.test.org"]));
+        assert!(!m("eviltest.org", &["*.test.org"]));
+        // a star without a dot is the exact name
+        assert!(m("github.io", &["*github.io"]));
+        assert!(!m("evilgithub.io", &["*github.io"]));
+        assert!(!m("mysite.github.io", &["*github.io"]));
+        assert!(m("github.com", &["github.com"]));
+        assert!(!m("sub.github.com", &["github.com"]));
+        assert!(!m("notgithub.com", &["github.com"]));
+        assert!(m("GitHub.COM", &["github.com"]));
+        assert!(m("github.com.", &[".github.com"]));
+        assert!(m("github.com", &["  .GitHub.com  "]));
+        // a blank entry matches nothing
+        assert!(!m("anything.com", &["", "   "]));
+    }
 }

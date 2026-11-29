@@ -610,9 +610,15 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
         events.append(["error", msg, fields(kw)])
 
     def firewall_action(**kw: Any) -> None:
-        # the line src/logger.py writes
-        msg = f"❌ {kw['action']}: {kw['src_ip']} → {kw['domain']} ({kw['dst_ip']}:{kw['dst_port']})"
-        events.append(["warning", msg, fields(kw)])
+        # the line and the fields src/logger.py writes
+        msg = f"❌ {kw['action']}: {kw['src_ip']} → "
+        if kw.get("domain"):
+            msg += f"{kw['domain']} ({kw['dst_ip']}:{kw['dst_port']})"
+        else:
+            msg += f"{kw['dst_ip']}:{kw['dst_port']}"
+        data = {k: kw[k] for k in ("action", "src_ip", "dst_ip", "dst_port")}
+        data.update({k: kw[k] for k in ("domain", "reason") if kw.get(k)})
+        events.append(["warning", msg, fields(data)])
 
     def dns_query(**kw: Any) -> None:
         events.append(["info", "DNS query", fields({**kw, "status": kw.get("status", "allowed")})])
@@ -696,10 +702,11 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
                 sl = server_loop
 
                 def serve() -> None:
-                    try:
+                    import contextlib
+
+                    # start() returns or raises once it is stopped
+                    with contextlib.suppress(Exception):
                         sl.run_until_complete(server.start())
-                    except Exception:  # noqa: BLE001 - stopped
-                        pass
 
                 server_thread = threading.Thread(target=serve, daemon=True)
                 server_thread.start()
@@ -854,9 +861,7 @@ def dns_case(case: dict[str, Any]) -> dict[str, Any]:
         "init_events": init_events,
         "steps": steps,
         "cache_stats": (
-            None
-            if stats is None
-            else {k: stats[k] for k in ("size", "hits", "misses", "hit_rate")}
+            None if stats is None else {k: stats[k] for k in ("size", "hits", "misses", "hit_rate")}
         ),
         **tail,
     }

@@ -232,7 +232,7 @@ asks both implementations the same questions and compares the answers: how every
 `relay/tests/fixtures/corpus/` is read (#498), what the Web UI answers (#493), and what the log
 followers record, what `maint` answers and how the orchestrator reads the reload window's state
 file that `maint` writes (#505; the cases are `relay/tests/fixtures/gateway/`), and what commands
-the firewall issues (#511).
+the firewall issues (#511) and what the DNS server answers (#523).
 
 ```bash
 cd relay
@@ -285,6 +285,14 @@ implementations against the same recording fake of `iptables-legacy`, `ipset`, `
 cases are `relay/tests/fixtures/firewall/cases.json`, each a config and a script of calls, and
 the record is re-made from the current tree while the Python firewall is there
 (`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_firewall_issues_the_commands_python_issues`).
+
+The DNS server (#523) is compared by sending both servers the same queries: the cases are
+`relay/tests/fixtures/dns/cases.json`, each a config, the gateway's name and address, a table of
+upstream answers (Python's `socket.getaddrinfo` and the Rust server's resolver both answer from
+it) and a script of queries, clock steps, cache refreshes and reloads; a `transport` case starts
+both servers on 127.0.0.1 and talks to them over UDP and TCP. The record is re-made from the
+current tree while the Python server is there
+(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_dns_server_answers_as_python_does`).
 
 ### The base image (`base/`)
 

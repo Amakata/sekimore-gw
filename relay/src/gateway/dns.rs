@@ -291,7 +291,7 @@ pub struct DnsSetup {
 
 /// `SEKIMORE_DNS_CACHE_ENABLED` and `SEKIMORE_DNS_CACHE_REFRESH` (`src/constants.py`): the cache
 /// is on unless the first is something other than `true` (any case); the second is whole seconds,
-/// read as Python's `int()` reads them, 30 when unset. A value `int()` refuses stopped the Python
+/// read as Python's `int()` reads them, 30 when unset (0 is 0: a turn after every turn). A value `int()` refuses stopped the Python
 /// gateway at start; it is an error here.
 pub fn cache_options_from_env(
     get: &dyn Fn(&str) -> Option<String>,
@@ -304,8 +304,9 @@ pub fn cache_options_from_env(
         Some(v) => crate::settings::py::int(&v)
             .ok_or_else(|| format!("SEKIMORE_DNS_CACHE_REFRESH: not an integer: {v:?}"))?,
     };
-    // `cache_refresh_interval or 30`: 0 is 30; a negative interval sleeps for nothing
-    let secs = if refresh == 0 { 30 } else { refresh.max(0) };
+    // The orchestrator passes no interval, so `None or DNS_CACHE_REFRESH_INTERVAL` is the
+    // variable as read: 0 stays 0, and a negative interval sleeps for nothing
+    let secs = refresh.max(0);
     Ok((
         enabled,
         Duration::from_secs(u64::try_from(secs).unwrap_or(u64::MAX)),
@@ -409,6 +410,11 @@ impl DnsServer {
 
     pub fn lan_subnets(&self) -> &[String] {
         &self.lan_subnets
+    }
+
+    /// The log database the rows go to.
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     /// The lists in force.
@@ -540,21 +546,29 @@ impl DnsServer {
         );
         let (ips, refused) = self.filter.filter(ips);
         for bad in &refused {
-            self.journal.emit(
-                log::Level::Warn,
-                &format!("❌ DENIED: dns → {domain} ({bad}:0)"),
-                &[
-                    ("action", "DENIED".into()),
+            // `log_firewall_action`: the domain is left out of the line when it is empty
+            let (message, mut fields) = if domain.is_empty() {
+                (format!("❌ DENIED: dns → {bad}:0"), Vec::new())
+            } else {
+                (
+                    format!("❌ DENIED: dns → {domain} ({bad}:0)"),
+                    vec![("domain", domain.to_string())],
+                )
+            };
+            fields.splice(
+                0..0,
+                [
+                    ("action", "DENIED".to_string()),
                     ("src_ip", "dns".into()),
                     ("dst_ip", bad.clone()),
                     ("dst_port", "0".into()),
-                    ("domain", domain.to_string()),
-                    (
-                        "reason",
-                        "an allowed name may not resolve into this range (#178)".into(),
-                    ),
                 ],
             );
+            fields.push((
+                "reason",
+                "an allowed name may not resolve into this range (#178)".into(),
+            ));
+            self.journal.emit(log::Level::Warn, &message, &fields);
         }
         if ips.is_empty() {
             return None;
@@ -1081,12 +1095,6 @@ impl Running {
     }
 }
 
-/// The database file the server writes.
-impl DnsServer {
-    pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
-}
 
 #[cfg(test)]
 mod tests;
