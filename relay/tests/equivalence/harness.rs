@@ -10,7 +10,7 @@
 //! |---|---|---|---|
 //! | α4 | `config` | a config file, its environment, names to decide | accepted / refused, the settings, the derived lists, `Rules` |
 //! | α4 | `webui` | a config, a database, the relay's state, HTTP requests, `/ws` steps | the responses (the record only: the Python UI is gone) |
-//! | α6 | `dns` | a config, a list of queries | the response bytes (ID aside) |
+//! | α6 | `dns` | a config, the gateway's name and address, upstream answers, a script of queries, clock steps, refreshes and reloads (`dns.rs`) | per step, the reply (header and question as bytes, the answers as a set), the firewall calls, the rows, the upstream lookups and the log lines |
 //! | α6 | `firewall` | a config and a script of calls (`firewall.rs`) | per call, what it returned and the `iptables-legacy` / `ipset` / `nsenter` command lines, recorded by a fake on PATH; the fake's tables at the end |
 //! | α6 | `squid` | a config, the credential state | `squid.conf` |
 //!

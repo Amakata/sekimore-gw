@@ -901,3 +901,67 @@ async fn the_server_answers_over_udp_and_tcp() {
     running.stop();
     assert!(messages(&f.server).contains(&"DNS server stopped".to_string()));
 }
+
+/// An upstream that answers only when let go.
+struct Held {
+    entered: Notify,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[async_trait]
+impl Resolve for Held {
+    async fn lookup(&self, _name: &str, _family: Family) -> Result<Vec<String>, String> {
+        self.entered.notify_one();
+        let rx = lock(&self.release).take();
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        Ok(vec!["192.0.2.10".into()])
+    }
+}
+
+/// A reload while the lookup is out: the admission asks the lists in force after it, and skips;
+/// the answer still goes back with the address, as in Python ("await の後でもう一度聞く").
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reload_during_the_lookup_is_seen_by_the_admission() {
+    let (tx, rx) = oneshot::channel();
+    let held = Arc::new(Held {
+        entered: Notify::new(),
+        release: Mutex::new(Some(rx)),
+    });
+    let firewall = Arc::new(RecordingFirewall::default());
+    let dir = tempfile::tempdir().unwrap();
+    let s = Arc::new(DnsServer::new(
+        DnsSetup {
+            rules: rules("allow_domains: [example.com]\n"),
+            lan_subnets: vec![],
+            db_path: dir.path().join("gw.db"),
+            cache_enabled: true,
+            refresh_interval: Duration::from_secs(30),
+            record_events: true,
+        },
+        held.clone(),
+        firewall.clone(),
+        Arc::new(ManualClock::new(0.0)),
+    ));
+    let query = tokio::spawn({
+        let s = s.clone();
+        async move {
+            s.handle_query(&q("example.com", 1), DEV.parse().unwrap())
+                .await
+        }
+    });
+    held.entered.notified().await;
+    // not held across the lookup: the reload goes through at once
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        s.reload(rules("allow_domains: [other.example]\n")),
+    )
+    .await
+    .expect("the reload waited for a lookup");
+    tx.send(()).unwrap();
+    let (rcode, answers) = read(&query.await.unwrap().unwrap());
+    assert_eq!((rcode, answers), (0, vec!["A 192.0.2.10 300".to_string()]));
+    assert!(firewall.calls().is_empty());
+    assert!(messages(&s).contains(&"Firewall rule skipped (not in allowlist)".to_string()));
+}

@@ -1021,9 +1021,12 @@ impl DnsServer {
         }
         let want = usize::from(u16::from_be_bytes(len));
         let mut query = vec![0u8; want];
-        let n = stream.read(&mut query).await.map_err(|e| e.to_string())?;
-        if n < want {
-            return Ok(());
+        // `sock_recv(sock, 0)` returns at once; a read into nothing would wait for data
+        if want > 0 {
+            let n = stream.read(&mut query).await.map_err(|e| e.to_string())?;
+            if n < want {
+                return Ok(());
+            }
         }
         let reply = self
             .handle_query(&query, peer.ip())
