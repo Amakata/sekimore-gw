@@ -8,8 +8,8 @@
 //! - `concurrent`: several queries at once, the upstream taking `delay` seconds to answer each
 //! - `time`: the clock moves on (`time.time()` on the Python side, the server's clock here)
 //! - `refresh`: one turn of the cache's refresh worker
-//! - `reload`: the lists a reload swaps in (`domain_handlers` and `proxy` kept, as they need a
-//!   restart)
+//! - `reload`: what a reload hands the server (`domain_handlers`, `network` and the proxy but
+//!   `direct_egress` kept, as they need a restart)
 //! - `upstream`: the table of upstream answers changes
 //! - `udp` and `tcp` (a case with `transport`): bytes sent to the started server over a socket,
 //!   from 127.0.0.1, with the server bound to 127.0.0.1 (so that address is the gateway's)
@@ -37,6 +37,8 @@ use sekimore_relay::gateway::dns::{
     DnsServer, DnsSetup, Event, Family, Gateway, ManualClock, RecordingFirewall, Resolve,
 };
 use sekimore_relay::settings::{self, rules::Rules};
+
+use crate::harness::keep_restart_keys;
 
 use crate::harness::{repo_root, Case, Comparison};
 
@@ -380,8 +382,7 @@ pub fn run(request: &Value) -> Value {
             }
             "reload" => {
                 let mut next = settings_of(step["config"].as_str().unwrap());
-                next.domain_handlers = first.domain_handlers.clone();
-                next.proxy = first.proxy.clone();
+                keep_restart_keys(&mut next, &first);
                 let s = server.clone();
                 rt.block_on(async move { s.reload(Rules::build(&next, None)).await });
             }

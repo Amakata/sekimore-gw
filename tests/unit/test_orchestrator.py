@@ -1196,21 +1196,6 @@ database_path: /tmp/test.db
         assert sorted(orch.firewall.domain_ipsets) == ["pypi.org"]
 
     @pytest.mark.asyncio
-    async def it_withdraws_everything_while_direct_egress_is_denied(tmp_path):
-        tools = _Tools()
-        config_file = tmp_path / "config.yml"
-        config_file.write_text(_yaml(["example.com", "example.org"]))
-        with patch("subprocess.run", side_effect=tools):
-            orch = SecurityGatewayOrchestrator(config_path=config_file)
-            orch.proxy_manager = None
-            for name in ("example.com", "example.org"):
-                orch.firewall.setup_domain(name, ["192.0.2.40"])
-            # What the DNS server enforces when `proxy.direct_egress: deny` is in force
-            orch.dns_server.direct_egress_denied = True
-            assert await orch.reload_config() is True
-        assert sorted(orch.firewall.domain_ipsets) == []
-
-    @pytest.mark.asyncio
     async def it_keeps_an_exact_name_a_remaining_wildcard_still_allows(tmp_path):
         orch, _ = await _reload(
             tmp_path,
@@ -1237,6 +1222,239 @@ database_path: /tmp/test.db
         with patch("subprocess.run", side_effect=tools):
             assert await orch.reload_config() is True
         assert sorted(orch.firewall.domain_ipsets) == ["example.com"]
+
+
+def describe_a_reload_applies_every_key_or_says_it_cannot():
+    """#530: a reload applied part of config.yml and silently ignored the rest. The address
+    filter and `proxy.direct_egress` were handed to DNS only at start, so a tightening looked
+    applied and was not."""
+
+    import subprocess
+
+    from dnslib import DNSRecord
+
+    from src.orchestrator import RELOAD_APPLIES, RELOAD_NEEDS_RESTART
+
+    def _tools(cmd, **_kw):
+        # Deleting the NFLOG rule reports "not found", so _remove_block_log_rule's loop ends
+        if len(cmd) > 1 and cmd[1] == "-D" and "--nflog-prefix" in cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr="No such rule")
+        return Mock(returncode=0, stdout="", stderr="")
+
+    def _yaml(**top):
+        import yaml
+
+        data = {
+            "allow_domains": [".example.com"],
+            "network": {"lan_subnets": ["172.20.0.0/16"]},
+            "proxy": {"enabled": False},
+            "database_path": "/tmp/test.db",
+            **top,
+        }
+        return yaml.safe_dump(data)
+
+    def _answers(*ips):
+        return [(2, 1, 6, "", (ip, 0)) for ip in ips]
+
+    async def _query(orch, name):
+        """A query through the real handler; returns the answer's addresses."""
+        orch.dns_server.mapping.record_query = AsyncMock()
+        reply = await orch.dns_server.handle_query(
+            DNSRecord.question(name).pack(), ("172.20.0.5", 5353)
+        )
+        return [str(rr.rdata) for rr in DNSRecord.parse(reply).rr]
+
+    async def _start(tmp_path, before, admitted):
+        """An orchestrator under `before`, with `admitted` (name -> addresses) admitted by queries."""
+        config_file = tmp_path / "config.yml"
+        config_file.write_text(before)
+        orch = SecurityGatewayOrchestrator(config_path=config_file)
+        orch.proxy_manager = None
+        for name, ips in admitted.items():
+            ips = [ips] if isinstance(ips, str) else ips
+            with patch("src.dns_server.socket.getaddrinfo", return_value=_answers(*ips)):
+                assert sorted(await _query(orch, name)) == sorted(ips)
+        assert sorted(orch.firewall.domain_ipsets) == sorted(admitted)
+        return orch, config_file
+
+    def every_key_is_in_exactly_one_list():
+        """A key added to the model without deciding what a reload does with it fails here."""
+        from pydantic import BaseModel
+
+        applies, restart = set(RELOAD_APPLIES), set(RELOAD_NEEDS_RESTART)
+        assert not applies & restart, applies & restart
+        listed = applies | restart
+        expected: set[str] = set()
+        for name, field in Config.model_fields.items():
+            if name in listed:
+                expected.add(name)
+                continue
+            kind = field.annotation
+            assert isinstance(kind, type) and issubclass(kind, BaseModel), (
+                f"config key {name!r} is in neither RELOAD_APPLIES nor RELOAD_NEEDS_RESTART"
+            )
+            for sub in kind.model_fields:
+                path = f"{name}.{sub}"
+                assert path in listed, (
+                    f"config key {path!r} is in neither RELOAD_APPLIES nor RELOAD_NEEDS_RESTART"
+                )
+                expected.add(path)
+        # and nothing listed that the model does not have
+        assert listed == expected, listed - expected
+
+    @pytest.mark.asyncio
+    async def adding_a_denied_range_stops_answers_and_withdraws_what_it_admitted(tmp_path):
+        with patch("subprocess.run", side_effect=_tools):
+            orch, config_file = await _start(
+                tmp_path,
+                _yaml(),
+                {
+                    "a.example.com": "198.51.100.7",
+                    # one address of two in the range is enough
+                    "two.example.com": ["203.0.113.8", "198.51.100.8"],
+                    "b.example.com": "203.0.113.9",
+                },
+            )
+            config_file.write_text(_yaml(resolve_deny_cidrs=["169.254.0.0/16", "198.51.100.0/24"]))
+            assert await orch.reload_config() is True
+
+            assert sorted(orch.firewall.domain_ipsets) == ["b.example.com"]
+            # the next query admits what is still allowed
+            with patch(
+                "src.dns_server.socket.getaddrinfo",
+                return_value=_answers("203.0.113.8", "198.51.100.8"),
+            ):
+                assert await _query(orch, "two.example.com") == ["203.0.113.8"]
+            assert orch.firewall.admitted_addresses("two.example.com") == ["203.0.113.8"]
+            # Not from the cache, which still held the answer from before the reload
+            with patch("src.dns_server.socket.getaddrinfo", return_value=_answers("198.51.100.7")):
+                assert await _query(orch, "a.example.com") == []
+            assert "a.example.com" not in orch.firewall.domain_ipsets
+
+    @pytest.mark.asyncio
+    async def removing_an_exception_stops_answers_and_withdraws_what_it_admitted(tmp_path):
+        with patch("subprocess.run", side_effect=_tools):
+            orch, config_file = await _start(
+                tmp_path,
+                _yaml(resolve_allow_cidrs=["10.20.0.0/16"]),
+                {"mirror.example.com": "10.20.0.5", "pub.example.com": "203.0.113.9"},
+            )
+            config_file.write_text(_yaml())
+            assert await orch.reload_config() is True
+
+            assert sorted(orch.firewall.domain_ipsets) == ["pub.example.com"]
+            with patch("src.dns_server.socket.getaddrinfo", return_value=_answers("10.20.0.5")):
+                assert await _query(orch, "mirror.example.com") == []
+            assert "mirror.example.com" not in orch.firewall.domain_ipsets
+
+    @pytest.mark.asyncio
+    async def an_answer_resolved_before_the_reload_is_not_admitted_after_it(tmp_path):
+        """A lookup still out when the reload runs is filtered under the old ranges."""
+        with patch("subprocess.run", side_effect=_tools):
+            orch, config_file = await _start(tmp_path, _yaml(), {})
+            config_file.write_text(_yaml(resolve_deny_cidrs=["198.51.100.0/24"]))
+            assert await orch.reload_config() is True
+            assert (
+                orch.dns_server._not_admitted_because("a.example.com", ["198.51.100.7"])
+                == "resolves into a denied range: 198.51.100.7"
+            )
+            assert orch.dns_server._not_admitted_because("a.example.com", ["203.0.113.9"]) is None
+
+    @pytest.mark.asyncio
+    async def switching_direct_egress_to_deny_withdraws_everything_and_admits_nothing(tmp_path):
+        """Through the real reload path; the earlier test set the DNS attribute by hand, which
+        is how a reload that never told DNS went unnoticed."""
+        proxy = {"enabled": True, "upstream_proxy": "proxy.example.com:3128"}
+        with patch("subprocess.run", side_effect=_tools):
+            orch, config_file = await _start(
+                tmp_path,
+                _yaml(proxy={**proxy, "direct_egress": "allow"}),
+                {"a.example.com": "203.0.113.9", "b.example.com": "203.0.113.10"},
+            )
+            config_file.write_text(_yaml(proxy={**proxy, "direct_egress": "deny"}))
+            with patch("src.orchestrator.log_error") as mock_err:
+                assert await orch.reload_config() is True
+
+            assert not mock_err.called, mock_err.call_args_list
+            assert orch.dns_server.direct_egress_denied is True
+            assert orch.config.proxy.direct_egress == "deny"
+            assert sorted(orch.firewall.domain_ipsets) == []
+            # DNS still answers, and admits nothing
+            with patch("src.dns_server.socket.getaddrinfo", return_value=_answers("203.0.113.11")):
+                assert await _query(orch, "c.example.com") == ["203.0.113.11"]
+            assert sorted(orch.firewall.domain_ipsets) == []
+
+    @pytest.mark.asyncio
+    async def squid_is_told_the_new_ranges(tmp_path):
+        with patch("subprocess.run", side_effect=_tools):
+            config_file = tmp_path / "config.yml"
+            config_file.write_text(_yaml())
+            orch = SecurityGatewayOrchestrator(config_path=config_file)
+            orch.proxy_manager = Mock(denied_destinations=[], allowed_destinations=[])
+            orch.proxy_manager.generate_config = Mock(return_value=True)
+            orch.proxy_manager.reload_config = Mock(return_value=True)
+            config_file.write_text(_yaml(resolve_deny_cidrs=["198.51.100.0/24"]))
+            assert await orch.reload_config() is True
+        assert orch.proxy_manager.denied_destinations == ["198.51.100.0/24"]
+        assert orch.proxy_manager.allowed_destinations == ["172.20.0.0/16"]
+
+    @pytest.mark.asyncio
+    async def a_key_that_needs_a_restart_is_named_and_kept_everywhere(tmp_path):
+        before = _yaml(
+            proxy={"enabled": True, "upstream_proxy": "proxy.example.com:3128"},
+            network={"lan_subnets": ["172.20.0.0/16"], "host_enforcement": True},
+        )
+        after = _yaml(
+            allow_domains=[".example.com", "pypi.org"],
+            proxy={
+                "enabled": True,
+                "upstream_proxy": "proxy.example.com:3128",
+                "cache_size_mb": 500,
+                "upstream_proxy_username": "{proxy_user}",
+            },
+            network={"lan_subnets": ["172.20.0.0/16"], "host_enforcement": False},
+            database_path="/tmp/other.db",
+            reload="manual",
+        )
+        with patch("subprocess.run", side_effect=_tools):
+            orch, config_file = await _start(tmp_path, before, {})
+            config_file.write_text(after)
+            with (
+                patch("src.orchestrator.log_error") as mock_err,
+                patch("src.orchestrator.log_warning") as mock_warn,
+            ):
+                assert await orch.reload_config() is True
+
+        logged = " ".join(str(c.args) for c in mock_err.call_args_list)
+        for key in (
+            "proxy.cache_size_mb",
+            "proxy.upstream_proxy_username",
+            "network.host_enforcement",
+            "database_path",
+            "reload",
+        ):
+            assert key in logged, key
+        assert "restart the container" in logged
+        assert any(
+            "applied, but these need a restart: " in str(c.args) for c in mock_warn.call_args_list
+        )
+        # The old values, in the orchestrator's own config as in the components
+        assert orch.config.proxy.cache_size_mb == 1000
+        assert orch.config.proxy.upstream_proxy_username is None
+        assert orch.config.network.host_enforcement is True
+        assert orch.config.database_path == "/tmp/test.db"
+        assert orch.config.reload == "auto"
+        # What a reload applies is applied all the same
+        assert orch.config.allow_domains == [".example.com", "pypi.org"]
+        assert orch.dns_server.allowed_domains == [".example.com", "pypi.org"]
+
+    @pytest.mark.asyncio
+    async def an_unchanged_file_reports_nothing_to_restart(tmp_path):
+        with patch("subprocess.run", side_effect=_tools):
+            orch, config_file = await _start(tmp_path, _yaml(), {})
+            with patch("src.orchestrator.log_error") as mock_err:
+                assert await orch.reload_config() is True
+        assert not mock_err.called, mock_err.call_args_list
 
 
 def describe_service_restart():
@@ -2346,10 +2564,10 @@ relay:
     def it_keeps_going_when_the_stored_value_is_the_wrong_shape(tmp_path):
         # Better than crashing the gateway: say so, and fall back to what config.yml has.
         with patch("src.secret_store.get_secret", side_effect=store_with("not json")):
-            orch = _orch(tmp_path)
             with patch("src.orchestrator.log_error") as mock_err:
-                assert orch._upstream_proxy_credential() == ("configured", "from-config-yml", False)
-        assert mock_err.called
+                orch = _orch(tmp_path)
+            assert orch._upstream_proxy_credential() == ("configured", "from-config-yml", False)
+        assert any("credential" in str(c.args) for c in mock_err.call_args_list)
 
 
 def describe_the_proxy_credential_watcher():
@@ -2649,17 +2867,19 @@ def describe_direct_egress():
         mock_warn.assert_not_called()
 
     @patch("subprocess.run")
-    def it_asks_for_a_restart_when_the_mode_changes(mock_run, tmp_path, sample_config_data):
-        # The ipset entries already made cannot be taken back by a reload.
+    def a_reload_applies_the_mode(mock_run, tmp_path, sample_config_data):
+        # #530: DNS takes the new mode on reload and the withdrawal (0.2.79) takes back what
+        # was admitted, so it no longer waits for a restart.
         old = Config(proxy={"enabled": True, "upstream_proxy": "p:8080"})
         new = Config(proxy={"enabled": True, "upstream_proxy": "p:8080", "direct_egress": "deny"})
-        assert _relay_settings_changed(old, new) is True
+        assert _relay_settings_changed(old, new) is False
 
     @patch("subprocess.run")
-    def it_asks_for_a_restart_when_no_proxy_changes(mock_run, tmp_path, sample_config_data):
+    def a_reload_applies_no_proxy(mock_run, tmp_path, sample_config_data):
+        # Read from config.yml by /api/proxy-env; the dev container takes it at its own start
         old = Config(proxy={"enabled": True, "upstream_proxy": "p:8080"})
         new = Config(proxy={"enabled": True, "upstream_proxy": "p:8080", "no_proxy": [".test"]})
-        assert _relay_settings_changed(old, new) is True
+        assert _relay_settings_changed(old, new) is False
 
 
 def describe_the_store_hold():

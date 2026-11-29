@@ -17,7 +17,7 @@ from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
 from . import constants
-from .config import load_config
+from .config import Config, load_config
 from .dns_server import DNSServer
 from .domains import domain_matches
 from .firewall import FirewallManager
@@ -379,52 +379,110 @@ def _allowed_ports_of(config: object) -> list[int]:
     return [p for p in ports if isinstance(p, int) and not isinstance(p, bool)]
 
 
-def _proxy_of(config: object) -> dict[str, object]:
-    """The proxy settings, flattened. ProxyManager is built once at start-up, so every key
-    here is fixed until a restart — including `enabled`, which decides whether there is a
-    Squid to configure at all."""
-    proxy = getattr(config, "proxy", None)
-    if proxy is None:
-        return {}
-    keys = (
-        "enabled",
-        "port",
-        "cache_enabled",
-        "cache_size_mb",
-        "upstream_proxy",
-        "upstream_proxy_tls",
-        "upstream_proxy_username",
-        "upstream_proxy_password",
-        # #212: direct_egress decides whether an allowed domain's addresses ever enter the
-        # ipset, and the entries already made cannot be taken back by a reload; no_proxy is
-        # read by the dev container at its own start. Both need a restart.
-        "direct_egress",
-        "no_proxy",
-    )
-    return {k: getattr(proxy, k, None) for k in keys}
+# #530: what a reload does with each key of config.yml. Every field of `Config` is in exactly
+# one of the two lists — a section either whole or key by key — and a unit test holds them to
+# the model, so a key added later cannot be forgotten. A reload that used to apply part of the
+# file and silently ignore the rest left a tightening (a denied range, `direct_egress: deny`)
+# looking applied while it was not.
+#
+# Applied by a reload: handed to the component that enforces it, or read from config.yml by
+# whoever needs it each time.
+RELOAD_APPLIES: tuple[str, ...] = (
+    "name",  # read from config.yml by the Web UI
+    "description",  # likewise
+    "allow_domains",  # DNS, Squid, and the withdrawal of what DNS no longer admits
+    "block_domains",  # likewise
+    "ignore_domains",  # DNS, and the withdrawal
+    "allow_ips",  # the static ipsets, refilled
+    "block_ips",  # likewise
+    "resolve_deny_cidrs",  # DNS's address filter and Squid's destination ACLs, and the withdrawal
+    "resolve_allow_cidrs",  # likewise
+    "dns",  # no keys: every DNS setting is fixed in code
+    "proxy.direct_egress",  # DNS, and the withdrawal of everything admitted on a switch to deny
+    "proxy.no_proxy",  # read from config.yml by /api/proxy-env; dev takes it at its own start
+    "ui",  # read from config.yml by the Web UI
+)
+# Needs a restart: decided once, when the component that uses it is built or started. A reload
+# that sees one changed logs it by name and keeps the old value everywhere, the orchestrator's
+# own config included, so no component runs half on the new value.
+RELOAD_NEEDS_RESTART: tuple[str, ...] = (
+    "proxy.enabled",  # ProxyManager is built, or not, in __init__
+    "proxy.port",
+    "proxy.cache_enabled",
+    "proxy.cache_size_mb",
+    "proxy.upstream_proxy",  # also the #456 watcher and the #275 hold
+    "proxy.upstream_proxy_tls",
+    "proxy.upstream_proxy_username",  # also names the store key the credential watcher reads
+    "proxy.upstream_proxy_password",
+    "network.lan_subnets",  # interface detection and the DNS bind address
+    "network.allowed_ports",  # the FORWARD rules, written per port at start
+    "network.host_enforcement",  # the host's DOCKER-USER rules, inserted at start
+    "database_path",  # opened at start by DNS, and by `sekimore-relay gateway` for the logs
+    "reload",  # the reload window is built at start
+    "domain_handlers",  # the relay process and its INPUT rules
+    "relay",
+    "relay_fingerprint",  # the relay's own keys, which the model does not keep
+)
+
+_MISSING = object()
+
+
+def _config_value(config: object, path: str) -> object:
+    """The value at a dotted path of the config (`proxy.port`), or a sentinel when absent."""
+    value: object = config
+    for part in path.split("."):
+        value = getattr(value, part, _MISSING)
+        if value is _MISSING:
+            return _MISSING
+    return value
+
+
+def _changed_restart_keys(old: object, new: object) -> list[str]:
+    """The RELOAD_NEEDS_RESTART keys whose values differ between `old` and `new`."""
+    return [p for p in RELOAD_NEEDS_RESTART if _config_value(old, p) != _config_value(new, p)]
+
+
+def _restart_needed_changes(old: object, new: object) -> list[str]:
+    """The keys a reload cannot apply that differ between `old` and `new`, as the log names them.
+
+    `relay_fingerprint` is derived from `relay` / `domain_handlers`; it is named as `relay`, and
+    only when neither of those differs through the model (a change to the relay's own keys,
+    such as a repository the agent may now write to).
+    """
+    changed = _changed_restart_keys(old, new)
+    if "relay_fingerprint" in changed:
+        changed.remove("relay_fingerprint")
+        if "relay" not in changed and "domain_handlers" not in changed:
+            changed.append("relay")
+    return changed
 
 
 def _relay_settings_changed(old: object, new: object) -> bool:
-    """Whether domain_handlers / relay / proxy / network.allowed_ports differ, i.e. a restart is needed.
+    """Whether a key that needs a restart differs between `old` and `new` (RELOAD_NEEDS_RESTART)."""
+    return bool(_changed_restart_keys(old, new))
 
-    0.2.0: a changed handler ssh_port (the port opened in INPUT) also needs a restart.
-    0.2.2: network.allowed_ports (the FORWARD destination ports) is likewise fixed at
-    startup, so it is treated the same way.
-    0.2.14: so is `proxy`. ProxyManager is built once in __init__, so turning proxy.enabled
-    on did nothing until a restart — and nothing said so, which is how an afternoon went
-    into working out why Squid was not running.
+
+def _keep_restart_values(old: Config, new: Config) -> tuple[Config, list[str]]:
+    """`new` with every needs-a-restart key put back to its value in `old`, and the changed keys.
+
+    What the running gateway is built from stays what the orchestrator's config says, so a
+    later reader of `self.config` (the credential watcher, apply_domain_rule, the next reload's
+    comparison) sees the value in force, not the one waiting for a restart.
     """
-    return (
-        _domain_handlers_of(old) != _domain_handlers_of(new)
-        or _relay_ports_of(old) != _relay_ports_of(new)
-        or _allowed_ports_of(old) != _allowed_ports_of(new)
-        or getattr(old, "relay", None) != getattr(new, "relay", None)
-        # The model keeps four relay keys; the project's repositories, permissions and upload
-        # caps are the Rust binary's and do not survive it. Compared through the model, adding
-        # a repository the agent may write to reads as no change at all.
-        or getattr(old, "relay_fingerprint", "") != getattr(new, "relay_fingerprint", "")
-        or _proxy_of(old) != _proxy_of(new)
-    )
+    changed = _changed_restart_keys(old, new)
+    if not changed:
+        return new, []
+    top: dict[str, object] = {}
+    sections: dict[str, dict[str, object]] = {}
+    for path in changed:
+        section, _, key = path.partition(".")
+        if key:
+            sections.setdefault(section, {})[key] = _config_value(old, path)
+        else:
+            top[path] = getattr(old, path)
+    for section, values in sections.items():
+        top[section] = getattr(new, section).model_copy(update=values)
+    return new.model_copy(update=top), _restart_needed_changes(old, new)
 
 
 class SecurityGatewayOrchestrator:
@@ -787,6 +845,9 @@ class SecurityGatewayOrchestrator:
                 lan_ip=lan_ip,
             )
 
+        # Squid's destination exceptions include it; a reload recomputes them (#530)
+        self._lan_subnets: list[str] = list(detected_lan_subnets or [])
+
         # Initialize the components
         self.firewall = FirewallManager(
             wan_interface=wan_interface,
@@ -844,10 +905,8 @@ class SecurityGatewayOrchestrator:
             # holding every request rather than relaying the upstream's 407
             hold = self._store_holds_the_credential()
             if hold:
-                log_system_event(
-                    "Upstream proxy credential: the secret store is locked, so Squid answers "
-                    "503 (the store is locked; sgw unlock) instead of relaying the upstream's 407"
-                )
+                log_system_event(self._hold_message())
+            denied_destinations, allowed_destinations = self._squid_destinations(self.config)
             self.proxy_manager = ProxyManager(
                 hold_for_store=hold,
                 cache_enabled=self.config.proxy.cache_enabled,
@@ -859,11 +918,8 @@ class SecurityGatewayOrchestrator:
                 upstream_proxy_password=password,
                 # #178: Squid resolves names itself, so the DNS filter's refusals do not reach
                 # it. It has to be told the same ranges, or it becomes the way around them.
-                denied_destinations=self.config.resolve_deny_cidrs,
-                # The gateway's own network is RFC1918, so it has to be an exception or the
-                # deny below would refuse Squid's own side of the house
-                allowed_destinations=list(self.config.resolve_allow_cidrs)
-                + list(detected_lan_subnets or []),
+                denied_destinations=denied_destinations,
+                allowed_destinations=allowed_destinations,
             )
 
         # 0.2.13: whether a save is applied (see ReloadWindow)
@@ -892,6 +948,29 @@ class SecurityGatewayOrchestrator:
             event_handler = ConfigFileEventHandler(self, Path(self.config_path))
             self.config_observer = Observer()
             self.config_observer.schedule(event_handler, str(config_dir), recursive=False)
+
+    def _squid_destinations(self, config: Config) -> tuple[list[str], list[str]]:
+        """Squid's denied destinations and their exceptions under `config`.
+
+        The gateway's own network is RFC1918, so it has to be an exception or the deny would
+        refuse Squid's own side of the house.
+        """
+        return list(config.resolve_deny_cidrs), list(config.resolve_allow_cidrs) + list(
+            self._lan_subnets
+        )
+
+    def _apply_to_dns(self, config: Config) -> None:
+        """Hand the DNS server everything a reload applies to it.
+
+        #530: the address filter and `direct_egress` used to be set only when the server was
+        built, so a reload that denied a range or switched to `direct_egress: deny` left DNS
+        answering with, and admitting, what the file no longer allowed.
+        """
+        self.dns_server.allowed_domains = config.allow_domains
+        self.dns_server.blocked_domains = set(config.block_domains)
+        self.dns_server.ignored_domains = config.ignore_domains
+        self.dns_server.set_address_filter(config.resolve_deny_cidrs, config.resolve_allow_cidrs)
+        self.dns_server.direct_egress_denied = config.proxy.direct_egress_denied()
 
     def _match_allowed_domain(self, domain: str) -> bool:
         """Whether a domain is on the allow list.
@@ -1054,33 +1133,15 @@ class SecurityGatewayOrchestrator:
             literal(self.config.proxy.upstream_proxy_password),
             False,
         )
-        try:
-            state, credential = read_proxy_credential(
-                self.config.proxy.upstream_proxy_username,
-                self.config.proxy.upstream_proxy_password,
-            )
-        except SecretStoreError as e:
-            # Either there is no relay at all — `config.yml` need not declare a git-relay handler,
-            # and then there is no store and never will be — or the relay has not finished
-            # starting. entrypoint.sh launches it and the Python side together, so at this point
-            # the socket may simply not be bound yet. The two are indistinguishable from here, so
-            # whether to come back and look again is decided by the config, not by this error.
-            log_system_event(f"Secret store not reachable ({e}); using the configured credential")
-            self._proxy_credential_state = "unreachable"
+        # #533: the same reading the watcher makes on every tick, so an unusable stored
+        # credential holds from the first moment rather than from the first tick
+        state, credential = self._read_proxy_credential_state(at_start=True)
+        self._proxy_credential_state = state
+        if state == "unreachable":
             return configured
         if state == "set" and credential is not None:
-            self._proxy_credential_state = "set"
             log_system_event("Upstream proxy credential read from the secret store")
             return credential[0], credential[1], True
-        if state == "unusable":
-            log_error(
-                ComponentType.PROXY,
-                "the stored upstream proxy credential is not usable; "
-                "re-run `sgw proxy-credential set`",
-            )
-            self._proxy_credential_state = "none"
-            return configured
-        self._proxy_credential_state = state
         if state == "locked":
             if any(configured[:2]):
                 # Configured both ways. The store is the one that will win once it opens, so say
@@ -1238,7 +1299,8 @@ class SecurityGatewayOrchestrator:
         """#275: whether Squid should refuse everything until the store opens.
 
         True when an upstream proxy is configured, no credential is readable outside the store
-        (config.yml / the environment), none has been applied to Squid yet, and the store is
+        (both fields literal in config.yml / the environment; a `{key}` field names a value in
+        the store, #533), none has been applied to Squid yet, and the store is
         locked — or not reachable while a git-relay handler is declared, which is the few
         seconds before the relay binds its socket. A store that answers `none` releases the
         hold: nothing stored anywhere is how an upstream without authentication is configured.
@@ -1248,7 +1310,8 @@ class SecurityGatewayOrchestrator:
         proxy = self.config.proxy
         if not proxy.upstream_proxy:
             return False
-        if proxy.upstream_proxy_username and proxy.upstream_proxy_password:
+        # The same test `_upstream_proxy_credential` uses for what Squid is given
+        if literal(proxy.upstream_proxy_username) and literal(proxy.upstream_proxy_password):
             return False
         if self._proxy_credential_applied is not None:
             return False
@@ -1259,6 +1322,19 @@ class SecurityGatewayOrchestrator:
             # it would relay exactly the 407 the hold exists to stop
             return True
         return self._proxy_credential_state == "unreachable" and self.config.has_git_relay()
+
+    def _hold_message(self) -> str:
+        """What the log says when Squid goes into the hold, by why it does."""
+        if self._proxy_credential_unusable_logged:
+            why = "the stored one cannot be used (see the error above)"
+        elif self._proxy_credential_state == "unreachable":
+            why = "the secret store is not reachable yet"
+        else:
+            why = "the secret store is locked"
+        return (
+            f"Upstream proxy credential: {why}, so Squid answers 503 "
+            "(the store is locked; sgw unlock) instead of relaying the upstream's 407"
+        )
 
     def _follow_store_hold(self, *, reload: bool) -> None:
         """Put Squid into the hold, or take it out, when the store's state says so (#275)."""
@@ -1277,44 +1353,50 @@ class SecurityGatewayOrchestrator:
             pm.hold_for_store = not want
             return
         if want:
-            log_system_event(
-                "Upstream proxy credential: the secret store is locked, so Squid answers 503 "
-                "(the store is locked; sgw unlock) instead of relaying the upstream's 407"
-            )
+            log_system_event(self._hold_message())
         else:
             log_system_event("Upstream proxy credential: the hold is lifted; Squid forwards again")
 
     def _read_proxy_credential_state(
-        self,
+        self, *, at_start: bool = False
     ) -> tuple[str, tuple[str, str] | None]:
         """The store's state now: `unreachable` / `locked` / `none` / `set`, and the credential.
 
         Four states rather than a bool because the operator's next step differs for each
-        (#194): unlock, `gw:proxy-credential set`, or nothing at all.
+        (#194): unlock, `gw:proxy-credential set`, or nothing at all. Start-up and the watcher
+        both read through here (#533).
         """
         try:
-            state, credential = read_proxy_credential(
+            state, value = read_proxy_credential(
                 self.config.proxy.upstream_proxy_username,
                 self.config.proxy.upstream_proxy_password,
             )
-        except SecretStoreError:
-            # The relay may not have finished starting, or may have been restarted under us.
-            # Either way the answer next tick may differ, so this is not worth a log line.
+        except SecretStoreError as e:
+            # Either there is no relay at all — `config.yml` need not declare a git-relay handler,
+            # and then there is no store and never will be — or the relay has not finished
+            # starting (entrypoint.sh launches it and the Python side together), or it was
+            # restarted under us. Whether to look again is decided by the config, not by this
+            # error. Said once at start; on a tick it is not worth a log line.
+            if at_start:
+                log_system_event(
+                    f"Secret store not reachable ({e}); using the configured credential"
+                )
             return "unreachable", None
         if state == "unusable":
             # Its own flag rather than a state: the state it reports is `none`, so tracking it
             # there would flap between the two and say this on every tick.
             if not self._proxy_credential_unusable_logged:
+                # #533: what is wrong, never the value
                 log_error(
                     ComponentType.PROXY,
-                    "the stored upstream proxy credential is not usable; "
+                    f"the stored upstream proxy credential is not usable: {value}; "
                     "re-run `sgw proxy-credential set`",
                 )
                 self._proxy_credential_unusable_logged = True
             # Unusable is not a credential. Treated as `none`, so Squid keeps what it has.
             return "none", None
         self._proxy_credential_unusable_logged = False
-        return state, credential
+        return state, value if isinstance(value, tuple) else None
 
     def _apply_proxy_credential(self, credential: tuple[str, str]) -> bool:
         """Write the credential into Squid's config and reload it. True when Squid took it."""
@@ -1767,14 +1849,22 @@ class SecurityGatewayOrchestrator:
         subdomains admitted under a dropped wildcard and a name a new block entry covers, and it
         would remove an exact name that a remaining wildcard still allows. A removal that fails
         keeps the domain tracked (remove_domain logs it), so the next reload tries it again.
+
+        #530: the addresses the domain was admitted with are asked about too. One of them in a
+        range denied now removes the whole domain; its next query admits what is still allowed.
         """
         for domain in self.firewall.tracked_domains():
-            refused = self.dns_server._not_admitted_because(domain)
+            refused = self.dns_server._not_admitted_because(
+                domain, self.firewall.admitted_addresses(domain)
+            )
             if refused and self.firewall.remove_domain(domain):
                 log_system_event("Domain admission withdrawn", domain=domain, reason=refused)
 
     async def reload_config(self) -> bool:
         """Reload the configuration file and apply the differences, without downtime.
+
+        Applies the keys in RELOAD_APPLIES. A changed key in RELOAD_NEEDS_RESTART is logged by
+        name and keeps its old value (#530).
 
         Returns:
             True on success
@@ -1785,20 +1875,15 @@ class SecurityGatewayOrchestrator:
             # Load the new configuration
             new_config = load_config(self.config_path)
 
-            # domain_handlers / relay are fixed at startup (the relay process and the
-            # INPUT rules). Switching only DNS here would create a silent hang, so keep
-            # the old values and ask for a restart instead.
-            if _relay_settings_changed(self.config, new_config):
+            # domain_handlers / relay / the proxy / ... are fixed at startup (the relay process,
+            # the INPUT rules, Squid). Switching only part of the gateway here would create a
+            # silent hang, so keep the old values and ask for a restart instead.
+            new_config, needs_restart = _keep_restart_values(self.config, new_config)
+            if needs_restart:
                 log_error(
                     ComponentType.ORCHESTRATOR,
-                    "domain_handlers / relay changed in config.yml; restart the container to apply "
-                    "(the relay process and INPUT rules are decided at startup). Keeping the old values.",
-                )
-                new_config = new_config.model_copy(
-                    update={
-                        "domain_handlers": self.config.domain_handlers,
-                        "relay": self.config.relay,
-                    }
+                    f"{' / '.join(needs_restart)} changed in config.yml; restart the container to "
+                    "apply (decided at startup, not by a reload). Keeping the old values.",
                 )
 
             # Compute the differences
@@ -1826,23 +1911,22 @@ class SecurityGatewayOrchestrator:
                 allowed = [
                     d for d in new_config.allow_domains if d.lower().rstrip(".") not in set(denied)
                 ]
-                if not self.proxy_manager.generate_config(allowed, denied):
+                # #530: Squid's destination ACLs follow resolve_deny_cidrs / resolve_allow_cidrs
+                pm = self.proxy_manager
+                kept = (pm.denied_destinations, pm.allowed_destinations)
+                pm.denied_destinations, pm.allowed_destinations = self._squid_destinations(
+                    new_config
+                )
+                if not pm.generate_config(allowed, denied):
+                    pm.denied_destinations, pm.allowed_destinations = kept
                     log_error(ComponentType.ORCHESTRATOR, "Failed to regenerate Squid config")
                     return False
 
             # Update the DNS server
-            self.dns_server.allowed_domains = new_config.allow_domains
-            self.dns_server.blocked_domains = set(new_config.block_domains)
-            self.dns_server.ignored_domains = new_config.ignore_domains
+            self._apply_to_dns(new_config)
 
             # Withdraw what DNS would no longer admit, now that it has the new lists
             self._withdraw_refused_admissions()
-
-            # Apply the rules for newly added domains
-            for domain in added_allow_domains:
-                if not domain.startswith("."):  # skip wildcards
-                    # Handled dynamically when a DNS query arrives, so nothing to do here
-                    pass
 
             # Re-apply allow_ips / block_ips. These used to be read only at start-up, so
             # adding an address to block_ips did nothing until the container was restarted —
@@ -1860,15 +1944,28 @@ class SecurityGatewayOrchestrator:
                 return False
 
             # Swap in the new configuration
-            self.config = new_config
-
-            log_system_event(
-                "Configuration reloaded successfully",
-                added_allow_domains=str(len(added_allow_domains)),
-                removed_allow_domains=str(len(removed_allow_domains)),
-                added_block_domains=str(len(added_block_domains)),
-                removed_block_domains=str(len(removed_block_domains)),
+            egress_switched = (
+                self.config.proxy.direct_egress_denied() != new_config.proxy.direct_egress_denied()
             )
+            self.config = new_config
+            if egress_switched:
+                self._log_egress_mode()
+
+            outcome = {
+                "added_allow_domains": str(len(added_allow_domains)),
+                "removed_allow_domains": str(len(removed_allow_domains)),
+                "added_block_domains": str(len(added_block_domains)),
+                "removed_block_domains": str(len(removed_block_domains)),
+            }
+            if needs_restart:
+                log_warning(
+                    ComponentType.ORCHESTRATOR,
+                    "Configuration reloaded; applied, but these need a restart: "
+                    + ", ".join(needs_restart),
+                    **outcome,
+                )
+            else:
+                log_system_event("Configuration reloaded successfully", **outcome)
 
             return True
 
@@ -1895,25 +1992,20 @@ class SecurityGatewayOrchestrator:
                 log_system_event("Proxy stopped")
 
             # 3. Reload the configuration
-            reloaded = load_config(self.config_path)
-            if _relay_settings_changed(self.config, reloaded):
+            reloaded, needs_restart = _keep_restart_values(
+                self.config, load_config(self.config_path)
+            )
+            if needs_restart:
                 log_error(
                     ComponentType.ORCHESTRATOR,
-                    "domain_handlers / relay changed; restart the container to apply. Keeping the old values.",
-                )
-                reloaded = reloaded.model_copy(
-                    update={
-                        "domain_handlers": self.config.domain_handlers,
-                        "relay": self.config.relay,
-                    }
+                    f"{' / '.join(needs_restart)} changed; restart the container to apply. "
+                    "Keeping the old values.",
                 )
             self.config = reloaded
             log_system_event("Configuration reloaded")
 
             # 4. Update the DNS server settings
-            self.dns_server.allowed_domains = self.config.allow_domains
-            self.dns_server.blocked_domains = set(self.config.block_domains)
-            self.dns_server.ignored_domains = self.config.ignore_domains
+            self._apply_to_dns(self.config)
             self._withdraw_refused_admissions()
 
             # 5. Restart the DNS server
@@ -1922,6 +2014,10 @@ class SecurityGatewayOrchestrator:
 
             # 6. Restart the proxy, when enabled
             if self.proxy_manager:
+                (
+                    self.proxy_manager.denied_destinations,
+                    self.proxy_manager.allowed_destinations,
+                ) = self._squid_destinations(self.config)
                 if not self.proxy_manager.generate_config(
                     self.config.proxy_allow_domains(), self.config.proxy_denied_domains()
                 ):

@@ -6623,6 +6623,129 @@
         }
       ]
     },
+    "dns/reload-applies-the-address-filter": {
+      "cache_stats": {
+        "hit_rate": 0.0,
+        "hits": 0,
+        "misses": 3,
+        "size": 0
+      },
+      "cache_stats_row": null,
+      "id": "dns/reload-applies-the-address-filter",
+      "init_events": [
+        "info: DNS mapping database initialized"
+      ],
+      "schema": [
+        "CREATE TABLE dns_queries ( timestamp REAL, client_ip TEXT, query_domain TEXT, response_ips TEXT, ttl INTEGER, query_type TEXT, status TEXT DEFAULT 'allowed' )",
+        "CREATE INDEX idx_dns_status_timestamp ON dns_queries(status, timestamp)",
+        "CREATE INDEX idx_dns_timestamp ON dns_queries(timestamp)",
+        "CREATE INDEX idx_query_domain ON dns_queries(query_domain)",
+        "CREATE INDEX idx_response_ips ON dns_queries(response_ips)"
+      ],
+      "steps": [
+        {
+          "events": [
+            "info: DNS resolved via system resolver (127.0.0.11) domain=inside.example.com ip_count=1 query_type=A ttl=300",
+            "warning: ❌ DENIED: dns → inside.example.com (10.0.0.5:0) action=DENIED domain=inside.example.com dst_ip=10.0.0.5 dst_port=0 reason=an allowed name may not resolve into this range (#178) src_ip=dns"
+          ],
+          "firewall": [],
+          "op": "query",
+          "reply": {
+            "answers": [],
+            "decoded": [],
+            "flags": "8580",
+            "head": "42428580000100000000000006696e73696465076578616d706c6503636f6d0000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [],
+          "upstream": [
+            "inside.example.com A"
+          ]
+        },
+        {
+          "events": [
+            "info: DNS cache cleared"
+          ],
+          "firewall": [],
+          "op": "reload",
+          "rows": [],
+          "upstream": []
+        },
+        {
+          "events": [
+            "info: DNS resolved via system resolver (127.0.0.11) domain=inside.example.com ip_count=1 query_type=A ttl=300",
+            "info: DNS cache stored domain=inside.example.com ip_count=1 query_type=A ttl=300",
+            "info: Firewall rule dynamically added domain=inside.example.com ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain=inside.example.com response_ips=10.0.0.5 status=allowed ttl=300"
+          ],
+          "firewall": [
+            [
+              "inside.example.com",
+              [
+                "10.0.0.5"
+              ]
+            ]
+          ],
+          "op": "query",
+          "reply": {
+            "answers": [
+              "c00c000100010000012c00040a000005"
+            ],
+            "decoded": [
+              "A 10.0.0.5 300"
+            ],
+            "flags": "8580",
+            "head": "42428580000100010000000006696e73696465076578616d706c6503636f6d0000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [
+            [
+              1700000000.0,
+              "10.100.0.5",
+              "inside.example.com",
+              "10.0.0.5",
+              300,
+              "A",
+              "allowed"
+            ]
+          ],
+          "upstream": [
+            "inside.example.com A"
+          ]
+        },
+        {
+          "events": [
+            "info: DNS cache cleared"
+          ],
+          "firewall": [],
+          "op": "reload",
+          "rows": [],
+          "upstream": []
+        },
+        {
+          "events": [
+            "info: DNS resolved via system resolver (127.0.0.11) domain=public.example.com ip_count=1 query_type=A ttl=300",
+            "warning: ❌ DENIED: dns → public.example.com (192.0.2.5:0) action=DENIED domain=public.example.com dst_ip=192.0.2.5 dst_port=0 reason=an allowed name may not resolve into this range (#178) src_ip=dns"
+          ],
+          "firewall": [],
+          "op": "query",
+          "reply": {
+            "answers": [],
+            "decoded": [],
+            "flags": "8580",
+            "head": "424285800001000000000000067075626c6963076578616d706c6503636f6d0000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [],
+          "upstream": [
+            "public.example.com A"
+          ]
+        }
+      ]
+    },
     "dns/reload-between-queries": {
       "cache_stats": {
         "hit_rate": 50.0,
@@ -6999,15 +7122,15 @@
         }
       ]
     },
-    "dns/reload-keeps-the-address-filter": {
+    "dns/reload-switches-direct-egress-to-deny": {
       "cache_stats": {
-        "hit_rate": 0.0,
-        "hits": 0,
-        "misses": 3,
-        "size": 1
+        "hit_rate": 50.0,
+        "hits": 2,
+        "misses": 2,
+        "size": 2
       },
       "cache_stats_row": null,
-      "id": "dns/reload-keeps-the-address-filter",
+      "id": "dns/reload-switches-direct-egress-to-deny",
       "init_events": [
         "info: DNS mapping database initialized"
       ],
@@ -7021,68 +7144,14 @@
       "steps": [
         {
           "events": [
-            "info: DNS resolved via system resolver (127.0.0.11) domain=inside.example.com ip_count=1 query_type=A ttl=300",
-            "warning: ❌ DENIED: dns → inside.example.com (10.0.0.5:0) action=DENIED domain=inside.example.com dst_ip=10.0.0.5 dst_port=0 reason=an allowed name may not resolve into this range (#178) src_ip=dns"
-          ],
-          "firewall": [],
-          "op": "query",
-          "reply": {
-            "answers": [],
-            "decoded": [],
-            "flags": "8580",
-            "head": "42428580000100000000000006696e73696465076578616d706c6503636f6d0000010001",
-            "rcode": 0,
-            "rest": ""
-          },
-          "rows": [],
-          "upstream": [
-            "inside.example.com A"
-          ]
-        },
-        {
-          "events": [],
-          "firewall": [],
-          "op": "reload",
-          "rows": [],
-          "upstream": []
-        },
-        {
-          "events": [
-            "info: DNS resolved via system resolver (127.0.0.11) domain=inside.example.com ip_count=1 query_type=A ttl=300",
-            "warning: ❌ DENIED: dns → inside.example.com (10.0.0.5:0) action=DENIED domain=inside.example.com dst_ip=10.0.0.5 dst_port=0 reason=an allowed name may not resolve into this range (#178) src_ip=dns"
-          ],
-          "firewall": [],
-          "op": "query",
-          "reply": {
-            "answers": [],
-            "decoded": [],
-            "flags": "8580",
-            "head": "42428580000100000000000006696e73696465076578616d706c6503636f6d0000010001",
-            "rcode": 0,
-            "rest": ""
-          },
-          "rows": [],
-          "upstream": [
-            "inside.example.com A"
-          ]
-        },
-        {
-          "events": [],
-          "firewall": [],
-          "op": "reload",
-          "rows": [],
-          "upstream": []
-        },
-        {
-          "events": [
-            "info: DNS resolved via system resolver (127.0.0.11) domain=public.example.com ip_count=1 query_type=A ttl=300",
-            "info: DNS cache stored domain=public.example.com ip_count=1 query_type=A ttl=300",
-            "info: Firewall rule dynamically added domain=public.example.com ip_count=1",
-            "info: DNS query client_ip=10.100.0.5 query_domain=public.example.com response_ips=192.0.2.5 status=allowed ttl=300"
+            "info: DNS resolved via system resolver (127.0.0.11) domain=a.example.com ip_count=1 query_type=A ttl=300",
+            "info: DNS cache stored domain=a.example.com ip_count=1 query_type=A ttl=300",
+            "info: Firewall rule dynamically added domain=a.example.com ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain=a.example.com response_ips=192.0.2.5 status=allowed ttl=300"
           ],
           "firewall": [
             [
-              "public.example.com",
+              "a.example.com",
               [
                 "192.0.2.5"
               ]
@@ -7097,7 +7166,7 @@
               "A 192.0.2.5 300"
             ],
             "flags": "8580",
-            "head": "424285800001000100000000067075626c6963076578616d706c6503636f6d0000010001",
+            "head": "4242858000010001000000000161076578616d706c6503636f6d0000010001",
             "rcode": 0,
             "rest": ""
           },
@@ -7105,7 +7174,7 @@
             [
               1700000000.0,
               "10.100.0.5",
-              "public.example.com",
+              "a.example.com",
               "192.0.2.5",
               300,
               "A",
@@ -7113,8 +7182,131 @@
             ]
           ],
           "upstream": [
-            "public.example.com A"
+            "a.example.com A"
           ]
+        },
+        {
+          "events": [],
+          "firewall": [],
+          "op": "reload",
+          "rows": [],
+          "upstream": []
+        },
+        {
+          "events": [
+            "info: DNS resolved via system resolver (127.0.0.11) domain=b.example.com ip_count=1 query_type=A ttl=300",
+            "info: DNS cache stored domain=b.example.com ip_count=1 query_type=A ttl=300",
+            "info: Firewall rule skipped (direct egress denied) domain=b.example.com ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain=b.example.com response_ips=192.0.2.6 status=allowed ttl=300"
+          ],
+          "firewall": [],
+          "op": "query",
+          "reply": {
+            "answers": [
+              "c00c000100010000012c0004c0000206"
+            ],
+            "decoded": [
+              "A 192.0.2.6 300"
+            ],
+            "flags": "8580",
+            "head": "4242858000010001000000000162076578616d706c6503636f6d0000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [
+            [
+              1700000000.0,
+              "10.100.0.5",
+              "b.example.com",
+              "192.0.2.6",
+              300,
+              "A",
+              "allowed"
+            ]
+          ],
+          "upstream": [
+            "b.example.com A"
+          ]
+        },
+        {
+          "events": [
+            "info: DNS cache hit domain=a.example.com query_type=A ttl_remaining=300",
+            "info: Firewall rule skipped (direct egress denied) domain=a.example.com ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain=a.example.com response_ips=192.0.2.5 status=allowed ttl=300"
+          ],
+          "firewall": [],
+          "op": "query",
+          "reply": {
+            "answers": [
+              "c00c000100010000012c0004c0000205"
+            ],
+            "decoded": [
+              "A 192.0.2.5 300"
+            ],
+            "flags": "8580",
+            "head": "4242858000010001000000000161076578616d706c6503636f6d0000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [
+            [
+              1700000000.0,
+              "10.100.0.5",
+              "a.example.com",
+              "192.0.2.5",
+              300,
+              "A",
+              "allowed"
+            ]
+          ],
+          "upstream": []
+        },
+        {
+          "events": [],
+          "firewall": [],
+          "op": "reload",
+          "rows": [],
+          "upstream": []
+        },
+        {
+          "events": [
+            "info: DNS cache hit domain=b.example.com query_type=A ttl_remaining=300",
+            "info: Firewall rule dynamically added domain=b.example.com ip_count=1",
+            "info: DNS query client_ip=10.100.0.5 query_domain=b.example.com response_ips=192.0.2.6 status=allowed ttl=300"
+          ],
+          "firewall": [
+            [
+              "b.example.com",
+              [
+                "192.0.2.6"
+              ]
+            ]
+          ],
+          "op": "query",
+          "reply": {
+            "answers": [
+              "c00c000100010000012c0004c0000206"
+            ],
+            "decoded": [
+              "A 192.0.2.6 300"
+            ],
+            "flags": "8580",
+            "head": "4242858000010001000000000162076578616d706c6503636f6d0000010001",
+            "rcode": 0,
+            "rest": ""
+          },
+          "rows": [
+            [
+              1700000000.0,
+              "10.100.0.5",
+              "b.example.com",
+              "192.0.2.6",
+              300,
+              "A",
+              "allowed"
+            ]
+          ],
+          "upstream": []
         }
       ]
     },

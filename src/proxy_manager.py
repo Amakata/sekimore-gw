@@ -1,10 +1,29 @@
 """Proxy management - generates and manages the Squid configuration."""
 
+import re
+import string
 import subprocess
 from pathlib import Path
 
 from . import constants
 from .logger import ComponentType, log_error, log_system_event
+from .secret_store import credential_problem
+
+# #533: what `login=` may carry as it is. Everything else is written %XX (UTF-8 bytes): Squid
+# decodes the escapes when it parses the line (cache_cf.cc, rfc1738_unescape), while raw, a space
+# or a newline ends the option, a trailing `\` joins the next line onto it, and `${...}` is
+# expanded as a macro.
+_LOGIN_AS_IS = frozenset(string.ascii_letters + string.digits + "-._~")
+# `login=<anything>` in text Squid wrote. Its messages quote the line they choke on whole
+# ("FATAL: Bungled squid.conf line 12: cache_peer ... login=user:password").
+_LOGIN_IN_TEXT = re.compile(r"login=\S+")
+
+
+def squid_login_escape(value: str) -> str:
+    """`value` written so that `cache_peer ... login=` reads it back unchanged."""
+    return "".join(
+        c if c in _LOGIN_AS_IS else "".join(f"%{b:02X}" for b in c.encode("utf-8")) for c in value
+    )
 
 
 class ProxyManager:
@@ -187,7 +206,7 @@ class ProxyManager:
         except Exception as e:
             log_error(
                 ComponentType.PROXY,
-                f"Failed to generate Squid config: {e}",
+                f"Failed to generate Squid config: {self._redacted(str(e))}",
             )
             return False
 
@@ -487,7 +506,7 @@ cache_mem 256 MB"""
         by the template, above #205's allow too: the relay's own probe has to see the hold, so
         `check` can say why the route is closed.
         """
-        if not (self.hold_for_store and self.upstream_proxy):
+        if not ((self.hold_for_store or self._login_problem()) and self.upstream_proxy):
             return ""
         return (
             "# #275: the upstream proxy's credential is in the locked secret store\n"
@@ -547,12 +566,20 @@ cache_mem 256 MB"""
         options = ""
         if self.upstream_proxy_tls:
             options += " tls"
-        if self.upstream_proxy_username and self.upstream_proxy_password:
-            # #271: Squid reads URL escapes in `login=`, so a literal % has to be doubled. A
-            # password containing one is otherwise sent to the upstream silently changed, and
-            # the only symptom is a 407 that names nothing.
-            user = self.upstream_proxy_username.replace("%", "%%")
-            password = self.upstream_proxy_password.replace("%", "%%")
+        problem = self._login_problem()
+        if problem:
+            # #533: nothing that cannot be written is written. The hold is on instead
+            # (`_generate_store_hold`): forwarding without it would relay the upstream's 407.
+            log_error(
+                ComponentType.PROXY,
+                f"the upstream proxy credential is not written into Squid's config: {problem}",
+            )
+        elif self.upstream_proxy_username and self.upstream_proxy_password:
+            # #271, #533: Squid reads URL escapes in `login=`, so every character that is not
+            # plainly safe is escaped; a literal % among them, which would otherwise be sent to
+            # the upstream silently changed, the only symptom a 407 that names nothing.
+            user = squid_login_escape(self.upstream_proxy_username)
+            password = squid_login_escape(self.upstream_proxy_password)
             options += f" login={user}:{password}"
             log_system_event(
                 "Upstream proxy configured with Basic authentication",
@@ -577,6 +604,26 @@ cache_peer {host} parent {port} 0 no-query default{options}
 never_direct allow all
 negative_dns_ttl 5 seconds"""
 
+    def _login_problem(self) -> str | None:
+        """Why the credential cannot go into `login=`, when there is one and it cannot (#533)."""
+        if not (self.upstream_proxy_username and self.upstream_proxy_password):
+            return None
+        return credential_problem(self.upstream_proxy_username, self.upstream_proxy_password)
+
+    def _redacted(self, text: str) -> str:
+        """Squid's output with the credential taken out, for a log line (#533).
+
+        Squid quotes the configuration line it fails on, `login=` and all, and a password that
+        broke the line would show up in pieces ("Ignoring unknown cache_peer option '...'"),
+        so the password is masked wherever it appears too, as written and as escaped.
+        """
+        text = _LOGIN_IN_TEXT.sub("login=***", text)
+        password = self.upstream_proxy_password
+        if password:
+            for form in sorted({password, squid_login_escape(password)}, key=len, reverse=True):
+                text = text.replace(form, "***")
+        return text
+
     def reload_config(self) -> bool:
         """Reload the Squid configuration.
 
@@ -598,7 +645,7 @@ negative_dns_ttl 5 seconds"""
         except subprocess.CalledProcessError as e:
             log_error(
                 ComponentType.PROXY,
-                f"Failed to reload Squid: {e.stderr}",
+                f"Failed to reload Squid: {self._redacted(e.stderr or '')}",
             )
             return False
         except FileNotFoundError:
@@ -623,7 +670,7 @@ negative_dns_ttl 5 seconds"""
             if result.returncode != 0:
                 log_error(
                     ComponentType.PROXY,
-                    f"Squid cache initialization failed: {result.stderr}",
+                    f"Squid cache initialization failed: {self._redacted(result.stderr or '')}",
                 )
                 # Still try to start Squid even if this fails (e.g. caching disabled)
 
@@ -661,6 +708,6 @@ negative_dns_ttl 5 seconds"""
         except subprocess.CalledProcessError as e:
             log_error(
                 ComponentType.PROXY,
-                f"Failed to stop Squid: {e.stderr}",
+                f"Failed to stop Squid: {self._redacted(e.stderr or '')}",
             )
             return False

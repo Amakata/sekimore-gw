@@ -35,6 +35,8 @@ use std::process::Command;
 
 use serde_json::{json, Map, Value};
 
+use sekimore_relay::settings::{Proxy, Settings};
+
 /// One input of the corpus.
 #[derive(Debug, Clone)]
 pub struct Case {
@@ -45,6 +47,19 @@ pub struct Case {
     pub env: BTreeMap<String, String>,
     /// `# ledger: …` — a known difference
     pub ledger: Option<String>,
+}
+
+/// What a reload keeps of the running config: the keys `RELOAD_NEEDS_RESTART` names in
+/// `src/orchestrator.py` that reach the DNS server or the firewall — `domain_handlers`, `network`
+/// and the proxy but `direct_egress` and `no_proxy`, which a reload applies (#530).
+pub fn keep_restart_keys(next: &mut Settings, running: &Settings) {
+    next.domain_handlers = running.domain_handlers.clone();
+    next.network = running.network.clone();
+    next.proxy = Proxy {
+        direct_egress: next.proxy.direct_egress,
+        no_proxy: std::mem::take(&mut next.proxy.no_proxy),
+        ..running.proxy.clone()
+    };
 }
 
 pub fn repo_root() -> PathBuf {

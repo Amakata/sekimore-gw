@@ -216,7 +216,8 @@ def describe_per_person_values():
             assert read_proxy_credential(None, None) == ("locked", None)
         bad = {("proxy", "upstream"): "not json"}
         with patch("src.secret_store.get_secret", side_effect=_store(bad)):
-            assert read_proxy_credential(None, None) == ("unusable", None)
+            state, why = read_proxy_credential(None, None)
+        assert (state, why) == ("unusable", "the stored record is not a user name and a password")
 
     def it_refuses_a_username_squid_cannot_carry():
         from unittest.mock import patch
@@ -226,4 +227,37 @@ def describe_per_person_values():
         for bad in ["al ice", "alice\t", "アリス"]:
             values = {("var", "proxy_user"): bad, ("var", "proxy_password"): "p"}
             with patch("src.secret_store.get_secret", side_effect=_store(values)):
-                assert read_proxy_credential(None, None) == ("unusable", None), bad
+                state, why = read_proxy_credential(None, None)
+            assert state == "unusable", bad
+            assert "user name is not printable ASCII" in why and bad not in why
+
+
+def describe_credential_problem():
+    """#533: what Squid's `login=` cannot carry even escaped, said without the value."""
+
+    def it_accepts_what_an_escape_carries():
+        from src.secret_store import credential_problem
+
+        for password in [
+            "pw word",
+            "pw\nnext",
+            "#x",
+            "trailing\\",
+            "${service_name}",
+            "50%",
+            "caf\u00e9",
+        ]:
+            assert credential_problem("alice", password) is None, repr(password)
+
+    def it_names_a_nul_or_a_lone_surrogate_and_not_the_value():
+        from src.secret_store import credential_problem
+
+        cases = [
+            ("alice", "SENTINEL\x00", "the password contains a NUL character"),
+            ("SENTINEL\x00", "pw", "the user name contains a NUL character"),
+            ("alice", "SENTINEL\udc80", "the password is not valid Unicode"),
+        ]
+        for user, password, expected in cases:
+            problem = credential_problem(user, password)
+            assert problem is not None and problem.startswith(expected), repr(password)
+            assert "SENTINEL" not in problem
