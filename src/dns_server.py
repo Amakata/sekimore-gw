@@ -501,12 +501,33 @@ class DNSServer:
         # its own kind of surprise.
         return domain_matches(domain, list(self.blocked_domains))
 
-    def _not_admitted_because(self, domain: str) -> str | None:
+    def set_address_filter(
+        self, resolve_deny_cidrs: list[str], resolve_allow_cidrs: list[str]
+    ) -> bool:
+        """#530: put a reload's `resolve_deny_cidrs` / `resolve_allow_cidrs` in force.
+
+        The cache is emptied when they change: its entries were filtered under the old ranges,
+        and an answer from it would otherwise hand out, and re-admit, an address denied now.
+        Returns whether anything changed.
+        """
+        deny = list(resolve_deny_cidrs)
+        allow = list(resolve_allow_cidrs) + list(self.lan_subnets)
+        if deny == self.resolve_deny_cidrs and allow == self.resolve_allow_cidrs:
+            return False
+        self.resolve_deny_cidrs = deny
+        self.resolve_allow_cidrs = allow
+        if self.cache:
+            self.cache.clear()
+        return True
+
+    def _not_admitted_because(self, domain: str, addresses: list[str] | None = None) -> str | None:
         """Why a query for `domain` would not put its addresses into the allow ipset under the
         lists in force now, or None when it would.
 
         The one question asked by every path that admits (the query handler, the cache refresh)
         and by the reload, which withdraws whatever was admitted that this now refuses.
+        `addresses`, when given, are judged against the address filter in force now: an answer
+        resolved before a reload denied its range must not be admitted after it (#530).
         """
         if self._is_blocked(domain):
             return "blocked"
@@ -520,6 +541,14 @@ class DNSServer:
         # gateway IP is unknown. Reachable by address, it would let dev bypass the relay.
         if self._is_relayed(domain):
             return "the relay answers for it"
+        if addresses:
+            _, refused = filter_addresses(
+                list(addresses),
+                getattr(self, "resolve_deny_cidrs", DEFAULT_DENY_CIDRS),
+                getattr(self, "resolve_allow_cidrs", ()),
+            )
+            if refused:
+                return "resolves into a denied range: " + ",".join(sorted(refused))
         # getattr: the unit tests build the server with __new__ and set attributes one by one
         if getattr(self, "direct_egress_denied", False):
             return "direct egress denied"
@@ -861,7 +890,7 @@ class DNSServer:
                 # so the client resolves the name, but with no ipset entry the only route out is
                 # the proxy. `allow_ips` is untouched: an address named explicitly stays admitted.
                 if self.firewall_manager:
-                    refused = self._not_admitted_because(query_name)
+                    refused = self._not_admitted_because(query_name, ips)
                     if refused:
                         log_system_event(
                             f"Firewall rule skipped ({refused})",
@@ -967,7 +996,7 @@ class DNSServer:
                                 # now: the cache outlives a reload that blocked or dropped it.
                                 if (
                                     self.firewall_manager
-                                    and self._not_admitted_because(entry.domain) is None
+                                    and self._not_admitted_because(entry.domain, new_ips) is None
                                 ):
                                     # Drop the rules for the old IPs and add the new ones
                                     self.firewall_manager.setup_domain(entry.domain, new_ips)
