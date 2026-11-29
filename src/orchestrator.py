@@ -417,7 +417,7 @@ RELOAD_NEEDS_RESTART: tuple[str, ...] = (
     "network.lan_subnets",  # interface detection and the DNS bind address
     "network.allowed_ports",  # the FORWARD rules, written per port at start
     "network.host_enforcement",  # the host's DOCKER-USER rules, inserted at start
-    "database_path",  # opened by DNS and the monitors at start
+    "database_path",  # opened at start by DNS, and by `sekimore-relay gateway` for the logs
     "reload",  # the reload window is built at start
     "domain_handlers",  # the relay process and its INPUT rules
     "relay",
