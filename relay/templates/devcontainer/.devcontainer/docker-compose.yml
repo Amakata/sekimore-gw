@@ -30,6 +30,10 @@ services:
       - PROJECT_NAME=${COMPOSE_PROJECT_NAME}
       - INTERNAL_NETWORK_NAME=${INTERNAL_NETWORK_NAME:-internal-net}
       - INTERNET_NETWORK_NAME=${INTERNET_NETWORK_NAME:-internet}
+      # Which core runs DNS, the firewall and Squid: unset, the Rust core (from 0.3.0-alpha.7).
+      # `python` runs the Python core instead, for that one version only (UPGRADING.md); the next
+      # version removes it. Read from here only, never from config.yml, which dev can write.
+      # - SEKIMORE_CORE=python
     ports:
       - "8080:8080"
     healthcheck:

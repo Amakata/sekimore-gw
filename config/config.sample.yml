@@ -184,7 +184,7 @@ network:
   # A change to allowed_ports needs a container restart; the config reload keeps the old value.
   # LAN-side network subnets
   # IMPORTANT: For sekimore-gw, this setting is primarily informational.
-  # Network detection is performed dynamically via Docker API (see orchestrator.py).
+  # Network detection is performed dynamically via Docker API (the gateway's core).
   # However, this can be used as a fallback or for static validation.
   lan_subnets:
     - "10.100.0.0/16"

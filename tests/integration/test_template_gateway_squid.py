@@ -12,7 +12,9 @@ image's, so the published image tests the code here:
     GATEWAY_TEST_IMAGE=ghcr.io/amakata/sekimore-gw:0.3.0-alpha.6 \\
         uv run pytest tests/integration/test_template_gateway_squid.py
 
-Set GATEWAY_TEST_OVERLAY=0 to test the image as it is. No `pid: host`
+Each test runs against both cores (`SEKIMORE_CORE=rust` and `python`, 0.3.0-alpha.7; an older
+image ignores the variable and runs its Python core twice). Set GATEWAY_TEST_OVERLAY=0 to test the
+image as it is. No `pid: host`
 (`network.host_enforcement: false`). The networks are GATEWAY_TEST_SUBNETS (default
 10.231.8.0/24 internal, 10.232.8.0/24 internet); every container and network is named
 `sekimore-tpl-*` and removed afterwards.
@@ -101,8 +103,8 @@ def _proxied(url: str) -> int:
         return 0
 
 
-@pytest.fixture(scope="module")
-def gateway(tmp_path_factory):
+@pytest.fixture(scope="module", params=["rust", "python"])
+def gateway(request, tmp_path_factory):
     reason = _usable()
     if reason:
         if os.environ.get("SEKIMORE_E2E_REQUIRED") == "1":
@@ -126,7 +128,7 @@ def gateway(tmp_path_factory):
         _docker(
             "create", "--name", GW, "--privileged", "--sysctl", "net.ipv4.ip_forward=1",
             "-e", f"PROJECT_NAME={PROJECT}", "-e", "INTERNAL_NETWORK_NAME=internal-net",
-            "-e", "INTERNET_NETWORK_NAME=internet",
+            "-e", "INTERNET_NETWORK_NAME=internet", "-e", f"SEKIMORE_CORE={request.param}",
             "-v", "/var/run/docker.sock:/var/run/docker.sock:ro",
             "--network", INTERNAL, "--ip", GW_LAN, IMAGE,
         )  # fmt: skip

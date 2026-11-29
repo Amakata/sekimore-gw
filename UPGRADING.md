@@ -50,6 +50,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.3 | [0.3.0-alpha.4](#030-alpha4-the-web-ui-moves-into-sekimore-relay-serve-and-the-sidecar-template-is-go-prerelease), **only if you use the Web UI's `/docs` or `/openapi.json`, or rely on the Web UI's access log** |
 | 0.3.0-alpha.4 | [0.3.0-alpha.5](#030-alpha5-the-base-image-is-also-on-debian-13-prerelease), **only if you want Debian 13 in the dev container, or a script reads `python -m src.maint`'s `--help` or refusal text** |
 | 0.3.0-alpha.5 | [0.3.0-alpha.6](#030-alpha6-the-gateway-image-is-smaller-and-a-reload-applies-more-prerelease), **only if you ran `git`, `uv`, `pip`, `dig` or `nslookup` by hand in `sgw shell`, or relied on a reload not applying `proxy.direct_egress` or `proxy.no_proxy`** |
+| 0.3.0-alpha.6 | [0.3.0-alpha.7](#030-alpha7-the-rust-core-is-the-default-prerelease), **everyone on the prerelease: nothing to change, but check the points listed there after the upgrade** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1120,3 +1121,60 @@ stays plain, `-bookworm` stays `-bookworm`. Nothing moves a project to another D
   admission after a switch to `direct_egress: deny`. It did not until this release.
 - **Not wired in:** the firewall, the DNS server and Squid's management are also written in Rust
   in this release, held to the Python by a test harness, but the running gateway does not use them.
+
+## 0.3.0-alpha.7 The Rust core is the default (prerelease)
+
+**Nothing to change in `config.yml`, the compose files or the Dockerfile.**
+
+The gateway's core (DNS, the firewall, Squid's management, start-up and reload) now runs in Rust,
+inside `sekimore-relay gateway`. Before, it ran in Python (`python -m src.main`). The Rust core is
+held to the Python one by a test harness, and both were checked from the same configuration in
+containers. It should behave the same way, apart from the differences listed below.
+
+**The Python core stays available for this one version.** To use it, set `SEKIMORE_CORE=python` in
+the gateway service's environment in `.devcontainer/docker-compose.yml`, then run `sgw recreate`:
+
+```yaml
+  sekimore-gw:
+    environment:
+      - SEKIMORE_CORE=python
+```
+
+Remove the line, or set `rust`, and run `sgw recreate` again to return to the Rust core. Any other
+value stops the gateway at start. The variable is read only from the compose file. It is never read
+from `config.yml`, which the dev container can write. The next version removes the Python core
+and this variable.
+
+**What to look at after upgrading** (`sgw recreate`, then Rebuild Container):
+
+- `sgw verify` passes as before.
+- `sgw logs` (or `docker logs` of the gateway) shows `Starting the gateway (Rust core)...`,
+  `Security Gateway initialized` and `DNS server started`, and no `Fatal error`.
+- Names in `allow_domains` resolve from the dev container, and a connection right after the
+  lookup works. A name not allowed does not resolve.
+- If you use an upstream proxy: requests through Squid still reach it, and with a sealed credential
+  the hold (503 naming `sgw unlock`) lifts after `sgw unlock`.
+- A reload: with the reload window open, a saved `config.yml` is applied (`Configuration reloaded
+  automatically` in the log). After `sgw reload-freeze`, it is not applied (`Configuration file
+  modified but not applied`).
+- `sgw recreate` takes a few seconds less: on `docker stop` the Rust core cleans up and exits,
+  where the Python core waited for the 10-second timeout.
+
+**What differs from the Python core:**
+
+- **A save is seen however it is written.** The Rust core looks at `config.yml` once a second
+  (size, time, inode). The Python core acted only on an in-place write, so a save by rename (most
+  editors' atomic save) was not applied. It still applies only while the reload window is open.
+- **Two saves within a second** are applied as one, with the last content. The Python core dropped
+  the second.
+- **`docker stop` cleans up.** The core flushes its rules (the default policies stay DROP, so
+  nothing is forwarded during the shutdown) and stops Squid. The Python core was killed without
+  cleaning up.
+- **The core is restarted if it exits.** A start that fails (for example, when the default deny
+  cannot be set) is retried with a growing delay instead of stopping the container. DNS never
+  answers before the default deny is in place. If even the default deny cannot be set, the
+  container stops, as before. A Squid left by a core that crashed is stopped before the next start.
+- The name lookups the core makes itself (the upstream proxy's name, the start-up seeding) use the
+  Rust binary's resolver (musl) instead of glibc's. Compose service names and ordinary names
+  resolve the same way. If a split-DNS upstream proxy name stops resolving after the upgrade,
+  report it.

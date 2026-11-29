@@ -50,6 +50,7 @@
 | 0.3.0-alpha.3 | 下の 0.3.0-alpha.4。**Web UI の `/docs` や `/openapi.json` を使う、または Web UI のアクセスログに頼る場合だけ** |
 | 0.3.0-alpha.4 | 下の 0.3.0-alpha.5。**dev コンテナを Debian 13 にしたい場合、または `python -m src.maint` の `--help` や拒否の文言を読むスクリプトがある場合だけ** |
 | 0.3.0-alpha.5 | 下の 0.3.0-alpha.6。**`sgw shell` で `git`、`uv`、`pip`、`dig`、`nslookup` を手で実行していた場合、または reload が `proxy.direct_egress` と `proxy.no_proxy` を反映しない前提で運用していた場合だけ** |
+| 0.3.0-alpha.6 | 下の 0.3.0-alpha.7。**プレリリースを使う全員。変更は不要だが、アップグレード後にそこに挙げた点を確かめる** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1075,3 +1076,36 @@ Dockerfile で何も入れていないプロジェクトは、することはあ
   すべての許可を取り下げる」と書きましたが、この版まで取り下げられていませんでした。
 - **組み込み前:** この版ではファイアウォール、DNS サーバー、Squid の管理も Rust で書かれ、検査で Python と
   突き合わせていますが、動いている gateway はまだ使いません。
+
+## 0.3.0-alpha.7 Rust の中核が既定になる（プレリリース）
+
+**`config.yml`、compose ファイル、Dockerfile の変更は不要。**
+
+gateway の中核（DNS、ファイアウォール、Squid の管理、起動と反映）は、Rust（`sekimore-relay gateway` の中）で動くようになった。これまでは Python（`python -m src.main`）だった。Rust の中核は試験台で Python の中核と照合し、同じ設定から両方をコンテナで動かして比べてある。下に挙げる差を除き、同じに振る舞うはず。
+
+**Python の中核は、この 1 版だけ選べる。** `.devcontainer/docker-compose.yml` の gateway サービスの環境に `SEKIMORE_CORE=python` を書き、`sgw recreate` する:
+
+```yaml
+  sekimore-gw:
+    environment:
+      - SEKIMORE_CORE=python
+```
+
+Rust の中核に戻すには、その行を消すか `rust` にして、もう一度 `sgw recreate` する。それ以外の値では gateway は起動しない。この変数は compose ファイルからだけ読む。dev コンテナから書ける `config.yml` からは読まない。次の版で Python の中核とこの変数はなくなる。
+
+**アップグレード後に確かめること**（`sgw recreate` のあと Rebuild Container）:
+
+- `sgw verify` が以前どおり通る
+- `sgw logs`（または gateway の `docker logs`）に `Starting the gateway (Rust core)...`、`Security Gateway initialized`、`DNS server started` が出て、`Fatal error` が出ていない
+- dev コンテナから `allow_domains` の名前が引け、引いた直後に接続できる。許可していない名前は引けない
+- 上流プロキシを使っている場合: Squid 経由の通信がそこへ届く。資格情報をストアに封じている場合は、`sgw unlock` で保留（`sgw unlock` を示す 503）が解ける
+- 反映: reload の窓が開いている間は、保存した `config.yml` が反映される（ログに `Configuration reloaded automatically`）。`sgw reload-freeze` のあとは反映されない（`Configuration file modified but not applied`）
+- `sgw recreate` が数秒速くなる。`docker stop` で Rust の中核は後始末をして終わる。Python の中核は 10 秒のタイムアウトまで待たされていた
+
+**Python の中核との違い:**
+
+- **どう書いても保存が伝わる。** Rust の中核は `config.yml` を 1 秒ごとに見る（大きさ、時刻、inode）。Python の中核はその場での書き込みにしか反応しなかったので、名前を変えて置き換える保存（多くのエディタの安全な保存）は反映されなかった。反映されるのは、今と同じく reload の窓が開いている間だけ
+- **1 秒以内の 2 回の保存**は、後の内容で 1 回として反映される。Python の中核は 2 回目を捨てていた
+- **`docker stop` で後始末をする。** 中核は自分の規則を消し（既定のポリシーは DROP のままなので、止まる間に転送されるものは無い）、Squid を止める。Python の中核は後始末をせずに殺されていた
+- **中核が終了すると起動し直す。** 起動に失敗したとき（たとえば既定の拒否を設定できないとき）は、コンテナを止めずに、間隔を延ばしながらやり直す。既定の拒否が入るまで DNS は応答しない。既定の拒否そのものを設定できないときは、今と同じくコンテナが止まる。落ちた中核が残した Squid は、次の起動の前に止める
+- 中核自身が行う名前の解決（上流プロキシの名前、起動時の事前解決）は、glibc ではなく Rust のバイナリの resolver（musl）を使う。compose のサービス名と普通の名前は同じに引ける。アップグレード後に分割 DNS の上流プロキシの名前が引けなくなったら報告してほしい

@@ -60,7 +60,7 @@ proxy:
 network:
   # LAN-side network subnets
   # IMPORTANT: For sekimore-gw, this setting is primarily informational.
-  # Network detection is performed dynamically via Docker API (see orchestrator.py).
+  # Network detection is performed dynamically via Docker API (the gateway's core).
   # If empty or no match found, DNS will auto-detect private network IPs (172.16.0.0/12, 10.0.0.0/8, 192.168.0.0/16).
   # Leave empty for automatic detection (recommended for Docker environments).
   lan_subnets: []
