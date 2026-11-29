@@ -1,4 +1,4 @@
-//! `scripts/start-gateway.sh`: how `entrypoint.sh` keeps `sekimore-relay gateway` (the log
+//! `scripts/start-gateway.sh` and `entrypoint.sh`: which core starts, and how `sekimore-relay gateway` (the log
 //! followers) running — started again when it exits, with a line naming the exit code, never in
 //! a hot loop, and not at all once the script is told to stop. The same level as the tests of
 //! `scripts/start-relay.sh` in `webui.rs`: the script run by bash with a stand-in binary.
@@ -167,4 +167,275 @@ fn start_gateway_stops_on_sigterm_and_starts_nothing_more() {
     assert!(started.elapsed() < Duration::from_secs(2));
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(calls(&log).len(), 1);
+}
+
+// ---- --core: the Rust core under the loop --------------------------------------------------
+
+/// Stand-ins for the commands the loop runs in core mode: `iptables-legacy` (answering with
+/// `rc`), `pgrep` (a Squid the first time it is asked, then none) and `pkill`, each logging its
+/// command line.
+fn tools(dir: &Path, iptables_rc: i32) -> (PathBuf, PathBuf) {
+    let bin = dir.join("tools");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = dir.join("tools.log");
+    let write = |name: &str, body: &str| {
+        let p = bin.join(name);
+        std::fs::write(
+            &p,
+            format!(
+                "#!/bin/sh\necho \"{name} $*\" >> {}\n{body}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write("iptables-legacy", &format!("exit {iptables_rc}"));
+    let asked = dir.join("asked");
+    write(
+        "pgrep",
+        &format!(
+            "if [ -e {a} ]; then exit 1; fi; [ \"$*\" = \"-x squid\" ] && touch {a} && echo 4242 && exit 0; exit 1",
+            a = asked.display()
+        ),
+    );
+    write("pkill", "exit 0");
+    (bin, log)
+}
+
+fn run_core(bin: &Path, tools: &Path) -> Child {
+    Command::new("bash")
+        .arg(script())
+        .arg("--core")
+        .env("SEKIMORE_RELAY_BIN", bin)
+        .env(
+            "PATH",
+            format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// With --core the binary is asked for the core; after it exits the default deny is set again
+/// and a Squid it left is stopped before the next start; the line says what is down.
+#[test]
+fn start_gateway_core_restarts_it_with_the_default_deny_and_no_stray_squid() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, log) = stand_in(dir.path(), "exit 134");
+    let (tools_dir, tools_log) = tools(dir.path(), 0);
+    let child = run_core(&bin, &tools_dir);
+    wait_until("a second start", 10, || calls(&log).len() >= 2);
+    let err = stop(child);
+    let first = &calls(&log)[0];
+    assert!(
+        first.ends_with(" -v --config /etc/sekimore/config.yml gateway --core"),
+        "{first}"
+    );
+    assert!(
+        err.contains(
+            "[gateway] sekimore-relay gateway --core exited (rc=134); DNS does not answer"
+        ),
+        "{err}"
+    );
+    let t = calls(&tools_log);
+    // before the first start: is a Squid left? (one is, here); after the exit: the deny
+    let kill = t
+        .iter()
+        .position(|l| l == "pkill -KILL -x squid")
+        .expect("Squid stopped");
+    let deny = t
+        .iter()
+        .position(|l| l == "iptables-legacy -P FORWARD DROP")
+        .expect("the default deny set");
+    assert!(
+        t.contains(&"iptables-legacy -P INPUT DROP".to_string()),
+        "{t:?}"
+    );
+    assert!(kill < deny, "{t:?}");
+    assert!(
+        err.contains("stopping the Squid the last run left (pid 4242)"),
+        "{err}"
+    );
+}
+
+/// A gateway that cannot set even the default deny after the core exits is not kept up: the
+/// loop exits 1 (the container stops), and nothing is started again.
+#[test]
+fn start_gateway_core_stops_when_the_default_deny_cannot_be_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, log) = stand_in(dir.path(), "exit 1");
+    let (tools_dir, _) = tools(dir.path(), 1);
+    let mut child = run_core(&bin, &tools_dir);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "the loop kept running");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(1));
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.contains("cannot set the default deny"), "{err}");
+    assert_eq!(calls(&log).len(), 1);
+}
+
+/// SIGTERM waits for the core's cleanup before the script (PID 1 in the image) ends.
+#[test]
+fn start_gateway_core_waits_for_the_cleanup_on_sigterm() {
+    let dir = tempfile::tempdir().unwrap();
+    let cleaned = dir.path().join("cleaned");
+    let (bin, log) = stand_in(
+        dir.path(),
+        &format!(
+            "trap 'sleep 1; touch {}; exit 0' TERM\nwhile true; do sleep 0.1; done",
+            cleaned.display()
+        ),
+    );
+    let (tools_dir, _) = tools(dir.path(), 0);
+    let child = run_core(&bin, &tools_dir);
+    wait_until("the core to start", 10, || !calls(&log).is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    let err = stop(child);
+    assert!(
+        cleaned.exists(),
+        "the script ended before the cleanup: {err}"
+    );
+    assert!(!err.contains("exited"), "{err}");
+    assert_eq!(calls(&log).len(), 1);
+}
+
+/// Without --core (beside the Python core) the loop touches neither the firewall nor Squid.
+#[test]
+fn start_gateway_without_core_leaves_the_firewall_and_squid_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, log) = stand_in(dir.path(), "exit 3");
+    let (tools_dir, tools_log) = tools(dir.path(), 0);
+    let child = Command::new("bash")
+        .arg(script())
+        .env("SEKIMORE_RELAY_BIN", &bin)
+        .env(
+            "PATH",
+            format!("{}:{}", tools_dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_until("a second start", 10, || calls(&log).len() >= 2);
+    stop(child);
+    assert!(calls(&log)[0].ends_with(" gateway"), "{:?}", calls(&log));
+    assert!(calls(&tools_log).is_empty(), "{:?}", calls(&tools_log));
+}
+
+// ---- entrypoint.sh: which core starts ------------------------------------------------------
+
+/// `entrypoint.sh` run with stand-ins for what it starts (`ulogd`, `update-alternatives`,
+/// `squid`, `python`, `scripts/start-relay.sh`, `scripts/start-gateway.sh`), each logging its
+/// command line. Returns the exit code and the log, once the background ones have written.
+fn entrypoint(core: Option<&str>) -> (Option<i32>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let app = dir.path().join("app");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(app.join("scripts")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let stand = |path: PathBuf, name: &str| {
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho \"{name} $*\" >> {}\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    stand(app.join("scripts/start-relay.sh"), "start-relay.sh");
+    stand(app.join("scripts/start-gateway.sh"), "start-gateway.sh");
+    for name in ["ulogd", "update-alternatives", "squid", "python"] {
+        stand(bin.join(name), name);
+    }
+    let mut cmd = Command::new("bash");
+    cmd.arg(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("entrypoint.sh"),
+    )
+    .env("SEKIMORE_APP_DIR", &app)
+    .env("SEKIMORE_ULOGD_BIN", bin.join("ulogd"))
+    .env(
+        "PATH",
+        format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+    )
+    .env_remove("SEKIMORE_CORE")
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    if let Some(c) = core {
+        cmd.env("SEKIMORE_CORE", c);
+    }
+    let status = cmd.status().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut lines = calls(&log);
+    lines.sort();
+    (status.code(), lines)
+}
+
+/// The Rust core by default: `start-gateway.sh --core`, and no Python orchestrator.
+#[test]
+fn entrypoint_starts_the_rust_core_by_default() {
+    for core in [None, Some(""), Some("rust")] {
+        let (code, lines) = entrypoint(core);
+        assert_eq!(code, Some(0), "{core:?}");
+        assert!(
+            lines.contains(&"start-gateway.sh --core".to_string()),
+            "{core:?}: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("python")),
+            "{core:?}: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.starts_with("start-gateway.sh"))
+                .count(),
+            1,
+            "{lines:?}"
+        );
+        assert!(lines.contains(&"start-relay.sh ".to_string()), "{lines:?}");
+    }
+}
+
+/// SEKIMORE_CORE=python: the Python orchestrator, and `start-gateway.sh` without --core (the log
+/// followers alone).
+#[test]
+fn entrypoint_starts_the_python_core_when_asked() {
+    let (code, lines) = entrypoint(Some("python"));
+    assert_eq!(code, Some(0));
+    assert!(
+        lines.contains(&"python -m src.main".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"start-gateway.sh ".to_string()),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("--core")), "{lines:?}");
+}
+
+/// Anything else starts nothing at all: no core, no relay, not even ulogd.
+#[test]
+fn entrypoint_refuses_an_unknown_core() {
+    for core in ["Python", "rust ", "both"] {
+        let (code, lines) = entrypoint(Some(core));
+        assert_eq!(code, Some(1), "{core:?}");
+        assert!(lines.is_empty(), "{core:?}: {lines:?}");
+    }
 }
