@@ -48,6 +48,7 @@ pub mod ready;
 pub mod reload_window;
 pub mod resolved_ips;
 pub mod runner;
+pub mod squid;
 pub mod static_ips;
 
 use std::path::{Path, PathBuf};
