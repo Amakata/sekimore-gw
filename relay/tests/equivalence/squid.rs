@@ -34,7 +34,9 @@ use sha2::{Digest, Sha256};
 
 use sekimore_relay::gateway::runner::ProcessRunner;
 use sekimore_relay::gateway::squid::manager::SquidManager;
-use sekimore_relay::gateway::squid::proxy::{squid_login_escape, SquidPaths, STORE_HOLD_PAGE};
+use sekimore_relay::gateway::squid::proxy::{
+    squid_login_escape, SquidPaths, STORE_HOLD_PAGE, TEMPLATE_FALLBACK,
+};
 use sekimore_relay::gateway::squid::store::StoreClient;
 use sekimore_relay::gateway::squid::watch::{ResolveHost, SquidPeerLog, UpstreamNameWatch};
 use sekimore_relay::gateway::squid::{Event, Journal};
@@ -345,6 +347,9 @@ pub fn run(case: &Value) -> Value {
     let cache_log = root.join("cache.log");
     let paths = SquidPaths {
         template: template.clone(),
+        // Python's ProxyManager is built without a path and has its template_path replaced, so
+        // it keeps constants.SQUID_TEMPLATE_FALLBACK (#558); nothing is there on a test machine
+        template_fallback: Some(PathBuf::from(TEMPLATE_FALLBACK)),
         output: output.clone(),
         error_templates: errors_dir.clone(),
     };

@@ -1389,7 +1389,7 @@
           "events": [
             [
               "error",
-              "Template not found: $ROOT/squid.conf.template",
+              "Template not found: $ROOT/squid.conf.template (nor /etc/squid/templates/squid.conf.template). Squid is not running the generated configuration; mount the project's config/squid/squid.conf.template at one of those paths",
               {}
             ],
             [

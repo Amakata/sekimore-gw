@@ -9,7 +9,7 @@ Needs Docker with privileged containers and a gateway image; skipped without the
 instead of skipped when SEKIMORE_E2E_REQUIRED=1. This checkout's `src/` is copied over the
 image's, so the published image tests the code here:
 
-    GATEWAY_TEST_IMAGE=ghcr.io/amakata/sekimore-gw:0.2.83 \\
+    GATEWAY_TEST_IMAGE=ghcr.io/amakata/sekimore-gw:0.3.0-alpha.6 \\
         uv run pytest tests/integration/test_template_gateway_squid.py
 
 Set GATEWAY_TEST_OVERLAY=0 to test the image as it is. No `pid: host`
@@ -27,7 +27,7 @@ from pathlib import Path
 
 import pytest
 
-IMAGE = os.environ.get("GATEWAY_TEST_IMAGE", "ghcr.io/amakata/sekimore-gw:0.2.83")
+IMAGE = os.environ.get("GATEWAY_TEST_IMAGE", "ghcr.io/amakata/sekimore-gw:0.3.0-alpha.6")
 OVERLAY = os.environ.get("GATEWAY_TEST_OVERLAY", "1") != "0"
 LAN, WAN = os.environ.get("GATEWAY_TEST_SUBNETS", "10.231.8.0/24,10.232.8.0/24").split(",")
 LAN_P, WAN_P = LAN.rsplit(".", 1)[0], WAN.rsplit(".", 1)[0]
