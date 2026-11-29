@@ -2346,10 +2346,10 @@ relay:
     def it_keeps_going_when_the_stored_value_is_the_wrong_shape(tmp_path):
         # Better than crashing the gateway: say so, and fall back to what config.yml has.
         with patch("src.secret_store.get_secret", side_effect=store_with("not json")):
-            orch = _orch(tmp_path)
             with patch("src.orchestrator.log_error") as mock_err:
-                assert orch._upstream_proxy_credential() == ("configured", "from-config-yml", False)
-        assert mock_err.called
+                orch = _orch(tmp_path)
+            assert orch._upstream_proxy_credential() == ("configured", "from-config-yml", False)
+        assert any("credential" in str(c.args) for c in mock_err.call_args_list)
 
 
 def describe_the_proxy_credential_watcher():

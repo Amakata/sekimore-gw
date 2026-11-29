@@ -838,10 +838,7 @@ class SecurityGatewayOrchestrator:
             # holding every request rather than relaying the upstream's 407
             hold = self._store_holds_the_credential()
             if hold:
-                log_system_event(
-                    "Upstream proxy credential: the secret store is locked, so Squid answers "
-                    "503 (the store is locked; sgw unlock) instead of relaying the upstream's 407"
-                )
+                log_system_event(self._hold_message())
             self.proxy_manager = ProxyManager(
                 hold_for_store=hold,
                 cache_enabled=self.config.proxy.cache_enabled,
@@ -1024,33 +1021,15 @@ class SecurityGatewayOrchestrator:
             literal(self.config.proxy.upstream_proxy_password),
             False,
         )
-        try:
-            state, credential = read_proxy_credential(
-                self.config.proxy.upstream_proxy_username,
-                self.config.proxy.upstream_proxy_password,
-            )
-        except SecretStoreError as e:
-            # Either there is no relay at all — `config.yml` need not declare a git-relay handler,
-            # and then there is no store and never will be — or the relay has not finished
-            # starting. entrypoint.sh launches it and the Python side together, so at this point
-            # the socket may simply not be bound yet. The two are indistinguishable from here, so
-            # whether to come back and look again is decided by the config, not by this error.
-            log_system_event(f"Secret store not reachable ({e}); using the configured credential")
-            self._proxy_credential_state = "unreachable"
+        # #533: the same reading the watcher makes on every tick, so an unusable stored
+        # credential holds from the first moment rather than from the first tick
+        state, credential = self._read_proxy_credential_state(at_start=True)
+        self._proxy_credential_state = state
+        if state == "unreachable":
             return configured
         if state == "set" and credential is not None:
-            self._proxy_credential_state = "set"
             log_system_event("Upstream proxy credential read from the secret store")
             return credential[0], credential[1], True
-        if state == "unusable":
-            log_error(
-                ComponentType.PROXY,
-                "the stored upstream proxy credential is not usable; "
-                "re-run `sgw proxy-credential set`",
-            )
-            self._proxy_credential_state = "none"
-            return configured
-        self._proxy_credential_state = state
         if state == "locked":
             if any(configured[:2]):
                 # Configured both ways. The store is the one that will win once it opens, so say
@@ -1232,6 +1211,19 @@ class SecurityGatewayOrchestrator:
             return True
         return self._proxy_credential_state == "unreachable" and self.config.has_git_relay()
 
+    def _hold_message(self) -> str:
+        """What the log says when Squid goes into the hold, by why it does."""
+        if self._proxy_credential_unusable_logged:
+            why = "the stored one cannot be used (see the error above)"
+        elif self._proxy_credential_state == "unreachable":
+            why = "the secret store is not reachable yet"
+        else:
+            why = "the secret store is locked"
+        return (
+            f"Upstream proxy credential: {why}, so Squid answers 503 "
+            "(the store is locked; sgw unlock) instead of relaying the upstream's 407"
+        )
+
     def _follow_store_hold(self, *, reload: bool) -> None:
         """Put Squid into the hold, or take it out, when the store's state says so (#275)."""
         pm = self.proxy_manager
@@ -1249,29 +1241,34 @@ class SecurityGatewayOrchestrator:
             pm.hold_for_store = not want
             return
         if want:
-            log_system_event(
-                "Upstream proxy credential: the secret store is locked, so Squid answers 503 "
-                "(the store is locked; sgw unlock) instead of relaying the upstream's 407"
-            )
+            log_system_event(self._hold_message())
         else:
             log_system_event("Upstream proxy credential: the hold is lifted; Squid forwards again")
 
     def _read_proxy_credential_state(
-        self,
+        self, *, at_start: bool = False
     ) -> tuple[str, tuple[str, str] | None]:
         """The store's state now: `unreachable` / `locked` / `none` / `set`, and the credential.
 
         Four states rather than a bool because the operator's next step differs for each
-        (#194): unlock, `gw:proxy-credential set`, or nothing at all.
+        (#194): unlock, `gw:proxy-credential set`, or nothing at all. Start-up and the watcher
+        both read through here (#533).
         """
         try:
             state, credential = read_proxy_credential(
                 self.config.proxy.upstream_proxy_username,
                 self.config.proxy.upstream_proxy_password,
             )
-        except SecretStoreError:
-            # The relay may not have finished starting, or may have been restarted under us.
-            # Either way the answer next tick may differ, so this is not worth a log line.
+        except SecretStoreError as e:
+            # Either there is no relay at all — `config.yml` need not declare a git-relay handler,
+            # and then there is no store and never will be — or the relay has not finished
+            # starting (entrypoint.sh launches it and the Python side together), or it was
+            # restarted under us. Whether to look again is decided by the config, not by this
+            # error. Said once at start; on a tick it is not worth a log line.
+            if at_start:
+                log_system_event(
+                    f"Secret store not reachable ({e}); using the configured credential"
+                )
             return "unreachable", None
         if state == "unusable":
             # Its own flag rather than a state: the state it reports is `none`, so tracking it
