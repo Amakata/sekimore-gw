@@ -17,7 +17,7 @@ from watchdog.observers import Observer
 
 from . import constants
 from .config import Config, load_config
-from .dns_server import DNSServer
+from .dns_server import NOT_IN_ALLOWLIST, DNSServer
 from .domains import domain_matches
 from .firewall import FirewallManager
 from .firewall_monitor import FirewallMonitor
@@ -979,6 +979,25 @@ class SecurityGatewayOrchestrator:
         """
         return domain_matches(domain, self.config.allow_domains)
 
+    def _admission_refused(
+        self, domain: str, addresses: list[str] | None = None
+    ) -> tuple[str, bool] | None:
+        """Why `domain`'s addresses may not enter the allow ipset now, or None if they may.
+
+        Returns (reason, in force): `in force` is True when "no entry" is the configuration
+        working — a blocked, ignored or relayed name, a `deny` handler, `direct_egress: deny`, an
+        address in a denied range — and False when the rule cannot be applied (the name is not
+        on the allow list).
+
+        #548: the DNS server's own question, so seeding admits exactly what a query would. It
+        used to ask two questions of its own (relayed, direct egress denied) and admitted a name
+        DNS blocks, ignores or denies.
+        """
+        reason = self.dns_server._not_admitted_because(domain, addresses)
+        if reason is None:
+            return None
+        return (f"Domain rule refused: {reason}", reason != NOT_IN_ALLOWLIST)
+
     async def apply_domain_rule(self, domain: str, action: str = "allow") -> bool:
         """Apply a single domain rule across all three layers.
 
@@ -995,21 +1014,10 @@ class SecurityGatewayOrchestrator:
             log_system_event("Domain blocked", domain=domain)
             return True
 
-        # A domain the relay answers for keeps its real address out of the allow ipset,
-        # whichever path got here. Reachable by address, it would bypass the relay entirely.
-        if domain.lower().rstrip(".") in {
-            d.lower().rstrip(".") for d in self.config.relay_domains()
-        }:
-            log_system_event("Domain rule refused: the relay answers for it", domain=domain)
-            return True
-
-        # #212: `proxy.direct_egress: deny` keeps every allow_domains address out of the ipset,
-        # so dev's only route out is Squid and its upstream. DNS still answers, so the name
-        # resolves and a client that honours HTTP_PROXY works unchanged. Nothing to resolve or
-        # program here, and success is the honest answer: the rule is in force, as "no entry".
-        if self.config.proxy.direct_egress_denied():
-            log_system_event("Domain rule skipped: direct egress denied", domain=domain)
-            return True
+        refused = self._admission_refused(domain)
+        if refused:
+            log_system_event(refused[0], domain=domain)
+            return refused[1]
 
         # Allowed domain
         # 1. Resolve the domain over DNS
@@ -1023,6 +1031,14 @@ class SecurityGatewayOrchestrator:
             return False
 
         ips, ttl = result
+
+        # The lookup awaited, so ask again. Nothing awaits from here to setup_domain, so this
+        # check and the ipset write see the same lists. The addresses too: an answer in a range
+        # denied meanwhile is refused, as on the query path (#530).
+        refused = self._admission_refused(domain, ips)
+        if refused:
+            log_system_event(refused[0], domain=domain)
+            return refused[1]
 
         # 2. Keep only IPv4 addresses (the ipset uses family inet, IPv4 only)
         ipv4_ips = []
@@ -1563,7 +1579,8 @@ class SecurityGatewayOrchestrator:
             # A domain the relay answers for must not have its real address in the allow
             # ipset. DNS hands out the gateway's address for these and deliberately skips
             # setup_domain; seeding the upstream's address here would undo that, and the
-            # agent could reach it by address and miss the relay altogether.
+            # agent could reach it by address and miss the relay altogether. Skipping it here
+            # only saves its lookup: apply_domain_rule asks the DNS server's question (#548).
             if domain.lower().rstrip(".") in relayed:
                 log_system_event(
                     "Domain rule skipped: the relay answers for it",
