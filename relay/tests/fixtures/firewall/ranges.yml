@@ -1,5 +1,7 @@
 # The firewall's comparison: allow_ips / block_ips entries the range expansion treats specially.
-# Every one of them is accepted by the config's own check (both ends are addresses).
+# Every one of them but 10.0.0.0-10.0.255.255 is accepted by the config's own check (both ends
+# are addresses); that one covers more than 1,024 addresses and is refused since #524 (the case is
+# a known difference: cases.json's `ledger`).
 name: firewall-ranges
 allow_ips:
   - 192.0.2.250-192.0.3.2

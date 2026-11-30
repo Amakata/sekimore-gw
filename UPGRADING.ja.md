@@ -53,6 +53,7 @@
 | 0.3.0-alpha.5 | 下の 0.3.0-alpha.6。**`sgw shell` で `git`、`uv`、`pip`、`dig`、`nslookup` を手で実行していた場合、または reload が `proxy.direct_egress` と `proxy.no_proxy` を反映しない前提で運用していた場合だけ** |
 | 0.3.0-alpha.6 | 下の 0.3.0-alpha.7。**プレリリースを使う全員。アップグレード後にそこに挙げた点を確かめる。プロジェクト自前の Squid テンプレートがある場合は、`http_access allow allowed_destinations` を含んでいてはいけない** |
 | 0.3.0-alpha.7 | 下の 0.3.0-alpha.8。**プレリリースを使う全員。先に `sgw` を上げる。`SEKIMORE_CORE=python` を書いていたら消す。エージェントが pull request をマージするなら、下の「0.2.85 から」も** |
+| 0.3.0-alpha.8 | 下の 0.3.0-alpha.9。**`allow_ips` か `block_ips` に 1,024 個を超えるアドレスの範囲（`a-b`）がある場合だけ** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1152,3 +1153,16 @@ gateway のイメージは Debian の slim の上に作るようになり、Pyth
 - テンプレートの `config.sample.yml` は、`python -m src.maint` と書いていたところを `sgw gw reload-follow` / `sgw gw reload-freeze` にした。`sgw update` で更新される。`config.yml` は変わらない。
 - **0.2.85 から**（[0.2.85](#0285-pr-merge-が-pull-request-の-base-と-head-を検査する) を参照）: この版に含まれる。`pr merge` は、base が `repos[].bases` にない、または head が `push` の外か fork にある pull request を拒否する。そのような pull request をエージェントがマージするなら、ブランチを `bases` に足すか `merge_any_head: true` を設定する。古いサイドカーはこの gateway のマージ検査に答えられず、`sgw recreate` まで `pr merge` は案内付きで拒否される。
 - **この版へ移すには、0.3.0-alpha.7 と同じく `sgw recreate` と Rebuild Container の両方が要る。**
+
+## 0.3.0-alpha.9 1,024 個を超えるアドレスの範囲は拒否される（プレリリース）
+
+**`allow_ips` か `block_ips` に、1,024 個を超えるアドレスを含む範囲（`a-b`）がある場合だけ。**
+
+gateway は範囲を1つずつのアドレスに展開する。この版までは、それより大きい範囲は 1,025 個目で打ち切られ、ログに1行出るだけで gateway は起動した。`block_ips: [10.0.0.0-10.0.255.255]` は 65,536 個のうち 1,025 個だけを遮断し、残りを通していた。この版からは、そのような設定では gateway は**起動しない**。その設定への reload も拒否される（動いている規則はそのまま残る）。ログ、`sgw config`、`sgw verify` は、その項目、含むアドレスの数、代わりに書く CIDR を示す:
+
+```
+block_ips
+  Value error, IP range too large: 10.0.0.0-10.0.255.255 covers 65536 addresses, more than the 1024 a range may expand to. Write it as a CIDR, which is not expanded: 10.0.0.0/16
+```
+
+アップグレードの前に、`config.yml` の `allow_ips` と `block_ips` にそのような範囲がないか確かめ（古い gateway の `sgw config` はこれを報告しない）、あれば CIDR（または複数の CIDR）に書き換える。CIDR は展開されず、上限もない。アップグレード後は、残っている範囲を `sgw config` が、それを覆う CIDR とともに報告する。1,024 個以下の範囲はこれまでどおり受け付ける。

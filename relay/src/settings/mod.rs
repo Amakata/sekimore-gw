@@ -362,8 +362,13 @@ fn ip_entries(v: &PyValue, loc: &[Loc], e: &mut Errors) -> Option<Vec<String>> {
     let entries = strings(v, loc, e)?;
     for entry in &entries {
         let bad = if let Some((start, end)) = entry.split_once('-') {
-            (!ip::is_address(py::strip(start)) || !ip::is_address(py::strip(end)))
-                .then(|| format!("Invalid IP range: {entry}"))
+            if !ip::is_address(py::strip(start)) || !ip::is_address(py::strip(end)) {
+                Some(format!("Invalid IP range: {entry}"))
+            } else {
+                // #524: refused here, at start and on reload, rather than cut short by the
+                // expansion (Python truncated it; a departure from the frozen records)
+                ip::oversized_range(entry)
+            }
         } else if entry.contains('/') {
             (!ip::is_network(entry)).then(|| format!("Invalid CIDR notation: {entry}"))
         } else {
@@ -1190,6 +1195,27 @@ mod tests {
         says("allow_ips: [192.168.1.1-invalid]\n", &["Invalid IP range"]);
         says("allow_ips: [192.168.1.0/999]\n", &["Invalid CIDR notation"]);
         says("allow_ips: [not.an.ip.address]\n", &["Invalid IP address"]);
+    }
+
+    /// #524: a range over 1,024 addresses is refused when the file is read, in either list, and
+    /// the refusal names the list, the entry, the count, the cap and the CIDR to write instead.
+    #[test]
+    fn a_range_over_the_cap_is_refused() {
+        assert_eq!(
+            refused("allow_domains: [a.b]\nblock_ips: [192.0.2.1, 10.0.0.0-10.0.255.255]\n")
+                .to_string(),
+            "1 validation error(s) for Config\nblock_ips\n  Value error, IP range too large: \
+             10.0.0.0-10.0.255.255 covers 65536 addresses, more than the 1024 a range may expand \
+             to. Write it as a CIDR, which is not expanded: 10.0.0.0/16"
+        );
+        assert!(refused("allow_ips: [192.0.2.0-192.0.6.0]\n")
+            .to_string()
+            .contains(
+                "allow_ips\n  Value error, IP range too large: 192.0.2.0-192.0.6.0 covers 1025"
+            ));
+        // 1,024 is within the cap, and a CIDR is never expanded
+        let s = ok("allow_ips: [192.0.2.0-192.0.5.255]\nblock_ips: [10.0.0.0/8]\n");
+        assert_eq!(s.allow_ips, ["192.0.2.0-192.0.5.255"]);
     }
 
     /// A file that does not exist reads as the defaults; one that cannot be read is refused.

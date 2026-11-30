@@ -53,6 +53,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.5 | [0.3.0-alpha.6](#030-alpha6-the-gateway-image-is-smaller-and-a-reload-applies-more-prerelease), **only if you ran `git`, `uv`, `pip`, `dig` or `nslookup` by hand in `sgw shell`, or relied on a reload not applying `proxy.direct_egress` or `proxy.no_proxy`** |
 | 0.3.0-alpha.6 | [0.3.0-alpha.7](#030-alpha7-the-rust-core-is-the-default-prerelease), **everyone on the prerelease: check the points listed there after the upgrade; and if you have your own Squid template, it must not contain `http_access allow allowed_destinations`** |
 | 0.3.0-alpha.7 | [0.3.0-alpha.8](#030-alpha8-the-gateway-has-no-python-prerelease), **everyone on the prerelease: update `sgw` first; remove `SEKIMORE_CORE=python` if you set it; and if the agent merges pull requests, see From 0.2.84 / 0.2.85 there** |
+| 0.3.0-alpha.8 | [0.3.0-alpha.9](#030-alpha9-a-range-over-1024-addresses-is-refused-prerelease), **only if `allow_ips` or `block_ips` has a range (`a-b`) of more than 1,024 addresses** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1243,3 +1244,24 @@ only one.
   merge check: `pr merge` is refused with a message until `sgw recreate`.
 - **Moving a project to this version takes both `sgw recreate` and Rebuild Container**, as for
   0.3.0-alpha.7.
+
+## 0.3.0-alpha.9 A range over 1,024 addresses is refused (prerelease)
+
+**Only if `allow_ips` or `block_ips` has a range (`a-b`) that covers more than 1,024 addresses.**
+
+The gateway expands a range into single addresses. Up to this version, a range larger than that
+was cut short after its 1,025th address, with one line in the log, and the gateway started: a
+`block_ips: [10.0.0.0-10.0.255.255]` blocked 1,025 of its 65,536 addresses and let the rest
+through. From this version the gateway **does not start** with such a configuration, and a reload
+to one is refused (the running rules stay). The log, `sgw config` and `sgw verify` name the entry,
+how many addresses it covers and the CIDR to write instead:
+
+```
+block_ips
+  Value error, IP range too large: 10.0.0.0-10.0.255.255 covers 65536 addresses, more than the 1024 a range may expand to. Write it as a CIDR, which is not expanded: 10.0.0.0/16
+```
+
+Before you upgrade, look through `allow_ips` and `block_ips` in `config.yml` for such a range
+(an older gateway's `sgw config` does not report it), and replace it with a CIDR, or several; a
+CIDR is not expanded and has no cap. After the upgrade, `sgw config` reports any that is left, with
+the CIDRs that cover it. A range of 1,024 addresses or fewer is accepted as before.

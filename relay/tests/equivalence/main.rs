@@ -64,6 +64,74 @@ fn the_firewall_keeps_its_properties() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// #524 departs from the `firewall/ranges` record, and only in its range over 1,024 addresses:
+/// the Rust reader refuses the config, and without that entry the case is the record with that
+/// entry's adds and members taken out (Python cut it short after its 1,025th address).
+#[test]
+fn the_ranges_case_departs_only_in_its_oversized_range() {
+    const OVERSIZED: &str = "10.0.0.0-10.0.255.255";
+    let in_it = |s: &str| s.contains(" 10.0.");
+    let cmp = firewall::FirewallCmp;
+    let case = firewall::cases()
+        .into_iter()
+        .find(|c| c.id == "firewall/ranges")
+        .unwrap();
+    assert!(case.ledger.as_deref().unwrap().starts_with("#524"));
+    let request = cmp.request(&case);
+
+    // the whole case: refused, naming the entry
+    let refused = cmp.rust(&case, &request);
+    let why = refused["refused"].as_str().unwrap();
+    assert!(
+        why.contains(&format!(
+            "IP range too large: {OVERSIZED} covers 65536 addresses"
+        )),
+        "{why}"
+    );
+
+    // without the entry: the record, less what Python did with it
+    let path = harness::repo_root().join(request["config"].as_str().unwrap());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line = format!("  - {OVERSIZED}\n");
+    assert_eq!(text.matches(&line).count(), 1);
+    let tmp = tempfile::tempdir().unwrap();
+    let without = tmp.path().join("ranges.yml");
+    std::fs::write(&without, text.replace(&line, "")).unwrap();
+    let mut narrowed = request.clone();
+    narrowed["config"] = json!(without.to_str().unwrap());
+    let rust = cmp.rust(&case, &narrowed);
+
+    let mut expected = recorded("firewall")["firewall/ranges"].clone();
+    let mut dropped = 0;
+    for step in expected["steps"].as_array_mut().unwrap() {
+        let commands = step["commands"].as_array_mut().unwrap();
+        let before = commands.len();
+        commands.retain(|c| {
+            let line: Vec<&str> = c
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap())
+                .collect();
+            !in_it(&line.join(" "))
+        });
+        dropped += before - commands.len();
+    }
+    assert_eq!(dropped, 1025, "Python's adds for the range");
+    // a set is one line, its members separated by spaces
+    for line in expected["state"].as_array_mut().unwrap() {
+        let members: Vec<&str> = line
+            .as_str()
+            .unwrap()
+            .split(' ')
+            .filter(|m| !m.starts_with("10.0."))
+            .collect();
+        *line = json!(members.join(" "));
+    }
+    let differences = diff(&rust, &expected);
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
 #[test]
 fn the_firewalls_fake_answers_as_the_real_tools_do() {
     firewall::fake_self_check();

@@ -109,7 +109,7 @@ fn sgw_agent(env_file: &Path, args: &[&str]) -> Command {
 /// A configuration whose `config` listing is far longer than a pipe holds: one line per repo.
 fn relay_config(dir: &Path, repos: usize) -> std::path::PathBuf {
     let mut text = format!(
-        "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {}\n  project:\n    name: x\n    repos:\n",
+        "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {}\n  project:\n    name: x\n    repos:\n",
         dir.join("state").display()
     );
     for i in 0..repos {

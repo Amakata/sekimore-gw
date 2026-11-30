@@ -337,6 +337,7 @@
   },
   {
    "name": "ranges",
+   "ledger": "#524: the range over 1,024 addresses (10.0.0.0-10.0.255.255) is refused when the config is read; Python cut it short after 1,025 addresses. the_ranges_case_departs_only_in_its_oversized_range holds the rest of the case to the record",
    "config": "relay/tests/fixtures/firewall/ranges.yml",
    "steps": [
     {

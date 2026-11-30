@@ -345,7 +345,7 @@ mod start_and_shutdown {
     use async_trait::async_trait;
 
     use crate::gateway::core::ports::{DnsPort, FirewallPort, HostPort, LiveDns, SquidPort};
-    use crate::gateway::core::{Assemble, Core, Surroundings, Timing};
+    use crate::gateway::core::{Assemble, Core, Fatal, Surroundings, Timing};
     use crate::gateway::dns::{
         self, AdmissionCheck, Admit, DnsServer, DnsSetup, Family, ManualClock, Resolve,
     };
@@ -471,15 +471,26 @@ mod start_and_shutdown {
         port: u16,
         journal: Journal,
     ) -> Arc<Core> {
-        let config = tmp.path().join("config.yml");
-        std::fs::write(
-            &config,
-            format!(
-                "allow_domains: [example.com]\nnetwork:\n  lan_subnets: ['127.0.0.0/8']\n  host_enforcement: false\ndatabase_path: {}\n",
-                tmp.path().join("gw.db").display()
-            ),
+        Arc::new(build(tmp, netfilter, port, journal, &config_text(tmp, "")).unwrap())
+    }
+
+    /// The config the tests start from, with `more` appended.
+    fn config_text(tmp: &tempfile::TempDir, more: &str) -> String {
+        format!(
+            "allow_domains: [example.com]\nnetwork:\n  lan_subnets: ['127.0.0.0/8']\n  host_enforcement: false\ndatabase_path: {}\n{more}",
+            tmp.path().join("gw.db").display()
         )
-        .unwrap();
+    }
+
+    fn build(
+        tmp: &tempfile::TempDir,
+        netfilter: Recording,
+        port: u16,
+        journal: Journal,
+        text: &str,
+    ) -> Result<Core, Fatal> {
+        let config = tmp.path().join("config.yml");
+        std::fs::write(&config, text).unwrap();
         let system = Recording::new(|_| {
             Ok(printed(
                 "1: lo: <LOOPBACK>\n    inet 127.0.0.1/8 scope global lo\n2: eth1: <UP>\n    inet 198.51.100.2/24 scope global eth1\n",
@@ -497,17 +508,83 @@ mod start_and_shutdown {
             port,
             tmp: tmp.path().to_path_buf(),
         };
-        Arc::new(
-            Core::build(
-                config,
-                surroundings,
-                Box::new(system),
-                Box::new(parts),
-                Timing::default(),
-                journal,
+        Core::build(
+            config,
+            surroundings,
+            Box::new(system),
+            Box::new(parts),
+            Timing::default(),
+            journal,
+        )
+    }
+
+    const OVERSIZED: &str = "block_ips: [198.51.100.7, 10.0.0.0-10.0.255.255]\n";
+    const REFUSAL: &str =
+        "block_ips\n  Value error, IP range too large: 10.0.0.0-10.0.255.255 covers \
+                           65536 addresses, more than the 1024 a range may expand to. Write it as \
+                           a CIDR, which is not expanded: 10.0.0.0/16";
+
+    /// #524: a range over 1,024 addresses ends the start when the config is read, before any
+    /// command — nothing is loosened, and start-gateway.sh holds the default deny after the exit
+    /// (`gateway_start.rs`). The refusal names the entry, its count, the cap and the CIDR.
+    #[test]
+    fn a_range_over_the_cap_ends_the_start_before_any_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let netfilter = Recording::new(|_| Ok(Output::default()));
+        let text = config_text(&tmp, OVERSIZED);
+        let port = free_port();
+        let refused = build(&tmp, netfilter.clone(), port, Journal::default(), &text)
+            .err()
+            .unwrap();
+        assert!(refused.0.contains(REFUSAL), "{}", refused.0);
+        assert!(netfilter.lines().is_empty(), "{:?}", netfilter.lines());
+        assert!(UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+    }
+
+    /// #524: a reload to a config with a range over 1,024 addresses is refused before anything
+    /// changes: no command, the static sets (the block set above all) keep what they held, and the
+    /// running settings stay; the refusal is logged with the entry, its count, the cap and the CIDR.
+    #[test]
+    fn a_reload_with_a_range_over_the_cap_keeps_the_running_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let netfilter = Recording::new(|_| Ok(Output::default()));
+        let journal = Journal::recording();
+        let first = config_text(&tmp, "block_ips: [198.51.100.7]\n");
+        let core = Arc::new(
+            build(
+                &tmp,
+                netfilter.clone(),
+                free_port(),
+                journal.clone(),
+                &first,
             )
             .unwrap(),
-        )
+        );
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(core.initialize()).unwrap());
+        let issued = netfilter.lines();
+        assert!(issued.contains(&"ipset add block_static_ips 198.51.100.7".to_string()));
+        let before = core.settings();
+
+        let next =
+            config_text(&tmp, OVERSIZED).replace("[example.com]", "[example.com, example.org]");
+        std::fs::write(tmp.path().join("config.yml"), next).unwrap();
+        journal.take();
+        assert!(!rt.block_on(core.reload_config()));
+        assert_eq!(netfilter.lines(), issued, "the reload issued a command");
+        assert_eq!(core.settings(), before);
+        let lines: Vec<String> = journal.take().into_iter().map(|e| e.message).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("Failed to reload configuration: ") && l.contains(REFUSAL)),
+            "{lines:#?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("reloaded")), "{lines:#?}");
     }
 
     /// S1: port 53 (here a loopback port) answers only once the default deny is in place. Every
