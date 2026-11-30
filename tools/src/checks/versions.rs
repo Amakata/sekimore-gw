@@ -41,8 +41,11 @@ static BASE_ARG: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?m)^ARG SEKIMORE_GW_IMAGE=ghcr\.io/amakata/sekimore-gw:(\S+)$"));
 static GW_IMAGE: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"ghcr\.io/amakata/sekimore-gw:{VERSION}")));
-static BASE_IMAGE: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r"ghcr\.io/amakata/sgw-devcontainer-base:{VERSION}")));
+static BASE_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"ghcr\.io/amakata/sgw-devcontainer-base:{VERSION}"
+    ))
+});
 static MARKER: LazyLock<Regex> =
     LazyLock::new(|| re(&format!(r"^<!-- reviewed-up-to: {VERSION} -->")));
 static HEADING: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"(?m)^## {VERSION}")));
@@ -96,12 +99,18 @@ pub fn template_problems(
     let want = vec![version.to_string()];
     let mut out = Vec::new();
     for (name, found) in [
-        ("the template's compose pins gateway", all(&GW_IMAGE, compose)),
+        (
+            "the template's compose pins gateway",
+            all(&GW_IMAGE, compose),
+        ),
         (
             "the template's relay overlay pins the sidecar's gateway image",
             all(&GW_IMAGE, overlay),
         ),
-        ("the template's Dockerfile pins base", all(&BASE_IMAGE, dockerfile)),
+        (
+            "the template's Dockerfile pins base",
+            all(&BASE_IMAGE, dockerfile),
+        ),
     ] {
         if found != want {
             out.push(format!("{name} {found:?}, not {version}"));

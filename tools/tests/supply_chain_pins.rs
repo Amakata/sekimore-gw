@@ -391,7 +391,10 @@ fn tree() -> tempfile::TempDir {
         &format!("    - uses: a/b@{SHA} # v1\n"),
     );
     w("Dockerfile", &format!("FROM x/y:1@{DIGEST}\n"));
-    w("docker-compose.yml", &format!("    image: x/y:1@{DIGEST}\n"));
+    w(
+        "docker-compose.yml",
+        &format!("    image: x/y:1@{DIGEST}\n"),
+    );
     w("relay/Cargo.toml", "[package]\n");
     w("relay/Cargo.lock", "");
     t
@@ -402,7 +405,10 @@ fn it_reads_the_pinned_ecosystems_off_the_tree() {
     let t = tree();
     // a compose file that pins an image needs its updater
     let found: Vec<&str> = ecosystems_with_pins(t.path()).into_keys().collect();
-    assert_eq!(found, ["cargo", "docker", "docker-compose", "github-actions"]);
+    assert_eq!(
+        found,
+        ["cargo", "docker", "docker-compose", "github-actions"]
+    );
     std::fs::write(t.path().join("docker-compose.yml"), "services: {}\n").unwrap();
     let found: Vec<&str> = ecosystems_with_pins(t.path()).into_keys().collect();
     assert_eq!(found, PINNED_ECOSYSTEMS);
@@ -441,7 +447,10 @@ updates:
     assert!(problems[0].is_empty(), "{:?}", problems[0]);
     assert_eq!(problems[1].len(), 1, "/moved does not exist");
     assert_eq!(problems[2].len(), 1, "/relay has no Dockerfile");
-    assert!(problems[3].is_empty(), "docker-compose reads docker-compose.yml at /");
+    assert!(
+        problems[3].is_empty(),
+        "docker-compose reads docker-compose.yml at /"
+    );
     assert!(
         problems[4][0].contains("ECOSYSTEM_MANIFESTS"),
         "npm is unknown"

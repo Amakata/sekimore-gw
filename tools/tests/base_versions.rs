@@ -70,7 +70,8 @@ fn there_is_no_other_version_source() {
 
 #[test]
 fn it_reads_the_package_version_and_nothing_else() {
-    let toml = "[package]\nname = \"x\"\nversion = \"0.3.0-alpha.8\"\n\n[dependencies]\nversion = \"9\"\n";
+    let toml =
+        "[package]\nname = \"x\"\nversion = \"0.3.0-alpha.8\"\n\n[dependencies]\nversion = \"9\"\n";
     assert_eq!(crate_version(toml).unwrap(), "0.3.0-alpha.8");
     // a dependency's version is not the crate's
     assert!(crate_version("[dependencies]\nversion = \"1.0\"\n").is_err());
@@ -117,7 +118,9 @@ fn a_readme_quoting_another_version_or_none_fails() {
     let ok = "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.0-alpha.8\nghcr.io/amakata/sekimore-gw:0.3.0-alpha.8\n";
     assert_eq!(readme_problem("R", ok, V), None);
     let mixed = format!("{ok}ghcr.io/amakata/sekimore-gw:0.3.0-alpha.7\n");
-    assert!(readme_problem("R", &mixed, V).unwrap().contains("0.3.0-alpha.7"));
+    assert!(readme_problem("R", &mixed, V)
+        .unwrap()
+        .contains("0.3.0-alpha.7"));
     assert!(readme_problem("R", "nothing\n", V)
         .unwrap()
         .contains("no longer quotes"));
@@ -134,9 +137,11 @@ fn an_upgrading_marker_not_at_this_version_fails() {
             .unwrap()
             .contains("reviewed up to 0.3.0-alpha.7")
     );
-    assert!(upgrading_problem("U", "# x\n<!-- reviewed-up-to: 0.3.0-alpha.8 -->\n", V)
-        .unwrap()
-        .contains("no reviewed-up-to marker"));
+    assert!(
+        upgrading_problem("U", "# x\n<!-- reviewed-up-to: 0.3.0-alpha.8 -->\n", V)
+            .unwrap()
+            .contains("no reviewed-up-to marker")
+    );
 }
 
 #[test]
