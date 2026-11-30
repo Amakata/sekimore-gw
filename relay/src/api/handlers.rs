@@ -188,13 +188,8 @@ fn project_scope<'a>(
 
 /// Projects v2 is org-scoped, so the repo may be omitted. The policy anchor is then the project's first repository.
 fn project_anchor<'a>(ctx: &'a ApiContext, req: &'a ApiRequest) -> Result<&'a str, ApiError> {
-    if !req.repo.is_empty() {
-        return Ok(&req.repo);
-    }
     ctx.project
-        .repos
-        .first()
-        .map(|r| r.full_name.as_str())
+        .anchor_name(&req.repo)
         .ok_or_else(|| ApiError::forbidden("project has no repositories"))
 }
 
@@ -335,7 +330,7 @@ pub async fn dispatch(
     rec: &TokenRecord,
 ) -> Result<ApiResponse, ApiError> {
     match path {
-        "/whoami" => whoami(ctx, rec).await,
+        "/whoami" => whoami(ctx, req, rec).await,
         "/relays" => relays(ctx).await,
         "/signing/owner" => signing_owner(ctx, req).await,
         "/pr/create" => pr_create(ctx, req).await,
@@ -492,7 +487,11 @@ async fn sidecar_command(
 
 // ---- Permission checks ----
 
-async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiError> {
+async fn whoami(
+    ctx: &ApiContext,
+    req: &ApiRequest,
+    rec: &TokenRecord,
+) -> Result<ApiResponse, ApiError> {
     let perms = ctx.project.granted();
     let header_signing = strictest_signing(&ctx.project);
     // #143: a repository's own allow / deny change what the relay decides for it, so its line
@@ -619,11 +618,21 @@ async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiE
     // #277: a board with a delta of its own says how its project:* keys differ from the
     // project-wide ones, the way a repo line does. Without it an agent reads the permissions
     // line, tries the board that is allowed less, and learns the answer from a refusal.
-    let boards = match (
-        ctx.project_boards.declared_labels(),
-        ctx.project.repos.first(),
-    ) {
-        (labels, Some(anchor)) if !labels.is_empty() => {
+    // #588: against the repository a Projects call from here is decided on — this request's
+    // `--repo` / `SEKIMORE_REPO`, else the project's first — found as `authorize` finds it, and
+    // put to both gates, so a read-only one shows none of the writes. Named, since `--repo`
+    // changes the answer.
+    let labels = ctx.project_boards.declared_labels();
+    let anchor = ctx
+        .project
+        .anchor_name(&req.repo)
+        .map(|name| (name, ctx.project.find_repo(name).ok()));
+    let boards = match (labels, anchor) {
+        (labels, Some((name, None))) if !labels.is_empty() => format!(
+            "\nboards (--board <number>): a call is decided on {name}, which is not a repo of the project, so it is refused (--repo / SEKIMORE_REPO names the repo)\n  {}",
+            labels.join("\n  ")
+        ),
+        (labels, Some((_, Some(anchor)))) if !labels.is_empty() => {
             let upstreams = ctx.project_boards.declared_upstreams();
             let comments = ctx.project_boards.declared_comments();
             let lines: Vec<String> = labels
@@ -631,7 +640,7 @@ async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiE
                 .zip(upstreams.iter())
                 .zip(comments.iter())
                 .map(|((label, upstream), comment)| {
-                    let effective = ctx.project.effective_board_keys(anchor, label);
+                    let effective = ctx.project.allowed_board_keys(anchor, label);
                     let mut delta: Vec<String> = effective
                         .iter()
                         .filter(|k| !perms.contains(k))
@@ -661,7 +670,14 @@ async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiE
                 })
                 .collect();
             format!(
-                "\nboards (--board <number>; a line's +/- adds or removes):\n  {}",
+                "\nboards (--board <number>; a call is decided on {} ({}), {}; a line's +/- adds or removes):\n  {}",
+                anchor.full_name,
+                anchor.mode.as_str(),
+                if req.repo.is_empty() {
+                    "the first repo, as a call without --repo is"
+                } else {
+                    "the repo --repo / SEKIMORE_REPO names; another --repo can change these lines"
+                },
                 lines.join("\n  ")
             )
         }

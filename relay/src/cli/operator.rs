@@ -1230,14 +1230,28 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             println!("{}", tf("op.check.repo_permissions", &[("perms", &perms)]));
         }
     }
-    // #277: the boards, each with the project:* keys effective on it (against the first repo,
-    // the anchor a Projects call without --repo takes)
+    // #277: the boards, each with the project:* keys effective on it. #588: against the
+    // repository a Projects call without --repo is decided on, found as `authorize` finds it and
+    // put to both gates, so a read-only one shows none of the writes; named, since --repo changes it
     if !r.relay.project.boards.is_empty() {
-        println!("\n{}", t("op.check.boards"));
+        let anchor = r
+            .project
+            .anchor_name("")
+            .and_then(|name| r.project.find_repo(name).ok());
+        match anchor {
+            Some(a) => println!(
+                "\n{}",
+                tf(
+                    "op.check.boards",
+                    &[("repo", &a.full_name), ("mode", a.mode.as_str())]
+                )
+            ),
+            None => println!("\n{}", t("op.check.boards_no_anchor")),
+        }
         for b in &r.relay.project.boards {
             let label = b.label();
-            let keys = match r.project.repos.first() {
-                Some(anchor) => r.project.effective_board_keys(anchor, &label),
+            let keys = match anchor {
+                Some(a) => r.project.allowed_board_keys(a, &label),
                 None => Vec::new(),
             };
             let perms = if keys.is_empty() {

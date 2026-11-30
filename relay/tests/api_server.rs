@@ -4338,6 +4338,111 @@ async fn whoami_lists_each_board_with_its_delta() {
     );
 }
 
+/// #588: the board lines are what a Projects call is allowed, decided on the repository it
+/// resolves to — the first when it names none, here a read-only one — and say which that is.
+/// Each key shown is exactly what `authorize` and `authorize_board` allow there.
+#[tokio::test]
+async fn whoami_board_lines_follow_the_repository_a_call_is_decided_on() {
+    let p = Project::new("ro-first")
+        .with_repo("VendorOrg/reference-impl", Mode::ReadOnly, &[])
+        .with_repo("LibOrg/awesome-lib", Mode::ReadWrite, &["main"])
+        .grant("project:read")
+        .grant("project:add_item")
+        .with_board("users/tester/projects/3", &["project:update_item"], &[]);
+    let expected = p.clone();
+    let declared = |n: u32| sekimore_relay::config::BoardRef {
+        org: None,
+        user: Some("tester".into()),
+        number: n,
+        permissions: None,
+        upstream: None,
+        comment: None,
+    };
+    let f = start_api_full(
+        p,
+        BootstrapMode::Auto,
+        true,
+        vec![board(2, "PVT_two"), board(3, "PVT_three")],
+        Some(vec![declared(2), declared(3)]),
+    )
+    .await;
+    let project: Vec<String> = ["project:add_item", "project:read"]
+        .map(String::from)
+        .to_vec();
+    for (named, anchor, header) in [
+        (
+            "",
+            "VendorOrg/reference-impl",
+            "boards (--board <number>; a call is decided on VendorOrg/reference-impl (read-only), the first repo, as a call without --repo is; a line's +/- adds or removes):",
+        ),
+        (
+            "LibOrg/awesome-lib",
+            "LibOrg/awesome-lib",
+            "boards (--board <number>; a call is decided on LibOrg/awesome-lib (read-write), the repo --repo / SEKIMORE_REPO names; another --repo can change these lines; a line's +/- adds or removes):",
+        ),
+    ] {
+        let (code, resp) = post(f.addr, "/whoami", Some(&f.token), &req(named)).await;
+        assert_eq!(code, 200);
+        let msg = resp.message.unwrap_or_default();
+        assert!(msg.lines().any(|l| l == header), "{header}\n{msg}");
+        for label in ["users/tester/projects/2", "users/tester/projects/3"] {
+            let line = msg
+                .lines()
+                .map(str::trim)
+                .find(|l| l.split(' ').next() == Some(label))
+                .unwrap_or_else(|| panic!("{label} not in {msg}"));
+            let mut shown = project.clone();
+            for word in line.split(' ').skip(1) {
+                if let Some(k) = word.strip_prefix('+') {
+                    shown.push(k.to_string());
+                } else if let Some(k) = word.strip_prefix('-') {
+                    shown.retain(|s| s != k);
+                }
+            }
+            shown.sort();
+            let allowed: Vec<String> = sekimore_relay::policy::all_permission_keys()
+                .into_iter()
+                .filter(|k| k.starts_with("project:"))
+                .filter(|k| {
+                    let (res, act) = sekimore_relay::policy::parse_permission(k).unwrap();
+                    expected
+                        .authorize(anchor, res, act)
+                        .is_ok_and(|a| expected.authorize_board(&a, label).is_ok())
+                })
+                .collect();
+            assert_eq!(shown, allowed, "{named:?} {line}\n{msg}");
+        }
+    }
+    let (code, resp) = post(f.addr, "/whoami", Some(&f.token), &req("")).await;
+    assert_eq!(code, 200);
+    let msg = resp.message.unwrap_or_default();
+    assert!(
+        msg.lines()
+            .any(|l| l.trim() == "users/tester/projects/2 -project:add_item"),
+        "{msg}"
+    );
+    // and the decision agrees: an add without --repo is refused on the read-only first repo
+    let add = ApiRequest {
+        board: Some(2),
+        content_id: "I_1".into(),
+        ..req("")
+    };
+    let (code, resp) = post(f.addr, "/project/add-item", Some(&f.token), &add).await;
+    assert_eq!(code, 403);
+    assert!(
+        resp.error.unwrap_or_default().contains("read-only"),
+        "refused for the anchor's mode"
+    );
+    // a name outside the project: said, and no keys claimed
+    let (code, resp) = post(f.addr, "/whoami", Some(&f.token), &req("Else/where")).await;
+    assert_eq!(code, 200);
+    let msg = resp.message.unwrap_or_default();
+    assert!(
+        msg.contains("boards (--board <number>): a call is decided on Else/where, which is not a repo of the project, so it is refused"),
+        "{msg}"
+    );
+}
+
 // ---- #291: a board on another upstream ----
 
 /// A board declared with `upstream: ghe.example.com` is resolved there and asked there, whatever
