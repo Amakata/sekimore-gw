@@ -2,14 +2,19 @@
 //! through and what it refused. The port of `src/proxy_monitor.py`.
 //!
 //! Python opened the file once, went to its end, and read on from there every half second, the way
-//! `tail -f` does without `-F`: a rotated file is not followed (the open file keeps being read), and
-//! a read that fails ends the follower for good. A status code too long for Python's `int()` still
-//! stops it.
+//! `tail -f` does without `-F`; a read that fails ends the follower for good.
 //!
-//! A byte that is not UTF-8, or a character cut in half by the writer when the reader reaches the
-//! end, stopped Python's follower too (`UnicodeDecodeError`), and with it every proxy request's way
-//! to the log database until the gateway restarted. Here the line holding it is skipped and
-//! counted, and the follower goes on (difference ledger).
+//! Where this departs from Python (difference ledger, #510), it is so that nothing in a line, and
+//! no rotation, switches off what the operator sees:
+//!
+//! - A byte that is not UTF-8, or a character cut in half by the writer when the reader reaches the
+//!   end, stopped Python's follower (`UnicodeDecodeError`). Here the line holding it is skipped and
+//!   counted, and the follower goes on.
+//! - A status code too long for Python's `int()` stopped it too. Here that line is skipped.
+//! - A rotated file was not followed: Python kept reading the old one. Here the file is followed
+//!   by name, the way `tail -F` follows it (and the firewall follower follows ulogd's log): once
+//!   the old file is read to its end and the path names another file, that one is read from its
+//!   start; a file truncated under the reader is read again from its start.
 //!
 //! One difference comes from the move to a process of its own. Python started the follower after
 //! Squid, so the file was there; a file missing at that point ended the follower at once. This
@@ -18,6 +23,7 @@
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -121,10 +127,9 @@ pub fn parse(line: &str) -> Option<Entry> {
 pub enum Outcome {
     Skipped,
     Recorded,
-    /// The INSERT failed; logged, and the follower goes on
+    /// The INSERT failed, or the status code was too long to read; logged, and the follower goes
+    /// on
     Failed,
-    /// `int()` raised outside any handler: Python's follower ended here
-    Stop,
 }
 
 /// One line as `readline()` gave it.
@@ -132,9 +137,10 @@ pub fn handle(conn: &mut Connection, line: &str) -> Outcome {
     let Some(e) = parse(strip(line)) else {
         return Outcome::Skipped;
     };
+    // Python's `int()` raised here, outside any handler, and its follower ended (ledger, #510)
     if e.status_code.len() > pytext::INT_MAX_STR_DIGITS {
-        log::error!("Error following Squid log: Exceeds the limit (4300 digits) for integer string conversion");
-        return Outcome::Stop;
+        log::error!("Failed to record proxy access: the status code has more than 4300 digits");
+        return Outcome::Failed;
     }
     let Ok(status_code) = e.status_code.parse::<i64>() else {
         log::error!(
@@ -169,8 +175,7 @@ pub fn handle(conn: &mut Connection, line: &str) -> Outcome {
     }
 }
 
-/// Waits for `path` to exist, then follows it from its end until `stop` or a read that Python
-/// could not get past.
+/// Waits for `path` to exist, then follows it from its end until `stop` or a read that fails.
 pub fn follow(conn: &mut Connection, path: &Path, stop: &dyn Fn() -> bool) {
     log::info!("Starting proxy monitor...");
     let file = loop {
@@ -188,7 +193,7 @@ pub fn follow(conn: &mut Connection, path: &Path, stop: &dyn Fn() -> bool) {
             }
         }
     };
-    follow_open(conn, file, stop);
+    follow_open(conn, path, file, stop);
     log::info!("Proxy monitor stopped");
 }
 
@@ -200,32 +205,106 @@ fn is_power_of_ten(mut n: u64) -> bool {
     n == 1
 }
 
-/// `_follow_log` once the file is open.
-pub fn follow_open(conn: &mut Connection, mut file: File, stop: &dyn Fn() -> bool) {
+/// What the path holds now, compared with the file being read.
+enum Moved {
+    /// The same file, no shorter than what was read of it (or the path names nothing just now:
+    /// the old file is kept until a new one appears, as `tail -F` keeps it)
+    No,
+    /// The same file, shorter than what was read of it
+    Truncated,
+    /// Another file: the old one was rotated away
+    Replaced(File),
+}
+
+fn moved(path: &Path, file: &File) -> Moved {
+    let (Ok(now), Ok(open)) = (std::fs::metadata(path), file.metadata()) else {
+        return Moved::No;
+    };
+    if (now.dev(), now.ino()) != (open.dev(), open.ino()) {
+        return match File::open(path) {
+            Ok(f) => Moved::Replaced(f),
+            Err(_) => Moved::No,
+        };
+    }
+    let mut at = file;
+    match at.stream_position() {
+        Ok(pos) if open.len() < pos => Moved::Truncated,
+        _ => Moved::No,
+    }
+}
+
+/// The lines read so far, and how many were skipped as not UTF-8.
+struct Follower<'a> {
+    conn: &'a mut Connection,
+    undecodable: u64,
+}
+
+impl Follower<'_> {
+    /// One `readline()`: `Some(true)` for a line, `Some(false)` at the end of what is written,
+    /// `None` when the read failed.
+    fn step(&mut self, read: std::io::Result<Result<String, Undecodable>>) -> Option<bool> {
+        match read {
+            Ok(Ok(line)) if line.is_empty() => Some(false),
+            Ok(Ok(line)) => {
+                handle(self.conn, &line);
+                Some(true)
+            }
+            Ok(Err(Undecodable)) => {
+                self.undecodable = self.undecodable.saturating_add(1);
+                if is_power_of_ten(self.undecodable) {
+                    log::warn!(
+                        "Skipped Squid log lines that are not UTF-8 count={}",
+                        self.undecodable
+                    );
+                }
+                Some(true)
+            }
+            Err(e) => {
+                log::error!("Error following Squid log: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// `_follow_log` once the file is open, following `path` through rotation.
+pub fn follow_open(conn: &mut Connection, path: &Path, mut file: File, stop: &dyn Fn() -> bool) {
     if let Err(e) = file.seek(SeekFrom::End(0)) {
         log::error!("Error following Squid log: {e}");
         return;
     }
+    let mut f = Follower {
+        conn,
+        undecodable: 0,
+    };
     let mut reader = TextReader::new(file);
-    let mut undecodable: u64 = 0;
     while !stop() {
-        match reader.readline() {
-            Ok(Ok(line)) if line.is_empty() => std::thread::sleep(Duration::from_millis(500)),
-            Ok(Ok(line)) => {
-                if handle(conn, &line) == Outcome::Stop {
-                    return;
+        match f.step(reader.readline()) {
+            None => return,
+            Some(true) => {}
+            Some(false) => match moved(path, reader.get_ref()) {
+                Moved::No => std::thread::sleep(Duration::from_millis(500)),
+                Moved::Truncated => {
+                    log::info!("Squid log truncated; reading it from the start");
+                    let mut file = reader.into_inner();
+                    if let Err(e) = file.seek(SeekFrom::Start(0)) {
+                        log::error!("Error following Squid log: {e}");
+                        return;
+                    }
+                    reader = TextReader::new(file);
                 }
-            }
-            Ok(Err(Undecodable)) => {
-                undecodable = undecodable.saturating_add(1);
-                if is_power_of_ten(undecodable) {
-                    log::warn!("Skipped Squid log lines that are not UTF-8 count={undecodable}");
+                Moved::Replaced(new) => {
+                    // what the writer put in the old file before it let go of it
+                    while !stop() {
+                        match f.step(reader.readline()) {
+                            Some(true) => {}
+                            Some(false) | None => break,
+                        }
+                    }
+                    log::info!("Squid log rotated; following the new file");
+                    reader = TextReader::new(new);
                 }
-            }
-            Err(e) => {
-                log::error!("Error following Squid log: {e}");
-                return;
-            }
+            },
         }
     }
 }
@@ -306,9 +385,9 @@ mod tests {
     }
 
     /// test_proxy_monitor.py `it_handles_record_exception`: a failed INSERT is logged and the
-    /// follower goes on; and the status codes Python could not take
+    /// follower goes on; and the status codes Python could not take, which no longer end it
     #[test]
-    fn the_status_code_decides_between_a_row_a_failure_and_the_end() {
+    fn the_status_code_decides_between_a_row_and_a_failure() {
         let (_d, mut conn) = db();
         let line = |status: &str| format!("1.5 0 c TCP_DENIED/{status} 0 GET u\n");
         assert_eq!(handle(&mut conn, &line("403")), Outcome::Recorded);
@@ -316,7 +395,7 @@ mod tests {
             handle(&mut conn, &line("9223372036854775808")),
             Outcome::Failed
         );
-        assert_eq!(handle(&mut conn, &line(&"4".repeat(4301))), Outcome::Stop);
+        assert_eq!(handle(&mut conn, &line(&"4".repeat(4301))), Outcome::Failed);
         conn.execute_batch("DROP TABLE proxy_logs").unwrap();
         assert_eq!(handle(&mut conn, &line("403")), Outcome::Failed);
     }
@@ -336,11 +415,11 @@ mod tests {
         let log = dir.path().join("access.log");
         std::fs::write(&log, "").unwrap();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let s2 = stop.clone();
+        let (s2, l2) = (stop.clone(), log.clone());
         let file = File::open(&log).unwrap();
         let t = std::thread::spawn(move || {
             let mut conn = conn;
-            follow_open(&mut conn, file, &|| {
+            follow_open(&mut conn, &l2, file, &|| {
                 s2.load(std::sync::atomic::Ordering::SeqCst)
             });
         });
@@ -388,7 +467,7 @@ mod tests {
         let file = File::open(&l2).unwrap();
         let t = std::thread::spawn(move || {
             let mut conn = conn;
-            follow_open(&mut conn, file, &|| {
+            follow_open(&mut conn, &l2, file, &|| {
                 s2.load(std::sync::atomic::Ordering::SeqCst)
             });
         });
@@ -422,5 +501,144 @@ mod tests {
             .map(Result::unwrap)
             .collect();
         assert_eq!(ips, ["new"]);
+    }
+
+    /// A follower on `log` (which must exist), its rows read through another connection.
+    struct Running {
+        dir: tempfile::TempDir,
+        log: std::path::PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Running {
+        fn start(initial: &[u8]) -> Running {
+            let (dir, conn) = db();
+            let log = dir.path().join("access.log");
+            std::fs::write(&log, initial).unwrap();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (s2, l2) = (stop.clone(), log.clone());
+            let thread = std::thread::spawn(move || {
+                let mut conn = conn;
+                follow(&mut conn, &l2, &|| {
+                    s2.load(std::sync::atomic::Ordering::SeqCst)
+                });
+            });
+            // the seek to the end happens on the thread
+            std::thread::sleep(Duration::from_millis(300));
+            Running {
+                dir,
+                log,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        fn append(&self, bytes: &[u8]) {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&self.log)
+                .unwrap();
+            f.write_all(bytes).unwrap();
+        }
+
+        fn ips(&self) -> Vec<String> {
+            logdb::open(&self.dir.path().join("gw.db"))
+                .unwrap()
+                .prepare("SELECT client_ip FROM proxy_logs ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        /// Waits until `n` rows are there, failing if the follower ends first.
+        fn wait_for(&self, n: usize) -> Vec<String> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let ips = self.ips();
+                if ips.len() >= n {
+                    return ips;
+                }
+                let ended = self.thread.as_ref().is_none_or(|t| t.is_finished());
+                assert!(!ended, "the follower ended: {ips:?}");
+                assert!(std::time::Instant::now() < deadline, "rows: {ips:?}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+
+    /// #510: a status code too long for Python's `int()` ended the follower; the line is skipped
+    #[test]
+    fn a_status_code_python_could_not_read_does_not_end_the_follower() {
+        let r = Running::start(b"");
+        r.append(
+            format!(
+                "1.0 0 long TCP_DENIED/{} 0 GET u\n2.0 0 after TCP_DENIED/403 0 GET u\n",
+                "4".repeat(4301)
+            )
+            .as_bytes(),
+        );
+        assert_eq!(r.wait_for(1), ["after"]);
+    }
+
+    /// #510: a rotated log is followed; what was left in the old file is read first, and the new
+    /// file from its start
+    #[test]
+    fn a_rotated_log_is_followed() {
+        let r = Running::start(b"");
+        r.append(b"1.0 0 before TCP_MISS/200 0 GET u\n");
+        assert_eq!(r.wait_for(1), ["before"]);
+        // as `squid -k rotate` does it: renamed, written once more, then a new file
+        let old = r.dir.path().join("access.log.0");
+        std::fs::rename(&r.log, &old).unwrap();
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&old).unwrap();
+            f.write_all(b"2.0 0 last TCP_MISS/200 0 GET u\n").unwrap();
+        }
+        std::fs::write(&r.log, b"3.0 0 new TCP_MISS/200 0 GET u\n").unwrap();
+        assert_eq!(r.wait_for(3), ["before", "last", "new"]);
+        r.append(b"4.0 0 later TCP_DENIED/403 0 GET u\n");
+        assert_eq!(r.wait_for(4), ["before", "last", "new", "later"]);
+    }
+
+    /// A log truncated in place (logrotate's `copytruncate`) is read again from its start
+    #[test]
+    fn a_truncated_log_is_read_from_its_start() {
+        let r = Running::start(b"");
+        r.append(b"1.0 0 before-a-long-line TCP_MISS/200 0 GET http://example.com/long\n");
+        assert_eq!(r.wait_for(1), ["before-a-long-line"]);
+        std::fs::write(&r.log, b"").unwrap();
+        // the reader sees the shorter file before anything is written to it again
+        std::thread::sleep(Duration::from_millis(1200));
+        r.append(b"2.0 0 after TCP_MISS/200 0 GET u\n");
+        assert_eq!(r.wait_for(2), ["before-a-long-line", "after"]);
+    }
+
+    /// While the path names nothing (between the rename and the new file), the old file is kept
+    #[test]
+    fn a_missing_path_keeps_the_old_file() {
+        let r = Running::start(b"");
+        let old = r.dir.path().join("access.log.0");
+        std::fs::rename(&r.log, &old).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&old).unwrap();
+            f.write_all(b"1.0 0 still TCP_MISS/200 0 GET u\n").unwrap();
+        }
+        assert_eq!(r.wait_for(1), ["still"]);
     }
 }

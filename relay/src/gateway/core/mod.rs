@@ -428,7 +428,8 @@ impl Core {
         } else {
             settings.reload.clone()
         };
-        let mut window = ReloadWindow::new(
+        // the window this process opens, written for `maint reload-status` to read (#510)
+        let mut window = ReloadWindow::for_gateway(
             &mode,
             settings.reload_window_seconds(),
             &surroundings.reload_state,

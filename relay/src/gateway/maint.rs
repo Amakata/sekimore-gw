@@ -1342,4 +1342,63 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.starts_with("sekimore-relay maint: failed: "), "{err}");
     }
+
+    /// #510: `reload-status` reports the window the gateway opened at its start, not one opened
+    /// when the command ran
+    #[test]
+    fn reload_status_reports_the_gateways_window() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("config.yml");
+        std::fs::write(&cfg, "reload: 30m\n").unwrap();
+        let state = d.path().join("reload-window.json");
+        let status = || {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run(
+                &["reload-status".to_string()],
+                &cfg,
+                &state,
+                "en",
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            String::from_utf8(out).unwrap()
+        };
+        // a gateway started 40 minutes ago: its 30 minutes have run out
+        let started = crate::gateway::now() - 2400.0;
+        std::fs::write(
+            &state,
+            format!(
+                "{{\"until\": {}, \"opened_by\": \"gateway\"}}",
+                started + 1800.0
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            status(),
+            "reload: window closed (does not apply on save; reload-follow to reopen)\n"
+        );
+        // one started 20 minutes ago has 10 left
+        std::fs::write(
+            &state,
+            format!(
+                "{{\"until\": {}, \"opened_by\": \"gateway\"}}",
+                crate::gateway::now() + 600.0
+            ),
+        )
+        .unwrap();
+        assert!(
+            status().starts_with("reload: open for 9m 5"),
+            "{}",
+            status()
+        );
+        // the gateway's window is the one reported, whatever config.yml says now (`reload` takes
+        // a restart)
+        std::fs::write(&cfg, "reload: auto\n").unwrap();
+        assert!(
+            status().starts_with("reload: open for 9m 5"),
+            "{}",
+            status()
+        );
+    }
 }

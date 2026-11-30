@@ -14,6 +14,10 @@
 //!
 //! A line becomes a row when it has `[FIREWALL-BLOCK]`, an `SRC=`, a `DST=` and a `PROTO=`; the
 //! row's time is the time it was written, not the time in the line.
+//!
+//! An IPv6 address is recorded whole (#510). Python's pattern took only digits and dots, so it
+//! recorded `2001` for `2001:db8::1`, and dropped the line when the address began with a letter
+//! (difference ledger). An IPv4 address is read exactly as Python read it.
 
 use std::ffi::OsStr;
 use std::io::Read;
@@ -66,15 +70,37 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// The address after the first `NAME=` that has one. A run of hex digits, dots and colons that is
+/// an IPv6 address is taken whole; otherwise it is Python's `NAME=([\d.]+)`, so an IPv4 address,
+/// and every line Python read without an IPv6 address in it, reads as before.
+fn address(line: &str, name: &str) -> Option<String> {
+    let v6 = |c: char| c.is_ascii_hexdigit() || c == '.' || c == ':';
+    let v4 = |c: char| c.is_ascii_digit() || c == '.';
+    let mut from = 0;
+    while let Some(i) = line.get(from..).and_then(|s| s.find(name)) {
+        let start = from + i + name.len();
+        let rest = line.get(start..)?;
+        let run: String = rest.chars().take_while(|c| v6(*c)).collect();
+        if run.parse::<std::net::Ipv6Addr>().is_ok() {
+            return Some(run);
+        }
+        let run: String = rest.chars().take_while(|c| v4(*c)).collect();
+        if !run.is_empty() {
+            return Some(run);
+        }
+        from = from + i + 1;
+    }
+    None
+}
+
 /// `parse_iptables_log`. `\d` is ASCII here; Python's also takes other scripts' decimal digits
 /// (difference ledger, as for the config's integers).
 pub fn parse(line: &str) -> Option<Block> {
     if !line.contains("[FIREWALL-BLOCK]") {
         return None;
     }
-    let ip = |c: char| c.is_ascii_digit() || c == '.';
-    let src_ip = search(line, "SRC=", ip)?;
-    let dst_ip = search(line, "DST=", ip)?;
+    let src_ip = address(line, "SRC=")?;
+    let dst_ip = address(line, "DST=")?;
     let protocol = search(line, "PROTO=", is_word)?;
     let dst_port = search(line, "DPT=", |c| c.is_ascii_digit());
     Some(Block {
@@ -324,19 +350,60 @@ mod tests {
             parse("x SRC= SRC=1.2 DST=.. PROTO=_a1 DPT=x DPT=007 [FIREWALL-BLOCK]"),
             block("1.2", "..", Some("007"), "_a1")
         );
-        // an IPv6 address gives the digits before its first colon, or nothing
-        assert_eq!(
-            parse("[FIREWALL-BLOCK] SRC=2001:db8::1 DST=fe80::1 PROTO=TCP"),
-            None
-        );
-        assert_eq!(
-            parse("[FIREWALL-BLOCK] SRC=2001:db8::1 DST=2001:db8::2 PROTO=TCP"),
-            block("2001", "2001", None, "TCP")
-        );
         // MACSRC= is an SRC= too
         assert_eq!(
             parse("[FIREWALL-BLOCK] MACSRC=1.1 DST=2.2 PROTO=UDP"),
             block("1.1", "2.2", None, "UDP")
+        );
+    }
+
+    /// #510: an IPv6 address is recorded whole; Python recorded `2001` for `2001:db8::1`, and
+    /// nothing when the address began with a letter
+    #[test]
+    fn an_ipv6_address_is_recorded_whole() {
+        assert_eq!(
+            parse("[FIREWALL-BLOCK] SRC=2001:db8::1 DST=fe80::1 PROTO=TCP"),
+            block("2001:db8::1", "fe80::1", None, "TCP")
+        );
+        assert_eq!(
+            parse("[FIREWALL-BLOCK] IN=eth1 OUT=eth0 MAC=02:42:ac:14:00:03:02:42:ac:14:00:02:86:dd SRC=fd00:0000:0000:0000:0000:0000:0000:0003 DST=2606:2800:0220:0001:0248:1893:25c8:1946 LEN=80 TC=0 HOPLIMIT=63 FLOWLBL=0 PROTO=TCP SPT=40000 DPT=443"),
+            block(
+                "fd00:0000:0000:0000:0000:0000:0000:0003",
+                "2606:2800:0220:0001:0248:1893:25c8:1946",
+                Some("443"),
+                "TCP"
+            )
+        );
+        assert_eq!(
+            parse("[FIREWALL-BLOCK] SRC=::ffff:10.0.0.1 DST=::1 PROTO=UDP"),
+            block("::ffff:10.0.0.1", "::1", None, "UDP")
+        );
+        // an IPv4 address followed by letters, and a colon that is no address, read as Python
+        // read them
+        assert_eq!(
+            parse("[FIREWALL-BLOCK] SRC=:1 SRC=1.2.3.4 DST=1:2 PROTO=UDP"),
+            block("1.2.3.4", "1", None, "UDP")
+        );
+        assert_eq!(
+            parse("[FIREWALL-BLOCK] SRC=10.0.0.1abc DST=1.2.3.4 PROTO=UDP"),
+            block("10.0.0.1", "1.2.3.4", None, "UDP")
+        );
+        let (_d, mut conn) = db();
+        assert_eq!(
+            handle(
+                &mut conn,
+                "[FIREWALL-BLOCK] SRC=2001:db8::1 DST=2001:db8::2 PROTO=ICMPv6"
+            ),
+            Outcome::Recorded
+        );
+        assert_eq!(
+            rows(&conn),
+            [(
+                "2001:db8::1".into(),
+                "2001:db8::2".into(),
+                None,
+                "ICMPv6".into()
+            )]
         );
     }
 
