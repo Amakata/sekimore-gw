@@ -10,6 +10,13 @@ on:
       - "!examples/sidecar-template/**.md"
       - "mise.toml"
       - ".github/workflows/relay.yml"
+      # read by the relay's tests: the start scripts (gateway_start.rs, webui.rs), agent-setup.sh
+      # (agent_setup.rs), the config samples (the equivalence corpus). test.yml ran on every push
+      # and covered these until it went with the Python (#571)
+      - "entrypoint.sh"
+      - "scripts/**"
+      - "agent-setup.sh"
+      - "config/**"
   pull_request:
     paths:
       - "relay/**"
@@ -18,6 +25,13 @@ on:
       - "!examples/sidecar-template/**.md"
       - "mise.toml"
       - ".github/workflows/relay.yml"
+      # read by the relay's tests: the start scripts (gateway_start.rs, webui.rs), agent-setup.sh
+      # (agent_setup.rs), the config samples (the equivalence corpus). test.yml ran on every push
+      # and covered these until it went with the Python (#571)
+      - "entrypoint.sh"
+      - "scripts/**"
+      - "agent-setup.sh"
+      - "config/**"
   schedule:
     - cron: "17 3 * * 1" # weekly, to pick up new advisories
   workflow_dispatch:
