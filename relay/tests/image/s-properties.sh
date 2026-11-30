@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The properties the gateway keeps (0.3.0 plan, "守る性質"), observed on the built image with the
-# Rust core: what compare-cores.sh does not already show. Each prints what it saw; the PR's table
-# is made from this output.
+# Rust core. Each prints what it saw. The client and the web server are busybox (the gateway image
+# has no Python since 0.3.0-alpha.8, and these used to run it).
 #
 #   IMAGE=sekimore-gw:local relay/tests/image/s-properties.sh [out-dir]
 #
@@ -14,6 +14,7 @@
 set -euo pipefail
 
 IMAGE=${IMAGE:-sekimore-gw:local}
+BUSYBOX=busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
 OUT=${1:-$(mktemp -d)}
 N=${SUBNET_OCTET:-78}
 LAN=10.241.$N
@@ -31,18 +32,22 @@ cleanup() {
     docker network rm "${1}_internal-net" "${1}_internet" >/dev/null 2>&1 || true
 }
 
+# `dns P name/TYPE…`: one line per question, `name/TYPE RCODE [answers]` or `name/TYPE no answer`,
+# asked of the gateway from the client with busybox's nslookup (one try, 1 s)
 dns() {
-    docker exec -i "$1-client" python - "$GW_LAN" "${@:2}" <<'PY'
-import sys
-import dns.message, dns.query, dns.rcode
-for spec in sys.argv[2:]:
-    name, kind = spec.split("/")
-    try:
-        r = dns.query.udp(dns.message.make_query(name, kind), sys.argv[1], timeout=1)
-        print(spec, dns.rcode.to_text(r.rcode()), sorted(str(x) for rr in r.answer for x in rr))
-    except Exception as e:
-        print(spec, "no answer:", type(e).__name__)
-PY
+    local spec name kind out
+    for spec in "${@:2}"; do
+        name=${spec%/*}
+        kind=${spec#*/}
+        out=$(docker exec "$1-client" nslookup -type="$kind" -timeout=1 -retry=1 "$name" "$GW_LAN" 2>&1 || true)
+        awk -v spec="$spec" '
+            /connection timed out|no servers could be reached/ { print spec, "no answer: timeout"; done = 1; exit }
+            /can.t find .*: / { r = $NF; if (r == "answer") r = "NOERROR"; print spec, r, "[]"; done = 1; exit }
+            /^Address:/ && seen { a = a (a ? " " : "") $2 }
+            /^Name:|^Non-authoritative/ { seen = 1 }
+            END { if (!done) print spec, "NOERROR", "[" a "]" }
+        ' <<<"$out"
+    done
 }
 
 # networks, a target (web, at a non-Docker address), the gateway (created, not started), a client
@@ -52,7 +57,7 @@ setup() {
     docker network create --subnet "$LAN.0/24" --gateway "$LAN.1" "${p}_internal-net" >/dev/null
     docker network create --subnet "$WAN.0/24" --gateway "$WAN.1" "${p}_internet" >/dev/null
     docker run -d --name "$p-web" --cap-add NET_ADMIN --network "${p}_internet" --ip "$WAN.10" \
-        --entrypoint sh "$IMAGE" -c "ip addr add $EXT.10/32 dev eth0 && exec python -m http.server 80" >/dev/null
+        --entrypoint sh "$BUSYBOX" -c "ip addr add $EXT.10/32 dev eth0 && mkdir -p /www && echo ok >/www/index.html && exec httpd -f -p 80 -h /www" >/dev/null
     docker create --name "$p-gw" --privileged --sysctl net.ipv4.ip_forward=1 \
         --add-host "web:$EXT.10" --add-host "forge.example:$EXT.12" --add-host "proxy.example:$EXT.13" \
         -e "PROJECT_NAME=$p" -v /var/run/docker.sock:/var/run/docker.sock:ro \
@@ -62,7 +67,7 @@ setup() {
     docker cp "$OUT/$p.config.yml" "$p-gw:/etc/sekimore/config.yml"
     docker cp "$ROOT/relay/templates/devcontainer/.devcontainer/config/squid/." "$p-gw:/etc/squid/templates/"
     docker run -d --name "$p-client" --cap-add NET_ADMIN --network "${p}_internal-net" \
-        --ip "$LAN.20" --entrypoint sleep "$IMAGE" infinity >/dev/null
+        --ip "$LAN.20" --entrypoint sleep "$BUSYBOX" infinity >/dev/null
     docker exec "$p-client" ip route add "$EXT.0/24" via "$GW_LAN"
 }
 
@@ -149,36 +154,28 @@ sleep 3
     echo "== S4: direct_egress: deny"
     dns "$p" web/A
     echo "ipset sets: $(docker exec "$p-gw" ipset list -n | tr '\n' ' ')"
-    docker exec "$p-client" python -c '
-import socket, sys
-try:
-    socket.create_connection((sys.argv[1], 80), timeout=3); print("direct connection: connected")
-except OSError as e:
-    print("direct connection:", type(e).__name__)' "$EXT.10"
+    if err=$(docker exec "$p-client" wget -q -T 3 -O /dev/null "http://$EXT.10/" 2>&1); then
+        echo "direct connection: connected"
+    else
+        echo "direct connection: failed (${err:-no answer})"
+    fi
 
     echo "== S6: Squid's rules"
     docker exec "$p-gw" grep -nE "^http_access|^acl (relayed_domains|allowed_domains|denied_destinations|allowed_destinations)" /etc/squid/squid.conf | sed "s/$MARKER/<marker>/g"
     echo "the marker in squid.conf (where the credential belongs): $(docker exec "$p-gw" grep -c "$MARKER" /etc/squid/squid.conf)"
 
     echo "== S5: the Web UI shows no secret"
-    docker exec -i "$p-client" python - "$GW_LAN" "$MARKER" <<'PY'
-import sys, urllib.request
-gw, marker = sys.argv[1], sys.argv[2]
-paths = ["/", "/api/config", "/api/relay/config", "/api/relay/stats", "/api/relay/audit",
-         "/api/relay/tokens", "/api/proxy-env", "/api/stats", "/api/logs?limit=500",
-         "/api/proxy-logs", "/api/proxy-blocks", "/api/firewall-blocks", "/api/gateway-info",
-         "/api/domains/allowed", "/api/domains/unique", "/api/cache-stats", "/api/blocked-ips"]
-hits = 0
-for path in paths:
-    try:
-        body = urllib.request.urlopen(f"http://{gw}:8080{path}", timeout=5).read().decode("utf-8", "replace")
-    except Exception as e:
-        body = str(e)
-    found = body.count(marker)
-    hits += found
-    print(f"{path}: {len(body)} bytes, marker {found}")
-print("marker in any response:", hits)
-PY
+    hits=0
+    for path in / /api/config /api/relay/config /api/relay/stats /api/relay/audit \
+        /api/relay/tokens /api/proxy-env /api/stats "/api/logs?limit=500" \
+        /api/proxy-logs /api/proxy-blocks /api/firewall-blocks /api/gateway-info \
+        /api/domains/allowed /api/domains/unique /api/cache-stats /api/blocked-ips; do
+        body=$(docker exec "$p-client" wget -q -T 5 -O- "http://$GW_LAN:8080$path" 2>&1 || true)
+        found=$(grep -o -- "$MARKER" <<<"$body" | wc -l | tr -d ' ')
+        hits=$((hits + found))
+        echo "$path: ${#body} bytes, marker $found"
+    done
+    echo "marker in any response: $hits"
     echo "marker in the gateway's log: $(docker logs "$p-gw" 2>&1 | grep -c "$MARKER" || true)"
 
     echo "== S9: the relay misconfigured; serve started again (as after a crash) runs the Web UI alone"
