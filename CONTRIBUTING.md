@@ -227,29 +227,58 @@ CI runs clippy and the tests with `--features test-hooks,host`. Its help and mes
 
 ### The equivalence harness (`relay/tests/equivalence/`)
 
-0.3.0 moves the gateway from Python to Rust without changing what it does (#496). The harness
-asks both implementations the same questions and compares the answers: how every config in
-`relay/tests/fixtures/corpus/` is read (#498), what the Web UI answers (#493), and what the log
-followers record, what `maint` answers and how the orchestrator reads the reload window's state
-file that `maint` writes (#505; the cases are `relay/tests/fixtures/gateway/`), and what commands
-the firewall issues (#511) and what the DNS server answers (#523).
+0.3.0 moved the gateway from Python to Rust without changing what it does (#496). The harness
+holds the Rust gateway to the Python gateway's recorded answers: how every config in
+`relay/tests/fixtures/corpus/` is read (#498), what the Web UI answers (#493), what the log
+followers record, what `maint` answers and how the orchestrator read the reload window's state
+file (#505; the cases are `relay/tests/fixtures/gateway/`), what commands the firewall issues
+(#511), what the DNS server answers (#523), how Squid is managed (#531) and how the orchestrator
+drives its parts (#547).
 
 ```bash
 cd relay
-cargo test --test equivalence                              # the recorded answers, and live Python when uv is on PATH
-SEKIMORE_E2E_REQUIRED=1 cargo test --test equivalence      # live Python required, as in CI
-SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_config   # re-record relay/tests/fixtures/oracle/config.json
+cargo test --test equivalence      # every comparison, against the records
 ```
 
-Re-record after changing the corpus or the Python side, and read the diff of the record: it is
-Python's behaviour. A case that is known to differ carries a `# ledger: …` line in its header and
-is listed in the 0.3.0 plan's difference ledger.
+The records are `relay/tests/fixtures/oracle/<kind>.json`. A case that is known to differ carries
+a `# ledger: …` line in its header and is listed in the 0.3.0 plan's difference ledger; it fails
+if it stops differing.
 
-**The Web UI's record is fixed.** The Python UI was removed in the change that brought the Rust
-one (0.3.0-alpha.4), so `relay/tests/fixtures/oracle/webui.json` is the only oracle of the `webui`
-comparison and nothing re-records it from the current tree. It was recorded at commit `37335fc`,
-the last with `src/web_ui/` in it. To record it again — after adding a case to
-`relay/tests/fixtures/webui/cases.json`, say — record from that commit and bring the record back:
+**The records are frozen.** The Python is gone from the repository (0.3.0-alpha.8, #571), and with
+it the live oracle (`relay/tests/equivalence/oracle.py`, run with `uv`) that wrote them. Nothing
+in this tree can write a record: `SEKIMORE_ORACLE_RECORD` fails the test that sees it. Each record
+was last written at a commit that still had the Python it records, and is regenerated, if a case
+is ever added, from that commit — the cases are copied there, recorded there, and the record is
+brought back. A case that commit's harness cannot express needs a Rust test instead.
+
+| records | made at | the Python removed in |
+|---|---|---|
+| `config`, `dns`, `firewall`, `squid`, `orchestrator`, `reload_state` | `4f02105` | 0.3.0-alpha.8 |
+| `followers`, `maint` | `2f22f15` | 0.3.0-alpha.5 |
+| `webui` | `37335fc` | 0.3.0-alpha.4 |
+
+The core's records (`4f02105`, the tip of `next` before #571):
+
+```bash
+git worktree add ../core-oracle 4f02105
+cp relay/tests/fixtures/*.yml ../core-oracle/relay/tests/fixtures/
+cp -r relay/tests/fixtures/{corpus,dns,firewall,squid,orchestrator,gateway} ../core-oracle/relay/tests/fixtures/
+(cd ../core-oracle && uv sync --frozen && cd relay && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_config_is_read_as_python_reads_it && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_dns_server_answers_as_python_does && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_firewall_issues_the_commands_python_issues && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence squid_is_managed_as_python_manages_it && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_orchestrator_drives_its_parts_as_python_does && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_orchestrator_reads_the_window_maint_writes)
+cp ../core-oracle/relay/tests/fixtures/oracle/{config,dns,firewall,squid,orchestrator,reload_state}.json relay/tests/fixtures/oracle/
+git worktree remove ../core-oracle
+```
+
+Record only the kinds whose cases changed, and read the diff of each record before keeping it: a
+record that moves for a case nobody touched means that commit's tree is not the one the record
+was made from.
+
+The Web UI's record (`37335fc`, the last commit with `src/web_ui/`):
 
 ```bash
 git worktree add ../webui-oracle 37335fc
@@ -260,11 +289,8 @@ cp ../webui-oracle/relay/tests/fixtures/oracle/webui.json relay/tests/fixtures/o
 git worktree remove ../webui-oracle
 ```
 
-A case whose files or requests that commit's harness cannot express needs a Rust test instead.
-
-**The followers' and `maint`'s records are fixed** the same way: the Python log followers and
-`src/maint.py` were removed in 0.3.0-alpha.5 (`python -m src.maint` now runs `sekimore-relay
-maint`). They were recorded at commit `2f22f15`, the last with them in it:
+The followers' and `maint`'s records (`2f22f15`, the last commit with the Python log followers and
+`src/maint.py`):
 
 ```bash
 git worktree add ../periphery-oracle 2f22f15
@@ -276,32 +302,15 @@ cp ../periphery-oracle/relay/tests/fixtures/oracle/{followers,maint}.json relay/
 git worktree remove ../periphery-oracle
 ```
 
-`reload_state` is still compared with live Python, and re-recorded from the current tree
-(`… the_orchestrator_reads_the_window_maint_writes`), until the orchestrator moves.
-
-The firewall, the static addresses and the host-side rules (#511) are compared by running both
-implementations against the same recording fake of `iptables-legacy`, `ipset`, `nsenter`,
-`docker` and `ip` (`relay/tests/fixtures/firewall/fake-netfilter`, linked first on `PATH`): the
-cases are `relay/tests/fixtures/firewall/cases.json`, each a config and a script of calls, and
-the record is re-made from the current tree while the Python firewall is there
-(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_firewall_issues_the_commands_python_issues`).
-
-The DNS server (#523) is compared by sending both servers the same queries: the cases are
-`relay/tests/fixtures/dns/cases.json`, each a config, the gateway's name and address, a table of
-upstream answers (Python's `socket.getaddrinfo` and the Rust server's resolver both answer from
-it) and a script of queries, clock steps, cache refreshes and reloads; a `transport` case starts
-both servers on 127.0.0.1 and talks to them over UDP and TCP. The record is re-made from the
-current tree while the Python server is there
-(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_dns_server_answers_as_python_does`).
-
-The orchestrator (#547) is compared through the calls it makes to its parts: the cases are
-`relay/tests/fixtures/orchestrator/cases.json`, each a config, its environment, the system's
-answers (`hostname`, `docker inspect`, `ip`, `ss`), the seeding's lookups, the parts' scripted
-answers and a script of steps (build, run, the seeding, saves and the config watcher, reloads,
-the reload window, the relay check, stop). The firewall, the static sets, Squid and the host-side
-rules are recording fakes on both sides, and DNS's lists and question are the real server's. The
-record is re-made from the current tree while the Python orchestrator is there
-(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_orchestrator_drives_its_parts_as_python_does`).
+How the cases are built: the firewall's run both implementations against the same recording fake
+of `iptables-legacy`, `ipset`, `nsenter`, `docker` and `ip` (`relay/tests/fixtures/firewall/fake-netfilter`,
+linked first on `PATH`), each case a config and a script of calls. The DNS server's are a config,
+the gateway's name and address, a table of upstream answers and a script of queries, clock steps,
+cache refreshes and reloads; a `transport` case talks to the server over UDP and TCP on
+127.0.0.1. The orchestrator's are a config, its environment, the system's answers (`hostname`,
+`docker inspect`, `ip`, `ss`), the seeding's lookups, the parts' scripted answers and a script of
+steps; the firewall, the static sets, Squid and the host-side rules are recording fakes, and DNS's
+lists and question are the real server's.
 
 ### The base image (`base/`)
 

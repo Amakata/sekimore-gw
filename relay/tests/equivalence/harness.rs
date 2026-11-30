@@ -1,10 +1,8 @@
-//! The harness: the corpus, the two oracles (the recorded answers and the live Python gateway),
-//! and the comparison.
+//! The harness: the corpus, the oracle (the Python gateway's recorded answers), and the
+//! comparison.
 //!
-//! A [`Comparison`] is one thing both implementations are asked about: given a case, the request
-//! the oracle receives and the answer the Rust side gives, in the same JSON shape. This step has
-//! one, `config` (`config.rs`). The later steps add theirs the same way — a `Comparison` here and
-//! a kind in `oracle.py`'s `KINDS`:
+//! A [`Comparison`] is one thing the Rust gateway is held to: given a case, the request the Python
+//! gateway was asked and the answer the Rust side gives, in the same JSON shape:
 //!
 //! | step | kind | request | answer |
 //! |---|---|---|---|
@@ -15,15 +13,12 @@
 //! | α6 | `squid` | a config and its environment, a template, the store's answers, the resolver's answers, a script of calls (`squid.rs`) | per step, what it returned, `squid.conf` (passwords masked, the real bytes hashed) and its mode, the hold page, the `squid` command lines, the lines sent to the control socket, the names resolved, the log lines |
 //! | α6 | `orchestrator` | a config, its environment, the system's answers, the seeding's lookups, the parts' scripted answers, a script of steps (`orchestrator.rs`) | per step, what it returned, the calls to the parts in order, the log lines, the watchers running, the exit code |
 //!
-//! Every comparison is checked against two oracles:
-//!
-//! - **the record**, `relay/tests/fixtures/oracle/<kind>.json`: Python's answers, written by
-//!   `SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_config` (only that test: the
-//!   others read the record while it is written). Always checked, so the harness needs no
-//!   Python — and it keeps working after the Python is gone (0.3.0-alpha.7)
-//! - **the live gateway**, `oracle.py` run with `uv` (`UV` names another binary): checked when
-//!   `uv` is there, and required when `SEKIMORE_E2E_REQUIRED` is set, as CI sets it. The live
-//!   answers are also checked against the record, so a record Python no longer agrees with fails
+//! The oracle is **the record**, `relay/tests/fixtures/oracle/<kind>.json`: the Python gateway's
+//! answers. The Python is gone from the repository (0.3.0-alpha.8, #571), and with it the live
+//! oracle (`oracle.py`, run with `uv`) that wrote the records and was compared with them. The
+//! records are frozen: each was last written at a commit that still had the Python it records
+//! ([`Comparison::frozen`] names it), and nothing here can write one. CONTRIBUTING.md says how
+//! to make one again from that commit, if a case is ever added.
 //!
 //! A case whose header says `# ledger: <why>` is a known difference (the 0.3.0 plan's difference
 //! ledger): it is expected to differ, and fails if it stops differing.
@@ -32,9 +27,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use serde_json::{json, Map, Value};
+use serde_json::Value;
 
 use sekimore_relay::settings::{Proxy, Settings};
 
@@ -50,7 +44,11 @@ pub struct Case {
     pub ledger: Option<String>,
 }
 
-/// What a reload keeps of the running config: the keys `RELOAD_NEEDS_RESTART` names in
+/// The last commit with the Python core in the tree (the tip of `next` before #571), where the
+/// records of `config`, `dns`, `firewall`, `squid`, `orchestrator` and `reload_state` were made.
+pub const CORE_RECORDED_AT: &str = "4f02105";
+
+/// What a reload keeps of the running config: the keys `RELOAD_NEEDS_RESTART` named in
 /// `src/orchestrator.py` that reach the DNS server or the firewall — `domain_handlers`, `network`
 /// and the proxy but `direct_egress` and `no_proxy`, which a reload applies (#530).
 pub fn keep_restart_keys(next: &mut Settings, running: &Settings) {
@@ -129,11 +127,11 @@ fn header(path: &Path) -> (BTreeMap<String, String>, Option<String>) {
 
 /// One thing both implementations are asked about.
 pub trait Comparison {
-    /// The oracle's kind (`oracle.py` `KINDS`) and the record's file name
+    /// The record's file name
     fn kind(&self) -> &'static str;
-    /// What the oracle is asked for `case`. Holds at least `id`
+    /// What the Python gateway was asked for `case`. Holds at least `id`
     fn request(&self, case: &Case) -> Value;
-    /// The Rust side's answer to `request`, in the oracle's shape (with `id`)
+    /// The Rust side's answer to `request`, in the record's shape (with `id`)
     fn rust(&self, case: &Case, request: &Value) -> Value;
     /// What the oracle's answer is compared and recorded as: the place for taking out what
     /// differs from run to run (a temporary directory, the time). The Rust side's answer goes
@@ -141,15 +139,17 @@ pub trait Comparison {
     fn normalize(&self, answer: Value) -> Value {
         answer
     }
-    /// The test that records this kind (`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence
-    /// <this>`)
+    /// The test that recorded this kind at the commit [`frozen`](Self::frozen) names
+    /// (`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence <this>`, there)
     fn record_test(&self) -> &'static str {
         "the_config"
     }
-    /// Why there is no live Python side any more, when there is none: the record is then the only
-    /// oracle, and `SEKIMORE_E2E_REQUIRED` does not ask for Python
-    fn live_gone(&self) -> Option<&'static str> {
-        None
+    /// Where the record was made and why it cannot be made here: the commit that still had the
+    /// Python it records
+    fn frozen(&self) -> &'static str {
+        "the Python core was removed in 0.3.0-alpha.8 (#571); the record was made at commit \
+         4f02105, the last one with it, and is the reference (CONTRIBUTING.md says how to make \
+         it again from there)"
     }
 }
 
@@ -227,69 +227,10 @@ pub fn recorded(kind: &str) -> BTreeMap<String, Value> {
         .unwrap_or_default()
 }
 
-fn write_record(kind: &str, test: &str, python: &Value, answers: &[Value]) {
-    let mut by_id = Map::new();
-    for a in answers {
-        by_id.insert(
-            a["id"].as_str().expect("an answer has an id").to_string(),
-            a.clone(),
-        );
-    }
-    let doc = json!({
-        "comment": format!("Python's answers, recorded by SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence {test}. Do not edit by hand."),
-        "kind": kind,
-        "python": python,
-        "answers": by_id,
-    });
-    let mut text = serde_json::to_string_pretty(&doc).expect("serializable");
-    text.push('\n');
-    std::fs::write(record_path(kind), text).expect("write the record");
-}
-
-pub fn required() -> bool {
-    std::env::var("SEKIMORE_E2E_REQUIRED").is_ok()
-}
-
+/// `SEKIMORE_ORACLE_RECORD` asked for a record to be written, which only the commit that had the
+/// Python could do.
 fn recording() -> bool {
-    std::env::var("SEKIMORE_ORACLE_RECORD").is_ok()
-}
-
-pub fn uv() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("UV") {
-        return Some(PathBuf::from(p));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|d| d.join("uv"))
-        .find(|p| p.is_file())
-}
-
-/// The live Python answers, or why there are none.
-pub fn live(kind: &str, requests: &[Value]) -> Result<(Value, Vec<Value>), String> {
-    let uv = uv().ok_or("uv is not on PATH (set UV to name it)")?;
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let req = dir.path().join("request.json");
-    let ans = dir.path().join("answer.json");
-    std::fs::write(&req, json!({"kind": kind, "cases": requests}).to_string())
-        .map_err(|e| e.to_string())?;
-    let out = Command::new(&uv)
-        .args(["run", "--frozen", "--no-dev", "--quiet", "python"])
-        .arg("relay/tests/equivalence/oracle.py")
-        .arg(&req)
-        .arg(&ans)
-        .current_dir(repo_root())
-        .output()
-        .map_err(|e| format!("{}: {e}", uv.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "the oracle failed ({}):\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let v: Value = serde_json::from_slice(&std::fs::read(&ans).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let answers = v["answers"].as_array().cloned().unwrap_or_default();
-    Ok((v["python"].clone(), answers))
+    std::env::var_os("SEKIMORE_ORACLE_RECORD").is_some()
 }
 
 /// How one case came out against one oracle.
@@ -332,7 +273,8 @@ fn compare_as(
             let differences = match oracle.get(&case.id) {
                 Some(o) => diff(r, o),
                 None => vec![format!(
-                    "{oracle_name} has no answer (SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence {test})"
+                    "{oracle_name} has no answer: a new case is recorded at the commit that had \
+                     the Python (CONTRIBUTING.md, `{test}`)"
                 )],
             };
             Outcome {
@@ -360,7 +302,7 @@ pub fn report(title: &str, outcomes: &[Outcome]) -> Option<String> {
             ));
             continue;
         }
-        s.push_str(&format!("\n{} (left: Rust, right: Python)\n", o.id));
+        s.push_str(&format!("\n{} (left: Rust, right: Python's record)\n", o.id));
         for d in o.differences.iter().take(25) {
             s.push_str(&format!("  {d}\n"));
         }
@@ -371,21 +313,21 @@ pub fn report(title: &str, outcomes: &[Outcome]) -> Option<String> {
     Some(s)
 }
 
-fn by_id(answers: &[Value]) -> BTreeMap<String, Value> {
-    answers
-        .iter()
-        .map(|a| (a["id"].as_str().unwrap_or_default().to_string(), a.clone()))
-        .collect()
-}
-
-/// Runs a comparison over the whole corpus against both oracles; panics with the report on any
-/// failure. With `SEKIMORE_ORACLE_RECORD` set, writes the record from the live answers first.
+/// Runs a comparison over the whole corpus against the record; panics with the report on any
+/// failure, and when asked to write the record (`SEKIMORE_ORACLE_RECORD`), which cannot be done
+/// from this tree.
 pub fn run(cmp: &dyn Comparison) {
     run_cases(cmp, &corpus());
 }
 
 /// [`run`] over cases of the comparison's own.
 pub fn run_cases(cmp: &dyn Comparison, cases: &[Case]) {
+    assert!(
+        !recording(),
+        "the {} record cannot be written from this commit: {}",
+        cmp.kind(),
+        cmp.frozen()
+    );
     let test = cmp.record_test();
     let requests: Vec<Value> = cases.iter().map(|c| cmp.request(c)).collect();
     let rust: Vec<Value> = cases
@@ -394,69 +336,9 @@ pub fn run_cases(cmp: &dyn Comparison, cases: &[Case]) {
         .map(|(c, r)| cmp.normalize(cmp.rust(c, r)))
         .collect();
 
-    let live = match cmp.live_gone() {
-        Some(why) if recording() => panic!(
-            "the {} record cannot be written from this commit: {why}",
-            cmp.kind()
-        ),
-        Some(why) => {
-            eprintln!("no live Python comparison for {}: {why}", cmp.kind());
-            None
-        }
-        None => match live(cmp.kind(), &requests) {
-            Ok((python, answers)) => Some((
-                python,
-                answers
-                    .into_iter()
-                    .map(|a| cmp.normalize(a))
-                    .collect::<Vec<_>>(),
-            )),
-            Err(why) if required() || recording() => {
-                panic!("the Python oracle is required: {why}")
-            }
-            Err(why) => {
-                eprintln!("skipping the live Python comparison: {why}");
-                None
-            }
-        },
-    };
-    if recording() {
-        let (python, answers) = live.as_ref().expect("checked above");
-        write_record(cmp.kind(), test, python, answers);
-    }
-
-    let mut failures = Vec::new();
     let record = recorded(cmp.kind());
-    failures.extend(report(
-        "Rust vs the record",
-        &compare_as(cases, &rust, &record, "the record", test),
-    ));
-    if let Some((_, answers)) = &live {
-        let live = by_id(answers);
-        failures.extend(report(
-            "Rust vs live Python",
-            &compare_as(cases, &rust, &live, "Python", test),
-        ));
-        // the record has to be what Python says today
-        let live_values: Vec<Value> = cases
-            .iter()
-            .map(|c| live.get(&c.id).cloned().unwrap_or(Value::Null))
-            .collect();
-        let plain: Vec<Case> = cases
-            .iter()
-            .map(|c| Case {
-                ledger: None,
-                ..c.clone()
-            })
-            .collect();
-        failures.extend(report(
-            &format!(
-                "live Python vs the record (re-record with SEKIMORE_ORACLE_RECORD=1 … {test})"
-            ),
-            &compare_as(&plain, &live_values, &record, "the record", test),
-        ));
-    }
-    for o in compare_as(cases, &rust, &record, "the record", test) {
+    let outcomes = compare_as(cases, &rust, &record, "the record", test);
+    for o in &outcomes {
         if let (Some(why), false) = (&o.ledger, o.differences.is_empty()) {
             eprintln!("known difference, {}: {why}", o.id);
             for d in o.differences.iter().take(5) {
@@ -464,5 +346,7 @@ pub fn run_cases(cmp: &dyn Comparison, cases: &[Case]) {
             }
         }
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    if let Some(failures) = report("Rust vs the record", &outcomes) {
+        panic!("{failures}");
+    }
 }

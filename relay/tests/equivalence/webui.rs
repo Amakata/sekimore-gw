@@ -275,12 +275,10 @@ impl Comparison for WebUi {
         "webui"
     }
 
-    fn live_gone(&self) -> Option<&'static str> {
-        Some(
-            "the Python Web UI was removed in 0.3.0-alpha.4 (it switched without a fallback); \
-             relay/tests/fixtures/oracle/webui.json was recorded at commit 37335fc, where it still \
-             was, and is the reference (CONTRIBUTING.md says how to record it again)",
-        )
+    fn frozen(&self) -> &'static str {
+        "the Python Web UI was removed in 0.3.0-alpha.4 (it switched without a fallback); \
+         relay/tests/fixtures/oracle/webui.json was recorded at commit 37335fc, where it still \
+         was, and is the reference (CONTRIBUTING.md says how to record it again)"
     }
 
     fn record_test(&self) -> &'static str {
