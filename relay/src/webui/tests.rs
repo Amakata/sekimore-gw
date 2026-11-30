@@ -52,6 +52,10 @@ const ALLOWED: &[&str] = &[
     "settings::NO_PROXY_ALWAYS",
     // the ledger's name for the UI's edge, a string constant
     "paths::DEV_WEBUI",
+    // #497: a permission key's parser and a repository's mode, so the listing drops the writes a
+    // read-only repository refuses by the relay's own rule; plain values, no state
+    "policy::parse_permission",
+    "policy::Mode",
 ];
 
 /// What no file of the Web UI may name, whatever the list above says.

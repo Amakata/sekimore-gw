@@ -1206,7 +1206,7 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             rp.merge_any_head,
             rp.signing.as_str()
         );
-        let eff = r.project.effective_keys(rp);
+        let eff = r.project.allowed_keys(rp);
         if eff != granted || !rp.allow.is_empty() || !rp.deny.is_empty() {
             let perms = if eff.is_empty() {
                 t("op.check.none")

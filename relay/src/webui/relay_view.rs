@@ -17,6 +17,7 @@ use serde_json::Value;
 use super::cfg::{self, int_or, py_get, py_str, truthy, Py, Raised};
 use super::json::{obj, Json};
 use super::UiView;
+use crate::policy::{parse_permission, Mode};
 use crate::settings::py;
 use crate::settings::yaml11::PyValue;
 
@@ -46,6 +47,23 @@ fn port_of(listen: &PyValue, default: i128) -> i128 {
     let text = py_str(listen);
     let tail = text.rsplit_once(':').map_or(text.as_str(), |(_, p)| p);
     py::int(tail).unwrap_or(default)
+}
+
+/// #497: a repository's permissions as the relay decides them: on a read-only repository the
+/// writes are refused (`Mode::allows`, the relay's own step), so they are not listed. The Python
+/// UI listed them (a departure from the frozen record). A key or a mode the relay would not read
+/// is listed as written.
+fn shown_permissions<'a>(
+    effective: impl Iterator<Item = &'a String>,
+    mode: &str,
+) -> Vec<&'a String> {
+    let mode = Mode::parse(mode).ok();
+    effective
+        .filter(|k| match (mode, parse_permission(k)) {
+            (Some(mode), Ok((_, action))) => mode.allows(action),
+            _ => true,
+        })
+        .collect()
 }
 
 /// `_perm_spec`: `[...]` is an allow list, `{allow, deny}` both.
@@ -385,7 +403,8 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
         let (r_allow, r_deny) = perm_spec(py_get(r, "permissions")?)?;
         let allow: BTreeSet<&String> = p_allow.iter().chain(&l_allow).chain(&r_allow).collect();
         let deny: BTreeSet<&String> = p_deny.iter().chain(&l_deny).chain(&r_deny).collect();
-        let effective: Vec<&String> = allow.difference(&deny).copied().collect();
+        let mode = py_str(&cfg::get_or(r, "mode", s("read-only"))?);
+        let effective = shown_permissions(allow.difference(&deny).copied(), &mode);
 
         let mut name = repo_name(r)?;
         let parts: Vec<&str> = name.split('/').collect();
@@ -418,10 +437,7 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
         let merge_any_head = pick("merge_any_head")?.map_or(default_merge_any_head, |v| truthy(&v));
         let mut repo = obj([
             ("name", Json::Str(name)),
-            (
-                "mode",
-                Json::Str(py_str(&cfg::get_or(r, "mode", s("read-only"))?)),
-            ),
+            ("mode", Json::Str(mode)),
             ("bases", Json::strs(&str_list(py_get(r, "bases")?)?)),
             ("push", Json::strs(&push)),
             ("tags", Json::strs(&tags)),

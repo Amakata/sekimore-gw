@@ -258,6 +258,67 @@ async fn whoami_shows_what_a_repository_adds_and_takes_away() {
     assert!(msg.contains("permissions (every repo;"), "{msg}");
 }
 
+/// #497: each repository line of whoami, read as its header says (the project's line, plus the
+/// line's `+`, minus its `-`; a read-only repository from the project's reads alone), is exactly
+/// what `authorize` allows there — a read-only repository lists no write, even one its own
+/// `allow` names.
+#[tokio::test]
+async fn whoami_shows_for_each_repository_what_authorize_allows() {
+    let mut p = project_case_a(&["pr:create", "pr:read", "issue:comment", "issue:read"]);
+    let mut tool = RepoPolicy::new("LibOrg/tool", Mode::ReadWrite);
+    tool.allow = vec!["pr:merge".into(), "ci:read".into()];
+    tool.deny = vec!["issue:comment".into()];
+    p.repos.push(tool);
+    let mut docs = RepoPolicy::new("VendorOrg/docs", Mode::ReadOnly);
+    docs.allow = vec!["pr:merge".into(), "release:read".into()];
+    docs.deny = vec!["pr:read".into()];
+    p.repos.push(docs);
+    let expected = p.clone();
+    let f = start_api(p, BootstrapMode::Auto, true).await;
+    let (code, resp) = post(f.addr, "/whoami", Some(&f.token), &ApiRequest::default()).await;
+    assert_eq!(code, 200);
+    let msg = resp.message.unwrap();
+    let project: Vec<String> = msg
+        .lines()
+        .find_map(|l| l.strip_prefix("permissions (every repo; "))
+        .and_then(|l| l.split_once("): "))
+        .map(|(_, keys)| keys.split(' ').map(String::from).collect())
+        .unwrap();
+    for r in &expected.repos {
+        let line = msg
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with(&format!("{} (", r.full_name)))
+            .unwrap_or_else(|| panic!("{} not in {msg}", r.full_name));
+        let mut shown: Vec<String> = project
+            .iter()
+            .filter(|k| r.mode == Mode::ReadWrite || k.ends_with(":read"))
+            .cloned()
+            .collect();
+        for word in line.split(' ').skip(2) {
+            if let Some(k) = word.strip_prefix('+') {
+                shown.push(k.to_string());
+            } else if let Some(k) = word.strip_prefix('-') {
+                shown.retain(|s| s != k);
+            }
+        }
+        shown.sort();
+        let allowed: Vec<String> = sekimore_relay::policy::all_permission_keys()
+            .into_iter()
+            .filter(|k| {
+                let (res, act) = sekimore_relay::policy::parse_permission(k).unwrap();
+                expected.authorize(&r.full_name, res, act).is_ok()
+            })
+            .collect();
+        assert_eq!(shown, allowed, "{line}\n{msg}");
+    }
+    assert!(
+        msg.lines()
+            .any(|l| l.trim() == "VendorOrg/docs (read-only) +release:read -pr:read"),
+        "{msg}"
+    );
+}
+
 #[tokio::test]
 async fn issue_labels_need_label_permission() {
     let f = start_api(project_case_a(&["issue:create"]), BootstrapMode::Auto, true).await;

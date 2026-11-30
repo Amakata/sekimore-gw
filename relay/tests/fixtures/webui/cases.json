@@ -1192,6 +1192,7 @@
    ]
   },
   {
+   "ledger": "#497: a read-only repository's writes are not listed under its permissions (the relay refuses them); the Python UI listed them. read_only_repositories_list_no_writes holds the rest of the case to the record",
    "name": "relay-full",
    "config": "\nallow_domains: [github.com]\ndomain_handlers:\n  github.com: {handler: git-relay}\nrelay:\n  https: passthrough\n  bootstrap: auto\n  token_ttl: 12h\n  state_dir: \"{dir}/relay\"\n  project:\n    name: case-a\n    repos:\n      - {name: Org/App, mode: read-write, bases: [main]}\n      - {name: Org/Lib, mode: read-only}\n    permissions: [pr:create, issue:comment]\n",
    "files": {
@@ -1219,6 +1220,7 @@
    ]
   },
   {
+   "ledger": "#497: a read-only repository's writes are not listed under its permissions (the relay refuses them); the Python UI listed them. read_only_repositories_list_no_writes holds the rest of the case to the record",
    "name": "relay-missing-state",
    "config": "\nallow_domains: [github.com]\ndomain_handlers:\n  github.com: {handler: git-relay}\nrelay:\n  https: passthrough\n  bootstrap: auto\n  token_ttl: 12h\n  state_dir: \"{dir}/relay\"\n  project:\n    name: case-a\n    repos:\n      - {name: Org/App, mode: read-write, bases: [main]}\n      - {name: Org/Lib, mode: read-only}\n    permissions: [pr:create, issue:comment]\n",
    "requests": [
@@ -1229,6 +1231,7 @@
    ]
   },
   {
+   "ledger": "#497: a read-only repository's writes are not listed under its permissions (the relay refuses them); the Python UI listed them. read_only_repositories_list_no_writes holds the rest of the case to the record",
    "name": "relay-bootstrap-disabled",
    "config": "\nallow_domains: [github.com]\ndomain_handlers:\n  github.com: {handler: git-relay}\nrelay:\n  https: passthrough\n  bootstrap: auto\n  token_ttl: 12h\n  state_dir: \"{dir}/relay\"\n  project:\n    name: case-a\n    repos:\n      - {name: Org/App, mode: read-write, bases: [main]}\n      - {name: Org/Lib, mode: read-only}\n    permissions: [pr:create, issue:comment]\n",
    "files": {
@@ -1241,6 +1244,7 @@
    ]
   },
   {
+   "ledger": "#497: a read-only repository's writes are not listed under its permissions (the relay refuses them); the Python UI listed them. read_only_repositories_list_no_writes holds the rest of the case to the record",
    "name": "relay-per-repo-policy",
    "config": "\ndomain_handlers:\n  github.com: {handler: git-relay}\nrelay:\n  allow_tags: true\n  state_dir: \"{dir}/relay\"\n  project:\n    name: case-a\n    permissions: {allow: [pr:create, pr:read, ci:read], deny: [issue:label]}\n    tags: []\n    repos:\n      - {name: Org/App, mode: read-write, bases: [main], tags: [\"v*\"], permissions: {add_is_not_a_key: 1}}\n      - {name: Org/Lib, mode: read-only, permissions: {allow: [pr:merge, issue:label], deny: [ci:read]}}\n      - {name: Org/Old, mode: read-only, permissions: [pr:read], delete: true, signed_tags: false, signing: required}\n      - {name: /Org/Slash, push: [feat/*], force_push: true}\n      - {mode: read-only}\n      - just-a-string\n",
    "requests": [
@@ -1274,6 +1278,7 @@
    ]
   },
   {
+   "ledger": "#497: a read-only repository's writes are not listed under its permissions (the relay refuses them); the Python UI listed them. read_only_repositories_list_no_writes holds the rest of the case to the record",
    "name": "relay-upstream-layer",
    "config": "\ndomain_handlers:\n  github.com: {handler: git-relay}\n  ghe.example.com: {handler: git-relay, ssh_port: 2222}\nrelay:\n  state_dir: \"{dir}/relay\"\n  project:\n    name: case-m\n    permissions: [pr:read, ci:read]\n    upstreams:\n      github.com:\n        permissions: {allow: [pr:create, pr:merge]}\n        tags: [\"v*\"]\n        repos:\n          - {name: Org/App, mode: read-write, bases: [main]}\n          - {name: Org/Tool, mode: read-write, tags: [], permissions: {deny: [pr:merge]}}\n      ghe.example.com:\n        permissions: {allow: [pr:create], deny: [pr:merge]}\n        delete: true\n        repos:\n          - {name: Corp/Internal, mode: read-write, bases: [main]}\n    repos:\n      - {name: ghe.example.com/Corp/Legacy, mode: read-only}\n",
    "requests": [
@@ -1281,6 +1286,7 @@
    ]
   },
   {
+   "ledger": "#497: a read-only repository's writes are not listed under its permissions (the relay refuses them); the Python UI listed them. read_only_repositories_list_no_writes holds the rest of the case to the record",
    "name": "relay-api-base-ssh-options",
    "config": "\ndomain_handlers:\n  github.com: {handler: git-relay}\n  ghe.example.com: {handler: git-relay, ssh_port: 2222, upstream: host.docker.internal, api_base: 'https://ghe.example.com/api/v3', ssh_options: [ProxyJump=bastion.example.com]}\nrelay:\n  state_dir: \"{dir}/relay\"\n  ssh_options: [ConnectionAttempts=2]\n  project:\n    name: case-m\n    permissions: [pr:read, ci:read]\n    upstreams:\n      github.com:\n        permissions: {allow: [pr:create, pr:merge]}\n        tags: [\"v*\"]\n        repos:\n          - {name: Org/App, mode: read-write, bases: [main]}\n          - {name: Org/Tool, mode: read-write, tags: [], permissions: {deny: [pr:merge]}}\n      ghe.example.com:\n        permissions: {allow: [pr:create], deny: [pr:merge]}\n        delete: true\n        repos:\n          - {name: Corp/Internal, mode: read-write, bases: [main]}\n    repos:\n      - {name: ghe.example.com/Corp/Legacy, mode: read-only}\n",
    "requests": [
