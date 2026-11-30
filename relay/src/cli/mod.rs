@@ -8,6 +8,7 @@ pub mod agent;
 pub mod color;
 pub mod operator;
 pub mod serve;
+pub mod sigpipe;
 
 use std::path::PathBuf;
 
@@ -169,8 +170,25 @@ pub enum BootstrapAction {
     Enable,
 }
 
+/// #495: the commands that end quietly when the reader of their output goes away.
+///
+/// Each prints what it was asked for and makes no write that could meet a closed peer other than
+/// to stdout: `agent` speaks to the relay over TCP, and `config` and `tokens` read files. Every
+/// other command keeps SIGPIPE ignored: `serve` writes to sockets and children, and the rest reach
+/// the store's control socket or the ssh-agent socket, or run ssh (see `sigpipe`).
+pub fn takes_default_sigpipe(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Agent { .. } | Command::Config | Command::Tokens
+    )
+}
+
 /// Runs the command and returns the exit code.
 pub async fn run(cli: Cli) -> i32 {
+    if takes_default_sigpipe(&cli.cmd) {
+        sigpipe::end_quietly_on_broken_pipe();
+    }
+    sigpipe::probe();
     // #305: every ssh this process spawns must see the socket the relay sees
     crate::git::agent_check::normalize_auth_sock_env();
     // #213: the operator's error lines are red on a terminal. The agent's are not: `sekimore`
