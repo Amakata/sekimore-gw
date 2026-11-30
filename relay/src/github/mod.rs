@@ -166,6 +166,18 @@ pub struct MergeResult {
     pub branch: String,
 }
 
+/// #553: a pull request as `pr merge` checks it, from the upstream and never from the caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergeTarget {
+    pub number: u64,
+    pub base: String,
+    /// The head branch's name, in `head_repo`
+    pub head: String,
+    /// `Org/Repo` the head branch lives in; empty when the upstream no longer has it (a deleted fork)
+    pub head_repo: String,
+    pub head_sha: String,
+}
+
 /// 0.2.6: a GitHub release.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReleaseResult {
@@ -1698,42 +1710,59 @@ impl GitHub {
         Ok(())
     }
 
-    /// 0.2.9: merge with the options a repository may require.
+    /// #553: what `pr merge` has to know about a pull request before deciding to merge it — its
+    /// base, where its head is, and the head commit to pin the merge to.
     ///
-    /// A repository configured squash-only rejects the default merge commit with 405, so the method
-    /// has to be selectable. `method` / `title` / `message` are sent only when given, which keeps
-    /// the request identical to the old one when the caller asks for nothing.
-    ///
-    /// `delete_branch` removes the head branch afterwards, and only after the merge actually
-    /// succeeded. The branch name is never taken from the caller: it comes from the merge response,
-    /// or from the pull request itself, so this cannot be turned into "delete an arbitrary ref".
-    /// That is why it stays under `pr:merge` rather than the git-level `delete` flag — it completes
-    /// the merge instead of deleting something of its own.
-    pub async fn merge_pull_request(
+    /// Proves `pr:merge` rather than `pr:read`: it is the first step of a merge, and a project
+    /// may grant the merge without the read.
+    pub async fn merge_target(
         &self,
         auth: &Authorized<'_>,
         number: u64,
+    ) -> Result<MergeTarget, GhError> {
+        auth.ensure(Resource::Pr, Action::Merge)?;
+        let pr: Value = self
+            .rest(
+                "GET",
+                &format!("/repos/{}/pulls/{number}", auth.repo()),
+                None,
+            )
+            .await?;
+        Ok(MergeTarget {
+            number,
+            base: pointer_str(&pr, "/base/ref"),
+            head: pointer_str(&pr, "/head/ref"),
+            head_repo: pointer_str(&pr, "/head/repo/full_name"),
+            head_sha: pointer_str(&pr, "/head/sha"),
+        })
+    }
+
+    /// 0.2.9: merge with the options a repository may require.
+    ///
+    /// A repository configured squash-only rejects the default merge commit with 405, so the method
+    /// has to be selectable. `method` / `title` / `message` are sent only when given.
+    ///
+    /// `target` is what `merge_target` returned and the caller checked: the number it names is the
+    /// one merged, and its head commit goes up as `sha`, so the upstream refuses the merge if the
+    /// branch moved after the check (#553).
+    ///
+    /// `delete_branch` removes the head branch afterwards, and only after the merge actually
+    /// succeeded, and only when the head is in this repository. The branch name is never taken
+    /// from the caller: it comes from the pull request itself, so this cannot be turned into
+    /// "delete an arbitrary ref". That is why it stays under
+    /// `pr:merge` rather than the git-level `delete` flag — it completes the merge instead of
+    /// deleting something of its own.
+    pub async fn merge_pull_request(
+        &self,
+        auth: &Authorized<'_>,
+        target: &MergeTarget,
         method: Option<&str>,
         title: Option<&str>,
         message: Option<&str>,
         delete_branch: bool,
     ) -> Result<MergeResult, GhError> {
         auth.ensure(Resource::Pr, Action::Merge)?;
-        // Look the PR up first only when the head branch will be needed: the merge response carries
-        // the SHA but not the branch name.
-        let head = if delete_branch {
-            let pr: Value = self
-                .rest::<Value>(
-                    "GET",
-                    &format!("/repos/{}/pulls/{number}", auth.repo()),
-                    None,
-                )
-                .await?;
-            pointer_str(&pr, "/head/ref")
-        } else {
-            String::new()
-        };
-        let mut payload = json!({});
+        let mut payload = json!({"sha": target.head_sha});
         if let Some(m) = method {
             payload["merge_method"] = json!(m);
         }
@@ -1746,7 +1775,7 @@ impl GitHub {
         let out: Value = self
             .rest(
                 "PUT",
-                &format!("/repos/{}/pulls/{number}/merge", auth.repo()),
+                &format!("/repos/{}/pulls/{}/merge", auth.repo(), target.number),
                 Some(payload),
             )
             .await?;
@@ -1754,6 +1783,13 @@ impl GitHub {
         // and a branch left standing after a merge is recoverable where a branch deleted
         // without one is not.
         let merged = out.get("merged").and_then(Value::as_bool).unwrap_or(false);
+        // A head in another repository (a fork, under `merge_any_head`) is not ours to delete, and
+        // its name, deleted here, would be a same-named branch of this repository.
+        let head = if delete_branch && target.head_repo.eq_ignore_ascii_case(auth.repo()) {
+            target.head.clone()
+        } else {
+            String::new()
+        };
         let mut res = MergeResult {
             merged,
             sha: str_at(&out, "sha"),
@@ -3297,8 +3333,12 @@ mod tests {
         let g = gh();
         // Proof of pr:create cannot drive a merge (it reaches neither upstream nor the token store).
         assert!(matches!(
-            g.merge_pull_request(&auth, 1, None, None, None, false)
+            g.merge_pull_request(&auth, &MergeTarget::default(), None, None, None, false)
                 .await,
+            Err(GhError::Denied(_))
+        ));
+        assert!(matches!(
+            g.merge_target(&auth, 1).await,
             Err(GhError::Denied(_))
         ));
         assert!(matches!(

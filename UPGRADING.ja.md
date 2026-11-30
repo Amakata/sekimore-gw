@@ -44,6 +44,7 @@
 | 0.2.66 〜 0.2.68 | 下の 0.2.69。**`devcontainer.json` か `post-create.sh` を編集した場合だけ** |
 | 0.2.69 〜 0.2.70 | 下の 0.2.71。**すべてのプロジェクト: Dockerfile に `sgw-install-ai` の行があるか確かめ、Rebuild Container** |
 | 0.2.71 〜 0.2.83 | 下の 0.2.84。**自前の Squid テンプレートがある場合だけ** |
+| 0.2.84 | 下の 0.2.85。**エージェントが pull request をマージする場合だけ** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -959,3 +960,26 @@ gateway は、テンプレートを `/etc/squid/templates/squid.conf.template` �
 gateway はその行のあるテンプレートを拒み、ログに行を示し、Squid の設定を書きません。宛先の
 `http_access` は生成されるブロックから来るので、それを書いていないテンプレートは何もしなくて
 かまいません。
+
+## 0.2.85 pr merge が pull request の base と head を検査する
+
+`pr merge` はマージの前に pull request を引き、これまでマージしていた次の 2 種類を拒否します。
+
+- **base が `bases` の範囲外。** `bases` はこれまでも、pull request を開ける base と変更できる base を
+  制限していましたが、ほかの base へのマージは通っていました。`repos[].bases` に無いブランチへの
+  マージをエージェントに任せていたプロジェクトは、そのブランチを `bases` に加えます（glob も使えます）。
+- **エージェントが自分では開けなかった head**: `push` の範囲外のブランチ、または fork のブランチ。
+  他人の pull request（同僚のブランチ、依存更新のボットなど）のマージをエージェントに任せていた
+  プロジェクトは、そのリポジトリに `merge_any_head: true` を設定します。
+
+```yaml
+relay:
+  project:
+    repos:
+      - { name: Org/App, mode: read-write, bases: [main, release/*], merge_any_head: true }
+```
+
+`merge_any_head` は `delete_merged_branch` と同じく、プロジェクト全体や upstream ごとにも書けます。
+エージェントが自分で開いた pull request を、`bases` にある base へマージするだけなら、何もする必要はありません。
+`sekimore-relay config` はリポジトリごとに `merge_any_head=` を表示し、有効なリポジトリでは
+`sgw-agent whoami` もそう表示します。
