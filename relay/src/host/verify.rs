@@ -781,7 +781,7 @@ pub fn node_version_of(path: &str) -> Option<&str> {
     rest.split('/').next().filter(|v| !v.is_empty())
 }
 
-/// What the `ai_tools` item says, from the script's line: (tone, message) in order.
+/// One line of the `ai_tools` item, with its tone.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Said {
     Ok(String),
@@ -815,6 +815,7 @@ fn in_mise_store(at: &str) -> bool {
     at.contains("/.local/share/mise/")
 }
 
+/// What `ai_tools` says about `AI_TOOLS_SCRIPT`'s line, in order.
 pub fn ai_tools_verdict(said: &str) -> Vec<Said> {
     let mut words = said.splitn(4, ' ');
     let (record, claude, codex, at) = (
