@@ -11,6 +11,27 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.0-alpha.9（2026-11-30）
+
+### Security
+
+- Squid が書く行はすべて `proxy_logs` の行になる。デコードできないバイト、既知の一覧にない結果、壊れた行で、クライアントが自分のリクエストをログのデータベースから外せた。そのような行は新しい `note` 列に印が付く (#589)
+- プロキシの follower は、読み取り・オープン・シークの失敗で止まらず再試行する。gateway は読んでいないリロード窓のファイルを消したり置き換えたりしないので、運用者の `reload-freeze` が残る (#589)
+
+### Fix
+
+- `allow_ips` / `block_ips` の 1,024 個を超えるアドレスの範囲は、設定を読むときに拒否される（起動時は gateway が起動せず、リロードは拒否）。以前は途中で切られ、`block_ips` の範囲の一部が塞がれなかった。CIDR で書くこと (#584)
+- `sgw config` と `sgw verify` は、大きすぎる `allow_ips` / `block_ips` の範囲を、それを覆う CIDR とともに報告する (#584)
+- `sekimore-relay config`、`sgw-agent whoami`、Web UI は、読み取り専用リポジトリの権限を `authorize` の判断どおりに表示する。プロジェクトの書き込み権限ではなく、読み取りだけ (#585)
+- プロキシの follower は、ローテートされた `access.log` を `tail -F` と同じく名前で追い、その場で切り詰められたファイルは先頭から読み直す (#583)
+- `firewall_blocks` は IPv6 の送信元アドレスを丸ごと記録する（`2001:db8::1` が `2001` に切れていた） (#583)
+- `maint reload-status` は gateway 自身が開いた窓を `/data/reload-window.json` から読み、過ぎたら閉じていると答える (#583)
+
+### Enhancement
+
+- dev の起動時に、gateway が dev と別の版で動いていればそれを示し、ホストで `sgw recreate` するよう案内する (#586)
+- `sgw verify` は gateway、各 forge サイドカー、dev の base が、プロジェクトの固定した版で動いているか確かめ、直し方（`sgw recreate` か Rebuild Container）を示す (#586)
+
 ## 0.3.0-alpha.8（2026-11-30）
 
 ### Security

@@ -12,6 +12,27 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0-alpha.9 (2026-11-30)
+
+### Security
+
+- Every line Squid logs is now a row in `proxy_logs`: a client could keep its own request out of the log database with an undecodable byte, a result outside the known lists or a malformed line. Such rows are marked in a new `note` column (#589)
+- The proxy follower retries a failed read, open or seek instead of ending until the gateway restarts; the gateway no longer removes or replaces a reload-window file it has not read, so an operator's `reload-freeze` is kept (#589)
+
+### Fix
+
+- An `allow_ips` / `block_ips` range over 1,024 addresses is refused when the config is read (start: the gateway does not start; reload: refused) instead of cut short, which left part of a `block_ips` range unblocked. Write a CIDR (#584)
+- `sgw config` and `sgw verify` report an oversized `allow_ips` / `block_ips` range, with the CIDRs that cover it (#584)
+- `sekimore-relay config`, `sgw-agent whoami` and the Web UI show a read-only repository's permissions as `authorize` decides them: its reads, not the project's writes (#585)
+- The proxy follower follows a rotated `access.log` by name, as `tail -F` does, and reads a file truncated in place from its start (#583)
+- A whole IPv6 source address is recorded in `firewall_blocks` (it was cut to `2001` for `2001:db8::1`) (#583)
+- `maint reload-status` reports the window the gateway itself opened, from `/data/reload-window.json`, and says closed once it has passed (#583)
+
+### Enhancement
+
+- dev's start-up names a gateway on another version than dev's own and says to run `sgw recreate` on the host (#586)
+- `sgw verify` checks that the gateway, each forge sidecar and dev's base run the versions the project pins, and says which to fix: `sgw recreate` or Rebuild Container (#586)
+
 ## 0.3.0-alpha.8 (2026-11-30)
 
 ### Security
