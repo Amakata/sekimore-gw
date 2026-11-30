@@ -32,6 +32,9 @@ cleanup() {
     docker network rm "${1}_internal-net" "${1}_internet" >/dev/null 2>&1 || true
 }
 
+# nothing left behind, also when a step fails
+trap 'for q in prop-s1slow prop-s1fail prop-main; do cleanup "$q"; done' EXIT
+
 # `dns P name/TYPE…`: one line per question, `name/TYPE RCODE [answers]` or `name/TYPE no answer`,
 # asked of the gateway from the client with busybox's nslookup (one try, 1 s)
 dns() {
@@ -171,7 +174,7 @@ sleep 3
         /api/proxy-logs /api/proxy-blocks /api/firewall-blocks /api/gateway-info \
         /api/domains/allowed /api/domains/unique /api/cache-stats /api/blocked-ips; do
         body=$(docker exec "$p-client" wget -q -T 5 -O- "http://$GW_LAN:8080$path" 2>&1 || true)
-        found=$(grep -o -- "$MARKER" <<<"$body" | wc -l | tr -d ' ')
+        found=$( (grep -o -- "$MARKER" <<<"$body" || true) | wc -l | tr -d ' ')
         hits=$((hits + found))
         echo "$path: ${#body} bytes, marker $found"
     done

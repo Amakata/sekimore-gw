@@ -54,8 +54,11 @@ check() { # check NAME CONDITION-RESULT(0/1) DETAIL
 # The status Squid answers `url` with, asked from the client through the gateway's Squid; 0 when
 # no HTTP answer came back.
 status() {
-    docker exec -e "http_proxy=http://$GW_LAN:3128" "$P-client" wget -S -q -T 5 -O /dev/null "$1" 2>&1 |
-        sed -n 's/^ *HTTP\/1\.[01] \([0-9][0-9][0-9]\).*/\1/p' | head -1 | grep . || echo 0
+    local out code
+    # wget exits non-zero on a 4xx: its output is what counts
+    out=$(docker exec -e "http_proxy=http://$GW_LAN:3128" "$P-client" wget -S -q -T 5 -O /dev/null "$1" 2>&1 || true)
+    code=$(sed -n 's/^ *HTTP\/1\.[01] \([0-9][0-9][0-9]\).*/\1/p' <<<"$out" | head -1)
+    echo "${code:-0}"
 }
 
 listener() { # listener NAME IP ALIAS...
