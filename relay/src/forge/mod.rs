@@ -118,6 +118,11 @@ pub struct Resolved {
     pub publishing: bool,
     /// The project's repositories (`Org/Repo`), which a search is scoped to and filtered back to
     pub repos: Vec<String>,
+    /// #553: the pull request `pr merge` merges, as the gateway checked it. The merge is pinned to
+    /// its head commit and deletes its head branch only when that is in the same repository; a
+    /// merge without it is refused
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_target: Option<crate::github::MergeTarget>,
 }
 
 /// A question the gateway asks before it can decide.
@@ -140,6 +145,8 @@ pub enum Query {
     CommitExists { sha: String },
     /// Whether `base` is an ancestor of `head` (or the same commit) on the upstream
     IsAncestor { base: String, head: String },
+    /// #553: a pull request's base, head branch and repository, and head commit, for `pr merge`
+    MergeTarget { number: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -149,6 +156,7 @@ pub enum Answer {
     Release(Option<ReleaseRef>),
     Id(String),
     Branch(String),
+    MergeTarget(crate::github::MergeTarget),
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use sekimore_relay::api::types::ApiRequest;
 use sekimore_relay::config::BootstrapMode;
-use sekimore_relay::policy::{Mode, RepoPolicy, SigningMode};
+use sekimore_relay::policy::{Mode, Project, RepoPolicy, SigningMode};
 
 fn req(repo: &str) -> ApiRequest {
     ApiRequest {
@@ -183,6 +183,7 @@ async fn whoami_shows_the_push_and_merge_rules_a_repository_has_beyond_the_defau
         .unwrap();
     lib.tags = vec!["v*".into()];
     lib.delete_merged_branch = true;
+    lib.merge_any_head = true;
     lib.delete = true;
     lib.force_push = true;
     lib.signing = SigningMode::Required;
@@ -207,6 +208,7 @@ async fn whoami_shows_the_push_and_merge_rules_a_repository_has_beyond_the_defau
     for want in [
         "tags   v* (annotated and signed)",
         "merge  --delete-branch allowed",
+        "merge  pull requests from any head, forks included (merge_any_head)",
         "delete branches and tags may be deleted, and an existing tag moved",
         "force  a push may rewrite a branch's history",
     ] {
@@ -2494,15 +2496,17 @@ async fn merge_sends_the_method_and_the_commit_message() {
     let (code, resp) = post(f.addr, "/pr/merge", Some(&f.token), &r).await;
     assert_eq!(code, 200, "{:?}", resp.error);
     let rec = recorded(&f.recorder);
-    assert_eq!(rec.len(), 1);
-    assert_eq!(rec[0].method, "PUT");
+    assert_eq!(rec.len(), 2, "the lookup, then the merge");
+    assert_eq!(rec[0].method, "GET");
+    assert_eq!(rec[0].path, "/api/v3/repos/LibOrg/awesome-lib/pulls/42");
+    assert_eq!(rec[1].method, "PUT");
     assert_eq!(
-        rec[0].path,
+        rec[1].path,
         "/api/v3/repos/LibOrg/awesome-lib/pulls/42/merge"
     );
-    assert_eq!(rec[0].body["merge_method"], "squash");
-    assert_eq!(rec[0].body["commit_title"], "Squashed title");
-    assert_eq!(rec[0].body["commit_message"], "the whole story");
+    assert_eq!(rec[1].body["merge_method"], "squash");
+    assert_eq!(rec[1].body["commit_title"], "Squashed title");
+    assert_eq!(rec[1].body["commit_message"], "the whole story");
 }
 
 #[tokio::test]
@@ -2529,8 +2533,9 @@ async fn a_squash_only_repository_is_no_longer_a_dead_end() {
 }
 
 #[tokio::test]
-async fn merge_without_options_still_sends_an_empty_body() {
-    // The old behaviour has to survive: no option given means no key in the request.
+async fn merge_without_options_sends_only_the_head_commit() {
+    // No option given means no option key in the request; the head commit the check saw goes up
+    // as `sha` (#553), so the upstream refuses if the branch moved since.
     let f = start_api(project_case_a(&["pr:merge"]), BootstrapMode::Auto, true).await;
     let r = ApiRequest {
         number: 42,
@@ -2539,14 +2544,8 @@ async fn merge_without_options_still_sends_an_empty_body() {
     let (code, resp) = post(f.addr, "/pr/merge", Some(&f.token), &r).await;
     assert_eq!(code, 200, "{:?}", resp.error);
     let rec = recorded(&f.recorder);
-    assert_eq!(rec.len(), 1);
-    assert!(
-        rec[0].body.get("merge_method").is_none(),
-        "{:?}",
-        rec[0].body
-    );
-    assert!(rec[0].body.get("commit_title").is_none());
-    assert!(rec[0].body.get("commit_message").is_none());
+    assert_eq!(rec.len(), 2);
+    assert_eq!(rec[1].body, serde_json::json!({"sha": "c0ffee"}));
 }
 
 #[tokio::test]
@@ -2614,6 +2613,146 @@ async fn the_branch_survives_a_merge_that_did_not_happen() {
         !recorded(&f.recorder).iter().any(|c| c.method == "DELETE"),
         "a failed merge must not delete the branch"
     );
+}
+
+// ---- #553: a merge checks the pull request's base and head ----
+
+/// Merge `number` in LibOrg/awesome-lib under `p`; the status, the error, and what reached upstream.
+async fn merge_in(p: Project, number: u64) -> (u16, Option<String>, Vec<common::Recorded>) {
+    let f = start_api(p, BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/merge", Some(&f.token), &r).await;
+    (code, resp.error, recorded(&f.recorder))
+}
+
+fn merge_was_sent(rec: &[common::Recorded]) -> bool {
+    rec.iter()
+        .any(|c| c.method == "PUT" && c.path.ends_with("/merge"))
+}
+
+fn case_a_merging(any_head: bool) -> Project {
+    let mut p = project_case_a(&["pr:merge"]);
+    p.repos[0].merge_any_head = any_head;
+    p
+}
+
+#[tokio::test]
+async fn a_merge_into_a_base_outside_bases_is_refused_before_anything_changes() {
+    // PR 4501 targets `release`; the repository allows `main`. With or without merge_any_head.
+    for any_head in [false, true] {
+        let (code, err, rec) = merge_in(case_a_merging(any_head), 4501).await;
+        assert_eq!(code, 403, "{err:?}");
+        let err = err.unwrap_or_default();
+        assert!(err.contains("#4501"), "{err}");
+        assert!(err.contains("release"), "names the base: {err}");
+        assert!(err.contains("bases"), "names the setting: {err}");
+        assert!(!merge_was_sent(&rec), "{rec:?}");
+        assert!(rec.iter().all(|c| c.method == "GET"), "only the lookup");
+    }
+}
+
+#[tokio::test]
+async fn a_merge_into_a_base_a_glob_matches_goes_through() {
+    let mut p = case_a_merging(false);
+    p.repos[0].bases = vec!["main".into(), "feat/*".into()];
+    let (code, err, rec) = merge_in(p, 4502).await;
+    assert_eq!(code, 200, "{err:?}");
+    assert!(merge_was_sent(&rec));
+}
+
+#[tokio::test]
+async fn empty_bases_still_merge_into_any_base() {
+    let mut p = case_a_merging(false);
+    p.repos[0].bases.clear();
+    let (code, err, rec) = merge_in(p, 4501).await;
+    assert_eq!(code, 200, "{err:?}");
+    assert!(merge_was_sent(&rec));
+}
+
+#[tokio::test]
+async fn a_head_outside_push_is_refused_unless_the_repository_opts_out() {
+    // PR 4503: someone else's branch, feature/teammate, in the same repository.
+    let (code, err, rec) = merge_in(case_a_merging(false), 4503).await;
+    assert_eq!(code, 403, "{err:?}");
+    let err = err.unwrap_or_default();
+    assert!(err.contains("feature/teammate"), "{err}");
+    assert!(err.contains("merge_any_head"), "names the way out: {err}");
+    assert!(!merge_was_sent(&rec));
+
+    let (code, err, rec) = merge_in(case_a_merging(true), 4503).await;
+    assert_eq!(code, 200, "{err:?}");
+    assert!(merge_was_sent(&rec));
+}
+
+#[tokio::test]
+async fn a_head_in_a_fork_is_refused_even_with_a_branch_name_push_allows() {
+    // PR 4504: sekimore/topic, but in attacker/awesome-lib. PR 4505: the fork is gone and the
+    // upstream names no head repository at all.
+    for n in [4504, 4505] {
+        let (code, err, rec) = merge_in(case_a_merging(false), n).await;
+        assert_eq!(code, 403, "#{n}: {err:?}");
+        assert!(err.unwrap_or_default().contains("fork"), "#{n}");
+        assert!(!merge_was_sent(&rec), "#{n}");
+
+        let (code, err, rec) = merge_in(case_a_merging(true), n).await;
+        assert_eq!(code, 200, "#{n} with merge_any_head: {err:?}");
+        assert!(merge_was_sent(&rec), "#{n}");
+    }
+}
+
+#[tokio::test]
+async fn merging_a_fork_never_deletes_a_branch_of_the_same_name_here() {
+    // PR 4508 comes from attacker/awesome-lib's `release`. With merge_any_head and
+    // delete_merged_branch both on, the merge goes through and LibOrg's own `release` stays.
+    let mut p = case_a_merging(true);
+    p.repos[0].delete_merged_branch = true;
+    let f = start_api(p, BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number: 4508,
+        delete_branch: true,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/merge", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let rec = recorded(&f.recorder);
+    assert!(merge_was_sent(&rec));
+    assert!(!rec.iter().any(|c| c.method == "DELETE"), "{rec:?}");
+}
+
+#[tokio::test]
+async fn a_lookup_that_fails_refuses_the_merge() {
+    // 4404 is not found, 4500 is an upstream error, 4507 names no head commit: none is merged.
+    for n in [4404, 4500, 4507] {
+        let (code, err, rec) = merge_in(case_a_merging(true), n).await;
+        assert_ne!(code, 200, "#{n}: {err:?}");
+        assert!(!merge_was_sent(&rec), "#{n}: {rec:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_closed_pull_request_is_left_to_the_upstream_to_refuse() {
+    // PR 4506 is already merged; its base and head pass, so the merge goes up as before and the
+    // upstream's refusal comes back. Nothing is deleted after it.
+    let mut p = case_a_merging(false);
+    p.repos[0].delete_merged_branch = true;
+    let f = start_api(p, BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number: 4506,
+        delete_branch: true,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/merge", Some(&f.token), &r).await;
+    assert_eq!(code, 502, "{:?}", resp.error);
+    assert!(
+        resp.error.unwrap_or_default().contains("not mergeable"),
+        "the upstream's answer"
+    );
+    let rec = recorded(&f.recorder);
+    assert!(merge_was_sent(&rec));
+    assert!(!rec.iter().any(|c| c.method == "DELETE"));
 }
 
 #[tokio::test]
@@ -3336,8 +3475,8 @@ async fn deleting_the_merged_branch_needs_the_operator_to_allow_it() {
     let (code, resp) = post(f.addr, "/pr/merge", Some(&f.token), &plain).await;
     assert_eq!(code, 200, "{:?}", resp.error);
     let rec = recorded(&f.recorder);
-    assert_eq!(rec.len(), 1, "only the merge itself");
-    assert_eq!(rec[0].method, "PUT");
+    assert_eq!(rec.len(), 2, "the lookup and the merge itself");
+    assert_eq!(rec[1].method, "PUT");
 }
 
 /// A pull request's head is meant to be a branch that arrived through the relay — pushed to

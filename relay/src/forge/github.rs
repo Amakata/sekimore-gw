@@ -139,7 +139,7 @@ impl ForgeRelay for GitHubRelay {
             "/ci/dispatch" => ci_dispatch(gh, g, req).await,
             "/pr/review" => pr_review(gh, g, req).await,
             "/pr/resolve" => pr_resolve(gh, g, req).await,
-            "/pr/merge" => pr_merge(gh, g, req).await,
+            "/pr/merge" => pr_merge(gh, g, req, resolved).await,
             "/pr/close" => pr_close(gh, g, req).await,
             "/pr/reopen" => pr_reopen(gh, g, req).await,
             "/pr/update" => pr_update(gh, g, req).await,
@@ -215,6 +215,9 @@ impl ForgeRelay for GitHubRelay {
             Query::CommitExists { sha } => Answer::Bool(gh.commit_exists(need()?, sha).await?),
             Query::IsAncestor { base, head } => {
                 Answer::Bool(gh.is_ancestor(need()?, base, head).await?)
+            }
+            Query::MergeTarget { number } => {
+                Answer::MergeTarget(gh.merge_target(need()?, *number).await?)
             }
         })
     }
@@ -377,11 +380,31 @@ async fn pr_resolve(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
     })
 }
 
-async fn pr_merge(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
+/// #553: merges the pull request the gateway checked, never one looked up here: the number and head
+/// commit come from `resolved`, and the upstream refuses the merge if the head moved since.
+async fn pr_merge(
+    gh: &GitHub,
+    g: &Grant,
+    req: &ApiRequest,
+    resolved: &Resolved,
+) -> Result<ApiResponse, ApiError> {
+    g.ensure(Resource::Pr, Action::Merge)?;
+    let target = match &resolved.merge_target {
+        Some(t) if t.number == req.number && !t.head_sha.is_empty() => t,
+        _ => {
+            return Err(ApiError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!(
+                    "the merge of #{} arrived without the pull request the gateway checked; not merging (a gateway older than the github relay sidecar sends none: `sgw recreate` moves both to one version)",
+                    req.number
+                ),
+            })
+        }
+    };
     let res = gh
         .merge_pull_request(
             g,
-            req.number,
+            target,
             opt(&req.method),
             opt(&req.title),
             opt(&req.body),
@@ -1790,5 +1813,40 @@ mod boundary {
             .await
             .unwrap_err();
         assert_eq!(e.status, hyper::StatusCode::FORBIDDEN, "{}", e.message);
+    }
+
+    /// #553: the relay merges only the pull request the gateway checked. Without it (a gateway
+    /// older than this relay), or with one for another number, nothing is merged; a token-store
+    /// error here would mean the call got as far as the upstream.
+    #[tokio::test]
+    async fn a_merge_without_the_checked_pull_request_is_refused() {
+        let p = Project::new("case-a")
+            .with_repo("Org/Repo", Mode::ReadWrite, &[])
+            .grant("pr:merge");
+        let auth = p
+            .authorize("Org/Repo", Resource::Pr, Action::Merge)
+            .unwrap();
+        let req = crate::api::types::ApiRequest {
+            number: 7,
+            ..Default::default()
+        };
+        let checked = |number: u64, sha: &str| Resolved {
+            merge_target: Some(crate::github::MergeTarget {
+                number,
+                base: "main".into(),
+                head: "sekimore/x".into(),
+                head_repo: "Org/Repo".into(),
+                head_sha: sha.into(),
+            }),
+            ..Resolved::default()
+        };
+        for resolved in [Resolved::default(), checked(8, "c0ffee"), checked(7, "")] {
+            let e = relay()
+                .call("/pr/merge", &[Grant::for_test(&auth)], &req, &resolved)
+                .await
+                .unwrap_err();
+            assert_eq!(e.status, hyper::StatusCode::BAD_GATEWAY, "{resolved:?}");
+            assert!(e.message.contains("not merging"), "{}", e.message);
+        }
     }
 }

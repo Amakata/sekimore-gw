@@ -449,6 +449,23 @@ impl SocketRelay {
         Ok(f.then.finish(&body))
     }
 
+    /// A sidecar from before a query was added refuses it as a request it cannot read. Said
+    /// plainly, since the decision that needed the answer is not made (#553: `pr merge`). Only in
+    /// the window between updating one and the other: `sgw recreate` moves both.
+    fn older_than_the_gateway(&self, query: &Query, e: &WireError) -> Option<ApiError> {
+        let kind = serde_json::to_value(query).ok()?;
+        let kind = kind.get("query")?.as_str()?;
+        let unknown = e.status == StatusCode::BAD_REQUEST.as_u16()
+            && e.message.contains(&format!("unknown variant `{kind}`"));
+        unknown.then(|| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!(
+                "the {name} relay sidecar is older than the gateway and cannot answer {kind}, so the operation is not done; ask a human to run `sgw recreate`, which moves the gateway and the sekimore-{name} service to one version",
+                name = self.name
+            ),
+        })
+    }
+
     fn missing(&self, what: &str) -> ApiError {
         ApiError {
             status: StatusCode::BAD_GATEWAY,
@@ -493,7 +510,9 @@ impl ForgeRelay for SocketRelay {
         };
         let reply = self.post("/query", &body).await?;
         if let Some(e) = reply.error {
-            return Err(e.into_api());
+            return Err(self
+                .older_than_the_gateway(query, &e)
+                .unwrap_or_else(|| e.into_api()));
         }
         reply.answer.ok_or_else(|| self.missing("answer"))
     }

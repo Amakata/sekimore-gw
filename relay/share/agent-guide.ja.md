@@ -150,7 +150,7 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 2. `git push origin HEAD:refs/heads/<branch>` を実行します。`<branch>` は `sgw-agent whoami` の `push` に合う名前にします。
 3. `sgw-agent pr create --head <branch> --base main --title "…" --body="…"` を実行します。
 4. `sgw-agent pr status --number N` が成功を示すまで待ちます。チェックが失敗したら `sgw-agent ci log` を読みます。
-5. 権限があり、人間がマージを承認していれば、`sgw-agent pr merge --number N` を実行します。タグは `git push origin vX.Y.Z` で push します。push できるのは、タグが許可されたリポジトリだけです。
+5. 権限があり、人間がマージを承認していれば、`sgw-agent pr merge --number N` を実行します。関所がマージするのは、base が `bases` に許された pull request だけです。既定では、head が自分で push できるブランチ（`push` の範囲内、同じリポジトリ、fork ではない）であるものに限られます。リポジトリが head の制限を外している場合、`whoami` に `merge  pull requests from any head` と表示されます。タグは `git push origin vX.Y.Z` で push します。push できるのは、タグが許可されたリポジトリだけです。
 6. タグを push したら、`sgw-agent release create --tag vX.Y.Z` でそのタグから Release を作成します。本文は前のタグ以降にマージされた PR をもとに GitHub が生成するので、自分で書く必要はありません。本文を自分で書く場合は `--notes` か `--notes-file` を渡します。公開を人間に任せる場合は `--draft` を渡します。draft を公開するには `sgw-agent release edit --tag vX.Y.Z --draft false` を実行します。これには `release:publish` が必要です。
 
 ## よくある拒否メッセージ
@@ -170,6 +170,8 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `denied: pr:merge is not allowed by policy` | 権限がない | 人間にマージを依頼する |
 | `denied: token expired` | 案件トークンの有効期限が切れた | トークンは自動で更新される。拒否が続く場合は、人間に agent-setup の再実行を依頼する |
 | `head X is not allowed` | PR の head が `push` の範囲外か、fork を指している | 先に関所経由でブランチを push し、そのブランチから PR を作成する |
+| `merging #N is not allowed: its base branch X …` | pull request の base が `bases` の範囲外 | マージのために base を変えない。人間にマージを頼む |
+| `merging #N is not allowed: its head X …` | 自分で push できるブランチから開かれた pull request ではない（他人やボットのブランチ、fork） | 人間にマージを頼む。こうした pull request をマージする役目なら、`merge_any_head` の設定を頼む |
 | `known_hosts … has no entry for X` | ゲートウェイに上流のホスト鍵がない | **自分では解決できない。** 対処は Docker を動かしているホストでの `sgw login`。メッセージ全体を人間に伝える |
 | `no upstream token for …` | 運用者がゲートウェイにログインしていない | これも自分では解決できない。対処はホストでの `sgw login` |
 | `the secret store is locked …` | ゲートウェイはトークンを保持しているが、誰もストアを解錠していない | これも自分では解決できない。対処はホストでの `sgw unlock`。ログインでは解決しない |

@@ -354,6 +354,10 @@ pub struct RepoPolicy {
     /// 0.2.9: delete the head branch once `pr merge` succeeds. Only the branch just merged, which
     /// is why it is not the same authority as `delete`
     pub delete_merged_branch: bool,
+    /// #553: whether `pr merge` may merge a pull request whose head did not come through the
+    /// relay — a branch outside `push`, or one in another repository (a fork). False by default:
+    /// the agent merges its own work. `bases` applies either way
+    pub merge_any_head: bool,
     /// 0.2.27 (#89): a pushed tag has to be an annotated tag object carrying a signature block.
     /// Presence, not validity — whose keys count is not something the configuration knows yet.
     /// A lightweight tag (a bare commit sha) and an annotated tag made with `tag.gpgsign=false`
@@ -381,6 +385,7 @@ impl RepoPolicy {
             delete: false,
             force_push: false,
             delete_merged_branch: false,
+            merge_any_head: false,
             signed_tags: true,
             signing: SigningMode::default(),
             allow: Vec::new(),
@@ -420,6 +425,49 @@ impl RepoPolicy {
             }
             None => self.allows_push(head),
         }
+    }
+    /// Whether `pr merge` may merge pull request `number`, as the upstream described it.
+    ///
+    /// The base has to match `bases`, as it does for `pr create`: otherwise a pull request someone
+    /// else opened against a branch the agent may not target could be merged into it. The head
+    /// has to be one the agent could have opened from — `allows_head`'s model, where a pull
+    /// request's head arrived through the relay — so a branch `push` allows, in this repository
+    /// and not a fork. `merge_any_head` lifts the head rule, never the base rule.
+    ///
+    /// `head_repo` is the head's `Org/Repo`, empty when the upstream no longer knows it (a
+    /// deleted fork); empty never matches.
+    pub fn allows_merge(
+        &self,
+        number: u64,
+        base: &str,
+        head: &str,
+        head_repo: &str,
+    ) -> Result<(), Denied> {
+        if !self.allows_base(base) {
+            return Err(Denied::MergeBaseNotAllowed {
+                number,
+                base: base.to_string(),
+            });
+        }
+        if self.merge_any_head {
+            return Ok(());
+        }
+        if !head_repo.eq_ignore_ascii_case(&self.full_name) {
+            let owner = head_repo.split_once('/').map_or(head_repo, |(o, _)| o);
+            return Err(Denied::MergeHeadNotAllowed {
+                number,
+                head: format!("{}:{head}", if owner.is_empty() { "?" } else { owner }),
+                fork: true,
+            });
+        }
+        if !self.allows_push(head) {
+            return Err(Denied::MergeHeadNotAllowed {
+                number,
+                head: head.to_string(),
+                fork: false,
+            });
+        }
+        Ok(())
     }
     pub fn can_write(&self) -> bool {
         self.mode == Mode::ReadWrite
@@ -522,6 +570,18 @@ pub enum Denied {
     HeadNotAllowed {
         branch: String,
     },
+    /// #553: `pr merge` on a pull request whose base `bases` does not match
+    MergeBaseNotAllowed {
+        number: u64,
+        base: String,
+    },
+    /// #553: `pr merge` on a pull request whose head did not come through the relay: outside
+    /// `push`, or in another repository (`fork`)
+    MergeHeadNotAllowed {
+        number: u64,
+        head: String,
+        fork: bool,
+    },
     /// Operation is not allowed by policy (denied by default)
     NotPermitted {
         resource: &'static str,
@@ -597,11 +657,28 @@ impl fmt::Display for Denied {
             Denied::RepoReadOnly { repo, project } => {
                 write!(f, "{repo} is read-only in project {project}")
             }
-            Denied::BaseNotAllowed { branch } => write!(f, "base branch {branch} is not allowed"),
+            Denied::BaseNotAllowed { branch } => {
+                write!(f, "base branch {branch} is not allowed (repos[].bases)")
+            }
             Denied::HeadNotAllowed { branch } => write!(
                 f,
                 "head {branch} is not allowed: a pull request has to come from a branch this project may push to (repos[].push, default sekimore/*), in this repository"
             ),
+            Denied::MergeBaseNotAllowed { number, base } => write!(
+                f,
+                "merging #{number} is not allowed: its base branch {base} is not one this repository allows (repos[].bases)"
+            ),
+            Denied::MergeHeadNotAllowed { number, head, fork } => {
+                let why = if *fork {
+                    "is in another repository (a fork)"
+                } else {
+                    "is not a branch this project may push to (repos[].push, default sekimore/*)"
+                };
+                write!(
+                    f,
+                    "merging #{number} is not allowed: its head {head} {why}. The agent merges only pull requests it could have opened itself; to merge others, set merge_any_head: true for the repository"
+                )
+            }
             Denied::NotPermitted { resource, action } => {
                 write!(f, "{resource}:{action} is not allowed by policy")
             }
@@ -668,6 +745,8 @@ impl Denied {
             Denied::RepoReadOnly { .. } => "repo_read_only",
             Denied::BaseNotAllowed { .. } => "base_not_allowed",
             Denied::HeadNotAllowed { .. } => "head_not_allowed",
+            Denied::MergeBaseNotAllowed { .. } => "merge_base_not_allowed",
+            Denied::MergeHeadNotAllowed { .. } => "merge_head_not_allowed",
             Denied::NotPermitted { .. } | Denied::CommandNotPermitted { .. } => "not_permitted",
             Denied::BoardNotPermitted { .. } => "board_not_permitted",
             Denied::UnsupportedCommand { .. } => "unsupported_command",
@@ -1696,6 +1775,77 @@ mod tests {
         assert!(!p.repos[0].allows_push("feat/login"));
         p.repos[0].bases = vec![];
         assert!(p.authorize_pr("Org/App", "anything").is_ok());
+    }
+
+    /// #553: a merge takes the base rule of `pr create`, and the head rule unless the repository
+    /// opts out. The cases sit just outside each boundary.
+    #[test]
+    fn allows_merge_checks_the_base_and_the_head_the_agent_could_have_opened() {
+        let mut r = RepoPolicy::new("Org/App", Mode::ReadWrite);
+        r.bases = vec!["main".into(), "feat/*".into()];
+        assert_eq!(r.allows_merge(1, "main", "sekimore/x", "Org/App"), Ok(()));
+        assert_eq!(
+            r.allows_merge(1, "feat/a/b", "sekimore/x", "Org/App"),
+            Ok(())
+        );
+        // the repository's own name in another case is still the repository
+        assert_eq!(r.allows_merge(1, "main", "sekimore/x", "org/app"), Ok(()));
+        for base in ["mainline", "feat", "release/main"] {
+            assert_eq!(
+                r.allows_merge(7, base, "sekimore/x", "Org/App"),
+                Err(Denied::MergeBaseNotAllowed {
+                    number: 7,
+                    base: base.into()
+                }),
+                "{base}"
+            );
+        }
+        // a head outside push, and the base's own namespace is no push permission
+        for head in ["feature/x", "feat/x", "sekimorex"] {
+            assert_eq!(
+                r.allows_merge(7, "main", head, "Org/App"),
+                Err(Denied::MergeHeadNotAllowed {
+                    number: 7,
+                    head: head.into(),
+                    fork: false
+                }),
+                "{head}"
+            );
+        }
+        // a fork, even with a branch name push allows; a name sharing a prefix; a deleted fork
+        for (repo, shown) in [
+            ("attacker/App", "attacker:sekimore/x"),
+            ("Org/App-fork", "Org:sekimore/x"),
+            ("Org/Ap", "Org:sekimore/x"),
+            ("", "?:sekimore/x"),
+        ] {
+            assert_eq!(
+                r.allows_merge(7, "main", "sekimore/x", repo),
+                Err(Denied::MergeHeadNotAllowed {
+                    number: 7,
+                    head: shown.into(),
+                    fork: true
+                }),
+                "{repo:?}"
+            );
+        }
+        // the opt-out lifts the head rule and nothing else
+        r.merge_any_head = true;
+        assert_eq!(r.allows_merge(1, "main", "feature/x", "Org/App"), Ok(()));
+        assert_eq!(
+            r.allows_merge(1, "main", "dependabot/x", "attacker/App"),
+            Ok(())
+        );
+        assert!(r
+            .allows_merge(1, "production", "sekimore/x", "Org/App")
+            .is_err());
+        // empty bases allow every base
+        r.bases.clear();
+        r.merge_any_head = false;
+        assert_eq!(
+            r.allows_merge(1, "anything", "sekimore/x", "Org/App"),
+            Ok(())
+        );
     }
 
     #[test]

@@ -295,6 +295,11 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
         || truthy(&cfg::get_or(&relay, "allow_delete", PyValue::Bool(false))?);
     let default_force_push = truthy(&cfg::get_or(&project, "force_push", PyValue::Bool(false))?);
     let default_signed_tags = truthy(&cfg::get_or(&project, "signed_tags", PyValue::Bool(true))?);
+    let default_merge_any_head = truthy(&cfg::get_or(
+        &project,
+        "merge_any_head",
+        PyValue::Bool(false),
+    )?);
     let default_signing = match py_get(&project, "signing")? {
         Some(v) if truthy(v) => py_str(v),
         _ => "optional".to_string(),
@@ -410,7 +415,8 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
         let force_push = pick("force_push")?.map_or(default_force_push, |v| truthy(&v));
         let signed_tags = pick("signed_tags")?.map_or(default_signed_tags, |v| truthy(&v));
         let signing = pick("signing")?.map_or_else(|| default_signing.clone(), |v| py_str(&v));
-        repos.push(obj([
+        let merge_any_head = pick("merge_any_head")?.map_or(default_merge_any_head, |v| truthy(&v));
+        let mut repo = obj([
             ("name", Json::Str(name)),
             (
                 "mode",
@@ -425,7 +431,12 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
             ("signing", Json::Str(signing)),
             ("permissions", Json::strs(&effective)),
             ("host", Json::str(host)),
-        ]));
+        ]);
+        // #553: only where it is on, so a configuration without it answers as it always has
+        if let (true, Json::Obj(fields)) = (merge_any_head, &mut repo) {
+            fields.push(("merge_any_head".into(), Json::Bool(true)));
+        }
+        repos.push(repo);
     }
 
     let state_dir = py_str(&cfg::get_or(&relay, "state_dir", s("/data/relay"))?);
@@ -1304,6 +1315,41 @@ pub fn stats(view: &UiView, now: f64) -> Py<Json> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// #553: `merge_any_head` is shown on a repository where it is in force — its own value, else
+    /// its upstream layer's, else the project's — and is absent where it is off, as in the record.
+    #[test]
+    fn merge_any_head_is_shown_only_where_it_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        std::fs::write(
+            &path,
+            "domain_handlers:\n  github.com: {handler: git-relay}\n  z.example.com: {handler: git-relay}\nrelay:\n  project:\n    merge_any_head: true\n    upstreams:\n      z.example.com:\n        merge_any_head: false\n        repos:\n          - {name: Corp/Layer}\n          - {name: Corp/Own, merge_any_head: true}\n    repos:\n      - {name: Org/Default}\n      - {name: Org/Off, merge_any_head: false}\n",
+        )
+        .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&build_config(&cfg::load(&path)).unwrap().json.to_text()).unwrap();
+        let repos = v.get("repos").and_then(|r| r.as_array()).unwrap();
+        let shown: Vec<(&str, Option<&serde_json::Value>)> = repos
+            .iter()
+            .map(|r| {
+                (
+                    r.get("name").and_then(|n| n.as_str()).unwrap(),
+                    r.get("merge_any_head"),
+                )
+            })
+            .collect();
+        let on = json!(true);
+        assert_eq!(
+            shown,
+            [
+                ("Org/Default", Some(&on)),
+                ("Org/Off", None),
+                ("Corp/Layer", None),
+                ("Corp/Own", Some(&on))
+            ]
+        );
+    }
 
     #[test]
     fn parse_ts_reads_rfc3339_with_and_without_a_fraction() {

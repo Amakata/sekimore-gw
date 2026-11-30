@@ -95,7 +95,7 @@
   "agent.pr.comment": "Comment on a pull request",
   "agent.pr.review": "Review a pull request",
   "agent.pr.review.event": "APPROVE / REQUEST_CHANGES / COMMENT",
-  "agent.pr.merge": "Merge a pull request",
+  "agent.pr.merge": "Merge a pull request (its base must match bases; by default only one opened from a branch you can push)",
   "agent.pr.merge.method": "Merge method: merge / squash / rebase (default: the repository's own)",
   "agent.pr.merge.title": "Title of the merge commit",
   "agent.pr.merge.message": "Body of the merge commit (write --message=\"…\" when it starts with -)",
