@@ -86,6 +86,36 @@ pub fn known_hosts_without(text: &str, hosts: &[String]) -> String {
     out
 }
 
+/// #521: the gateway's version, out of what ssh-keyscan printed: the relay's SSH banner as a
+/// comment line (`# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.3.0-alpha.8`), on stderr up to OpenSSH 9
+/// and on stdout from OpenSSH 10. The relay has sent its version there since its first release,
+/// so a gateway of any age answers, and nothing new is asked of it. Only a SemVer version is
+/// taken; nothing else the gateway sent is ever printed.
+pub fn banner_version(keyscan_output: &str) -> Option<String> {
+    const BANNER: &str = "SSH-2.0-sekimore-relay_";
+    keyscan_output.lines().find_map(|l| {
+        let rest = &l[l.find(BANNER)? + BANNER.len()..];
+        let v = rest.split_whitespace().next()?;
+        crate::version::ver_key(v).map(|_| v.to_string())
+    })
+}
+
+/// #521: the one line `setup` prints when the gateway is on another version than this dev
+/// container (`own`, the base's `sgw-agent`). Rebuild Container moves dev only, so an older gateway
+/// is the usual case and its fix is `sgw recreate`; a newer one means dev was not rebuilt, or the
+/// two pins differ. `sgw verify` checks both against the pins, and dev's DNS.
+pub fn version_notice(gateway: &str, own: &str) -> Option<String> {
+    if gateway == own {
+        return None;
+    }
+    let what = format!("the gateway runs {gateway}, this dev container {own}");
+    Some(if crate::version::ver_lt(gateway, own) {
+        format!("[agent] WARNING: {what}: Rebuild Container moves only dev. On the host: sgw recreate, then sgw verify")
+    } else {
+        format!("[agent] WARNING: {what}: dev was not rebuilt, or the project pins differ. On the host: sgw verify")
+    })
+}
+
 /// The keyscan output with each key line's first field replaced by `hostnames`.
 pub fn known_hosts_lines(keyscan: &str, hostnames: &str) -> String {
     let mut out = String::new();
@@ -704,21 +734,24 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
         }
     }
     khtext = known_hosts_without(&khtext, &drop);
+    let mut gateway_version: Option<String> = None;
     for u in &git_domains {
         let mut scan = String::new();
         for i in 0..3 {
             if i > 0 {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            if let Ok(out) = run(Command::new(&s.ssh_keyscan).args([
-                "-T",
-                "3",
-                "-p",
-                &u.port.to_string(),
-                &gw.to_string(),
-            ])) {
+            let out = Command::new(&s.ssh_keyscan)
+                .args(["-T", "3", "-p", &u.port.to_string(), &gw.to_string()])
+                .output();
+            if let Some(o) = out.ok().filter(|o| o.status.success()) {
+                let out = String::from_utf8_lossy(&o.stdout);
                 if !out.trim().is_empty() {
-                    scan = out;
+                    if gateway_version.is_none() {
+                        gateway_version = banner_version(&out)
+                            .or_else(|| banner_version(&String::from_utf8_lossy(&o.stderr)));
+                    }
+                    scan = out.into_owned();
                     break;
                 }
             }
@@ -738,6 +771,12 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
         khtext.push_str(&known_hosts_lines(&scan, &hostnames));
     }
     std::fs::write(&kh, khtext).context("write known_hosts")?;
+    if let Some(line) = gateway_version
+        .as_deref()
+        .and_then(|v| version_notice(v, env!("CARGO_PKG_VERSION")))
+    {
+        println!("{line}");
+    }
     chown(&kh, &owner)?;
     chmod(&kh, 0o644)?;
 
@@ -875,6 +914,46 @@ mod tests {
         assert_eq!(
             domains_string(&with_default_first(vec![], "github.com", 22)),
             "github.com:22"
+        );
+    }
+
+    /// #521: the version comes off the relay's banner in keyscan's output, and nothing else
+    #[test]
+    fn the_gateways_version_is_read_off_the_ssh_banner_and_nothing_else() {
+        let stderr = "# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.3.0-alpha.7\n# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.3.0-alpha.7\n";
+        assert_eq!(banner_version(stderr).as_deref(), Some("0.3.0-alpha.7"));
+        assert_eq!(
+            banner_version("# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.2.85\r\n").as_deref(),
+            Some("0.2.85")
+        );
+        // no version, another server, or something that is not a version: nothing
+        for bad in [
+            "",
+            "# 10.0.0.2:22 SSH-2.0-sekimore-relay\n",
+            "# 10.0.0.2:22 SSH-2.0-OpenSSH_9.6\n",
+            "# 10.0.0.2:22 SSH-2.0-sekimore-relay_latest\n",
+            "# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.3.0;rm -rf /\n",
+            "# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.3.0-\x1b[31mred\n",
+            "# 10.0.0.2:22 SSH-2.0-sekimore-relay_1.2\n",
+        ] {
+            assert_eq!(banner_version(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_version_notice_names_the_fix_for_each_direction() {
+        assert_eq!(version_notice("0.3.0-alpha.8", "0.3.0-alpha.8"), None);
+        assert_eq!(
+            version_notice("0.3.0-alpha.7", "0.3.0-alpha.8").as_deref(),
+            Some("[agent] WARNING: the gateway runs 0.3.0-alpha.7, this dev container 0.3.0-alpha.8: Rebuild Container moves only dev. On the host: sgw recreate, then sgw verify")
+        );
+        assert_eq!(
+            version_notice("0.2.85", "0.3.0-alpha.8").as_deref(),
+            Some("[agent] WARNING: the gateway runs 0.2.85, this dev container 0.3.0-alpha.8: Rebuild Container moves only dev. On the host: sgw recreate, then sgw verify")
+        );
+        assert_eq!(
+            version_notice("0.3.0", "0.3.0-alpha.8").as_deref(),
+            Some("[agent] WARNING: the gateway runs 0.3.0, this dev container 0.3.0-alpha.8: dev was not rebuilt, or the project pins differ. On the host: sgw verify")
         );
     }
 

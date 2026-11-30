@@ -36,6 +36,9 @@ printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
 # 0.3.0-alpha.5: the relay's maint and ready; a gateway from before has neither (clap's 2)
 case "$*" in *"sekimore-relay maint --help"*|*"sekimore-relay ready"*)
   [ -n "${{FAKE_OLD_GATEWAY:-}}" ] && exit 2; exit 0 ;; esac
+# #521: each part's own version; dev is exec'd as vscode
+case "$*" in *"-u vscode cid123 sekimore-relay --version"*) echo "sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}"; exit 0 ;;
+  *"sekimore-relay --version"*) echo "sekimore-relay ${{FAKE_GW_VERSION:-0.3.0-alpha.8}}"; exit 0 ;; esac
 # #362: the store's state word, for the unlock step
 case "$*" in *"sekimore-relay store-status"*) echo "${{FAKE_STORE:-unlocked}}"; exit 0 ;; esac
 # #480: the gateway's config.yml, and the services the compose declares
@@ -686,6 +689,53 @@ fn verify_reports_every_item_with_its_ledger_rows() {
     assert!(stdout.contains("verify: FAILED"), "{stdout}");
     assert!(
         stdout.contains("[dev.passthrough, passthrough.upstream]: no 443 target configured"),
+        "{stdout}"
+    );
+}
+
+/// #521: the gateway, its sidecar and dev's base, each against the version the project pins;
+/// an old gateway beside a rebuilt dev fails with `sgw recreate`
+#[test]
+fn verify_compares_each_part_with_its_pin() {
+    let f = fixture();
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(
+        dc.join("docker-compose.yml"),
+        "services:\n  sekimore-gw:\n    image: ghcr.io/amakata/sekimore-gw:0.3.0-alpha.8\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dc.join("Dockerfile"),
+        "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.0-alpha.8-trixie\n",
+    )
+    .unwrap();
+    let title = "gateway, sidecars and dev's base: on the versions the project pins";
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l == format!("OK   {title}")),
+        "{stdout}"
+    );
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_GW_VERSION", "0.3.0-alpha.7")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1));
+    for line in [
+        format!("== {title}"),
+        "❌ FAIL: the gateway runs 0.3.0-alpha.7, docker-compose.yml pins 0.3.0-alpha.8: run sgw recreate on the host".to_string(),
+    ] {
+        assert!(stdout.lines().any(|l| l == line), "missing {line} in {stdout}");
+    }
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_DEV_VERSION", "0.3.0-alpha.7")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l
+            == "❌ FAIL: dev's base runs 0.3.0-alpha.7, the Dockerfile pins 0.3.0-alpha.8: Rebuild Container"),
         "{stdout}"
     );
 }

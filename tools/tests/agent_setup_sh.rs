@@ -216,6 +216,47 @@ fn ok(o: &Output) {
     assert!(o.status.success(), "{}", text(o));
 }
 
+/// #521: the gateway's version off the relay's banner in keyscan's output, against this container's
+/// sekimore-relay (9.9.9 in the shim): one line with the command when they differ, nothing when
+/// they agree or the banner carries no version.
+#[test]
+fn it_names_a_gateway_of_another_version_with_the_command() {
+    // the banner as OpenSSH 9 prints it (stderr) and as OpenSSH 10 does (stdout)
+    for (banner, to, expected) in [
+        ("SSH-2.0-sekimore-relay_0.2.85", ">&2", true),
+        ("SSH-2.0-sekimore-relay_0.2.85", "", true),
+        ("SSH-2.0-sekimore-relay_9.9.9", ">&2", false),
+        ("SSH-2.0-sekimore-relay", "", false),
+        ("SSH-2.0-sekimore-relay_9.9;x", ">&2", false),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let (shim, _) = shims(t.path(), Shims::default());
+        write_exec(
+            &shim.join("ssh-keyscan"),
+            &format!(
+                "#!/bin/bash\nhost=\"${{@: -1}}\"\necho \"# $host:22 {banner}\" {to}\necho \"$host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE\"\n"
+            ),
+        );
+        let (o, _) = run_traced(t.path(), &shim, &[], false);
+        ok(&o);
+        let out = String::from_utf8_lossy(&o.stdout);
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("the gateway runs"))
+            .collect();
+        if expected {
+            assert_eq!(
+                lines,
+                ["[agent] WARNING: the gateway runs 0.2.85, this dev container 9.9.9: if the gateway is the older, Rebuild Container moved only dev. On the host: sgw recreate, then sgw verify"],
+                "{}",
+                text(&o)
+            );
+        } else {
+            assert!(lines.is_empty(), "{banner}: {}", text(&o));
+        }
+    }
+}
+
 #[test]
 fn it_keeps_signing_when_the_host_gitconfig_is_copied_over_it() {
     // #145: the extension copied the host's user.signingkey over agent-setup's, and commits went

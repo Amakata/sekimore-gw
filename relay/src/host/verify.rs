@@ -42,6 +42,13 @@ pub const ITEMS: &[Item] = &[
         run: gateway_check,
     },
     Item {
+        name: "versions",
+        title: "gateway, sidecars and dev's base: on the versions the project pins",
+        edges: &[],
+        applies: always,
+        run: versions,
+    },
+    Item {
         name: "dev_dns",
         title: "dev: /etc/resolv.conf names the gateway",
         edges: &["dev.dns"],
@@ -359,6 +366,105 @@ fn gateway_check(ctx: &mut Ctx) -> anyhow::Result<()> {
         // check says exit 1 when a state it printed is red (#355)
         1 => ctx.warn("the relay's state needs attention: the lines above, or run: sgw check"),
         n => ctx.fail(&format!("sekimore-relay check exited {n}")),
+    }
+    Ok(())
+}
+
+/// The version `sekimore-relay --version` printed (`sekimore-relay 0.3.0-alpha.8`), when it is one.
+pub fn relay_version(out: &str) -> Option<String> {
+    let v = out.split_whitespace().nth(1)?;
+    crate::version::ver_key(v).map(|_| v.to_string())
+}
+
+/// What the `versions` item finds about one part.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Finding {
+    /// On its pin
+    Agrees(String),
+    /// Off its pin: what to say, with the step that moves it
+    Differs(String),
+    /// Nothing to compare: why
+    Unknown(String),
+}
+
+/// #521: one running part against the version the project pins for it. `fix` is the step that
+/// moves that part: `sgw recreate` for the gateway and its sidecars, Rebuild Container for dev.
+pub fn version_finding(
+    part: &str,
+    running: Option<&str>,
+    pin: Option<&str>,
+    file: &str,
+    fix: &str,
+) -> Finding {
+    match (running, pin) {
+        (_, None) => Finding::Unknown(format!("{file} pins no version for {part}")),
+        (None, Some(_)) => Finding::Unknown(format!("could not read the version {part} runs")),
+        (Some(r), Some(p)) if r == p => Finding::Agrees(format!("{part} {r}")),
+        (Some(r), Some(p)) => Finding::Differs(format!("{part} runs {r}, {file} pins {p}: {fix}")),
+    }
+}
+
+/// #521: Rebuild Container moves dev only, so a project whose pins moved can run an old gateway
+/// beside a new dev, and nothing else says so. Each part is asked for its own version
+/// (`sekimore-relay --version`, which every gateway, sidecar and base has), not its image tag.
+fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::docker::SIDECARS;
+    use super::update::{pinned_base, pinned_gateway};
+    let compose = std::fs::read_to_string(ctx.project.compose_dir.join("docker-compose.yml"))
+        .unwrap_or_default();
+    let dockerfile =
+        std::fs::read_to_string(ctx.project.compose_dir.join("Dockerfile")).unwrap_or_default();
+    let (gw_pin, base_pin) = (pinned_gateway(&compose), pinned_base(&dockerfile));
+    let ask = |c: Captured| (c.code == 0).then(|| relay_version(&c.stdout)).flatten();
+    let recreate = "run sgw recreate on the host";
+    let mut found = Vec::new();
+
+    let gw = ctx.gw(&["sekimore-relay", "--version"]).ok().and_then(ask);
+    found.push(version_finding(
+        "the gateway",
+        gw.as_deref(),
+        gw_pin.as_deref(),
+        "docker-compose.yml",
+        recreate,
+    ));
+    for name in SIDECARS {
+        // a sidecar the project does not run is not looked for
+        let Ok(cid) = ctx.docker.find_container(name) else {
+            continue;
+        };
+        let argv = ["sekimore-relay".to_string(), "--version".to_string()];
+        let v = ctx
+            .docker
+            .exec_capture(&cid, None, &argv)
+            .ok()
+            .and_then(ask);
+        found.push(version_finding(
+            &format!("the sidecar {name}"),
+            v.as_deref(),
+            gw_pin.as_deref(),
+            "docker-compose.yml",
+            recreate,
+        ));
+    }
+    let dev = ctx.dev(&["sekimore-relay", "--version"]).ok().and_then(ask);
+    found.push(version_finding(
+        "dev's base",
+        dev.as_deref(),
+        base_pin.as_deref(),
+        "the Dockerfile",
+        "Rebuild Container",
+    ));
+
+    let mut agree = Vec::new();
+    for f in found {
+        match f {
+            Finding::Agrees(s) => agree.push(s),
+            Finding::Differs(s) => ctx.fail(&s),
+            Finding::Unknown(s) => ctx.warn(&s),
+        }
+    }
+    if !ctx.item.bad {
+        ctx.ok(&format!("{}: as pinned", agree.join(", ")));
     }
     Ok(())
 }
@@ -1342,6 +1448,53 @@ mod tests {
             Some("lts")
         );
         assert_eq!(node_version_of("/home/vscode/.local/bin/codex"), None);
+    }
+
+    /// #521: each part against its own pin, the step that moves it named
+    #[test]
+    fn the_versions_item_names_what_moves_each_part() {
+        assert_eq!(
+            relay_version("sekimore-relay 0.3.0-alpha.8\n").as_deref(),
+            Some("0.3.0-alpha.8")
+        );
+        assert_eq!(relay_version("sekimore-relay\n"), None);
+        assert_eq!(relay_version("sekimore-relay dev-build\n"), None);
+        let f = |r: Option<&str>, p: Option<&str>| {
+            version_finding(
+                "the gateway",
+                r,
+                p,
+                "docker-compose.yml",
+                "run sgw recreate on the host",
+            )
+        };
+        assert_eq!(
+            f(Some("0.3.0-alpha.8"), Some("0.3.0-alpha.8")),
+            Finding::Agrees("the gateway 0.3.0-alpha.8".into())
+        );
+        assert_eq!(
+            f(Some("0.3.0-alpha.7"), Some("0.3.0-alpha.8")),
+            Finding::Differs(
+                "the gateway runs 0.3.0-alpha.7, docker-compose.yml pins 0.3.0-alpha.8: run sgw recreate on the host".into()
+            )
+        );
+        // a newer one than pinned is off its pin too
+        assert!(matches!(
+            f(Some("0.3.0"), Some("0.3.0-alpha.8")),
+            Finding::Differs(_)
+        ));
+        assert_eq!(
+            f(Some("0.3.0"), None),
+            Finding::Unknown("docker-compose.yml pins no version for the gateway".into())
+        );
+        assert_eq!(
+            f(None, Some("0.3.0")),
+            Finding::Unknown("could not read the version the gateway runs".into())
+        );
+        assert_eq!(
+            version_finding("dev's base", Some("0.3.0-alpha.7"), Some("0.3.0-alpha.8"), "the Dockerfile", "Rebuild Container"),
+            Finding::Differs("dev's base runs 0.3.0-alpha.7, the Dockerfile pins 0.3.0-alpha.8: Rebuild Container".into())
+        );
     }
 
     /// #274: Docker's default is named for what it is; the gateway's address anywhere in the
