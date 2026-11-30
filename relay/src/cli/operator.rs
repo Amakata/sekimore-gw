@@ -1193,7 +1193,7 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             rp.full_name.clone()
         };
         println!(
-            "  {:<40} {:<11} bases={:?} push={:?} tags={:?} delete={} force_push={} signed_tags={} delete_merged_branch={} signing={}",
+            "  {:<40} {:<11} bases={:?} push={:?} tags={:?} delete={} force_push={} signed_tags={} delete_merged_branch={} merge_any_head={} signing={}",
             shown,
             rp.mode.as_str(),
             rp.bases,
@@ -1203,6 +1203,7 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             rp.force_push,
             rp.signed_tags,
             rp.delete_merged_branch,
+            rp.merge_any_head,
             rp.signing.as_str()
         );
         let eff = r.project.effective_keys(rp);

@@ -554,6 +554,12 @@ async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiE
                 if r.delete_merged_branch {
                     line.push_str("\n  merge  --delete-branch allowed");
                 }
+                // #553: by default a merge takes only a head `push` allows, in this repository
+                if r.merge_any_head {
+                    line.push_str(
+                        "\n  merge  pull requests from any head, forks included (merge_any_head)",
+                    );
+                }
                 if r.delete {
                     line.push_str(
                         "\n  delete branches and tags may be deleted, and an existing tag moved",

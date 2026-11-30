@@ -95,7 +95,7 @@
   "agent.pr.comment": "Pull Request にコメントする",
   "agent.pr.review": "Pull Request をレビューする",
   "agent.pr.review.event": "APPROVE / REQUEST_CHANGES / COMMENT",
-  "agent.pr.merge": "Pull Request をマージする",
+  "agent.pr.merge": "Pull Request をマージする（base は bases に一致する必要がある。既定では自分が push できるブランチから開いたものだけ）",
   "agent.pr.merge.method": "マージ方法: merge / squash / rebase（省略時はリポジトリの既定）",
   "agent.pr.merge.title": "マージコミットのタイトル",
   "agent.pr.merge.message": "マージコミットの本文（- で始まるときは --message=\"…\" と書く）",

@@ -44,6 +44,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.2.66 – 0.2.68 | [0.2.69](#0269-the-hosts-credentials-stay-out-of-dev), **only if you edited `devcontainer.json` or `post-create.sh`** |
 | 0.2.69 – 0.2.70 | [0.2.71](#0271-claude-code-codex-and-the-skills-come-from-your-image), **everyone: check the Dockerfile has `sgw-install-ai`, then Rebuild Container** |
 | 0.2.71 – 0.2.83 | [0.2.84](#0284-the-squid-template-is-read-from-where-the-template-mounts-it), **only if you have your own Squid template** |
+| 0.2.84 | [0.2.85](#0285-pr-merge-checks-the-pull-requests-base-and-head), **only if the agent merges pull requests** |
 | 0.2.71 | [0.3.0-alpha.1](#030-alpha1-the-github-api-can-run-in-a-sidecar-prerelease), **only if you move to the 0.3 prerelease and want the github sidecar** |
 | 0.3.0-alpha.1 | [0.3.0-alpha.2](#030-alpha2-languages-live-in-optmise-prerelease), **only if your Dockerfile installs languages or writes under `/usr/local/share`** |
 | 0.3.0-alpha.2 | [0.3.0-alpha.3](#030-alpha3-sidecar-text-is-checked-and-recreate-starts-sidecars-prerelease), **only if you run a command sidecar or a GitHub Enterprise Server whose Actions storage is on a private address** |
@@ -1003,6 +1004,29 @@ decided by `allow_domains` like a request to any other address. The generated ru
 gateway refuses a template that has it, names the line in its log, and does not write Squid's
 configuration. The `http_access` lines for destinations come from the generated block, so a
 template that does not write them needs nothing.
+
+## 0.2.85 pr merge checks the pull request's base and head
+
+`pr merge` now looks the pull request up before merging it, and refuses two kinds it merged before:
+
+- **A base outside `bases`.** `bases` already limited which base a pull request could be opened
+  against or moved to; a merge into another base went through. A project that relied on the agent
+  merging into a branch not in `repos[].bases` adds that branch to `bases` (a glob works).
+- **A head the agent could not have opened from**: a branch outside `push`, or one in a fork. A
+  project that relied on the agent merging someone else's pull request — a teammate's branch, a
+  dependency bot's — sets `merge_any_head: true` for that repository:
+
+```yaml
+relay:
+  project:
+    repos:
+      - { name: Org/App, mode: read-write, bases: [main, release/*], merge_any_head: true }
+```
+
+`merge_any_head` can also be set for the whole project or per upstream, like `delete_merged_branch`.
+Nothing to do if the agent merges only the pull requests it opened, against a base in `bases`.
+`sekimore-relay config` shows `merge_any_head=` per repository, and `sgw-agent whoami` says so
+where it is on.
 
 ## 0.3.0-alpha.1 The GitHub API can run in a sidecar (prerelease)
 

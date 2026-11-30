@@ -339,9 +339,13 @@ async fn run_once(argv: &[String]) -> i32 {
 pub fn main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     // --help / --version / a parse error: before anything touches the network or the env file
-    let verbose = match parse(&argv) {
-        Ok(Parsed::Cli(c)) => c.verbose,
-        Ok(Parsed::Sidecar { verbose, .. }) => verbose,
+    // #495: the agent's commands print and speak to the relay over TCP, so a reader that goes
+    // away (`| head`) ends them as it ends `ls`. A command sidecar's commands take the same path
+    // (`sidecars::run`: one request to the relay, then its answer printed). `setup` runs git and
+    // ssh tools and keeps the default Rust gives it; see `crate::cli::sigpipe`.
+    let (verbose, quiet_on_broken_pipe) = match parse(&argv) {
+        Ok(Parsed::Cli(c)) => (c.verbose, matches!(c.cmd, Top::Agent(_))),
+        Ok(Parsed::Sidecar { verbose, .. }) => (verbose, true),
         Err(e) => e.exit(),
     };
     let level = match verbose {
@@ -354,6 +358,10 @@ pub fn main() -> i32 {
     )
     .try_init()
     .ok();
+    if quiet_on_broken_pipe {
+        crate::cli::sigpipe::end_quietly_on_broken_pipe();
+    }
+    crate::cli::sigpipe::probe();
 
     let env_file = std::env::var("SEKIMORE_AGENT_ENV_FILE")
         .ok()
