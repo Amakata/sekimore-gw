@@ -2,8 +2,8 @@
 #
 # tools/tests/paths_ledger.rs loads this into a graph and checks the rules that the bugs of
 # 2026-09-25 broke (#186, #190, #205, #212, #217, #220). The `paths` tool (tools/) answers
-# questions about it and draws it. src/paths.py and relay/src/paths.rs carry the same edge ids, and the
-# test refuses an id that is in one place and not the others.
+# questions about it and draws it. relay/src/paths.rs carries the same edge ids, and the test refuses
+# an id that is in one place and not the other.
 #
 # An edge is one connection one component opens. Every edge says:
 #   resolves       who turns the name into an address
@@ -130,8 +130,8 @@ edges:
     verifies_peer: none (the answer comes from the default route set by sgw-agent setup)
     presents: none
     audit: sqlite dns log
-    impl: [relay/src/gateway/dns.rs, src/dns_server.py, relay/src/agent_setup/discover.rs]
-    tests: [tests/unit/test_dns_server.py]
+    impl: [relay/src/gateway/dns.rs, relay/src/agent_setup/discover.rs]
+    tests: [relay/src/gateway/dns/tests.rs, relay/tests/equivalence/dns.rs]
 
   - id: dev.egress.direct
     from: dev
@@ -144,8 +144,8 @@ edges:
     audit: NFLOG for drops; nothing for accepts (the point of #212)
     switches: {direct_egress: allow}
     warned: true              # the gateway logs a WARN at start when an upstream proxy exists
-    impl: [relay/src/gateway/firewall.rs, src/firewall.py, relay/src/gateway/dns.rs, src/dns_server.py, relay/src/gateway/host_enforcement.rs, src/host_enforcement.py]
-    tests: [tests/unit/test_firewall.py, tests/unit/test_dns_server.py, tests/unit/test_host_enforcement.py]
+    impl: [relay/src/gateway/firewall.rs, relay/src/gateway/dns.rs, relay/src/gateway/host_enforcement.rs]
+    tests: [relay/tests/equivalence/firewall.rs, relay/tests/firewall_real_tools.rs, relay/src/gateway/dns/tests.rs, relay/src/gateway/host_enforcement.rs]
     verify: "the upstream proxy is used for ordinary traffic"
 
   - id: dev.egress.route_past_gateway
@@ -158,8 +158,8 @@ edges:
     presents: none
     audit: none — the gateway never sees it
     blocked_by: host.forward
-    impl: [relay/src/gateway/host_enforcement.rs, src/host_enforcement.py]
-    tests: [tests/unit/test_host_enforcement.py]
+    impl: [relay/src/gateway/host_enforcement.rs]
+    tests: [relay/src/gateway/host_enforcement.rs, relay/tests/equivalence/firewall.rs]
     verify: "a root process must not route past the gateway"
 
   - id: dev.host_input
@@ -171,8 +171,8 @@ edges:
     presents: none
     audit: none
     blocked_by: host.input
-    impl: [relay/src/gateway/host_enforcement.rs, src/host_enforcement.py]
-    tests: [tests/unit/test_host_enforcement.py]
+    impl: [relay/src/gateway/host_enforcement.rs]
+    tests: [relay/src/gateway/host_enforcement.rs, relay/tests/equivalence/firewall.rs]
     verify: "the host itself must not answer dev"
 
   - id: dev.squid
@@ -184,8 +184,8 @@ edges:
     presents: none
     audit: squid access.log → sqlite proxy log
     switches: {upstream_proxy: set, direct_egress: deny}
-    impl: [relay/src/gateway/squid/proxy.rs, src/proxy_manager.py, relay/src/webui/config_api.rs, relay/src/agent_setup/proxy_env.rs]
-    tests: [tests/unit/test_proxy_manager.py, relay/tests/equivalence/webui.rs]
+    impl: [relay/src/gateway/squid/proxy.rs, relay/src/webui/config_api.rs, relay/src/agent_setup/proxy_env.rs]
+    tests: [relay/src/gateway/squid/proxy/tests.rs, relay/tests/equivalence/webui.rs]
     verify: "the upstream proxy is used for ordinary traffic"
 
   - id: squid.upstream_proxy
@@ -198,8 +198,8 @@ edges:
     presents: upstream_proxy_password (login=, from the store via the watcher)
     audit: squid access.log
     switches: {upstream_proxy: set, upstream_proxy_tls: any}
-    impl: [relay/src/gateway/squid/proxy.rs, src/proxy_manager.py, relay/src/gateway/squid/manager.rs, src/orchestrator.py]
-    tests: [tests/unit/test_proxy_manager.py, tests/unit/test_orchestrator.py]
+    impl: [relay/src/gateway/squid/proxy.rs, relay/src/gateway/squid/manager.rs]
+    tests: [relay/src/gateway/squid/proxy/tests.rs, relay/tests/equivalence/squid.rs]
     interop: passthrough.via_squid   # #205, the relay reaches a TLS proxy through this hop
 
   - id: squid.internet
@@ -211,8 +211,8 @@ edges:
     presents: none
     audit: squid access.log
     switches: {upstream_proxy: unset}
-    impl: [relay/src/gateway/squid/proxy.rs, src/proxy_manager.py]
-    tests: [tests/unit/test_proxy_manager.py]
+    impl: [relay/src/gateway/squid/proxy.rs]
+    tests: [relay/src/gateway/squid/proxy/tests.rs, relay/tests/equivalence/squid.rs]
 
   # ---- git over the relay ------------------------------------------------------------------
   - id: dev.relay.ssh
@@ -306,8 +306,8 @@ edges:
     presents: none (Squid presents login= to the upstream)
     audit: audit.jsonl api_call / redirect_fetch / redirect_refused; squid access.log
     switches: {upstream_proxy: set, upstream_proxy_tls: true}
-    impl: [relay/src/config.rs, relay/src/github/http.rs, relay/src/gateway/squid/proxy.rs, src/proxy_manager.py]
-    tests: [relay/src/config.rs, tests/unit/test_proxy_manager.py]
+    impl: [relay/src/config.rs, relay/src/github/http.rs, relay/src/gateway/squid/proxy.rs]
+    tests: [relay/src/config.rs, relay/src/gateway/squid/proxy/tests.rs]
 
   # ---- the 443 passthrough ----------------------------------------------------------------
   - id: dev.passthrough
@@ -358,8 +358,8 @@ edges:
     presents: none (Squid presents login= to the upstream)
     audit: audit.jsonl https_passthrough / https_failed; squid access.log
     switches: {upstream_proxy: set, upstream_proxy_tls: true}
-    impl: [relay/src/netutil.rs, relay/src/config.rs, relay/src/gateway/squid/proxy.rs, src/proxy_manager.py]
-    tests: [relay/src/netutil.rs, relay/src/config.rs, tests/unit/test_proxy_manager.py]
+    impl: [relay/src/netutil.rs, relay/src/config.rs, relay/src/gateway/squid/proxy.rs]
+    tests: [relay/src/netutil.rs, relay/src/config.rs, relay/src/gateway/squid/proxy/tests.rs]
     check: "reach:"
 
   # ---- the gateway's own services ---------------------------------------------------------
