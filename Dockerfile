@@ -38,22 +38,12 @@ RUN T="$(cat /tmp/t)" \
     && install -m 0755 "target/$T/release/sekimore-relay" /sekimore-relay \
     && install -m 0755 "target/$T/release/sgw-agent" /sgw-agent
 
-# ---- uv ----
-# What installs the Python dependencies below. Only the build runs it: the two RUNs that need it
-# bind-mount the binary from this stage, so it is in no layer of the image (#540). Installed with
-# pip into the image, as it used to be, it was 32 MB that nothing ran after the build, at whatever
-# version PyPI served that day. Pinned here, Dependabot's docker updater moves it with the base image.
-FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
 
 # ---- gateway ----
-FROM python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
-
-# No bytecode in this image, and none written at runtime. A .pyc carries its source's mtime inside
-# the header, so a layer holding one gets a new digest every build and every deployment re-pulls
-# it (#97). Precompiling with a hash instead worked, but is a mechanism to keep right; having no
-# .pyc at all is a problem that does not exist. The cost is compiling on first import — measured
-# at ~360 ms for the whole gateway, once per start, for a process that runs for weeks.
-ENV PYTHONDONTWRITEBYTECODE=1
+# Plain Debian, the release the packages below come from. Nothing in the gateway is Python since
+# 0.3.0-alpha.8 (#571): what python:3.14-slim added on top of this image was the interpreter, its
+# libraries and three packages, and the three are named below.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # The Debian archive as of one moment, so a rebuild of this commit installs what the last one did.
 #
@@ -65,36 +55,51 @@ ENV PYTHONDONTWRITEBYTECODE=1
 #
 # **Bumping this is how security updates arrive.** Nothing reaches this image between bumps. Do it
 # on a schedule, not when something breaks; `tools/tests/supply_chain_pins.rs` fails once it is stale.
-ARG DEBIAN_SNAPSHOT=20261020T000000Z
+# Keep it no older than the base image: a package the base already has at a newer version than the
+# snapshot's is kept at the base's, and a version named below that only the base had resolves only
+# while that base is the one in use.
+ARG DEBIAN_SNAPSHOT=20261129T000000Z
 
 # System package installation. Only what something in this image runs (#520):
 #
-# --no-install-recommends: Recommends are what brought git, a second Python (Debian's 3.13 beside
-#   the image's own), xauth, exim and nftables in, none of which anything here calls. A package
-#   one of the lines below needs is named on it, not left to arrive as a Recommends.
+# --no-install-recommends: Recommends are what brought git, a second Python, xauth, exim and
+#   nftables in, none of which anything here calls. A package one of the lines below needs is
+#   named on it, not left to arrive as a Recommends.
 # docker-cli, not docker.io: the gateway runs two client commands against the socket it is given
 #   (`docker network inspect`, `docker inspect`); it never runs a daemon, a build or a container.
 #   docker.io is the engine (containerd, runc, buildx: ~220 MB) and depends on this same
 #   docker-cli, so the `docker` binary is the one the image always had.
 # What stays although nothing calls it, because a package below depends on it: Perl (squid ->
 #   libdbi-perl), squid-langpack (squid-common), logrotate and cron (squid), systemd
-#   (cron-daemon-common). ca-certificates (squid's Recommends) comes with the base image.
-#   squid-langpack's files stay too: they are Squid's error pages in each language a client may
-#   ask for, 0.4 MB compressed, and without them such a client gets the English page instead.
+#   (cron-daemon-common). squid-langpack's files stay too: they are Squid's error pages in each
+#   language a client may ask for, 0.4 MB compressed, and without them such a client gets the
+#   English page instead.
 # Not here, because nothing in the gateway, `sgw` or the docs runs it: bind9-dnsutils (`dig`,
-#   `nslookup`). It was kept for an operator in `sgw shell`; `getent hosts` and the gateway's
-#   own dnspython (`python -c "import dns.resolver; …"`) answer the same questions (#540).
+#   `nslookup`); `getent hosts` answers the question an operator in `sgw shell` asks (#540).
+#
+# What the Python base image used to bring, and is named here now (#571):
+# ca-certificates: the roots `sekimore-relay` trusts (rustls-native-certs reads
+#   /etc/ssl/certs) when it reaches GitHub and the upstream git, and the ones `openssl s_client`
+#   checks against; also what lets apt below reach the snapshot over https
+# netbase: /etc/protocols and /etc/services, which iptables, ipset and ssh look names up in
+# tzdata is in the base image already (a TZ given to the container still names a zone).
 #
 # iptables: iptables-legacy (the gateway's own rules), iptables-nft / iptables-legacy (the host's
 #   rules, run through nsenter); ipset: the per-domain allow sets
 # iproute2: ip (addresses, the default route), ss (the compose healthcheck)
-# procps: ps / top / pgrep, for an operator in `sgw shell`; nothing in the gateway calls them
+# procps: ps / top / pgrep, for an operator in `sgw shell` and for start-gateway.sh's stray Squid
 # squid: the HTTP proxy; ulogd2: the firewall's block log
 # openssh-client: ssh / ssh-add / ssh-keyscan / ssh-keygen, used when the relay reaches out to the upstream git
 # openssl: the CLI, for `sekimore-relay check` (#206). Where rustls gets HandshakeFailure from a
 #   TLS upstream proxy, `openssl s_client -brief` still completes — OpenSSL has the RSA key
 #   exchange rustls does not — and names the protocol and cipher the proxy actually offers. The
 #   relay itself links no OpenSSL; this is a diagnostic binary, invoked only by `check`.
+#
+# Two passes, because the base image has no CA certificates and so cannot check the snapshot's
+# https certificate. The first fetches ca-certificates and its one dependency, openssl, over
+# plain http: apt checks the index's signature against the keyring and every package against the
+# index's hashes, so what it installs is exactly what https would have given, at the versions
+# named. The second goes back to https and installs the rest.
 RUN set -eu \
     # Fail here rather than inside apt if the base image ever stops shipping the keyring: the
     # snapshot is still signature-verified, and a missing key must not degrade to trusting less.
@@ -107,17 +112,24 @@ RUN set -eu \
         'Components: main' \
         'Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg' \
         > /etc/apt/sources.list.d/snapshot.sources \
+    && sed -i 's#^URIs: https://#URIs: http://#' /etc/apt/sources.list.d/snapshot.sources \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
+        ca-certificates=20250419+deb13u1 \
+        openssl=3.5.9-1~deb13u1 \
+    && sed -i 's#^URIs: http://#URIs: https://#' /etc/apt/sources.list.d/snapshot.sources \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        netbase=6.5 \
         iptables=1.8.11-2 \
         ipset=7.22-1+b1 \
         iproute2=6.15.0-1 \
         procps=2:4.0.4-9 \
-        squid=6.13-2+deb13u3 \
+        squid=6.13-2+deb13u4 \
         ulogd2=2.0.8-3 \
-        docker-cli=26.1.5+dfsg1-9+deb13u1 \
+        docker-cli=26.1.5+dfsg1-9+deb13u1+b1 \
         openssh-client=1:10.0p1-7+deb13u4 \
-        openssl=3.5.7-1~deb13u3 \
     && rm -rf /var/lib/apt/lists/* \
     # Everything below records *that a build happened*, not anything the gateway reads. Left in,
     # they are the whole reason an unchanged 160 MB layer gets a new digest every release and
@@ -134,44 +146,9 @@ RUN set -eu \
              /var/log/apt/history.log /var/log/apt/term.log \
              /var/cache/ldconfig/aux-cache
 
-# Working directory
+# Working directory: the start scripts live under /app
 WORKDIR /app
 
-# Dependencies first, from the lock alone. The source arrives after, so editing it does not
-# rebuild site-packages — the same shape the relay-builder stage above uses for cargo.
-#
-# The manifests are bind-mounted, not COPY'd, and the project is left out of the install. Both for
-# #97: a COPY is a layer, and pyproject.toml carries the version, so that layer moved every
-# release; and `uv pip install .` — even with a stand-in package — wrote the project's own
-# dist-info, version and all, into site-packages, so *this* layer moved by a few bytes every
-# release too, with not one dependency changed. What this RUN leaves behind now is the
-# dependencies and nothing that knows which release it is.
-#
-# --no-cache keeps /root/.cache/uv out of the image. It is size-neutral — uv hardlinks from the
-# cache into site-packages, so the bytes were never duplicated — but a cache directory in an image
-# that never installs again is clutter, and one less thing to explain in a layer diff.
-#
-# uv itself is bind-mounted from its stage, like the manifests (#540). pip, which the base image
-# ships, goes here too: nothing in the image installs anything after this line. Its bytes stay in
-# the base image's layer, so this saves nothing to pull; it takes an unused installer off the
-# gateway's PATH.
-RUN --mount=type=bind,source=pyproject.toml,target=/app/pyproject.toml \
-    --mount=type=bind,source=uv.lock,target=/app/uv.lock \
-    --mount=type=bind,source=README.md,target=/app/README.md \
-    --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
-    uv export --frozen --no-dev --no-emit-project --quiet -o /tmp/requirements.txt \
-    && uv pip install --system --no-cache -r /tmp/requirements.txt \
-    && uv pip uninstall --system --no-cache pip \
-    # the base image's `pip -> pip3` link, which pip's own record does not list
-    && rm -f /usr/local/bin/pip \
-    && rm -f /tmp/requirements.txt \
-    # uv does not compile bytecode today; this holds if that default ever changes
-    && find /usr/local/lib/python3.14/site-packages -name '__pycache__' -type d -prune -exec rm -rf {} +
-
-# The project itself, and everything that changes with it
-COPY pyproject.toml .
-COPY README.md .
-COPY src/ ./src/
 COPY config/ulogd.conf /etc/ulogd.conf
 COPY entrypoint.sh /app/entrypoint.sh
 COPY scripts/start-relay.sh /app/scripts/start-relay.sh
@@ -179,16 +156,12 @@ COPY scripts/start-gateway.sh /app/scripts/start-gateway.sh
 # agent-setup.sh is shipped in the image so that sgw-devcontainer-base can COPY --from it
 # (same tag as the relay binary => the two always match)
 COPY agent-setup.sh /usr/local/share/sekimore/agent-setup.sh
-# The gw:* mise tasks, for the same reason: the operator's interface belongs to the gateway, not
-# to a copy in every project's mise.toml. A project reads one out of the image (or COPY --from's
-# it) and includes it, so the tasks and the relay that serves them always come from one release.
-# Two languages, as with agent-guide.{en,ja}.md: the descriptions are what `mise tasks` prints on
-# the operator's terminal. The task set is the same in both, and a test holds them to that.
-RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
-    uv pip install --system --no-cache --no-deps . \
-    && find /usr/local/lib/python3.14/site-packages /app/src -name '__pycache__' -type d -prune -exec rm -rf {} +
+# What an `sgw` from before 0.3.0-alpha.5 runs in the gateway (`python -m src.maint …`, and
+# `python -c` to wait for it): a message saying to update `sgw`, rather than "python: not found".
+# Not an interpreter: it runs nothing it is given, and exits 127 as a missing command would.
+COPY scripts/no-python.sh /usr/local/bin/python
 
-# sekimore-relay binary (starts only when config.yml has a git-relay handler)
+# sekimore-relay binary: the gateway's core, `serve` (the Web UI and the relay) and `maint`
 COPY --from=relay-builder /sekimore-relay /usr/local/bin/sekimore-relay
 # the AI's command for the dev container (#257); the base image copies it out of here
 COPY --from=relay-builder /sgw-agent /usr/local/bin/sgw-agent
@@ -198,7 +171,8 @@ RUN mkdir -p /data /data/relay /etc/sekimore /var/spool/squid /var/log/squid /va
     && chmod 700 /data/relay
 
 # Grant execution permission to entrypoint.sh
-RUN chmod +x /app/entrypoint.sh /app/scripts/start-relay.sh /app/scripts/start-gateway.sh /usr/local/share/sekimore/agent-setup.sh
+RUN chmod +x /app/entrypoint.sh /app/scripts/start-relay.sh /app/scripts/start-gateway.sh \
+    /usr/local/bin/python /usr/local/share/sekimore/agent-setup.sh
 
 # Initialize Squid cache directories
 RUN squid -z || true
@@ -211,5 +185,5 @@ RUN squid -z || true
 # documentation only: agents reach them over internal-net; do not publish them to the host.
 EXPOSE 8080 22 8420 443
 
-# Entrypoint (ulogd2 + relay + Web UI + Main app)
+# Entrypoint (ulogd2, the relay and the Web UI, the gateway's core)
 CMD ["/app/entrypoint.sh"]
