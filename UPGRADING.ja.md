@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.7 -->
+<!-- reviewed-up-to: 0.3.0-alpha.8 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -52,7 +52,7 @@
 | 0.3.0-alpha.4 | 下の 0.3.0-alpha.5。**dev コンテナを Debian 13 にしたい場合、または `python -m src.maint` の `--help` や拒否の文言を読むスクリプトがある場合だけ** |
 | 0.3.0-alpha.5 | 下の 0.3.0-alpha.6。**`sgw shell` で `git`、`uv`、`pip`、`dig`、`nslookup` を手で実行していた場合、または reload が `proxy.direct_egress` と `proxy.no_proxy` を反映しない前提で運用していた場合だけ** |
 | 0.3.0-alpha.6 | 下の 0.3.0-alpha.7。**プレリリースを使う全員。アップグレード後にそこに挙げた点を確かめる。プロジェクト自前の Squid テンプレートがある場合は、`http_access allow allowed_destinations` を含んでいてはいけない** |
-| 0.3.0-alpha.7 | 下の 0.3.0-alpha.8。**プレリリースを使う全員。先に `sgw` を上げる。`SEKIMORE_CORE=python` を書いていたら消す** |
+| 0.3.0-alpha.7 | 下の 0.3.0-alpha.8。**プレリリースを使う全員。先に `sgw` を上げる。`SEKIMORE_CORE=python` を書いていたら消す。エージェントが pull request をマージするなら、下の「0.2.85 から」も** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1150,4 +1150,5 @@ gateway のイメージは Debian の slim の上に作るようになり、Pyth
 - **`SEKIMORE_CORE=python` は効かなくなった。** 0.3.0-alpha.7 のために `.devcontainer/docker-compose.yml` に書いていたら、`sgw recreate` の前にその行を消す。残っていると gateway は起動せず、ログに Python の中核は削除されたと出る。書かないか `rust` なら、これまでどおり起動する。テンプレートの compose ファイルからは、コメントにしてあった行を消した。
 - **`sgw shell` で手で使っていたもの:** `python`、`python3`、`pip` はない（`python` は上の案内を出すだけ）。`python -m src.maint …` の代わりは `sekimore-relay maint …`、名前を引くのは `getent hosts <名前>`。
 - テンプレートの `config.sample.yml` は、`python -m src.maint` と書いていたところを `sgw gw reload-follow` / `sgw gw reload-freeze` にした。`sgw update` で更新される。`config.yml` は変わらない。
+- **0.2.85 から**（[0.2.85](#0285-pr-merge-が-pull-request-の-base-と-head-を検査する) を参照）: この版に含まれる。`pr merge` は、base が `repos[].bases` にない、または head が `push` の外か fork にある pull request を拒否する。そのような pull request をエージェントがマージするなら、ブランチを `bases` に足すか `merge_any_head: true` を設定する。古いサイドカーはこの gateway のマージ検査に答えられず、`sgw recreate` まで `pr merge` は案内付きで拒否される。
 - **この版へ移すには、0.3.0-alpha.7 と同じく `sgw recreate` と Rebuild Container の両方が要る。**

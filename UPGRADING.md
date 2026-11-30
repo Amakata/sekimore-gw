@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.7 -->
+<!-- reviewed-up-to: 0.3.0-alpha.8 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -52,7 +52,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.4 | [0.3.0-alpha.5](#030-alpha5-the-base-image-is-also-on-debian-13-prerelease), **only if you want Debian 13 in the dev container, or a script reads `python -m src.maint`'s `--help` or refusal text** |
 | 0.3.0-alpha.5 | [0.3.0-alpha.6](#030-alpha6-the-gateway-image-is-smaller-and-a-reload-applies-more-prerelease), **only if you ran `git`, `uv`, `pip`, `dig` or `nslookup` by hand in `sgw shell`, or relied on a reload not applying `proxy.direct_egress` or `proxy.no_proxy`** |
 | 0.3.0-alpha.6 | [0.3.0-alpha.7](#030-alpha7-the-rust-core-is-the-default-prerelease), **everyone on the prerelease: check the points listed there after the upgrade; and if you have your own Squid template, it must not contain `http_access allow allowed_destinations`** |
-| 0.3.0-alpha.7 | [0.3.0-alpha.8](#030-alpha8-the-gateway-has-no-python-prerelease), **everyone on the prerelease: update `sgw` first; remove `SEKIMORE_CORE=python` if you set it** |
+| 0.3.0-alpha.7 | [0.3.0-alpha.8](#030-alpha8-the-gateway-has-no-python-prerelease), **everyone on the prerelease: update `sgw` first; remove `SEKIMORE_CORE=python` if you set it; and if the agent merges pull requests, see From 0.2.84 / 0.2.85 there** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1236,5 +1236,10 @@ only one.
   `getent hosts <name>` to look a name up.
 - The template's `config.sample.yml` says `sgw gw reload-follow` / `sgw gw reload-freeze` where
   it said `python -m src.maint`; `sgw update` refreshes it. Nothing in your `config.yml` changes.
+- **From 0.2.85** (see [0.2.85](#0285-pr-merge-checks-the-pull-requests-base-and-head)): this
+  version carries it. `pr merge` refuses a pull request whose base is not in `repos[].bases`, or
+  whose head is outside `push` or in a fork. If the agent merges such pull requests, add the branch
+  to `bases` or set `merge_any_head: true`. An old sidecar beside this gateway cannot answer the
+  merge check: `pr merge` is refused with a message until `sgw recreate`.
 - **Moving a project to this version takes both `sgw recreate` and Rebuild Container**, as for
   0.3.0-alpha.7.

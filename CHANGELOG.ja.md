@@ -11,6 +11,25 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.0-alpha.8（2026-11-30）
+
+### Security
+
+- 0.2.85 から取り込んだ（組み込み経路とサイドカー経路の両方）: `pr merge` は、base が `repos[].bases` の外、または head が `push` の外か fork にある pull request を、`merge_any_head` が true でない限り拒否する。`bases` にブランチを足すか設定すること (#579)
+- 版が混在するとき: 古いサイドカーはこの gateway のマージ検査に答えられず、`sgw recreate` まで `pr merge` は案内付きで拒否される。新しいサイドカーは古い gateway からのマージを拒否する (#579)
+- curve25519-dalek 5.0.0 -> 5.1.0。RUSTSEC-2026-0620 のため (#576)
+
+### Fix
+
+- 0.2.85 から取り込んだ: fork の pull request への `pr merge --delete-branch` が、同名のこのリポジトリ自身のブランチを消していた。head が同じリポジトリにあるときだけ消す (#579)
+- 0.2.85 から取り込んだ: `sgw-agent`、`sekimore-relay`、`sgw` の一覧コマンドは、読み手が先に終わっても（`... | head`）"Broken pipe" でパニックせず、静かに終わる (#579)
+
+### Enhancement
+
+- gateway のイメージから Python がなくなった。`debian:trixie-slim` の上に作り、インタプリタも `uv` も Python のパッケージもない。リポジトリにもない。圧縮サイズは 96 -> 80 MB（arm64） (#573)
+- `SEKIMORE_CORE=python` は効かなくなり、あると gateway は起動を拒否する。`sgw recreate` の前に compose ファイルからその行を消すこと (#573)
+- 0.3.0-alpha.5 より前の `sgw` は先に更新すること。gateway の中で Python を動かしていたコマンドは、その旨を告げて失敗する (#573)
+
 ## 0.3.0-alpha.7（2026-11-29）
 
 ### Security

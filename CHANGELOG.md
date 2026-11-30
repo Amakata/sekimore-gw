@@ -12,6 +12,25 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0-alpha.8 (2026-11-30)
+
+### Security
+
+- Merged 0.2.85, on the built-in and the sidecar path: `pr merge` refuses a pull request whose base is outside `repos[].bases`, or whose head is outside `push` or in a fork unless `merge_any_head` is true; add the branch to `bases`, or set it (#579)
+- Mixed versions: an old sidecar beside this gateway cannot answer the merge check, so `pr merge` is refused with a message until `sgw recreate`; a new sidecar refuses a merge from an old gateway (#579)
+- curve25519-dalek 5.0.0 -> 5.1.0, for RUSTSEC-2026-0620 (#576)
+
+### Fix
+
+- Merged 0.2.85: `pr merge --delete-branch` on a fork's pull request deleted this repository's own branch of the same name; it now deletes only when the head is in the same repository (#579)
+- Merged 0.2.85: the listing commands of `sgw-agent`, `sekimore-relay` and `sgw` end quietly when their reader goes away (`... | head`) instead of panicking with "Broken pipe" (#579)
+
+### Enhancement
+
+- The gateway image has no Python: it is built on `debian:trixie-slim` and holds no interpreter, `uv` or Python package; the repository has none either. 96 -> 80 MB compressed (arm64) (#573)
+- `SEKIMORE_CORE=python` is gone: the gateway refuses to start with it; remove the line from the compose file before `sgw recreate` (#573)
+- An `sgw` older than 0.3.0-alpha.5 must be updated first: its commands that ran Python in the gateway fail with a message saying so (#573)
+
 ## 0.3.0-alpha.7 (2026-11-29)
 
 ### Security
