@@ -67,7 +67,8 @@ use tokio::sync::{watch, Semaphore};
 
 use http::{Req, Resp};
 
-/// The dashboard page, moved here unchanged from `src/web_ui/templates/dashboard.html`.
+/// The dashboard page, moved here from `src/web_ui/templates/dashboard.html`; since then it only
+/// styles the action `UNKNOWN` (#587).
 const DASHBOARD: &str = include_str!("dashboard.html");
 
 /// The upstream proxy credential as the store holds it now, with nothing of the credential in it.

@@ -255,6 +255,51 @@ fn read_only_repositories_list_no_writes() {
     assert!(dropped > 0);
 }
 
+/// #587 departs from the Web UI's record on the dashboard page, and only there: the page styles
+/// the action `UNKNOWN`. The case marked so is the record with the page's hash being that of the
+/// page served now less exactly these lines, each present once.
+#[test]
+fn the_dashboard_departs_only_by_the_unknown_style() {
+    use sha2::{Digest, Sha256};
+    const ADDED: [&str; 3] = [
+        "\n        .log-unknown {\n            background: rgba(210, 153, 34, 0.1);\n            \
+         border-left: 3px solid #d29922;\n        }\n\n        .action-unknown {\n            \
+         color: #d29922;\n        }\n",
+        "            else if (log.action === 'UNKNOWN') logClass = 'log-unknown';\n",
+        "            else if (log.action === 'UNKNOWN') { emoji = '❔'; actionClass = 'action-unknown'; }\n",
+    ];
+    let page = include_str!("../../src/webui/dashboard.html");
+    let mut before = page.to_string();
+    for a in ADDED {
+        assert_eq!(before.matches(a).count(), 1, "{a}");
+        before = before.replacen(a, "", 1);
+    }
+    let (now, then) = (
+        hex::encode(Sha256::digest(page)),
+        hex::encode(Sha256::digest(&before)),
+    );
+
+    let cmp = webui::WebUi::new();
+    let record = recorded("webui");
+    let marked: Vec<Case> = webui::cases()
+        .into_iter()
+        .filter(|c| c.ledger.as_deref().is_some_and(|l| l.starts_with("#587")))
+        .collect();
+    assert_eq!(marked.len(), 1);
+    let case = &marked[0];
+    let rust = cmp.normalize(cmp.rust(case, &cmp.request(case)));
+    let mut expected = record[&case.id].clone();
+    let mut pages = 0;
+    for r in expected["responses"].as_array_mut().unwrap() {
+        assert_eq!(r["body"]["sha256"], json!(then));
+        r["body"]["sha256"] = json!(now);
+        pages += 1;
+    }
+    assert!(pages > 0);
+    let differences = diff(&rust, &expected);
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
 /// A reader that gets one case wrong, the way a port would: it lets a relayed name into the
 /// ipset.
 struct Divergent;

@@ -280,6 +280,15 @@
             color: #8b949e;
         }
 
+        .log-unknown {
+            background: rgba(210, 153, 34, 0.1);
+            border-left: 3px solid #d29922;
+        }
+
+        .action-unknown {
+            color: #d29922;
+        }
+
         .empty-state {
             text-align: center;
             padding: 40px;
@@ -687,6 +696,7 @@
             let logClass = 'log-blocked';
             if (log.action === 'ALLOWED') logClass = 'log-allowed';
             else if (log.action === 'IGNORED') logClass = 'log-ignored';
+            else if (log.action === 'UNKNOWN') logClass = 'log-unknown';
             entry.className = `log-entry ${logClass}`;
 
             const time = new Date(log.timestamp * 1000).toLocaleTimeString('ja-JP');
@@ -694,6 +704,7 @@
             let actionClass = 'action-blocked';
             if (log.action === 'ALLOWED') { emoji = '✅'; actionClass = 'action-allowed'; }
             else if (log.action === 'IGNORED') { emoji = '⏭️'; actionClass = 'action-ignored'; }
+            else if (log.action === 'UNKNOWN') { emoji = '❔'; actionClass = 'action-unknown'; }
 
             // Component badge (DNS / FIREWALL / PROXY)
             let componentBadge;

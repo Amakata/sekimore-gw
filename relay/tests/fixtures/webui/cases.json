@@ -106,6 +106,7 @@
   },
   {
    "name": "dashboard",
+   "ledger": "#587: the page styles the action UNKNOWN (a proxy row whose Squid result is in neither of Python's lists) with its own colour and mark instead of the blocked style; the Python page had no UNKNOWN. the_dashboard_departs_only_by_the_unknown_style holds the rest of the page to the record",
    "config": "name: Example GW\ndescription: An example gateway\nallow_domains: [example.com, .allowed.test, Mixed.Example.org]\nblock_domains: [bad.example.com, .blocked.test]\nignore_domains: [noise.example.com, .ignored.test]\n",
    "requests": [
     "/",
