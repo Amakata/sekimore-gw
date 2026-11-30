@@ -195,6 +195,8 @@ pub fn main() -> i32 {
     let argv = match rewrite(std::env::args().collect()) {
         Rewritten::Args(a) => a,
         Rewritten::GroupHelp(g) => {
+            // #495: a listing and nothing else (see `crate::cli::sigpipe`)
+            crate::cli::sigpipe::end_quietly_on_broken_pipe();
             print!("{}", group_help(g));
             return 0;
         }
@@ -232,6 +234,10 @@ pub fn main() -> i32 {
     }
     let matches = cmd.get_matches_from(argv);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    if takes_default_sigpipe(&cli.cmd) {
+        crate::cli::sigpipe::end_quietly_on_broken_pipe();
+    }
+    crate::cli::sigpipe::probe();
     match run(cli) {
         Ok(code) => code,
         Err(e) => {
@@ -239,6 +245,14 @@ pub fn main() -> i32 {
             1
         }
     }
+}
+
+/// #495: the commands whose own output is the answer, read from a container that is already
+/// running. Most of `sgw` hands the terminal to `docker` (whose disposition is its own: std resets
+/// it in children), and the commands that unlock the store write a passphrase to a child's stdin,
+/// where a child that exits first must come back as an exit status, not end `sgw`.
+fn takes_default_sigpipe(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Port { .. } | Cmd::Id { .. } | Cmd::ProjectName)
 }
 
 fn run(cli: Cli) -> anyhow::Result<i32> {

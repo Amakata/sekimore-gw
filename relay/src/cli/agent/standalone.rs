@@ -280,6 +280,13 @@ pub fn main() -> i32 {
     )
     .try_init()
     .ok();
+    // #495: the agent's commands print and speak to the relay over TCP, so a reader that goes
+    // away (`| head`) ends them as it ends `ls`. `setup` runs git and ssh tools and keeps the
+    // default Rust gives it; see `crate::cli::sigpipe`.
+    if matches!(cli.cmd, Top::Agent(_)) {
+        crate::cli::sigpipe::end_quietly_on_broken_pipe();
+    }
+    crate::cli::sigpipe::probe();
     drop(cli);
 
     let env_file = std::env::var("SEKIMORE_AGENT_ENV_FILE")
