@@ -300,6 +300,9 @@ pub struct RepoConfig {
     /// 0.2.9: delete the head branch after a merge through `pr merge`. Defaults to the project's
     /// `delete_merged_branch`. Unrelated to `delete` above, which is about git-level ref deletion
     pub delete_merged_branch: Option<bool>,
+    /// #553: whether `pr merge` may merge a pull request whose head is outside `push` or in a
+    /// fork. Defaults to the project's `merge_any_head`
+    pub merge_any_head: Option<bool>,
     /// 0.2.27: whether a pushed tag must be an annotated tag object with a signature block. Defaults to the project's `signed_tags`
     pub signed_tags: Option<bool>,
     /// 0.2.29 (#59): required | optional | off. Defaults to the project's `signing`
@@ -320,6 +323,7 @@ pub struct UpstreamPolicyConfig {
     pub delete: Option<bool>,
     pub force_push: Option<bool>,
     pub delete_merged_branch: Option<bool>,
+    pub merge_any_head: Option<bool>,
     pub signed_tags: Option<bool>,
     pub signing: Option<SigningMode>,
     /// Repos on this upstream, written as `Org/Repo`. A host prefix is unnecessary, and if given it must match this upstream
@@ -361,6 +365,11 @@ pub struct ProjectConfig {
     /// `delete` allows deleting any ref the push policy admits
     #[serde(default)]
     pub delete_merged_branch: bool,
+    /// #553: whether `pr merge` may merge a pull request the agent could not have opened itself —
+    /// a head outside `push`, or in a fork (a teammate's branch, a dependency bot's). False when
+    /// unset: the agent merges its own work. `bases` limits the merge either way
+    #[serde(default)]
+    pub merge_any_head: bool,
     /// 0.2.27 (#89): a pushed tag has to be an annotated tag object carrying a signature block —
     /// `git tag -s`, in whichever format. A lightweight tag or one made with `tag.gpgsign=false`
     /// is refused. **True when unset**: a tag names a release, and the relay had let an unsigned
@@ -1247,6 +1256,7 @@ impl Loaded {
             let l_delete = layer.and_then(|l| l.delete);
             let l_force = layer.and_then(|l| l.force_push);
             let l_dmb = layer.and_then(|l| l.delete_merged_branch);
+            let l_any_head = layer.and_then(|l| l.merge_any_head);
             let l_signed = layer.and_then(|l| l.signed_tags);
             let l_signing = layer.and_then(|l| l.signing);
             let mut rp = RepoPolicy::new(full_name, mode);
@@ -1268,6 +1278,7 @@ impl Loaded {
                 .delete_merged_branch
                 .or(l_dmb)
                 .unwrap_or(pc.delete_merged_branch);
+            rp.merge_any_head = r.merge_any_head.or(l_any_head).unwrap_or(pc.merge_any_head);
             rp.signed_tags = r.signed_tags.or(l_signed).unwrap_or(pc.signed_tags);
             rp.signing = r.signing.or(l_signing).unwrap_or(pc.signing);
             // permissions: the upstream layer's delta, then the repo's; in both, allow adds and deny wins
@@ -2466,6 +2477,59 @@ relay:
                 .unwrap()
                 .signed_tags
         );
+    }
+
+    /// #553: `merge_any_head` is off by default, folds through the layers like `force_push`, and
+    /// takes a bool and nothing else.
+    #[test]
+    fn merge_any_head_is_off_by_default_and_folds_like_force_push() {
+        let text = r#"
+domain_handlers:
+  github.com: { handler: git-relay }
+  ghe.example.com: { handler: git-relay, ssh_port: 2222 }
+relay:
+  project:
+    name: case-m
+    permissions: [pr:merge]
+    upstreams:
+      ghe.example.com:
+        merge_any_head: true
+        repos:
+          - { name: Corp/Loose, mode: read-write }
+          - { name: Corp/Strict, mode: read-write, merge_any_head: false }
+    repos:
+      - { name: Org/App, mode: read-write }
+      - { name: Org/Bots, mode: read-write, merge_any_head: true }
+"#;
+        let pr = p(text).unwrap().resolve().unwrap().project;
+        assert!(
+            !pr.find_repo("Org/App").unwrap().merge_any_head,
+            "the default"
+        );
+        assert!(
+            pr.find_repo("Org/Bots").unwrap().merge_any_head,
+            "repo override"
+        );
+        assert!(
+            pr.find_repo("ghe.example.com/Corp/Loose")
+                .unwrap()
+                .merge_any_head,
+            "upstream layer default"
+        );
+        assert!(
+            !pr.find_repo("ghe.example.com/Corp/Strict")
+                .unwrap()
+                .merge_any_head,
+            "repo wins over its upstream layer"
+        );
+        let on = text.replace(
+            "    permissions: [pr:merge]\n",
+            "    permissions: [pr:merge]\n    merge_any_head: true\n",
+        );
+        let pr = p(&on).unwrap().resolve().unwrap().project;
+        assert!(pr.find_repo("Org/App").unwrap().merge_any_head);
+        let typo = text.replace("merge_any_head: true }", "merge_any_head: yes please }");
+        assert!(p(&typo).is_err(), "not a bool");
     }
 
     /// #289: `force_push` is off by default and folds through the layers the way `delete` does.

@@ -142,7 +142,7 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 2. Run `git push origin HEAD:refs/heads/<branch>`, where `<branch>` matches `push` in `sgw-agent whoami`.
 3. Run `sgw-agent pr create --head <branch> --base main --title "…" --body="…"`.
 4. Wait until `sgw-agent pr status --number N` reports success. If a check fails, read `sgw-agent ci log`.
-5. If you have the permission and a human has approved the merge, run `sgw-agent pr merge --number N`. Push tags with `git push origin vX.Y.Z`, and only to repositories that allow tags.
+5. If you have the permission and a human has approved the merge, run `sgw-agent pr merge --number N`. The relay merges a pull request only into a base that `bases` allows, and by default only one whose head is a branch you could push (`push`, in the same repository, not a fork); `whoami` shows `merge  pull requests from any head` where the repository lifts the head rule. Push tags with `git push origin vX.Y.Z`, and only to repositories that allow tags.
 6. After the tag is pushed, run `sgw-agent release create --tag vX.Y.Z` to create a release from it. GitHub generates the body from the pull requests merged since the previous tag, so you do not need to write it. To write the body yourself, pass `--notes` or `--notes-file`. To leave publishing to a human, pass `--draft`. To publish a draft, run `sgw-agent release edit --tag vX.Y.Z --draft false`, which requires `release:publish`.
 
 ## Common denials
@@ -162,6 +162,8 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `denied: pr:merge is not allowed by policy` | The permission is missing. | Ask a human to merge. |
 | `denied: token expired` | The project token has expired. | The token renews automatically. If the denial persists, ask a human to run agent-setup again. |
 | `head X is not allowed` | The PR's head is outside `push`, or it refers to a fork. | Push the branch through the relay first, then open the PR from that branch. |
+| `merging #N is not allowed: its base branch X …` | The pull request targets a base outside `bases`. | Do not retarget it to get it merged. Ask a human to merge it. |
+| `merging #N is not allowed: its head X …` | The pull request was not opened from a branch you can push (someone else's branch, a bot's, or a fork). | Ask a human to merge it, or to set `merge_any_head` if you are meant to merge such pull requests. |
 | `known_hosts … has no entry for X` | The gateway has no host key for the upstream. | **You cannot fix this.** The fix is `sgw login` on the host that runs Docker. Pass the whole message to a human. |
 | `no upstream token for …` | The operator has not logged the gateway in. | You cannot fix this either. The fix is `sgw login` on the host. |
 | `the secret store is locked …` | The gateway holds the token, but nobody has unlocked the store. | You cannot fix this either. The fix is `sgw unlock` on the host. A login does not help. |

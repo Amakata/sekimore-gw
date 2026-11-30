@@ -198,7 +198,7 @@ git push origin HEAD:refs/heads/sekimore/x      # `push` が許すブランチ�
 sekimore whoami                                 # 自分の権限と repo
 sekimore pr create --head sekimore/x --base main --title T --body="…"
 sekimore pr status --number 12                  # PR の CI チェック（--json で機械可読）
-sekimore pr merge --number 12 --method squash --delete-branch
+sekimore pr merge --number 12 --method squash --delete-branch   # base は bases、head は push に対して検査
 sekimore pr update --number 12 --title T         # --base は bases に対して再検査される
 sekimore pr reopen --number 12                   # issue reopen も同じ。閉じるのと同じ権限が要る
 sekimore ci runs --ref v0.2.0                   # タグ / ブランチ / SHA に紐づく workflow run
@@ -271,7 +271,8 @@ AI エージェント向けの使い方は `sgw-agent guide` で表示できま�
 | `tags` | `[]` | push を許すタグの glob。空の場合、タグの push はすべて拒否されます。 |
 | `delete` | `false` | ブランチとタグの削除、および上流に既にあるタグの移動を許可するか。タグを削除して作り直すことと強制更新は同じ結果になるので、同じ権限にしています。まだ存在しないタグを作るだけなら `tags` で足ります。 |
 | `force_push` | `false` | ブランチを、今の先端の子孫でないコミットに動かす push（rebase、reset、push 済みコミットの amend）を許すか。関所はパックから判定し、新しい履歴がパックの外に出る先について上流に尋ね（`GET …/compare`）、拒否するときは ref 名を言います。rebase ではなく先端を merge するか、`refs/for/<base>` で新しいブランチを押してください。上流ごと・リポジトリごとに上書きできます。 |
-| `delete_merged_branch` | `false` | `pr merge --delete-branch` が、マージしたそのブランチを削除してよいか。対象はそのブランチだけなので、`delete` とは別の権限です。forge 側でマージ済みブランチを自動削除している場合は不要です。 |
+| `delete_merged_branch` | `false` | `pr merge --delete-branch` が、マージしたそのブランチを削除してよいか。対象はそのブランチだけで（同じリポジトリにある場合に限り、fork のブランチは対象外）、`delete` とは別の権限です。forge 側でマージ済みブランチを自動削除している場合は不要です。 |
+| `merge_any_head` | `false` | #553: エージェントが自分では開けなかった pull request を `pr merge` でマージしてよいか。head が `push` の範囲外のブランチであるもの、または別のリポジトリ（fork）にあるものです。無効のとき、エージェントがマージできるのは自分の pull request だけです。同僚やボットの pull request（依存の更新など）をエージェントにマージさせるリポジトリで有効にします。どちらの場合も `bases` はマージを制限します。upstream ごと、リポジトリごとに上書きできます。 |
 | `signing` | `optional` | 0.2.29（#59）: ブランチへの push が署名の無いコミットを含んでよいか — `required` \| `optional` \| `off`。`required` では、`refs/heads/*`、`refs/for/*`、`refs/pr/*` への push に署名の無いコミットが 1 つでもあれば拒否します。`signed_tags` と同じく、署名の有無だけを確認し、正しさは検証しません。**上流 API を使う**（「`signing: required` は上流 API に 1 回問い合わせる」を参照）ので、ストアの解錠と login が必要です。既定は `optional` なので、既存のプロジェクトの動作は変わりません。上流ごと、リポジトリごとに上書きできます。 |
 | `branch` | 後述 | 0.3.0（#158）: `refs/for/<base>` で関所が作るブランチの名前の付け方 |
 | `boards` | `[]` | このプロジェクトが操作してよい Projects v2 のボード。URL のとおりに書きます。`github.com/orgs/acme/projects/3` なら `{ org: acme, number: 3 }`、ほかに `{ user: someone, number: 1 }` の形も使えます。空の場合、Projects の操作はすべて拒否されます。 各ボードには repo と同じ書き方で `permissions` の差分を付けられます（リストは追加、`allow` / `deny`）。使えるのは `project:*` のキーだけです: `{ org: acme, number: 5, permissions: [project:update_item] }`。ボードでの実効 = 先頭 repo の実効 + ボードの allow − deny。deny はどの層に書いても勝ちます。別の上流にあるボードは `{ org: acme, number: 1, upstream: ghe.example.com }` のように上流（git-relay のドメイン）を書きます。解決も呼び出しもその上流に行き、`--repo` が何を指していても関係ありません。 |
@@ -284,8 +285,8 @@ AI エージェント向けの使い方は `sgw-agent guide` で表示できま�
 |---|---|---|
 | `name` | 必須 | `Org/Repo`（`upstreams.<domain>.repos` の中では host は不要） |
 | `mode` | 必須 | `read-only` または `read-write`。`read-only` はすべての書き込み操作を止めます。 |
-| `bases` | すべて | `refs/for/<base>` と PR の base に許すブランチ。`push` や `tags` と同じく glob で書けます（`feat/*` は `feat/login` も `feat/a/b` も許します）。`*` も `?` も含まない項目は、ブランチ名そのものです。省略すると、エージェントが base を選べます。`refs/pr/` を使うには省略する必要があります。 |
-| `push` / `tags` / `delete` | 上位の層の値 | このリポジトリだけの上書き |
+| `bases` | すべて | `refs/for/<base>` と PR の base に許すブランチ。作成、base の変更（`pr update --base`）、マージ（`pr merge`）のいずれにも適用されます。`push` や `tags` と同じく glob で書けます（`feat/*` は `feat/login` も `feat/a/b` も許します）。`*` も `?` も含まない項目は、ブランチ名そのものです。省略すると、エージェントが base を選べます。`refs/pr/` を使うには省略する必要があります。 |
+| `push` / `tags` / `delete` / `force_push` / `delete_merged_branch` / `merge_any_head` / `signed_tags` / `signing` | 上位の層の値 | このリポジトリだけの上書き |
 | `permissions` | 差分なし | `{allow, deny}` で権限を追加または削除します。リストで書くと `allow` への追加になります。 |
 
 ### ブランチ名（0.3.0、#158）
@@ -360,6 +361,7 @@ base を検査できません。そのため関所は、そのようなリポジ
 - `ci:rerun` は workflow run の再実行と中止の権限です。再実行は Actions の時間を消費し、リポジトリの secret にアクセスできる workflow のコードを実行するので、`ci:read` には含めていません。
 - `release:publish` は、draft の Release を公開する権限です。`release create --draft` は公開を人間に委ねるためにあるので、公開を `release:create` に含めると、その区別が失われます。draft のまま編集するだけなら `release:create` で足ります。
 - 閉じることと開き直すことは同じ権限です（`pr:close` / `issue:close`）。開き直すことは閉じたことの取り消しであり、新しい能力を与えるものではないためです。同様に、ラベルと担当者の追加と削除も、それぞれ 1 つの権限です（`issue:label` / `issue:assign`）。PR のタイトルや本文の編集には `pr:create` が必要です。ただし、新しい base は、そのリポジトリの `bases` に対して改めて検査されます。
+- `pr:merge`（#553）は、マージの前に上流から引いた pull request そのものに対して検査します。base は `bases` に一致する必要があり、head は同じリポジトリで `push` が許すブランチ（fork ではない）である必要があります。つまり、エージェントが自分で開けたはずの pull request です。`merge_any_head: true` はリポジトリごとに head の制限を外します。base の制限を外せるのは `bases` だけです。マージは検査した head のコミット（`sha`）に固定されるので、その間にブランチへ push されると上流が拒否します。base にはこの保護がありません。検査とマージの間の短い時間に、書き込み権限を持つ人が pull request の base を変えた場合は検出できません。
 - `repo:read` は `repo vocabulary`（そのリポジトリのラベル、担当者に指定できるユーザー、マイルストーンの一覧）に必要です。
 - 実効値は、`sekimore-relay config` と Web UI の Relay タブで確認できます。
 

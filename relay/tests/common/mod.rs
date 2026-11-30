@@ -328,7 +328,9 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
             serde_json::json!({
                 "number": 7, "title": "Add the thing", "body": "why it is needed",
                 "state": "open", "draft": false, "merged": false,
-                "head": {"ref": "sekimore/topic"}, "base": {"ref": "main"},
+                "head": {"ref": "sekimore/topic", "sha": "7777777",
+                         "repo": {"full_name": "LibOrg/awesome-lib"}},
+                "base": {"ref": "main"},
                 "user": {"login": "alice"}, "html_url": "https://github.example/pr/7",
                 "comments": 2, "review_comments": 1, "changed_files": 3,
                 "additions": 40, "deletions": 5,
@@ -745,6 +747,12 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 serde_json::json!({"message": "Merge commits are not allowed on this repository"}),
             );
         }
+        if p.contains("/pulls/4506/") {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                serde_json::json!({"message": "Pull Request is not mergeable"}),
+            );
+        }
         return (
             StatusCode::OK,
             serde_json::json!({"merged": true, "sha": "deadbeef", "message": "Pull Request successfully merged"}),
@@ -805,7 +813,114 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
             serde_json::json!({"number": 42, "requested_reviewers": [{"login": "alice"}]}),
         );
     }
+    // #553: any other pull request, as `pr merge` looks it up first. By default the agent's own:
+    // base main, head sekimore/topic in the same repository. The 45xx numbers each move one thing
+    // across a boundary the merge check draws.
+    if method == "GET" {
+        if let Some((repo, n)) = pull_request_path(p) {
+            let (base, head, head_repo, sha, state, merged) = match n {
+                4404 => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        serde_json::json!({"message": "Not Found"}),
+                    )
+                }
+                4500 => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({"message": "Server Error"}),
+                    )
+                }
+                4501 => (
+                    "release",
+                    "sekimore/topic",
+                    Some(repo.as_str()),
+                    "c0ffee",
+                    "open",
+                    false,
+                ),
+                4502 => (
+                    "feat/login",
+                    "sekimore/topic",
+                    Some(repo.as_str()),
+                    "c0ffee",
+                    "open",
+                    false,
+                ),
+                4503 => (
+                    "main",
+                    "feature/teammate",
+                    Some(repo.as_str()),
+                    "c0ffee",
+                    "open",
+                    false,
+                ),
+                4504 => (
+                    "main",
+                    "sekimore/topic",
+                    Some("attacker/awesome-lib"),
+                    "c0ffee",
+                    "open",
+                    false,
+                ),
+                4505 => ("main", "sekimore/topic", None, "c0ffee", "open", false),
+                4506 => (
+                    "main",
+                    "sekimore/topic",
+                    Some(repo.as_str()),
+                    "c0ffee",
+                    "closed",
+                    true,
+                ),
+                4507 => (
+                    "main",
+                    "sekimore/topic",
+                    Some(repo.as_str()),
+                    "",
+                    "open",
+                    false,
+                ),
+                4508 => (
+                    "main",
+                    "release",
+                    Some("attacker/awesome-lib"),
+                    "c0ffee",
+                    "open",
+                    false,
+                ),
+                _ => (
+                    "main",
+                    "sekimore/topic",
+                    Some(repo.as_str()),
+                    "c0ffee",
+                    "open",
+                    false,
+                ),
+            };
+            let head_repo = head_repo.map(|r| serde_json::json!({"full_name": r}));
+            let mut head = serde_json::json!({"ref": head, "repo": head_repo});
+            if !sha.is_empty() {
+                head["sha"] = serde_json::json!(sha);
+            }
+            return (
+                StatusCode::OK,
+                serde_json::json!({"number": n, "state": state, "merged": merged,
+                    "base": {"ref": base}, "head": head}),
+            );
+        }
+    }
     (StatusCode::OK, serde_json::json!({}))
+}
+
+/// `Org/Repo` and the number, when `p` is exactly `/api/v3/repos/Org/Repo/pulls/<n>`.
+fn pull_request_path(p: &str) -> Option<(String, u64)> {
+    let rest = p.strip_prefix("/api/v3/repos/")?;
+    let mut parts = rest.split('/');
+    let (org, repo, kind, n) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if kind != "pulls" || parts.next().is_some() {
+        return None;
+    }
+    Some((format!("{org}/{repo}"), n.parse().ok()?))
 }
 
 pub fn project_case_a(grants: &[&str]) -> Project {

@@ -403,6 +403,12 @@ async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiE
                 if r.delete_merged_branch {
                     line.push_str("\n  merge  --delete-branch allowed");
                 }
+                // #553: by default a merge takes only a head `push` allows, in this repository
+                if r.merge_any_head {
+                    line.push_str(
+                        "\n  merge  pull requests from any head, forks included (merge_any_head)",
+                    );
+                }
                 if r.delete {
                     line.push_str(
                         "\n  delete branches and tags may be deleted, and an existing tag moved",
@@ -782,10 +788,24 @@ async fn pr_merge(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, Api
             auth.repo()
         )));
     }
+    // #553: decide on the pull request as the upstream describes it, before anything changes
+    // there. A lookup that fails refuses the merge: the decision needs the answer.
+    let target = client.merge_target(&auth, req.number).await?;
+    auth.policy()
+        .allows_merge(req.number, &target.base, &target.head, &target.head_repo)?;
+    if target.head_sha.is_empty() {
+        return Err(ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!(
+                "the upstream did not say which commit #{} would merge; not merging",
+                req.number
+            ),
+        });
+    }
     let res = client
         .merge_pull_request(
             &auth,
-            req.number,
+            &target,
             opt(&req.method),
             opt(&req.title),
             opt(&req.body),
