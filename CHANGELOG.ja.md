@@ -161,6 +161,16 @@ base イメージは 0.2.45 まで独立したリポジトリで、版番号も�
 - `GET /relays` が各 relay とそのコマンドを返す。`sgw-agent setup` がそれを保存し、サイドカーのガイドをスキルファイルに足す。`sgw-agent <sidecar> <words>` でコマンドサイドカーのコマンドを実行する (#368)
 - `docs/sidecar-protocol.md` にコマンドサイドカーのプロトコルを書いた。`examples/sidecar-template` は標準ライブラリだけの Python で動くサイドカー (#369)
 
+## 0.2.86（2026-11-30）
+
+### Security
+
+- Squid が書く行はすべて `proxy_logs` の行になる。クライアントは、デコードできないバイト、既知の一覧にない結果、壊れた行で、自分のリクエストをログ DB から外せた。そうした行は新しい `note` 列に印が付き、一覧にない結果は `unknown` と表示される (#592)
+
+### Fix
+
+- proxy ログの follower は、open や read が失敗しても終わらず、やり直す。以前は gateway を再起動するまで止まっていた (#592)
+
 ## 0.2.85（2026-11-30）
 
 ### Security
