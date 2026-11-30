@@ -11,6 +11,19 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.2.85（2026-11-30）
+
+### Security
+
+- `pr merge` は pull request を調べ、base が `repos[].bases` に合わないものを拒否する。以前は pull request について何も確かめず、`bases` はマージを制限していなかった。エージェントがマージするブランチは `bases` に足すこと (#572)
+- `pr merge` は、head が `push` の外にあるか fork にある pull request も、`repos[].merge_any_head` が true でない限り拒否する。自分で開いていない pull request をマージさせるなら設定する。マージは検査した head コミットに固定される (#572)
+- curve25519-dalek 5.0.0 -> 5.1.0。RUSTSEC-2026-0620 のため (#575)
+
+### Fix
+
+- fork の pull request への `pr merge --delete-branch` が、同名のこのリポジトリ自身のブランチを消していた。head が同じリポジトリにあるときだけ消す (#572)
+- `sgw-agent`、`sekimore-relay`、`sgw` の一覧コマンドは、読み手が先に終わっても（`... | head`）"Broken pipe" でパニックせず、静かに終わる (#574)
+
 ## 0.2.84（2026-11-29）
 
 ### Security

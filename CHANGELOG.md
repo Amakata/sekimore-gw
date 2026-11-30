@@ -12,6 +12,19 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.85 (2026-11-30)
+
+### Security
+
+- `pr merge` looks the pull request up and refuses one whose base does not match `repos[].bases`; it checked nothing about the pull request before, so `bases` did not limit merges. Add the branch to `bases` if the agent merges into it (#572)
+- `pr merge` also refuses a pull request whose head is outside `push` or in a fork, unless `repos[].merge_any_head` is true; set it if the agent merges pull requests it did not open. The merge is pinned to the head commit checked (#572)
+- curve25519-dalek 5.0.0 -> 5.1.0, for RUSTSEC-2026-0620 (#575)
+
+### Fix
+
+- `pr merge --delete-branch` on a fork's pull request deleted this repository's own branch of the same name; it now deletes only when the head is in the same repository (#572)
+- The listing commands of `sgw-agent`, `sekimore-relay` and `sgw` end quietly when their reader goes away (`... | head`) instead of panicking with "Broken pipe" (#574)
+
 ## 0.2.84 (2026-11-29)
 
 ### Security
