@@ -621,7 +621,8 @@ async fn whoami(
     // #588: against the repository a Projects call from here is decided on — this request's
     // `--repo` / `SEKIMORE_REPO`, else the project's first — found as `authorize` finds it, and
     // put to both gates, so a read-only one shows none of the writes. Named, since `--repo`
-    // changes the answer.
+    // changes the answer. A named repo outside the project is refused before this; the first
+    // repo's bare name fails to resolve only when it is on several upstreams, none the default.
     let labels = ctx.project_boards.declared_labels();
     let anchor = ctx
         .project
@@ -629,7 +630,7 @@ async fn whoami(
         .map(|name| (name, ctx.project.find_repo(name).ok()));
     let boards = match (labels, anchor) {
         (labels, Some((name, None))) if !labels.is_empty() => format!(
-            "\nboards (--board <number>): a call is decided on {name}, which is not a repo of the project, so it is refused (--repo / SEKIMORE_REPO names the repo)\n  {}",
+            "\nboards (--board <number>): a call without --repo is decided on {name}, which names more than one repo of the project, so it is refused; name one with --repo\n  {}",
             labels.join("\n  ")
         ),
         (labels, Some((_, Some(anchor)))) if !labels.is_empty() => {

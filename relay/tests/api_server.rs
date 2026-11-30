@@ -4433,14 +4433,9 @@ async fn whoami_board_lines_follow_the_repository_a_call_is_decided_on() {
         resp.error.unwrap_or_default().contains("read-only"),
         "refused for the anchor's mode"
     );
-    // a name outside the project: said, and no keys claimed
-    let (code, resp) = post(f.addr, "/whoami", Some(&f.token), &req("Else/where")).await;
-    assert_eq!(code, 200);
-    let msg = resp.message.unwrap_or_default();
-    assert!(
-        msg.contains("boards (--board <number>): a call is decided on Else/where, which is not a repo of the project, so it is refused"),
-        "{msg}"
-    );
+    // a name outside the project is refused before whoami answers, as any call naming it is
+    let (code, _) = post(f.addr, "/whoami", Some(&f.token), &req("Else/where")).await;
+    assert_eq!(code, 403);
 }
 
 // ---- #291: a board on another upstream ----
