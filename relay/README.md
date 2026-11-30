@@ -586,7 +586,7 @@ cargo audit                                         # every ignore in .cargo/aud
 cargo tree -i aws-lc-rs; cargo tree -i openssl-sys  # neither crate may be present
 ```
 
-Running `mise run ci` at the root of sekimore-gw runs the Rust and Python lints and tests in parallel.
+Running `mise run ci` at the root of sekimore-gw runs the lints and tests in parallel.
 The `test-hooks` feature enables `LocalGitUpstream` (`git receive-pack` against a local bare repository). The image build does not include it.
 
 ## Building the image

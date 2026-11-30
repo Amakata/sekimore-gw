@@ -8,13 +8,13 @@ on:
     paths:
       - "base/**"
       - "!base/**.md"
-      - "pyproject.toml"
+      - "relay/Cargo.toml"
       - ".github/workflows/base-tests.yml"
   pull_request:
     paths:
       - "base/**"
       - "!base/**.md"
-      - "pyproject.toml"
+      - "relay/Cargo.toml"
       - ".github/workflows/base-tests.yml"
   workflow_dispatch:
 

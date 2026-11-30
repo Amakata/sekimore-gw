@@ -52,6 +52,7 @@
 | 0.3.0-alpha.4 | 下の 0.3.0-alpha.5。**dev コンテナを Debian 13 にしたい場合、または `python -m src.maint` の `--help` や拒否の文言を読むスクリプトがある場合だけ** |
 | 0.3.0-alpha.5 | 下の 0.3.0-alpha.6。**`sgw shell` で `git`、`uv`、`pip`、`dig`、`nslookup` を手で実行していた場合、または reload が `proxy.direct_egress` と `proxy.no_proxy` を反映しない前提で運用していた場合だけ** |
 | 0.3.0-alpha.6 | 下の 0.3.0-alpha.7。**プレリリースを使う全員。アップグレード後にそこに挙げた点を確かめる。プロジェクト自前の Squid テンプレートがある場合は、`http_access allow allowed_destinations` を含んでいてはいけない** |
+| 0.3.0-alpha.7 | 下の 0.3.0-alpha.8。**プレリリースを使う全員。先に `sgw` を上げる。`SEKIMORE_CORE=python` を書いていたら消す** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1135,3 +1136,18 @@ Rust の中核に戻すには、その行を消すか `rust` にして、もう�
 - 中核自身が行う名前の解決（上流プロキシの名前、起動時の事前解決）は、glibc ではなく Rust のバイナリの resolver（musl）を使う。compose のサービス名と普通の名前は同じに引ける。アップグレード後に分割 DNS の上流プロキシの名前が引けなくなったら報告してほしい
 - **0.2.84 から**（上の 0.2.84 の節を参照）: プロジェクト自前の Squid テンプレートに `http_access allow allowed_destinations` があると、起動時にその行を示して拒否される。その行を消すこと。許可した宛先のアドレス拒否は、生成される設定が自分で外す
 - **プロジェクトをこの版に移すには `sgw recreate` と Rebuild Container の両方が要る。** Rebuild Container だけでは古い gateway が動き続ける（Issue #521）
+
+## 0.3.0-alpha.8 gateway に Python がなくなる（プレリリース）
+
+**この版へ移す前に `sgw` を上げる。** `config.yml` の変更は不要。
+
+gateway のイメージは Debian の slim の上に作るようになり、Python を持たない。インタプリタも `uv` も Python のパッケージもない。0.3.0-alpha.7 が予備として残した Python の中核はなくなり、中核は Rust だけになった。
+
+- **先に `sgw`。** 0.3.0-alpha.5 より前の `sgw` は gateway の中で Python を動かす。ログと反映のコマンド（`sgw gw db-stats`、`sgw gw reload-follow` など。`python -m src.maint` を呼ぶ）と、`sgw recreate` で gateway の起動を待つところ。この gateway に対しては、それらのコマンドは `sgw` を上げるよう告げて失敗し、`sgw recreate` は起動の完了を見られない。0.3.0-alpha.5 以降の `sgw` は動く。0.3 のプレリリースの `sgw` なら `sgw update`。0.2 の `sgw` はプレリリースを出さないので、これを入れる:
+  ```sh
+  curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.8
+  ```
+- **`SEKIMORE_CORE=python` は効かなくなった。** 0.3.0-alpha.7 のために `.devcontainer/docker-compose.yml` に書いていたら、`sgw recreate` の前にその行を消す。残っていると gateway は起動せず、ログに Python の中核は削除されたと出る。書かないか `rust` なら、これまでどおり起動する。テンプレートの compose ファイルからは、コメントにしてあった行を消した。
+- **`sgw shell` で手で使っていたもの:** `python`、`python3`、`pip` はない（`python` は上の案内を出すだけ）。`python -m src.maint …` の代わりは `sekimore-relay maint …`、名前を引くのは `getent hosts <名前>`。
+- テンプレートの `config.sample.yml` は、`python -m src.maint` と書いていたところを `sgw gw reload-follow` / `sgw gw reload-freeze` にした。`sgw update` で更新される。`config.yml` は変わらない。
+- **この版へ移すには、0.3.0-alpha.7 と同じく `sgw recreate` と Rebuild Container の両方が要る。**

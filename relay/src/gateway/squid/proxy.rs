@@ -1,6 +1,7 @@
 //! `src/proxy_manager.py` `ProxyManager`: `squid.conf` from the template, and Squid started,
 //! reconfigured and stopped through the [`Runner`].
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::pyformat::{self, repr};
@@ -42,10 +43,23 @@ impl SquidPaths {
     /// environment variables, or the image's paths. A template named by the environment is the
     /// one place; the default has the project template's mount as its fallback.
     pub fn from_env() -> SquidPaths {
-        let env = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
+        SquidPaths::from_lookup(&|k| std::env::var_os(k))
+    }
+
+    /// [`SquidPaths::from_env`] with `lookup` standing in for the environment. A value that is
+    /// not UTF-8 reads as unset for the path (as `std::env::var` does) but still removes the
+    /// fallback.
+    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> SquidPaths {
+        let env = |k: &str, d: &str| {
+            PathBuf::from(
+                lookup(k)
+                    .and_then(|v| v.into_string().ok())
+                    .unwrap_or_else(|| d.into()),
+            )
+        };
         SquidPaths {
             template: env("SEKIMORE_SQUID_TEMPLATE", "/etc/squid/squid.conf.template"),
-            template_fallback: std::env::var_os("SEKIMORE_SQUID_TEMPLATE")
+            template_fallback: lookup("SEKIMORE_SQUID_TEMPLATE")
                 .is_none()
                 .then(|| PathBuf::from(TEMPLATE_FALLBACK)),
             output: env("SEKIMORE_SQUID_CONFIG", "/etc/squid/squid.conf"),

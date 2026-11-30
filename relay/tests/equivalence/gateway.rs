@@ -9,15 +9,16 @@
 //! The cases are `relay/tests/fixtures/gateway/{followers,maint,reload_state}.json`. Both sides run
 //! their real loops: the followers' own read loops on a file (the firewall's through a `tail` on
 //! PATH that prints the case and waits), `python -m src.maint` and `sekimore-relay maint` as
-//! processes. A follower is stopped once it has recorded a sentinel line written after the case,
+//! processes (the Python side, when the records were made). A follower is stopped once it has recorded a sentinel line written after the case,
 //! or when it ends by itself.
 //!
 //! **The Python followers and maint are gone.** They were removed in the change that brought the
 //! Rust ones (0.3.0-alpha.5; the plan switches the periphery without a fallback, and
-//! `python -m src.maint` is now a shim that runs `sekimore-relay maint`), so the records of
+//! `python -m src.maint` became a shim that ran `sekimore-relay maint`), so the records of
 //! `followers` and `maint` are their only oracles: made at commit [`RECORDED_AT`], where the Python
 //! code was still in the tree. CONTRIBUTING.md says how to make them again from there.
-//! `reload_state` keeps its live side: the orchestrator that reads the file is still Python.
+//! `reload_state`, what the Python orchestrator made of the file, was compared live until the
+//! Python core went too (0.3.0-alpha.8); its record was made at [`crate::harness::CORE_RECORDED_AT`].
 //!
 //! Before comparing, both answers lose what changes from run to run: a firewall row's time (the
 //! time it was recorded) becomes `now`; the directory becomes `{dir}`; `open for Xm Ys` and the
@@ -192,8 +193,8 @@ impl Comparison for Followers {
         "the_followers_record_what_python_recorded"
     }
 
-    fn live_gone(&self) -> Option<&'static str> {
-        Some(GONE)
+    fn frozen(&self) -> &'static str {
+        GONE
     }
 
     fn request(&self, case: &Case) -> Value {
@@ -377,8 +378,8 @@ impl Comparison for Maint {
         "maint_answers_as_python_did"
     }
 
-    fn live_gone(&self) -> Option<&'static str> {
-        Some(GONE)
+    fn frozen(&self) -> &'static str {
+        GONE
     }
 
     fn request(&self, case: &Case) -> Value {
@@ -737,77 +738,4 @@ fn placeholders_are_filled() {
         log_line("2026-11-28 01:54:36 [error    ] Cannot read the reload window state: x component=ORCHESTRATOR"),
         "<log: Cannot read the reload window state>"
     );
-}
-
-/// Two processes write the log database from this release on: the Python DNS server (until the
-/// core moves) and the Rust followers. The real Python writer (`DNSMapping.record_query`, which
-/// lets a failed INSERT raise) and the followers' writer, as fast as each can, on one file: every
-/// row of both is there and neither failed. Python is required under `SEKIMORE_E2E_REQUIRED`.
-#[test]
-fn the_python_dns_writer_and_the_rust_followers_share_the_database() {
-    let Some(uv) = crate::harness::uv() else {
-        assert!(!crate::harness::required(), "uv is required");
-        eprintln!("skipping: uv is not on PATH");
-        return;
-    };
-    const N: usize = 4000;
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("gw.db");
-    {
-        let conn = logdb::open(&db).unwrap();
-        logdb::init_firewall(&conn).unwrap();
-    }
-    let script = format!(
-        "import asyncio, sys\n\
-         from src.dns_server import DNSMapping\n\
-         async def main():\n\
-         \x20   m = DNSMapping({db:?})\n\
-         \x20   await m.init_db()\n\
-         \x20   print('ready', file=sys.stderr, flush=True)\n\
-         \x20   for i in range({N}):\n\
-         \x20       await m.record_query('10.0.0.2', f'n{{i}}.example', ['1.2.3.4'], 300)\n\
-         \x20   await m.db.close()\n\
-         asyncio.run(main())\n",
-        db = db.display().to_string()
-    );
-    let mut python = Command::new(uv)
-        .args([
-            "run", "--frozen", "--no-dev", "--quiet", "python", "-c", &script,
-        ])
-        .current_dir(repo_root())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    // start writing once Python has opened the file, so the two overlap
-    {
-        use std::io::BufRead;
-        let mut line = String::new();
-        std::io::BufReader::new(python.stderr.as_mut().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert_eq!(line.trim(), "ready", "Python did not start");
-    }
-    let rust = {
-        let db = db.clone();
-        std::thread::spawn(move || {
-            let mut conn = logdb::open(&db).unwrap();
-            for i in 0..N {
-                logdb::record_block(&mut conn, i as f64, "10.0.0.2", "9.9.9.9", Some(22), "TCP")
-                    .unwrap();
-            }
-        })
-    };
-    rust.join().unwrap();
-    let out = python.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let count = |t: &str| sqlite_rows(&db, &format!("SELECT COUNT(*) FROM {t}"))[0][0].clone();
-    assert_eq!(count("dns_queries"), json!(N));
-    assert_eq!(count("firewall_blocks"), json!(N));
-    let mode = sqlite_rows(&db, "PRAGMA journal_mode")[0][0].clone();
-    assert_eq!(mode, json!("wal"));
 }

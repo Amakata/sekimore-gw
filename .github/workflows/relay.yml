@@ -10,10 +10,13 @@ on:
       - "!examples/sidecar-template/**.md"
       - "mise.toml"
       - ".github/workflows/relay.yml"
-      - "tests/fixtures/**"
-      # #498: the equivalence harness asks the Python gateway, so a change there runs it too
-      - "src/**"
-      - "uv.lock"
+      # read by the relay's tests: the start scripts (gateway_start.rs, webui.rs), agent-setup.sh
+      # (agent_setup.rs), the config samples (the equivalence corpus). test.yml ran on every push
+      # and covered these until it went with the Python (#571)
+      - "entrypoint.sh"
+      - "scripts/**"
+      - "agent-setup.sh"
+      - "config/**"
   pull_request:
     paths:
       - "relay/**"
@@ -22,10 +25,13 @@ on:
       - "!examples/sidecar-template/**.md"
       - "mise.toml"
       - ".github/workflows/relay.yml"
-      - "tests/fixtures/**"
-      # #498: the equivalence harness asks the Python gateway, so a change there runs it too
-      - "src/**"
-      - "uv.lock"
+      # read by the relay's tests: the start scripts (gateway_start.rs, webui.rs), agent-setup.sh
+      # (agent_setup.rs), the config samples (the equivalence corpus). test.yml ran on every push
+      # and covered these until it went with the Python (#571)
+      - "entrypoint.sh"
+      - "scripts/**"
+      - "agent-setup.sh"
+      - "config/**"
   schedule:
     - cron: "17 3 * * 1" # weekly, to pick up new advisories
   workflow_dispatch:
@@ -50,13 +56,6 @@ jobs:
         with:
           go-version: "1.27.4"
           cache: false # no go.sum to key it on: the template has no modules
-      # #498: the equivalence harness (tests/equivalence/) runs the Python gateway as its oracle
-      # through uv, and SEKIMORE_E2E_REQUIRED on the test step makes it required
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.11"
-      - name: Install uv
-        run: pip install uv
       - name: the sidecar template (gofmt, vet, test)
         working-directory: examples/sidecar-template
         run: |
@@ -141,7 +140,7 @@ jobs:
           file "$BIN"
           file "$BIN" | grep -q "static"
           "$BIN" --version
-          rc=0; "$BIN" --config ../tests/fixtures/config_without_relay.yml needs-relay || rc=$?
+          rc=0; "$BIN" --config tests/fixtures/config_without_relay.yml needs-relay || rc=$?
           test "$rc" -eq 1
-          rc=0; "$BIN" --config ../tests/fixtures/config_with_relay.yml needs-relay || rc=$?
+          rc=0; "$BIN" --config tests/fixtures/config_with_relay.yml needs-relay || rc=$?
           test "$rc" -eq 0

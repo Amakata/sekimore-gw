@@ -25,12 +25,11 @@ use crate::pyfmt::py_str;
 
 /// Every file that names an image pulled from a registry at build or test time, relative to the
 /// repository root.
-pub const IMAGE_FILES: [&str; 5] = [
+pub const IMAGE_FILES: [&str; 4] = [
     "Dockerfile",
     "Dockerfile.agent",
     // the sidecar template's build stage (#499); its final stage is `FROM scratch`
     "examples/sidecar-template/Dockerfile",
-    "tests/docker-compose.test.yml",
     // No `image:` of its own today — both services build. Listed so that one added later is
     // covered from the start rather than whenever someone remembers this file exists.
     "docker-compose.yml",
@@ -43,13 +42,12 @@ pub const DEPENDABOT: &str = ".github/dependabot.yml";
 /// enough on its own: move relay/Cargo.toml one level down and `/relay` is still there while the
 /// cargo updater reads nothing, silently, which is the shape of the bug this whole file is about.
 /// One match is enough — Dependabot needs the manifest, and a lockfile beside it is optional.
-pub const ECOSYSTEM_MANIFESTS: [(&str, &[&str]); 5] = [
+pub const ECOSYSTEM_MANIFESTS: [(&str, &[&str]); 4] = [
     (
         "github-actions",
         &[".github/workflows/*.yml", ".github/workflows/*.yaml"],
     ),
     ("cargo", &["Cargo.toml"]),
-    ("uv", &["pyproject.toml"]),
     ("docker", &["[Dd]ockerfile*", "[Cc]ontainerfile*"]),
     ("docker-compose", &["*compose*.yml", "*compose*.yaml"]),
 ];
@@ -57,8 +55,9 @@ pub const ECOSYSTEM_MANIFESTS: [(&str, &[&str]); 5] = [
 /// The set the derived checks should be finding. Not the rule — the rule is read off the tree —
 /// but the tripwire under it: a detector that goes blind would otherwise look exactly like a
 /// repository with nothing to fix.
-pub const PINNED_ECOSYSTEMS: [&str; 5] =
-    ["cargo", "docker", "docker-compose", "github-actions", "uv"];
+/// (No compose file pins an image since tests/docker-compose.test.yml went with the Python tests,
+/// and no `uv` since the Python went: 0.3.0-alpha.8, #571.)
+pub const PINNED_ECOSYSTEMS: [&str; 3] = ["cargo", "docker", "github-actions"];
 
 /// How long the image may go without a security update before CI says so. Short enough that a
 /// forgotten pin is caught in the same quarter, long enough not to fire on every release.
@@ -86,7 +85,7 @@ static PINNED_USES: LazyLock<Regex> =
     LazyLock::new(|| re(r"^[\w.-]+/[\w.-]+(?:/[\w.-]+)*@[0-9a-f]{40} # \S+"));
 static USES: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*(?:- )?uses:\s+(.+?)\s*$"));
 static BARE_PIN: LazyLock<Regex> = LazyLock::new(|| re(r"\A[\w./-]+@[0-9a-f]{40}\z"));
-/// `python:3.13-slim@sha256:…`, with the tag kept so the digest is readable.
+/// `debian:trixie-slim@sha256:…`, with the tag kept so the digest is readable.
 static DIGEST: LazyLock<Regex> = LazyLock::new(|| re(r"@sha256:[0-9a-f]{64}(?:\s|$)"));
 static FROM: LazyLock<Regex> = LazyLock::new(|| re(r"^FROM\s+(?:--\S+\s+)*(\S+)"));
 static SYNTAX: LazyLock<Regex> = LazyLock::new(|| re(r"^#\s*syntax=(\S+)"));
@@ -297,68 +296,6 @@ pub fn residue_left(body: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// A Dockerfile that installs Python packages and lets bytecode be written or compiles it.
-pub fn bytecode_problems(name: &str, body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if !body.contains("pip install") {
-        return out;
-    }
-    if !body.contains("PYTHONDONTWRITEBYTECODE=1") {
-        out.push(format!(
-            "{name}: `ENV PYTHONDONTWRITEBYTECODE=1`, or the first import writes a timestamped \
-             .pyc into the running container"
-        ));
-    }
-    if body.contains("compileall") {
-        out.push(format!(
-            "{name}: nothing should compile bytecode into the image; it is the layer digest's \
-             only source of non-determinism left"
-        ));
-    }
-    out
-}
-
-fn is_comment(line: &str) -> bool {
-    line.trim_start().starts_with('#')
-}
-
-/// `uv pip install` lines without `--no-cache`.
-pub fn cached_installs(body: &str) -> Vec<String> {
-    body.lines()
-        // A comment mentioning the command is not the command
-        .filter(|l| !is_comment(l) && l.contains("uv pip install") && !l.contains("--no-cache"))
-        .map(|l| l.trim().to_string())
-        .collect()
-}
-
-/// The project installed into the dependency layer.
-pub fn project_install_problems(name: &str, body: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if !body.contains("uv pip install") {
-        return out;
-    }
-    if !body.contains("uv export --frozen --no-dev --no-emit-project") {
-        out.push(format!(
-            "{name}: dependencies are installed from `uv export --no-emit-project`, not from `uv \
-             pip install .`, so the layer holds no trace of the project's version"
-        ));
-    }
-    for l in body.lines() {
-        if !is_comment(l)
-            && l.contains("uv pip install")
-            && l.trim_end_matches([' ', '\\']).ends_with(" .")
-            && !l.contains("--no-deps")
-        {
-            out.push(format!(
-                "{name}: `uv pip install .` without --no-deps installs the project into the \
-                 dependency layer: {}",
-                l.trim()
-            ));
-        }
-    }
-    out
-}
-
 /// The workflows triggered by `pull_request` that run `tool`.
 pub fn audited_on_pull_request<'a>(workflows: &'a [(String, String)], tool: &str) -> Vec<&'a str> {
     workflows
@@ -405,9 +342,6 @@ pub fn ecosystems_with_pins(root: &Path) -> BTreeMap<&'static str, &'static str>
     }
     if root.join("relay/Cargo.lock").exists() {
         required.insert("cargo", "relay/Cargo.lock");
-    }
-    if root.join("uv.lock").exists() {
-        required.insert("uv", "pyproject.toml and uv.lock");
     }
     required
 }

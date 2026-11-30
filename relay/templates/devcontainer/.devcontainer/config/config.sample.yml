@@ -148,8 +148,8 @@ database_path: "/data/security_gateway.db"
 # container and `auto` applies it on save, so an agent that has read a hostile prompt can
 # rewrite the rules holding it. A duration opens the window for that long after start-up and
 # then shuts on its own; reopen it while debugging with, on the docker host:
-#   docker compose exec sekimore-gw python -m src.maint reload-follow 30m
-#   docker compose exec sekimore-gw python -m src.maint reload-freeze   # before starting an agent
+#   sgw gw reload-follow 30m
+#   sgw gw reload-freeze   # before starting an agent
 reload: 30m                     # auto (apply on save) | manual | a duration
 
 domain_handlers:

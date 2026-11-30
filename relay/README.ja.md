@@ -570,7 +570,7 @@ cargo audit                                         # .cargo/audit.toml の igno
 cargo tree -i aws-lc-rs; cargo tree -i openssl-sys  # どちらのクレートも含まれていないこと
 ```
 
-sekimore-gw のルートで `mise run ci` を実行すると、Rust と Python の lint とテストが並列で実行されます。
+sekimore-gw のルートで `mise run ci` を実行すると、lint とテストが並列で実行されます。
 `test-hooks` feature は `LocalGitUpstream`（ローカルの bare リポジトリに対する `git receive-pack`）を有効にします。イメージのビルドには含めません。
 
 ## イメージのビルド

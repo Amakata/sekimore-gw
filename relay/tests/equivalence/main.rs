@@ -6,8 +6,8 @@
 //! firewall, the static addresses and the host-side rules (Issue #511); and the DNS server
 //! (Issue #523); and Squid's management (Issue #531); and the orchestrator that drives them
 //! (Issue #547).
-//! `harness.rs` says how the later steps plug in, how the Python side is reached, and when it is
-//! required.
+//! The Python gateway's answers are recorded (`relay/tests/fixtures/oracle/`); the Python itself
+//! is gone (0.3.0-alpha.8). `harness.rs` says where each record was made.
 
 mod config;
 mod dns;
@@ -230,7 +230,7 @@ fn a_ledger_case_that_stops_differing_fails() {
 }
 
 /// Rust against Rust: wherever the relay's own reading resolves, its 443 targets are exactly the
-/// names the Python reading says the relay answers for.
+/// names the gateway's reading (the one held to Python's) says the relay answers for.
 #[test]
 fn rules_carry_the_relays_https_targets() {
     let mut checked = 0;
@@ -276,7 +276,7 @@ fn the_web_ui_record_names_where_it_was_made() {
         "git worktree add ../webui-oracle {}",
         webui::RECORDED_AT
     )));
-    let why = harness::Comparison::live_gone(&webui::WebUi::new()).unwrap();
+    let why = harness::Comparison::frozen(&webui::WebUi::new());
     assert!(why.contains(webui::RECORDED_AT), "{why}");
 }
 
@@ -290,10 +290,38 @@ fn the_periphery_records_name_where_they_were_made() {
         gateway::RECORDED_AT
     )));
     for c in [
-        harness::Comparison::live_gone(&gateway::Followers),
-        harness::Comparison::live_gone(&gateway::Maint),
+        harness::Comparison::frozen(&gateway::Followers),
+        harness::Comparison::frozen(&gateway::Maint),
     ] {
-        assert!(c.unwrap().contains(gateway::RECORDED_AT));
+        assert!(c.contains(gateway::RECORDED_AT));
     }
-    assert!(harness::Comparison::live_gone(&gateway::ReloadState).is_none());
+}
+
+/// The core's records — the config reading, DNS, the firewall, Squid's management, the
+/// orchestrator and what it made of the reload window's file — were made at the last commit with
+/// the Python core; that commit is named where someone will look for it, and asking for a record
+/// here fails rather than writing one from nothing.
+#[test]
+fn the_core_records_name_where_they_were_made() {
+    let contributing =
+        std::fs::read_to_string(harness::repo_root().join("CONTRIBUTING.md")).unwrap();
+    assert!(contributing.contains(&format!(
+        "git worktree add ../core-oracle {}",
+        harness::CORE_RECORDED_AT
+    )));
+    let core: [&dyn harness::Comparison; 6] = [
+        &ConfigReading,
+        &dns::DnsCmp,
+        &firewall::FirewallCmp,
+        &squid::SquidCmp,
+        &orchestrator::OrchestratorCmp,
+        &gateway::ReloadState,
+    ];
+    for c in core {
+        assert!(
+            c.frozen().contains(harness::CORE_RECORDED_AT),
+            "{}",
+            c.kind()
+        );
+    }
 }

@@ -690,6 +690,44 @@ mod tests {
         assert!(stale_rules("-A INPUT -i x --comment", TAG, "INPUT").is_err());
     }
 
+    /// Only a rule whose comment is exactly our tag is deleted: another project's tag, a comment
+    /// that merely starts with ours, and Docker Desktop's own rules (eth0, lo) stay; our tagged
+    /// INPUT conntrack ACCEPT goes with our DROP.
+    /// (was test_host_enforcement.py: describe_stale_rules::it_turns_our_rules_of_that_chain_into_deletes,
+    /// describe_stale_rules::it_leaves_other_projects_and_docker_desktops_rules_alone)
+    #[test]
+    fn other_projects_and_docker_desktops_rules_are_left_alone() {
+        let listing = format!(
+            "-A DOCKER-USER -i br-old0000000 -o br-old0000000 -m comment --comment {TAG} -j RETURN\n\
+             -A DOCKER-USER -i br-old0000000 -m comment --comment {TAG} -j DROP\n\
+             -A DOCKER-USER -i br-other00000 -m comment --comment sekimore:other -j DROP\n\
+             -A DOCKER-USER -i br-x -m comment --comment \"sekimore:proj and more\" -j DROP\n\
+             -A DOCKER-USER -i eth0 -j ACCEPT\n\
+             -A DOCKER-USER ! -i eth0 -o services1 -p tcp -m tcp --dport 3128 -j ACCEPT\n\
+             -A INPUT -i br-old0000000 -m conntrack --ctstate RELATED,ESTABLISHED \
+             -m comment --comment {TAG} -j ACCEPT\n\
+             -A INPUT -i br-old0000000 -m comment --comment {TAG} -j DROP\n\
+             -A INPUT -i lo -j ACCEPT"
+        );
+        let forward = stale_rules(&listing, TAG, FORWARD_CHAIN).unwrap();
+        let input = stale_rules(&listing, TAG, INPUT_CHAIN).unwrap();
+        assert_eq!(forward.len(), 2, "{forward:?}");
+        assert!(forward
+            .iter()
+            .all(|d| d[0] == "-D" && d[1] == FORWARD_CHAIN));
+        assert_eq!(forward[0][2..4], ["-i", "br-old0000000"]);
+        assert_eq!(input.len(), 2, "{input:?}");
+        assert!(input.iter().all(|d| d[0] == "-D" && d[1] == INPUT_CHAIN));
+        assert!(input[0].iter().any(|a| a == "RELATED,ESTABLISHED"));
+        for d in forward.iter().chain(&input) {
+            let joined = d.join(" ");
+            assert!(d.iter().all(|a| a != "sekimore:other"), "{joined}");
+            assert!(!joined.contains("and more"), "{joined}");
+            assert!(!joined.contains("eth0"), "{joined}");
+            assert!(!joined.contains("-i lo"), "{joined}");
+        }
+    }
+
     #[test]
     fn shlex_splits_as_python_does() {
         assert_eq!(

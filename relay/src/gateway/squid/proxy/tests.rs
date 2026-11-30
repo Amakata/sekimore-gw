@@ -122,6 +122,51 @@ fn the_paths_come_from_the_environment_or_the_images_defaults() {
     }
 }
 
+/// A template named by the environment is the one place: no fallback, so with nothing there
+/// nothing is written even when a file sits at the fallback path. Unset, the default has the
+/// project template's mount as its fallback.
+/// (was test_proxy_manager.py: describe_the_template_is_found_where_the_project_template_mounts_it::a_path_named_by_the_environment_is_the_only_place)
+#[test]
+fn a_path_named_by_the_environment_is_the_only_place() {
+    let f = Fixture::new();
+    let named = f.dir.path().join("named.template");
+    let p = SquidPaths::from_lookup(&|k| {
+        (k == "SEKIMORE_SQUID_TEMPLATE").then(|| named.clone().into_os_string())
+    });
+    assert_eq!(p.template, named);
+    assert_eq!(p.template_fallback, None);
+
+    let unset = SquidPaths::from_lookup(&|_| None);
+    assert_eq!(
+        unset.template,
+        PathBuf::from("/etc/squid/squid.conf.template")
+    );
+    assert_eq!(
+        unset.template_fallback,
+        Some(PathBuf::from(TEMPLATE_FALLBACK))
+    );
+    assert_eq!(
+        TEMPLATE_FALLBACK,
+        "/etc/squid/templates/squid.conf.template"
+    );
+    assert_eq!(unset.output, PathBuf::from("/etc/squid/squid.conf"));
+
+    // a file where the fallback would be is not read when the environment named the template
+    let body = "{ALLOWED_DOMAINS_ACL}\n{CACHE_CONFIG}\n{UPSTREAM_PROXY_CONFIG}\n{DNS_NAMESERVERS}";
+    let fallback = f.dir.path().join("templates").join("squid.conf.template");
+    std::fs::create_dir(fallback.parent().unwrap()).unwrap();
+    std::fs::write(&fallback, format!("# fallback\n{body}")).unwrap();
+    let mut st = f.settings(named.clone());
+    st.paths.template_fallback = p.template_fallback;
+    let mut q = f.squid(st);
+    assert!(!q.generate_config(&s(&["example.com"]), &[]));
+    assert!(!f.out().exists());
+    assert_eq!(
+        f.messages(),
+        [format!("Template not found: {}", named.display())]
+    );
+}
+
 // it_generates_domain_acls, it_generates_wildcard_domain_acls,
 // describe_redundant_allowlist_entries_are_dropped
 #[test]

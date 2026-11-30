@@ -385,6 +385,22 @@ mod tests {
         assert_eq!(r.decide("example.org", false), Decision::NotAllowed);
     }
 
+    /// A handler covers its exact name only: a subdomain under an allowed wildcard is resolved
+    /// and admitted, not redirected.
+    /// (was test_dns_server.py: describe_domain_handler_resolution::it_matches_exact_fqdn_only)
+    #[test]
+    fn a_handler_covers_its_exact_name_only() {
+        let r = rules(
+            "allow_domains: [.github.com]\ndomain_handlers:\n  github.com: {handler: github}\n",
+        );
+        assert!(!r.is_relayed("www.github.com"));
+        assert_eq!(
+            r.decide("www.github.com", false),
+            Decision::Resolve { admit: true }
+        );
+        assert_eq!(r.decide("github.com", false), Decision::AnswerGateway);
+    }
+
     #[test]
     fn seeds_and_squid_lists() {
         let r = rules(
