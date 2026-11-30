@@ -348,6 +348,46 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
     assert_eq!(text(&b.root.join("etc/environment")), "PATH=/usr/bin\n");
 }
 
+/// #521: a gateway on another version than this dev container is named in one line, with the
+/// command; one on the same version, or one whose banner carries no version, says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_of_another_version_is_named_with_the_command() {
+    let f = start_api(project_case_a(&["pr:create"]), BootstrapMode::Auto, true).await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(true))).await;
+    let own = env!("CARGO_PKG_VERSION");
+    // the banner as OpenSSH 9 prints it (stderr) and as OpenSSH 10 does (stdout)
+    for (banner, to, expected) in [
+        ("SSH-2.0-sekimore-relay_0.2.85", ">&2", true),
+        ("SSH-2.0-sekimore-relay_0.2.85", "", true),
+        (
+            &format!("SSH-2.0-sekimore-relay_{own}") as &str,
+            ">&2",
+            false,
+        ),
+        ("SSH-2.0-sekimore-relay", "", false),
+    ] {
+        let b = bench();
+        std::fs::write(
+            &b.keyscan,
+            format!("#!/usr/bin/env bash\nhost=\"${{@: -1}}\"\necho \"# $host:22 {banner}\" {to}\necho \"$host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE\"\n"),
+        )
+        .unwrap();
+        let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+        assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("sgw recreate")).collect();
+        if expected {
+            assert_eq!(
+                lines,
+                [format!("[agent] WARNING: the gateway runs 0.2.85, this dev container {own}: Rebuild Container moves only dev. On the host: sgw recreate, then sgw verify")],
+                "{out}"
+            );
+        } else {
+            assert!(lines.is_empty(), "{banner}: {out}");
+            assert!(!out.contains("the gateway runs"), "{banner}: {out}");
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_a_relay_setup_still_writes_the_proxy_environment_and_exits_zero() {
     let configured = Arc::new(AtomicBool::new(true));

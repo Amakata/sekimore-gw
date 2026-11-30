@@ -77,6 +77,27 @@ sekimore_signing_key_comment() {
   printf '%s' "$c"
 }
 
+# #521: the gateway's version, off the relay's SSH banner that ssh-keyscan prints as a comment
+# ("# <ip>:22 SSH-2.0-sekimore-relay_<version>"; on stderr up to OpenSSH 9, on stdout from 10).
+# Only a SemVer version is printed; nothing else.
+sekimore_banner_version() {
+  local v
+  v=$(sed -n 's/.*SSH-2\.0-sekimore-relay_\([^[:space:]]*\).*/\1/p' | head -n 1)
+  if [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then printf '%s' "$v"; fi
+  return 0
+}
+
+# #521: one line when the gateway is on another version than this container's sekimore-relay.
+# Rebuild Container moves dev only, so the usual fix is sgw recreate on the host.
+sekimore_version_notice() {
+  local gwver=$1 mine
+  [ -n "$gwver" ] || return 0
+  mine=$(sekimore-relay --version 2>/dev/null | awk '{print $2}')
+  if [ -n "$mine" ] && [ "$gwver" != "$mine" ]; then
+    echo "[agent] WARNING: the gateway runs $gwver, this dev container $mine: if the gateway is the older, Rebuild Container moved only dev. On the host: sgw recreate, then sgw verify"
+  fi
+}
+
 # Put the agent guide (sgw-agent guide) where each tool reads it automatically.
 #   Claude Code: <home>/.claude/skills/sgw-agent/SKILL.md (loaded when the work is related)
 #   Codex CLI:   a marked block in <home>/.codex/AGENTS.md (always read, so it carries the essentials and points at the guide)
@@ -538,7 +559,8 @@ sekimore_relay_setup() {
   local kh="$home/.ssh/known_hosts"
   touch "$kh"
   ssh-keygen -q -R "$gw" -f "$kh" >/dev/null 2>&1 || true
-  local entry d p scan i hostnames
+  local entry d p scan i hostnames gwver="" scanerr
+  scanerr=$(mktemp)
   for entry in $(printf '%s' "$git_domains" | tr ',' ' '); do
     d=${entry%%:*}
     p=${entry##*:}
@@ -550,11 +572,15 @@ sekimore_relay_setup() {
     fi
     scan=""
     for i in 1 2 3; do
-      scan=$(ssh-keyscan -T 3 -p "$p" "$gw" 2>/dev/null) || scan=""
-      if [ -n "$scan" ]; then break; fi
+      scan=$(ssh-keyscan -T 3 -p "$p" "$gw" 2>"$scanerr") || scan=""
+      if [ -n "$scan" ]; then
+        if [ -z "$gwver" ]; then gwver=$(printf '%s\n' "$scan" | cat - "$scanerr" | sekimore_banner_version); fi
+        break
+      fi
       sleep 1
     done
     if [ -z "$scan" ]; then
+      rm -f "$scanerr"
       echo "[agent] relay: ERROR: relay on $gw:$p (for $d) did not answer ssh-keyscan"
       return 1
     fi
@@ -562,9 +588,10 @@ sekimore_relay_setup() {
     # Replace the first field of the keyscan output ("<ip>" or "[<ip>]:<port>")
     printf '%s\n' "$scan" | grep -v '^#' | awk -v h="$hostnames" '{ $1 = h; print }' >> "$kh"
   done
-  rm -f "$kh.old"
+  rm -f "$kh.old" "$scanerr"
   chown "$own" "$kh"
   chmod 644 "$kh"
+  sekimore_version_notice "$gwver"
 
   # ---- ~/.ssh/config: replace the marked block (one Host block per upstream, all using the same disposable key) ----
   local cfg="$home/.ssh/config"
