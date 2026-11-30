@@ -975,6 +975,20 @@ pub async fn whoami(path: &Path, upstream: Option<&str>) -> anyhow::Result<()> {
 /// #355: what the configuration resolves to, without touching the network or the store. `check`
 /// is the state; the two were one command, and the line that mattered was hard to find in it.
 pub async fn config(path: &Path) -> anyhow::Result<()> {
+    // the gateway's own reading first: what it refuses (#524: a range over the cap), it refuses
+    // at start and on reload, and `sgw config` / `sgw verify` say so before a restart finds it
+    if let Err(e) = crate::settings::load(path) {
+        bail!(
+            "{}",
+            tf(
+                "op.config.gateway_refuses",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("error", &e.to_string())
+                ]
+            )
+        );
+    }
     let r = resolve(path)?;
     println!(
         "{}{}",
@@ -2717,6 +2731,33 @@ async fn ask_missing_vars(r: &Resolved) -> anyhow::Result<crate::vars::Vars> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #524: `config` (and with it `sgw config` and `sgw verify`) refuses what the gateway
+    /// refuses, with the gateway's own words, before a restart finds it.
+    #[tokio::test]
+    async fn config_reports_what_the_gateway_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        std::fs::write(
+            &path,
+            "allow_domains: [github.com]\nblock_ips: [10.0.0.0-10.0.255.255]\ndomain_handlers:\n  \
+             github.com: {handler: git-relay}\nrelay:\n  project:\n    name: x\n    repos: []\n",
+        )
+        .unwrap();
+        let e = config(&path).await.unwrap_err().to_string();
+        assert!(
+            e.contains("the gateway does not start with this configuration"),
+            "{e}"
+        );
+        assert!(
+            e.contains(
+                "block_ips\n  Value error, IP range too large: 10.0.0.0-10.0.255.255 covers 65536 \
+                 addresses, more than the 1024 a range may expand to. Write it as a CIDR, which \
+                 is not expanded: 10.0.0.0/16"
+            ),
+            "{e}"
+        );
+    }
 
     #[test]
     fn permissions_are_one_line_per_resource_with_each_key_marked() {

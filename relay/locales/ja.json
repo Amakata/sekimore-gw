@@ -519,6 +519,7 @@
   "cli.agent.show_unavailable": "この案件で使えないサイドカーとコマンドも、理由つきで一覧に出す",
   "op.check.values": "  値:              {values}（sgw var set <名前>）",
   "op.check.ssh_options_state": "  ssh options:     {options}",
+  "op.config.gateway_refuses": "{path}: この設定ではゲートウェイは起動せず、この設定への再読み込みも拒否されます:\n{error}",
   "sgw.update.update_sgw_first": "← 更新あり（sgw update --apply が先に sgw を上げる）",
   "sgw.update.next_apply_sgw": "次: sgw update --apply（新しい sgw を入れてから、プロジェクトをその版に上げます）",
   "maint.description": "gateway のログ DB（SQLite）の運用コマンド: 状態確認・削除・リセット。",

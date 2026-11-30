@@ -184,6 +184,91 @@ pub fn parse_network_strict(s: &str) -> Option<Network> {
     (bits == net.bits).then_some(net)
 }
 
+/// The most addresses an `allow_ips` / `block_ips` range (`a-b`) may cover (#524). A range is
+/// expanded into single addresses for the static sets; one that covers more is refused when the
+/// configuration is read, never cut short. A CIDR is not expanded and has no cap.
+pub const RANGE_CAP: u128 = 1024;
+
+/// Why a range is refused: it covers more than [`RANGE_CAP`] addresses. None for a range within
+/// the cap, a reversed range (it covers nothing), and what is not a range of two addresses of one
+/// family (the config's other checks and the expansion answer for those).
+///
+/// The count is the span from the start to the end, both included. A scope id plays no part: the
+/// expansion can stop one short of a scoped end, so a scoped range may be refused one address
+/// before its expansion would reach the cap — the safe side.
+pub fn oversized_range(range: &str) -> Option<String> {
+    let (start, end) = range.split_once('-')?;
+    let (start, end, width) = match (
+        parse_address(super::py::strip(start))?,
+        parse_address(super::py::strip(end))?,
+    ) {
+        (Address::V4(a), Address::V4(b)) => (u128::from(a), u128::from(b), 32),
+        (Address::V6(a, _), Address::V6(b, _)) => (a, b, 128),
+        _ => return None,
+    };
+    // `end - start` is the count less one; it is at most u128::MAX, the count can be 2^128
+    let last = end.checked_sub(start)?;
+    if last < RANGE_CAP {
+        return None;
+    }
+    let count = match last.checked_add(1) {
+        Some(n) => n.to_string(),
+        None => "340282366920938463463374607431768211456".to_string(),
+    };
+    let blocks = cidr_cover(start, end, width);
+    let text = |&(bits, prefix): &(u128, u32)| {
+        let addr = if width == 32 {
+            std::net::Ipv4Addr::from(bits as u32).to_string()
+        } else {
+            Ipv6Addr::from(bits).to_string()
+        };
+        format!("{addr}/{prefix}")
+    };
+    const LISTED: usize = 8;
+    let fix = match blocks.as_slice() {
+        [one] => format!("as a CIDR, which is not expanded: {}", text(one)),
+        few if few.len() <= LISTED => format!(
+            "as several CIDRs, which are not expanded: {}",
+            few.iter().map(text).collect::<Vec<_>>().join(", ")
+        ),
+        many => format!(
+            "as several CIDRs, which are not expanded: the {} that cover it exactly begin {}, …",
+            many.len(),
+            many.iter().take(3).map(text).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    Some(format!(
+        "IP range too large: {range} covers {count} addresses, more than the {RANGE_CAP} a range \
+         may expand to. Write it {fix}"
+    ))
+}
+
+/// The fewest CIDR blocks that cover `start..=end` exactly, in order, as (network, prefix) in a
+/// `width`-bit address space.
+fn cidr_cover(mut start: u128, end: u128, width: u32) -> Vec<(u128, u32)> {
+    let mut out = Vec::new();
+    loop {
+        // the largest block aligned at `start` (host bits: `k`) that stays within `end`
+        let left = end - start; // the addresses after `start`
+        let block_last = |k: u32| {
+            if k >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << k) - 1
+            }
+        };
+        let mut k = start.trailing_zeros().min(width);
+        while k > 0 && block_last(k) > left {
+            k -= 1;
+        }
+        out.push((start, width - k));
+        if block_last(k) >= left {
+            return out;
+        }
+        start += block_last(k) + 1;
+    }
+}
+
 /// A decimal prefix length: ASCII digits (leading zeros allowed), at most `max`.
 fn prefix_len(p: &str, max: u32) -> bool {
     !p.is_empty()
@@ -251,6 +336,50 @@ mod tests {
         ] {
             assert_eq!(parse_network(s).is_some(), is_network(s), "{s}");
         }
+    }
+
+    // #524: the cap means what it says, and the message names the count, the cap and the fix
+    #[test]
+    fn a_range_over_the_cap_is_refused_with_the_cidrs_that_cover_it() {
+        assert_eq!(oversized_range("192.0.2.0-192.0.5.255"), None); // 1,024
+        assert_eq!(oversized_range("192.0.2.9-192.0.2.1"), None);
+        assert_eq!(oversized_range("192.0.2.1-2001:db8::1"), None);
+        assert_eq!(oversized_range("192.0.2.1"), None);
+        assert_eq!(
+            oversized_range("10.0.0.0-10.0.255.255").unwrap(),
+            "IP range too large: 10.0.0.0-10.0.255.255 covers 65536 addresses, more than the 1024 \
+             a range may expand to. Write it as a CIDR, which is not expanded: 10.0.0.0/16"
+        );
+        // 1,025
+        assert!(oversized_range("192.0.2.0-192.0.6.0").unwrap().ends_with(
+            "as several CIDRs, which are not expanded: 192.0.2.0/23, 192.0.4.0/23, 192.0.6.0/32"
+        ));
+        assert!(oversized_range(" 10.0.0.1 - 10.0.255.254 ")
+            .unwrap()
+            .contains("covers 65534 addresses"));
+        assert!(oversized_range("10.0.0.1-10.0.255.254").unwrap().ends_with(
+            "the 30 that cover it exactly begin 10.0.0.1/32, 10.0.0.2/31, 10.0.0.4/30, …"
+        ));
+        assert!(
+            oversized_range("::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+                .unwrap()
+                .contains("covers 340282366920938463463374607431768211456 addresses")
+                && oversized_range("::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+                    .unwrap()
+                    .ends_with("a CIDR, which is not expanded: ::/0")
+        );
+        assert!(oversized_range("2001:db8::-2001:db8::ffff")
+            .unwrap()
+            .ends_with("2001:db8::/112"));
+    }
+
+    #[test]
+    fn the_cover_is_exact_and_fewest() {
+        assert_eq!(cidr_cover(0, u128::from(u32::MAX), 32), [(0, 0)]);
+        assert_eq!(cidr_cover(5, 5, 32), [(5, 32)]);
+        assert_eq!(cidr_cover(1, 6, 32), [(1, 32), (2, 31), (4, 31), (6, 32)]);
+        assert_eq!(cidr_cover(0, u128::MAX, 128), [(0, 0)]);
+        assert_eq!(cidr_cover(u128::MAX, u128::MAX, 128), [(u128::MAX, 128)]);
     }
 
     #[test]

@@ -519,6 +519,7 @@
   "cli.agent.show_unavailable": "Also list the sidecars and commands this project cannot use, each with why",
   "op.check.values": "  values:          {values} (sgw var set <name>)",
   "op.check.ssh_options_state": "  ssh options:     {options}",
+  "op.config.gateway_refuses": "{path}: the gateway does not start with this configuration, and refuses a reload to it:\n{error}",
   "sgw.update.update_sgw_first": "← update (sgw update --apply moves sgw first)",
   "sgw.update.next_apply_sgw": "Next: sgw update --apply — it installs the newer sgw, then moves the project to it.",
   "maint.description": "Operator commands for the gateway log database (SQLite): inspect, prune, reset.",

@@ -3,14 +3,17 @@
 //!
 //! `allow_ips` and `block_ips` go into two `hash:net` sets, `allow_static_ips` and
 //! `block_static_ips`, that the firewall's static rules match (`Firewall::setup_static_ip_rules`).
-//! A range (`a-b`) is expanded into single addresses, at most 1,025 of them (Python's cap counts
-//! after it appends). On a reload the sets are flushed and filled again — between the two,
-//! `block_static_ips` is empty (a known gap, ported as it is; the 0.3.0 plan's ledger).
+//! A range (`a-b`) is expanded into single addresses, at most 1,024 of them (`ip::RANGE_CAP`). A
+//! range over the cap is refused when the configuration is read (#524); should one reach this
+//! module all the same, it is refused before the sets are touched — never cut short, as Python
+//! cut it (a departure from the frozen records). On a reload the sets are flushed and filled
+//! again — between the two, `block_static_ips` is empty (a known gap, ported as it is; the 0.3.0
+//! plan's ledger).
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use super::runner::{RunError, Runner};
-use crate::settings::ip::{parse_address, Address};
+use crate::settings::ip::{oversized_range, parse_address, Address};
 use crate::settings::py;
 
 pub const ALLOW_SET: &str = "allow_static_ips";
@@ -25,12 +28,16 @@ pub enum RangeError {
     /// `TypeError`: an IPv4 range running past 255.255.255.255, which Python continues as an
     /// IPv6 address and then cannot compare with the IPv4 end
     Type(String),
+    /// More addresses than `ip::RANGE_CAP` (#524): Python cut the range short and went on
+    TooLarge(String),
 }
 
 impl std::fmt::Display for RangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            RangeError::Value(s) | RangeError::Type(s) => write!(f, "{s}"),
+            RangeError::Value(s) | RangeError::Type(s) | RangeError::TooLarge(s) => {
+                write!(f, "{s}")
+            }
         }
     }
 }
@@ -89,12 +96,20 @@ impl StaticIps {
 
     /// `setup_static_ips`: (re)creates both sets and adds every entry. False when the sets could
     /// not be created; a failed add is not counted. An entry's range that Python cannot expand
-    /// ends it with an error ([`RangeError`]).
+    /// ends it with an error ([`RangeError`]). A range over the cap ends it before anything is
+    /// touched: the sets, the block set above all, keep what they held.
     pub fn setup_static_ips(
         &mut self,
         allow_ips: &[String],
         block_ips: &[String],
     ) -> Result<bool, RangeError> {
+        let ranges = allow_ips.iter().chain(block_ips);
+        if let Some(e) = ranges
+            .filter(|s| !s.contains('/'))
+            .find_map(|s| oversized_range(s))
+        {
+            return Err(RangeError::TooLarge(e));
+        }
         if !self.create_ipsets() {
             return Ok(false);
         }
@@ -177,7 +192,8 @@ impl Cursor {
 }
 
 /// `_expand_ip_range`: the addresses from the start to the end, both included; empty when the
-/// start is after the end; stops after the 1,025th.
+/// start is after the end. More than `ip::RANGE_CAP` of them is an error (#524), where Python
+/// stopped after the 1,025th.
 pub fn expand_ip_range(range: &str) -> Result<Vec<String>, RangeError> {
     let (start, end) = range
         .split_once('-')
@@ -193,14 +209,13 @@ pub fn expand_ip_range(range: &str) -> Result<Vec<String>, RangeError> {
             "IP version mismatch in range: {range}"
         )));
     }
+    if let Some(e) = oversized_range(range) {
+        return Err(RangeError::TooLarge(e));
+    }
     let mut out = Vec::new();
     while current.le(&end, range)? {
         out.push(current.text());
         current = current.next(range)?;
-        if out.len() > 1024 {
-            log::error!("IP range too large (>1024 IPs), truncating: {range}");
-            break;
-        }
     }
     Ok(out)
 }
@@ -234,12 +249,35 @@ mod tests {
         );
     }
 
-    // it_handles_large_ip_range_with_limit: Python stops after the 1,025th
+    // it_handles_large_ip_range_with_limit, changed by #524: Python stopped after the 1,025th;
+    // 1,024 is expanded whole, and one more is refused, never cut short
     #[test]
-    fn a_large_range_stops_after_1025_addresses() {
-        let all = expand_ip_range("10.0.0.0-10.0.255.255").unwrap();
-        assert_eq!(all.len(), 1025);
-        assert_eq!(all[1024], "10.0.4.0");
+    fn a_range_over_1024_addresses_is_refused() {
+        let all = expand_ip_range("10.0.0.0-10.0.3.255").unwrap();
+        assert_eq!(all.len(), 1024);
+        assert_eq!(all[1023], "10.0.3.255");
+        assert!(matches!(
+            expand_ip_range("10.0.0.0-10.0.4.0"),
+            Err(RangeError::TooLarge(m)) if m.contains("covers 1025 addresses")
+        ));
+        assert!(matches!(
+            expand_ip_range("10.0.0.0-10.0.255.255"),
+            Err(RangeError::TooLarge(_))
+        ));
+    }
+
+    /// #524: should a range over the cap reach the sets (the config refuses it first), the sets
+    /// are not even flushed: a reload keeps the block list it had.
+    #[test]
+    fn a_range_over_the_cap_touches_nothing() {
+        let rec = Recording::new(|_| Ok(Output::default()));
+        let mut s = StaticIps::new(Box::new(rec.clone()));
+        let r = s.setup_static_ips(
+            &strings(&["192.0.2.1"]),
+            &strings(&["198.51.100.0/24", "10.0.0.0-10.0.255.255"]),
+        );
+        assert!(matches!(r, Err(RangeError::TooLarge(_))));
+        assert!(rec.lines().is_empty(), "{:?}", rec.lines());
     }
 
     // it_raises_error_on_mismatched_ip_versions

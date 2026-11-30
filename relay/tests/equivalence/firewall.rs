@@ -160,10 +160,15 @@ fn load(path: &str) -> Settings {
     settings::load(&repo_root().join(path)).unwrap_or_else(|e| panic!("{path}: {e:?}"))
 }
 
-/// The case run by the Rust side, in the oracle's shape.
+/// The case run by the Rust side, in the oracle's shape. A config the Rust reader refuses (#524:
+/// a range over 1,024 addresses, which Python cut short) answers `refused`, with nothing run.
 pub fn run(request: &Value) -> Value {
     let fake = Fake::new();
-    let first = load(request["config"].as_str().unwrap());
+    let path = repo_root().join(request["config"].as_str().unwrap());
+    let first = match settings::load(&path) {
+        Ok(s) => s,
+        Err(e) => return json!({"id": request["id"], "refused": e.to_string()}),
+    };
     let mut current = first.clone();
     let firewall = Firewall::new(
         "eth0",
@@ -289,6 +294,10 @@ pub fn run(request: &Value) -> Value {
 /// What every Rust answer must show, apart from agreeing with Python.
 pub fn check_properties(id: &str, answer: &Value) -> Vec<String> {
     let mut problems = Vec::new();
+    // a refused config ran nothing
+    if answer.get("refused").is_some() {
+        return problems;
+    }
     let steps = answer["steps"].as_array().unwrap();
     let all: Vec<(String, &Value)> = steps
         .iter()

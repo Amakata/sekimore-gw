@@ -81,6 +81,10 @@ block_domains: []
 # Do NOT include external DNS servers (e.g. 8.8.8.8): an agent could resolve anything through one
 # and the DNS filter would never see it. The addresses behind allow_domains are allowed
 # automatically, as the resolution results, so this list is for hosts that have no name.
+#
+# In both lists an entry is an address, a CIDR (10.0.0.0/16) or a range (192.0.2.1-192.0.2.10).
+# A range is expanded into single addresses and covers at most 1,024: the gateway does not start
+# with a larger one (a reload to it is refused). Write a CIDR instead, which is not expanded.
 allow_ips: []
 
 # Blocked IP List
