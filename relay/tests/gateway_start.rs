@@ -1,7 +1,7 @@
-//! `entrypoint.sh` and `scripts/start-gateway.sh`: which core starts (`SEKIMORE_CORE`), and how
-//! `sekimore-relay gateway` (the log followers, and with `--core` the core) is kept running —
-//! started again when it exits, with a line naming the exit code, never in a hot loop, and not at
-//! all once the script is told to stop. The same level as the tests of `scripts/start-relay.sh`
+//! `entrypoint.sh` and `scripts/start-gateway.sh`: that the Rust core starts and the removed
+//! Python one cannot be asked for (`SEKIMORE_CORE`), and how `sekimore-relay gateway --core` (the
+//! log followers and the core) is kept running — started again when it exits, with a line naming
+//! the exit code, never in a hot loop, and not at all once the script is told to stop. The same level as the tests of `scripts/start-relay.sh`
 //! in `webui.rs`: the script run by bash with stand-ins.
 
 use std::io::Read;
@@ -30,14 +30,11 @@ fn stand_in(dir: &Path, body: &str) -> (PathBuf, PathBuf) {
     (bin, calls)
 }
 
+/// The loop with `bin` as the gateway and the stand-ins of [`tools`] (a firewall that answers,
+/// one stray Squid) beside it, in `bin`'s directory.
 fn run(bin: &Path) -> Child {
-    Command::new("bash")
-        .arg(script())
-        .env("SEKIMORE_RELAY_BIN", bin)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap()
+    let (tools_dir, _) = tools(bin.parent().unwrap(), 0);
+    run_core(bin, &tools_dir)
 }
 
 fn calls(path: &Path) -> Vec<String> {
@@ -88,6 +85,7 @@ fn start_gateway_skips_when_the_binary_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let out = Command::new("bash")
         .arg(script())
+        .arg("--core")
         .env("SEKIMORE_RELAY_BIN", dir.path().join("nope"))
         .output()
         .unwrap();
@@ -106,11 +104,11 @@ fn start_gateway_restarts_it_and_says_so() {
     let err = stop(child);
     let first = &calls(&log)[0];
     assert!(
-        first.ends_with(" -v --config /etc/sekimore/config.yml gateway"),
+        first.ends_with(" -v --config /etc/sekimore/config.yml gateway --core"),
         "{first}"
     );
     assert!(
-        err.contains("[gateway] sekimore-relay gateway exited (rc=134);"),
+        err.contains("[gateway] sekimore-relay gateway --core exited (rc=134);"),
         "{err}"
     );
     assert!(err.contains("starting it again in 2s"), "{err}");
@@ -314,35 +312,30 @@ fn start_gateway_core_waits_for_the_cleanup_on_sigterm() {
     assert_eq!(calls(&log).len(), 1);
 }
 
-/// Without --core (beside the Python core) the loop touches neither the firewall nor Squid.
+/// Without --core it starts nothing: the mode that ran the log followers alone went with the
+/// Python core, and a caller still asking for it is told so rather than given half a gateway.
 #[test]
-fn start_gateway_without_core_leaves_the_firewall_and_squid_alone() {
+fn start_gateway_refuses_to_run_without_core() {
     let dir = tempfile::tempdir().unwrap();
-    let (bin, log) = stand_in(dir.path(), "exit 3");
-    let (tools_dir, tools_log) = tools(dir.path(), 0);
-    let child = Command::new("bash")
+    let (bin, log) = stand_in(dir.path(), "exit 0");
+    let out = Command::new("bash")
         .arg(script())
         .env("SEKIMORE_RELAY_BIN", &bin)
-        .env(
-            "PATH",
-            format!("{}:{}", tools_dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    wait_until("a second start", 10, || calls(&log).len() >= 2);
-    stop(child);
-    assert!(calls(&log)[0].ends_with(" gateway"), "{:?}", calls(&log));
-    assert!(calls(&tools_log).is_empty(), "{:?}", calls(&tools_log));
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("usage: start-gateway.sh --core"), "{err}");
+    assert!(calls(&log).is_empty());
 }
 
 // ---- entrypoint.sh: which core starts ------------------------------------------------------
 
 /// `entrypoint.sh` run with stand-ins for what it starts (`ulogd`, `update-alternatives`,
 /// `squid`, `python`, `scripts/start-relay.sh`, `scripts/start-gateway.sh`), each logging its
-/// command line. Returns the exit code and the log, once the background ones have written.
-fn entrypoint(core: Option<&str>) -> (Option<i32>, Vec<String>) {
+/// command line. Returns the exit code, the log, once the background ones have written, and
+/// stderr.
+fn entrypoint(core: Option<&str>) -> (Option<i32>, Vec<String>, String) {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
     let app = dir.path().join("app");
@@ -377,22 +370,26 @@ fn entrypoint(core: Option<&str>) -> (Option<i32>, Vec<String>) {
     )
     .env_remove("SEKIMORE_CORE")
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     if let Some(c) = core {
         cmd.env("SEKIMORE_CORE", c);
     }
-    let status = cmd.status().unwrap();
+    let out = cmd.output().unwrap();
     std::thread::sleep(Duration::from_millis(300));
     let mut lines = calls(&log);
     lines.sort();
-    (status.code(), lines)
+    (
+        out.status.code(),
+        lines,
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }
 
-/// The Rust core by default: `start-gateway.sh --core`, and no Python orchestrator.
+/// The Rust core by default: `start-gateway.sh --core`, and nothing runs `python`.
 #[test]
 fn entrypoint_starts_the_rust_core_by_default() {
     for core in [None, Some(""), Some("rust")] {
-        let (code, lines) = entrypoint(core);
+        let (code, lines, _) = entrypoint(core);
         assert_eq!(code, Some(0), "{core:?}");
         assert!(
             lines.contains(&"start-gateway.sh --core".to_string()),
@@ -414,29 +411,60 @@ fn entrypoint_starts_the_rust_core_by_default() {
     }
 }
 
-/// SEKIMORE_CORE=python: the Python orchestrator, and `start-gateway.sh` without --core (the log
-/// followers alone).
+/// SEKIMORE_CORE=python, the fallback 0.3.0-alpha.7 had: the Python core is gone, and asking for
+/// it starts nothing at all — not the Rust core in its place — and says why.
 #[test]
-fn entrypoint_starts_the_python_core_when_asked() {
-    let (code, lines) = entrypoint(Some("python"));
-    assert_eq!(code, Some(0));
+fn entrypoint_refuses_the_removed_python_core_and_says_why() {
+    let (code, lines, err) = entrypoint(Some("python"));
+    assert_eq!(code, Some(1));
+    assert!(lines.is_empty(), "{lines:?}");
     assert!(
-        lines.contains(&"python -m src.main".to_string()),
-        "{lines:?}"
+        err.contains("the Python core was removed in sekimore-gw 0.3.0-alpha.8"),
+        "{err}"
     );
-    assert!(
-        lines.contains(&"start-gateway.sh ".to_string()),
-        "{lines:?}"
-    );
-    assert!(!lines.iter().any(|l| l.contains("--core")), "{lines:?}");
+    assert!(err.contains("remove SEKIMORE_CORE"), "{err}");
 }
 
 /// Anything else starts nothing at all: no core, no relay, not even ulogd.
 #[test]
 fn entrypoint_refuses_an_unknown_core() {
     for core in ["Python", "rust ", "both"] {
-        let (code, lines) = entrypoint(Some(core));
+        let (code, lines, err) = entrypoint(Some(core));
         assert_eq!(code, Some(1), "{core:?}");
         assert!(lines.is_empty(), "{core:?}: {lines:?}");
+        assert!(err.contains("Not starting"), "{core:?}: {err}");
     }
+}
+
+// ---- scripts/no-python.sh: the image's `python` ------------------------------------------------
+
+/// What an `sgw` from before 0.3.0-alpha.5 runs in the gateway — `python -m src.maint …`, and
+/// `python -c …` to wait for it — finds `/usr/local/bin/python`, which is this script: it runs
+/// nothing it is given, says to update `sgw`, and exits 127 as a missing command would.
+#[test]
+fn the_images_python_runs_nothing_and_says_to_update_sgw() {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("scripts/no-python.sh");
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    for argv in [
+        vec!["-m", "src.maint", "db-stats", "--json"],
+        vec![
+            "-c",
+            &format!("open('{}', 'w')", marker.display()) as &str,
+        ],
+        vec![],
+    ] {
+        let out = Command::new("sh").arg(&script).args(&argv).output().unwrap();
+        assert_eq!(out.status.code(), Some(127), "{argv:?}");
+        assert!(out.stdout.is_empty(), "{argv:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("this gateway has no Python") && err.contains("sgw update"),
+            "{argv:?}: {err}"
+        );
+    }
+    assert!(!marker.exists());
 }
