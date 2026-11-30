@@ -1117,27 +1117,40 @@ impl Project {
         set
     }
 
-    /// The `project:*` keys effective on a board, as "resource:action", for `check` and `whoami`.
-    pub fn effective_board_keys(&self, repo: &RepoPolicy, label: &str) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .effective_board(repo, self.board_policy(label))
-            .iter()
-            .filter(|(r, _)| *r == Resource::Project)
-            .map(|(r, a)| format!("{}:{}", r.as_str(), a.as_str()))
-            .collect();
-        v.sort();
-        v
+    /// #588: what a Projects call anchored on `repo` may do on the board `label`, as sorted
+    /// "resource:action": each `project:*` key the layers give, put to both gates a request is
+    /// put to — `decide_on_repo` (the anchor's mode with it, so a read-only anchor has none of
+    /// the writes) and `decide_on_board`. `sekimore-relay config` and `whoami` show this against
+    /// [`Project::anchor_name`]'s repository; the display and the decision cannot disagree.
+    pub fn allowed_board_keys(&self, repo: &RepoPolicy, label: &str) -> Vec<String> {
+        keys(
+            self.effective_board(repo, self.board_policy(label))
+                .into_iter()
+                .filter(|&(r, a)| {
+                    r == Resource::Project
+                        && self.decide_on_repo(repo, r, a).is_ok()
+                        && self.decide_on_board(repo, label, r, a)
+                }),
+        )
+    }
+
+    /// The second gate's decision alone: the board's own delta on the anchor's set.
+    fn decide_on_board(
+        &self,
+        repo: &RepoPolicy,
+        label: &str,
+        resource: Resource,
+        action: Action,
+    ) -> bool {
+        self.effective_board(repo, self.board_policy(label))
+            .contains(&(resource, action))
     }
 
     /// The second gate of a Projects call: the proof came from `authorize` against the anchor
     /// repository, which counts a key any board adds; now the board is known, and its own delta
     /// decides. Only a `project:*` proof reaches this.
     pub fn authorize_board(&self, auth: &Authorized<'_>, label: &str) -> Result<(), Denied> {
-        let key = (auth.resource, auth.action);
-        if self
-            .effective_board(auth.repo, self.board_policy(label))
-            .contains(&key)
-        {
+        if self.decide_on_board(auth.repo, label, auth.resource, auth.action) {
             Ok(())
         } else {
             Err(Denied::BoardNotPermitted {
@@ -1146,6 +1159,16 @@ impl Project {
                 action: auth.action.as_str(),
             })
         }
+    }
+
+    /// The repository a Projects call is decided on: the one it names, else the project's first
+    /// (Projects v2 is org-scoped, so a call may name none). The API's `project_scope` decides on
+    /// it, and `config` / `whoami` show the board lines against it (#588).
+    pub fn anchor_name<'a>(&'a self, named: &'a str) -> Option<&'a str> {
+        if !named.is_empty() {
+            return Some(named);
+        }
+        self.repos.first().map(|r| r.full_name.as_str())
     }
 
     /// Looks up a repository in the project. Anything else is denied - this is the only barrier that keeps
@@ -2139,6 +2162,54 @@ mod tests {
             .with_board("users/tester/projects/3", &["project:update_item"], &[])
     }
 
+    /// #588: a Projects call naming no repository is decided on the first one; on a read-only
+    /// one the board keys shown have none of the writes, as the decision has none.
+    #[test]
+    fn the_board_keys_shown_are_decided_on_the_anchor_with_its_mode() {
+        let p = Project::new("ro-first")
+            .with_repo("VendorOrg/docs", Mode::ReadOnly, &[])
+            .with_repo("LibOrg/awesome-lib", Mode::ReadWrite, &["main"])
+            .grant("project:read")
+            .grant("project:add_item")
+            .with_board("users/tester/projects/3", &["project:update_item"], &[]);
+        assert_eq!(p.anchor_name(""), Some("VendorOrg/docs"));
+        assert_eq!(
+            p.anchor_name("LibOrg/awesome-lib"),
+            Some("LibOrg/awesome-lib")
+        );
+        assert_eq!(Project::new("empty").anchor_name(""), None);
+        let docs = p.find_repo("VendorOrg/docs").unwrap();
+        let lib = p.find_repo("LibOrg/awesome-lib").unwrap();
+        assert_eq!(
+            p.allowed_board_keys(docs, "users/tester/projects/3"),
+            vec!["project:read"]
+        );
+        assert_eq!(
+            p.allowed_board_keys(lib, "users/tester/projects/3"),
+            vec!["project:add_item", "project:read", "project:update_item"]
+        );
+        for (repo, label) in [
+            (docs, "users/tester/projects/3"),
+            (lib, "users/tester/projects/9"),
+        ] {
+            for k in all_permission_keys()
+                .iter()
+                .filter(|k| k.starts_with("project:"))
+            {
+                let (r, a) = parse_permission(k).unwrap();
+                let decided = p
+                    .authorize(&repo.full_name, r, a)
+                    .is_ok_and(|auth| p.authorize_board(&auth, label).is_ok());
+                assert_eq!(
+                    p.allowed_board_keys(repo, label).contains(k),
+                    decided,
+                    "{} {label} {k}",
+                    repo.full_name
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_board_allow_passes_the_repo_gate_and_only_that_board_takes_it() {
         let p = boards();
@@ -2179,11 +2250,11 @@ mod tests {
             Err(Denied::BoardNotPermitted { .. })
         ));
         assert_eq!(
-            p.effective_board_keys(&p.repos[0], "users/tester/projects/2"),
+            p.allowed_board_keys(&p.repos[0], "users/tester/projects/2"),
             Vec::<String>::new()
         );
         assert_eq!(
-            p.effective_board_keys(&p.repos[0], "users/tester/projects/3"),
+            p.allowed_board_keys(&p.repos[0], "users/tester/projects/3"),
             vec!["project:read", "project:update_item"]
         );
     }

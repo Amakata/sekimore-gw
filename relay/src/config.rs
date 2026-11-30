@@ -2269,18 +2269,18 @@ relay:
         let anchor = &ok.project.repos[0];
         assert_eq!(
             ok.project
-                .effective_board_keys(anchor, "orgs/acme/projects/3"),
+                .allowed_board_keys(anchor, "orgs/acme/projects/3"),
             vec!["project:read", "project:update_item"]
         );
         assert_eq!(
             ok.project
-                .effective_board_keys(anchor, "users/someone/projects/1"),
+                .allowed_board_keys(anchor, "users/someone/projects/1"),
             Vec::<String>::new()
         );
         // no delta: the anchor's effective set, and no BoardPolicy entry
         assert_eq!(
             ok.project
-                .effective_board_keys(anchor, "users/someone/projects/5"),
+                .allowed_board_keys(anchor, "users/someone/projects/5"),
             vec!["project:read"]
         );
         assert_eq!(ok.project.boards.len(), 2);
