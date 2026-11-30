@@ -31,7 +31,7 @@ Run `sgw-agent whoami` first. It shows your project, your permissions and the re
 
 ## Pull requests, CI and issues (the `sgw-agent` command)
 
-You may use only the operations listed under `permissions` in `sgw-agent whoami`. A line for an individual repository adjusts that list for the repository: `+x` adds `x`, and `-x` removes it. The relay refuses any other operation with 403.
+You may use only the operations listed under `permissions` in `sgw-agent whoami`. A line for an individual repository adjusts that list for the repository: `+x` adds `x`, and `-x` removes it. A `(read-only)` repository has none of the writes in that list, only its reads, adjusted the same way. The relay refuses any other operation with 403.
 
 No permission is named after a command. Several commands share one key. The key in brackets
 below is the key that `sgw-agent whoami` must list. If a command is not in your permissions,

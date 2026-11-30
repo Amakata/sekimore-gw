@@ -20,6 +20,7 @@ mod webui;
 
 use serde_json::{json, Value};
 
+use sekimore_relay::policy;
 use sekimore_relay::settings;
 use sekimore_relay::settings::rules::Rules;
 
@@ -211,6 +212,47 @@ fn the_orchestrator_keeps_its_properties() {
 #[test]
 fn the_web_ui_answers_as_python_did() {
     harness::run_cases(&webui::WebUi::new(), &webui::cases());
+}
+
+/// #497 departs from the Web UI's record, and only there: on a read-only repository the writes
+/// are not listed under `permissions`, since the relay refuses them. Every case marked so is the
+/// record with exactly those keys taken out, and some case loses one.
+#[test]
+fn read_only_repositories_list_no_writes() {
+    fn drop_writes(v: &mut Value, dropped: &mut usize) {
+        match v {
+            Value::Object(m) => {
+                let read_only = m.get("mode").and_then(Value::as_str) == Some("read-only");
+                if let (true, Some(Value::Array(perms))) = (read_only, m.get_mut("permissions")) {
+                    let before = perms.len();
+                    perms.retain(|k| {
+                        let k = k.as_str().unwrap();
+                        policy::parse_permission(k).map_or(true, |(_, a)| a.as_str() == "read")
+                    });
+                    *dropped += before - perms.len();
+                }
+                m.values_mut().for_each(|x| drop_writes(x, dropped));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| drop_writes(x, dropped)),
+            _ => {}
+        }
+    }
+    let cmp = webui::WebUi::new();
+    let record = recorded("webui");
+    let mut dropped = 0;
+    let marked: Vec<Case> = webui::cases()
+        .into_iter()
+        .filter(|c| c.ledger.as_deref().is_some_and(|l| l.starts_with("#497")))
+        .collect();
+    assert_eq!(marked.len(), 6);
+    for case in &marked {
+        let rust = cmp.normalize(cmp.rust(case, &cmp.request(case)));
+        let mut expected = record[&case.id].clone();
+        drop_writes(&mut expected, &mut dropped);
+        let differences = diff(&rust, &expected);
+        assert!(differences.is_empty(), "{}: {differences:#?}", case.id);
+    }
+    assert!(dropped > 0);
 }
 
 /// A reader that gets one case wrong, the way a port would: it lets a relayed name into the

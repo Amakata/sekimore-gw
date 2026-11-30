@@ -297,6 +297,12 @@ impl Mode {
             other => Err(format!("unknown mode {other:?} (read-only | read-write)")),
         }
     }
+
+    /// Whether a repository in this mode lets an action through: a read-only one only reads.
+    /// Step 4 of [`Project::authorize`]; the Web UI's listing asks it too (#497).
+    pub fn allows(&self, action: Action) -> bool {
+        *self == Mode::ReadWrite || !is_write(action)
+    }
 }
 
 /// Branch globs that direct pushes are allowed to by default: the agent's own namespace.
@@ -1001,15 +1007,24 @@ impl Project {
         set
     }
 
-    /// The effective permissions as a list of "resource:action", for `check` and the Web UI.
-    pub fn effective_keys(&self, repo: &RepoPolicy) -> Vec<String> {
-        let mut v: Vec<String> = self
-            .effective(repo)
-            .iter()
-            .map(|(r, a)| format!("{}:{}", r.as_str(), a.as_str()))
-            .collect();
-        v.sort();
-        v
+    /// The layers' set as "resource:action", before the repository's mode: what the tests of the
+    /// layering compare. What a repository allows is [`Project::allowed_keys`].
+    #[cfg(test)]
+    pub(crate) fn effective_keys(&self, repo: &RepoPolicy) -> Vec<String> {
+        keys(self.effective(repo).into_iter())
+    }
+
+    /// #497: what [`Project::authorize`] allows on this repository, as sorted "resource:action":
+    /// the layers' set, each key put to the same decision a request is put to
+    /// (`decide_on_repo`), so a read-only repository's writes are not in it.
+    /// `sekimore-relay config` and `whoami` show this; the display and the decision cannot
+    /// disagree. The `project:*` keys a board adds are shown per board.
+    pub fn allowed_keys(&self, repo: &RepoPolicy) -> Vec<String> {
+        keys(
+            self.effective(repo)
+                .into_iter()
+                .filter(|&(r, a)| self.decide_on_repo(repo, r, a).is_ok()),
+        )
     }
 
     /// Whether the permission is allowed anywhere, in the project defaults or on any repo. A coarse check that
@@ -1237,6 +1252,23 @@ impl Project {
         resource: Resource,
         action: Action,
     ) -> Result<Authorized<'p>, Denied> {
+        self.decide_on_repo(found, resource, action)?;
+        Ok(Authorized {
+            repo: found,
+            resource,
+            action,
+            project: &self.name,
+        })
+    }
+
+    /// Steps 3 and 4, the decision alone: what [`Project::authorize_found`] grants on, and what
+    /// [`Project::allowed_keys`] shows (#497).
+    fn decide_on_repo(
+        &self,
+        found: &RepoPolicy,
+        resource: Resource,
+        action: Action,
+    ) -> Result<(), Denied> {
         // 3. the repo's effective permissions (project defaults + repo allow − deny; a deny wins).
         //    #277: a Projects key that some board adds passes here, short of a deny by the
         //    project or this repository; `authorize_board` decides for the board actually named
@@ -1252,18 +1284,13 @@ impl Project {
             });
         }
         // 4. a write action needs read-write
-        if is_write(action) && found.mode == Mode::ReadOnly {
+        if !found.mode.allows(action) {
             return Err(Denied::RepoReadOnly {
                 repo: found.full_name.clone(),
                 project: self.name.clone(),
             });
         }
-        Ok(Authorized {
-            repo: found,
-            resource,
-            action,
-            project: &self.name,
-        })
+        Ok(())
     }
 
     /// For operations such as creating a PR, where the base branch must be checked too.
@@ -1419,6 +1446,15 @@ impl Project {
 
 fn is_write(action: Action) -> bool {
     !matches!(action, Action::Read)
+}
+
+/// Sorted "resource:action" strings.
+fn keys(set: impl Iterator<Item = (Resource, Action)>) -> Vec<String> {
+    let mut v: Vec<String> = set
+        .map(|(r, a)| format!("{}:{}", r.as_str(), a.as_str()))
+        .collect();
+    v.sort();
+    v
 }
 
 #[cfg(test)]
@@ -1596,6 +1632,80 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    /// #497: what `config`, `whoami` and the Web UI show for a repository is what `authorize`
+    /// allows there, key for key: on read-only and read-write repositories, with the project's
+    /// and the repository's allow and deny lists.
+    #[test]
+    fn the_shown_keys_are_what_authorize_allows() {
+        let v = |s: &[&str]| s.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+        let repo = |name: &str, mode: Mode, allow: &[&str], deny: &[&str]| {
+            let mut r = RepoPolicy::new(name, mode);
+            r.allow = v(allow);
+            r.deny = v(deny);
+            r
+        };
+        let p = Project::try_new_rules(
+            "shown",
+            vec![
+                repo("Org/App", Mode::ReadWrite, &[], &[]),
+                repo(
+                    "Org/Tool",
+                    Mode::ReadWrite,
+                    &["pr:merge", "ci:read"],
+                    &["issue:comment"],
+                ),
+                repo("Vendor/Lib", Mode::ReadOnly, &[], &[]),
+                // a write the repository itself allows is refused by its mode all the same
+                repo(
+                    "Vendor/Ref",
+                    Mode::ReadOnly,
+                    &["pr:merge", "release:read"],
+                    &["pr:read"],
+                ),
+                repo(
+                    "Vendor/Bare",
+                    Mode::ReadOnly,
+                    &[],
+                    &["issue:read", "issue:create"],
+                ),
+            ],
+            &v(&[
+                "pr:create",
+                "pr:read",
+                "issue:create",
+                "issue:comment",
+                "issue:read",
+            ]),
+            &v(&["ci:dispatch"]),
+        )
+        .unwrap();
+        for r in &p.repos {
+            let allowed: Vec<String> = all_permission_keys()
+                .into_iter()
+                .filter(|k| {
+                    let (res, act) = parse_permission(k).unwrap();
+                    p.authorize(&r.full_name, res, act).is_ok()
+                })
+                .collect();
+            assert_eq!(p.allowed_keys(r), allowed, "{}", r.full_name);
+        }
+        let shown = |name: &str| p.allowed_keys(p.find_repo(name).unwrap());
+        assert_eq!(shown("Vendor/Lib"), ["issue:read", "pr:read"]);
+        assert_eq!(shown("Vendor/Ref"), ["issue:read", "release:read"]);
+        assert_eq!(shown("Vendor/Bare"), ["pr:read"]);
+        assert_eq!(
+            shown("Org/Tool"),
+            [
+                "ci:read",
+                "issue:create",
+                "issue:read",
+                "pr:create",
+                "pr:merge",
+                "pr:read"
+            ]
+        );
     }
 
     #[test]

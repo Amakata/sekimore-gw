@@ -16,7 +16,7 @@ use crate::config::{BootstrapMode, OnExists};
 use crate::forge::{unexpected, Answer, Handle, Query, Resolved};
 use crate::paths;
 use crate::policy::SigningMode;
-use crate::policy::{Action, Authorized, Mode, Resource};
+use crate::policy::{parse_permission, Action, Authorized, Mode, Resource};
 use crate::ssh::authorized_keys::Added;
 use crate::tokens::TokenRecord;
 
@@ -504,15 +504,21 @@ async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiE
         .repos
         .iter()
         .map(|r| {
-            let effective = ctx.project.effective_keys(r);
+            // #497: what `authorize` allows here. A read-only repository starts from the
+            // project's reads (the header says it has none of the writes), so its line is not a
+            // `-` for every write the project grants
+            let effective = ctx.project.allowed_keys(r);
+            let base: Vec<&String> = perms
+                .iter()
+                .filter(|k| parse_permission(k).is_ok_and(|(_, a)| r.mode.allows(a)))
+                .collect();
             let mut delta: Vec<String> = effective
                 .iter()
-                .filter(|k| !perms.contains(k))
+                .filter(|k| !base.contains(k))
                 .map(|k| format!("+{k}"))
                 .collect();
             delta.extend(
-                perms
-                    .iter()
+                base.iter()
                     .filter(|k| !effective.contains(k))
                     .map(|k| format!("-{k}")),
             );
@@ -672,7 +678,7 @@ async fn whoami(ctx: &ApiContext, rec: &TokenRecord) -> Result<ApiResponse, ApiE
         )
     };
     let msg = format!(
-        "project={} token={} expires={}\npermissions (every repo; a repo line's +/- adds or removes): {}{commands}{signing}\nrepos:\n  {}{boards}",
+        "project={} token={} expires={}\npermissions (every repo; a repo line's +/- adds or removes; a read-only repo has none of the writes): {}{commands}{signing}\nrepos:\n  {}{boards}",
         rec.project,
         rec.label,
         humantime::format_rfc3339_seconds(rec.expires_at),
