@@ -4,23 +4,42 @@
 //! Python opened the file once, went to its end, and read on from there every half second, the way
 //! `tail -f` does without `-F`; a read that fails ends the follower for good.
 //!
-//! Where this departs from Python (difference ledger, #510), it is so that nothing in a line, and
-//! no rotation, switches off what the operator sees:
+//! Where this departs from Python (difference ledger, #510, #587), it is so that nothing in a line,
+//! no rotation and no failed read switches off what the operator sees, and so that no request a
+//! client makes can keep itself out of `proxy_logs`. Every line Squid writes that holds more than
+//! whitespace becomes a row; `proxy_logs.note` ([`logdb::PROXY_NOTES`]) marks the ones Python would
+//! not have recorded as it did:
 //!
 //! - A byte that is not UTF-8, or a character cut in half by the writer when the reader reaches the
-//!   end, stopped Python's follower (`UnicodeDecodeError`). Here the line holding it is skipped and
-//!   counted, and the follower goes on.
-//! - A status code too long for Python's `int()` stopped it too. Here that line is skipped.
+//!   end, stopped Python's follower (`UnicodeDecodeError`). Squid writes such a byte from a
+//!   request's path or host as it came. Here the line is recorded with each undecodable sequence
+//!   as U+FFFD, noted `undecodable`.
+//! - A line longer than [`pytext::MAX_LINE`] is recorded cut there, noted `truncated`, and the rest
+//!   of it is dropped: the follower's memory stays bounded.
+//! - A result outside Python's two lists (`TCP_MISS_ABORTED`, `NONE_NONE`, `TCP_DENIED_REPLY`, ...;
+//!   a client decides some of these, by aborting or by a malformed request) was skipped. Here it is
+//!   recorded with the action `unknown`.
+//! - A line that does not read as an entry (Squid's format is not this, or the status code is too
+//!   long for Python's `int()` or for SQLite) was skipped, or stopped the follower. Here it is
+//!   recorded whole in `url`, the time it was read as its time, the action `unknown`, noted
+//!   `unparsed`.
 //! - A rotated file was not followed: Python kept reading the old one. Here the file is followed
 //!   by name, the way `tail -F` follows it (and the firewall follower follows ulogd's log): once
 //!   the old file is read to its end and the path names another file, that one is read from its
 //!   start; a file truncated under the reader is read again from its start.
+//! - A read that failed ended Python's follower. Here it is logged and tried again, after half a
+//!   second and then twice as long each time up to [`RETRY_MAX`], as a file that cannot be opened
+//!   is.
+//!
+//! What is still not recorded: a line of only whitespace (no request), and a row SQLite refuses
+//! to store (the error is logged, as Python logged it).
 //!
 //! One difference comes from the move to a process of its own. Python started the follower after
 //! Squid, so the file was there; a file missing at that point ended the follower at once. This
 //! process starts beside the orchestrator, before Squid has written its log, so it waits for the
 //! file to appear and then opens it as Python did (difference ledger).
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
@@ -30,7 +49,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 use super::logdb::{self, Access};
-use super::pytext::{self, TextReader, Undecodable};
+use super::pytext::{self, Line, TextReader};
 use crate::settings::py::{is_space, strip};
 
 /// `ProxyMonitor`'s default `log_path`.
@@ -49,8 +68,11 @@ const ALLOWED: &[&str] = &[
 /// `BLOCKED_RESULTS`.
 const BLOCKED: &[&str] = &["TCP_DENIED"];
 
+/// The action of a row whose result is in neither list, or whose line did not read as an entry.
+pub const UNKNOWN: &str = "unknown";
+
 /// What `_parse_squid_log_line` returns, the status code unparsed (Python's `int()` of it can
-/// raise, and the INSERT can refuse it).
+/// raise, and the INSERT can refuse it). A result in neither of Python's lists is [`UNKNOWN`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     pub timestamp: f64,
@@ -108,7 +130,7 @@ pub fn parse(line: &str) -> Option<Entry> {
     } else if BLOCKED.contains(&squid_result) {
         "blocked"
     } else {
-        return None;
+        UNKNOWN
     };
     Some(Entry {
         // digits, a dot, digits: always a float (an overlong one is inf, as for Python)
@@ -125,48 +147,92 @@ pub fn parse(line: &str) -> Option<Entry> {
 /// What became of one line.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
+    /// Only whitespace: no request to record
     Skipped,
     Recorded,
-    /// The INSERT failed, or the status code was too long to read; logged, and the follower goes
-    /// on
+    /// Recorded with a note: not read as Python read it
+    Noted,
+    /// The INSERT failed; logged, and the follower goes on
     Failed,
 }
 
-/// One line as `readline()` gave it.
-pub fn handle(conn: &mut Connection, line: &str) -> Outcome {
-    let Some(e) = parse(strip(line)) else {
-        return Outcome::Skipped;
-    };
-    // Python's `int()` raised here, outside any handler, and its follower ended (ledger, #510)
-    if e.status_code.len() > pytext::INT_MAX_STR_DIGITS {
-        log::error!("Failed to record proxy access: the status code has more than 4300 digits");
-        return Outcome::Failed;
+/// `s` with its control characters escaped, for the gateway's own log: a URL is a client's text,
+/// and a terminal showing the log must not take an escape sequence from it.
+fn inert(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return Cow::Borrowed(s);
     }
-    let Ok(status_code) = e.status_code.parse::<i64>() else {
-        log::error!(
-            "Failed to record proxy access: Python int too large to convert to SQLite INTEGER"
-        );
-        return Outcome::Failed;
-    };
-    let access = Access {
-        timestamp: e.timestamp,
-        client_ip: &e.client_ip,
-        method: &e.method,
-        url: &e.url,
-        status_code,
-        squid_result: &e.squid_result,
-        action: e.action,
+    Cow::Owned(
+        s.chars()
+            .map(|c| {
+                if c.is_control() {
+                    c.escape_default().collect()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// One line as `readline()` gave it, recorded as a row unless it is only whitespace.
+pub fn handle(conn: &mut Connection, line: &Line) -> Outcome {
+    let text = strip(&line.text);
+    if text.is_empty() {
+        return Outcome::Skipped;
+    }
+    // a status code Python's `int()` raised on (more than 4300 digits) or SQLite cannot store is
+    // not Squid's format: the line is kept whole (#510, #587)
+    let entry = parse(text).and_then(|e| {
+        if e.status_code.len() > pytext::INT_MAX_STR_DIGITS {
+            return None;
+        }
+        let status: i64 = e.status_code.parse().ok()?;
+        Some((e, status))
+    });
+    let words = [entry.is_none(), line.undecodable, line.truncated];
+    let note: Vec<&str> = logdb::PROXY_NOTES
+        .iter()
+        .zip(words)
+        .filter_map(|(w, on)| on.then_some(*w))
+        .collect();
+    let note = (!note.is_empty()).then(|| note.join(" "));
+    let access = match &entry {
+        Some((e, status)) => Access {
+            timestamp: e.timestamp,
+            client_ip: Some(&e.client_ip),
+            method: Some(&e.method),
+            url: &e.url,
+            status_code: Some(*status),
+            squid_result: Some(&e.squid_result),
+            action: e.action,
+            note: note.as_deref(),
+        },
+        None => Access {
+            timestamp: super::now(),
+            client_ip: None,
+            method: None,
+            url: text,
+            status_code: None,
+            squid_result: None,
+            action: UNKNOWN,
+            note: note.as_deref(),
+        },
     };
     match logdb::record_access(conn, &access) {
         Ok(()) => {
-            if e.action == "blocked" {
+            if let Some((e, status)) = entry.as_ref().filter(|(e, _)| e.action == "blocked") {
                 log::info!(
-                    "Proxy access blocked client_ip={} url={} status_code={status_code}",
-                    e.client_ip,
-                    e.url
+                    "Proxy access blocked client_ip={} url={} status_code={status}",
+                    inert(&e.client_ip),
+                    inert(&e.url)
                 );
             }
-            Outcome::Recorded
+            if note.is_some() {
+                Outcome::Noted
+            } else {
+                Outcome::Recorded
+            }
         }
         Err(err) => {
             log::error!("Failed to record proxy access: {err}");
@@ -175,29 +241,59 @@ pub fn handle(conn: &mut Connection, line: &str) -> Outcome {
     }
 }
 
-/// Waits for `path` to exist, then follows it from its end until `stop` or a read that fails.
+/// The longest wait between two tries after a failed open or read.
+pub const RETRY_MAX: Duration = Duration::from_secs(30);
+const RETRY_FIRST: Duration = Duration::from_millis(500);
+
+/// The wait before the next try: half a second, doubled at each failure up to [`RETRY_MAX`], and
+/// half a second again once something succeeds. It cannot spin, and it notices `stop` within a
+/// tenth of a second.
+struct Retry {
+    next: Duration,
+}
+
+impl Retry {
+    fn new() -> Retry {
+        Retry { next: RETRY_FIRST }
+    }
+
+    fn reset(&mut self) {
+        self.next = RETRY_FIRST;
+    }
+
+    /// Waits; false when `stop` was asked for meanwhile.
+    fn wait(&mut self, stop: &dyn Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + self.next;
+        self.next = (self.next * 2).min(RETRY_MAX);
+        loop {
+            if stop() {
+                return false;
+            }
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+    }
+
+    fn failed(&mut self, e: &std::io::Error, stop: &dyn Fn() -> bool) -> bool {
+        log::error!(
+            "Error following Squid log: {e}; trying again in {:.1}s",
+            self.next.as_secs_f64()
+        );
+        self.wait(stop)
+    }
+}
+
+/// Waits for `path` to exist, then follows it from its end until `stop`.
 pub fn follow(conn: &mut Connection, path: &Path, stop: &dyn Fn() -> bool) {
     log::info!("Starting proxy monitor...");
-    let file = loop {
-        if stop() {
-            return;
-        }
-        match File::open(path) {
-            Ok(f) => break f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(e) => {
-                log::error!("Error following Squid log: {e}");
-                return;
-            }
-        }
-    };
-    follow_open(conn, path, file, stop);
+    Follower::new(conn).follow(path, None, stop);
     log::info!("Proxy monitor stopped");
 }
 
-/// 1, 10, 100, ...: when a skipped line is worth a warning, so the log stays bounded.
+/// 1, 10, 100, ...: when a noted line is worth a warning, so the log stays bounded.
 fn is_power_of_ten(mut n: u64) -> bool {
     while n >= 10 && n % 10 == 0 {
         n /= 10;
@@ -233,80 +329,125 @@ fn moved(path: &Path, file: &File) -> Moved {
     }
 }
 
-/// The lines read so far, and how many were skipped as not UTF-8.
+/// The follower's state: the connection, and how many lines were recorded with a note.
 struct Follower<'a> {
     conn: &'a mut Connection,
-    undecodable: u64,
+    noted: u64,
 }
 
-impl Follower<'_> {
-    /// One `readline()`: `Some(true)` for a line, `Some(false)` at the end of what is written,
-    /// `None` when the read failed.
-    fn step(&mut self, read: std::io::Result<Result<String, Undecodable>>) -> Option<bool> {
-        match read {
-            Ok(Ok(line)) if line.is_empty() => Some(false),
-            Ok(Ok(line)) => {
-                handle(self.conn, &line);
-                Some(true)
+impl<'a> Follower<'a> {
+    fn new(conn: &'a mut Connection) -> Self {
+        Follower { conn, noted: 0 }
+    }
+
+    fn record(&mut self, line: &Line) {
+        if handle(self.conn, line) == Outcome::Noted {
+            self.noted = self.noted.saturating_add(1);
+            if is_power_of_ten(self.noted) {
+                log::warn!(
+                    "Recorded Squid log lines with a note (proxy_logs.note) count={}",
+                    self.noted
+                );
             }
-            Ok(Err(Undecodable)) => {
-                self.undecodable = self.undecodable.saturating_add(1);
-                if is_power_of_ten(self.undecodable) {
-                    log::warn!(
-                        "Skipped Squid log lines that are not UTF-8 count={}",
-                        self.undecodable
-                    );
+        }
+    }
+
+    /// `path` once it can be opened: waits while it names nothing, and tries again after a wait
+    /// that grows when opening it fails otherwise. None once `stop` is asked for.
+    fn open(path: &Path, retry: &mut Retry, stop: &dyn Fn() -> bool) -> Option<File> {
+        loop {
+            if stop() {
+                return None;
+            }
+            match File::open(path) {
+                Ok(f) => return Some(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::thread::sleep(Duration::from_millis(500));
                 }
-                Some(true)
+                Err(e) => {
+                    if !retry.failed(&e, stop) {
+                        return None;
+                    }
+                }
             }
-            Err(e) => {
-                log::error!("Error following Squid log: {e}");
-                None
+        }
+    }
+
+    /// `_follow_log`: `file` (or `path` once it opens) from its end, then through rotation,
+    /// truncation and failed reads, until `stop`.
+    fn follow(&mut self, path: &Path, mut file: Option<File>, stop: &dyn Fn() -> bool) {
+        let mut retry = Retry::new();
+        let mut reader = loop {
+            let Some(mut f) = file.take().or_else(|| Self::open(path, &mut retry, stop)) else {
+                return;
+            };
+            match f.seek(SeekFrom::End(0)) {
+                Ok(_) => break TextReader::new(f),
+                // opened again from the path after the wait
+                Err(e) => {
+                    if !retry.failed(&e, stop) {
+                        return;
+                    }
+                }
+            }
+        };
+        retry.reset();
+        while !stop() {
+            let line = match reader.readline() {
+                Ok(line) => line,
+                Err(e) => {
+                    if !retry.failed(&e, stop) {
+                        return;
+                    }
+                    // the reader goes on from where it was, unless the path names another file
+                    if let Moved::Replaced(new) = moved(path, reader.get_ref()) {
+                        log::info!("Squid log replaced; following the new file");
+                        reader = TextReader::new(new);
+                    }
+                    continue;
+                }
+            };
+            retry.reset();
+            if !line.text.is_empty() {
+                self.record(&line);
+                continue;
+            }
+            match moved(path, reader.get_ref()) {
+                Moved::No => std::thread::sleep(Duration::from_millis(500)),
+                Moved::Truncated => {
+                    log::info!("Squid log truncated; reading it from the start");
+                    let mut file = reader.into_inner();
+                    let rewound = file.seek(SeekFrom::Start(0));
+                    reader = TextReader::new(file);
+                    if let Err(e) = rewound {
+                        if !retry.failed(&e, stop) {
+                            return;
+                        }
+                    }
+                }
+                Moved::Replaced(new) => {
+                    // what the writer put in the old file before it let go of it
+                    while !stop() {
+                        match reader.readline() {
+                            Ok(line) if !line.text.is_empty() => self.record(&line),
+                            Ok(_) => break,
+                            Err(e) => {
+                                log::error!("Error following Squid log: {e}");
+                                break;
+                            }
+                        }
+                    }
+                    log::info!("Squid log rotated; following the new file");
+                    reader = TextReader::new(new);
+                }
             }
         }
     }
 }
 
 /// `_follow_log` once the file is open, following `path` through rotation.
-pub fn follow_open(conn: &mut Connection, path: &Path, mut file: File, stop: &dyn Fn() -> bool) {
-    if let Err(e) = file.seek(SeekFrom::End(0)) {
-        log::error!("Error following Squid log: {e}");
-        return;
-    }
-    let mut f = Follower {
-        conn,
-        undecodable: 0,
-    };
-    let mut reader = TextReader::new(file);
-    while !stop() {
-        match f.step(reader.readline()) {
-            None => return,
-            Some(true) => {}
-            Some(false) => match moved(path, reader.get_ref()) {
-                Moved::No => std::thread::sleep(Duration::from_millis(500)),
-                Moved::Truncated => {
-                    log::info!("Squid log truncated; reading it from the start");
-                    let mut file = reader.into_inner();
-                    if let Err(e) = file.seek(SeekFrom::Start(0)) {
-                        log::error!("Error following Squid log: {e}");
-                        return;
-                    }
-                    reader = TextReader::new(file);
-                }
-                Moved::Replaced(new) => {
-                    // what the writer put in the old file before it let go of it
-                    while !stop() {
-                        match f.step(reader.readline()) {
-                            Some(true) => {}
-                            Some(false) | None => break,
-                        }
-                    }
-                    log::info!("Squid log rotated; following the new file");
-                    reader = TextReader::new(new);
-                }
-            },
-        }
-    }
+pub fn follow_open(conn: &mut Connection, path: &Path, file: File, stop: &dyn Fn() -> bool) {
+    Follower::new(conn).follow(path, Some(file), stop);
 }
 
 #[cfg(test)]
@@ -355,14 +496,23 @@ mod tests {
             (e.url.as_str(), e.status_code.as_str()),
             ("malicious.com:8443", "403")
         );
-        assert_eq!(parse("1234567890.456 50 10.0.0.10 TCP_UNKNOWN_THING/500 0 GET http://example.com - DIRECT/- -"), None);
+        // a result in neither list: Python skipped it; it is read, as unknown (#587)
+        let e = entry("1234567890.456 50 10.0.0.10 TCP_UNKNOWN_THING/500 0 GET http://example.com - DIRECT/- -");
+        assert_eq!(
+            (e.squid_result.as_str(), e.action),
+            ("TCP_UNKNOWN_THING", UNKNOWN)
+        );
         assert_eq!(parse("Invalid log format"), None);
     }
 
     #[test]
     fn it_matches_the_way_the_pattern_does() {
         // result/status splits at the last slash: the result is `TCP_MISS/x`, which is neither
-        assert_eq!(parse("1.5 0 c TCP_MISS/x/200 0 GET u"), None);
+        assert_eq!(
+            entry("1.5 0 c TCP_MISS/x/200 0 GET u").squid_result,
+            "TCP_MISS/x"
+        );
+        assert_eq!(entry("1.5 0 c TCP_MISS/x/200 0 GET u").action, UNKNOWN);
         assert_eq!(parse("1.5 0 c TCP_MISS/200x 0 GET u"), None);
         assert_eq!(parse("1.5 0 c /200 0 GET u"), None);
         // Python's whitespace separates, NBSP and U+001F included; nothing after the URL matters
@@ -384,20 +534,147 @@ mod tests {
         (dir, conn)
     }
 
+    /// Every row, as (client_ip, url, action, note); an unparsed row's client is `-`.
+    fn rows(conn: &Connection) -> Vec<(String, String, String, Option<String>)> {
+        conn.prepare(
+            "SELECT COALESCE(client_ip, '-'), url, action, note FROM proxy_logs ORDER BY rowid",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
     /// test_proxy_monitor.py `it_handles_record_exception`: a failed INSERT is logged and the
-    /// follower goes on; and the status codes Python could not take, which no longer end it
+    /// follower goes on; and the status codes Python could not take, kept whole (#587)
     #[test]
-    fn the_status_code_decides_between_a_row_and_a_failure() {
+    fn the_status_code_decides_between_a_row_and_an_unparsed_row() {
         let (_d, mut conn) = db();
-        let line = |status: &str| format!("1.5 0 c TCP_DENIED/{status} 0 GET u\n");
+        let line = |status: &str| Line::text(&format!("1.5 0 c TCP_DENIED/{status} 0 GET u\n"));
         assert_eq!(handle(&mut conn, &line("403")), Outcome::Recorded);
         assert_eq!(
             handle(&mut conn, &line("9223372036854775808")),
-            Outcome::Failed
+            Outcome::Noted
         );
-        assert_eq!(handle(&mut conn, &line(&"4".repeat(4301))), Outcome::Failed);
+        let long = "4".repeat(4301);
+        assert_eq!(handle(&mut conn, &line(&long)), Outcome::Noted);
+        let got = rows(&conn);
+        assert_eq!(got[0], ("c".into(), "u".into(), "blocked".into(), None));
+        assert_eq!(
+            got[1],
+            (
+                "-".into(),
+                "1.5 0 c TCP_DENIED/9223372036854775808 0 GET u".into(),
+                UNKNOWN.into(),
+                Some("unparsed".into())
+            )
+        );
+        assert_eq!(got[2].1, format!("1.5 0 c TCP_DENIED/{long} 0 GET u"));
         conn.execute_batch("DROP TABLE proxy_logs").unwrap();
         assert_eq!(handle(&mut conn, &line("403")), Outcome::Failed);
+    }
+
+    /// #587: every line that holds more than whitespace is a row, and nothing in it can take it
+    /// out: a result in neither list, a line that does not read as an entry, bytes that are not
+    /// UTF-8, a line too long. What a client wrote is stored as text, not interpreted
+    #[test]
+    fn every_line_squid_writes_is_a_row() {
+        let (_d, mut conn) = db();
+        let rec = |conn: &mut Connection, l: Line| handle(conn, &l);
+        assert_eq!(rec(&mut conn, Line::text("  \t \n")), Outcome::Skipped);
+        assert_eq!(rec(&mut conn, Line::text("")), Outcome::Skipped);
+        let before = super::super::now();
+        for (line, want) in [
+            (
+                "1.5 0 10.0.0.2 TCP_MISS_ABORTED/200 0 GET http://x/\n",
+                Outcome::Recorded,
+            ),
+            (
+                "1.5 0 10.0.0.2 NONE_NONE/400 0 NONE error:invalid-request\n",
+                Outcome::Recorded,
+            ),
+            ("Invalid log format\n", Outcome::Noted),
+        ] {
+            assert_eq!(rec(&mut conn, Line::text(line)), want, "{line}");
+        }
+        // control characters, markup, U+FFFD where bytes were not UTF-8, a cut line
+        let hostile = "1.5 0 10.0.0.2 TCP_DENIED/403 0 <b>GET</b> \
+                       http://x/\u{1b}[2J\u{7}\u{0}<script>alert(1)</script>\u{fffd}\u{202e}";
+        let n = rec(
+            &mut conn,
+            Line {
+                text: format!("{hostile}\n"),
+                undecodable: true,
+                truncated: true,
+            },
+        );
+        assert_eq!(n, Outcome::Noted);
+        let got = rows(&conn);
+        assert_eq!(
+            got[0],
+            ("10.0.0.2".into(), "http://x/".into(), UNKNOWN.into(), None)
+        );
+        assert_eq!(got[1].2, UNKNOWN);
+        assert_eq!(
+            got[2],
+            (
+                "-".into(),
+                "Invalid log format".into(),
+                UNKNOWN.into(),
+                Some("unparsed".into())
+            )
+        );
+        let ts: f64 = conn
+            .query_row(
+                "SELECT timestamp FROM proxy_logs WHERE note = 'unparsed'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(ts >= before && ts < before + 60.0, "{ts}");
+        assert_eq!(
+            got[3],
+            (
+                "10.0.0.2".into(),
+                "http://x/\u{1b}[2J\u{7}\u{0}<script>alert(1)</script>\u{fffd}\u{202e}".into(),
+                "blocked".into(),
+                Some("undecodable truncated".into())
+            )
+        );
+        let method: String = conn
+            .query_row("SELECT method FROM proxy_logs WHERE rowid = 4", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(method, "<b>GET</b>");
+        // what the gateway's own log shows of it
+        assert_eq!(
+            inert("http://x/\u{1b}[2J\u{7}\u{0}<a>"),
+            "http://x/\\u{1b}[2J\\u{7}\\u{0}<a>"
+        );
+        assert!(matches!(inert("http://x/"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn the_wait_doubles_up_to_its_limit_and_starts_again() {
+        let mut r = Retry::new();
+        let mut seen = Vec::new();
+        for _ in 0..9 {
+            seen.push(r.next.as_millis());
+            r.next = (r.next * 2).min(RETRY_MAX);
+        }
+        assert_eq!(
+            seen,
+            [500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]
+        );
+        r.reset();
+        assert_eq!(r.next, RETRY_FIRST);
+        // a stop ends the wait at once
+        let started = std::time::Instant::now();
+        r.next = RETRY_MAX;
+        assert!(!r.wait(&|| true));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
@@ -407,10 +684,10 @@ mod tests {
         assert!(!is_power_of_ten(0));
     }
 
-    /// A line that is not UTF-8 is skipped: the rows before and after it are recorded, and the
-    /// follower is still running
+    /// #587: a line that is not UTF-8 is recorded, the bytes replaced and the row marked; the rows
+    /// before and after it are recorded, and the follower is still running
     #[test]
-    fn it_skips_a_line_that_is_not_utf8_and_goes_on() {
+    fn a_line_that_is_not_utf8_is_recorded_replaced_and_marked() {
         let (dir, conn) = db();
         let log = dir.path().join("access.log");
         std::fs::write(&log, "").unwrap();
@@ -445,12 +722,21 @@ mod tests {
                 .collect()
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while ips().len() < 2 {
+        while ips().len() < 3 {
             assert!(!t.is_finished(), "the follower ended: {:?}", ips());
             assert!(std::time::Instant::now() < deadline, "rows: {:?}", ips());
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(ips(), ["before", "after"]);
+        assert_eq!(ips(), ["before", "bad", "after"]);
+        let (url, note): (String, Option<String>) = check
+            .query_row(
+                "SELECT url, note FROM proxy_logs WHERE client_ip = 'bad'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(url, "http://example.com/\u{fffd}");
+        assert_eq!(note.as_deref(), Some("undecodable"));
         assert!(!t.is_finished());
         stop.store(true, std::sync::atomic::Ordering::SeqCst);
         t.join().unwrap();
@@ -546,7 +832,7 @@ mod tests {
         fn ips(&self) -> Vec<String> {
             logdb::open(&self.dir.path().join("gw.db"))
                 .unwrap()
-                .prepare("SELECT client_ip FROM proxy_logs ORDER BY rowid")
+                .prepare("SELECT COALESCE(client_ip, '-') FROM proxy_logs ORDER BY rowid")
                 .unwrap()
                 .query_map([], |r| r.get(0))
                 .unwrap()
@@ -579,7 +865,8 @@ mod tests {
         }
     }
 
-    /// #510: a status code too long for Python's `int()` ended the follower; the line is skipped
+    /// #510: a status code too long for Python's `int()` ended the follower; the line is kept
+    /// whole as an unparsed row (#587)
     #[test]
     fn a_status_code_python_could_not_read_does_not_end_the_follower() {
         let r = Running::start(b"");
@@ -590,7 +877,7 @@ mod tests {
             )
             .as_bytes(),
         );
-        assert_eq!(r.wait_for(1), ["after"]);
+        assert_eq!(r.wait_for(2), ["-", "after"]);
     }
 
     /// #510: a rotated log is followed; what was left in the old file is read first, and the new
@@ -640,5 +927,133 @@ mod tests {
             f.write_all(b"1.0 0 still TCP_MISS/200 0 GET u\n").unwrap();
         }
         assert_eq!(r.wait_for(1), ["still"]);
+    }
+
+    /// Whether this process holds `path` open.
+    fn opened(path: &Path) -> bool {
+        std::fs::read_dir("/proc/self/fd").unwrap().any(|e| {
+            e.ok()
+                .and_then(|e| std::fs::read_link(e.path()).ok())
+                .is_some_and(|l| l == path)
+        })
+    }
+
+    fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A follower on `log`, started however the test sets the path up.
+    fn spawn(
+        conn: Connection,
+        log: &Path,
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (s2, l2) = (stop.clone(), log.to_path_buf());
+        let t = std::thread::spawn(move || {
+            let mut conn = conn;
+            follow(&mut conn, &l2, &|| {
+                s2.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        });
+        (stop, t)
+    }
+
+    fn client_ips(dir: &tempfile::TempDir) -> Vec<String> {
+        logdb::open(&dir.path().join("gw.db"))
+            .unwrap()
+            .prepare("SELECT client_ip FROM proxy_logs ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// #587: a read that fails does not end the follower: it is logged and tried again, and once
+    /// the path names a file that reads, its lines are recorded
+    #[test]
+    fn a_failed_read_is_tried_again() {
+        let (dir, conn) = db();
+        let log = dir.path().join("access.log");
+        // a directory opens, and reading it fails (EISDIR)
+        std::fs::create_dir(&log).unwrap();
+        let (stop, t) = spawn(conn, &log);
+        wait_until("the follower opens the directory", || opened(&log));
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!t.is_finished(), "the follower ended at the failed read");
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::write(&log, b"").unwrap();
+        wait_until("the follower opens the file", || {
+            opened(&log) || t.is_finished()
+        });
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            f.write_all(b"1.0 0 read TCP_MISS/200 0 GET u\n").unwrap();
+        }
+        wait_until("the row", || {
+            !client_ips(&dir).is_empty() || t.is_finished()
+        });
+        assert_eq!(client_ips(&dir), ["read"]);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.join().unwrap();
+    }
+
+    /// #587: a path that cannot be opened (not only one that is missing) is tried again
+    #[test]
+    fn a_failed_open_is_tried_again() {
+        let (dir, conn) = db();
+        // the parent is a file: opening fails with ENOTDIR
+        let parent = dir.path().join("squid");
+        std::fs::write(&parent, b"").unwrap();
+        let log = parent.join("access.log");
+        let (stop, t) = spawn(conn, &log);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(!t.is_finished(), "the follower ended at the failed open");
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&log, b"").unwrap();
+        wait_until("the follower opens the file", || {
+            opened(&log) || t.is_finished()
+        });
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            f.write_all(b"1.0 0 opened TCP_MISS/200 0 GET u\n").unwrap();
+        }
+        wait_until("the row", || {
+            !client_ips(&dir).is_empty() || t.is_finished()
+        });
+        assert_eq!(client_ips(&dir), ["opened"]);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        t.join().unwrap();
+    }
+
+    /// #587: a line of a megabyte is one row, cut, and the follower's next line is read as usual
+    #[test]
+    fn a_line_of_a_megabyte_is_one_cut_row() {
+        let r = Running::start(b"");
+        let mut big = b"1.0 0 big TCP_MISS/200 0 GET http://x/".to_vec();
+        big.extend(std::iter::repeat_n(b'a', 1 << 20));
+        big.extend_from_slice(b"\n2.0 0 next TCP_MISS/200 0 GET u\n");
+        r.append(&big);
+        assert_eq!(r.wait_for(2), ["big", "next"]);
+        let (len, note): (i64, Option<String>) = logdb::open(&r.dir.path().join("gw.db"))
+            .unwrap()
+            .query_row(
+                "SELECT length(url), note FROM proxy_logs WHERE client_ip = 'big'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(len < pytext::MAX_LINE as i64, "{len}");
+        assert_eq!(note.as_deref(), Some("truncated"));
     }
 }

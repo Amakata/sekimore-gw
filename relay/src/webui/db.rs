@@ -194,6 +194,17 @@ impl Db {
         Ok(out)
     }
 
+    /// Whether `table` has `column` (false when the table is not there, or cannot be read).
+    pub fn has_column(&self, table: &str, column: &str) -> bool {
+        self.0
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+                [table, column],
+                |r| r.get::<_, i64>(0),
+            )
+            .is_ok_and(|n| n > 0)
+    }
+
     /// The first row, if any.
     pub fn one(&self, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Py<Option<Row>> {
         Ok(self.rows(sql, params)?.into_iter().next())

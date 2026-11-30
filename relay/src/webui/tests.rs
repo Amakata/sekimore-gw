@@ -547,3 +547,142 @@ fn the_dashboard_is_english_by_default() {
             && DASHBOARD.contains("id=\"lang-select\"")
     );
 }
+
+/// #587: a hostile line of Squid's log, recorded by the gateway's follower, is served inertly: the
+/// API returns its text as JSON strings (control characters escaped, markup as text), the rows the
+/// gateway records beyond Python's are told apart, and the page puts every field of a log entry
+/// through `escapeHtml`.
+#[test]
+fn a_hostile_proxy_line_is_served_inertly() {
+    use crate::gateway::pytext::Line;
+    use crate::gateway::{logdb, proxy_log};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("gw.db");
+    {
+        let mut conn = logdb::open(&db).unwrap();
+        logdb::init_proxy(&mut conn).unwrap();
+        let long = "a".repeat(15_000);
+        let hostile = format!(
+            "1.5 0 10.0.0.2 TCP_DENIED/403 0 <img/src/onerror=alert(1)> \
+             http://x/\u{1b}]0;t\u{7}\u{0}\u{8}</script><script>alert(1)</script>\
+             \u{fffd}\u{2028}{long}"
+        );
+        for line in [
+            Line {
+                text: hostile,
+                undecodable: true,
+                truncated: true,
+            },
+            Line::text("2.5 0 10.0.0.2 TCP_MISS_ABORTED/200 0 GET http://x/<b>\n"),
+            Line::text("<svg onload=alert(1)>\u{1b}[2J\n"),
+        ] {
+            assert_ne!(
+                proxy_log::handle(&mut conn, &line),
+                proxy_log::Outcome::Failed
+            );
+        }
+    }
+    let mut v = view();
+    v.db_path = db.clone();
+    let r = dispatch(
+        &v,
+        "GET",
+        &Req::new("/api/proxy-logs", Some("limit=10"), None, None, None),
+        0.0,
+        "x",
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.content_type, Some("application/json"));
+    assert!(
+        !r.body.iter().any(|&b| b < 0x20),
+        "a raw control character in the answer"
+    );
+    let body = String::from_utf8(r.body.clone()).unwrap();
+    assert!(
+        body.contains("\\u001b]0;t\\u0007\\u0000\\b</script>"),
+        "{}",
+        &body[..300]
+    );
+    let entries: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let by_ts = |ts: f64| {
+        entries
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["timestamp"].as_f64() == Some(ts))
+            .unwrap_or_else(|| panic!("no entry at {ts}: {entries}"))
+            .clone()
+    };
+    let e = by_ts(1.5);
+    assert_eq!(e["action"], "BLOCKED");
+    let domain = e["domain"].as_str().unwrap();
+    assert!(domain.starts_with("http://x/\u{1b}]0;t\u{7}\u{0}\u{8}</script><script>"));
+    assert!(domain.len() < 16 * 1024);
+    assert_eq!(
+        e["reason"],
+        "<img/src/onerror=alert(1)> blocked by proxy (TCP_DENIED/403); \
+         bytes that are not UTF-8 shown as U+FFFD; line cut short"
+    );
+    let e = by_ts(2.5);
+    assert_eq!(e["action"], "UNKNOWN");
+    assert_eq!(
+        e["reason"],
+        "GET through proxy, result not classified (TCP_MISS_ABORTED/200)"
+    );
+    let unparsed = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["src_ip"].is_null())
+        .unwrap();
+    assert_eq!(unparsed["action"], "UNKNOWN");
+    assert_eq!(unparsed["domain"], "<svg onload=alert(1)>\u{1b}[2J");
+    assert_eq!(unparsed["reason"], "Squid log line not read as an entry");
+    // the blocked list has only the blocked row, as before
+    let r = dispatch(
+        &v,
+        "GET",
+        &Req::new("/api/proxy-blocks", Some("limit=10"), None, None, None),
+        0.0,
+        "x",
+    );
+    let blocked: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(blocked.as_array().unwrap().len(), 1);
+    // the live log says the same
+    let snap: serde_json::Value =
+        serde_json::from_str(&stream::snapshot(&db, 50).unwrap()).unwrap();
+    let actions: Vec<&str> = snap["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions.iter().filter(|a| **a == "UNKNOWN").count(), 2);
+
+    // the page: every `${log.…}` in a log entry's markup is escaped, or only tested
+    let html = include_str!("dashboard.html");
+    let start = html.find("function buildLogEntry(log)").unwrap();
+    let body = &html[start..start + html[start..].find("return entry;").unwrap()];
+    let markup = &body[body.find("entry.innerHTML = `").unwrap()..];
+    let mut uses = 0;
+    for (i, _) in markup.match_indices("log.") {
+        let before = &markup[..i];
+        let after = &markup[i..];
+        let field_end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .unwrap();
+        let rest = after[field_end..].trim_start();
+        let escaped = before.ends_with("escapeHtml(") || before.ends_with("escapeHtml(String(");
+        let tested = rest.starts_with('?') || rest.starts_with("||");
+        assert!(
+            escaped || tested,
+            "unescaped: {}",
+            &after[..field_end.max(1)]
+        );
+        uses += 1;
+    }
+    assert!(uses >= 8, "{uses}");
+    let esc = html.find("function escapeHtml(str)").unwrap();
+    assert!(html[esc..esc + 200].contains("div.textContent = str;"));
+}

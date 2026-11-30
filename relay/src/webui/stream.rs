@@ -22,7 +22,7 @@ use tokio_tungstenite::WebSocketStream;
 use super::cfg::{Py, Raised};
 use super::db::{Db, Row, SqlVal};
 use super::json::{obj, Json};
-use super::logs::{fw_row, proxy_reason};
+use super::logs::{fw_row, proxy_action_reason, proxy_columns};
 
 pub const SNAPSHOT_LIMIT: i64 = 50;
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -47,17 +47,15 @@ impl Table {
         }
     }
 
-    fn columns(self) -> &'static str {
+    fn columns(self, db: &Db) -> String {
         match self {
-            Table::Dns => "rowid, timestamp, client_ip, query_domain, response_ips, status",
-            Table::Fw => "rowid, timestamp, src_ip, dst_ip, dst_port, protocol",
-            Table::Proxy => {
-                "rowid, timestamp, client_ip, method, url, status_code, squid_result, action"
-            }
+            Table::Dns => "rowid, timestamp, client_ip, query_domain, response_ips, status".into(),
+            Table::Fw => "rowid, timestamp, src_ip, dst_ip, dst_port, protocol".into(),
+            Table::Proxy => format!("rowid, {}", proxy_columns(db)),
         }
     }
 
-    fn new_rows_sql(self) -> String {
+    fn new_rows_sql(self, db: &Db) -> String {
         let filter = if self == Table::Dns {
             " AND status != 'ignored'"
         } else {
@@ -65,12 +63,12 @@ impl Table {
         };
         format!(
             "SELECT {} FROM {} WHERE rowid > ?{filter} ORDER BY rowid ASC",
-            self.columns(),
+            self.columns(db),
             self.name()
         )
     }
 
-    fn snapshot_sql(self) -> String {
+    fn snapshot_sql(self, db: &Db) -> String {
         let filter = if self == Table::Dns {
             " WHERE status != 'ignored'"
         } else {
@@ -78,7 +76,7 @@ impl Table {
         };
         format!(
             "SELECT {} FROM {}{filter} ORDER BY timestamp DESC LIMIT ?",
-            self.columns(),
+            self.columns(db),
             self.name()
         )
     }
@@ -121,16 +119,16 @@ impl Table {
             }
             Table::Proxy => {
                 let shifted = Row(r.0.iter().skip(1).cloned().collect());
-                let allowed = at(6)?.is_str("allowed");
+                let (action, reason) = proxy_action_reason(&shifted, false)?;
                 [
                     at(0)?.to_json()?,
                     Json::str("PROXY"),
-                    Json::str(if allowed { "ALLOWED" } else { "BLOCKED" }),
+                    Json::str(action),
                     at(1)?.to_json()?,
                     Json::Null,
                     Json::Null,
                     at(3)?.to_json()?,
-                    Json::str(proxy_reason(&shifted, allowed)?),
+                    Json::str(reason),
                 ]
             }
         };
@@ -201,7 +199,7 @@ pub fn snapshot(db_path: &Path, limit: i64) -> Py<String> {
     let db = Db::open(db_path)?;
     let mut entries = Vec::new();
     for t in TABLES {
-        let Ok(rows) = db.rows(&t.snapshot_sql(), &[&limit]) else {
+        let Ok(rows) = db.rows(&t.snapshot_sql(&db), &[&limit]) else {
             continue;
         };
         for r in &rows {
@@ -317,7 +315,7 @@ impl Streamer {
         };
         for t in TABLES {
             let from = self.lock().cursors.get(&t).copied().unwrap_or(0);
-            let Ok(rows) = db.rows(&t.new_rows_sql(), &[&from]) else {
+            let Ok(rows) = db.rows(&t.new_rows_sql(db), &[&from]) else {
                 continue;
             };
             for r in &rows {
