@@ -208,6 +208,7 @@ relay:
         # tags: ["v*"]                  # tag globs this repo may push ([] denies every tag)
         # delete: false                 # delete branches and tags on this repo
         # delete_merged_branch: false   # gw 0.2.9+ `pr merge --delete-branch` on this repo
+        # merge_any_head: false         # gw 0.2.85+ `pr merge` of pull requests the agent did not open
         # signed_tags: true             # gw 0.2.27+ this repo's tags must be signed
         # permissions:                  # a delta on the project defaults; a deny wins at any layer
         #   allow: [pr:merge]
@@ -219,6 +220,7 @@ relay:
     #     tags: []
     #     delete: false
     #     delete_merged_branch: false
+    #     merge_any_head: false
     #     signed_tags: true
     #     repos:                # written without the host prefix; this upstream is implied
     #       - { name: Corp/Internal, mode: read-write, bases: [main] }
@@ -293,6 +295,10 @@ relay:
     # delete_merged_branch: false   # gw 0.2.9+ whether `pr merge --delete-branch` may remove the branch it
                                     # just merged. Only that branch, so it is not the authority `delete` is.
                                     # Leave it off where the forge already does this
+    # merge_any_head: false   # gw 0.2.85+ (#553) whether `pr merge` may merge a pull request the agent
+                              # could not have opened itself: a head outside `push`, or in a fork (a
+                              # teammate's branch, a dependency bot's). Off: only its own. The base has
+                              # to match the repo's `bases` either way
     # signed_tags: true       # gw 0.2.27+ true when unset: a pushed tag has to be an annotated tag object
                               # carrying a signature (`git tag -s`, any format). Lightweight and unsigned
                               # tags are refused. Presence is checked, not whose key it is
