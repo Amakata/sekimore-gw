@@ -1329,31 +1329,26 @@ mod tests {
         .unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&build_config(&cfg::load(&path)).unwrap().json.to_text()).unwrap();
-        let shown: Vec<(&str, bool)> = v["repos"]
-            .as_array()
-            .unwrap()
+        let repos = v.get("repos").and_then(|r| r.as_array()).unwrap();
+        let shown: Vec<(&str, Option<&serde_json::Value>)> = repos
             .iter()
             .map(|r| {
                 (
-                    r["name"].as_str().unwrap(),
-                    r.get("merge_any_head").is_some(),
+                    r.get("name").and_then(|n| n.as_str()).unwrap(),
+                    r.get("merge_any_head"),
                 )
             })
             .collect();
+        let on = json!(true);
         assert_eq!(
             shown,
             [
-                ("Org/Default", true),
-                ("Org/Off", false),
-                ("Corp/Layer", false),
-                ("Corp/Own", true)
+                ("Org/Default", Some(&on)),
+                ("Org/Off", None),
+                ("Corp/Layer", None),
+                ("Corp/Own", Some(&on))
             ]
         );
-        for r in v["repos"].as_array().unwrap() {
-            if let Some(b) = r.get("merge_any_head") {
-                assert_eq!(b, &json!(true), "{r}");
-            }
-        }
     }
 
     #[test]
