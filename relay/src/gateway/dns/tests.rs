@@ -862,14 +862,12 @@ fn cache_options_read_as_python_reads_them() {
 #[tokio::test]
 async fn the_server_answers_over_udp_and_tcp() {
     let f = fixture(BASIC, basic_upstream(), false);
-    let port = {
-        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
+    // bound on a port the system picks, and kept: a port probed and let go can be taken again
+    let sockets = bind_any(Ipv4Addr::LOCALHOST).unwrap();
+    let port = sockets.0.local_addr().unwrap().port();
     let running = f
         .server
-        .start_on(Ipv4Addr::LOCALHOST, port, "sekimore-gw".into())
-        .await
+        .start_bound(Ipv4Addr::LOCALHOST, sockets, "sekimore-gw".into())
         .unwrap();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 

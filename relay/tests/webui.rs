@@ -18,12 +18,27 @@ use sha2::{Digest, Sha256};
 
 const SENTINEL: &str = "SENTINEL-7f3a9c";
 
+/// A port for a `serve` to listen on that no other call in this process has handed out.
+///
+/// The port is chosen by binding port 0, and let go before `serve` binds it. Without the record,
+/// the system can hand the same number out again meanwhile: to the same `start` (its SSH and Web
+/// UI ports alike) or to another test's. Two `serve`s then share a port, and a test waits on a
+/// port another listener holds: `a_relay_that_fails_to_start_leaves_the_ui_running` waits for
+/// its SSH port to close, which never happens while another `serve` listens there.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|p| p.into_inner());
+    // a port given before is kept bound while looking, so the system does not offer it again
+    let mut held = Vec::new();
+    loop {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        if given.insert(port) {
+            return port;
+        }
+        held.push(l);
+    }
 }
 
 /// A running `serve`, killed on drop.

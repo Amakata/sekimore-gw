@@ -307,10 +307,20 @@ pub fn run(request: &Value) -> Value {
     server.init_db().unwrap();
     let mut port = 0;
     let running = if transport {
-        port = free_port();
         let s = server.clone();
         let h = hostname.clone().unwrap_or_else(|| "sekimore-gw".into());
-        Some(rt.block_on(async move { s.start_on(Ipv4Addr::LOCALHOST, port, h).await.unwrap() }))
+        // the sockets are bound on a port the system picks and kept: a port chosen, let go and
+        // bound again could be taken in between by another test's socket (AddrInUse)
+        let (running, bound) = rt.block_on(async move {
+            let sockets = sekimore_relay::gateway::dns::bind_any(Ipv4Addr::LOCALHOST).unwrap();
+            let bound = sockets.0.local_addr().unwrap().port();
+            (
+                s.start_bound(Ipv4Addr::LOCALHOST, sockets, h).unwrap(),
+                bound,
+            )
+        });
+        port = bound;
+        Some(running)
     } else {
         server.set_gateway(Gateway {
             hostname,
@@ -465,16 +475,6 @@ pub fn run(request: &Value) -> Value {
         answer.as_object_mut().unwrap().extend(t);
     }
     answer
-}
-
-pub fn free_port() -> u16 {
-    loop {
-        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
 }
 
 fn udp(port: u16, data: &[u8]) -> Value {
