@@ -232,7 +232,7 @@ pub struct MergeResult {
 ///
 /// It crosses the sidecar socket twice: as the answer to `Query::MergeTarget`, and back in
 /// `Resolved::merge_target` once the gateway has checked it. A field the other side leaves out
-/// reads as empty, which no check passes.
+/// reads as empty: an empty head commit is not merged, and an empty head repository is a fork.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MergeTarget {
