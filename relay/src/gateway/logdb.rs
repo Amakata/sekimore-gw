@@ -68,6 +68,10 @@ pub fn init_firewall(conn: &Connection) -> rusqlite::Result<()> {
 
 /// `ProxyMonitor.init_db`: the table, its two indexes, and the move of an old `proxy_blocks`
 /// table's rows into it (`_migrate_proxy_blocks`), committed together.
+///
+/// Beyond Python's columns, `note` (#587): NULL for a line read as Python read it, otherwise what
+/// was done to record a line Python left out ([`PROXY_NOTES`]). A table made before it gets the
+/// column added; its rows read NULL.
 pub fn init_proxy(conn: &mut Connection) -> rusqlite::Result<Option<i64>> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS proxy_logs (
@@ -77,14 +81,38 @@ pub fn init_proxy(conn: &mut Connection) -> rusqlite::Result<Option<i64>> {
                 url TEXT,
                 status_code INTEGER,
                 squid_result TEXT,
-                action TEXT DEFAULT 'allowed'
+                action TEXT DEFAULT 'allowed',
+                note TEXT
             );
          CREATE INDEX IF NOT EXISTS idx_proxy_logs_timestamp
             ON proxy_logs(timestamp);
          CREATE INDEX IF NOT EXISTS idx_proxy_logs_action
             ON proxy_logs(action);",
     )?;
+    if !has_column(conn, "proxy_logs", "note")? {
+        conn.execute_batch("ALTER TABLE proxy_logs ADD COLUMN note TEXT")?;
+    }
     migrate_proxy_blocks(conn)
+}
+
+/// The words `proxy_logs.note` is made of, space-separated, in this order:
+///
+/// - `unparsed`: the line did not read as a Squid entry; `url` holds the line (stripped),
+///   `timestamp` the time it was read, and every other field but `action` (`unknown`) is NULL
+/// - `undecodable`: bytes that are not UTF-8 were read, each sequence of them is U+FFFD
+/// - `truncated`: the line was longer than the reader takes, and was cut
+///
+/// A client in dev decides some of a line's text (its method and URL), never this column.
+pub const PROXY_NOTES: [&str; 3] = ["unparsed", "undecodable", "truncated"];
+
+/// Whether `table` has `column`.
+pub fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
 }
 
 /// The rows moved, when there were any to move.
@@ -151,20 +179,22 @@ pub fn record_block(
 /// One row of `proxy_logs`.
 pub struct Access<'a> {
     pub timestamp: f64,
-    pub client_ip: &'a str,
-    pub method: &'a str,
+    pub client_ip: Option<&'a str>,
+    pub method: Option<&'a str>,
     pub url: &'a str,
-    pub status_code: i64,
-    pub squid_result: &'a str,
+    pub status_code: Option<i64>,
+    pub squid_result: Option<&'a str>,
     pub action: &'a str,
+    /// See [`PROXY_NOTES`]
+    pub note: Option<&'a str>,
 }
 
 pub fn record_access(conn: &mut Connection, a: &Access<'_>) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO proxy_logs
-            (timestamp, client_ip, method, url, status_code, squid_result, action)
-            VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (timestamp, client_ip, method, url, status_code, squid_result, action, note)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             a.timestamp,
             a.client_ip,
@@ -172,7 +202,8 @@ pub fn record_access(conn: &mut Connection, a: &Access<'_>) -> rusqlite::Result<
             a.url,
             a.status_code,
             a.squid_result,
-            a.action
+            a.action,
+            a.note
         ],
     )?;
     tx.commit()
@@ -462,6 +493,7 @@ mod tests {
                 ("status_code".into(), "INTEGER".into(), None),
                 ("squid_result".into(), "TEXT".into(), None),
                 ("action".into(), "TEXT".into(), Some("'allowed'".into())),
+                ("note".into(), "TEXT".into(), None),
             ]
         );
         assert_eq!(
@@ -473,12 +505,13 @@ mod tests {
                 &mut conn,
                 &Access {
                     timestamp: 1.25,
-                    client_ip: "192.168.1.100",
-                    method: "GET",
+                    client_ip: Some("192.168.1.100"),
+                    method: Some("GET"),
                     url: "http://example.com",
-                    status_code: 403,
-                    squid_result: result,
+                    status_code: Some(403),
+                    squid_result: Some(result),
                     action,
+                    note: None,
                 },
             )
             .unwrap();
@@ -491,6 +524,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 2);
+    }
+
+    /// #587: a table made before `note` gets it, and its rows read NULL
+    #[test]
+    fn an_old_proxy_table_gets_the_note_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open(&dir.path().join("gw.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE proxy_logs (timestamp REAL, client_ip TEXT, method TEXT, url TEXT, \
+             status_code INTEGER, squid_result TEXT, action TEXT DEFAULT 'allowed');
+             INSERT INTO proxy_logs VALUES (1.0, 'c', 'GET', 'u', 200, 'TCP_MISS', 'allowed');",
+        )
+        .unwrap();
+        assert!(!has_column(&conn, "proxy_logs", "note").unwrap());
+        init_proxy(&mut conn).unwrap();
+        init_proxy(&mut conn).unwrap();
+        assert!(has_column(&conn, "proxy_logs", "note").unwrap());
+        let note: Option<String> = conn
+            .query_row("SELECT note FROM proxy_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(note, None);
     }
 
     fn proxy_blocks(conn: &Connection, rows: usize) {
@@ -553,12 +607,13 @@ mod tests {
             &mut conn,
             &Access {
                 timestamp: 9.0,
-                client_ip: "c",
-                method: "GET",
+                client_ip: Some("c"),
+                method: Some("GET"),
                 url: "u",
-                status_code: 403,
-                squid_result: "TCP_DENIED",
+                status_code: Some(403),
+                squid_result: Some("TCP_DENIED"),
                 action: "blocked",
+                note: None,
             },
         )
         .unwrap();

@@ -221,29 +221,80 @@ pub fn proxy_reason(r: &Row, allowed: bool) -> Py<String> {
     })
 }
 
+/// The columns a proxy row is read with: Python's seven, then `note` (#587; NULL from a table
+/// made before the gateway added it).
+pub fn proxy_columns(db: &Db) -> &'static str {
+    if db.has_column("proxy_logs", "note") {
+        "timestamp, client_ip, method, url, status_code, squid_result, action, note"
+    } else {
+        "timestamp, client_ip, method, url, status_code, squid_result, action, NULL"
+    }
+}
+
+/// The action and the reason of a proxy row read with [`proxy_columns`].
+///
+/// A row Python could have written (no note, the action `allowed` or `blocked`) reads as Python
+/// read it. The rows the gateway records beyond Python's (#587) say so: the action `unknown`
+/// (a result in neither of Python's lists, or a line not read as an entry) is `UNKNOWN`, not
+/// `BLOCKED`, and the note (`logdb::PROXY_NOTES`, written by the gateway, never by a client) is
+/// told in the reason. The page escapes every field it shows.
+pub fn proxy_action_reason(r: &Row, blocked_only: bool) -> Py<(&'static str, String)> {
+    let note = match r.at(7) {
+        Ok(SqlVal::Text(n)) => n.as_str(),
+        _ => "",
+    };
+    let has = |w: &str| note.split(' ').any(|n| n == w);
+    let (action, mut reason) = if !blocked_only && r.at(6)?.is_str("unknown") {
+        let reason = if has("unparsed") {
+            "Squid log line not read as an entry".to_string()
+        } else {
+            format!(
+                "{} through proxy, result not classified ({}/{})",
+                r.at(2)?.py_str(),
+                r.at(5)?.py_str(),
+                r.at(4)?.py_str()
+            )
+        };
+        ("UNKNOWN", reason)
+    } else {
+        let allowed = !blocked_only && r.at(6)?.is_str("allowed");
+        let action = if allowed { "ALLOWED" } else { "BLOCKED" };
+        (action, proxy_reason(r, allowed)?)
+    };
+    if has("undecodable") {
+        reason.push_str("; bytes that are not UTF-8 shown as U+FFFD");
+    }
+    if has("truncated") {
+        reason.push_str("; line cut short");
+    }
+    Ok((action, reason))
+}
+
 /// `GET /api/proxy-logs?limit=` and `GET /api/proxy-blocks?limit=` (the blocked rows only).
 pub fn proxy_logs(view: &UiView, limit: i128, blocked_only: bool) -> Py<Json> {
     let db = Db::open(&view.db_path)?;
-    let sql = if blocked_only {
-        "SELECT timestamp, client_ip, method, url, status_code, squid_result, action FROM proxy_logs \
-         WHERE action = 'blocked' ORDER BY timestamp DESC LIMIT ?"
+    let filter = if blocked_only {
+        "WHERE action = 'blocked' "
     } else {
-        "SELECT timestamp, client_ip, method, url, status_code, squid_result, action FROM proxy_logs \
-         ORDER BY timestamp DESC LIMIT ?"
+        ""
     };
-    let rows = db.rows(sql, &[&limit_param(limit)?])?;
+    let sql = format!(
+        "SELECT {} FROM proxy_logs {filter}ORDER BY timestamp DESC LIMIT ?",
+        proxy_columns(&db)
+    );
+    let rows = db.rows(&sql, &[&limit_param(limit)?])?;
     rows.iter()
         .map(|r| {
-            let allowed = !blocked_only && r.at(6)?.is_str("allowed");
+            let (action, reason) = proxy_action_reason(r, blocked_only)?;
             Ok(log_entry(
                 r.at(0)?.float()?,
                 "PROXY",
-                if allowed { "ALLOWED" } else { "BLOCKED" },
+                action,
                 r.at(1)?.opt_string()?,
                 None,
                 None,
                 r.at(3)?.opt_string()?,
-                Some(proxy_reason(r, allowed)?),
+                Some(reason),
             ))
         })
         .collect::<Py<Vec<Json>>>()

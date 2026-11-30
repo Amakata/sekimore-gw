@@ -329,7 +329,7 @@ fn proxy(d: &Path, data: &[u8]) -> Value {
     let rows = sqlite_rows(
         &db,
         "SELECT timestamp, client_ip, method, url, status_code, squid_result, action \
-         FROM proxy_logs WHERE client_ip != 'sentinel' ORDER BY rowid",
+         FROM proxy_logs WHERE client_ip IS NOT 'sentinel' ORDER BY rowid",
     );
     json!({
         "rows": rows.into_iter().map(|mut r| {

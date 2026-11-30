@@ -15,7 +15,16 @@
 //! `{"until": <time>, "opened_by": "gateway"}` — and a command reads it like any other `until`;
 //! once it has passed, the window is closed, whatever the config says. At its next start the
 //! gateway drops its predecessor's file: that window was the old process's, not an override.
+//!
+//! The operator's `reload-follow` / `reload-freeze` can land at any moment, also while the gateway
+//! starts. The gateway never removes or overwrites a file it has not read and decided on (#587):
+//! it holds that file open (so its inode cannot be reused), moves whatever is at the path aside,
+//! and puts it back if it is not the one it held; its own window goes in with a hard link, which
+//! does not replace a file that appeared meanwhile. The operator's write wins every race.
 
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::now;
@@ -74,32 +83,53 @@ impl ReloadWindow {
 
     /// The gateway's own window, at its start: [`ReloadWindow::new`] after its predecessor's
     /// window is dropped, and then, for a window of a duration opened here, that window written
-    /// for the commands to read. A failure to write is logged; the window is unchanged.
+    /// for the commands to read. A failure to write is logged; the window is unchanged. A file
+    /// the operator writes meanwhile is kept, and read.
     pub fn for_gateway(
         mode: &str,
         window_seconds: Option<PyInt>,
         state_path: &Path,
     ) -> Result<Self, Raised> {
-        let predecessor = std::fs::read(state_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .is_some_and(|v| opened_by_gateway(&v));
-        let removed = if predecessor {
-            std::fs::remove_file(state_path).err()
-        } else {
-            None
-        };
+        Self::for_gateway_with(mode, window_seconds, state_path, &mut |_| {})
+    }
+
+    /// [`ReloadWindow::for_gateway`], calling `between` where an operator's write would race it.
+    fn for_gateway_with(
+        mode: &str,
+        window_seconds: Option<PyInt>,
+        state_path: &Path,
+        between: &mut dyn FnMut(Step),
+    ) -> Result<Self, Raised> {
+        let mut failed = None;
+        if let Some(held) = Held::open(state_path) {
+            if held.value().is_some_and(|v| opened_by_gateway(&v)) {
+                between(Step::BeforeDrop);
+                failed = drop_if_same(state_path, &held).err();
+            }
+        }
+        // what `new` is about to read (or something written after it, which is then kept)
+        let held = Held::open(state_path);
         let mut w = Self::new(mode, window_seconds, state_path)?;
-        if let Some(e) = removed {
+        if let Some(e) = failed {
             w.log(format!("Cannot record the reload window: {e}"));
         }
         if w.mode == "windowed" && !w.frozen && !w.adopted {
             if let (Some(at), Some(secs)) = (w.opened_at, w.window_seconds) {
                 let until = at + secs as f64;
-                w.write_state(&format!(
+                let payload = format!(
                     "{{\"until\": {}, \"{OPENED_BY}\": \"gateway\"}}",
                     float_repr(until)
-                ));
+                );
+                between(Step::BeforeWrite);
+                match install(state_path, held.as_ref(), &payload) {
+                    Ok(true) => w.state_mtime = None,
+                    // the operator wrote meanwhile: that file stands, and is what counts
+                    Ok(false) => {
+                        w.state_mtime = None;
+                        w.refresh()?;
+                    }
+                    Err(e) => w.log(format!("Cannot record the reload window: {e}")),
+                }
             }
         }
         Ok(w)
@@ -293,6 +323,105 @@ fn with_suffix_tmp(p: &Path) -> PathBuf {
         _ => name.as_str(),
     };
     p.with_file_name(format!("{stem}.tmp"))
+}
+
+/// Where [`ReloadWindow::for_gateway`] can be raced by an operator's write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The predecessor's file was read, and is about to be dropped
+    BeforeDrop,
+    /// The gateway's window is about to be written
+    BeforeWrite,
+}
+
+/// The file at the state path, held open: while it is, its inode cannot be given to another file,
+/// so finding that inode at the path again means finding this file.
+struct Held {
+    file: File,
+    id: (u64, u64),
+}
+
+impl Held {
+    fn open(path: &Path) -> Option<Held> {
+        let file = File::open(path).ok()?;
+        let m = file.metadata().ok()?;
+        Some(Held {
+            file,
+            id: (m.dev(), m.ino()),
+        })
+    }
+
+    /// What it holds, if that is JSON.
+    fn value(&self) -> Option<serde_json::Value> {
+        let mut text = Vec::new();
+        (&self.file).read_to_end(&mut text).ok()?;
+        serde_json::from_slice(&text).ok()
+    }
+}
+
+/// `<name>.<what>` beside `path`: the gateway's own names, never the `.tmp` the commands write.
+fn beside(path: &Path, what: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.{what}"))
+}
+
+/// Moves what is at `path` aside. Some(true) when it was `held`, now dropped; Some(false) when it
+/// was another file, which is put back (unless a newer one is there already, which then stands);
+/// None when nothing was there.
+fn take_if_same(path: &Path, held: &Held) -> std::io::Result<Option<bool>> {
+    let aside = beside(path, "gateway-old");
+    match std::fs::rename(path, &aside) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let m = std::fs::symlink_metadata(&aside)?;
+    if (m.dev(), m.ino()) == held.id {
+        std::fs::remove_file(&aside)?;
+        return Ok(Some(true));
+    }
+    match std::fs::hard_link(&aside, path) {
+        Ok(()) => std::fs::remove_file(&aside)?,
+        // a newer write is there: it supersedes the one moved aside
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::fs::remove_file(&aside)?,
+        // no hard links here: put it back the plain way
+        Err(_) => std::fs::rename(&aside, path)?,
+    }
+    Ok(Some(false))
+}
+
+/// Removes the predecessor's window, `held`, unless the path names another file by now.
+fn drop_if_same(path: &Path, held: &Held) -> std::io::Result<()> {
+    take_if_same(path, held).map(|_| ())
+}
+
+/// Puts `payload` at `path` in place of `held` (or where nothing was): true when written, false
+/// when another file is at the path, which is kept.
+fn install(path: &Path, held: Option<&Held>, payload: &str) -> std::io::Result<bool> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = beside(path, "gateway.tmp");
+    std::fs::write(&tmp, payload)?;
+    let result = (|| {
+        if let Some(held) = held {
+            if take_if_same(path, held)? == Some(false) {
+                return Ok(false);
+            }
+        }
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// The key that marks the window the gateway opened at its start.
@@ -565,5 +694,82 @@ mod tests {
         let w = ReloadWindow::for_gateway("windowed", Some(1800), &p).unwrap();
         assert!(w.is_open());
         assert_eq!(written(&p)["opened_by"], "gateway");
+    }
+
+    fn others(d: &tempfile::TempDir) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "reload-window.json")
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// #587: a `reload-freeze` that lands while the gateway drops its predecessor's window is kept
+    /// and honoured, whatever the mode
+    #[test]
+    fn a_freeze_while_the_old_window_is_dropped_is_kept() {
+        for (mode, secs) in [("auto", None), ("windowed", Some(1800))] {
+            let d = tempfile::tempdir().unwrap();
+            let old = format!(r#"{{"until": {}, "opened_by": "gateway"}}"#, now() + 60.0);
+            let p = state(&d, Some(&old));
+            let mut raced = 0;
+            let w = ReloadWindow::for_gateway_with(mode, secs, &p, &mut |step| {
+                if step == Step::BeforeDrop {
+                    raced += 1;
+                    assert!(ReloadWindow::new("auto", None, &p).unwrap().freeze());
+                }
+            })
+            .unwrap();
+            assert_eq!(raced, 1);
+            assert!(p.exists(), "{mode}: the operator's freeze was removed");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"frozen\": true}");
+            assert!(!w.is_open(), "{mode}");
+            assert!(w.logged.is_empty(), "{:?}", w.logged);
+            assert!(others(&d).is_empty(), "{:?}", others(&d));
+        }
+    }
+
+    /// #587: a `reload-freeze` that lands just before the gateway writes its window is not
+    /// overwritten, and the gateway's window is closed
+    #[test]
+    fn a_freeze_before_the_window_is_written_is_kept() {
+        // nothing there before; and an expired follow the gateway would replace
+        for before in [None, Some(r#"{"until": 1.0}"#)] {
+            let d = tempfile::tempdir().unwrap();
+            let p = state(&d, before);
+            let w = ReloadWindow::for_gateway_with("windowed", Some(1800), &p, &mut |step| {
+                if step == Step::BeforeWrite {
+                    assert!(ReloadWindow::new("auto", None, &p).unwrap().freeze());
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&p).unwrap(),
+                "{\"frozen\": true}",
+                "{before:?}"
+            );
+            assert!(!w.is_open(), "{before:?}");
+            assert!(others(&d).is_empty(), "{:?}", others(&d));
+        }
+    }
+
+    /// #587: a `reload-follow` that lands then is kept too, and is the window the gateway keeps
+    #[test]
+    fn a_follow_before_the_window_is_written_is_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let p = state(&d, Some(r#"{"until": 1.0}"#));
+        let mut wrote = String::new();
+        let w = ReloadWindow::for_gateway_with("windowed", Some(1800), &p, &mut |step| {
+            if step == Step::BeforeWrite {
+                assert!(ReloadWindow::new("manual", None, &p).unwrap().follow(300));
+                wrote = std::fs::read_to_string(&p).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), wrote);
+        assert!(w.describe().unwrap().starts_with("open for 4m 5"));
+        assert!(others(&d).is_empty(), "{:?}", others(&d));
     }
 }
