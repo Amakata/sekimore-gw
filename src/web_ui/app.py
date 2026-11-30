@@ -24,7 +24,7 @@ from ..config import NO_PROXY_ALWAYS, PROXY_DENIED_HANDLERS, merge_no_proxy
 from ..logger import ComponentType, log_error, log_system_event
 from ..secret_store import SecretStoreError, literal, read_proxy_credential
 from . import __version__ as webui_version
-from .log_stream import LogStreamer, parse_client_message
+from .log_stream import LogStreamer, parse_client_message, proxy_action_reason, proxy_columns
 
 
 class DomainRequest(BaseModel):
@@ -785,22 +785,13 @@ async def get_proxy_logs(limit: int = 100) -> list[LogEntry]:
 
     try:
         cursor = await db.execute(
-            """
-            SELECT timestamp, client_ip, method, url, status_code, squid_result, action
-            FROM proxy_logs
-            ORDER BY timestamp DESC
-            LIMIT ?
-            """,
+            f"SELECT {await proxy_columns(db)} FROM proxy_logs ORDER BY timestamp DESC LIMIT ?",
             (limit,),
         )
 
         logs = []
         async for row in cursor:
-            action_str = "ALLOWED" if row[6] == "allowed" else "BLOCKED"
-            if row[6] == "allowed":
-                reason = f"{row[2]} via proxy ({row[5]})"
-            else:
-                reason = f"{row[2]} blocked by proxy ({row[5]}/{row[4]})"
+            action_str, reason = proxy_action_reason(row)
             logs.append(
                 LogEntry(
                     timestamp=row[0],
@@ -825,26 +816,22 @@ async def get_proxy_blocks(limit: int = 100) -> list[LogEntry]:
 
     try:
         cursor = await db.execute(
-            """
-            SELECT timestamp, client_ip, method, url, status_code, squid_result, action
-            FROM proxy_logs
-            WHERE action = 'blocked'
-            ORDER BY timestamp DESC
-            LIMIT ?
-            """,
+            f"SELECT {await proxy_columns(db)} FROM proxy_logs "
+            "WHERE action = 'blocked' ORDER BY timestamp DESC LIMIT ?",
             (limit,),
         )
 
         logs = []
         async for row in cursor:
+            action_str, reason = proxy_action_reason(row, blocked_only=True)
             logs.append(
                 LogEntry(
                     timestamp=row[0],
                     component="PROXY",
-                    action="BLOCKED",
+                    action=action_str,
                     src_ip=row[1],
                     domain=row[3],
-                    reason=f"{row[2]} blocked by proxy ({row[5]}/{row[4]})",
+                    reason=reason,
                 )
             )
 
