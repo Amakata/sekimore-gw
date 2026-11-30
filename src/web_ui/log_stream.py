@@ -71,17 +71,59 @@ def _fw_entry(row: Any) -> dict[str, Any]:
     }
 
 
+# The columns a proxy row is read with: these seven, then note (#587), which the gateway adds to
+# the table on start; proxy_columns() reads NULL in its place from a table made before it.
+PROXY_COLUMNS = "timestamp, client_ip, method, url, status_code, squid_result, action"
+
+
+async def proxy_columns(db: aiosqlite.Connection) -> str:
+    """PROXY_COLUMNS and ``note``, or ``NULL`` when the table does not have it yet."""
+    try:
+        cursor = await db.execute(
+            "SELECT COUNT(*) FROM pragma_table_info('proxy_logs') WHERE name = 'note'"
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+    except Exception:
+        row = None
+    return PROXY_COLUMNS + (", note" if row and row[0] else ", NULL")
+
+
+def proxy_action_reason(row: Any, blocked_only: bool = False) -> tuple[str, str]:
+    """The action and reason shown for a proxy row read with proxy_columns().
+
+    A row without a note and with the action allowed or blocked reads as before. The action
+    ``unknown`` (a result in neither of the follower's lists, or a line not read as an entry) is
+    UNKNOWN, not BLOCKED; the note, written by the gateway and never by a client, is told in the
+    reason. The page escapes every field it shows.
+    """
+    note = row[7] if len(row) > 7 and isinstance(row[7], str) else ""
+    words = note.split(" ")
+    if not blocked_only and row[6] == "unknown":
+        action = "UNKNOWN"
+        if "unparsed" in words:
+            reason = "Squid log line not read as an entry"
+        else:
+            reason = f"{row[2]} through proxy, result not classified ({row[5]}/{row[4]})"
+    elif not blocked_only and row[6] == "allowed":
+        action = "ALLOWED"
+        reason = f"{row[2]} via proxy ({row[5]})"
+    else:
+        action = "BLOCKED"
+        reason = f"{row[2]} blocked by proxy ({row[5]}/{row[4]})"
+    if "undecodable" in words:
+        reason += "; bytes that are not UTF-8 shown as U+FFFD"
+    if "truncated" in words:
+        reason += "; line cut short"
+    return action, reason
+
+
 def _proxy_entry(row: Any) -> dict[str, Any]:
-    allowed = row[6] == "allowed"
-    reason = (
-        f"{row[2]} via proxy ({row[5]})"
-        if allowed
-        else f"{row[2]} blocked by proxy ({row[5]}/{row[4]})"
-    )
+    action, reason = proxy_action_reason(row)
     return {
         "timestamp": row[0],
         "component": "PROXY",
-        "action": "ALLOWED" if allowed else "BLOCKED",
+        "action": action,
         "src_ip": row[1],
         "dst_ip": None,
         "dst_port": None,
@@ -102,8 +144,7 @@ _QUERIES = {
         _fw_entry,
     ),
     "proxy": (
-        "SELECT rowid, timestamp, client_ip, method, url, status_code, squid_result, action FROM proxy_logs "
-        "WHERE rowid > ? ORDER BY rowid ASC",
+        "SELECT rowid, {proxy_columns} FROM proxy_logs WHERE rowid > ? ORDER BY rowid ASC",
         _proxy_entry,
     ),
 }
@@ -120,8 +161,7 @@ _SNAPSHOT_QUERIES = {
         _fw_entry,
     ),
     "proxy": (
-        "SELECT rowid, timestamp, client_ip, method, url, status_code, squid_result, action FROM proxy_logs "
-        "ORDER BY timestamp DESC LIMIT ?",
+        "SELECT rowid, {proxy_columns} FROM proxy_logs ORDER BY timestamp DESC LIMIT ?",
         _proxy_entry,
     ),
 }
@@ -155,9 +195,10 @@ class LogStreamer:
         db = await aiosqlite.connect(self.db_path)
         try:
             await _pragmas(db)
+            cols = await proxy_columns(db)
             for sql, conv in _SNAPSHOT_QUERIES.values():
                 try:
-                    cursor = await db.execute(sql, (limit,))
+                    cursor = await db.execute(sql.replace("{proxy_columns}", cols), (limit,))
                     async for row in cursor:
                         entries.append(conv(row[1:]))
                     await cursor.close()
@@ -205,9 +246,12 @@ class LogStreamer:
         """Read new rows and advance the cursors. Returns them oldest first."""
         await self._init_cursors(db)
         entries: list[dict[str, Any]] = []
+        cols = await proxy_columns(db)
         for name, (sql, conv) in _QUERIES.items():
             try:
-                cursor = await db.execute(sql, (self._cursors[name],))
+                cursor = await db.execute(
+                    sql.replace("{proxy_columns}", cols), (self._cursors[name],)
+                )
                 async for row in cursor:
                     self._cursors[name] = max(self._cursors[name], int(row[0]))
                     entries.append(conv(row[1:]))

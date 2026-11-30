@@ -2020,3 +2020,125 @@ def describe_upstream_credential_redaction():
         assert client.post("/api/domains/allow", json={"domain": "x.example"}).status_code == 404
         assert client.delete("/api/domains/allow/x.example").status_code == 404
         assert client.post("/api/domains/block", json={"domain": "x.example"}).status_code == 404
+
+
+def describe_proxy_rows_beyond_the_two_lists():
+    """#587: rows the follower records beyond allowed/blocked are served inertly and as unknown."""
+    import asyncio
+    import json
+    import re
+    from pathlib import Path
+
+    import aiosqlite
+
+    hostile_url = "http://x/\x1b]0;t\x07\x00\x7f\x9b</script><script>alert(1)</script>�" + "A" * (
+        1024 * 1024
+    )
+    hostile_method = "<img/src/onerror=alert(1)>"
+    unparsed_text = "\x1b[2J<b>not a squid line</b>"
+
+    def _make_db(path, with_note=True):
+        async def setup():
+            async with aiosqlite.connect(str(path)) as db:
+                note = ", note TEXT" if with_note else ""
+                await db.execute(
+                    "CREATE TABLE proxy_logs (timestamp REAL, client_ip TEXT, method TEXT, "
+                    f"url TEXT, status_code INTEGER, squid_result TEXT, action TEXT{note})"
+                )
+                rows = [
+                    (1.0, "10.0.0.1", "GET", "http://a/", 200, "TCP_MISS", "allowed"),
+                    (2.0, "10.0.0.2", hostile_method, hostile_url, 403, "TCP_DENIED", "blocked"),
+                    (3.0, "10.0.0.3", "GET", "http://b/", 0, "TCP_MISS_ABORTED", "unknown"),
+                    (4.0, None, None, unparsed_text, None, None, "unknown"),
+                ]
+                notes = [None, "undecodable truncated", None, "unparsed"]
+                for row, n in zip(rows, notes, strict=True):
+                    if with_note:
+                        await db.execute(
+                            "INSERT INTO proxy_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (*row, n)
+                        )
+                    else:
+                        await db.execute("INSERT INTO proxy_logs VALUES (?, ?, ?, ?, ?, ?, ?)", row)
+                await db.commit()
+
+        asyncio.run(setup())
+
+    def _get(path, url):
+        from src.web_ui.app import app
+
+        with patch("src.web_ui.app.DB_PATH", str(path)):
+            return TestClient(app).get(url)
+
+    def it_serves_a_hostile_row_as_json_byte_for_byte(tmp_path):
+        db = tmp_path / "t.db"
+        _make_db(db)
+        response = _get(db, "/api/proxy-logs?limit=10")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/json")
+        # no raw C0 control character in the body: JSON escapes each one
+        assert not re.search(r"[\x00-\x1f]", response.text)
+        assert "\\u001b" in response.text and "\\u0000" in response.text
+        by_ts = {e["timestamp"]: e for e in json.loads(response.text)}
+        hostile = by_ts[2.0]
+        assert hostile["domain"] == hostile_url
+        assert hostile["action"] == "BLOCKED"
+        assert hostile["reason"] == (
+            f"{hostile_method} blocked by proxy (TCP_DENIED/403)"
+            "; bytes that are not UTF-8 shown as U+FFFD; line cut short"
+        )
+
+    def it_shows_unknown_as_unknown(tmp_path):
+        db = tmp_path / "t.db"
+        _make_db(db)
+        by_ts = {e["timestamp"]: e for e in _get(db, "/api/proxy-logs").json()}
+        assert by_ts[1.0]["action"] == "ALLOWED"
+        assert by_ts[1.0]["reason"] == "GET via proxy (TCP_MISS)"
+        assert by_ts[3.0]["action"] == "UNKNOWN"
+        assert by_ts[3.0]["reason"] == (
+            "GET through proxy, result not classified (TCP_MISS_ABORTED/0)"
+        )
+        assert by_ts[4.0]["action"] == "UNKNOWN"
+        assert by_ts[4.0]["src_ip"] is None
+        assert by_ts[4.0]["domain"] == unparsed_text
+        assert by_ts[4.0]["reason"] == "Squid log line not read as an entry"
+        blocks = _get(db, "/api/proxy-blocks").json()
+        assert [e["timestamp"] for e in blocks] == [2.0]
+
+    def it_reads_a_table_made_before_the_note_column(tmp_path):
+        db = tmp_path / "t.db"
+        _make_db(db, with_note=False)
+        response = _get(db, "/api/proxy-logs")
+        assert response.status_code == 200
+        by_ts = {e["timestamp"]: e for e in response.json()}
+        assert by_ts[2.0]["reason"] == f"{hostile_method} blocked by proxy (TCP_DENIED/403)"
+        assert by_ts[1.0]["action"] == "ALLOWED"
+
+    async def it_streams_the_same_entries_over_the_websocket(tmp_path):
+        from src.web_ui.log_stream import LogStreamer
+
+        db = tmp_path / "t.db"
+        await asyncio.to_thread(_make_db, db)
+        snap = await LogStreamer(str(db), None, lambda: False).snapshot()
+        by_ts = {e["timestamp"]: e for e in snap["entries"]}
+        assert by_ts[3.0]["action"] == "UNKNOWN"
+        assert by_ts[4.0]["reason"] == "Squid log line not read as an entry"
+        assert by_ts[2.0]["domain"] == hostile_url
+        # what the WebSocket sends is JSON: control characters escaped
+        assert not re.search(r"[\x00-\x1f]", json.dumps(snap))
+
+    def it_escapes_every_field_the_page_shows_and_marks_unknown():
+        page = (
+            Path(__file__).parents[2] / "src" / "web_ui" / "templates" / "dashboard.html"
+        ).read_text(encoding="utf-8")
+        body = page[page.index("function buildLogEntry(log)") :]
+        body = body[: body.index("return entry;")]
+        markup = body[body.index("entry.innerHTML = `") :]
+        uses = re.findall(r"\$\{([^`]*?)\}", markup)
+        for use in uses:
+            for field in re.findall(r"log\.\w+", use):
+                # each field shown is passed through escapeHtml; a bare one may only be tested
+                shown = re.sub(r"escapeHtml\([^)]*\)", "", use)
+                shown = re.sub(r"log\.\w+\s*\?", "", shown)
+                assert field not in shown, use
+        assert "log.action === 'UNKNOWN'" in body
+        assert "escapeHtml(str)" in page and "div.textContent = str" in page
