@@ -718,7 +718,7 @@ fn verify_compares_each_part_with_its_pin() {
         "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.0-alpha.8-trixie\n",
     )
     .unwrap();
-    let title = "gateway, sidecars and dev's base: on the versions the project pins";
+    let title = "sgw, gateway, sidecars and dev's base: on the versions the project pins";
     let out = sgw(&f, &["verify"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -747,6 +747,64 @@ fn verify_compares_each_part_with_its_pin() {
             == "❌ FAIL: dev's base runs 0.3.0-alpha.7, the Dockerfile pins 0.3.0-alpha.8: Rebuild Container"),
         "{stdout}"
     );
+}
+
+/// #598: an sgw older than the project's pins says so with `sgw update`: a failed item in
+/// `verify`, a line on stderr in `recreate` and `check`, which go on. As new as the pins: silent.
+#[test]
+fn an_sgw_older_than_the_pins_says_so() {
+    let sgw_v = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(
+        dc.join("docker-compose.yml"),
+        "services:\n  sekimore-gw:\n    image: ghcr.io/amakata/sekimore-gw:99.0.0\n",
+    )
+    .unwrap();
+    std::fs::write(f.project.join("sgw.toml"), "version = \"99.1.0\"\n").unwrap();
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1));
+    let line = format!(
+        "❌ FAIL: sgw {sgw_v} is older than the project's pin, 99.1.0 (sgw.toml), so checks added since may be missing: run sgw update on the host"
+    );
+    assert!(
+        stdout.lines().any(|l| l == line),
+        "missing {line} in {stdout}"
+    );
+    let said =
+        format!("sgw {sgw_v} is older than the project's pin, 99.1.0 (sgw.toml): run sgw update");
+    for cmd in [&["check"][..], &["recreate", "--no-unlock"]] {
+        let out = sgw(&f, cmd).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.lines().any(|l| l == said), "{cmd:?}: {stderr}");
+        assert!(out.status.success(), "{cmd:?}: {stderr}");
+    }
+    // the compose file alone, and a pin this sgw has reached
+    std::fs::remove_file(f.project.join("sgw.toml")).unwrap();
+    let out = sgw(&f, &["check"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("older than the project's pin, 99.0.0 (docker-compose.yml)"),
+        "{stderr}"
+    );
+    std::fs::write(
+        dc.join("docker-compose.yml"),
+        format!("services:\n  sekimore-gw:\n    image: ghcr.io/amakata/sekimore-gw:{sgw_v}\n"),
+    )
+    .unwrap();
+    for cmd in [&["check"][..], &["recreate", "--no-unlock"], &["verify"]] {
+        let out = sgw(&f, cmd).output().unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !all.contains("older than the project's pin"),
+            "{cmd:?}: {all}"
+        );
+    }
 }
 
 /// `init` makes a project the other commands then find, and refuses to run twice over it.

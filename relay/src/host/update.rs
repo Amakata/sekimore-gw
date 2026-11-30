@@ -70,6 +70,53 @@ pub fn pinned_gateway(compose: &str) -> Option<String> {
     })
 }
 
+/// #598: the newest of `pins` (a version, or none, and the file that pins it) above `sgw`, with
+/// its file; `None` when `sgw` is as new as every pin. The first file wins a tie.
+pub fn pin_above<'a>(sgw: &str, pins: &[(Option<String>, &'a str)]) -> Option<(String, &'a str)> {
+    let mut newest: Option<(String, &str)> = None;
+    for (pin, file) in pins {
+        let Some(p) = pin.as_deref().filter(|p| ver_lt(sgw, p)) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|(n, _)| ver_lt(n, p)) {
+            newest = Some((p.to_string(), file));
+        }
+    }
+    newest
+}
+
+/// #598: a project's pins above this sgw — sgw.toml's version, or the compose file's gateway —
+/// when the pins moved by a commit and not by `sgw update --apply`. Such an sgw runs an older
+/// list of `verify`'s checks, and nothing else says so. A newer sgw than the pins is fine.
+pub fn project_pin_above_sgw(project: &Project) -> Option<(String, &'static str)> {
+    let read = |p: std::path::PathBuf| std::fs::read_to_string(p).ok();
+    let toml = read(project.root.join(super::sgwtoml::NAME)).map(|s| SgwToml::parse(&s).version);
+    let compose =
+        read(project.compose_dir.join("docker-compose.yml")).and_then(|c| pinned_gateway(&c));
+    pin_above(
+        VERSION,
+        &[
+            (toml, super::sgwtoml::NAME),
+            (compose, "docker-compose.yml"),
+        ],
+    )
+}
+
+/// #598: `sgw recreate` and `sgw check` say, on stderr, when the project pins a newer version
+/// than this sgw, and go on.
+pub fn warn_if_sgw_older(project: &Project) {
+    if let Some((pin, file)) = project_pin_above_sgw(project) {
+        let line = tf(
+            "sgw.sgw_older",
+            &[("sgw", VERSION), ("pin", &pin), ("file", file)],
+        );
+        eprintln!(
+            "{}",
+            crate::cli::color::paint_err(crate::cli::color::Tone::Warn, &line)
+        );
+    }
+}
+
 /// `FROM [--flag …] <BASE_IMAGE>:X.Y.Z[-debian] [AS name]` in the Dockerfile: the version, without
 /// the Debian (#507).
 pub fn pinned_base(dockerfile: &str) -> Option<String> {

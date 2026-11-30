@@ -43,7 +43,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "versions",
-        title: "gateway, sidecars and dev's base: on the versions the project pins",
+        title: "sgw, gateway, sidecars and dev's base: on the versions the project pins",
         edges: &[],
         applies: always,
         run: versions,
@@ -404,12 +404,24 @@ pub fn version_finding(
     }
 }
 
+/// #598: this sgw against the project's pins. Older: the checks added since are not in this
+/// list, so the item fails; as new or newer is fine.
+pub fn sgw_finding(sgw: &str, above: Option<(String, &str)>) -> Finding {
+    match above {
+        None => Finding::Agrees(format!("sgw {sgw}")),
+        Some((pin, file)) => Finding::Differs(format!(
+            "sgw {sgw} is older than the project's pin, {pin} ({file}), so checks added since may be missing: run sgw update on the host"
+        )),
+    }
+}
+
 /// #521: Rebuild Container moves dev only, so a project whose pins moved can run an old gateway
 /// beside a new dev, and nothing else says so. Each part is asked for its own version
 /// (`sekimore-relay --version`, which every gateway, sidecar and base has), not its image tag.
+/// #598: and `sgw` itself, which moves only with `sgw update`.
 fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     use super::docker::SIDECARS;
-    use super::update::{pinned_base, pinned_gateway};
+    use super::update::{pinned_base, pinned_gateway, project_pin_above_sgw, VERSION};
     let compose = std::fs::read_to_string(ctx.project.compose_dir.join("docker-compose.yml"))
         .unwrap_or_default();
     let dockerfile =
@@ -417,7 +429,7 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     let (gw_pin, base_pin) = (pinned_gateway(&compose), pinned_base(&dockerfile));
     let ask = |c: Captured| (c.code == 0).then(|| relay_version(&c.stdout)).flatten();
     let recreate = "run sgw recreate on the host";
-    let mut found = Vec::new();
+    let mut found = vec![sgw_finding(VERSION, project_pin_above_sgw(ctx.project))];
 
     let gw = ctx.gw(&["sekimore-relay", "--version"]).ok().and_then(ask);
     found.push(version_finding(
@@ -1525,6 +1537,59 @@ mod tests {
     }
 
     /// #521: each part against its own pin, the step that moves it named
+    /// #598: sgw older than the newest pin fails, naming that pin's file and `sgw update`;
+    /// as new or newer agrees; an unreadable pin is no pin.
+    #[test]
+    fn an_sgw_older_than_a_pin_is_a_failed_item() {
+        use crate::host::update::pin_above;
+        let p = |v: &str| Some(v.to_string());
+        assert_eq!(
+            pin_above(
+                "0.3.0-alpha.8",
+                &[
+                    (p("0.3.0-alpha.9"), "sgw.toml"),
+                    (p("0.3.0"), "docker-compose.yml")
+                ]
+            ),
+            Some(("0.3.0".to_string(), "docker-compose.yml"))
+        );
+        assert_eq!(
+            pin_above(
+                "0.3.0-alpha.8",
+                &[
+                    (p("0.3.0-alpha.9"), "sgw.toml"),
+                    (p("0.3.0-alpha.9"), "docker-compose.yml")
+                ]
+            ),
+            Some(("0.3.0-alpha.9".to_string(), "sgw.toml"))
+        );
+        assert_eq!(
+            pin_above(
+                "0.3.0",
+                &[
+                    (p("0.3.0"), "sgw.toml"),
+                    (p("0.3.0-alpha.9"), "docker-compose.yml")
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            pin_above(
+                "0.3.0",
+                &[(None, "sgw.toml"), (p("x"), "docker-compose.yml")]
+            ),
+            None
+        );
+        assert_eq!(
+            sgw_finding("0.3.0-alpha.8", Some(("0.3.0-alpha.9".into(), "sgw.toml"))),
+            Finding::Differs("sgw 0.3.0-alpha.8 is older than the project's pin, 0.3.0-alpha.9 (sgw.toml), so checks added since may be missing: run sgw update on the host".into())
+        );
+        assert_eq!(
+            sgw_finding("0.3.0", None),
+            Finding::Agrees("sgw 0.3.0".into())
+        );
+    }
+
     #[test]
     fn the_versions_item_names_what_moves_each_part() {
         assert_eq!(
