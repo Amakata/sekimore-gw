@@ -99,7 +99,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "ai_tools",
-        title: "dev: claude and codex come from the project image (sgw-install-ai)",
+        title: "dev: the AI tools the project asks for come from its image (sgw-install-ai)",
         edges: &[],
         applies: always,
         run: ai_tools,
@@ -743,16 +743,22 @@ fn no_host_credentials(ctx: &mut Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #375, #405: whether dev has `claude`, and what `codex` resolves to — the wrapper
-/// sgw-install-ai writes, or a copy in the mise-store volume. `claude` lives in ~/.local/bin, which
-/// only an interactive shell puts on PATH. First word: claude found or missing; then codex's case.
-const AI_TOOLS_SCRIPT: &str = r#"c=missing
+/// #375, #405, #582: what the project asked sgw-install-ai for, whether dev has `claude`, and what
+/// `codex` resolves to — the wrapper sgw-install-ai writes, or a copy in the mise-store volume.
+/// `claude` lives in ~/.local/bin, which only an interactive shell puts on PATH. First word: the
+/// tools `/etc/sgw-ai-tools` lists (`asked:claude,codex,skills`), or `unrecorded` without the
+/// file (a base before #582); then claude found or missing; then codex's case and where it is.
+const AI_TOOLS_SCRIPT: &str = r#"a=unrecorded
+[ -f /etc/sgw-ai-tools ] && a="asked:$(tr -s ' \n' ',,' < /etc/sgw-ai-tools)"
+c=missing
 { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=found
-p=$(command -v codex 2>/dev/null) || { echo "$c none"; exit; }
-[ "$p" = /usr/local/bin/codex ] && { echo "$c image"; exit; }
-[ -x /usr/local/bin/codex ] && { echo "$c shadow $(mise which codex 2>/dev/null || echo "$p")"; exit; }
-command -v sgw-install-ai >/dev/null 2>&1 || { echo "$c older-base"; exit; }
-echo "$c other $p""#;
+p=$(command -v codex 2>/dev/null) || { echo "$a $c none"; exit; }
+[ "$p" = /usr/local/bin/codex ] && { echo "$a $c image"; exit; }
+m=$p
+case $p in */mise/shims/*) m=$(mise which codex 2>/dev/null || echo "$p") ;; esac
+[ -x /usr/local/bin/codex ] && { echo "$a $c shadow $m"; exit; }
+command -v sgw-install-ai >/dev/null 2>&1 || { echo "$a $c older-base"; exit; }
+echo "$a $c other $m""#;
 
 /// What a project's Dockerfile needs from base 0.2.71 on (`update::INSTALL_AI`).
 const INSTALL_AI_FIX: &str = "add after FROM in .devcontainer/Dockerfile: `USER root`, `RUN sgw-install-ai`, `USER vscode`; then Rebuild Container (UPGRADING)";
@@ -763,55 +769,122 @@ pub fn node_version_of(path: &str) -> Option<&str> {
     rest.split('/').next().filter(|v| !v.is_empty())
 }
 
+/// What the `ai_tools` item says, from the script's line: (tone, message) in order.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Said {
+    Ok(String),
+    Note(String),
+    Warn(String),
+}
+
+/// #582: the tools the record lists, or `None` without a record (every tool is then expected, as
+/// before the record).
+fn asked_tools(word: &str) -> Option<Vec<&str>> {
+    let list = word.strip_prefix("asked:")?;
+    Some(list.split(',').filter(|t| !t.is_empty()).collect())
+}
+
+/// How to take a codex in the mise-store volume out, by the node it sits in. The fix takes
+/// ~/.local/share/mise back first: a container made from base 0.2.67–0.2.68 may have it
+/// root-owned, and the reshim at the end then fails the first time (#393)
+fn remove_volume_codex(at: &str) -> String {
+    match node_version_of(at) {
+        Some(v) => format!(
+            "in dev: sudo chown -R \"$(id -u):$(id -g)\" ~/.local/share/mise && mise exec node@{v} -- npm uninstall -g @openai/codex && mise reshim"
+        ),
+        None => format!(
+            "in dev: remove {at}, then sudo chown -R \"$(id -u):$(id -g)\" ~/.local/share/mise && mise reshim"
+        ),
+    }
+}
+
+/// Whether a path is in the user's mise directory, the mise-store volume.
+fn in_mise_store(at: &str) -> bool {
+    at.contains("/.local/share/mise/")
+}
+
+pub fn ai_tools_verdict(said: &str) -> Vec<Said> {
+    let mut words = said.splitn(4, ' ');
+    let (record, claude, codex, at) = (
+        words.next().unwrap_or(""),
+        words.next().unwrap_or(""),
+        words.next().unwrap_or(""),
+        words.next().unwrap_or(""),
+    );
+    if record != "unrecorded" && !record.starts_with("asked:") {
+        return vec![Said::Warn(format!(
+            "could not tell where codex comes from: {said}"
+        ))];
+    }
+    let asked = asked_tools(record);
+    let wants = |t: &str| asked.as_ref().is_none_or(|a| a.contains(&t));
+    let mut out = Vec::new();
+    if claude == "missing" && wants("claude") {
+        out.push(Said::Warn(format!(
+            "claude is not installed in dev: {INSTALL_AI_FIX}"
+        )));
+    }
+    let fine = |out: &Vec<Said>| out.is_empty();
+    match codex {
+        "image" if fine(&out) => out.push(Said::Ok(match (wants("claude"), claude) {
+            (true, _) | (false, "found") => {
+                "claude is installed; codex is /usr/local/bin/codex, on the base's own node".into()
+            }
+            _ => "codex is /usr/local/bin/codex, on the base's own node; claude was not asked for"
+                .into(),
+        })),
+        "image" => {}
+        "older-base" if fine(&out) => out.push(Said::Note(
+            "this base predates the system codex (0.2.67); nothing to compare".into(),
+        )),
+        "older-base" => {}
+        "none" if wants("codex") => out.push(Said::Warn(format!(
+            "codex is not on PATH in dev: {INSTALL_AI_FIX}"
+        ))),
+        "other" if wants("codex") => out.push(Said::Warn(format!(
+            "codex resolves to {at}, not /usr/local/bin/codex from sgw-install-ai: {INSTALL_AI_FIX}"
+        ))),
+        "shadow" => out.push(Said::Warn(format!(
+            "codex resolves to {at}, a copy in the mise-store volume, not the image's /usr/local/bin/codex; it is not updated with the image. Unless it is there on purpose: {}",
+            remove_volume_codex(at)
+        ))),
+        // #582: Codex not asked for: a copy an older base left in the volume is removable
+        "other" if in_mise_store(at) => out.push(Said::Note(format!(
+            "codex was not asked for, but {at}, a copy an older base left in the mise-store volume, answers `codex`; it is not updated with the image and can be removed: {}",
+            remove_volume_codex(at)
+        ))),
+        "none" | "other" if fine(&out) => out.push(Said::Ok(match claude {
+            "found" => "claude is installed; codex was not asked for".into(),
+            _ => "neither claude nor codex was asked for".into(),
+        })),
+        "none" | "other" => {}
+        _ => out.push(Said::Warn(format!(
+            "could not tell where codex comes from: {said}"
+        ))),
+    }
+    out
+}
+
 fn ai_tools(ctx: &mut Ctx) -> anyhow::Result<()> {
     // #405: the base has no Claude Code and no Codex; the project's image installs them with
     // sgw-install-ai, and a Dockerfile without that line leaves dev without them.
+    // #582: sgw-install-ai records the tools it installed (`sgw-install-ai claude skills` leaves
+    // Codex out on purpose); only those are expected. No record (a base before it): all of them.
     // #375: codex runs on a node of its own in /opt/mise. A mise-store volume filled by a base
     // before 0.2.67 still holds the codex that base put in the user's node, and the volume wins,
     // so that old copy keeps answering `codex` until someone removes it. Said, not removed: a
-    // person may have installed a newer one on purpose. The fix takes ~/.local/share/mise back
-    // first: a container made from base 0.2.67–0.2.68 may have it root-owned, and the reshim at
-    // the end then fails the first time (#393)
+    // person may have installed a newer one on purpose.
     let out = ctx.dev_sh(AI_TOOLS_SCRIPT)?;
     if out.code != 0 {
         ctx.skip("dev unavailable");
         return Ok(());
     }
-    let said = out.stdout.trim().to_string();
-    let (claude, rest) = said.split_once(' ').unwrap_or((said.as_str(), ""));
-    let (codex, at) = rest.split_once(' ').unwrap_or((rest, ""));
-    let mut warned = false;
-    if claude == "missing" {
-        ctx.warn(&format!("claude is not installed in dev: {INSTALL_AI_FIX}"));
-        warned = true;
-    }
-    match codex {
-        "image" if !warned => {
-            ctx.ok("claude is installed; codex is /usr/local/bin/codex, on the base's own node")
+    for said in ai_tools_verdict(out.stdout.trim()) {
+        match said {
+            Said::Ok(s) => ctx.ok(&s),
+            Said::Note(s) => ctx.note(&s),
+            Said::Warn(s) => ctx.warn(&s),
         }
-        "image" => {}
-        "older-base" if !warned => {
-            ctx.note("this base predates the system codex (0.2.67); nothing to compare")
-        }
-        "older-base" => {}
-        "none" => ctx.warn(&format!("codex is not on PATH in dev: {INSTALL_AI_FIX}")),
-        "other" => ctx.warn(&format!(
-            "codex resolves to {at}, not /usr/local/bin/codex from sgw-install-ai: {INSTALL_AI_FIX}"
-        )),
-        "shadow" => {
-            let fix = match node_version_of(at) {
-                Some(v) => format!(
-                    "in dev: sudo chown -R \"$(id -u):$(id -g)\" ~/.local/share/mise && mise exec node@{v} -- npm uninstall -g @openai/codex && mise reshim"
-                ),
-                None => format!(
-                    "in dev: remove {at}, then sudo chown -R \"$(id -u):$(id -g)\" ~/.local/share/mise && mise reshim"
-                ),
-            };
-            ctx.warn(&format!(
-                "codex resolves to {at}, a copy in the mise-store volume, not the image's /usr/local/bin/codex; it is not updated with the image. Unless it is there on purpose: {fix}"
-            ));
-        }
-        _ => ctx.warn(&format!("could not tell where codex comes from: {said}")),
     }
     Ok(())
 }
@@ -1495,6 +1568,91 @@ mod tests {
             version_finding("dev's base", Some("0.3.0-alpha.7"), Some("0.3.0-alpha.8"), "the Dockerfile", "Rebuild Container"),
             Finding::Differs("dev's base runs 0.3.0-alpha.7, the Dockerfile pins 0.3.0-alpha.8: Rebuild Container".into())
         );
+    }
+
+    /// #582: only the tools the record lists are expected; no record expects every tool, as
+    /// before; a codex an older base left in the volume is still said, as removable when Codex
+    /// was not asked for.
+    #[test]
+    fn ai_tools_expects_only_what_the_project_asked_for() {
+        let v = ai_tools_verdict;
+        let warns = |s: &str| v(s).iter().filter(|x| matches!(x, Said::Warn(_))).count();
+        // no record (a base before #582): as before
+        assert_eq!(
+            v("unrecorded found image"),
+            [Said::Ok(
+                "claude is installed; codex is /usr/local/bin/codex, on the base's own node".into()
+            )]
+        );
+        assert_eq!(
+            v("unrecorded found none"),
+            [Said::Warn(format!(
+                "codex is not on PATH in dev: {INSTALL_AI_FIX}"
+            ))]
+        );
+        assert_eq!(warns("unrecorded missing none"), 2);
+        assert_eq!(
+            v("unrecorded found older-base"),
+            [Said::Note(
+                "this base predates the system codex (0.2.67); nothing to compare".into()
+            )]
+        );
+        // `sgw-install-ai claude skills`: no codex is what was asked
+        assert_eq!(
+            v("asked:claude,skills found none"),
+            [Said::Ok(
+                "claude is installed; codex was not asked for".into()
+            )]
+        );
+        assert_eq!(
+            v("asked:claude,skills found other /usr/bin/codex"),
+            [Said::Ok(
+                "claude is installed; codex was not asked for".into()
+            )]
+        );
+        assert_eq!(
+            v("asked:claude,skills missing none"),
+            [Said::Warn(format!(
+                "claude is not installed in dev: {INSTALL_AI_FIX}"
+            ))]
+        );
+        assert_eq!(
+            v("asked:skills missing none"),
+            [Said::Ok("neither claude nor codex was asked for".into())]
+        );
+        assert_eq!(
+            v("asked:codex missing image"),
+            [Said::Ok(
+                "codex is /usr/local/bin/codex, on the base's own node; claude was not asked for"
+                    .into()
+            )]
+        );
+        // asked for and missing: as before
+        assert_eq!(
+            v("asked:claude,codex,skills found none"),
+            [Said::Warn(format!(
+                "codex is not on PATH in dev: {INSTALL_AI_FIX}"
+            ))]
+        );
+        assert_eq!(warns("asked:claude,codex found other /usr/bin/codex"), 1);
+        // the old copy in the volume
+        let old = "/home/vscode/.local/share/mise/installs/node/24.21.0/bin/codex";
+        let fix = "in dev: sudo chown -R \"$(id -u):$(id -g)\" ~/.local/share/mise && mise exec node@24.21.0 -- npm uninstall -g @openai/codex && mise reshim";
+        assert_eq!(
+            v(&format!("asked:claude,codex found shadow {old}")),
+            [Said::Warn(format!(
+                "codex resolves to {old}, a copy in the mise-store volume, not the image's /usr/local/bin/codex; it is not updated with the image. Unless it is there on purpose: {fix}"
+            ))]
+        );
+        assert_eq!(
+            v(&format!("asked:claude found other {old}")),
+            [Said::Note(format!(
+                "codex was not asked for, but {old}, a copy an older base left in the mise-store volume, answers `codex`; it is not updated with the image and can be removed: {fix}"
+            ))]
+        );
+        // a line it cannot read
+        assert_eq!(warns("garbage"), 1);
+        assert_eq!(warns("asked:claude found weird"), 1);
     }
 
     /// #274: Docker's default is named for what it is; the gateway's address anywhere in the

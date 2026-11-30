@@ -19,6 +19,9 @@
 #           a project or a person selects, codex keeps running (#375)
 #   skills  the official Anthropic skills (pptx, docx, xlsx, pdf) in /etc/skel/.claude/skills/,
 #           which sgw-post-start copies into ~/.claude/skills/ at every start
+#
+# Each tool installed is added to /etc/sgw-ai-tools, one name a line, so that `sgw verify` checks
+# only the tools the project asked for (#582). A second run adds to the list.
 set -eu
 
 # The node codex runs on: the base's, written in when the base is built
@@ -87,4 +90,5 @@ for what in "$@"; do
 done
 for what in "$@"; do
   "install_$what"
+  grep -qx "$what" /etc/sgw-ai-tools 2>/dev/null || echo "$what" >> /etc/sgw-ai-tools
 done
