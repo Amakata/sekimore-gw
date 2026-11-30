@@ -50,6 +50,7 @@ const REPO: Keep = Keep::Keys(&[
     ("force_push", Keep::All),
     ("signed_tags", Keep::All),
     ("signing", Keep::All),
+    ("merge_any_head", Keep::All),
 ]);
 
 const LAYER: Keep = Keep::Keys(&[
@@ -61,6 +62,7 @@ const LAYER: Keep = Keep::Keys(&[
     ("force_push", Keep::All),
     ("signed_tags", Keep::All),
     ("signing", Keep::All),
+    ("merge_any_head", Keep::All),
 ]);
 
 const PROJECT: Keep = Keep::Keys(&[
@@ -74,6 +76,7 @@ const PROJECT: Keep = Keep::Keys(&[
     ("force_push", Keep::All),
     ("signed_tags", Keep::All),
     ("signing", Keep::All),
+    ("merge_any_head", Keep::All),
 ]);
 
 const HANDLER: Keep = Keep::Keys(&[
