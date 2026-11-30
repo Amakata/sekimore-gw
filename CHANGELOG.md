@@ -162,6 +162,16 @@ are in [base/CHANGELOG.md](base/CHANGELOG.md).
 - `GET /relays` lists each relay and its commands. `sgw-agent setup` saves it and adds the sidecars' guides to the skill file; `sgw-agent <sidecar> <words>` runs a command sidecar's commands (#368)
 - `docs/sidecar-protocol.md` describes the command sidecar protocol; `examples/sidecar-template` is a working sidecar in standard-library Python (#369)
 
+## 0.2.86 (2026-11-30)
+
+### Security
+
+- Every line Squid logs becomes a row in `proxy_logs`: a client could keep its request out of the log with an undecodable byte, an unknown result or a malformed line. A new `note` column marks such rows; an unknown result shows as `unknown` (#592)
+
+### Fix
+
+- The proxy log follower retries a failed open or read instead of ending until the gateway restarts (#592)
+
 ## 0.2.85 (2026-11-30)
 
 ### Security
