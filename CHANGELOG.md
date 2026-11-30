@@ -12,6 +12,16 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.86 (2026-11-30)
+
+### Security
+
+- Every line Squid logs becomes a row in `proxy_logs`: a client could keep its request out of the log with an undecodable byte, an unknown result or a malformed line. A new `note` column marks such rows; an unknown result shows as `unknown` (#592)
+
+### Fix
+
+- The proxy log follower retries a failed open or read instead of ending until the gateway restarts (#592)
+
 ## 0.2.85 (2026-11-30)
 
 ### Security

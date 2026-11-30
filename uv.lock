@@ -997,7 +997,7 @@ wheels = [
 
 [[package]]
 name = "sekimore-gw"
-version = "0.2.85"
+version = "0.2.86"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
