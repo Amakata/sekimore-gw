@@ -120,7 +120,7 @@ for t in gh claude codex; do
     fail "$t is in the image"
   fi
 done
-for p in /etc/skel/.claude/skills /opt/codex /usr/local/bin/codex; do
+for p in /etc/skel/.claude/skills /opt/codex /usr/local/bin/codex /etc/sgw-ai-tools; do
   if in_image /bin/sh -c "test -e $p"; then
     fail "$p is in the image (#405)"
   fi
@@ -184,7 +184,7 @@ if [ -n "${SGW_TEST_OFFLINE:-}" ]; then
   echo "SKIP: sgw-install-ai (SGW_TEST_OFFLINE)"
 elif docker run --rm --user root --entrypoint /bin/sh "$IMAGE" -c \
   'sgw-install-ai >/dev/null 2>&1 || { sgw-install-ai; exit 1; }
-   su vscode -s /bin/sh -c "cd /tmp && sh -lc \"command -v claude && claude --version && command -v codex && codex --version\" && ls /etc/skel/.claude/skills && test ! -w /opt/codex"' \
+   su vscode -s /bin/sh -c "cd /tmp && sh -lc \"command -v claude && claude --version && command -v codex && codex --version\" && ls /etc/skel/.claude/skills && test ! -w /opt/codex" && echo "record:$(tr "\n" " " < /etc/sgw-ai-tools)"' \
   > /tmp/sgw-install-ai.$$ 2>&1; then
   out=$(cat /tmp/sgw-install-ai.$$)
   case "$out" in
@@ -194,7 +194,10 @@ elif docker run --rm --user root --entrypoint /bin/sh "$IMAGE" -c \
   for s in docx pdf pptx xlsx; do
     printf '%s\n' "$out" | grep -qx "$s" || fail "sgw-install-ai left out the $s skill: $out"
   done
-  echo "== sgw-install-ai installs claude, codex (/usr/local/bin/codex) and the skills"
+  # #582: what it installed, for `sgw verify`'s ai_tools item
+  printf '%s\n' "$out" | grep -qx 'record:claude codex skills ' ||
+    fail "sgw-install-ai did not record claude, codex and skills in /etc/sgw-ai-tools: $out"
+  echo "== sgw-install-ai installs claude, codex (/usr/local/bin/codex) and the skills, and records them"
 else
   fail "sgw-install-ai failed: $(tail -20 /tmp/sgw-install-ai.$$)"
 fi
