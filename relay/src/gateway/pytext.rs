@@ -55,6 +55,16 @@ impl<R: Read> TextReader<R> {
         }
     }
 
+    /// The reader underneath.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
+
+    /// The reader underneath, dropping what was read from it and not yet returned.
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+
     /// One `readline()`; an I/O error is returned as Python would have raised it.
     pub fn readline(&mut self) -> std::io::Result<Result<String, Undecodable>> {
         loop {

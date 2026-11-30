@@ -8,6 +8,13 @@
 //!
 //! S7: `freeze` reports a failure to write as a failure. Nothing here says the window is shut
 //! unless the file that shuts it was written.
+//!
+//! A window of a duration (`reload: 30m`) opens when the gateway starts. A command could not see
+//! that moment, so `reload-status` measured the window from its own start and said "open" after
+//! the gateway's had closed (#510). The gateway now writes the window it opened —
+//! `{"until": <time>, "opened_by": "gateway"}` — and a command reads it like any other `until`;
+//! once it has passed, the window is closed, whatever the config says. At its next start the
+//! gateway drops its predecessor's file: that window was the old process's, not an override.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +44,8 @@ pub struct ReloadWindow {
     state_path: PathBuf,
     /// `_state_mtime`: the file's mtime when it was last read
     state_mtime: Option<std::time::SystemTime>,
+    /// The window was taken from the state file's `until`
+    adopted: bool,
     /// What Python logged through `log_error` (structlog's default prints it on stdout)
     pub logged: Vec<String>,
 }
@@ -56,9 +65,43 @@ impl ReloadWindow {
             frozen: false,
             state_path: state_path.to_path_buf(),
             state_mtime: None,
+            adopted: false,
             logged: Vec::new(),
         };
         w.refresh()?;
+        Ok(w)
+    }
+
+    /// The gateway's own window, at its start: [`ReloadWindow::new`] after its predecessor's
+    /// window is dropped, and then, for a window of a duration opened here, that window written
+    /// for the commands to read. A failure to write is logged; the window is unchanged.
+    pub fn for_gateway(
+        mode: &str,
+        window_seconds: Option<PyInt>,
+        state_path: &Path,
+    ) -> Result<Self, Raised> {
+        let predecessor = std::fs::read(state_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| opened_by_gateway(&v));
+        let removed = if predecessor {
+            std::fs::remove_file(state_path).err()
+        } else {
+            None
+        };
+        let mut w = Self::new(mode, window_seconds, state_path)?;
+        if let Some(e) = removed {
+            w.log(format!("Cannot record the reload window: {e}"));
+        }
+        if w.mode == "windowed" && !w.frozen && !w.adopted {
+            if let (Some(at), Some(secs)) = (w.opened_at, w.window_seconds) {
+                let until = at + secs as f64;
+                w.write_state(&format!(
+                    "{{\"until\": {}, \"{OPENED_BY}\": \"gateway\"}}",
+                    float_repr(until)
+                ));
+            }
+        }
         Ok(w)
     }
 
@@ -115,6 +158,14 @@ impl ReloadWindow {
             self.window_seconds = Some(int(left)?);
             self.opened_at = Some(now());
             self.mode = "windowed".into();
+            self.adopted = true;
+        } else if opened_by_gateway(&raw) {
+            // the gateway's own window, and it has run out
+            self.frozen = false;
+            self.window_seconds = Some(0);
+            self.opened_at = Some(now());
+            self.mode = "windowed".into();
+            self.adopted = true;
         }
         Ok(())
     }
@@ -242,6 +293,14 @@ fn with_suffix_tmp(p: &Path) -> PathBuf {
         _ => name.as_str(),
     };
     p.with_file_name(format!("{stem}.tmp"))
+}
+
+/// The key that marks the window the gateway opened at its start.
+const OPENED_BY: &str = "opened_by";
+
+/// Whether the state file holds the window the gateway opened at its start.
+fn opened_by_gateway(v: &serde_json::Value) -> bool {
+    v.get(OPENED_BY).and_then(|o| o.as_str()) == Some("gateway")
 }
 
 /// `bool(v)` of a JSON value.
@@ -430,5 +489,81 @@ mod tests {
         assert_eq!(t("a.b.json"), "/x/a.b.tmp");
         assert_eq!(t("a."), "/x/a.tmp");
         assert_eq!(t(".a"), "/x/.a.tmp");
+    }
+
+    fn written(p: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// #510: the gateway writes the window of a duration it opens, and drops its predecessor's
+    #[test]
+    fn the_gateway_writes_the_window_it_opens() {
+        let d = tempfile::tempdir().unwrap();
+        let p = state(&d, None);
+        let before = now();
+        let w = ReloadWindow::for_gateway("windowed", Some(1800), &p).unwrap();
+        assert!(w.logged.is_empty(), "{:?}", w.logged);
+        assert!(w.is_open());
+        let v = written(&p);
+        assert_eq!(v["opened_by"], "gateway");
+        let until = v["until"].as_f64().unwrap();
+        assert!((until - before - 1800.0).abs() < 5.0, "{v}");
+        // a command reads it; once it has run out, the window is closed whatever the mode
+        assert!(ReloadWindow::new("auto", None, &p)
+            .unwrap()
+            .describe()
+            .unwrap()
+            .starts_with("open for 29m 5"));
+        std::fs::write(
+            &p,
+            format!(r#"{{"until": {}, "opened_by": "gateway"}}"#, now() - 60.0),
+        )
+        .unwrap();
+        for mode in ["windowed", "auto", "manual"] {
+            let w = ReloadWindow::new(mode, Some(1800), &p).unwrap();
+            assert!(!w.is_open(), "{mode}");
+            assert_eq!(
+                w.describe().unwrap(),
+                "window closed (does not apply on save; reload-follow to reopen)",
+                "{mode}"
+            );
+        }
+        // the next gateway does not take the old one's window, expired or not
+        std::fs::write(
+            &p,
+            format!(r#"{{"until": {}, "opened_by": "gateway"}}"#, now() + 60.0),
+        )
+        .unwrap();
+        let w = ReloadWindow::for_gateway("auto", None, &p).unwrap();
+        assert_eq!(w.describe().unwrap(), "auto (applies on save)");
+        assert!(!p.exists(), "auto writes nothing and leaves no old window");
+        std::fs::write(
+            &p,
+            format!(r#"{{"until": {}, "opened_by": "gateway"}}"#, now() - 60.0),
+        )
+        .unwrap();
+        let w = ReloadWindow::for_gateway("windowed", Some(600), &p).unwrap();
+        assert!(w.describe().unwrap().starts_with("open for 9m 5"));
+        assert!(written(&p)["until"].as_f64().unwrap() > now() + 590.0);
+    }
+
+    /// An override the operator wrote is kept: a follow (adopted, not rewritten) and a freeze
+    #[test]
+    fn the_gateway_keeps_the_operators_override() {
+        let d = tempfile::tempdir().unwrap();
+        let follow = format!(r#"{{"until": {}}}"#, now() + 300.0);
+        let p = state(&d, Some(&follow));
+        let w = ReloadWindow::for_gateway("windowed", Some(1800), &p).unwrap();
+        assert!(w.describe().unwrap().starts_with("open for 4m 5"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), follow);
+        let p = state(&d, Some("{\"frozen\": true}"));
+        let w = ReloadWindow::for_gateway("windowed", Some(1800), &p).unwrap();
+        assert!(!w.is_open());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{\"frozen\": true}");
+        // an expired follow is not an override: the gateway's own window replaces it
+        let p = state(&d, Some(r#"{"until": 1.0}"#));
+        let w = ReloadWindow::for_gateway("windowed", Some(1800), &p).unwrap();
+        assert!(w.is_open());
+        assert_eq!(written(&p)["opened_by"], "gateway");
     }
 }
