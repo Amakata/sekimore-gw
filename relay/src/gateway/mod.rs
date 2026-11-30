@@ -30,8 +30,9 @@
 //!
 //! The core (`core`; Issue #547) drives them: start-up in the orchestrator's order, the seeding,
 //! the config watcher with the reload window, the reload, the watchers and the cleanup. It runs
-//! only with `gateway --core`; until the image starts it that way, the Python orchestrator is the
-//! core and this process holds the log followers alone. The two never run together.
+//! with `gateway --core`, which is how the image starts it (`scripts/start-gateway.sh`). Without
+//! `--core` this process holds the log followers alone: the shape it had beside the Python core,
+//! which nothing starts since that core was removed (0.3.0-alpha.8).
 
 #![deny(
     clippy::unwrap_used,

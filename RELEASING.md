@@ -2,19 +2,21 @@
 
 One tag releases everything: the gateway image (`ghcr.io/amakata/sekimore-gw`), the dev-container
 base image (`ghcr.io/amakata/sgw-devcontainer-base`, built from `base/` against the gateway image
-of the same tag) and, later, the `sgw` binaries. One version number, `pyproject.toml`'s.
+of the same tag) and, later, the `sgw` binaries. One version number, `relay/Cargo.toml`'s (it was
+`pyproject.toml`'s until the Python left the repository in 0.3.0-alpha.8).
 
 ## Steps
 
-1. Bump the version in `pyproject.toml` and `relay/Cargo.toml`; refresh `uv.lock` (`uv lock`) and
-   `relay/Cargo.lock` (`cargo update -p sekimore-relay` in `relay/`)
+1. Bump the version in `relay/Cargo.toml`; refresh `relay/Cargo.lock` (`cargo update -p
+   sekimore-relay` in `relay/`)
 2. Write the release up in `CHANGELOG.md` and `CHANGELOG.ja.md`: one section for the gateway, the
    relay, the base and sgw (`tools/tests/changelog_style.rs` holds the shape)
 3. Move the base's pins to the new version: `ARG SEKIMORE_GW_IMAGE` in `base/Dockerfile`, the
    template's compose, relay overlay and Dockerfile (`relay/templates/devcontainer/`), the READMEs under
    `base/`, and the `reviewed-up-to` marker of `UPGRADING.md` / `UPGRADING.ja.md` after
    deciding whether the release asks anything of a project.
-   `tests/unit/test_base_versions.py` fails until every one of them says the new version
+   `tools/tests/base_versions.rs` (`cargo test` in `tools/`) fails until every one of them says
+   the version `relay/Cargo.toml` says
 4. Open the release pull request. Its CI builds what the tag will build: `base.yml` builds the gateway
    image of that commit and the base image against it, on each Debian (bookworm, trixie), and runs
    `base/tests/test_image.sh` on each, and
@@ -42,8 +44,7 @@ of the same tag) and, later, the `sgw` binaries. One version number, `pyproject.
 - Fixes land on `main` first. Merge `main` into `next` from time to time; do not rebase `next`.
 - Pull requests for the 0.3 line use `--base next`.
 - A prerelease is spelled the SemVer way everywhere a person writes it: `0.3.0-alpha.1` in
-  `pyproject.toml`, `relay/Cargo.toml`, the pins, the CHANGELOG heading, the UPGRADING marker and
-  the tag. `uv.lock` records it as `0.3.0a1`; that is uv normalising it (PEP 440), not a mismatch.
+  `relay/Cargo.toml`, the pins, the CHANGELOG heading, the UPGRADING marker and the tag.
 - `sgw update` on a 0.2 sgw never offers a prerelease; on a prerelease sgw it offers the newest
   version, alpha or release, and moves the pins as for any version.
 

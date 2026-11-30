@@ -14,7 +14,7 @@
 //!
 //! **The Python followers and maint are gone.** They were removed in the change that brought the
 //! Rust ones (0.3.0-alpha.5; the plan switches the periphery without a fallback, and
-//! `python -m src.maint` is now a shim that runs `sekimore-relay maint`), so the records of
+//! `python -m src.maint` became a shim that ran `sekimore-relay maint`), so the records of
 //! `followers` and `maint` are their only oracles: made at commit [`RECORDED_AT`], where the Python
 //! code was still in the tree. CONTRIBUTING.md says how to make them again from there.
 //! `reload_state`, what the Python orchestrator made of the file, was compared live until the

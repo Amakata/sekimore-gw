@@ -10,8 +10,9 @@
 //! command, long options may be shortened to any unique prefix, and a word that starts like a
 //! negative number is a value.
 //!
-//! `python -m src.maint …` runs this (the module is a shim from 0.3.0-alpha.5), so an `sgw` from
-//! before this release, which calls it that way, gets the same answers.
+//! From 0.3.0-alpha.5 to 0.3.0-alpha.7, `python -m src.maint …` was a shim that ran this, so an
+//! `sgw` older than 0.3.0-alpha.5 got the same answers. The gateway has no Python since
+//! 0.3.0-alpha.8: such an `sgw` is told to update (`scripts/no-python.sh`).
 //!
 //! Only `--help` and the wording of a refusal differ from Python's (the plan's rule keeps meaning,
 //! not wording).
