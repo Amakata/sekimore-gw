@@ -213,3 +213,207 @@ async fn without_an_upstream_token_the_sidecar_is_not_called() {
     assert!(recorded(&f.recorder).is_empty());
     assert!(!has(&audit_events(&f), "sidecar.api", "api_call"));
 }
+
+// ---- #553: the merge check, with the answer coming from a sidecar ----
+
+type Seen = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
+
+/// A stand-in github sidecar: `/describe` as the real one, `/query` answered by `query`, and a
+/// `/call` answered as merged. Every `POST` is kept, with its body.
+/// How a stand-in sidecar answers a query.
+type Answering = fn(&serde_json::Value) -> serde_json::Value;
+
+async fn scripted_sidecar(sock: std::path::PathBuf, query: Answering) -> Seen {
+    use http_body_util::BodyExt;
+    let seen: Seen = Default::default();
+    let listener = sidecar::bind(&sock).unwrap();
+    let kept = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let kept = kept.clone();
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&body).unwrap_or_default();
+                            let reply = match path.as_str() {
+                                "/describe" => serde_json::json!({
+                                    "name": "github", "version": "0", "guide": "g",
+                                    "resources": ["pr", "issue", "project", "repo", "ci", "release", "search", "security"]
+                                }),
+                                "/query" => query(&body["query"]),
+                                _ => {
+                                    serde_json::json!({"response": {"ok": true, "message": "merged"}})
+                                }
+                            };
+                            if path != "/describe" {
+                                kept.lock().unwrap().push((path, body));
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(reply.to_string())))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    seen
+}
+
+/// The queries a github sidecar knew before #553, read as it read them.
+#[derive(serde::Deserialize)]
+#[serde(tag = "query", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum QueryBefore553 {
+    NamesAPullRequest {
+        number: u64,
+    },
+    ReleaseForEdit {
+        tag: String,
+    },
+    BoardId {
+        org: Option<String>,
+        user: Option<String>,
+        number: u32,
+    },
+    DefaultBranch,
+    CommitExists {
+        sha: String,
+    },
+    IsAncestor {
+        base: String,
+        head: String,
+    },
+}
+
+async fn merge_through(sock: std::path::PathBuf, number: u64) -> (u16, String) {
+    let f = start_api_on(
+        project_case_a(&["pr:merge"]),
+        BootstrapMode::Auto,
+        true,
+        vec![board(TEST_BOARD_NUMBER, TEST_BOARD)],
+        None,
+        Forge::SocketAt(sock),
+    )
+    .await;
+    let r = ApiRequest {
+        number,
+        ..status_req()
+    };
+    let (code, resp) = post(f.addr, "/pr/merge", Some(&f.token), &r).await;
+    (code, resp.error.unwrap_or_default())
+}
+
+fn calls(seen: &Seen) -> Vec<serde_json::Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "/call")
+        .map(|(_, b)| b.clone())
+        .collect()
+}
+
+/// An old sidecar beside a new gateway (between updating one and the other) cannot answer the
+/// merge check's question. The merge is not made, and the agent is told why and what fixes it —
+/// it is not merged unchecked.
+#[tokio::test]
+async fn a_sidecar_older_than_the_merge_check_fails_the_merge_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("github.sock");
+    // what the old sidecar answers: its own parse error, as a 400 in `error`
+    let seen = scripted_sidecar(sock.clone(), |q| {
+        match serde_json::from_value::<QueryBefore553>(q.clone()) {
+            Ok(_) => serde_json::json!({"answer": {"bool": true}}),
+            Err(e) => serde_json::json!({"error": {"status": 400, "message": e.to_string()}}),
+        }
+    })
+    .await;
+    let (code, err) = merge_through(sock, 42).await;
+    assert_eq!(code, 503, "{err}");
+    assert!(err.contains("older than the gateway"), "{err}");
+    assert!(err.contains("merge_target"), "{err}");
+    assert!(err.contains("sgw recreate"), "{err}");
+    assert!(calls(&seen).is_empty(), "nothing was merged");
+}
+
+/// The gateway checks the answer it was given and sends exactly that back to be merged: the base
+/// and head rules hold against what the sidecar said, a target for another number is not taken,
+/// and the commit the merge is pinned to is the one that was checked.
+#[tokio::test]
+async fn the_gateway_decides_on_the_sidecars_answer_and_merges_what_it_checked() {
+    fn target(number: u64, base: &str, head_repo: &str) -> serde_json::Value {
+        serde_json::json!({"answer": {"merge_target": {
+            "number": number, "base": base, "head": "sekimore/topic",
+            "head_repo": head_repo, "head_sha": "c0ffee"
+        }}})
+    }
+    let cases: [(Answering, u16, &str); 4] = [
+        (
+            |q| {
+                target(
+                    q["number"].as_u64().unwrap(),
+                    "release",
+                    "LibOrg/awesome-lib",
+                )
+            },
+            403,
+            "bases",
+        ),
+        (
+            |q| {
+                target(
+                    q["number"].as_u64().unwrap(),
+                    "main",
+                    "attacker/awesome-lib",
+                )
+            },
+            403,
+            "fork",
+        ),
+        (
+            |_| target(1, "main", "LibOrg/awesome-lib"),
+            502,
+            "MergeTarget",
+        ),
+        (
+            |q| target(q["number"].as_u64().unwrap(), "main", "LibOrg/awesome-lib"),
+            200,
+            "",
+        ),
+    ];
+    for (answer, want, says) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("github.sock");
+        let seen = scripted_sidecar(sock.clone(), answer).await;
+        let (code, err) = merge_through(sock, 42).await;
+        assert_eq!(code, want, "{err}");
+        assert!(err.contains(says), "{err}");
+        let calls = calls(&seen);
+        if want != 200 {
+            assert!(calls.is_empty(), "refused before the merge: {calls:?}");
+            continue;
+        }
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0]["op"], "/pr/merge");
+        assert_eq!(
+            calls[0]["resolved"]["merge_target"],
+            serde_json::json!({"number": 42, "base": "main", "head": "sekimore/topic",
+                "head_repo": "LibOrg/awesome-lib", "head_sha": "c0ffee"})
+        );
+    }
+}

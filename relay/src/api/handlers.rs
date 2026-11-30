@@ -882,7 +882,31 @@ async fn pr_merge(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, Api
             auth.repo()
         )));
     }
-    forward(r, "/pr/merge", &auth, req).await
+    // #553: decide on the pull request as the upstream describes it, before anything changes
+    // there. A lookup that fails refuses the merge: the decision needs the answer. The relay
+    // only looks it up; the check is here, so a sidecar relay is held to it as the built-in one is.
+    let q = Query::MergeTarget { number: req.number };
+    let target = match r.ask(&q, &auth).await? {
+        Answer::MergeTarget(t) if t.number == req.number => t,
+        other => return Err(unexpected(&q, &other)),
+    };
+    auth.policy()
+        .allows_merge(req.number, &target.base, &target.head, &target.head_repo)?;
+    if target.head_sha.is_empty() {
+        return Err(ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!(
+                "the upstream did not say which commit #{} would merge; not merging",
+                req.number
+            ),
+        });
+    }
+    // what was checked is what is merged: the relay takes the number and the head commit from here
+    let resolved = Resolved {
+        merge_target: Some(target),
+        ..Resolved::default()
+    };
+    r.call("/pr/merge", &[&auth], req, &resolved).await
 }
 
 async fn pr_close(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {

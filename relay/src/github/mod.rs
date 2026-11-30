@@ -229,7 +229,12 @@ pub struct MergeResult {
 }
 
 /// #553: a pull request as `pr merge` checks it, from the upstream and never from the caller.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// It crosses the sidecar socket twice: as the answer to `Query::MergeTarget`, and back in
+/// `Resolved::merge_target` once the gateway has checked it. A field the other side leaves out
+/// reads as empty, which no check passes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MergeTarget {
     pub number: u64,
     pub base: String,
@@ -1803,11 +1808,7 @@ impl GitHub {
     ///
     /// Proves `pr:merge` rather than `pr:read`: it is the first step of a merge, and a project
     /// may grant the merge without the read.
-    pub async fn merge_target(
-        &self,
-        auth: &Grant,
-        number: u64,
-    ) -> Result<MergeTarget, GhError> {
+    pub async fn merge_target(&self, auth: &Grant, number: u64) -> Result<MergeTarget, GhError> {
         auth.ensure(Resource::Pr, Action::Merge)?;
         let pr: Value = self
             .rest(
@@ -1842,7 +1843,7 @@ impl GitHub {
     /// deleting something of its own.
     pub async fn merge_pull_request(
         &self,
-        auth: &Authorized<'_>,
+        auth: &Grant,
         target: &MergeTarget,
         method: Option<&str>,
         title: Option<&str>,
