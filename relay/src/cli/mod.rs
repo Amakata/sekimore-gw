@@ -38,7 +38,7 @@ pub enum Command {
         #[arg(long, help = t("cli.gateway.core"))]
         core: bool,
     },
-    /// `maint`'s own command line, read the way `python -m src.maint` read it
+    /// `maint`'s own command line, read the way `python -m src.maint` (the Python gateway's) read it
     #[command(about = t("cli.maint"), disable_help_flag = true)]
     Maint {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0.., help = t("cli.maint.args"))]

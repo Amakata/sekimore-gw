@@ -29,7 +29,7 @@ attribute; the ledger makes that a test failure.
 
 - Every edge has the required attributes, names nodes that exist, files that exist, and at
   least one test
-- The ids in `src/paths.py` and `relay/src/paths.rs` are exactly the ids in the ledger
+- The ids in `relay/src/paths.rs` are exactly the ids in the ledger
 - Every SSH hop from the relay is verified against a known_hosts the relay owns (#220)
 - No path from `dev` to an external node skips every policy, proxy and relay node; the one
   direct-egress edge is flagged `warned`; every blocked edge names `blocked_by` and a `verify`
@@ -62,7 +62,7 @@ cargo run -q --bin paths -- dot | dot -Tsvg > paths.svg  draw it (Graphviz)
 ## Adding an edge
 
 1. Add the row to `docs/paths.yml`
-2. Add its id to `src/paths.py` or `relay/src/paths.rs`, and use the constant where the
+2. Add its id to `relay/src/paths.rs`, and use the constant where the
    connection is opened
 3. Name the tests that cover it; add a `sgw verify` item in `relay/src/host/verify.rs` when a real
    machine has to probe it

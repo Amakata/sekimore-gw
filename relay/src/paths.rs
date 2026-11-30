@@ -1,9 +1,25 @@
-//! The edge ids of the path ledger (docs/paths.yml), as the relay names them (#223).
+//! The edge ids of the path ledger (docs/paths.yml), as the gateway names them (#223).
 //!
-//! Every place in the relay that opens a connection names its edge with one of these, and
-//! `tools/tests/paths_ledger.rs` refuses an id that is here and not in the
-//! ledger, or in the ledger and not here or in `src/paths.py`. Audit entries carry the id as
-//! `edge`, so a record can be traced to the row that describes the connection it came from.
+//! Every place in the gateway that opens or governs a connection names its edge with one of
+//! these, and `tools/tests/paths_ledger.rs` refuses an id that is here and not in the ledger, or
+//! in the ledger and not here. (The ids of the Python gateway were in `src/paths.py`; they moved
+//! here when it went, 0.3.0-alpha.8.) Audit entries carry the id as `edge`, so a record can be
+//! traced to the row that describes the connection it came from.
+
+/// dev → the gateway's DNS server (`gateway::dns`).
+pub const DEV_DNS: &str = "dev.dns";
+/// dev → the internet through the gateway's FORWARD chain, to an address DNS admitted.
+pub const DEV_EGRESS_DIRECT: &str = "dev.egress.direct";
+/// dev → the internet on a route that skips the gateway (closed by the host-side rules).
+pub const DEV_EGRESS_ROUTE_PAST_GATEWAY: &str = "dev.egress.route_past_gateway";
+/// dev → the Docker host itself (closed by the host-side INPUT rules).
+pub const DEV_HOST_INPUT: &str = "dev.host_input";
+/// dev → the gateway's Squid.
+pub const DEV_SQUID: &str = "dev.squid";
+/// Squid → the upstream proxy.
+pub const SQUID_UPSTREAM_PROXY: &str = "squid.upstream_proxy";
+/// Squid → the internet, directly.
+pub const SQUID_INTERNET: &str = "squid.internet";
 
 /// dev → the relay's SSH front.
 pub const DEV_RELAY_SSH: &str = "dev.relay.ssh";
@@ -42,8 +58,15 @@ pub const DEV_WEBUI: &str = "dev.webui";
 /// The operator's browser → the Web UI, at the port the host publishes.
 pub const OPERATOR_WEBUI: &str = "operator.webui";
 
-/// Every edge the relay implements. The test compares this with the ledger.
+/// Every edge the gateway implements or governs. The test compares this with the ledger.
 pub const EDGES: &[&str] = &[
+    DEV_DNS,
+    DEV_EGRESS_DIRECT,
+    DEV_EGRESS_ROUTE_PAST_GATEWAY,
+    DEV_HOST_INPUT,
+    DEV_SQUID,
+    SQUID_UPSTREAM_PROXY,
+    SQUID_INTERNET,
     DEV_RELAY_SSH,
     RELAY_SSH_BASTION,
     RELAY_SSH_UPSTREAM,

@@ -8,7 +8,8 @@
 //! - #217: no secret can be read through an edge that starts in dev
 //! - #205: two implementations of TLS towards the same peer need an interop reference
 //! - every edge names files that exist and at least one test; the ids in the code
-//!   (src/paths.py, relay/src/paths.rs) are exactly the ids in the ledger
+//!   (relay/src/paths.rs; src/paths.py too, until the Python left in #571) are exactly the ids
+//!   in the ledger
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -48,17 +49,12 @@ static PLAIN_AUDIT: LazyLock<Regex> =
 static VERIFY_BLOCK: LazyLock<Regex> = LazyLock::new(|| re(r"edges: &\[([^\]]*)\]"));
 static PATHS_REF: LazyLock<Regex> = LazyLock::new(|| re(r"paths::([A-Z_]+)"));
 static ID_LITERAL: LazyLock<Regex> = LazyLock::new(|| re(r#""([a-z_.]+)""#));
-static PY_CONST: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)^([A-Z_]+) = "([a-z_.]+)""#));
-static PY_EDGES: LazyLock<Regex> = LazyLock::new(|| re(r"(?m)^EDGES\b[^=\n]*="));
-static PY_NAME: LazyLock<Regex> = LazyLock::new(|| re(r"\b([A-Z][A-Z_]*)\b"));
 
 /// The source files the ledger is held to.
 #[derive(Clone, Debug, Default)]
 pub struct Code {
     /// relay/src/paths.rs
     pub rust_paths: String,
-    /// src/paths.py, while the gateway is Python
-    pub python_paths: Option<String>,
     /// relay/src/host/verify.rs
     pub verify: String,
     /// every relay/src/**/*.rs, concatenated
@@ -78,7 +74,6 @@ impl Code {
         }
         Ok(Code {
             rust_paths: read("relay/src/paths.rs")?,
-            python_paths: read("src/paths.py").ok(),
             verify: read("relay/src/host/verify.rs")?,
             relay_sources,
         })
@@ -189,55 +184,9 @@ pub fn rust_ids(code: &Code) -> BTreeSet<String> {
         .collect()
 }
 
-/// The ids in src/paths.py's `EDGES`: its constants by name, and literals. Empty once the file is
-/// gone.
-pub fn python_ids(code: &Code) -> Result<BTreeSet<String>, String> {
-    let Some(text) = &code.python_paths else {
-        return Ok(BTreeSet::new());
-    };
-    let consts: BTreeMap<&str, &str> = PY_CONST
-        .captures_iter(text)
-        .map(|m| {
-            let (_, [name, value]) = m.extract();
-            (name, value)
-        })
-        .collect();
-    let block = PY_EDGES
-        .find(text)
-        .map(|m| &text[m.end()..])
-        .and_then(|rest| rest.split_once("\n)").map(|(b, _)| b))
-        .ok_or("src/paths.py: no `EDGES = frozenset(…)`")?;
-    let block: String = block
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut out: BTreeSet<String> = ID_LITERAL
-        .captures_iter(&block)
-        .map(|m| m[1].to_string())
-        .collect();
-    for m in PY_NAME.captures_iter(&block) {
-        let name = &m[1];
-        match consts.get(name) {
-            Some(v) => {
-                out.insert(v.to_string());
-            }
-            None => {
-                return Err(format!(
-                    "src/paths.py: EDGES names {name}, which it does not define"
-                ))
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// Ids named by the code and not in the ledger, and the reverse.
 pub fn ids_disagree(l: &Value, code: &Code) -> Result<Vec<String>, String> {
-    let in_code: BTreeSet<String> = python_ids(code)?
-        .into_iter()
-        .chain(rust_ids(code))
-        .collect();
+    let in_code: BTreeSet<String> = rust_ids(code);
     let in_ledger: BTreeSet<String> = edges_by_id(l)?.into_keys().collect();
     let mut out = Vec::new();
     let only_code: Vec<_> = in_code.difference(&in_ledger).collect();

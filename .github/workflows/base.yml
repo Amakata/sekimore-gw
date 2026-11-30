@@ -49,6 +49,11 @@ jobs:
       - name: Build the gateway image (amd64)
         run: docker build -t sekimore-gw:ci .
 
+      # #571: the gateway's own packages at the versions the Dockerfile names, the CA certificates,
+      # and no Python; prints the sizes
+      - name: What the gateway image holds (amd64)
+        run: relay/tests/image/packages.sh sekimore-gw:ci
+
       - name: Build the base image against it (${{ matrix.debian }})
         run: |
           docker build -t sgw-devcontainer-base:ci \

@@ -28,7 +28,7 @@
 ## テストが強制する規則
 
 - すべての辺が必須属性を持ち、実在するノードと実在するファイルを指し、テストを最低 1 つ持つ
-- `src/paths.py` と `relay/src/paths.rs` の id は台帳の id と一致する
+- `relay/src/paths.rs` の id は台帳の id と一致する
 - 関所が張る SSH の各ホップは、関所が所有する known_hosts で検証される（#220）
 - `dev` から外部ノードへの経路は、必ず policy・proxy・relay のいずれかを通る。直接送出の辺は 1 本だけで `warned` を持つ。
   通ってはいけない辺は `blocked_by` と `verify` を持つ（#186, #190, #212）
@@ -58,6 +58,6 @@ cargo run -q --bin paths -- dot | dot -Tsvg > paths.svg  描く（Graphviz）
 ## 辺を追加する
 
 1. `docs/paths.yml` に行を足す
-2. `src/paths.py` か `relay/src/paths.rs` に id を足し、接続を開く場所でその定数を使う
+2. `relay/src/paths.rs` に id を足し、接続を開く場所でその定数を使う
 3. 覆うテストを書く。実機で確かめる必要があれば `relay/src/host/verify.rs` の `sgw verify` に項目を足す
 4. `tools/` で `cargo test --test paths_ledger` を実行する

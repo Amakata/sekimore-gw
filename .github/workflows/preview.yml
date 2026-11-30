@@ -15,13 +15,10 @@ on:
       - "docs/**"
       - "base/**"
       - "relay/templates/**"
-      - "tests/**"
       - "relay/tests/**"
       - ".github/workflows/base.yml"
       - ".github/workflows/base-tests.yml"
       - ".github/workflows/relay.yml"
-      - ".github/workflows/lint.yml"
-      - ".github/workflows/test.yml"
       - ".github/workflows/docker-publish.yml"
       - ".github/dependabot.yml"
   push:
@@ -31,13 +28,10 @@ on:
       - "docs/**"
       - "base/**"
       - "relay/templates/**"
-      - "tests/**"
       - "relay/tests/**"
       - ".github/workflows/base.yml"
       - ".github/workflows/base-tests.yml"
       - ".github/workflows/relay.yml"
-      - ".github/workflows/lint.yml"
-      - ".github/workflows/test.yml"
       - ".github/workflows/docker-publish.yml"
       - ".github/dependabot.yml"
 
@@ -114,13 +108,17 @@ jobs:
         run: |
           set -u
           IMAGE="${REGISTRY}/${IMAGE_LC}:${PREVIEW_TAG}"
-          test -f tests/fixtures/config_with_relay.yml || { echo "fixtures missing (no checkout?)"; exit 1; }
+          test -f relay/tests/fixtures/config_with_relay.yml || { echo "fixtures missing (no checkout?)"; exit 1; }
           docker run --rm "$IMAGE" sekimore-relay --version
           docker run --rm "$IMAGE" sh -c 'ldd /usr/local/bin/sekimore-relay 2>&1 | grep -qi "not a dynamic\|statically"'
-          rc=0; docker run --rm -v "$PWD/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm -v "$PWD/relay/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
           test "$rc" -eq 1
-          rc=0; docker run --rm -v "$PWD/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm -v "$PWD/relay/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
           test "$rc" -eq 0
+
+      # #571: the packages at the versions the Dockerfile names, the CA certificates, no Python
+      - name: What the image holds
+        run: relay/tests/image/packages.sh "${REGISTRY}/${IMAGE_LC}:${PREVIEW_TAG}"
 
       - name: How to run it
         run: |

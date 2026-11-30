@@ -251,8 +251,16 @@ const PATHS_RS: &str = r#"//! ids
 pub const DEV_RELAY_SSH: &str = "dev.relay.ssh";
 pub const RELAY_SSH_BASTION: &str = "relay.ssh.bastion";
 pub const RELAY_SSH_UPSTREAM: &str = "relay.ssh.upstream";
+pub const DEV_SQUID: &str = "dev.squid";
+pub const DEV_EGRESS_DIRECT: &str = "dev.egress.direct";
+pub const SQUID_UPSTREAM_PROXY: &str = "squid.upstream_proxy";
+pub const DEV_HOST_INPUT: &str = "dev.host_input";
 
 pub const EDGES: &[&str] = &[
+    DEV_SQUID,
+    DEV_EGRESS_DIRECT,
+    SQUID_UPSTREAM_PROXY,
+    DEV_HOST_INPUT,
     DEV_RELAY_SSH,
     RELAY_SSH_BASTION,
     RELAY_SSH_UPSTREAM,
@@ -265,21 +273,6 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     (DEV_RELAY_SSH, "ssh_auth_denied"),
     (RELAY_SSH_BASTION, "ssh_bastion"),
 ];
-"#;
-
-const PATHS_PY: &str = r#""""ids"""
-DEV_SQUID = "dev.squid"
-DEV_EGRESS_DIRECT = "dev.egress.direct"
-
-EDGES: frozenset[str] = frozenset(
-    {
-        DEV_SQUID,
-        DEV_EGRESS_DIRECT,
-        # Squid's side (a comment naming NOT_A_CONSTANT is ignored)
-        "squid.upstream_proxy",
-        "dev.host_input",
-    }
-)
 "#;
 
 const VERIFY_RS: &str = r#"
@@ -296,7 +289,6 @@ fn ledger_of(text: &str) -> Value {
 fn code() -> Code {
     Code {
         rust_paths: PATHS_RS.into(),
-        python_paths: Some(PATHS_PY.into()),
         verify: VERIFY_RS.into(),
         relay_sources: "audit.log_edge(paths::DEV_RELAY_SSH, \"ssh_auth_ok\");\naudit.log(\"serve_started\");\n".into(),
     }
@@ -370,16 +362,6 @@ fn it_catches_a_constant_missing_from_the_ledger() {
     assert!(found[0].contains("not in the ledger") && found[0].contains("relay.new"));
     // ... and from the EDGES table
     assert_eq!(rust_table_disagrees(&c).len(), 1);
-    // a Python constant counts as well, while src/paths.py exists
-    let mut c = code();
-    c.python_paths = Some(PATHS_PY.replace("\"dev.host_input\",", ""));
-    assert_eq!(ids_disagree(&ledger_of(LEDGER), &c).unwrap().len(), 1);
-    let mut c = code();
-    c.python_paths = Some(PATHS_PY.replace(
-        "        DEV_SQUID,\n",
-        "        DEV_SQUID,\n        UNDEFINED,\n",
-    ));
-    assert!(ids_disagree(&ledger_of(LEDGER), &c).is_err());
 }
 
 #[test]

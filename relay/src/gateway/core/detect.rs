@@ -538,3 +538,62 @@ pub fn relay_listening(runner: &mut dyn Runner, port: i128, journal: &Journal) -
     }
     listening
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::gateway::runner::testing::{printed, Recording};
+
+    /// The upstream proxy is checked against each subnet as a range (a /20 read to its last
+    /// address, not by its leading octets), and loopback is not one of our subnets. A literal
+    /// address is never looked up.
+    /// (was test_orchestrator.py: describe_an_upstream_proxy_inside_our_own_subnet::the_boundaries_of_the_range_are_read_correctly,
+    /// describe_an_upstream_proxy_inside_our_own_subnet::loopback_is_ignored)
+    #[test]
+    fn the_range_is_read_to_its_boundaries_and_loopback_is_ignored() {
+        let runner = Recording::new(|_| {
+            Ok(printed(
+                "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever\n\
+                 2: eth0    inet 192.168.0.3/20 brd 192.168.15.255 scope global eth0\\       valid_lft forever preferred_lft forever\n",
+            ))
+        });
+        let looked_up = Cell::new(false);
+        let gethostbyname = |_: &str| {
+            looked_up.set(true);
+            None
+        };
+        let journal = Journal::recording();
+        let check = |upstream: &str| {
+            upstream_proxy_shadowed(
+                Some(upstream),
+                &mut runner.clone(),
+                &gethostbyname,
+                &journal,
+            )
+        };
+        let msg = check("192.168.15.254:3129").expect("inside the /20");
+        for w in [
+            "192.168.0.0/20",
+            "eth0 subnet",
+            "allow_ips",
+            "network.allowed_ports",
+        ] {
+            assert!(msg.contains(w), "{w:?} not in {msg:?}");
+        }
+        assert_eq!(check("192.168.16.1:3129"), None);
+        assert_eq!(check("127.0.0.1:3129"), None);
+        assert!(!looked_up.get());
+        assert_eq!(
+            runner.lines(),
+            [
+                "ip -o -4 addr show",
+                "ip -o -4 addr show",
+                "ip -o -4 addr show"
+            ]
+        );
+    }
+}

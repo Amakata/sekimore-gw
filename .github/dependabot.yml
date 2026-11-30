@@ -83,32 +83,9 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
-  # ---- Python (pyproject.toml, uv.lock) ----
-  # `uv` is its own ecosystem; `pip` covers pip / pip-compile / pipenv / Poetry and does not read
-  # uv.lock. Runtime and dev tooling are separated so that a ruff bump failing `ci:py-lint` is not
-  # in the same pull request as a pydantic bump failing the tests.
-  - package-ecosystem: "uv"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "04:00"
-      timezone: "Asia/Tokyo"
-    commit-message:
-      prefix: "chore"
-    groups:
-      python:
-        dependency-type: "production"
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-      python-dev:
-        dependency-type: "development"
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-
   # ---- Docker (the `FROM` digests in Dockerfile, Dockerfile.agent, base/ and the sidecar template) ----
   # No `update-types` filter: a base image bump is usually the digest moving under an unchanged
-  # tag (`python:3.13-slim@sha256:…`), which has no semver shape to filter on. Both files are at
+  # tag (`debian:trixie-slim@sha256:…`), which has no semver shape to filter on. Both files are at
   # the repository root and the fetcher matches any name containing `dockerfile`, so one entry
   # covers Dockerfile.agent too.
   - package-ecosystem: "docker"
@@ -128,15 +105,14 @@ updates:
         patterns: ["*"]
 
   # ---- Docker Compose ----
-  # tests/docker-compose.test.yml pins python:3.11-slim by digest, and the `docker` ecosystem does
-  # not read compose files. `/` is listed as well: docker-compose.yml builds both its services and
-  # so has nothing to bump today, but an `image:` added to it later is covered from the start
-  # rather than whenever someone remembers the file exists — the same reason
-  # tools/tests/supply_chain_pins.rs already lists it.
+  # The `docker` ecosystem does not read compose files. docker-compose.yml builds both its services
+  # and so has nothing to bump today (the compose file of the Python tests, which pinned an image,
+  # went with them in #571), but an `image:` added to it later is covered from the start rather
+  # than whenever someone remembers the file exists — the same reason
+  # tools/tests/supply_chain_pins.rs lists it.
   - package-ecosystem: "docker-compose"
     directories:
       - "/"
-      - "/tests"
     schedule:
       interval: "weekly"
       day: "monday"

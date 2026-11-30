@@ -6,11 +6,14 @@ Thank you for your interest in contributing to sekimore-gw. This document descri
 
 ### Prerequisites
 
-- Python 3.11 or later
-- [uv](https://github.com/astral-sh/uv) package manager
-- Docker 20.10 or later
+- The Rust toolchain named in `relay/rust-toolchain.toml` (`mise install` sets it up, with Go)
+- Go, for the sidecar template (`examples/sidecar-template/`); the version is in `mise.toml`
+- Git, and OpenSSH's client (the relay's end-to-end tests run real `git` and `ssh`)
+- Docker 20.10 or later, for the image and the tests that run on it
 - Docker Compose 2.0 or later
-- Git
+
+No Python toolchain: the repository has no Python since 0.3.0-alpha.8 (#571).
+`tools/tests/no_python.rs` keeps it that way.
 
 ### Initial setup
 
@@ -21,20 +24,15 @@ git clone https://github.com/YOUR_USERNAME/sekimore-gw.git
 cd sekimore-gw
 ```
 
-2. Install the dependencies:
+2. Verify the setup:
 
 ```bash
-uv sync
+mise install
+mise run ci
 ```
 
-3. Verify the setup:
-
-```bash
-uv run pytest -m "not e2e"
-uv run ruff check src/
-```
-
-`mise run ci` runs the Rust and Python lints and tests in parallel.
+`mise run ci` runs the same checks as CI (`relay.yml`, `tools.yml`) in parallel: the relay's fmt,
+clippy and tests, the sidecar template's Go checks, and the repository's checks in `tools/`.
 
 ## Development workflow
 
@@ -57,18 +55,13 @@ git checkout -b fix/your-bug-fix
 Before you commit, make sure that all checks pass:
 
 ```bash
-# Run tests
-uv run pytest tests/unit/ -v
+mise run ci        # everything below, in parallel
+mise run fmt       # apply rustfmt to relay/ and tools/
 
-# Run linter
-uv run ruff check src/
-uv run ruff format src/
-
-# Type check
-uv run mypy src/
-
-# Check coverage
-uv run pytest --cov=src --cov-report=html -m "not e2e"
+cd relay
+cargo fmt --check
+cargo clippy --all-targets --features test-hooks,host -- -D warnings
+SEKIMORE_E2E_REQUIRED=1 cargo test --features test-hooks,host --locked
 ```
 
 ### 4. Commit changes
@@ -102,113 +95,57 @@ Then create a pull request on GitHub.
 
 ## Code standards
 
-### Python style
+### Rust style
 
-- Follow [PEP 8](https://peps.python.org/pep-0008/).
-- Use type hints in function signatures.
-- Keep lines at 100 characters or fewer. This limit is configured in pyproject.toml.
-- Use `ruff` for linting and formatting.
+- `cargo fmt`, and `cargo clippy -- -D warnings` with the features CI uses.
+- Keep lines at 100 characters or fewer (rustfmt's default).
+- `relay/src/gateway/` and `relay/src/webui/` deny `unwrap`, `expect`, indexing and `panic!` in
+  production code: the binary is built with `panic = "abort"`, and a panic there stops the gateway.
 
 ### Code organization
 
-The following tree shows the main modules. It is not a complete listing of `src/`.
-
 ```
-src/
-├── __init__.py
-├── config.py           # Configuration management
-├── dns_server.py       # DNS server implementation
-├── firewall.py         # Firewall management
-├── orchestrator.py     # Main orchestrator
-└── logger.py           # Logging utilities
+relay/src/
+├── gateway/            # the gateway's core: DNS, the firewall, Squid's management, the
+│                       # orchestrator (core/), maint, the log followers (`sekimore-relay gateway`)
+├── settings/           # reading config.yml as the gateway reads it
+├── webui/              # the Web UI, served by `sekimore-relay serve`
+├── ssh/ git/ github/ api/ forge/ passthrough.rs   # the git and GitHub API relay (`serve`)
+├── store/              # the secret store
+├── host/               # `sgw`, the operator's binary (feature `host`)
+└── agent_setup/        # agent-setup and `sgw-agent`
+entrypoint.sh, scripts/start-gateway.sh, scripts/start-relay.sh   # what the image starts
 ```
-
-The Web UI is `relay/src/webui/`, served by `sekimore-relay serve` (0.3.0-alpha.4).
 
 ### Testing
 
-- Use `pytest` with `pytest-describe` for BDD-style tests.
-- Aim for more than 80% code coverage.
-- Write unit tests for new functions and classes.
-- Add integration tests for complex workflows.
-
-Example test structure:
-
-```python
-def describe_my_feature():
-    """Tests for my new feature."""
-
-    def it_does_something():
-        """Test that it does something."""
-        result = my_function()
-        assert result is True
-```
+- Unit tests sit next to the code (`#[cfg(test)] mod tests`); integration tests are
+  `relay/tests/*.rs`.
+- A test that needs something the machine may not have (Docker, root, a toolchain) is skipped
+  without it, and fails instead under `SEKIMORE_E2E_REQUIRED` (CI and `mise run ci` set it).
+- A change to what the gateway does is checked against the equivalence harness's records (below);
+  a case it cannot express needs a Rust test.
 
 ### Documentation
 
-- Add docstrings to all public functions and classes.
-- Use Google-style docstrings.
+- Add doc comments to public items, and say why where the code cannot.
 - Update README.md for user-facing changes.
 - Update the Japanese translation (`*.ja.md`) next to each document that you change. See [docs/localization.md](docs/localization.md#documentation).
-- Update the inline comments that explain complex logic.
-
-Example docstring:
-
-```python
-def my_function(arg1: str, arg2: int) -> bool:
-    """Short description.
-
-    Longer description if needed.
-
-    Args:
-        arg1: Description of arg1
-        arg2: Description of arg2
-
-    Returns:
-        Description of return value
-
-    Raises:
-        ValueError: When arg2 is negative
-    """
-```
 
 ## Testing guidelines
 
 ### Running the tests
 
 ```bash
-# Unit tests
-uv run pytest tests/unit/ -v
-
-# Integration tests (includes timeout tests for infinite loop detection)
-uv run pytest tests/integration/ -v
-
-# All tests except E2E (for CI and the dev container)
-uv run pytest -m "not e2e" -v
-
-# E2E tests (require docker compose; run on the host machine only)
-uv run pytest tests/e2e/ -v
-
-# With coverage
-uv run pytest --cov=src --cov-report=html -m "not e2e"
+cd relay
+cargo test --features test-hooks,host                 # unit and integration tests
+cargo test --test equivalence                         # the equivalence harness (below)
+cargo test --test gateway_start                       # entrypoint.sh and start-gateway.sh
+cd ../tools && cargo test                             # the repository's checks (below)
 ```
 
-### Unit tests
-
-Place unit tests in `tests/unit/`:
-
-```bash
-tests/unit/
-├── test_config.py
-├── test_dns_server.py
-└── test_firewall.py
-```
-
-Run the unit tests:
-
-```bash
-uv run pytest tests/unit/ -v
-```
+The tests that need real netfilter tools, a real Squid or a whole gateway run separately; see
+"Tests on real tools and on the image" below.
 
 ### The host tool `sgw` (`relay/src/host/`)
 
@@ -227,29 +164,58 @@ CI runs clippy and the tests with `--features test-hooks,host`. Its help and mes
 
 ### The equivalence harness (`relay/tests/equivalence/`)
 
-0.3.0 moves the gateway from Python to Rust without changing what it does (#496). The harness
-asks both implementations the same questions and compares the answers: how every config in
-`relay/tests/fixtures/corpus/` is read (#498), what the Web UI answers (#493), and what the log
-followers record, what `maint` answers and how the orchestrator reads the reload window's state
-file that `maint` writes (#505; the cases are `relay/tests/fixtures/gateway/`), and what commands
-the firewall issues (#511) and what the DNS server answers (#523).
+0.3.0 moved the gateway from Python to Rust without changing what it does (#496). The harness
+holds the Rust gateway to the Python gateway's recorded answers: how every config in
+`relay/tests/fixtures/corpus/` is read (#498), what the Web UI answers (#493), what the log
+followers record, what `maint` answers and how the orchestrator read the reload window's state
+file (#505; the cases are `relay/tests/fixtures/gateway/`), what commands the firewall issues
+(#511), what the DNS server answers (#523), how Squid is managed (#531) and how the orchestrator
+drives its parts (#547).
 
 ```bash
 cd relay
-cargo test --test equivalence                              # the recorded answers, and live Python when uv is on PATH
-SEKIMORE_E2E_REQUIRED=1 cargo test --test equivalence      # live Python required, as in CI
-SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_config   # re-record relay/tests/fixtures/oracle/config.json
+cargo test --test equivalence      # every comparison, against the records
 ```
 
-Re-record after changing the corpus or the Python side, and read the diff of the record: it is
-Python's behaviour. A case that is known to differ carries a `# ledger: …` line in its header and
-is listed in the 0.3.0 plan's difference ledger.
+The records are `relay/tests/fixtures/oracle/<kind>.json`. A case that is known to differ carries
+a `# ledger: …` line in its header and is listed in the 0.3.0 plan's difference ledger; it fails
+if it stops differing.
 
-**The Web UI's record is fixed.** The Python UI was removed in the change that brought the Rust
-one (0.3.0-alpha.4), so `relay/tests/fixtures/oracle/webui.json` is the only oracle of the `webui`
-comparison and nothing re-records it from the current tree. It was recorded at commit `37335fc`,
-the last with `src/web_ui/` in it. To record it again — after adding a case to
-`relay/tests/fixtures/webui/cases.json`, say — record from that commit and bring the record back:
+**The records are frozen.** The Python is gone from the repository (0.3.0-alpha.8, #571), and with
+it the live oracle (`relay/tests/equivalence/oracle.py`, run with `uv`) that wrote them. Nothing
+in this tree can write a record: `SEKIMORE_ORACLE_RECORD` fails the test that sees it. Each record
+was last written at a commit that still had the Python it records, and is regenerated, if a case
+is ever added, from that commit — the cases are copied there, recorded there, and the record is
+brought back. A case that commit's harness cannot express needs a Rust test instead.
+
+| records | made at | the Python removed in |
+|---|---|---|
+| `config`, `dns`, `firewall`, `squid`, `orchestrator`, `reload_state` | `4f02105` | 0.3.0-alpha.8 |
+| `followers`, `maint` | `2f22f15` | 0.3.0-alpha.5 |
+| `webui` | `37335fc` | 0.3.0-alpha.4 |
+
+The core's records (`4f02105`, the tip of `next` before #571):
+
+```bash
+git worktree add ../core-oracle 4f02105
+cp relay/tests/fixtures/*.yml ../core-oracle/relay/tests/fixtures/
+cp -r relay/tests/fixtures/{corpus,dns,firewall,squid,orchestrator,gateway} ../core-oracle/relay/tests/fixtures/
+(cd ../core-oracle && uv sync --frozen && cd relay && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_config_is_read_as_python_reads_it && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_dns_server_answers_as_python_does && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_firewall_issues_the_commands_python_issues && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence squid_is_managed_as_python_manages_it && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_orchestrator_drives_its_parts_as_python_does && \
+  SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_orchestrator_reads_the_window_maint_writes)
+cp ../core-oracle/relay/tests/fixtures/oracle/{config,dns,firewall,squid,orchestrator,reload_state}.json relay/tests/fixtures/oracle/
+git worktree remove ../core-oracle
+```
+
+Record only the kinds whose cases changed, and read the diff of each record before keeping it: a
+record that moves for a case nobody touched means that commit's tree is not the one the record
+was made from.
+
+The Web UI's record (`37335fc`, the last commit with `src/web_ui/`):
 
 ```bash
 git worktree add ../webui-oracle 37335fc
@@ -260,11 +226,8 @@ cp ../webui-oracle/relay/tests/fixtures/oracle/webui.json relay/tests/fixtures/o
 git worktree remove ../webui-oracle
 ```
 
-A case whose files or requests that commit's harness cannot express needs a Rust test instead.
-
-**The followers' and `maint`'s records are fixed** the same way: the Python log followers and
-`src/maint.py` were removed in 0.3.0-alpha.5 (`python -m src.maint` now runs `sekimore-relay
-maint`). They were recorded at commit `2f22f15`, the last with them in it:
+The followers' and `maint`'s records (`2f22f15`, the last commit with the Python log followers and
+`src/maint.py`):
 
 ```bash
 git worktree add ../periphery-oracle 2f22f15
@@ -276,32 +239,15 @@ cp ../periphery-oracle/relay/tests/fixtures/oracle/{followers,maint}.json relay/
 git worktree remove ../periphery-oracle
 ```
 
-`reload_state` is still compared with live Python, and re-recorded from the current tree
-(`… the_orchestrator_reads_the_window_maint_writes`), until the orchestrator moves.
-
-The firewall, the static addresses and the host-side rules (#511) are compared by running both
-implementations against the same recording fake of `iptables-legacy`, `ipset`, `nsenter`,
-`docker` and `ip` (`relay/tests/fixtures/firewall/fake-netfilter`, linked first on `PATH`): the
-cases are `relay/tests/fixtures/firewall/cases.json`, each a config and a script of calls, and
-the record is re-made from the current tree while the Python firewall is there
-(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_firewall_issues_the_commands_python_issues`).
-
-The DNS server (#523) is compared by sending both servers the same queries: the cases are
-`relay/tests/fixtures/dns/cases.json`, each a config, the gateway's name and address, a table of
-upstream answers (Python's `socket.getaddrinfo` and the Rust server's resolver both answer from
-it) and a script of queries, clock steps, cache refreshes and reloads; a `transport` case starts
-both servers on 127.0.0.1 and talks to them over UDP and TCP. The record is re-made from the
-current tree while the Python server is there
-(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_dns_server_answers_as_python_does`).
-
-The orchestrator (#547) is compared through the calls it makes to its parts: the cases are
-`relay/tests/fixtures/orchestrator/cases.json`, each a config, its environment, the system's
-answers (`hostname`, `docker inspect`, `ip`, `ss`), the seeding's lookups, the parts' scripted
-answers and a script of steps (build, run, the seeding, saves and the config watcher, reloads,
-the reload window, the relay check, stop). The firewall, the static sets, Squid and the host-side
-rules are recording fakes on both sides, and DNS's lists and question are the real server's. The
-record is re-made from the current tree while the Python orchestrator is there
-(`SEKIMORE_ORACLE_RECORD=1 cargo test --test equivalence the_orchestrator_drives_its_parts_as_python_does`).
+How the cases are built: the firewall's run both implementations against the same recording fake
+of `iptables-legacy`, `ipset`, `nsenter`, `docker` and `ip` (`relay/tests/fixtures/firewall/fake-netfilter`,
+linked first on `PATH`), each case a config and a script of calls. The DNS server's are a config,
+the gateway's name and address, a table of upstream answers and a script of queries, clock steps,
+cache refreshes and reloads; a `transport` case talks to the server over UDP and TCP on
+127.0.0.1. The orchestrator's are a config, its environment, the system's answers (`hostname`,
+`docker inspect`, `ip`, `ss`), the seeding's lookups, the parts' scripted answers and a script of
+steps; the firewall, the static sets, Squid and the host-side rules are recording fakes, and DNS's
+lists and question are the real server's.
 
 ### The base image (`base/`)
 
@@ -319,8 +265,9 @@ That `UPGRADING.md` has been reviewed up to the gateway `base/Dockerfile` takes 
 
 The project template `sgw init` writes is `relay/templates/devcontainer/`, embedded in the
 `sgw` binary; `relay/src/host/templates.rs` holds the two to each other, and
-`docs/template.md` describes it. `tests/unit/test_base_versions.py`
-holds every version written under `base/` to `pyproject.toml`'s.
+`docs/template.md` describes it. `tools/tests/base_versions.rs`
+holds every version written under `base/`, the template, UPGRADING and the CHANGELOG to
+`relay/Cargo.toml`'s, the one source of the version.
 
 ### The sidecar template (`examples/sidecar-template/`)
 
@@ -351,6 +298,8 @@ cargo test --test changelog_style       # CHANGELOG.md / CHANGELOG.ja.md keep th
 cargo test --test paths_ledger          # docs/paths.yml against the code (docs/paths.md)
 cargo test --test supply_chain_pins     # actions, images, apt packages, the Debian snapshot's age, Dependabot
 cargo test --test upgrading             # UPGRADING's reviewed-up-to marker
+cargo test --test base_versions         # one version number, relay/Cargo.toml's, everywhere it is written
+cargo test --test no_python             # no .py file, Python manifest, Python in CI or in an image
 cargo test --test agent_setup_sh        # agent-setup.sh, with fake curl / ssh-keyscan
 cargo run --bin paths -- edges          # ask the path ledger (docs/paths.md)
 ```
@@ -362,36 +311,22 @@ cargo run --bin paths -- edges          # ask the path ledger (docs/paths.md)
 `lang-plan` and `paths` replaced `lang/plan.py` and `scripts/paths.py` and print the same bytes:
 `tests/plan_golden.rs` and `tests/paths_golden.rs` replay runs recorded from the Python versions.
 
-### Integration tests
+### Tests on real tools and on the image
 
-Place integration tests in `tests/integration/`:
+What a fake cannot show — that `iptables -D` deletes only an exact match, what a real Squid
+decides, how a whole gateway starts — is tested on the real thing. None of these needs Python.
 
-```bash
-tests/integration/
-└── test_orchestrator.py
-```
+| test | what | needs | where it runs |
+|---|---|---|---|
+| `relay/tests/firewall_real_tools.rs` | the firewall against real `iptables-legacy` and `ipset`: a removal leaves no rule and no set, a withdrawal takes a dropped wildcard's names, a block rule on a missing set fails | root with CAP_NET_ADMIN; set `SEKIMORE_REAL_NETFILTER=1` (skipped otherwise) | by hand, in a throwaway container (its header shows how) |
+| `relay/tests/gateway_start.rs` | `entrypoint.sh` and `scripts/start-gateway.sh` with stand-ins: the core starts, `SEKIMORE_CORE=python` is refused, restarts, the default deny after an exit, SIGTERM | bash | `cargo test`, in CI |
+| `relay/tests/image/packages.sh IMAGE` | the image's packages at the versions the Dockerfile names, the CA bundle, no Python | Docker | CI: `preview.yml` (arm64), `base.yml` and `docker-publish.yml` (amd64) |
+| `relay/tests/image/template-squid.sh` | a gateway started as the project template starts it (the Squid template from the directory mount) runs the generated `squid.conf`; Squid's destination rules decide as written (#178, #557) | Docker, privileged containers | by hand, on a built image |
+| `relay/tests/image/s-properties.sh` | the properties the gateway keeps (the 0.3.0 plan's S1–S9), observed on the image | Docker, privileged containers | by hand, on a built image |
 
-### Functional tests
-
-Place functional tests in `tests/functional/`:
-
-```bash
-tests/functional/
-└── test_end_to_end.py
-```
-
-### E2E tests
-
-The E2E tests (`tests/e2e/`) verify actual port binding and Docker integration. They cover the
-following:
-
-- The DNS server binding to port 53
-- Subnet auto-detection through the Docker API
-- Actual DNS query responses
-
-The E2E tests must run on a host machine with `docker compose`, not in CI or in a dev container.
-Stop any existing containers first, and then run `uv run pytest tests/e2e/ -v`. The E2E tests
-carry the `e2e` marker, so `-m "not e2e"` deselects them.
+The scripts use `IMAGE` (default `sekimore-gw:local`), start everything under their own names and
+subnets, never use `pid: host` (`network.host_enforcement: false`), and remove what they started.
+Their clients and test servers are a pinned `busybox` image.
 
 ## Docker development
 
@@ -442,9 +377,9 @@ docker compose down
 
 ### Before you submit
 
-- [ ] All tests pass.
-- [ ] The code is formatted with `ruff format`.
-- [ ] `ruff check` reports no errors.
+- [ ] All tests pass (`mise run ci`).
+- [ ] The code is formatted with `cargo fmt`.
+- [ ] `cargo clippy` reports no warnings.
 - [ ] The documentation is updated.
 - [ ] The commit messages follow the Conventional Commits format.
 - [ ] The branch is up to date with `main`.
@@ -469,7 +404,7 @@ Add support for IPv6 address filtering
 Users requested IPv6 support for allow/block lists
 
 ## How
-- Extended IPManager to handle IPv6 CIDR notation
+- Extended the static address sets to handle IPv6 CIDR notation
 - Added ipset family detection
 - Updated configuration validation
 
@@ -491,11 +426,7 @@ Fixes #123
 
 ## Release process
 
-1. Update the version in `pyproject.toml` and in `relay/Cargo.toml`.
-2. Update the changelog: `CHANGELOG.md` and `CHANGELOG.ja.md`.
-3. Create the git tag: `git tag v0.0.2`.
-4. Push the tag: `git push origin v0.0.2`.
-5. GitHub Actions builds and publishes the Docker image.
+[RELEASING.md](RELEASING.md). The version's one source is `relay/Cargo.toml`.
 
 ## Getting help
 

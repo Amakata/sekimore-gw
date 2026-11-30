@@ -298,7 +298,9 @@ async fn a_relayed_name_gets_the_gateway_and_never_its_real_address_into_the_ips
     assert_eq!(ask(s, "github.com", 28, DEV).await, (0, vec![]));
     assert!(f.upstream.lookups().is_empty());
     // the gateway itself (its address or loopback): the real address, and still no admission
-    for from in [GW, "127.0.0.1", "127.9.9.9"] {
+    // (was test_dns_server.py: describe_domain_handler_resolution::it_answers_self_and_loopback_queries_with_the_real_address_but_no_ipset_entry,
+    // whose clients include "::1")
+    for from in [GW, "127.0.0.1", "127.9.9.9", "::1"] {
         assert_eq!(
             ask(s, "github.com", 1, from).await,
             (0, vec!["A 140.82.112.3 300".into()])
@@ -362,6 +364,35 @@ async fn a_relayed_name_is_redirected_even_if_not_allowed() {
     // MX: not allowed, so NXDOMAIN (as a self query would get)
     assert_eq!(ask(&f.server, "github.com", 15, DEV).await, (3, vec![]));
     assert_eq!(ask(&f.server, "github.com", 1, GW).await, (3, vec![]));
+}
+
+/// A handler matches its exact name only: a subdomain under an allowed wildcard is resolved and
+/// admitted as any allowed name, not redirected to the gateway.
+/// (was test_dns_server.py: describe_domain_handler_resolution::it_matches_exact_fqdn_only)
+#[tokio::test]
+async fn a_handler_matches_the_exact_name_only() {
+    let f = fixture(
+        "allow_domains: [.github.com]\ndomain_handlers:\n  github.com: {handler: github}\n",
+        Table::with(&[("www.github.com A", &["140.82.112.5"])]),
+        false,
+    );
+    assert_eq!(
+        ask(&f.server, "www.github.com", 1, DEV).await,
+        (0, vec!["A 140.82.112.5 300".into()])
+    );
+    assert_eq!(
+        f.firewall.calls(),
+        [(
+            "www.github.com".to_string(),
+            vec!["140.82.112.5".to_string()]
+        )]
+    );
+    // the name itself is still redirected
+    assert_eq!(
+        ask(&f.server, "github.com", 1, DEV).await,
+        (0, vec![format!("A {GW} 60")])
+    );
+    assert_eq!(admitted(&f).len(), 1);
 }
 
 // it_falls_back_when_gateway_ip_unknown, it_does_not_admit_a_relayed_name_when_the_gateway_ip_is_unknown
@@ -1007,5 +1038,46 @@ async fn a_failing_firewall_fails_the_query_and_not_the_refresh() {
             "Failed to refresh cache entry for example.com: the firewall's owner thread is gone",
             "Failed to refresh cache entry for www.example.org: the firewall's owner thread is gone"
         ]
+    );
+}
+
+/// A lookup that fails during the refresh skips that entry (no firewall call, no "IP changed"
+/// line) and the walk goes on to the next, whose new address is admitted.
+/// (was test_dns_server.py: describe_cache_refresh_worker::it_handles_refresh_errors_gracefully)
+#[tokio::test]
+async fn a_failing_lookup_skips_its_entry_and_not_the_refresh() {
+    let clock = Arc::new(Script(Mutex::new(VecDeque::new()), Mutex::new(0.0)));
+    let firewall = Arc::new(RecordingFirewall::default());
+    let up = basic_upstream();
+    let (s, _dir) = fixture_with(BASIC, up.clone(), firewall.clone(), clock.clone(), true);
+    for name in ["example.com", "www.example.org"] {
+        ask(&s, name, 1, DEV).await;
+    }
+    lock(&up.answers).remove("example.com A");
+    up.set("www.example.org A", &["198.51.100.99"]);
+    let before = firewall.calls().len();
+    s.take_events();
+    // the stats and the walk at 250, the lookups at 300 (expired: resolved again)
+    lock(&clock.0).extend([250.0, 250.0, 300.0]);
+    s.refresh_once().await;
+    assert_eq!(
+        firewall.calls().split_off(before),
+        [(
+            "www.example.org".to_string(),
+            vec!["198.51.100.99".to_string()]
+        )]
+    );
+    let changed: Vec<Event> = s
+        .take_events()
+        .into_iter()
+        .filter(|e| e.message == "DNS cache entry IP changed")
+        .collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0]
+        .fields
+        .contains(&("domain".to_string(), "www.example.org".to_string())));
+    assert_eq!(
+        up.lookups()[2..],
+        ["example.com A".to_string(), "www.example.org A".to_string()]
     );
 }

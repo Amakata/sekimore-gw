@@ -1,12 +1,11 @@
 # Development tasks. Before pushing, run `mise run ci` to do the same checks as CI
-# (relay.yml / tools.yml / test.yml / lint.yml) all together.
-# ci runs the independent checks in parallel (mise's depends are executed concurrently). Only pytest (~35s)
-# and cargo test (~10s) are slow, so they get their own lanes and the whole run takes as long as the
-# slowest task (~35s).
+# (relay.yml / tools.yml) all together.
+# ci runs the independent checks in parallel (mise's depends are executed concurrently); cargo test
+# is the slow one, so the whole run takes about as long as it does.
 #
 #   mise run ci        # every check in parallel. Always run before pushing
-#   mise run fmt       # rustfmt + ruff format, "applying" the changes (rewrites files, not --check)
-#   Individually: mise run ci:rust-lint / ci:rust-test / ci:go / ci:tools / ci:py-lint / ci:py-test / audit
+#   mise run fmt       # rustfmt, "applying" the changes (rewrites files, not --check)
+#   Individually: mise run ci:rust-lint / ci:rust-test / ci:go / ci:tools / audit
 
 [tools]
 rust = "1.89.0"
@@ -53,46 +52,17 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 """
 
-# ---- Python (lint.yml + test.yml) ----
-[tasks."ci:py-lint"]
-description = "ruff check / ruff format --check / mypy (fast)"
-run = """
-set -e
-uv run ruff check src/ tests/
-uv run ruff format --check src/ tests/
-uv run mypy src/
-"""
-
-[tasks."ci:py-audit"]
-description = "Python の依存に既知の脆弱性がないか (cargo audit の Python 側)"
-# cargo audit は relay/Cargo.lock しか見ない。gateway の大半は Python なので、
-# PR ごとに走る検査が小さい半分しか覆っていなかった (#75)。
-# --disable-pip needs hashes, so the export keeps them; --no-emit-project leaves out `-e .`, which
-# has none. Written to a file rather than <(…): mise runs this under sh, not bash.
-run = """
-set -e
-req="$(mktemp)"
-trap 'rm -f "$req"' EXIT
-uv export --no-dev --no-emit-project --quiet -o "$req"
-uv run --with pip-audit pip-audit --strict --disable-pip -r "$req"
-"""
-
-[tasks."ci:py-test"]
-description = "pytest (~35s, the slowest task)"
-run = 'uv run pytest -m "not e2e"'
-
 # ---- Combined ----
 [tasks.ci]
-description = "all pre-push checks (runs 6 tasks in parallel)"
-depends = ["ci:rust-lint", "ci:rust-test", "ci:go", "ci:tools", "ci:py-lint", "ci:py-test"]
+description = "all pre-push checks (runs 4 tasks in parallel)"
+depends = ["ci:rust-lint", "ci:rust-test", "ci:go", "ci:tools"]
 
 [tasks.fmt]
-description = "apply formatting (rustfmt + ruff format; rewrites files)"
+description = "apply formatting (rustfmt; rewrites files)"
 run = """
 set -e
 (cd "{{config_root}}/relay" && cargo fmt)
 (cd "{{config_root}}/tools" && cargo fmt)
-uv run ruff format src/ tests/
 """
 
 [tasks.audit]

@@ -67,9 +67,9 @@ pub fn gateway(docker: &Docker, argv: &[String], tty: Tty) -> anyhow::Result<i32
 /// `maint <name> <args…>` in the gateway: the log DB and the reload window.
 ///
 /// A gateway from 0.3.0-alpha.5 on has it in its relay (`sekimore-relay maint`); an older one only
-/// as `python -m src.maint`. Which one is asked first, without side effects
-/// ([`gateway_has_rust_maint`]), so a command is never run twice. A new gateway also keeps
-/// `python -m src.maint` (it runs the relay's), for the `sgw` people already have.
+/// as `python -m src.maint`, which this `sgw` keeps using for it. Which one is asked first,
+/// without side effects ([`gateway_has_rust_maint`]), so a command is never run twice. A gateway
+/// from 0.3.0-alpha.8 on has no Python at all: its `python` only tells an older `sgw` to update.
 pub fn maint(docker: &Docker, name: &str, args: &[String], no_tty: bool) -> anyhow::Result<i32> {
     let cid = docker.find_container(GATEWAY)?;
     let argv = maint_argv(gateway_has_rust_maint(docker, &cid), name, args);

@@ -1,24 +1,20 @@
 #!/bin/bash
 set -e
 
-# Which core runs: DNS, the firewall, Squid's management, start-up and reload.
-#
-#   SEKIMORE_CORE unset, empty or "rust": the Rust core, inside `sekimore-relay gateway --core`
-#     (0.3.0-alpha.7). It is the default.
-#   SEKIMORE_CORE=python: the Python orchestrator (`python -m src.main`), as in 0.3.0-alpha.6 and
-#     before, with `sekimore-relay gateway` holding the log followers alone. The fallback for this
-#     one version; the next one removes it.
-#
-# Set it in the compose file's environment for the gateway service (the host's side), never in
-# config.yml: the dev container can write config.yml, and must not choose which core holds it.
-# Exactly one core runs: the other is not started at all. Anything else refuses to start, so a
-# typo does not quietly pick one.
+# The gateway's core (DNS, the firewall, Squid's management, start-up and reload) is Rust, inside
+# `sekimore-relay gateway --core`. The Python core that 0.3.0-alpha.7 kept as a fallback
+# (SEKIMORE_CORE=python) was removed in 0.3.0-alpha.8: the image has no Python. SEKIMORE_CORE
+# unset, empty or "rust" starts the gateway; "python" refuses to start and says why, rather than
+# quietly running the Rust core in its place; anything else refuses too, so a typo is not ignored.
 APP=${SEKIMORE_APP_DIR:-/app}
 case "${SEKIMORE_CORE:-rust}" in
-    rust) core=rust ;;
-    python) core=python ;;
+    rust) ;;
+    python)
+        echo "[entrypoint] SEKIMORE_CORE=python: the Python core was removed in sekimore-gw 0.3.0-alpha.8 and this image has no Python; remove SEKIMORE_CORE from the gateway's environment in the compose file (the Rust core is the only one). Not starting" >&2
+        exit 1
+        ;;
     *)
-        echo "[entrypoint] SEKIMORE_CORE=${SEKIMORE_CORE} is neither \"rust\" nor \"python\"; not starting" >&2
+        echo "[entrypoint] SEKIMORE_CORE=${SEKIMORE_CORE} is not \"rust\" (the only core since 0.3.0-alpha.8); remove it from the gateway's environment. Not starting" >&2
         exit 1
         ;;
 esac
@@ -54,17 +50,8 @@ fi
 # stops the gateway.
 "$APP/scripts/start-relay.sh" &
 
-if [ "$core" = rust ]; then
-    # sekimore-relay gateway --core: the log followers and the core, in one process, kept running
-    # by scripts/start-gateway.sh, which takes this shell's place (PID 1). `docker stop`'s SIGTERM
-    # reaches it, and it waits for the core's cleanup before the container ends.
-    echo "Starting the gateway (Rust core)..."
-    exec "$APP/scripts/start-gateway.sh" --core
-fi
-
-# SEKIMORE_CORE=python: sekimore-relay gateway holds the log followers alone (see
-# scripts/start-gateway.sh), and the Python orchestrator is the core.
-"$APP/scripts/start-gateway.sh" &
-
-echo "Starting applications (Python core)..."
-python -m src.main
+# sekimore-relay gateway --core: the log followers and the core, in one process, kept running by
+# scripts/start-gateway.sh, which takes this shell's place (PID 1). `docker stop`'s SIGTERM reaches
+# it, and it waits for the core's cleanup before the container ends.
+echo "Starting the gateway (Rust core)..."
+exec "$APP/scripts/start-gateway.sh" --core

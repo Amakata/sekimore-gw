@@ -51,6 +51,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.4 | [0.3.0-alpha.5](#030-alpha5-the-base-image-is-also-on-debian-13-prerelease), **only if you want Debian 13 in the dev container, or a script reads `python -m src.maint`'s `--help` or refusal text** |
 | 0.3.0-alpha.5 | [0.3.0-alpha.6](#030-alpha6-the-gateway-image-is-smaller-and-a-reload-applies-more-prerelease), **only if you ran `git`, `uv`, `pip`, `dig` or `nslookup` by hand in `sgw shell`, or relied on a reload not applying `proxy.direct_egress` or `proxy.no_proxy`** |
 | 0.3.0-alpha.6 | [0.3.0-alpha.7](#030-alpha7-the-rust-core-is-the-default-prerelease), **everyone on the prerelease: check the points listed there after the upgrade; and if you have your own Squid template, it must not contain `http_access allow allowed_destinations`** |
+| 0.3.0-alpha.7 | [0.3.0-alpha.8](#030-alpha8-the-gateway-has-no-python-prerelease), **everyone on the prerelease: update `sgw` first; remove `SEKIMORE_CORE=python` if you set it** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1184,3 +1185,32 @@ and this variable.
   address deny for an allowed destination by itself.
 - **Moving a project to this version takes both `sgw recreate` and Rebuild Container.** Rebuild
   Container alone leaves the old gateway running (Issue #521).
+
+## 0.3.0-alpha.8 The gateway has no Python (prerelease)
+
+**Update `sgw` before you move a project to this version.** Nothing to change in `config.yml`.
+
+The gateway image is built on Debian slim and holds no Python: no interpreter, no `uv`, no Python
+packages. The Python core that 0.3.0-alpha.7 kept as a fallback is gone; the Rust core is the
+only one.
+
+- **`sgw` first.** An `sgw` older than 0.3.0-alpha.5 runs Python inside the gateway: for the log
+  and reload commands (`sgw gw db-stats`, `sgw gw reload-follow` and the others run
+  `python -m src.maint`) and to wait for the gateway in `sgw recreate`. Against this gateway those
+  commands fail with a message that says to update `sgw`, and `sgw recreate` never sees the
+  gateway become ready. An `sgw` from 0.3.0-alpha.5 on works. On a 0.3 prerelease `sgw`, run
+  `sgw update`; a 0.2 `sgw` does not offer a prerelease, so install this one:
+  ```sh
+  curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.8
+  ```
+- **`SEKIMORE_CORE=python` no longer works.** If you set it in `.devcontainer/docker-compose.yml`
+  for 0.3.0-alpha.7, remove the line before `sgw recreate`: with it, the gateway does not start and
+  its log says the Python core was removed. Unset, or `rust`, starts the gateway as before. The
+  template's compose file no longer carries the commented line.
+- **By hand in `sgw shell`:** `python`, `python3` and `pip` are gone (`python` only prints the
+  message above). Use `sekimore-relay maint …` for what `python -m src.maint …` did, and
+  `getent hosts <name>` to look a name up.
+- The template's `config.sample.yml` says `sgw gw reload-follow` / `sgw gw reload-freeze` where
+  it said `python -m src.maint`; `sgw update` refreshes it. Nothing in your `config.yml` changes.
+- **Moving a project to this version takes both `sgw recreate` and Rebuild Container**, as for
+  0.3.0-alpha.7.
