@@ -105,7 +105,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      # The smoke test bind-mounts tests/fixtures/*.yml, so the merge job needs a checkout too
+      # The smoke test bind-mounts relay/tests/fixtures/*.yml, so the merge job needs a checkout too
       # (without it, mounting a nonexistent path yields an empty directory, needs-relay returns 2 and the rc check fails)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -166,14 +166,16 @@ jobs:
         run: |
           set -u
           IMAGE=$(echo "${{ steps.meta.outputs.tags }}" | head -n1)
-          test -f tests/fixtures/config_with_relay.yml || { echo "fixtures missing (no checkout?)"; exit 1; }
+          test -f relay/tests/fixtures/config_with_relay.yml || { echo "fixtures missing (no checkout?)"; exit 1; }
           docker pull --platform linux/amd64 "$IMAGE"
           docker run --rm --platform linux/amd64 "$IMAGE" sekimore-relay --version
           docker run --rm --platform linux/amd64 "$IMAGE" sh -c 'ldd /usr/local/bin/sekimore-relay 2>&1 | grep -qi "not a dynamic\|statically"'
-          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/relay/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
           test "$rc" -eq 1
-          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/relay/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
           test "$rc" -eq 0
+          # #571: the packages at the versions the Dockerfile names, the CA certificates, no Python
+          relay/tests/image/packages.sh "$IMAGE"
 
   # ---- the dev-container base image, from the gateway image this tag just published (#235) ----
   # base/Dockerfile copies the relay and the agent guide out of the gateway image. What it needs

@@ -228,59 +228,16 @@ fn it_clears_what_records_that_a_build_happened() {
 }
 
 #[test]
-fn it_ships_no_bytecode_and_writes_none() {
-    // A .pyc carries its source's mtime inside the header, so any layer holding one gets a new
-    // digest every build (#97). Two halves: nothing compiles during the build, and nothing writes
-    // at runtime.
-    let problems: Vec<String> = dockerfiles()
-        .iter()
-        .flat_map(|(n, b)| bytecode_problems(n, b))
-        .collect();
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-#[test]
-fn it_does_not_ship_the_package_managers_cache() {
-    // uv keeps every wheel it downloaded under /root/.cache/uv and it ends up in the layer: 1,195
-    // files in the published 0.2.24 image.
-    for (n, b) in dockerfiles() {
-        let uncached = cached_installs(&b);
-        assert!(
-            uncached.is_empty(),
-            "{n}: `uv pip install --no-cache`, or the wheels it downloaded ship with the image: \
-             {uncached:?}"
-        );
-    }
-}
-
-#[test]
-fn it_audits_both_halves_on_every_pull_request() {
-    // `cargo audit` reads relay/Cargo.lock and nothing else, and for a while it was the only audit
-    // a pull request ran. The green check was read as "the repository is clean" while the Python
-    // side had 18 open alerts nobody was looking at (#75). Both lockfiles get a reader on every
-    // pull request.
+fn it_audits_the_lockfile_on_every_pull_request() {
+    // For a while the only audit a pull request ran covered one of two lockfiles, and the green
+    // check was read as "the repository is clean" while the other side had 18 open alerts nobody
+    // was looking at (#75). One lockfile is left since the Python went (#571); it keeps its reader.
     let wf = workflow_bodies();
-    for (tool, lockfile) in [
-        ("cargo audit", "relay/Cargo.lock"),
-        ("pip-audit", "uv.lock"),
-    ] {
-        assert!(
-            !audited_on_pull_request(&wf, tool).is_empty(),
-            "no workflow triggered by pull_request runs `{tool}`, so {lockfile} has no audit \
-             before a change lands"
-        );
-    }
-}
-
-#[test]
-fn it_installs_the_dependencies_without_the_project() {
-    // `uv pip install .` writes sekimore_gw-<version>.dist-info, so that layer moved by a few bytes
-    // every release with no dependency changed, and every deployment re-pulled it (#97).
-    let problems: Vec<String> = dockerfiles()
-        .iter()
-        .flat_map(|(n, b)| project_install_problems(n, b))
-        .collect();
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(
+        !audited_on_pull_request(&wf, "cargo audit").is_empty(),
+        "no workflow triggered by pull_request runs `cargo audit`, so relay/Cargo.lock has no \
+         audit before a change lands"
+    );
 }
 
 // ---- each rule, on a file broken on purpose ----
@@ -406,33 +363,6 @@ fn it_catches_build_residue_left_in_the_layer() {
 }
 
 #[test]
-fn it_catches_bytecode_caches_and_the_project_in_the_dependency_layer() {
-    let good = "ENV PYTHONDONTWRITEBYTECODE=1\n\
-                RUN uv export --frozen --no-dev --no-emit-project -o r.txt && uv pip install --no-cache -r r.txt\n\
-                RUN uv pip install --no-cache --no-deps .\n\
-                # uv pip install . is not run here\n";
-    assert!(bytecode_problems("D", good).is_empty());
-    assert!(cached_installs(good).is_empty());
-    assert!(project_install_problems("D", good).is_empty());
-
-    let no_env = good.replace("ENV PYTHONDONTWRITEBYTECODE=1\n", "");
-    assert_eq!(bytecode_problems("D", &no_env).len(), 1);
-    let compiles = format!("{good}RUN python -m compileall /app\n");
-    assert_eq!(bytecode_problems("D", &compiles).len(), 1);
-    let cached = good.replace("install --no-cache --no-deps", "install --no-deps");
-    assert_eq!(cached_installs(&cached).len(), 1);
-    let project = good.replace("--no-deps .", ".");
-    assert_eq!(project_install_problems("D", &project).len(), 1);
-    let continued = good.replace("--no-deps .\n", "\\\n    . \\\n");
-    assert!(project_install_problems("D", &continued).is_empty());
-    let from_pyproject = good.replace(
-        "uv export --frozen --no-dev --no-emit-project -o r.txt && ",
-        "",
-    );
-    assert_eq!(project_install_problems("D", &from_pyproject).len(), 1);
-}
-
-#[test]
 fn it_catches_a_lockfile_no_pull_request_audits() {
     let wf = vec![
         (
@@ -448,7 +378,7 @@ fn it_catches_a_lockfile_no_pull_request_audits() {
     assert!(audited_on_pull_request(&wf, "pip-audit").is_empty());
 }
 
-/// A repository with a workflow, a Dockerfile, a compose file and the two lockfiles.
+/// A repository with a workflow, a Dockerfile, a compose file and the lockfile.
 fn tree() -> tempfile::TempDir {
     let t = tempfile::tempdir().unwrap();
     let w = |p: &str, s: &str| {
@@ -461,30 +391,24 @@ fn tree() -> tempfile::TempDir {
         &format!("    - uses: a/b@{SHA} # v1\n"),
     );
     w("Dockerfile", &format!("FROM x/y:1@{DIGEST}\n"));
-    w(
-        "tests/docker-compose.test.yml",
-        &format!("    image: x/y:1@{DIGEST}\n"),
-    );
+    w("docker-compose.yml", &format!("    image: x/y:1@{DIGEST}\n"));
     w("relay/Cargo.toml", "[package]\n");
     w("relay/Cargo.lock", "");
-    w("pyproject.toml", "");
-    w("uv.lock", "");
     t
 }
 
 #[test]
 fn it_reads_the_pinned_ecosystems_off_the_tree() {
     let t = tree();
+    // a compose file that pins an image needs its updater
+    let found: Vec<&str> = ecosystems_with_pins(t.path()).into_keys().collect();
+    assert_eq!(found, ["cargo", "docker", "docker-compose", "github-actions"]);
+    std::fs::write(t.path().join("docker-compose.yml"), "services: {}\n").unwrap();
     let found: Vec<&str> = ecosystems_with_pins(t.path()).into_keys().collect();
     assert_eq!(found, PINNED_ECOSYSTEMS);
-    std::fs::remove_file(t.path().join("uv.lock")).unwrap();
-    std::fs::write(
-        t.path().join("tests/docker-compose.test.yml"),
-        "services: {}\n",
-    )
-    .unwrap();
+    std::fs::remove_file(t.path().join("relay/Cargo.lock")).unwrap();
     let found: Vec<&str> = ecosystems_with_pins(t.path()).into_keys().collect();
-    assert_eq!(found, ["cargo", "docker", "github-actions"]);
+    assert_eq!(found, ["docker", "github-actions"]);
 }
 
 #[test]
@@ -498,13 +422,13 @@ updates:
   - package-ecosystem: cargo
     directories: [/relay, /moved]
   - package-ecosystem: docker
-    directories: [/, /tests]
-  - package-ecosystem: uv
+    directories: [/, /relay]
+  - package-ecosystem: docker-compose
   - package-ecosystem: npm
     directory: /
   - directory: /
   - package-ecosystem: docker-compose
-    directories: ['/apps/*', /tests]
+    directories: ['/apps/*', /]
 ",
     )
     .unwrap();
@@ -516,8 +440,8 @@ updates:
         .collect();
     assert!(problems[0].is_empty(), "{:?}", problems[0]);
     assert_eq!(problems[1].len(), 1, "/moved does not exist");
-    assert_eq!(problems[2].len(), 1, "/tests has no Dockerfile");
-    assert!(problems[3].is_empty(), "uv reads pyproject.toml at /");
+    assert_eq!(problems[2].len(), 1, "/relay has no Dockerfile");
+    assert!(problems[3].is_empty(), "docker-compose reads docker-compose.yml at /");
     assert!(
         problems[4][0].contains("ECOSYSTEM_MANIFESTS"),
         "npm is unknown"

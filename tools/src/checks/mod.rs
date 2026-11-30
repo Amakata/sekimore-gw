@@ -2,6 +2,8 @@
 //! can run it on the repository and on inputs broken on purpose.
 
 pub mod changelog;
+pub mod no_python;
 pub mod paths;
 pub mod pins;
 pub mod upgrading;
+pub mod versions;
