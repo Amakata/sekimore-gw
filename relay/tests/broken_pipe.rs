@@ -96,6 +96,10 @@ fn sgw_agent(env_file: &Path, args: &[&str]) -> Command {
         .env_remove("SEKIMORE_ENV_OVERRIDE")
         .env_remove("SEKIMORE_REPO")
         .env_remove("SEKIMORE_TEST_SIGPIPE_PROBE")
+        .env(
+            "SEKIMORE_RELAYS_FILE",
+            env_file.with_file_name("no-relays.json"),
+        )
         .env("SEKIMORE_AGENT_ENV_FILE", env_file)
         .env("SEKIMORE_LANG", "en")
         .args(args);
@@ -134,6 +138,38 @@ fn the_agent_cli_ends_by_sigpipe_when_its_reader_closes_after_the_first_line() {
     let (st, line, stderr) = into_a_closing_reader(sgw_agent(&env_file, &["whoami"]), true);
     assert_eq!(line, "line 000000\n", "{stderr}");
     assert_ended_by_sigpipe("sgw-agent whoami", st, &stderr);
+}
+
+/// The relays file `sgw-agent setup` saves: one command sidecar, `notes`, with `note list`.
+fn relays_with_a_command_sidecar(dir: &Path) -> std::path::PathBuf {
+    let path = dir.join("relays.json");
+    std::fs::write(
+        &path,
+        serde_json::json!({"relays": [{
+            "name": "notes", "kind": "command", "available": true,
+            "commands": [{"name": "note list", "about": "List the notes",
+                          "permission": "notes:read", "granted": true}]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+/// A command sidecar's command is built from the relays file, not the CLI's own tree, and takes
+/// the same path: one request to the relay, its answer printed.
+#[test]
+fn a_command_sidecars_command_ends_by_sigpipe_when_its_reader_closes_after_the_first_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let env_file = agent_env(dir.path(), relay_answering(200_000));
+    let mut c = sgw_agent(&env_file, &["notes", "note", "list"]);
+    c.env(
+        "SEKIMORE_RELAYS_FILE",
+        relays_with_a_command_sidecar(dir.path()),
+    );
+    let (st, line, stderr) = into_a_closing_reader(c, true);
+    assert_eq!(line, "line 000000\n", "{stderr}");
+    assert_ended_by_sigpipe("sgw-agent notes note list", st, &stderr);
 }
 
 #[test]
@@ -191,7 +227,9 @@ fn serve_and_the_commands_that_hold_sockets_keep_sigpipe_ignored() {
     let dir = tempfile::tempdir().unwrap();
     let config = relay_config(dir.path(), 1);
     // serve writes to sockets and to its children's pipes; check, unlock and var reach the
-    // store's control socket; keyscan and login run ssh
+    // store's control socket; keyscan and login run ssh. The 0.3 commands: gateway, ready and
+    // sidecar are long-running or talk to sockets; maint writes with its errors ignored (no panic
+    // to avoid), and its siblings of db-stats change the database and the reload state
     for args in [
         &["serve"][..],
         &["check"],
@@ -200,6 +238,11 @@ fn serve_and_the_commands_that_hold_sockets_keep_sigpipe_ignored() {
         &["var", "list"],
         &["keyscan", "github.com"],
         &["login"],
+        &["gateway"],
+        &["ready"],
+        &["sidecar", "github", "--socket", "/nonexistent/github.sock"],
+        &["maint", "db-stats"],
+        &["maint", "reload-status"],
     ] {
         assert_eq!(probed(relay(&config, args)), "ignored", "{args:?}");
     }
@@ -210,6 +253,12 @@ fn serve_and_the_commands_that_hold_sockets_keep_sigpipe_ignored() {
     let env_file = agent_env(dir.path(), relay_answering(1));
     assert_eq!(probed(sgw_agent(&env_file, &["whoami"])), "default");
     assert_eq!(probed(sgw_agent(&env_file, &["setup"])), "ignored");
+    let mut sidecar_cmd = sgw_agent(&env_file, &["notes", "note", "list"]);
+    sidecar_cmd.env(
+        "SEKIMORE_RELAYS_FILE",
+        relays_with_a_command_sidecar(dir.path()),
+    );
+    assert_eq!(probed(sidecar_cmd), "default");
 }
 
 #[cfg(all(feature = "test-hooks", feature = "host"))]
