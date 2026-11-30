@@ -169,6 +169,173 @@ fn squid_is_given_what_either_side_relays() {
     assert_eq!(allowed, ["example.com", ".example.org"]);
 }
 
+/// Every needs-a-restart key is seen when it alone changes: the reload names it (a handler's
+/// `ssh_port` as `domain_handlers`, a relay change the model does not see as `relay`) and keeps
+/// the old value. One case per key in `RELOAD_NEEDS_RESTART`, so a key `differs` or
+/// `keep_restart_values` has no arm for fails here.
+/// (was test_orchestrator.py: describe_changing_the_proxy_needs_a_restart::turning_the_proxy_on_counts,
+/// ::turning_it_off_counts_too, ::changing_the_upstream_proxy_counts,
+/// describe_a_reload_applies_every_key_or_says_it_cannot::a_key_that_needs_a_restart_is_named_and_kept_everywhere,
+/// describe_relay_settings_change_detection::it_detects_ssh_port_changes)
+#[test]
+fn every_restart_key_is_detected_named_and_kept() {
+    const DEFAULTS: &[(&str, &str)] = &[
+        ("enabled", "true"),
+        ("port", "3128"),
+        ("cache_enabled", "true"),
+        ("cache_size_mb", "100"),
+        ("upstream_proxy", "proxy.example.net:3128"),
+        ("upstream_proxy_tls", "false"),
+        ("upstream_proxy_username", "alice"),
+        ("upstream_proxy_password", "secret"),
+        ("lan_subnets", "['10.0.0.0/8']"),
+        ("allowed_ports", "[443]"),
+        ("host_enforcement", "true"),
+        ("database_path", "/data/gw.db"),
+        ("reload", "auto"),
+        ("ssh_port", "2222"),
+        ("ssh_listen", "'0.0.0.0:22'"),
+        ("project", "p"),
+    ];
+    let doc = |set: &[(&str, &str)]| {
+        let v = |k: &str| {
+            set.iter()
+                .chain(DEFAULTS)
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| *v)
+                .unwrap()
+        };
+        parse(&format!(
+            "allow_domains: [github.com, forge.example]\n\
+             proxy:\n  enabled: {}\n  port: {}\n  cache_enabled: {}\n  cache_size_mb: {}\n  \
+             upstream_proxy: {}\n  upstream_proxy_tls: {}\n  upstream_proxy_username: {}\n  \
+             upstream_proxy_password: {}\n\
+             network:\n  lan_subnets: {}\n  allowed_ports: {}\n  host_enforcement: {}\n\
+             database_path: {}\nreload: {}\n\
+             domain_handlers:\n  github.com: {{handler: git-relay}}\n  \
+             forge.example: {{handler: git-relay, ssh_port: {}}}\n\
+             relay:\n  ssh_listen: {}\n  project: {{name: {}}}\n",
+            v("enabled"),
+            v("port"),
+            v("cache_enabled"),
+            v("cache_size_mb"),
+            v("upstream_proxy"),
+            v("upstream_proxy_tls"),
+            v("upstream_proxy_username"),
+            v("upstream_proxy_password"),
+            v("lan_subnets"),
+            v("allowed_ports"),
+            v("host_enforcement"),
+            v("database_path"),
+            v("reload"),
+            v("ssh_port"),
+            v("ssh_listen"),
+            v("project"),
+        ))
+    };
+    // (key, what the old file sets, what the new file sets, the name the reload logs)
+    type Set = &'static [(&'static str, &'static str)];
+    let cases: &[(&str, Set, Set, &str)] = &[
+        (
+            "proxy.enabled",
+            &[("enabled", "false")],
+            &[("enabled", "true")],
+            "proxy.enabled",
+        ),
+        (
+            "proxy.enabled",
+            &[("enabled", "true")],
+            &[("enabled", "false")],
+            "proxy.enabled",
+        ),
+        ("proxy.port", &[], &[("port", "3129")], "proxy.port"),
+        (
+            "proxy.cache_enabled",
+            &[],
+            &[("cache_enabled", "false")],
+            "proxy.cache_enabled",
+        ),
+        (
+            "proxy.cache_size_mb",
+            &[],
+            &[("cache_size_mb", "200")],
+            "proxy.cache_size_mb",
+        ),
+        (
+            "proxy.upstream_proxy",
+            &[],
+            &[("upstream_proxy", "other.example.net:8080")],
+            "proxy.upstream_proxy",
+        ),
+        (
+            "proxy.upstream_proxy_tls",
+            &[],
+            &[("upstream_proxy_tls", "true")],
+            "proxy.upstream_proxy_tls",
+        ),
+        (
+            "proxy.upstream_proxy_username",
+            &[],
+            &[("upstream_proxy_username", "bob")],
+            "proxy.upstream_proxy_username",
+        ),
+        (
+            "proxy.upstream_proxy_password",
+            &[],
+            &[("upstream_proxy_password", "other")],
+            "proxy.upstream_proxy_password",
+        ),
+        (
+            "network.lan_subnets",
+            &[],
+            &[("lan_subnets", "['192.168.0.0/16']")],
+            "network.lan_subnets",
+        ),
+        (
+            "network.allowed_ports",
+            &[],
+            &[("allowed_ports", "[443, 80]")],
+            "network.allowed_ports",
+        ),
+        (
+            "network.host_enforcement",
+            &[],
+            &[("host_enforcement", "false")],
+            "network.host_enforcement",
+        ),
+        (
+            "database_path",
+            &[],
+            &[("database_path", "/data/other.db")],
+            "database_path",
+        ),
+        ("reload", &[], &[("reload", "30m")], "reload"),
+        (
+            "domain_handlers",
+            &[],
+            &[("ssh_port", "2223")],
+            "domain_handlers",
+        ),
+        ("relay", &[], &[("ssh_listen", "'0.0.0.0:2200'")], "relay"),
+        ("relay_fingerprint", &[], &[("project", "q")], "relay"),
+    ];
+    for key in RELOAD_NEEDS_RESTART {
+        assert!(cases.iter().any(|c| c.0 == *key), "no case for {key}");
+    }
+    for (key, before, after, name) in cases {
+        let old = doc(before);
+        let new = doc(after);
+        assert!(
+            changed_restart_keys(&old, &new).contains(key),
+            "{key}: not seen"
+        );
+        assert!(relay_settings_changed(&old, &new), "{key}");
+        let (kept, named) = keep_restart_values(&old, new);
+        assert_eq!(named, [*name], "{key}");
+        assert_eq!(kept, old, "{key}: the old value is not kept");
+    }
+}
+
 mod start_and_shutdown {
     use std::net::{Ipv4Addr, UdpSocket};
     use std::path::PathBuf;
@@ -681,6 +848,175 @@ mod start_and_shutdown {
             lines
                 .iter()
                 .any(|l| l == "Domain rule refused: not in allowlist"),
+            "{lines:#?}"
+        );
+    }
+
+    /// A Core over [`Slow`], the system answering with a loopback and an eth1 interface (enough
+    /// for `run` to start), its config file `body` plus the network and database lines; and
+    /// the function that rewrites that file.
+    fn slow_core(
+        tmp: &tempfile::TempDir,
+        body: &str,
+        resolver: Arc<dyn Resolve>,
+        journal: Journal,
+    ) -> (Arc<Core>, Arc<Slow>, impl Fn(&str)) {
+        let config = tmp.path().join("config.yml");
+        let db = tmp.path().join("gw.db");
+        let write = {
+            let config = config.clone();
+            move |body: &str| {
+                std::fs::write(
+                    &config,
+                    format!(
+                        "{body}network:\n  lan_subnets: ['127.0.0.0/8']\n  host_enforcement: false\ndatabase_path: {}\n",
+                        db.display()
+                    ),
+                )
+                .unwrap()
+            }
+        };
+        let slow = Arc::new(Slow {
+            entered: Arc::default(),
+            release: Arc::default(),
+            tracked: Mutex::default(),
+            removed: Mutex::default(),
+        });
+        write(body);
+        let system = Recording::new(|_| {
+            Ok(printed(
+                "1: lo: <LOOPBACK>\n    inet 127.0.0.1/8 scope global lo\n2: eth1: <UP>\n    inet 198.51.100.2/24 scope global eth1\n",
+            ))
+        });
+        let core = Arc::new(
+            Core::build(
+                config,
+                Surroundings {
+                    env: Box::new(|_| None),
+                    sleep: Box::new(|_| {}),
+                    gethostbyname: Box::new(|_| None),
+                    monotonic: Box::new(|| 0.0),
+                    reload_state: tmp.path().join("reload-window.json"),
+                },
+                Box::new(system),
+                Box::new(WithSlow(slow.clone(), tmp.path().to_path_buf(), resolver)),
+                Timing::default(),
+                journal,
+            )
+            .unwrap(),
+        );
+        (core, slow, write)
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// An exact name that a wildcard left in the allow list still covers is not withdrawn when a
+    /// reload drops the exact entry.
+    /// (was test_orchestrator.py: describe_reload_withdraws_refused_admissions::it_keeps_an_exact_name_a_remaining_wildcard_still_allows)
+    #[test]
+    fn an_exact_name_a_remaining_wildcard_still_allows_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (core, slow, write) = slow_core(
+            &tmp,
+            "allow_domains: [a.example.com, .example.com]\n",
+            Arc::new(Upstream),
+            Journal::default(),
+        );
+        let rt = runtime();
+        slow.tracked
+            .lock()
+            .unwrap()
+            .push(("a.example.com".into(), vec!["192.0.2.40".into()]));
+        write("allow_domains: [.example.com]\n");
+        assert!(rt.block_on(core.reload_config()));
+        assert!(slow.removed.lock().unwrap().is_empty());
+        assert_eq!(
+            *slow.tracked.lock().unwrap(),
+            [("a.example.com".to_string(), vec!["192.0.2.40".to_string()])]
+        );
+    }
+
+    /// A shutdown while the seeding's lookups hang does not wait for them: `run` returns at once,
+    /// nothing was admitted and the seeding never finished.
+    /// (was test_orchestrator.py: describe_dns_opens_before_the_allow_list_resolves::dns_starts_while_the_lookups_still_hang, the shutdown part)
+    #[test]
+    fn a_shutdown_does_not_wait_for_a_hung_seeding_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (asked, answer) = (Arc::new(tokio::sync::Notify::new()), Arc::default());
+        let journal = Journal::recording();
+        let (core, slow, _write) = slow_core(
+            &tmp,
+            "allow_domains: [pypi.org]\n",
+            Arc::new(Held(asked.clone(), answer)),
+            journal.clone(),
+        );
+        let rt = runtime();
+        let code = rt.block_on(async {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let c = core.clone();
+            let run = tokio::spawn(async move {
+                c.run(async move {
+                    let _ = rx.await;
+                })
+                .await
+            });
+            asked.notified().await;
+            tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), run)
+                .await
+                .unwrap_or_else(|_| panic!("the shutdown waited for the lookup"))
+                .unwrap()
+        });
+        assert_eq!(code, 0);
+        assert!(slow.tracked.lock().unwrap().is_empty());
+        let lines: Vec<String> = journal.take().into_iter().map(|e| e.message).collect();
+        assert!(
+            !lines.iter().any(|l| l.starts_with("Allow list seeded")),
+            "{lines:#?}"
+        );
+        assert!(lines.iter().any(|l| l == "Cleanup complete"), "{lines:#?}");
+    }
+
+    /// A seeding answer that arrives after a reload denied its range is not admitted: the check
+    /// after the lookup sees the reload's address filter.
+    /// (was test_orchestrator.py: describe_seeding_admits_what_a_query_would::a_late_answer_in_a_range_a_reload_denied_is_not_admitted;
+    /// its applied=2/failed=0 counts came from mocking the lookup past the filter and are not held)
+    #[test]
+    fn a_late_answer_in_a_range_a_reload_denied_is_not_admitted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (asked, answer) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        let journal = Journal::recording();
+        let (core, slow, write) = slow_core(
+            &tmp,
+            "allow_domains: [api.example.com]\n",
+            Arc::new(Held(asked.clone(), answer.clone())),
+            journal.clone(),
+        );
+        let rt = runtime();
+        // a wrong admission returns instead of hanging
+        slow.release.notify_one();
+        rt.block_on(async {
+            let c = core.clone();
+            let seeding = tokio::spawn(async move { c.seed_allow_list().await });
+            asked.notified().await;
+            write("allow_domains: [api.example.com]\nresolve_deny_cidrs: ['192.0.2.0/24']\n");
+            assert!(core.reload_config().await);
+            answer.notify_one();
+            seeding.await.unwrap();
+        });
+        assert!(slow.tracked.lock().unwrap().is_empty());
+        let lines: Vec<String> = journal.take().into_iter().map(|e| e.message).collect();
+        assert!(
+            !lines.iter().any(|l| l == "Domain rule applied"),
             "{lines:#?}"
         );
     }

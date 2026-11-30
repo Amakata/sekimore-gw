@@ -1139,6 +1139,70 @@ mod tests {
         ));
     }
 
+    /// A refusal names what is wrong in the words pytest matched on.
+    /// (was test_config.py: describe_relayed_domains_must_be_allowed::it_says_which_domains_are_missing,
+    /// ::it_matches_on_label_boundaries, describe_domain_handlers::it_rejects_two_git_relay_domains_on_the_same_ssh_port,
+    /// describe_https_relay_handler::it_accepts_https_relay_next_to_git_relay_and_validates_caps,
+    /// describe_ip_validation::it_rejects_invalid_ip_range,
+    /// ::it_rejects_invalid_cidr, ::it_rejects_invalid_single_ip)
+    #[test]
+    fn a_refusal_says_what_is_wrong() {
+        let says = |text: &str, words: &[&str]| {
+            let msg = refused(text).to_string();
+            for w in words {
+                assert!(msg.contains(w), "{w:?} not in {msg:?}");
+            }
+        };
+        says(
+            "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {handler: git-relay}\n  \
+             ghcr.io: {handler: https-relay}\n  pkg-containers.githubusercontent.com: {handler: https-relay}\n",
+            &["ghcr.io", "pkg-containers.githubusercontent.com"],
+        );
+        says(
+            "allow_domains: [a.example.com, b.example.com]\ndomain_handlers:\n  \
+             a.example.com: {handler: git-relay}\n  b.example.com: {handler: git-relay}\n",
+            &["both listen on ssh port 22"],
+        );
+        says(
+            "allow_domains: [a.example.com, b.example.com]\ndomain_handlers:\n  \
+             a.example.com: {handler: git-relay, ssh_port: 2222}\n  \
+             b.example.com: {handler: git-relay, ssh_port: 2222}\n",
+            &["both listen on ssh port 2222"],
+        );
+        says(
+            "allow_domains: [.github.com]\ndomain_handlers:\n  github.com: {handler: git-relay}\n  \
+             evilgithub.com: {handler: https-relay}\n",
+            &["evilgithub.com"],
+        );
+        says(
+            "domain_handlers:\n  ghcr.io: {handler: https-relay}\n",
+            &["needs at least one git-relay"],
+        );
+        for cap in ["0", "-2"] {
+            says(
+                &format!(
+                    "domain_handlers:\n  ghcr.io: {{handler: https-relay, max_upload_bytes: {cap}}}\n  \
+                     github.com: {{handler: git-relay}}\n"
+                ),
+                &["max_upload_bytes"],
+            );
+        }
+        says("allow_ips: [192.168.1.1-invalid]\n", &["Invalid IP range"]);
+        says("allow_ips: [192.168.1.0/999]\n", &["Invalid CIDR notation"]);
+        says("allow_ips: [not.an.ip.address]\n", &["Invalid IP address"]);
+    }
+
+    /// A file that does not exist reads as the defaults; one that cannot be read is refused.
+    /// (was test_config.py: describe_load_config_function::it_returns_default_when_path_not_exists)
+    #[test]
+    fn a_missing_file_reads_as_the_defaults() {
+        let s = load(Path::new("/nonexistent/sekimore/config.yml")).unwrap();
+        assert!(s.allow_domains.is_empty());
+        assert!(!s.proxy.enabled);
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(load(dir.path()), Err(Refusal::Unreadable(_))));
+    }
+
     #[test]
     fn the_python_quirks_are_kept() {
         // pydantic turns `true` into 1 before the port check sees a bool

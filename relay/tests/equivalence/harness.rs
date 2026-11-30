@@ -302,7 +302,10 @@ pub fn report(title: &str, outcomes: &[Outcome]) -> Option<String> {
             ));
             continue;
         }
-        s.push_str(&format!("\n{} (left: Rust, right: Python's record)\n", o.id));
+        s.push_str(&format!(
+            "\n{} (left: Rust, right: Python's record)\n",
+            o.id
+        ));
         for d in o.differences.iter().take(25) {
             s.push_str(&format!("  {d}\n"));
         }

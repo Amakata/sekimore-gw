@@ -451,13 +451,14 @@ fn the_images_python_runs_nothing_and_says_to_update_sgw() {
     let marker = dir.path().join("ran");
     for argv in [
         vec!["-m", "src.maint", "db-stats", "--json"],
-        vec![
-            "-c",
-            &format!("open('{}', 'w')", marker.display()) as &str,
-        ],
+        vec!["-c", &format!("open('{}', 'w')", marker.display()) as &str],
         vec![],
     ] {
-        let out = Command::new("sh").arg(&script).args(&argv).output().unwrap();
+        let out = Command::new("sh")
+            .arg(&script)
+            .args(&argv)
+            .output()
+            .unwrap();
         assert_eq!(out.status.code(), Some(127), "{argv:?}");
         assert!(out.stdout.is_empty(), "{argv:?}");
         let err = String::from_utf8_lossy(&out.stderr);
