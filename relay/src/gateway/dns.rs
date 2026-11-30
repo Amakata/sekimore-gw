@@ -1038,7 +1038,32 @@ impl DnsServer {
             hostname: Some(hostname),
             ip: Some(bind_ip),
         });
-        let (udp, tcp) = bind(bind_ip, port)?;
+        let sockets = bind(bind_ip, port)?;
+        Ok(self.serve_on(bind_ip, port, sockets))
+    }
+
+    /// [`DnsServer::start_on`] on sockets already bound (by [`bind_any`]): a caller that must
+    /// not release a port between choosing it and serving on it.
+    pub fn start_bound(
+        self: &Arc<Self>,
+        bind_ip: Ipv4Addr,
+        sockets: (UdpSocket, TcpListener),
+        hostname: String,
+    ) -> std::io::Result<Running> {
+        self.set_gateway(Gateway {
+            hostname: Some(hostname),
+            ip: Some(bind_ip),
+        });
+        let port = sockets.0.local_addr()?.port();
+        Ok(self.serve_on(bind_ip, port, sockets))
+    }
+
+    fn serve_on(
+        self: &Arc<Self>,
+        bind_ip: Ipv4Addr,
+        port: u16,
+        (udp, tcp): (UdpSocket, TcpListener),
+    ) -> Running {
         self.journal.info(
             "DNS server started",
             &[
@@ -1069,10 +1094,10 @@ impl DnsServer {
         });
         let tcp = tokio::spawn(self.clone().serve_tcp(tcp));
         let udp = tokio::spawn(self.clone().serve_udp(udp));
-        Ok(Running {
+        Running {
             server: self.clone(),
             tasks: [Some(udp), Some(tcp), refresh],
-        })
+        }
     }
 
     /// The UDP loop: a datagram is read into 512 bytes (the rest of a longer one is lost), and
@@ -1157,18 +1182,42 @@ impl DnsServer {
 /// `DNSServer.start`'s sockets: UDP and TCP on `ip:port`, with `SO_REUSEADDR`, TCP listening with
 /// a backlog of 5.
 pub fn bind(ip: Ipv4Addr, port: u16) -> std::io::Result<(UdpSocket, TcpListener)> {
+    let (udp, addr) = bind_udp(ip, port)?;
+    Ok((udp, bind_tcp(addr)?))
+}
+
+fn bind_udp(ip: Ipv4Addr, port: u16) -> std::io::Result<(UdpSocket, SocketAddr)> {
     use socket2::{Domain, Protocol, Socket, Type};
     let addr = SocketAddr::from((ip, port));
     let udp = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     udp.set_reuse_address(true)?;
     udp.bind(&addr.into())?;
     udp.set_nonblocking(true)?;
-    let udp = UdpSocket::from_std(udp.into())?;
+    Ok((UdpSocket::from_std(udp.into())?, addr))
+}
+
+fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let tcp = tokio::net::TcpSocket::new_v4()?;
     tcp.set_reuseaddr(true)?;
     tcp.bind(addr)?;
-    let tcp = tcp.listen(5)?;
-    Ok((udp, tcp))
+    tcp.listen(5)
+}
+
+/// [`bind`] on a port the system picks: UDP on port 0, then TCP on the port UDP got; while that
+/// port is taken for TCP, both are let go and another is tried. The port is never released
+/// between being chosen and being bound, so nothing else can take it in between.
+pub fn bind_any(ip: Ipv4Addr) -> std::io::Result<(UdpSocket, TcpListener)> {
+    let mut last = None;
+    for _ in 0..64 {
+        let (udp, _) = bind_udp(ip, 0)?;
+        let port = udp.local_addr()?.port();
+        match bind_tcp(SocketAddr::from((ip, port))) {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::AddrInUse)))
 }
 
 /// A started server: its tasks, stopped by [`Running::stop`] (`DNSServer.stop`).

@@ -72,9 +72,7 @@ exit 0
         log = log.display(),
         wd = project.join(".devcontainer").display(),
     );
-    let docker = bin.join("docker");
-    std::fs::write(&docker, script).unwrap();
-    chmod_x(&docker);
+    write_executable(&bin.join("docker"), script.as_bytes());
     Fixture {
         _tmp: tmp,
         project,
@@ -83,9 +81,20 @@ exit 0
     }
 }
 
-fn chmod_x(p: &Path) {
+/// Puts an executable at `path` without this process ever holding it open for writing.
+///
+/// A file this process has open for writing is inherited by every child another test thread
+/// forks at that moment, until that child execs; running the file meanwhile fails with ETXTBSY
+/// ("Text file busy"). So the bytes are staged under another name and `cp` writes the file in a
+/// process of its own, which no thread of this one can fork.
+fn write_executable(path: &Path, contents: &[u8]) {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let staged = path.with_extension("staged");
+    std::fs::write(&staged, contents).unwrap();
+    let cp = Command::new("cp").arg(&staged).arg(path).status().unwrap();
+    assert!(cp.success(), "cp {} {}", staged.display(), path.display());
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 fn sgw(f: &Fixture, args: &[&str]) -> Command {
@@ -1216,8 +1225,9 @@ fn release_server(
 fn self_update_replaces_the_running_binary_from_the_release() {
     use sha2::Digest;
     let f = fixture();
+    let sgw_binary = std::fs::read(env!("CARGO_BIN_EXE_sgw")).unwrap();
     let copy = f.bin.join("sgw-copy");
-    std::fs::copy(env!("CARGO_BIN_EXE_sgw"), &copy).unwrap();
+    write_executable(&copy, &sgw_binary);
     let fake = b"#!/bin/sh\necho 'sgw 9.9.9 (fake)'\n".to_vec();
     let archive = release_archive(&fake);
     let sum = hex::encode(sha2::Sha256::digest(&archive));
@@ -1254,7 +1264,7 @@ fn self_update_replaces_the_running_binary_from_the_release() {
 
     // a wrong digest leaves the binary alone
     let copy2 = f.bin.join("sgw-copy2");
-    std::fs::copy(env!("CARGO_BIN_EXE_sgw"), &copy2).unwrap();
+    write_executable(&copy2, &sgw_binary);
     let before = std::fs::read(&copy2).unwrap();
     let (base, _) = release_server(archive, format!("{}  sgw-x.tar.gz\n", "0".repeat(64)));
     let out = Command::new(&copy2)
