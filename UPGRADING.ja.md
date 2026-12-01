@@ -4,9 +4,11 @@
 *[English](UPGRADING.md)*
 
 **このガイドに載せているのは、あなたが持っているファイルの変更が必要な版だけです。**
-載っていない版は、`mise run upgrade:apply` を実行するだけで更新が完了します（base 0.2.20 より前は、
-代わりにイメージのタグを上げて `mise run gw:recreate` を実行します）。各版で何が変わったかは
-[変更履歴](CHANGELOG.ja.md)を参照してください。
+載っていない版は、`sgw update --apply` を実行するだけで更新が完了します（0.2.52 より前は
+`mise run upgrade:apply`。base 0.2.20 より前は、イメージのタグを上げて `mise run gw:recreate`）。
+各版で何が変わったかは[変更履歴](CHANGELOG.ja.md)を参照してください。
+
+**0.2 から 0.3 へ移るときは:** 先に [0.2 から 0.3 へ](#02-から-03-へ) を読んでください。
 
 「あなたが持っているファイル」とは、雛形から複製したファイルのことです。
 
@@ -15,7 +17,7 @@
 | `.devcontainer/config/config.yml` | あなた。関所（sekimore-relay）の設定が書かれています。0.2.60 からは `sgw update` が書きません。 |
 | `.devcontainer/config/config.sample.yml` | 0.2.60 からは**あなたのものではありません**。全キーの見本で、`sgw update` が最新に保ちます。自分のものと差分を取るために使います。 |
 | `mise.toml` | あなた。ホスト側のタスクを include し、あなた自身のタスクを置きます。 |
-| `.devcontainer/docker-compose.yml` | あなた。ゲートウェイのイメージタグが書かれています（`upgrade:apply` が書き換えるのはタグだけです）。 |
+| `.devcontainer/docker-compose.yml` | あなた。ゲートウェイのイメージタグが書かれています（`sgw update --apply` が書き換えるのはタグだけです）。 |
 | `.devcontainer/sgw/` | base 0.2.20 からは**あなたのものではありません**。`upgrade:apply` が入れ替えます。base 0.2.20 より前は、`.devcontainer/scripts/sgw.sh` をあなたが持っていました。 |
 
 ## いまの版から読む場所
@@ -45,7 +47,8 @@
 | 0.2.69 〜 0.2.70 | 下の 0.2.71。**すべてのプロジェクト: Dockerfile に `sgw-install-ai` の行があるか確かめ、Rebuild Container** |
 | 0.2.71 〜 0.2.83 | 下の 0.2.84。**自前の Squid テンプレートがある場合だけ** |
 | 0.2.84 | 下の 0.2.85。**エージェントが pull request をマージする場合だけ** |
-| 0.2.71 | 下の 0.3.0-alpha.1。**0.3 のプレリリースに移り、github サイドカーを使う場合だけ** |
+| 0.2.x から 0.3 へ移る | [0.2 から 0.3 へ](#02-から-03-へ)。**すべてのプロジェクト**: 手順、「0.2 がそのまま動く」の例外、戻し方。そのあと 0.3.0-alpha.1 以降 |
+| 0.2.86 | 下の 0.3.0-alpha.1。**`docker-compose.relay.yml` を編集した場合、または github サイドカーを使う場合だけ** |
 | 0.3.0-alpha.1 | 下の 0.3.0-alpha.2。**Dockerfile で言語を入れている、または `/usr/local/share` に書く場合だけ** |
 | 0.3.0-alpha.2 | 下の 0.3.0-alpha.3。**コマンドサイドカーを使う、または Actions のストレージがプライベートアドレスにある GitHub Enterprise Server を使う場合だけ** |
 | 0.3.0-alpha.3 | 下の 0.3.0-alpha.4。**Web UI の `/docs` や `/openapi.json` を使う、または Web UI のアクセスログに頼る場合だけ** |
@@ -58,7 +61,78 @@
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
 [base 0.2.20](#base-0220-devcontainersgw-と-mise-run-upgrade) を参照してください。移行後は、
-更新でまたぐこのガイドの節を `mise run upgrade` が一覧表示します。
+更新でまたぐこのガイドの節を `mise run upgrade` が一覧表示します（0.2.47 からは `sgw update --notes`）。
+
+## 0.2 から 0.3 へ
+
+0.3.0 は、gateway を Rust で書き直した、0.2 と互換の版です。**約束すること:** 0.2 のプロジェクトの
+`config.yml` はそのまま動き、0.2 にあった `sgw` と `sgw-agent`（`sekimore`）のコマンドもそのまま動きます。
+例外は[下の表](#02-から引き継がれないもの)のとおりで、詳しくはそれぞれの 0.3.0-alpha の節にあります。
+
+**コマンドサイドカーは 0.3.0 では試験的な機能です。** コマンドサイドカー（`relay.sidecars.<name>` のうち
+`github` 以外）は 0.3 で入りました。やりとりの形式、問い合わせ、サイドカーが宣言する権限の名前は 0.3.x で
+変わることがあります。サイドカーは gateway と一緒に更新します（`sgw recreate` が両方を動かします）。
+このリポジトリの外で作ったサイドカーは、まだサポートしません。先にバージョンの取り決め（Issue #594）と
+権限の形（Issue #412）を決めます。[docs/sidecar-protocol.md](docs/sidecar-protocol.md) を参照してください。
+
+### 始める前に
+
+- 先にプロジェクトを 0.2 の最新にし（0.2 の `sgw` で `sgw update --apply`）、上の 0.2 の節が求めることを済ませる。
+- コミットし、ブランチで作業する。戻すときは `git switch` で済む（下）。
+- [例外](#02-から引き継がれないもの)を読む。gateway が起動しなくなるものが 2 つある: 1,024 個を超えるアドレスの
+  `allow_ips` / `block_ips` の範囲と、`rust` 以外の `SEKIMORE_CORE`。
+
+### 移行の手順
+
+1. **0.3 の `sgw` を入れる。** 0.2 の `sgw` はどれも 0.3.0-alpha.5 より古く、ログと反映のコマンドが 0.3 の
+   gateway に対して失敗するので、`sgw` を先に上げる。0.3.0 からは `sgw update --apply` がやる（新しい `sgw` を
+   入れ、それで実行し直す）。0.2 の `sgw` はプレリリースを勧めないので、プレリリースは版を指定して入れる:
+   ```sh
+   sgw self-update --version 0.3.0-alpha.9
+   sgw --version
+   ```
+   `sgw self-update` は実行中の `sgw` を置き換える（0.2.56 以降）。`install.sh` でも同じものが
+   `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.9`
+2. **`sgw update`**: 何が動くか（gateway と base のピン、雛形のファイル、またぐ UPGRADING の節）。まだ何も書かない。
+3. **`sgw update --apply`**: ピンと雛形のファイルを書き換える。編集したファイルはそのまま残し、新しいものを
+   `<file>.sgw-new` として隣に置くので取り込む。最後に `gateway を … で作り直します。…よろしいですか? [y/N]` と聞く。
+   `y` なら手順 4 と 5 をやる。`N` なら自分でやる。
+4. **`sgw recreate`**: gateway を新しい版で作り直す。
+5. **`sgw unlock`**: 作り直しで秘密ストアが開かなかったとき。
+6. **Rebuild Container**（VS Code のコマンドパレット）: dev コンテナを新しい base で作り直す。手順 4 と 6 は
+   両方要る。Rebuild Container だけでは古い gateway が動き続ける。
+7. **`sgw verify`**: すべての項目が通り、gateway と dev がどちらもプロジェクトのピンの版を名乗る。
+8. `git diff` を見てコミットする。
+
+### 0.2 から引き継がれないもの
+
+| 何が | 0.3 では | 節 |
+|---|---|---|
+| 1,024 個を超えるアドレスの `allow_ips` / `block_ips` の範囲（`a-b`） | **gateway が起動しない**。reload なら拒否。CIDR で書く。0.3.0-alpha.9 からは `sgw config` が指摘するが、古い gateway の `sgw config` は指摘しないので、移る前に見る | 下の 0.3.0-alpha.9 |
+| gateway の compose の環境変数 `SEKIMORE_CORE` が `rust` 以外（`python` は 0.3.0-alpha.7 のためのもの。0.2 は読まない） | **gateway が起動しない**。行を消す | 下の 0.3.0-alpha.8 |
+| 0.3.0-alpha.5 より古い `sgw`（0.2 の `sgw` はすべて） | `sgw gw db-stats`、`sgw gw reload-follow` などログと反映のコマンドが失敗し、`sgw recreate` は起動の完了を見られない。先に 0.3 の `sgw` を入れる | 下の 0.3.0-alpha.8 |
+| 0.2 のやり方で言語を入れる、または `/usr/local/share` に書く Dockerfile | 変更が要る。言語は `/opt/mise` に入る | 下の 0.3.0-alpha.2 |
+| `sgw shell` で手で使う `python`、`pip`、`python -m src.maint` | ない。`sekimore-relay maint …`。`--help` と拒否の文言は argparse のものではない | 下の 0.3.0-alpha.5、0.3.0-alpha.8 |
+| Web UI | `/docs`、`/redoc`、`/openapi.json` がなく、リクエストごとのアクセスログもない。読み取り専用のリポジトリは読む権限だけを示す。Squid の結果が既知でない proxy の行は、ブロックではなく `UNKNOWN` と表示する | 下の 0.3.0-alpha.4 |
+| ログのデータベース | `proxy_logs` は 0.2 が捨てた行（既知でない結果、読めない行、UTF-8 でない行）も残し、新しい `note` 列に印を付ける。`firewall_blocks` は IPv6 アドレスを丸ごと残す。データベースを読むスクリプトだけが気づく | [変更履歴](CHANGELOG.ja.md) 0.3.0-alpha.9 |
+| reload | 0.2 が古い値のままにしていた `proxy.direct_egress`、`proxy.no_proxy`、`resolve_deny_cidrs`、`resolve_allow_cidrs` を反映する。rename による保存も検知する | 下の 0.3.0-alpha.6、0.3.0-alpha.7 |
+| Actions のストレージがプライベートアドレスにある GitHub Enterprise Server | `ci log` を拒否する | 下の 0.3.0-alpha.3 |
+| 上流 proxy のスプリット DNS の名前 | Rust のリゾルバ（musl）で引く。引けなくなったら報告する | 下の 0.3.0-alpha.7 |
+| まれな YAML 1.1 の書き方をした `config.yml` | 明示のタグ（`!!str`、`!`）、再帰するエイリアス、複数行に折った引用なしの値、ファイル途中の BOM、ポートや `reload` の ASCII でない数字、128 ビットを超える整数は、読み方が変わるか拒否される。見本から書いたファイルには無い | — |
+
+### 0.2 に戻す
+
+gateway のボリュームはそのまま残ります。秘密ストアの形式は両方の系で同じで、0.3 がログのデータベースに足す列を
+0.2 は無視します。それでも、移る前にストアを書き出しておきます: `sgw store export > store.json`。
+
+```sh
+sgw self-update --version 0.2.86     # 0.2 の最新
+git switch <0.2 のブランチ>            # ピンとファイルを元に戻す
+sgw recreate
+sgw unlock
+```
+
+そのあと Rebuild Container と `sgw verify`。
 
 ---
 
@@ -995,12 +1069,8 @@ relay:
 
 ## 0.3.0-alpha.1 GitHub API をサイドカーで動かせる（プレリリース）
 
-0.3 系のプレリリースです。0.2 の sgw の `sgw update` はこの版を勧めません。先にこの版の sgw を入れます。
-
-```
-curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.1
-sgw update --apply
-```
+0.3 系のプレリリースです。**0.2 から来るときは** [0.2 から 0.3 へ](#02-から-03-へ) に従ってください。先に 0.3 の
+`sgw`、手順の順番、引き継がれないもの、戻し方が書いてあります。
 
 `sgw update --apply` が `.devcontainer/docker-compose.relay.yml` に `sekimore-github` サービスと
 `sekimore-sidecars` ボリュームを足します。このファイルを編集していた場合は、
@@ -1144,10 +1214,7 @@ Rust の中核に戻すには、その行を消すか `rust` にして、もう�
 
 gateway のイメージは Debian の slim の上に作るようになり、Python を持たない。インタプリタも `uv` も Python のパッケージもない。0.3.0-alpha.7 が予備として残した Python の中核はなくなり、中核は Rust だけになった。
 
-- **先に `sgw`。** 0.3.0-alpha.5 より前の `sgw` は gateway の中で Python を動かす。ログと反映のコマンド（`sgw gw db-stats`、`sgw gw reload-follow` など。`python -m src.maint` を呼ぶ）と、`sgw recreate` で gateway の起動を待つところ。この gateway に対しては、それらのコマンドは `sgw` を上げるよう告げて失敗し、`sgw recreate` は起動の完了を見られない。0.3.0-alpha.5 以降の `sgw` は動く。0.3 のプレリリースの `sgw` なら `sgw update`。0.2 の `sgw` はプレリリースを出さないので、これを入れる:
-  ```sh
-  curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.8
-  ```
+- **先に `sgw`。** 0.3.0-alpha.5 より前の `sgw` は gateway の中で Python を動かす。ログと反映のコマンド（`sgw gw db-stats`、`sgw gw reload-follow` など。`python -m src.maint` を呼ぶ）と、`sgw recreate` で gateway の起動を待つところ。この gateway に対しては、それらのコマンドは `sgw` を上げるよう告げて失敗し、`sgw recreate` は起動の完了を見られない。0.3.0-alpha.5 以降の `sgw` は動く。0.3 のプレリリースの `sgw` なら `sgw update --apply`（先に `sgw` を上げる）。0.2 の `sgw` はプレリリースを出さないので、版を指定して入れる（[0.2 から 0.3 へ](#02-から-03-へ) の手順 1）。
 - **`SEKIMORE_CORE=python` は効かなくなった。** 0.3.0-alpha.7 のために `.devcontainer/docker-compose.yml` に書いていたら、`sgw recreate` の前にその行を消す。残っていると gateway は起動せず、ログに Python の中核は削除されたと出る。書かないか `rust` なら、これまでどおり起動する。テンプレートの compose ファイルからは、コメントにしてあった行を消した。
 - **`sgw shell` で手で使っていたもの:** `python`、`python3`、`pip` はない（`python` は上の案内を出すだけ）。`python -m src.maint …` の代わりは `sekimore-relay maint …`、名前を引くのは `getent hosts <名前>`。
 - テンプレートの `config.sample.yml` は、`python -m src.maint` と書いていたところを `sgw gw reload-follow` / `sgw gw reload-freeze` にした。`sgw update` で更新される。`config.yml` は変わらない。
