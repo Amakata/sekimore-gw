@@ -3,7 +3,9 @@
 # NOTE: the proxy_blocks table has been merged into proxy_logs (ProxyMonitor.init_db
 # migrates automatically)
 
+import base64
 import contextlib
+import hashlib
 import os
 import re
 import subprocess
@@ -17,6 +19,8 @@ import yaml
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import Response
 
 from .. import __version__ as core_version
 from .. import constants, i18n
@@ -524,9 +528,53 @@ async def get_i18n(request: Request, lang: str | None = None) -> I18nResponse:
     )
 
 
+@app.middleware("http")
+async def security_headers(request: Request, call_next: RequestResponseEndpoint) -> Response:
+    """Every answer: no content sniffing, and no page address sent anywhere."""
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
+def inline_hash(page: str, open_tag: str, close_tag: str) -> str:
+    """``'sha256-...'`` of the text of the page's one ``<script>`` or ``<style>`` element, as the
+    policy names it: the browser runs (or applies) that text and nothing else inline."""
+    start = page.find(open_tag)
+    end = page.find(close_tag, start)
+    if start < 0 or end < 0:
+        return "'none'"
+    text = page[start + len(open_tag) : end]
+    digest = base64.b64encode(hashlib.sha256(text.encode("utf-8")).digest()).decode("ascii")
+    return f"'sha256-{digest}'"
+
+
+_HOST = re.compile(r"[A-Za-z0-9.:\[\]-]+")
+
+
+def dashboard_policy(page: str, host: str | None) -> str:
+    """The page's Content-Security-Policy.
+
+    Its script is allowed by its hash, so markup that got into the page runs nothing; nothing is
+    loaded from anywhere but this origin, and the page talks only to its own API and ``/ws``.
+    Inline ``style`` attributes stay allowed (``'unsafe-inline'`` for attributes): the page writes
+    them throughout, and with no image, font or other fetch allowed a style can change only how
+    the page looks. ``'self'`` covers the WebSocket in browsers that follow CSP 3; the origin is
+    named for those that do not, unless the Host is one a browser could not have sent.
+    """
+    script = inline_hash(page, "<script>", "</script>")
+    style = inline_hash(page, "<style>", "</style>")
+    ws = f" ws://{host} wss://{host}" if host and _HOST.fullmatch(host) else ""
+    return (
+        f"default-src 'none'; script-src {script}; style-src 'unsafe-inline'; "
+        f"style-src-elem {style}; connect-src 'self'{ws}; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'; object-src 'none'"
+    )
+
+
 @app.get("/", response_class=HTMLResponse)
-async def index() -> HTMLResponse:
-    """The main dashboard page.
+async def index(request: Request) -> HTMLResponse:
+    """The main dashboard page, with its Content-Security-Policy.
 
     Returns:
         An HTML response
@@ -537,7 +585,11 @@ async def index() -> HTMLResponse:
         return HTMLResponse("<h1>Dashboard template not found</h1>", status_code=500)
 
     with open(html_path, encoding="utf-8") as f:
-        return HTMLResponse(content=f.read())
+        page = f.read()
+    return HTMLResponse(
+        content=page,
+        headers={"Content-Security-Policy": dashboard_policy(page, request.headers.get("host"))},
+    )
 
 
 @app.get("/api/stats", response_model=StatsResponse)
