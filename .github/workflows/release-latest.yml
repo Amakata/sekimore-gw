@@ -1,0 +1,39 @@
+name: Latest Release
+
+# #325: GitHub's latest Release is what releases/latest/download/ serves (install.sh, and the
+# command `sgw update` prints to move sgw on), so it must be the newest release, never an older
+# line's. Publishing a draft marks it latest whatever its version — a 0.2.x published after 0.3.0
+# would take the mark — so once a Release is published this puts the mark back on the newest
+# published release that is not a prerelease, by comparing versions (scripts/release-tags.sh).
+# Nothing to do, and nothing done, when the mark is already there.
+#
+# A release event runs the workflow file of the tagged commit, so the 0.2 line (main) and the
+# 0.3 line (next) each carry this file.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  latest:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Mark the newest release latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          newest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 1000 \
+            --json tagName --jq '.[].tagName' | scripts/release-tags.sh --newest)
+          [ -n "$newest" ] || { echo "no published release"; exit 0; }
+          current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)
+          echo "newest release: v$newest; latest Release: ${current:-none}"
+          [ "$current" != "v$newest" ] || exit 0
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$newest" --jq .id)
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f make_latest=true --silent
+          echo "v$newest is the latest Release again"
