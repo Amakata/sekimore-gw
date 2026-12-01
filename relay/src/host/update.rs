@@ -1,8 +1,9 @@
 //! `sgw update`: keep a project's gateway, base image and `.devcontainer/sgw/` current — the
 //! former `upgrade.sh`, with one difference that removes most of it: what is written is
 //! embedded. This build of `sgw` carries the template of its own version and its UPGRADING, so
-//! the only question that needs the network is "is there a release newer than this sgw?", and
-//! the answer to that is "install the newer sgw first", never a file fetched from a tag.
+//! the only question that needs the network is "which release of the project's line (#619) is
+//! the newest?", and when that is not this sgw the answer is "install that sgw first", never a
+//! file fetched from a tag.
 //!
 //! The project's own files (`mise.toml`, `config.yml`) are never written — not with `--force`
 //! either, because neither is in `templates::FILES`: what they need is said at the end, the way
@@ -335,7 +336,9 @@ pub fn plan(
             if *l < cur {
                 let example = releases
                     .ok()
-                    .and_then(|tags| newest_in_line(tags, *l, false))
+                    .and_then(|tags| {
+                        newest_in_line(tags, *l, false).or_else(|| newest_in_line(tags, *l, true))
+                    })
                     .unwrap_or_else(|| format!("{}.Z", line_str(*l)));
                 return Err(tf(
                     "sgw.update.to_down",

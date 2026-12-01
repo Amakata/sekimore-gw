@@ -1509,17 +1509,20 @@ fn update_reports_a_newer_release_than_this_sgw_as_the_newest() {
 
 // ---- #619: sgw update stays on the project's own line ----
 
-/// This sgw's version as (X, Y, Z): the tests name the releases around it.
-fn own_version() -> (u64, u64, u64) {
-    let v: Vec<u64> = env!("CARGO_PKG_VERSION")
-        .split('.')
-        .map(|p| p.parse().unwrap())
-        .collect();
-    (v[0], v[1], v[2])
+/// This sgw's version as (X, Y, Z) and its prerelease, if any: the tests name the releases
+/// around it.
+fn own_version() -> (u64, u64, u64, Option<String>) {
+    let (core, pre) = match env!("CARGO_PKG_VERSION").split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (env!("CARGO_PKG_VERSION"), None),
+    };
+    let v: Vec<u64> = core.split('.').map(|p| p.parse().unwrap()).collect();
+    (v[0], v[1], v[2], pre)
 }
 
-/// The releases a test publishes: the next patch of this sgw's line (`0.2.87` beside a 0.2.86
-/// sgw), and the first two of the line after it (`0.3.0`, `0.3.1`).
+/// The releases a test publishes: the next of this sgw's line (`0.2.87` beside a 0.2.86 sgw,
+/// `0.3.0-alpha.12` beside a 0.3.0-alpha.11 one, whose projects are on a prerelease), and the
+/// first two of the line after it (`0.3.0`, `0.3.1`).
 struct Releases {
     patch: String,
     next_0: String,
@@ -1528,12 +1531,23 @@ struct Releases {
     own_line: String,
     /// a prerelease of the line after that, which the notice never names
     after_next_alpha: String,
+    /// the newest release of the line before this sgw's
+    prev: String,
 }
 
 fn releases() -> Releases {
-    let (a, b, c) = own_version();
+    let (a, b, c, pre) = own_version();
+    let patch = match pre {
+        // `alpha.11` → `alpha.12`
+        Some(p) => {
+            let (word, n) = p.rsplit_once('.').unwrap();
+            format!("{a}.{b}.{c}-{word}.{}", n.parse::<u64>().unwrap() + 1)
+        }
+        None => format!("{a}.{b}.{}", c + 1),
+    };
     Releases {
-        patch: format!("{a}.{b}.{}", c + 1),
+        patch,
+        prev: format!("{a}.{}.9", b - 1),
         next_0: format!("{a}.{}.0", b + 1),
         next_1: format!("{a}.{}.1", b + 1),
         next_line: format!("{a}.{}", b + 1),
@@ -1878,7 +1892,7 @@ fn a_newer_line_of_prereleases_only_is_not_offered() {
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}{stderr}");
     assert!(!stdout.contains("A newer line"), "{stdout}");
-    assert!(!stdout.contains("alpha"), "{stdout}");
+    assert!(!stdout.contains(&r.next_line), "{stdout}");
     assert!(stdout.contains("Everything is up to date."), "{stdout}");
 
     // the line alone is refused, naming the prerelease and the command
@@ -2004,4 +2018,43 @@ fn self_update_stays_on_its_line() {
         "{stderr}"
     );
     assert_eq!(su.fetched(), None, "no fall back to latest");
+}
+
+/// An sgw of a newer line than the project (installed by hand for another project): it writes
+/// nothing there, does not replace itself with the project's older sgw, and says how to stay or
+/// move.
+#[test]
+fn an_sgw_of_a_newer_line_writes_nothing_in_an_older_project() {
+    let r = releases();
+    let registry = fake_registry(leak_tags(vec![
+        r.prev.clone(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    ]));
+    let f = fixture();
+    let dir = project_at(&f, "older", &r.prev);
+    let compose = std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap();
+    let prev_line = r.prev.rsplit_once('.').unwrap().0.to_string();
+    let su = self_updating(&f, "older");
+    let out = su.run(&f, &dir, &registry, &["update", "--apply", "--yes"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let own = env!("CARGO_PKG_VERSION");
+    let to = if own.contains('-') {
+        own.to_string()
+    } else {
+        r.own_line.clone()
+    };
+    assert!(
+        stdout.contains(&format!(
+            "This sgw is {own}, on {}; the project is on {prev_line}.",
+            r.own_line
+        )) && stdout.contains(&format!("sh -s -- --version {}", r.prev))
+            && stdout.contains(&format!("sgw update --to {to}")),
+        "{stdout}"
+    );
+    assert_eq!(su.fetched(), None, "no older sgw installed on its own");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap(),
+        compose
+    );
 }
