@@ -12,6 +12,26 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0-alpha.10 (2026-12-01)
+
+### Security
+
+- The Web UI put values from data into the page without escaping: a DNS query name (a client in dev chooses it), resolved addresses, configuration values. A client in dev could put markup and script into the operator's page. Update (#614)
+- Every value is now escaped, the page has no inline handlers, and it is sent with a Content-Security-Policy plus `nosniff` and no-referrer headers. The Web UI is read-only: it has no endpoint that changes state (#614)
+- The proxy follower records a URL holding a non-breaking space (U+00A0) whole; the row's `url` was cut there. The dashboard shows control and bidirectional-control characters escaped, so they are visible (#612)
+
+### Fix
+
+- The action `UNKNOWN` has its own style on the dashboard (it was drawn as blocked) (#601)
+- `sgw verify` warns about a missing AI tool only if the project asked for it; `sgw-install-ai` records what it installed in `/etc/sgw-ai-tools` (#602)
+- The board lines of `sekimore-relay config` and `sgw-agent whoami` are decided on the repository a call resolves to, with its mode (#604)
+- A release of an older line never moves `latest` or the `X.Y` tags back; a prerelease takes none of them. `scripts/release-tags.sh` decides, and a `Latest Release` workflow runs when a Release is published (#608)
+
+### Enhancement
+
+- `sgw verify` fails, and `sgw recreate` and `sgw check` say so, when `sgw` is older than the versions the project pins (#603)
+- Docs: 0.3.0 is the 0.2-compatible version, and command sidecars are experimental in 0.3.0. UPGRADING has the steps from 0.2 to 0.3 and what does not carry over (#611)
+
 ## 0.3.0-alpha.9 (2026-11-30)
 
 ### Security
