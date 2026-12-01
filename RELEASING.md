@@ -47,6 +47,18 @@ of the same tag) and, later, the `sgw` binaries. One version number, `relay/Carg
   (`sgw update --to 0.3`). An `sgw` older than that still moves a project to the newest release,
   whatever its line: projects need a release's time to take 0.2.87 before there is a 0.3.0 to jump to.
 - Fixes land on `main` first. Merge `main` into `next` from time to time; do not rebase `next`.
+- **Do not resolve a conflict in the template (`relay/templates/`) or the base (`base/`) wholesale
+  as next's.** 0.3.0 is the 0.2-compatible version: a project moved from the newest 0.2 must lose
+  nothing, and taking next's side of a conflict is how 0.2.73's Rust toolchain left the 0.3
+  template (#629). Take main's change into next's file, adapted where 0.3 differs on purpose
+  (pins, the `-trixie` base, no Python).
+- After the merge, move the 0.2 snapshot to the release it brought, in `tools/`:
+  `cargo run -q --bin line-snapshot -- v0.2.N > tests/fixtures/line-0.2.txt`, then `cargo test
+  --test line_compat`. It fails on every line of that release's template, base/Dockerfile or
+  base/scripts/ that next no longer has. Take each one into next, or, when 0.3 drops it on
+  purpose, list it in `DELIBERATE` (`tools/src/checks/line_compat.rs`) with the reason. Until the
+  snapshot is moved, the test fails on the newer `## 0.2.N` heading the merge brought into
+  `CHANGELOG.md`.
 - Pull requests for the 0.3 line use `--base next`.
 - A prerelease is spelled the SemVer way everywhere a person writes it: `0.3.0-alpha.1` in
   `relay/Cargo.toml`, the pins, the CHANGELOG heading, the UPGRADING marker and the tag.

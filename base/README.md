@@ -24,10 +24,10 @@ between the two is in [UPGRADING.md](../UPGRADING.md#030-alpha5-the-base-image-i
 # a version, not latest: sgw update --apply raises it
 FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.0-beta.1
 
-# only what this project adds, e.g. mise use -g python@3.13.0 && mise reshim
+# only what this project adds, e.g. its languages, read-only in /opt/mise
 ```
 
-The template's [Dockerfile](../relay/templates/devcontainer/.devcontainer/Dockerfile) shows how to pre-install language versions.
+The template's [Dockerfile](../relay/templates/devcontainer/.devcontainer/Dockerfile) shows how to pre-install language versions; [docs/languages.md](../docs/languages.md) explains it.
 
 ## What is in the image
 

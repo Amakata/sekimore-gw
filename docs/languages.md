@@ -62,6 +62,32 @@ RUN mise use -g php@8.3.26
 
 The system node is read-only, so `npm install -g` fails with EACCES. Install a CLI as a mise tool
 instead: `HOME=/root mise install --system npm:<package>@<version>` (or `pnpm@<version>`).
+The same goes for a system ruby: `gem install` fails; use bundler, or `gem install --user-install`.
+
+### Rust
+
+Not through mise: mise's rust goes through rustup and keeps the toolchain in root's `~/.rustup`,
+which the user cannot read, so the user's rustup downloads it again into its own home. Install
+it with rustup into `/opt/rustup` and `/opt/cargo` instead, as the template's Dockerfile does:
+
+```dockerfile
+USER root
+ENV RUSTUP_HOME=/opt/rustup
+RUN umask 022 \
+ && curl --proto '=https' -sSf https://sh.rustup.rs \
+    | env CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain 1.99.1 -c rustfmt -c clippy \
+ && chmod -R a-w /opt/rustup /opt/cargo
+ENV CARGO_HOME=/home/vscode/.cargo PATH="${PATH}:/opt/cargo/bin"
+```
+
+- The toolchain is fixed in the image. A project's `rust-toolchain.toml` has to name the same
+  version, or rustup tries to install another one into the read-only directory and fails; so do
+  `rustup update`, `rustup component add` and a person's `mise use rust@…`, which runs the same
+  rustup. Change the version in the Dockerfile and rebuild.
+- cargo's registry and build cache stay in the user's `~/.cargo`.
+- Login shells need `/opt/cargo/bin` and the two variables back in `/etc/profile.d`; the
+  template writes `/etc/profile.d/10-rust.sh`.
 
 ## One person: in the container
 
@@ -87,6 +113,7 @@ The download goes through the gateway, so its hosts have to be in `allow_domains
 | python (prebuilt), uv | `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` |
 | most others (aqua, GitHub releases) | `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `api.github.com` |
 | yarn | `repo.yarnpkg.com` |
+| ruby (precompiled) | `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, and `tuf-repo-cdn.sigstore.dev` for the signature check |
 | mise itself, for any of them (the version lists) | `mise.jdx.dev`, `mise-versions.jdx.dev` |
 
 A refused download names its host in `sgw web` / `sgw audit`.
@@ -105,7 +132,9 @@ Docker's apt repository.
 - The template no longer copies `~/.local/share/mise/installs` to `installs-default`, and
   post-create no longer copies that into the mise-store volume.
 
-What to change in a project's Dockerfile, by what it does now:
+A Dockerfile from the template of 0.2.73 or later (#444) already installs the 0.3 way: its
+languages in `/opt/mise`, Rust in `/opt/rustup` and `/opt/cargo`. It needs no change, and the 0.3
+template installs the same. An older or edited one, by what it does now:
 
 | It does | Change it to |
 |---|---|
@@ -115,7 +144,7 @@ What to change in a project's Dockerfile, by what it does now:
 | `node@24`, `php@8.3`, `latest` | `x.y.z`: a vague version may resolve to another one than the image's, and mise installs that in the volume (PHP from source) |
 | `npm install -g <cli>` | `HOME=/root mise install --system npm:<cli>@<v>` (or `pnpm@<v>`) |
 | relies on writing under `/usr/local/share` | a directory of its own, created and chowned in the Dockerfile |
-| rust from the Dockerfile | each person: `mise use -g rust@<v>` (rustup does not work from the system directory) |
+| rust through mise in the Dockerfile (`mise use -g rust@<v>` or `mise install --system rust@<v>`) | rustup into `/opt/rustup` and `/opt/cargo`, as the template does ([Rust](#rust)): mise's rust keeps the toolchain in a home the user cannot read |
 
 The mise-store volume may still hold the versions the old way copied into it, and a version there
 wins over the same one in the image. Start it empty once: remove the volume (`docker volume rm

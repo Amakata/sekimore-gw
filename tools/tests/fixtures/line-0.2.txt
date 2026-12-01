@@ -1,0 +1,1446 @@
+# sgw line snapshot: 0.2.87
+# Written by `cargo run -q --bin line-snapshot -- <tag>` in tools/; do not edit by hand (#629)
+===== file: base/Dockerfile
+# syntax=docker/dockerfile:1.7
+#
+# sgw-devcontainer-base
+# Base image for Amakata personal-dev devcontainers that sit behind sekimore-gw.
+#
+# What's baked in:
+#   - mcr.microsoft.com/devcontainers/base:bookworm  (provides vscode user uid=1000, git, sudo, etc.)
+#   - common shell tooling (fzf, iproute2, jq, vim, rsync, ...)
+#   - DB client dev headers (libpq-dev, default-libmysqlclient-dev)
+#   - git-delta
+#   - zsh + oh-my-zsh + plugins
+#   - mise (jdx/mise) — unified version manager for python/node/ruby/php/rust/...
+#     (no specific language versions — those are downstream's responsibility).
+#     shims are on PATH via ENV, so non-interactive subprocesses (Claude Code
+#     tool invocations, `docker exec cmd`, make, etc.) resolve language binaries
+#     without needing `mise activate` to run.
+#   - sgw-install-ai, which a project image runs to install Claude Code, Codex and the
+#     Anthropic skills (#405: not in this image; they are not ours to redistribute)
+#   - sekimore-gw agent-setup script (at /usr/local/bin/sekimore-agent-setup.sh)
+#   - AWS CLI v2                (== devcontainers/features/aws-cli)
+#   - Docker CE + buildx + compose plugin   (== devcontainers/features/docker-in-docker)
+#
+# What is NOT baked in (intentionally case-specific):
+#   - GitHub CLI (gh). Deliberately absent: api.github.com is reached through the relay's 443
+#     passthrough, which forwards without reading, so a `gh` holding a token would act on GitHub
+#     with none of the per-action permissions the relay enforces (pr:merge and the rest) and
+#     against repositories outside the project. `sekimore` covers the same ground through the
+#     agent API, where each action is checked and audited (#62)
+#   - sekimore-gw service itself (runs as a separate compose service)
+#   - /workspace contents, .env, config.yml, zsh rc.d overlays
+#   - anything pinned to a specific project layout
+# ---------------------------------------------------------------------------
+# sekimore-gw image: source of the sekimore-relay binary (static musl) and the
+# agent-setup script. Taking both from the SAME tag keeps them in lock-step.
+# Override for local testing: --build-arg SEKIMORE_GW_IMAGE=sekimore-gw:relay-dev
+# ---------------------------------------------------------------------------
+ARG SEKIMORE_GW_IMAGE=ghcr.io/amakata/sekimore-gw:0.2.87
+FROM ${SEKIMORE_GW_IMAGE} AS sekimore-gw
+
+FROM mcr.microsoft.com/devcontainers/base:bookworm
+
+ARG USERNAME=vscode
+ARG TARGETARCH
+
+# ---------------------------------------------------------------------------
+# Base apt packages
+# ---------------------------------------------------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      fzf \
+      iptables \
+      iproute2 \
+      iputils-ping \
+      dnsutils \
+      jq \
+      nano \
+      vim \
+      pv \
+      wget \
+      curl \
+      ca-certificates \
+      unzip \
+      sudo \
+      rsync \
+      gnupg \
+      media-types \
+      chromium \
+      fonts-noto-cjk \
+      fonts-noto-color-emoji \
+      # DB client dev headers
+      libpq-dev default-libmysqlclient-dev \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# #339: GID 20 is the Mac's `staff`. Debian gives it to `dialout` (serial ports, which a dev
+# container has no use for), and Dev Containers' updateRemoteUserUID changes neither the UID nor
+# the GID when the host's GID is already taken — so on a Linux VM built with the Mac's 501:20 the
+# user stayed 1000:1000 and files written in the container were not the VM user's. Moved aside.
+RUN if [ "$(getent group dialout | cut -d: -f3)" = 20 ]; then groupmod -g 9920 dialout; fi \
+    && ! getent group 20 >/dev/null
+
+# Ensure default vscode user has access to /usr/local/share
+RUN chown -R ${USERNAME}:${USERNAME} /usr/local/share
+
+# Persist zsh history via a well-known path (devcontainer mounts /commandhistory).
+RUN mkdir -p /commandhistory \
+    && touch /commandhistory/.zsh_history \
+    && chown -R ${USERNAME} /commandhistory
+
+# Orientation hint for tools that special-case devcontainers.
+ENV DEVCONTAINER=true
+
+RUN mkdir -p /workspace /home/${USERNAME}/.claude \
+    && chown -R ${USERNAME}:${USERNAME} /workspace /home/${USERNAME}/.claude
+
+WORKDIR /workspace
+
+# ---------------------------------------------------------------------------
+# git-delta
+# ---------------------------------------------------------------------------
+ARG GIT_DELTA_VERSION=0.18.2
+RUN ARCH=$(dpkg --print-architecture) && \
+    wget -q "https://github.com/dandavison/delta/releases/download/${GIT_DELTA_VERSION}/git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb" && \
+    dpkg -i "git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb" && \
+    rm "git-delta_${GIT_DELTA_VERSION}_${ARCH}.deb"
+
+# ---------------------------------------------------------------------------
+# AWS CLI v2  (replaces ghcr.io/devcontainers/features/aws-cli:1)
+# ---------------------------------------------------------------------------
+RUN set -eux; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) AWS_ARCH=x86_64 ;; \
+        arm64) AWS_ARCH=aarch64 ;; \
+        *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    cd /tmp; \
+    curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" -o awscliv2.zip; \
+    unzip -q awscliv2.zip; \
+    ./aws/install; \
+    rm -rf awscliv2.zip aws
+
+# ---------------------------------------------------------------------------
+# Docker CE + buildx + compose  (replaces ghcr.io/devcontainers/features/docker-in-docker:2)
+# ---------------------------------------------------------------------------
+COPY scripts/install-docker.sh /tmp/install-docker.sh
+RUN USERNAME=${USERNAME} bash /tmp/install-docker.sh && rm /tmp/install-docker.sh
+
+# dockerd startup helper. Consumers call this from postStartCommand.
+COPY scripts/docker-init.sh /usr/local/bin/docker-init.sh
+RUN chmod +x /usr/local/bin/docker-init.sh
+
+# ---------------------------------------------------------------------------
+# zsh / oh-my-zsh / plugins  (as vscode user)
+# ---------------------------------------------------------------------------
+USER ${USERNAME}
+ENV SHELL=/bin/zsh
+
+# zsh plugins (oh-my-zsh is already installed in the devcontainers base image)
+RUN git clone --depth 1 https://github.com/zsh-users/zsh-completions.git           ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-completions && \
+    git clone --depth 1 https://github.com/zsh-users/zsh-autosuggestions.git       ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-autosuggestions && \
+    git clone --depth 1 https://github.com/zsh-users/zsh-syntax-highlighting.git   ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-syntax-highlighting && \
+    git clone --depth 1 https://github.com/zdharma-continuum/fast-syntax-highlighting.git ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/fast-syntax-highlighting && \
+    git clone --depth 1 https://github.com/marlonrichert/zsh-autocomplete.git      ${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}/plugins/zsh-autocomplete
+
+# ---------------------------------------------------------------------------
+# mise (jdx/mise) — unified version manager
+#
+# mise itself, and the node codex runs on (below). A project bakes its languages into the system
+# directory, /opt/mise (#375, docs/languages.md).
+#
+# The older way still works: install into ~/.local/share/mise/installs (the user's data
+# directory) and stage a copy at ~/.local/share/mise/installs-default
+# so a devcontainer that mounts an empty volume there can restore via:
+#   rsync -a --ignore-existing \
+#     ~/.local/share/mise/installs-default/ \
+#     ~/.local/share/mise/installs/
+#   mise reshim
+# ---------------------------------------------------------------------------
+USER root
+# Pinned, from the GitHub release by sha256 rather than from mise's apt repository: that carries
+# only the newest version, and 2026.10.17 picked up the day it came out failed the build (#436,
+# fixed by the sudo env_file below, #440). Bumped by hand after the image builds with the new
+# version; the sums are the release's SHASUMS256.txt.
+ARG MISE_VERSION=2026.10.17
+ARG MISE_SHA256_AMD64=17565e268c5542d8ce944321e17af81e0b741b65af4aa7e8e010ee77376a4aa3
+ARG MISE_SHA256_ARM64=cac510e51793ad45e65fe92305bdbe4309c9c60b5907badbc7eba111738ab08f
+RUN set -eux; \
+    case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
+        amd64) MISE_ARCH=x64;   MISE_SHA256="${MISE_SHA256_AMD64}" ;; \
+        arm64) MISE_ARCH=arm64; MISE_SHA256="${MISE_SHA256_ARM64}" ;; \
+        *) echo "unsupported arch: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    cd /tmp; \
+    curl -fsSL "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-${MISE_ARCH}.tar.gz" \
+      -o mise.tar.gz; \
+    echo "${MISE_SHA256}  mise.tar.gz" | sha256sum -c -; \
+    tar xzf mise.tar.gz; \
+    install -m 0755 mise/bin/mise /usr/bin/mise; \
+    install -Dm 0644 mise/man/man1/mise.1 /usr/share/man/man1/mise.1; \
+    rm -rf mise.tar.gz mise; \
+    mise --version
+
+USER ${USERNAME}
+
+# #375: the system data directory. Languages a project bakes into its image go here, root-owned
+# and read-only: `mise install --system …`, or `COPY --from=` a prebuilt language image, then
+# `HOME=/root mise reshim --system && chmod -R a-w /opt/mise` (docs/languages.md). The user's
+# mise reads it and never writes it; what a person adds with `mise use -g` stays in
+# ~/.local/share/mise/installs (the mise-store volume), and wins for the same version. Not under
+# /usr/local/share: that is handed to the user below, and mise refuses a system directory a user
+# owns. Only an environment variable sets it.
+ENV MISE_SYSTEM_DATA_DIR=/opt/mise
+USER root
+RUN install -d -m 0755 /opt/mise /opt/mise/installs /opt/mise/shims
+# #440: and the same directory for root under sudo. Since 2026.10.8 every install directory, the
+# system one too, holds a `global` link to the version the user's global config selects, so the
+# user's `mise use -g` rewrites a link in /opt/mise, through `sudo mise __publish-system-install`.
+# sudo resets the environment and the helper reads no config file (/etc/mise included), so it fell
+# back to /usr/local/share/mise and refused /opt/mise. env_file sets the value for every sudo
+# command from this root-owned file. Why not env_keep, which the mise docs suggest: that passes
+# the user's own value through, and lets the user aim root's mise at a directory of its choosing;
+# env_file is a fixed value, and the user's is ignored. Adds nothing the user could not do:
+# vscode already has passwordless sudo, and the helper writes only inside /opt/mise.
+RUN printf 'MISE_SYSTEM_DATA_DIR=/opt/mise\n' > /etc/sudo-mise.env \
+ && chmod 0644 /etc/sudo-mise.env \
+ && printf 'Defaults env_file=/etc/sudo-mise.env\n' > /etc/sudoers.d/mise-system-dir \
+ && chmod 0440 /etc/sudoers.d/mise-system-dir \
+ && visudo -c
+USER ${USERNAME}
+
+# Put the mise shims directory on PATH for EVERY process — including non-login
+# and non-interactive ones (Claude Code tool subprocesses, `docker exec cmd`,
+# postCreateCommand, make, etc.). /etc/profile.d is NOT read by those paths,
+# so we rely on Docker ENV here. `mise activate` in the zsh rc.d adds the
+# interactive-only cd hook on top of this. The user's shims first, then the system's (#375).
+ENV PATH="/home/${USERNAME}/.local/share/mise/shims:/opt/mise/shims:${PATH}"
+
+# ...and put it back for LOGIN shells, which is the one path ENV does not cover.
+# Debian's /etc/profile assigns PATH rather than appending to it, so a login shell
+# (`docker exec -l`, `sh -lc`, a terminal a person opens) throws the line above away
+# and loses node and npm with it (#60). /etc/profile.d runs after that
+# assignment, so this is where it goes back.
+USER root
+RUN printf '%s\n' \
+      '# mise shims: /etc/profile assigns PATH, so a login shell would drop the image ENV (#60)' \
+      'case ":$PATH:" in' \
+      '  *":/opt/mise/shims:"*) ;;' \
+      '  *) PATH="/opt/mise/shims:$PATH" ;;' \
+      'esac' \
+      'case ":$PATH:" in' \
+      '  *":$HOME/.local/share/mise/shims:"*) ;;' \
+      '  *) PATH="$HOME/.local/share/mise/shims:$PATH" ;;' \
+      'esac' \
+      'export PATH' \
+    > /etc/profile.d/05-mise-shims.sh && chmod 0644 /etc/profile.d/05-mise-shims.sh
+USER ${USERNAME}
+
+
+# Claude Codeの設定ファイルを配置
+USER root
+RUN mkdir -p /etc/claude-code
+COPY managed-settings.json /etc/claude-code/managed-settings.json
+
+# ---------------------------------------------------------------------------
+# The node codex runs on
+# #405: Claude Code, Codex and the Anthropic skills are not in this image. A project's image
+# installs them with sgw-install-ai (below), when the person who uses it builds it. The node
+# stays: sgw-install-ai puts codex on it, a node of its own in the system directory, so whatever
+# node a project or a person selects, codex keeps running (#375). Pinned: `lts` moved with every
+# base rebuild.
+# ---------------------------------------------------------------------------
+ARG NODE_VERSION=24.21.0
+USER root
+RUN umask 022 && \
+    HOME=/root mise install --system "node@${NODE_VERSION}" && \
+    HOME=/root mise reshim --system && \
+    chmod -R a-w /opt/mise
+# sgw-install-ai: the template's Dockerfile runs it. The node codex goes on is written in here
+COPY scripts/sgw-install-ai /usr/local/bin/sgw-install-ai
+RUN sed -i "s/@NODE_VERSION@/${NODE_VERSION}/" /usr/local/bin/sgw-install-ai && \
+    chmod 0755 /usr/local/bin/sgw-install-ai
+USER ${USERNAME}
+# The user's default node, as before, now the same pinned version: a project that never named a
+# node still has one, and a downstream image that copies its installs keeps getting it.
+# #393: and the user's mise directories, made by the user here. The mise-store volume is mounted
+# on installs; where the image lacks it, Docker creates the mount point and its missing parents as
+# root, and the user's `mise reshim` can no longer write its shims
+RUN mise use -g "node@${NODE_VERSION}" \
+ && mkdir -p "$HOME/.local/share/mise/installs" "$HOME/.local/share/mise/shims"
+
+# ---------------------------------------------------------------------------
+# Default zsh rc.d snippets
+#
+# Staged at /etc/skel/zsh-rc.d/. Downstream post-create scripts can copy
+# these into ~/.config/zsh/rc.d/ (same pattern as envs-default):
+#   rsync -a --ignore-existing /etc/skel/zsh-rc.d/ "$HOME/.config/zsh/rc.d/"
+# Projects can override or add more snippets as needed.
+# ---------------------------------------------------------------------------
+USER root
+COPY zsh-config/rc.d/ /etc/skel/zsh-rc.d/
+RUN chown -R ${USERNAME}:${USERNAME} /etc/skel/zsh-rc.d/
+
+USER root
+# ---------------------------------------------------------------------------
+# sekimore-gw agent-setup script + sekimore-relay CLI
+#
+# Both come from the sekimore-gw image (see the sekimore-gw stage at the top),
+# so the devcontainer can run `sudo /usr/local/bin/sekimore-agent-setup.sh`
+# without a network fetch, and `sekimore` / `sekimore-relay agent ...` talk to
+# the relay with the project token that agent-setup writes to
+# /etc/sekimore-agent/env.
+#
+# Last on purpose. The relay binary changes with every sekimore-gw release and
+# nothing below depends on these three files, so a gateway bump invalidates only
+# these layers — not node or the oh-my-zsh plugins, which is
+# what made every bump a full re-pull.
+# ---------------------------------------------------------------------------
+COPY --from=sekimore-gw /usr/local/bin/sekimore-relay /usr/local/bin/sekimore-relay
+# sgw-agent is the AI's command (#257): sekimore-relay agent with the env file and the token
+# refresh built in, and `sgw-agent setup` is what the container needs from the gateway at every
+# start (agent-setup.sh, ported). `sekimore` is its former name and execs it; sgw-post-start is
+# the one line postStartCommand runs
+COPY --from=sekimore-gw /usr/local/bin/sgw-agent /usr/local/bin/sgw-agent
+COPY scripts/sekimore /usr/local/bin/sekimore
+COPY scripts/sgw-post-start /usr/local/bin/sgw-post-start
+RUN chmod +x /usr/local/bin/sgw-agent /usr/local/bin/sekimore-relay /usr/local/bin/sekimore /usr/local/bin/sgw-post-start
+RUN mkdir -p /etc/sekimore-agent
+
+USER ${USERNAME}
+WORKDIR /workspace
+===== file: base/scripts/check-upgrading.py
+#!/usr/bin/env python3
+"""UPGRADING has to have been looked at for the gateway this image takes.
+
+Most releases ask nothing of a user, so "there is a section per version" would be the wrong
+check — it would force an empty entry for every quiet release and teach people to write filler.
+What has to happen every time is the *decision*: does this release make someone edit a file they
+own? The marker records that the decision was made, and this fails when it has not been.
+
+It went wrong without one. The published sample went four releases without `gw:unlock`, and from
+gateway 0.2.19 that leaves a user unable to reach the GitHub API and unable to add a task that
+works — because `sgw.sh` is missing `gw-tty` too (sgw-devcontainer-base#27).
+"""
+
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+# UPGRADING sits at the repository root since the move into sekimore-gw (#235)
+FILES = [ROOT.parent / "UPGRADING.md", ROOT.parent / "UPGRADING.ja.md"]
+DOCKERFILE = ROOT / "Dockerfile"
+
+_MARKER = re.compile(r"^<!-- reviewed-up-to: (\d+(?:\.\d+)*) -->")
+_PINNED = re.compile(r"^ARG SEKIMORE_GW_IMAGE=\S+:(\d+(?:\.\d+)*)\s*$", re.M)
+
+
+def version(s: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in s.split("."))
+
+
+def main() -> int:
+    m = _PINNED.search(DOCKERFILE.read_text(encoding="utf-8"))
+    if not m:
+        print("FAIL: no ARG SEKIMORE_GW_IMAGE=<image>:<version> in Dockerfile", file=sys.stderr)
+        return 1
+    pinned = m.group(1)
+
+    failed = False
+    for path in FILES:
+        head = path.read_text(encoding="utf-8").splitlines()[:1]
+        got = _MARKER.match(head[0]) if head else None
+        if not got:
+            print(
+                f"FAIL: {path.name} must start with `<!-- reviewed-up-to: X.Y.Z -->`",
+                file=sys.stderr,
+            )
+            failed = True
+            continue
+        if version(got.group(1)) < version(pinned):
+            print(
+                f"FAIL: {path.name} was reviewed up to {got.group(1)}, but this image takes "
+                f"gateway {pinned}.\n"
+                f"      Read what changed between them. If a release makes someone edit a file "
+                f"they own\n"
+                f"      (config.yml / mise.toml / sgw.sh / docker-compose.yml), add a section. "
+                f"If none does,\n"
+                f"      just move the marker to {pinned} — that is the point of it.",
+                file=sys.stderr,
+            )
+            failed = True
+        else:
+            print(f"ok    {path.name} reviewed up to {got.group(1)} (image takes {pinned})")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+===== file: base/scripts/docker-init.sh
+#!/usr/bin/env bash
+#
+# dockerd entrypoint helper, baked into the base image.
+#
+# Starts dockerd in the background if it is not already running.
+# Intended to be called from the consuming devcontainer.json's
+# postStartCommand.
+#
+# Equivalent of the init script in
+# ghcr.io/devcontainers/features/docker-in-docker:2.
+
+set -e
+
+if [ -S /var/run/docker.sock ] && docker info >/dev/null 2>&1; then
+    exit 0
+fi
+
+sudo rm -f /var/run/docker.pid /var/run/docker.sock 2>/dev/null || true
+
+sudo sh -c 'nohup dockerd > /var/log/dockerd.log 2>&1 &'
+
+for _ in $(seq 1 30); do
+    if docker info >/dev/null 2>&1; then
+        exit 0
+    fi
+    sleep 1
+done
+
+echo "dockerd failed to start within 30s — see /var/log/dockerd.log" >&2
+exit 1
+===== file: base/scripts/install-docker.sh
+#!/usr/bin/env bash
+#
+# Install Docker CE + buildx + compose plugin.
+#
+# This is a simplified equivalent of
+# ghcr.io/devcontainers/features/docker-in-docker:2
+# baked into the base image at build time.
+#
+# Runtime privileges (NET_ADMIN, cgroup, /var/lib/docker volume, dockerd startup)
+# are still the responsibility of the consuming devcontainer.json /
+# docker-compose.yml.
+
+set -eux
+
+USERNAME="${USERNAME:-vscode}"
+
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    lsb-release \
+    iptables \
+    pigz \
+    xz-utils
+
+# Add Docker's official GPG key and repository
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/debian/gpg \
+    | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+chmod a+r /etc/apt/keyrings/docker.gpg
+
+ARCH="$(dpkg --print-architecture)"
+CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")"
+
+echo \
+  "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \
+  ${CODENAME} stable" > /etc/apt/sources.list.d/docker.list
+
+apt-get update
+apt-get install -y --no-install-recommends \
+    docker-ce \
+    docker-ce-cli \
+    containerd.io \
+    docker-buildx-plugin \
+    docker-compose-plugin
+
+# Allow the non-root user to use docker without sudo.
+if ! getent group docker >/dev/null 2>&1; then
+    groupadd docker
+fi
+usermod -aG docker "${USERNAME}"
+
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+===== file: base/scripts/sekimore
+#!/bin/sh
+# sekimore — the former name of sgw-agent, the AI's command for the relay (#257). It stays for a
+# few releases so that guides and habits have time to move; everything it did (the env file,
+# the token refresh) is in the binary now.
+exec /usr/local/bin/sgw-agent "$@"
+===== file: base/scripts/sgw-install-ai
+#!/bin/sh
+# sgw-install-ai — install the AI tools into a project's dev-container image (#405).
+#
+#   sgw-install-ai [claude] [codex] [skills]      (no argument: all three)
+#
+# The base image ships none of them: Claude Code and the Anthropic skills are not ours to
+# redistribute, and Codex is left out with them so the base carries no AI agent. This script holds
+# no third-party code; it downloads each tool when it runs, which is when the person who uses the
+# image builds it. The template's .devcontainer/Dockerfile calls it as root, right after FROM:
+#
+#   USER root
+#   RUN sgw-install-ai
+#   USER vscode
+#
+#   claude  Claude Code, with claude.ai/install.sh, for the user ($SGW_AI_USER, default vscode):
+#           ~/.local/bin/claude
+#   codex   OpenAI Codex (npm @openai/codex) in /opt/codex, on the base's own pinned node in
+#           /opt/mise, started through /usr/local/bin/codex with that node named, so whatever node
+#           a project or a person selects, codex keeps running (#375)
+#   skills  the official Anthropic skills (pptx, docx, xlsx, pdf) in /etc/skel/.claude/skills/,
+#           which sgw-post-start copies into ~/.claude/skills/ at every start
+set -eu
+
+# The node codex runs on: the base's, written in when the base is built
+NODE_VERSION=@NODE_VERSION@
+user=${SGW_AI_USER:-vscode}
+
+usage() {
+  echo "usage: sgw-install-ai [claude] [codex] [skills]   (no argument: all three)" >&2
+  exit 2
+}
+
+[ "$(id -u)" = 0 ] || {
+  echo "sgw-install-ai: run it as root (USER root before the RUN line in the Dockerfile)" >&2
+  exit 1
+}
+
+install_claude() {
+  home=$(getent passwd "$user" | cut -d: -f6)
+  [ -n "$home" ] || {
+    echo "sgw-install-ai: no user $user (set SGW_AI_USER)" >&2
+    exit 1
+  }
+  echo "[sgw-install-ai] Claude Code for $user"
+  su "$user" -s /bin/sh -c 'cd "$HOME" && curl -fsSL https://claude.ai/install.sh | bash -s stable'
+}
+
+install_codex() {
+  node_bin=/opt/mise/installs/node/$NODE_VERSION/bin
+  [ -x "$node_bin/node" ] || {
+    echo "sgw-install-ai: the base's node $NODE_VERSION is not at $node_bin" >&2
+    exit 1
+  }
+  echo "[sgw-install-ai] Codex in /opt/codex, on node $NODE_VERSION"
+  cache=$(mktemp -d)
+  (umask 022 && PATH="$node_bin:$PATH" HOME=/root \
+    npm install -g --prefix /opt/codex --cache "$cache" @openai/codex)
+  rm -rf "$cache"
+  printf '#!/bin/sh\nexec %s/node /opt/codex/lib/node_modules/@openai/codex/bin/codex.js "$@"\n' \
+    "$node_bin" > /usr/local/bin/codex
+  chmod 0755 /usr/local/bin/codex
+  chmod -R a-w /opt/codex
+}
+
+# Claude Code resolves skills only from ~/.claude/skills/ or <workspace>/.claude/skills/, so they
+# are staged here and sgw-post-start copies them there at every start (#407)
+install_skills() {
+  echo "[sgw-install-ai] the Anthropic skills in /etc/skel/.claude/skills"
+  tmp=$(mktemp -d)
+  git clone --quiet --depth 1 --filter=blob:none --sparse \
+    https://github.com/anthropics/skills.git "$tmp/skills"
+  git -C "$tmp/skills" sparse-checkout set skills/pptx skills/docx skills/xlsx skills/pdf
+  install -d -m 0755 /etc/skel/.claude/skills
+  for s in pptx docx xlsx pdf; do
+    rm -rf "/etc/skel/.claude/skills/$s"
+    cp -r "$tmp/skills/skills/$s" /etc/skel/.claude/skills/
+  done
+  rm -rf "$tmp"
+}
+
+[ $# -gt 0 ] || set -- claude codex skills
+for what in "$@"; do
+  case $what in
+    claude | codex | skills) ;;
+    *) usage ;;
+  esac
+done
+for what in "$@"; do
+  "install_$what"
+done
+===== file: base/scripts/sgw-post-start
+#!/bin/sh
+# sgw-post-start — what the dev container runs at every start (devcontainer.json's
+# postStartCommand, one line). Five steps, in this order:
+#   0. the named volumes handed to this user, when they belong to another uid (#339)
+#   1. sudo -E sgw-agent setup     DNS and the route to the gateway, the proxy environment, the
+#                                  keys, the project token, known_hosts, ~/.ssh/config, git's
+#                                  signing settings, the agent guide, the credential helper taken
+#                                  out. -E hands every SEKIMORE_* variable of .env through sudo
+#   2. the skills staged in /etc/skel/.claude/skills/ copied into ~/.claude/skills/ (#407)
+#   3. docker-init.sh              the inner Docker daemon
+#   4. .devcontainer/scripts/post-create.sh of the project, when it has one
+# The SGW_* variables below exist for the tests (base/tests/test_sgw_post_start.sh).
+set -e
+ws=${SGW_WORKSPACE:-/workspace}
+# #339: on a Linux host, Dev Containers' updateRemoteUserUID gives this user the host's uid (501,
+# say). The named volumes keep the uid they were first written with — 1000 — and so do the image's
+# own directories, which updateRemoteUserUID does not touch beyond the home folder. Each one is
+# handed over only when its top belongs to someone else, so a start where nothing changed costs a
+# stat per directory and nothing more. On Docker Desktop the uid stays 1000 and this does nothing.
+uid=${SGW_UID:-$(id -u)}
+gid=${SGW_GID:-$(id -g)}
+for d in ${SGW_OWNED_DIRS:-"$HOME/.claude" "$HOME/.local/share/mise" "$HOME/.local/share/mise/installs" /commandhistory /pnpm-store /usr/local/share}; do
+  [ -e "$d" ] || continue
+  [ "$(stat -c %u "$d")" = "$uid" ] && continue
+  echo "[sgw-post-start] $d belongs to uid $(stat -c %u "$d"), handing it to $uid:$gid"
+  ${SGW_CHOWN:-sudo chown} -R "$uid:$gid" "$d"
+done
+sudo -E "${SGW_AGENT_BIN:-/usr/local/bin/sgw-agent}" setup
+# #407: sgw-install-ai stages the Anthropic skills in /etc/skel, which only a new user gets, and
+# Claude Code reads skills only from ~/.claude/skills/. Each staged skill replaces the one of its
+# name, so it follows the image; skills of other names are left alone. A skill that cannot be
+# copied is reported and the start goes on: the Docker daemon and post-create matter more.
+skel=${SGW_SKEL_SKILLS:-/etc/skel/.claude/skills}
+for s in "$skel"/*/; do
+  [ -d "$s" ] || continue
+  name=$(basename "$s")
+  { mkdir -p "$HOME/.claude/skills" && rm -rf "$HOME/.claude/skills/$name" &&
+    cp -R "$skel/$name" "$HOME/.claude/skills/$name"; } ||
+    echo "[sgw-post-start] could not copy the skill $name into $HOME/.claude/skills" >&2
+done
+"${SGW_DOCKER_INIT:-/usr/local/bin/docker-init.sh}"
+post_create=${SGW_POST_CREATE:-$ws/.devcontainer/scripts/post-create.sh}
+if [ -f "$post_create" ]; then
+  sh "$post_create"
+fi
+===== file: relay/templates/devcontainer/.devcontainer/.env.sample
+TZ=Asia/Tokyo
+
+# Use the @users.noreply.github.com address from https://github.com/settings/emails.
+GIT_AUTHOR_NAME=Name
+GIT_AUTHOR_EMAIL=xxx+xxx@users.noreply.github.com
+GIT_COMMITTER_NAME=Name
+GIT_COMMITTER_EMAIL=xxx+xxx@users.noreply.github.com
+
+# Replace with a name of this project's own. Volumes are keyed by it.
+DEVCONTAINER_ID=sgw-sample
+
+# sekimore-relay (docker-compose.relay.yml): the operator's ssh-agent socket, which sekimore-gw
+# uses to authenticate to upstream git.
+#   Docker Desktop (Mac): the default /run/host-services/ssh-auth.sock is right (Docker Desktop
+#                         forwards the host's agent there)
+#   Linux host / VM:      name the DIRECTORY the Mac's agent is forwarded into (RemoteForward
+#                         /home/<user>/.sekimore/agent.sock; docs/remote-ssh.md). The gateway reads
+#                         agent.sock inside it by name, so a socket sshd recreates needs no sgw recreate:
+#                         -> SEKIMORE_AGENT_SOCK=/home/<user>/.sekimore
+SEKIMORE_AGENT_SOCK=/run/host-services/ssh-auth.sock
+# Whether registering the disposable key and issuing the project token happens by itself:
+# auto | manual
+SEKIMORE_BOOTSTRAP=auto
+
+# Do not stop post-create with an ERROR when the operator's ssh-agent is forwarded into dev
+# (discouraged; set it to 1 only while tracking down a cause)
+# SEKIMORE_ALLOW_AGENT_FORWARD=1
+
+# The comment on the AI's signing key (the Title it gets on GitHub).
+# Default: "sekimore-agent-signing: <SEKIMORE_PROJECT> / <git user.name> <user.email>"
+# SEKIMORE_PROJECT=your-project-name
+# SEKIMORE_SIGNING_KEY_COMMENT=sekimore-agent-signing: your-project-name / Your Name <you@example.com>
+===== file: relay/templates/devcontainer/.devcontainer/.gitignore
+.env
+===== file: relay/templates/devcontainer/.devcontainer/Dockerfile
+# syntax=docker/dockerfile:1.7
+#
+# sgw-sample devcontainer image
+#
+# Builds on sgw-devcontainer-base. Only project-specific extras go here.
+# Base tools (zsh, mise, aws-cli, docker, sekimore agent-setup script, ...)
+# are already baked in.
+FROM ghcr.io/amakata/sgw-devcontainer-base:0.2.87
+
+# Claude Code, Codex and the Anthropic skills: not in the base image, downloaded here when you
+# build this image. `sgw-install-ai claude codex skills` picks; remove the lines for none of them
+USER root
+RUN sgw-install-ai
+USER vscode
+
+# ---------------------------------------------------------------------------
+# Language build dependencies
+#
+# mise builds PHP from source (php-build), and Ruby too where it has no
+# precompiled one, so the required -dev headers are installed here. The common
+# block also covers native gem and cargo extensions; the PHP block is commented
+# out and should be uncommented together with the PHP install lines below.
+# ---------------------------------------------------------------------------
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      # Common build tooling (Ruby + cargo native ext + PHP all share these)
+      build-essential autoconf pkg-config \
+      libssl-dev libreadline-dev zlib1g-dev \
+      libyaml-dev libffi-dev libgmp-dev \
+    # Uncomment the following lines to enable PHP build deps:
+    #  bison re2c \
+    #  libxml2-dev libsqlite3-dev libcurl4-openssl-dev \
+    #  libbz2-dev libzip-dev libonig-dev \
+    #  # Image libs (GD)
+    #  libpng-dev libjpeg-dev libfreetype6-dev libwebp-dev libavif-dev \
+    #  # PHP extensions commonly required by CMSes (Adobe Commerce etc.)
+    #  libtidy-dev libxslt1-dev libsodium-dev libicu-dev \
+    && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
+# Language versions, baked into the image root-owned and read-only (#444, docs/languages.md).
+#
+# Adjust versions to taste (x.y.z, not `latest`), or remove the ones you don't need.
+#
+# mise's system directory, /opt/mise (MISE_SYSTEM_DATA_DIR in the base image): installed as
+# root, shims published with `mise reshim --system`, then closed with `chmod -R a-w`. Why not
+# the user's `mise use -g` into ~/.local/share/mise/installs: docker-compose.yml mounts the
+# mise-store volume there, which hides what the image put there, and the user could overwrite
+# it. The volume keeps only what a person adds in the container, and a version there wins over
+# the same version here.
+#
+# The base image puts the mise shims, the user's then /opt/mise/shims, first in ENV PATH, so the
+# languages resolve from non-interactive processes too (Claude Code tool calls, `docker exec`,
+# postCreateCommand), and a script in /etc/profile.d adds them back for login shells.
+#
+# Being read-only, the system node and ruby take no global packages: `npm install -g` and
+# `gem install` fail. Install a CLI as a mise tool (docs/languages.md), and gems with bundler
+# or `gem install --user-install`.
+# ---------------------------------------------------------------------------
+ARG PYTHON_VERSION=3.13.0
+ARG NODE_VERSION=22.11.0
+ARG RUBY_VERSION=3.3.6
+# PHP builds from source for minutes; a prebuilt language image is quicker (docs/languages.md).
+# Uncomment to enable it (also uncomment the PHP build deps above):
+# ARG PHP_VERSION=8.3.12
+
+# MISE_PYTHON_GITHUB_ATTESTATIONS=false: python-build-standalone artifacts for some versions
+# (3.13.0 included) lack attestations, and mise then refuses them. For this command only, so a
+# version a person installs later is still checked.
+RUN umask 022 \
+ && HOME=/root MISE_PYTHON_GITHUB_ATTESTATIONS=false mise install --system \
+      "python@${PYTHON_VERSION}" \
+      "node@${NODE_VERSION}" \
+      "ruby@${RUBY_VERSION}" \
+ && HOME=/root mise reshim --system \
+ && chmod -R a-w /opt/mise
+# Uncomment to enable PHP (and add php@${PHP_VERSION} to `mise use -g` below):
+# RUN umask 022 \
+#  && HOME=/root mise install --system "php@${PHP_VERSION}" \
+#  && HOME=/root mise reshim --system \
+#  && chmod -R a-w /opt/mise
+
+# ---------------------------------------------------------------------------
+# Rust: rustup into /opt/rustup and /opt/cargo, root-owned and read-only.
+#
+# Why not mise: its rust goes through rustup and keeps the toolchain in root's ~/.rustup, which
+# the user cannot read, so the user's rustup downloads it again into its own home. The
+# toolchain is fixed in the image: a project's rust-toolchain.toml has to name this version, or
+# rustup tries to install another one into the read-only directory and fails; so do
+# `rustup update`, `rustup component add` and a person's `mise use rust@…`, which runs the same
+# rustup on RUSTUP_HOME. Change it here and rebuild. cargo's registry and build cache stay in
+# the user's ~/.cargo.
+# ---------------------------------------------------------------------------
+ARG RUST_VERSION=1.99.1
+ENV RUSTUP_HOME=/opt/rustup
+RUN umask 022 \
+ && curl --proto '=https' -sSf https://sh.rustup.rs \
+    | env CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain "${RUST_VERSION}" -c rustfmt -c clippy \
+ && chmod -R a-w /opt/rustup /opt/cargo
+ENV CARGO_HOME=/home/vscode/.cargo \
+    PATH="${PATH}:/opt/cargo/bin"
+# Login shells: Debian's /etc/profile assigns PATH and drops the ENV above, as with the base's
+# mise shims (#60)
+RUN printf '%s\n' \
+      'case ":$PATH:" in *":/opt/cargo/bin:"*) ;; *) PATH="$PATH:/opt/cargo/bin" ;; esac' \
+      'export PATH RUSTUP_HOME=/opt/rustup CARGO_HOME="$HOME/.cargo"' \
+    > /etc/profile.d/10-rust.sh \
+ && chmod 0644 /etc/profile.d/10-rust.sh
+
+USER vscode
+# Records the versions as the user's defaults; nothing is downloaded or copied
+RUN mise use -g "python@${PYTHON_VERSION}" "node@${NODE_VERSION}" "ruby@${RUBY_VERSION}"
+
+WORKDIR /workspace
+===== file: relay/templates/devcontainer/.devcontainer/config/config.sample.yml
+# Sekimore Gateway - AI Agent Security Gateway
+# Sample Configuration for sgw-sample
+#
+# This file is the whole menu. Every key the gateway reads appears here: the ones this sample
+# sets, and the rest commented out with their default and a line on why you would change one.
+#
+# Your settings go in `config.yml` beside this file, which is where the gateway reads them and
+# which `sgw init` starts as a copy of this one. Edit that, and delete what you do not need.
+# `sgw update` keeps this sample current and never writes `config.yml`, so after an update diff
+# the two to see what the new version added.
+#
+# `config.yml` sits in the worktree, so the dev container can write it. `reload:` below decides
+# when a change to it is applied - see that key before you hand work to an agent.
+
+name: SGW Example | Sekimore
+description: SGW Example
+
+# Allowed Domain List
+# Wildcard notation: ".example.com" allows "*.example.com", "*.*.example.com", etc.
+# Anything not listed gets no DNS answer, so a new dependency host is added here.
+allow_domains:
+  # AI: Claude Code
+  - api.anthropic.com
+  - platform.claude.com
+  - claude.ai                            # signing in with a Claude account
+  - downloads.claude.ai                  # the native build's downloads
+  - storage.googleapis.com               # Claude Code's distribution bucket (updates). Also a place anyone
+                                         # can write to, so it goes through the relay under domain_handlers
+  # AI: Codex
+  - auth.openai.com                      # signing in with a ChatGPT account
+  - chatgpt.com                          # Codex on a ChatGPT plan
+  - ab.chatgpt.com
+  - sdmntprnorthcentralus.oaiusercontent.com   # served content; the region in the name may differ for you,
+                                               # in which case the Web UI lists the one that was refused
+  - developers.openai.com
+  - learn.chatgpt.com
+  # - api.openai.com                     # Codex with an API key instead of a ChatGPT account
+  # debian
+  - deb.debian.org
+  # github
+  - github.com
+  - codeload.github.com                  # where github.com/<org>/<repo>/archive/... redirects: source tarballs
+  - api.github.com
+  - raw.githubusercontent.com
+  - release-assets.githubusercontent.com
+  # vscode
+  - main.vscode-cdn.net
+  - www.vscode-unpkg.net
+  - marketplace.visualstudio.com
+  - packages.microsoft.com
+  # docker
+  - registry-1.docker.io
+  - auth.docker.io
+  - docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com
+  - production.cloudflare.docker.com
+  # python
+  - www.python.org
+  - pypi.org
+  - .pythonhosted.org
+  # nodejs
+  - npmjs.com
+  - nodejs.org
+  - .npmjs.org
+  # mise: a version a person adds in the container with `mise use -g` (docs/languages.md)
+  - mise.jdx.dev                         # mise's own lookups
+  - mise-versions.jdx.dev                # the version lists
+  - objects.githubusercontent.com        # GitHub release downloads (python, uv, aqua tools)
+  # - repo.yarnpkg.com                   # yarn
+  # docker compose service names
+  - sekimore-gw
+  - dev
+
+# Ignored Domain List (hidden from UI dashboard, but DNS resolves normally)
+# Use it for noisy harmless domains - telemetry, health checks.
+ignore_domains: []
+
+# Blocked Domain List. Checked before the allow list, so it wins over a wildcard above.
+block_domains: []
+
+# Allowed IP List (direct access, with no DNS answer needed)
+# Do NOT include external DNS servers (e.g. 8.8.8.8): an agent could resolve anything through one
+# and the DNS filter would never see it. The addresses behind allow_domains are allowed
+# automatically, as the resolution results, so this list is for hosts that have no name.
+allow_ips: []
+
+# Blocked IP List
+block_ips: []
+
+# Proxy Configuration (HTTP/HTTPS proxy)
+#
+# `enabled` runs Squid inside the gateway. Turning it off stops Squid, its cache and its access
+# log - DNS filtering, the firewall and the relay are separate and keep working without it.
+#
+# `upstream_proxy` is a different decision: it sends Squid's traffic, and the relay's own requests
+# (the device flow, the GitHub API), through a corporate proxy. Set it only where one is required.
+# It is read only while `enabled` is true, and a proxy that does not answer makes `gw:login` time
+# out, which reads like the upstream being unreachable.
+#
+# A domain listed under `domain_handlers` as github / https-relay / deny is refused by Squid
+# automatically. Squid resolves names through Docker's DNS and so never sees the DNS filter's
+# answers; served here, a relayed domain would stay reachable through `https_proxy=<gateway>:3128`
+# and skip the relay's policy.
+proxy:
+  enabled: false                          # run Squid (not: enable upstream proxying - see above)
+  port: 3128                              # proxy port
+  cache_enabled: true                     # cache responses
+  cache_size_mb: 1000                     # cache size (MB)
+  upstream_proxy: proxy.example.com:3128  # corporate proxy, "host:port". Ignored while enabled is false
+  # upstream_proxy_tls: false             # default false. TLS on the hop to the upstream proxy itself
+  #
+  # gw 0.2.22: the credential belongs in the secret store, not here and not in the environment:
+  #   sgw proxy-credential set        (gw 0.2.62+: the per-person values proxy_user / proxy_password,
+  #                                    also settable one at a time with `sgw var set proxy_user`)
+  # gw 0.2.62+: write "{name}" in the two fields below to name other keys, e.g. "{corp/proxy_user}";
+  # each person keeps their own value with `sgw var set corp/proxy_user`.
+  # Written here it is readable from the dev container, because this file is in the worktree. The
+  # environment is not the answer either: `.devcontainer/.env` is the dev service's own env_file,
+  # so anything in it becomes a variable in the agent's own process. Both are still read, so an
+  # existing deployment keeps working. The store is sealed at start-up, so Squid runs without
+  # upstream authentication until `mise run gw:unlock`.
+  upstream_proxy_username: null           # prefer `sgw proxy-credential set`, or "{proxy_user}"
+  upstream_proxy_password: null           # readable from dev if set here
+
+# Web UI language (gw 0.2.4+). auto = follow the browser's Accept-Language; a choice made in the
+# UI is remembered in a cookie and wins over this. Set en or ja to pin it.
+# CLI tools follow the environment instead: SEKIMORE_LANG / LC_ALL / LC_MESSAGES / LANG (default en).
+# ui:
+#   language: auto
+
+# Network Configuration
+# DNS itself has no settings: upstream is Docker's embedded resolver (127.0.0.11) on port 53 with
+# a 60-86400 s TTL clamp, fixed so that it cannot be pointed somewhere that breaks Squid.
+network:
+  # allowed_ports: [80, 443]     # gw 0.2.2+ destination TCP ports allowed towards the allowed domains
+                                 # and IPs. Empty (the default) means every port, as before; restricting
+                                 # it closes routes that leave over another protocol. Applied on restart
+  lan_subnets: []                # informational: the gateway detects its networks through the Docker API
+
+# Database Path
+database_path: "/data/security_gateway.db"
+
+# ---- sekimore-relay: git / GitHub API relay (docker-compose.relay.yml) ----
+# `git@github.com:Org/Repo.git` from dev is answered by the relay inside sekimore-gw
+# (DNS points github.com at the gateway), checked against this project policy and
+# forwarded upstream with the operator's ssh-agent. Remove this block (and the overlay
+# from devcontainer.json) to run without the relay.
+# When a change to this file takes effect (gw 0.2.13+). The file is writable from the dev
+# container and `auto` applies it on save, so an agent that has read a hostile prompt can
+# rewrite the rules holding it. A duration opens the window for that long after start-up and
+# then shuts on its own; reopen it while debugging with, on the docker host:
+#   docker compose exec sekimore-gw python -m src.maint reload-follow 30m
+#   docker compose exec sekimore-gw python -m src.maint reload-freeze   # before starting an agent
+reload: 30m                     # auto (apply on save) | manual | a duration
+
+domain_handlers:
+  github.com:
+    handler: github          # exact FQDN. More upstreams (e.g. GHES) need their own ssh_port (gw 0.2.0+)
+  # ghe.example.com:                              # a second upstream, e.g. GitHub Enterprise Server
+  #   handler: github
+  #   ssh_port: 2222                              # the second and later upstreams each need their own SSH port
+  #   ssh_options: [ProxyJump=bastion.example.com]  # gw 0.2.1+ passed to the upstream ssh with -o.
+                                                  #   Get the bastion's host key with `sekimore-relay keyscan`
+  #   ssh_options: ["ProxyJump={bastion}"]        # gw 0.2.62+ a per-person value from the secret store:
+                                                  #   each person runs `sgw var set bastion`, so the shared
+                                                  #   file names no one's account
+  #   api_base: https://ghe.example.com/api/v3    # gw 0.2.1+ when the API is not at the upstream's root
+  storage.googleapis.com:                         # Claude Code's updates come from here, and GCS takes a write
+    handler: https-relay                          #   to any bucket from anyone, so 443 goes through the relay
+                                                  #   under relay.https_max_upload_bytes (1 MiB by default)
+  # ghcr.io:                                      # gw 0.2.2+ https-relay: only 443 goes through the relay's
+  #   handler: https-relay                        #   passthrough, under a per-destination upload cap
+  #   max_upload_bytes: -1                        #   unlimited, for a destination you push images to.
+                                                  #   Omit it to use relay.https_max_upload_bytes below
+  # telemetry.example.com:
+  #   handler: deny                               # resolved and then refused, with a log line.
+                                                  # `splice` is the default handler: no relay, as before
+
+relay:
+  https: passthrough            # HTTPS to github.com is forwarded unchanged (reject = drop with a log line)
+  # https_max_upload_bytes: 1048576   # gw 0.2.2+ default 1 MiB. Per-connection cap on what dev may send
+                                      # upstream over the 443 passthrough - an exfiltration control, since
+                                      # ordinary GET and API calls send far less. -1 for unlimited
+  bootstrap: auto               # dev registers its disposable key and gets a project token automatically
+  token_ttl: 12h                # the wrapper `sekimore` re-runs the bootstrap when the token expires,
+                                # so this is not a reason to restart the container
+  # store:                      # gw 0.2.17+ how the secret store is unlocked when the relay starts
+  #   unlock: prompt            # prompt (the default: `mise run gw:unlock`) | file | env.
+                                # file and env put the passphrase at rest, which is what prompt avoids.
+                                # They exist for developing the gateway; not a deployment setting
+  # limits:                     # resource bounds, not policy. The defaults are shown so they can be found
+  #   cmd_max_bytes: 1048576            # longest SSH command line accepted from dev
+  #   adv_max_bytes: 16777216           # largest ref advertisement read from the upstream
+  #   api_body_max_bytes: 1048576       # largest API response body
+  #   session_timeout: 1h               # lifetime of one relayed session
+  #   idle_timeout: 5m                  # silence before a session is dropped
+  #   adv_timeout: 1m                   # waiting for the upstream's advertisement
+  #   max_sessions: 32                  # concurrent SSH sessions
+  #   max_passthrough_conns: 256        # concurrent 443 passthrough connections
+  project:
+    name: sgw-sample
+    repos:
+      # Fill in the repositories this project may touch. Everything else is denied.
+      - name: Amakata/sgw-devcontainer-base
+        mode: read-write        # read-only | read-write
+        bases: [main]           # branches a PR may target (push HEAD:refs/for/main); globs work: [main, "feat/*"]
+        # Each repo may override the project defaults below. Unset means "take the project's".
+        # push: ["sekimore/*"]          # branch globs a direct push may write
+        # tags: ["v*"]                  # tag globs this repo may push ([] denies every tag)
+        # delete: false                 # delete branches and tags on this repo
+        # delete_merged_branch: false   # gw 0.2.9+ `pr merge --delete-branch` on this repo
+        # merge_any_head: false         # gw 0.2.85+ `pr merge` of pull requests the agent did not open
+        # signed_tags: true             # gw 0.2.27+ this repo's tags must be signed
+        # permissions:                  # a delta on the project defaults; a deny wins at any layer
+        #   allow: [pr:merge]
+        #   deny: [issue:close]
+    # upstreams:                # gw 0.2.1+ a layer between the project defaults and the repos, shared by
+    #   ghe.example.com:        # every repo on one upstream. permissions is a diff; the rest are defaults
+    #     permissions: { allow: [pr:create], deny: [pr:merge] }
+    #     push: ["sekimore/*"]
+    #     tags: []
+    #     delete: false
+    #     delete_merged_branch: false
+    #     merge_any_head: false
+    #     signed_tags: true
+    #     repos:                # written without the host prefix; this upstream is implied
+    #       - { name: Corp/Internal, mode: read-write, bases: [main] }
+    #
+    # Permissions. `resource:action`; anything not listed is denied. All 34 keys are here, so a
+    # project turns one on by uncommenting it. `{allow: [...], deny: [...]}` also works.
+    # The commented ones are the consequential ones - each says what you are letting go of.
+    permissions:
+      # pull requests
+      - pr:create             # open a PR, and edit the title or body of one (`pr create` / `pr update`)
+      - pr:read               # state, CI checks, description, conversation and line comments
+      - pr:comment            # comment on a PR
+      - pr:request_review     # ask a person for a review
+      # - pr:review           # submit a review verdict. An opinion of record is a person's
+      # - pr:merge            # merge a PR. This is the decision the whole setup exists to keep with a human
+      # - pr:close            # close a PR, and reopen one
+      # - pr:label            # gw 0.2.15+ labels on a PR (GitHub serves PRs from the issues endpoints)
+      # - pr:assign           # gw 0.2.15+ assignees on a PR
+      # - pr:comment_update   # gw 0.2.34+ edit a comment the agent posted. Only the agent's own; a person's is refused
+      # - pr:comment_delete   # gw 0.2.34+ delete a comment the agent posted. Commenting is not the authority to erase
+      # - pr:resolve          # gw 0.2.59+ mark a review conversation as settled, and open one again. Answering
+      #                       #   someone's review note is not the authority to declare it dealt with
+      # - pr:check            # gw 0.2.63+ tick a task-list box in a PR or its comments, and change nothing else
+      # issues
+      - issue:create          # file an issue
+      - issue:read            # read issues and their comments
+      - issue:comment         # comment on an issue
+      - issue:label           # add and remove labels
+      - issue:update          # gw 0.2.15+ edit an issue's title or body
+      # - issue:close         # close an issue, and reopen one. Closing is a statement about the work
+      # - issue:assign        # add and remove assignees. It puts work on a named person
+      # - issue:comment_update  # gw 0.2.34+ edit a comment the agent posted. Only the agent's own; a person's is refused
+      # - issue:comment_delete  # gw 0.2.34+ delete a comment the agent posted. Commenting is not the authority to erase
+      # - issue:check         # gw 0.2.63+ tick a task-list box in an issue or its comments, and change nothing else
+      # CI
+      - ci:read               # workflow runs for a ref, which job failed, and its log
+      # - ci:rerun            # re-run and cancel runs. It spends Actions minutes and runs workflow code
+      #                       #   with the repository's secrets, which is why it is not part of ci:read
+      # - ci:dispatch         # gw 0.2.33+ start a workflow_dispatch run. Unlike ci:rerun, it can start a workflow
+      #                       #   that has never run here, e.g. a deploy
+      # the repository, and search
+      - repo:read             # the labels, assignable people and milestones this repository defines
+      - search:read           # search across every repository of the project
+      # Projects v2 boards. These do nothing until `boards:` below names a board
+      - project:read          # the items on a board, with their Status and other field values
+      - project:add_item      # put an issue or PR on a board
+      - project:update_item   # set a field on an item, e.g. move Status
+      # releases
+      - release:read          # read releases
+      # - release:create      # create a release for a tag already pushed, and edit one that stays a draft
+      # - release:publish     # take a release out of draft. --draft exists so a human can do the publishing
+      # Dependabot alerts (gw 0.2.28+). The upstream token needs the `security_events` scope, which
+      # logins before 0.2.28 did not ask for: run `mise run gw:login` again after upgrading
+      - security:read         # severity, package, manifest, advisory, first fixed version
+      # - security:dismiss    # dismiss an alert, and reopen one. Dismissing makes a vulnerability stop
+      #                       #   being shown, which is not the same act as reading it
+    # boards:                 # gw 0.2.7+: required before any project:* call. Written as the URL reads
+    #   - { org: acme, number: 3 }      # github.com/orgs/acme/projects/3
+    #   - { user: someone, number: 1 }  # github.com/users/someone/projects/1
+    #   - { org: acme, number: 5, permissions: [project:update_item] }   # gw 0.2.54+: a board's own delta, project:*
+    #   - { user: someone, number: 7, permissions: { deny: [project:add_item] } }  #   keys only; a list adds, deny wins
+    #   - { user: someone, number: 2, comment: "releases" }  # gw 0.2.64+: what the board is for; whoami shows it
+    # Omitted or empty refuses every Projects operation: a board's node id is opaque and says nothing
+    # about its owner, so without this list any board the upstream token can see would be reachable.
+    #
+    # The project-wide defaults. Each is overridable per upstream and per repo, above.
+    # push: ["sekimore/*"]    # branch globs a direct push may write. "sekimore/*" when unset
+    # tags: []                # tag globs that may be pushed. Empty (the default) denies every tag;
+                              # a release flow needs ["v*"]
+    # delete: false           # deleting branches and tags, and moving a tag already upstream - the two
+                              # leave the same result, so they are one permission
+    # delete_merged_branch: false   # gw 0.2.9+ whether `pr merge --delete-branch` may remove the branch it
+                                    # just merged. Only that branch, so it is not the authority `delete` is.
+                                    # Leave it off where the forge already does this
+    # merge_any_head: false   # gw 0.2.85+ (#553) whether `pr merge` may merge a pull request the agent
+                              # could not have opened itself: a head outside `push`, or in a fork (a
+                              # teammate's branch, a dependency bot's). Off: only its own. The base has
+                              # to match the repo's `bases` either way
+    # signed_tags: true       # gw 0.2.27+ true when unset: a pushed tag has to be an annotated tag object
+                              # carrying a signature (`git tag -s`, any format). Lightweight and unsigned
+                              # tags are refused. Presence is checked, not whose key it is
+===== file: relay/templates/devcontainer/.devcontainer/config/squid/squid.conf.template
+# Squid Proxy Configuration for AI Security Gateway
+# Generated by Sekimore orchestrator
+
+# Access Control Lists (ACLs)
+acl SSL_ports port 443
+acl Safe_ports port 80          # http
+acl Safe_ports port 443         # https
+acl Safe_ports port 53          # dns
+acl CONNECT method CONNECT
+
+# Allowed domains (dynamically generated)
+{ALLOWED_DOMAINS_ACL}
+
+# Domains another component owns (dynamically generated; empty when the relay is not in use)
+{RELAYED_DOMAINS_ACL}
+
+# Deny requests to non-safe ports
+http_access deny !Safe_ports
+http_access deny CONNECT !SSL_ports
+
+# Allow localhost
+http_access allow localhost manager
+http_access deny manager
+
+# Refuse the relayed domains before the allowlist is consulted
+{RELAYED_DOMAINS_RULE}
+
+# Allow whitelisted domains
+http_access allow allowed_domains
+
+# Deny all other access
+http_access deny all
+
+# Listening port
+http_port 3128
+
+# Cache settings
+{CACHE_CONFIG}
+
+# Upstream proxy (for a corporate proxy)
+{UPSTREAM_PROXY_CONFIG}
+
+# Logging
+access_log /var/log/squid/access.log squid
+cache_log /var/log/squid/cache.log
+
+# DNS settings
+dns_nameservers {DNS_NAMESERVERS}
+
+# Misc
+coredump_dir /var/spool/squid
+refresh_pattern ^ftp:           1440    20%     10080
+refresh_pattern ^gopher:        1440    0%      1440
+refresh_pattern -i (/cgi-bin/|\?) 0     0%      0
+refresh_pattern .               0       20%     4320
+===== file: relay/templates/devcontainer/.devcontainer/devcontainer.json
+{
+  "name": "sgw-sample | Secure Dev Environment",
+  "dockerComposeFile": ["docker-compose.yml", "docker-compose.relay.yml"],
+  "service": "dev",
+  "workspaceFolder": "/workspace",
+  "customizations": {
+    "vscode": {
+      "extensions": ["Anthropic.claude-code", "esbenp.prettier-vscode"],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "zsh",
+        "terminal.integrated.visualBell": "both",
+        "accessibility.signals.terminalBell": {
+          "sound": "on",
+          "announcement": "auto"
+        },
+        "accessibility.signals.sounds.volume": 100,
+        "audioCues.terminalBell": "on",
+        "audioCues.volume": 100,
+        // Keep the host's credentials out of dev (#392): the Dev Containers extension reads these
+        // from here when it sets the container up, so each project gets them without anyone
+        // editing their own settings. No Docker credential helper (the host's registry logins),
+        // no Git credential helper, and no Git answers from the host's GitHub sign-in
+        "dev.containers.dockerCredentialHelper": false,
+        "dev.containers.gitCredentialHelperConfigLocation": "none",
+        "git.terminalAuthentication": false,
+        "github.gitAuthentication": false
+      }
+    }
+  },
+  "remoteUser": "vscode",
+  "postStartCommand": "sgw-post-start",
+  "waitFor": "postStartCommand"
+}
+===== file: relay/templates/devcontainer/.devcontainer/docker-compose.relay.yml
+# sekimore-relay overlay (the relay that carries git and the GitHub API; shipped inside
+# sekimore-gw since 0.1.2).
+#
+# List it after docker-compose.yml in devcontainer.json's dockerComposeFile.
+# Without the relay, drop it from there and delete domain_handlers: / relay: from
+# config/config.yml.
+#
+# What it does:
+#   * Hands sekimore-gw the operator's ssh-agent (the relay authenticates to upstream git with
+#     it; the keys never leave the Mac).
+#       - Docker Desktop (Mac): Docker Desktop already forwards the host's agent to a fixed path
+#         inside the VM, /run/host-services/ssh-auth.sock. That is the default.
+#         `ssh-add -l` on the Mac has to list a key (add one with
+#         `ssh-add --apple-use-keychain ~/.ssh/<key>`).
+#       - Linux host / VM (docs/remote-ssh.md): the Mac forwards its agent into a fixed path
+#         (`RemoteForward /home/<user>/.sekimore/agent.sock ${SSH_AUTH_SOCK}`), and
+#         SEKIMORE_AGENT_SOCK names that DIRECTORY (/home/<user>/.sekimore). The gateway reads
+#         agent.sock inside it by name (#272), so the socket sshd recreates on every reconnect
+#         is picked up as it is. Naming the file instead pins its inode at start, and every
+#         reconnect then needs `sgw recreate`.
+#   * Keeps dev's disposable key (~/.ssh/sekimore) in a volume, so a rebuild does not change it.
+#   * Shares the signing key's socket between gateway and dev (sekimore-gw 0.2.29 and later, #59).
+#       - With relay.signing_key in config.yml, the gateway creates an agent socket at
+#         /run/sekimore/signing-agent.sock that exposes exactly one key of the host's ssh-agent.
+#         dev points SSH_AUTH_SOCK at it and runs `git commit`. The private key never enters dev.
+#       - That socket passes nothing but git signatures (SSHSIG, namespace=git), so it cannot be
+#         used to authenticate. The operator's other keys are hidden by fingerprint, even though
+#         they sit in the same agent.
+#       - Without relay.signing_key, this volume goes unused (dev generates a key as before).
+#
+# Assumes the operator's agent is not forwarded into dev (`ssh-add -l` inside dev lists the signing key alone).
+# How to stop the Dev Containers extension's implicit forwarding is in
+# doc/sgw-devcontainer-base/design/sekimore-relay-agent.md D-6.
+services:
+  sekimore-gw:
+    volumes:
+      - ${SEKIMORE_AGENT_SOCK:-/run/host-services/ssh-auth.sock}:/ssh-agent/agent.sock:ro
+      # The volume the signing socket lives in (used only when relay.signing_key is set)
+      - sekimore-signing:/run/sekimore
+    environment:
+      - SSH_AUTH_SOCK=/ssh-agent/agent.sock
+
+  dev:
+    volumes:
+      - sekimore-agent-keys:/home/vscode/.ssh/sekimore
+      # The same volume. Read-write because connect(2) to a unix socket needs write permission.
+      # The socket itself is 0600 and owned by the dev user: the uid sgw-agent setup reports on
+      # every start (1000 = vscode until then; the host's uid where updateRemoteUserUID changed it),
+      # or relay.signing_key.socket_uid when set.
+      - sekimore-signing:/run/sekimore
+    environment:
+      # Read by sekimore-agent-setup.sh (auto: register the key and fetch the token
+      # automatically / manual: the operator runs add-key and token by hand)
+      - SEKIMORE_BOOTSTRAP=${SEKIMORE_BOOTSTRAP:-auto}
+      # 1 makes post-create's agent-forwarding check a warning instead of an ERROR
+      # (discouraged; set it in .env)
+      - SEKIMORE_ALLOW_AGENT_FORWARD=${SEKIMORE_ALLOW_AGENT_FORWARD:-0}
+      # 1 keeps the credential helper for git over HTTPS — the route that borrows the operator's
+      # GitHub credentials from the host (discouraged)
+      - SEKIMORE_ALLOW_CREDENTIAL_HELPER=${SEKIMORE_ALLOW_CREDENTIAL_HELPER:-0}
+      # The signing key's comment (the Title it gets when registered on GitHub as a Signing Key).
+      # Default: "sekimore-agent-signing: <project> / <git user.name> <user.email>"
+      # <project> is SEKIMORE_PROJECT, the project's own name set in .env; it is optional
+      - SEKIMORE_PROJECT=${SEKIMORE_PROJECT:-}
+      - SEKIMORE_SIGNING_KEY_COMMENT=${SEKIMORE_SIGNING_KEY_COMMENT:-}
+
+volumes:
+  sekimore-agent-keys:
+    name: sekimore-agent-keys-${DEVCONTAINER_ID}
+  sekimore-signing:
+    name: sekimore-signing-${DEVCONTAINER_ID}
+===== file: relay/templates/devcontainer/.devcontainer/docker-compose.yml
+networks:
+  internal-net:
+    driver: bridge
+  internet:
+    driver: bridge
+
+services:
+  sekimore-gw:
+    image: ghcr.io/amakata/sekimore-gw:0.2.87
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_MODULE
+      - SYS_ADMIN
+    privileged: true
+    pid: host                 # the FORWARD rules that confine dev live in the host's DOCKER-USER chain
+    sysctls:
+      net.ipv4.ip_forward: "1"
+      net.ipv4.conf.all.send_redirects: "0"
+      net.ipv4.conf.default.send_redirects: "0"
+    networks:
+      internal-net: {}
+      internet: {}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./config:/etc/sekimore:ro
+      - ./config/squid:/etc/squid/templates:ro
+      - gateway-data:/data
+    environment:
+      - PROJECT_NAME=${COMPOSE_PROJECT_NAME}
+      - INTERNAL_NETWORK_NAME=${INTERNAL_NETWORK_NAME:-internal-net}
+      - INTERNET_NETWORK_NAME=${INTERNET_NETWORK_NAME:-internet}
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "sh", "-c", "ss -tuln | grep ':53 ' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: sleep infinity
+    init: true
+    volumes:
+      - claude-code-config:/home/vscode/.claude
+      - claude-code-commandhistory:/commandhistory
+      - pnpm-store:/pnpm-store
+      - mise-store:/home/vscode/.local/share/mise/installs
+      # overlayfs cannot be nested on overlayfs, so /var/lib/docker goes to a volume of its own
+      - docker-store:/var/lib/docker
+      - ..:/workspace:cached
+    environment:
+      - CLAUDE_CONFIG_DIR=/home/vscode/.claude
+      - PNPM_HOME=/pnpm-store
+      - PNPM_STORE_DIR=/pnpm-store
+      - npm_config_store_dir=/pnpm-store
+      - NODE_OPTIONS=--max-old-space-size=4096
+    env_file:
+      - .env
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    privileged: true          # For docker in docker
+    networks:
+      internal-net: {}
+    dns:
+      - 127.0.0.1
+    dns_search: []
+    depends_on:
+      sekimore-gw:
+        condition: service_healthy
+
+volumes:
+  claude-code-config:
+    name: claude-code-config-${DEVCONTAINER_ID}
+  claude-code-commandhistory:
+    name: claude-code-commandhistory-${DEVCONTAINER_ID}
+  pnpm-store:
+    name: pnpm-store-${DEVCONTAINER_ID}
+  docker-store:
+    name: docker-store-${DEVCONTAINER_ID}
+  mise-store:
+    name: mise-store-${DEVCONTAINER_ID}
+  gateway-data:
+    name: gateway-data-${DEVCONTAINER_ID}
+===== file: relay/templates/devcontainer/.devcontainer/scripts/post-create.sh
+#!/bin/zsh
+set -e
+
+echo "=== sgw-sample devcontainer post-create ==="
+
+# ---------------------------------------------------------------------------
+# Restore mise installs from an image-staged copy: only for an image that still
+# stages one. The template's Dockerfile installs its languages into /opt/mise,
+# which the mise-store volume does not hide, and stages nothing, so this is
+# skipped (#444).
+#
+# Why it stays: `sgw update` replaces this file, an unedited one, while a
+# Dockerfile the project edited keeps staging ~/.local/share/mise/installs-default
+# (the older way, docs/languages.md). docker-compose mounts the mise-store volume
+# onto ~/.local/share/mise/installs, which hides what such an image installed
+# there; on the first start the volume is empty, and this copies the staged copy
+# back. Later starts find it filled and rsync is a no-op. 0.3 drops it.
+# ---------------------------------------------------------------------------
+if [ -d "$HOME/.local/share/mise/installs-default" ]; then
+  echo "Restoring mise installs from installs-default..."
+  mkdir -p "$HOME/.local/share/mise/installs"
+  rsync -a --ignore-existing \
+    "$HOME/.local/share/mise/installs-default/" \
+    "$HOME/.local/share/mise/installs/"
+  if command -v mise >/dev/null 2>&1; then
+    # #393: a shim that cannot be written is not worth stopping the start for
+    mise reshim || echo "WARNING: mise reshim failed; check who owns ~/.local/share/mise (ls -ld ~/.local/share/mise)"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Deploy zsh rc.d snippets to ~/.config/zsh/rc.d/.
+#
+# Two-step copy:
+#   1. Copy base image defaults from /etc/skel/zsh-rc.d/
+#   2. Copy project-specific files from .devcontainer/zsh-config/rc.d/
+#
+# If both provide a file with the same name, the project one wins.
+# Files only in the base remain untouched.
+# ---------------------------------------------------------------------------
+mkdir -p "$HOME/.config/zsh/rc.d"
+
+echo "Copying base zsh rc.d defaults..."
+cp -r /etc/skel/zsh-rc.d/* "$HOME/.config/zsh/rc.d/"
+
+if [ -d /workspace/.devcontainer/zsh-config/rc.d ]; then
+  echo "Overriding with project-specific zsh rc.d..."
+  cp -r /workspace/.devcontainer/zsh-config/rc.d/* "$HOME/.config/zsh/rc.d/"
+fi
+
+# ---------------------------------------------------------------------------
+# .zshrc: source rc.d + enable plugins
+# ---------------------------------------------------------------------------
+if ! grep -q "Load XDG Base Directory configurations" "$HOME/.zshrc"; then
+  cat >> "$HOME/.zshrc" <<'EOF'
+
+# Load XDG Base Directory configurations
+if [ -d "$HOME/.config/zsh/rc.d" ]; then
+  for file in "$HOME/.config/zsh/rc.d"/*.zsh; do
+    [ -r "$file" ] && source "$file"
+  done
+  unset file
+fi
+EOF
+fi
+
+sed -i 's/^plugins=(git)$/plugins=(git zsh-completions zsh-autosuggestions zsh-syntax-highlighting fast-syntax-highlighting)/' "$HOME/.zshrc"
+
+
+# ---------------------------------------------------------------------------
+# sekimore-relay guardrail: the operator's (a human's) SSH key - the ssh-agent - must not be usable
+# from this AI container. Under the relay setup, authentication to GitHub happens inside sekimore-gw.
+# An operator's key visible here means the reversal of key propagation is not in place, so stop with an
+# error and point at the steps to take on the Mac (design D-6).
+# The AI signing key is not the operator's: SSH_AUTH_SOCK in dev points at the gateway's filtered
+# signing agent, which lists that key alone (SEKIMORE_SIGNING_KEY in /etc/sekimore-agent/env).
+# Stop only on a key other than that one, as sgw verify does.
+# The VS Code Dev Containers extension always forwards the agent into the container whenever VS Code
+# itself can use one (no setting turns it off: microsoft/vscode-remote-release#11413).
+# ---------------------------------------------------------------------------
+signing_fp=$(sed -n 's/^SEKIMORE_SIGNING_KEY=//p' /etc/sekimore-agent/env 2>/dev/null) || true
+if keys=$(ssh-add -l 2>/dev/null) && printf '%s\n' "$keys" | awk -v fp="$signing_fp" '$2 != fp {bad=1} END {exit !bad}'; then
+  if [ "${SEKIMORE_ALLOW_AGENT_FORWARD:-0}" = "1" ]; then
+    echo "⚠️  Your Mac's SSH key (ssh-agent) is usable from this container. Continuing because SEKIMORE_ALLOW_AGENT_FORWARD=1, but the AI can use your key."
+  else
+    {
+      echo ""
+      echo "❌ Start-up aborted: your Mac's SSH key (ssh-agent) is usable from this dev container."
+      echo "   This setup does not let the AI inside the container use your key. sekimore-gw authenticates to GitHub instead."
+      echo ""
+      echo "   How to fix it (on the Mac, in this order):"
+      echo "     1. Quit VS Code completely with Cmd+Q"
+      echo "     2. Run this in Terminal.app (a terminal inside VS Code will not do):"
+      echo "          cd <this project's folder> && mise run vscode"
+      echo "        -> VS Code starts with no access to the SSH key"
+      echo "     3. In that VS Code, run \"Dev Containers: Reopen in Container\""
+      echo "     4. Check: inside the container ssh-add -l lists only the signing key (or fails)"
+      echo ""
+      echo "   Why: the VS Code Dev Containers extension always forwards the key into the container when VS Code itself can use it (no setting turns it off)."
+      echo "        mise run vscode starts VS Code alone without showing it the SSH key. Docker Desktop (which hands the key to sekimore-gw) is unaffected."
+      echo "   To ignore this and start anyway: put SEKIMORE_ALLOW_AGENT_FORWARD=1 in .devcontainer/.env and Rebuild (not recommended)"
+      echo ""
+    } >&2
+    exit 1
+  fi
+fi
+
+# The guardrail's second part — taking out the HTTPS git credential helper the VS Code extension
+# plants — is .devcontainer/sgw/post-start.sh's. It runs on every start, before this file
+# (sgw-devcontainer-base 0.2.26).
+
+echo "✅ post-create done. Open a new terminal to pick up zsh settings."
+===== file: relay/templates/devcontainer/.devcontainer/zsh-config/rc.d/99-splash.zsh
+# Splash screen (project-specific overlay example)
+echo "╔════════════════════════════════════════╗"
+echo "║     sgw-sample Dev Environment          ║"
+echo "╚════════════════════════════════════════╝"
+echo ""
+echo "Available tools:"
+echo "  - aws:    $(aws --version 2>/dev/null || echo 'not installed')"
+echo "  - gh:     $(gh --version 2>/dev/null | head -1 || echo 'not installed')"
+echo "  - python: $(python -V 2>&1 || echo 'not installed')"
+echo "  - node:   $(node -v 2>/dev/null || echo 'not installed')"
+echo "  - php:    $(php -v 2>/dev/null | head -1 || echo 'not installed')"
+echo "  - claude: $(claude --version 2>/dev/null || echo 'not installed')"
+echo "────────────────────────────────────────"

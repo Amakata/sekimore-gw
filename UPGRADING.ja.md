@@ -123,7 +123,7 @@
 | 1,024 個を超えるアドレスの `allow_ips` / `block_ips` の範囲（`a-b`） | **gateway が起動しない**。reload なら拒否。CIDR で書く。0.3.0-alpha.9 からは `sgw config` が指摘するが、古い gateway の `sgw config` は指摘しないので、移る前に見る | 下の 0.3.0-alpha.9 |
 | gateway の compose の環境変数 `SEKIMORE_CORE` が `rust` 以外（`python` は 0.3.0-alpha.7 のためのもの。0.2 は読まない） | **gateway が起動しない**。行を消す | 下の 0.3.0-alpha.8 |
 | 0.3.0-alpha.5 より古い `sgw`（0.2 の `sgw` はすべて） | `sgw gw db-stats`、`sgw gw reload-follow` などログと反映のコマンドが失敗し、`sgw recreate` は起動の完了を見られない。先に 0.3 の `sgw` を入れる | 下の 0.3.0-alpha.8 |
-| 0.2 のやり方で言語を入れる、または `/usr/local/share` に書く Dockerfile | 変更が要る。言語は `/opt/mise` に入る | 下の 0.3.0-alpha.2 |
+| 0.2.73 より前の雛形のやり方で言語を入れる（利用者の `mise use -g` で入れて `installs-default` にコピーする）、または `/usr/local/share` に書く Dockerfile | 変更が要る。言語は `/opt/mise` に入る。0.2.73 以降の雛形の入れ方（言語は `/opt/mise`、Rust は `/opt/rustup`）はそのまま引き継がれる | 下の 0.3.0-alpha.2 |
 | `sgw shell` で手で使う `python`、`pip`、`python -m src.maint` | ない。`sekimore-relay maint …`。`--help` と拒否の文言は argparse のものではない | 下の 0.3.0-alpha.5、0.3.0-alpha.8 |
 | Web UI | `/docs`、`/redoc`、`/openapi.json` がなく、リクエストごとのアクセスログもない。読み取り専用のリポジトリは読む権限だけを示す。Squid の結果が既知でない proxy の行は、ブロックではなく `UNKNOWN` と表示する | 下の 0.3.0-alpha.4 |
 | ログのデータベース | `proxy_logs` は 0.2 が捨てた行（既知でない結果、読めない行、UTF-8 でない行）も残し、新しい `note` 列に印を付ける。`firewall_blocks` は IPv6 アドレスを丸ごと残す。データベースを読むスクリプトだけが気づく | [変更履歴](CHANGELOG.ja.md) 0.3.0-alpha.9 |
