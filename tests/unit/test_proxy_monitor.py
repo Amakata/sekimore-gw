@@ -3,11 +3,14 @@
 import asyncio
 import io
 import time
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from src.proxy_monitor import MAX_LINE, ProxyMonitor
+
+FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
 
 def describe_proxy_monitor():
@@ -380,6 +383,59 @@ def describe_every_line_squid_writes_is_a_row():
             ]
             assert monitor.noted_lines == 1
             assert not task.done()
+        finally:
+            await monitor.stop()
+            await asyncio.wait_for(task, timeout=5)
+
+    @pytest.mark.asyncio
+    async def it_makes_one_row_per_request_whatever_control_bytes_it_carried(tmp_path):
+        """#597: the file is read with universal newlines, so a lone CR ends a line. A CR Squid
+        wrote from a request would let a client write a second line: a row for a request that
+        never happened. Squid 6.13 writes none (CR ends the URL or the header value it is in and
+        the rest is dropped; LF ends the request line), so each request is one row from the
+        client that sent it.
+
+        The fixture is what the image's Squid wrote with the gateway's ``squid`` logformat, one
+        line per request, for: a path holding CR then a forged log line (spaces as %20); the same
+        with raw spaces; a path holding LF (two lines); a CONNECT target holding CR; a method
+        holding CR; a path holding NUL; a path holding VT; a path holding 0xff; an origin's
+        Content-Type holding CR, SOH, ESC and DEL.
+        """
+        fixture = (FIXTURES / "squid_access_control_bytes.txt").read_bytes()
+        assert b"\r" not in fixture
+        log_path = tmp_path / "access.log"
+        log_path.write_bytes(b"")
+        monitor = ProxyMonitor(db_path=str(tmp_path / "proxy.db"), log_path=str(log_path))
+        task = await _start_following(monitor)
+        base = "http://127.0.0.1:8080"
+        forged = (
+            "1700000000.000%20%20%20%20%20%200%2010.9.9.9%20TCP_MISS/200%201%20GET%20"
+            "http://forged.example/%20-%20HIER_DIRECT/1.2.3.4%20text/html"
+        )
+        try:
+            with open(log_path, "ab") as f:
+                f.write(fixture)
+            rows = await _rows(
+                monitor, 13, "SELECT client_ip, url, note FROM proxy_logs ORDER BY rowid"
+            )
+            assert rows == [
+                ("127.0.0.1", url, "undecodable" if "�" in url else None)
+                for url in [
+                    f"{base}/p{forged}",
+                    f"{base}/a",
+                    f"{base}/a",
+                    "error:transaction-end-before-headers",
+                    "hz.test:443",
+                    "EThttp://127.0.0.1:8080/",
+                    "error:invalid-request",
+                    f"{base}/p%0Bz",
+                    f"{base}/p�z",
+                    f"{base}/ct/0d",
+                    f"{base}/ct/01",
+                    f"{base}/ct/1b",
+                    f"{base}/ct/7f",
+                ]
+            ]
         finally:
             await monitor.stop()
             await asyncio.wait_for(task, timeout=5)
