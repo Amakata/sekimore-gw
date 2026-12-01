@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.2.87 -->
+<!-- reviewed-up-to: 0.2.88 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -46,6 +46,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.2.71 – 0.2.83 | [0.2.84](#0284-the-squid-template-is-read-from-where-the-template-mounts-it), **only if you have your own Squid template** |
 | 0.2.84 | [0.2.85](#0285-pr-merge-checks-the-pull-requests-base-and-head), **only if the agent merges pull requests** |
 | 0.2.85 – 0.2.86 | [0.2.87](#0287-sgw-update-stays-on-the-projects-line), **everyone, before 0.3.0 is out: take 0.2.87, so that `sgw update` keeps the project on 0.2** |
+| 0.2.87 | [0.2.88](#0288-sgw-moves-between-lines-safely), **only if you will move to 0.3: take 0.2.88 first** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1036,3 +1037,17 @@ the version in full (`sgw update --to 0.2.87`). A prerelease is taken only when 
 **An `sgw` older than 0.2.87 still moves to the newest release, whatever its line.** Once 0.3.0 is
 published, `sgw update --apply` with such an `sgw` takes a 0.2 project to 0.3.0. Take 0.2.87 before
 that: `sgw update --apply`, or `sgw self-update --version 0.2.87` after 0.3.0 is out.
+
+## 0.2.88 `sgw` moves between lines safely
+
+Nothing in your files changes. Take it before you move to 0.3: `sgw update --apply`. The 0.2.87
+`sgw` cannot read a 0.3 project's pins (`not pinned to an X.Y.Z tag`), replaces itself before it
+finds out that a move goes down a line, and leaves a 0.3 sidecar container running after you go
+back to 0.2. From 0.2.88:
+
+- `sgw update --to 0.3.x` (and `--notes --to 0.3.x`) says that this `sgw` cannot show 0.3's file
+  list and UPGRADING sections, and where to read them (the 0.3 line's UPGRADING, "From 0.2 to 0.3").
+- `sgw update --notes --since X.Y.Z` prints the UPGRADING sections from a version on.
+- `sgw update --to <a lower line>` refuses before it installs anything, and prints the way back.
+- `sgw recreate` removes the containers of services the project's compose files no longer define:
+  the 0.3 `sekimore-github` sidecar after a `git switch` back to 0.2.

@@ -12,6 +12,19 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.88 (2026-12-01)
+
+### Fix
+
+- `sgw update` never moves a project down a line: it refuses before installing anything and prints the way back (it used to replace `sgw` and then fail) (#637)
+- A 0.2 `sgw` reads the pins of a 0.3 project (it refused them as "not pinned to an X.Y.Z tag") (#637)
+- `sgw recreate` removes the containers of services the project's compose files no longer define, such as a 0.3 sidecar left running after going back to 0.2 (#637)
+- Wording: the version table's columns, an older target shown as older, the help's list of commands that keep their group (#637)
+
+### Enhancement
+
+- Moving to another line, the preview says what this `sgw` cannot show (the other line's file list and UPGRADING sections) and where to read; `sgw update --notes --since X.Y.Z` prints the sections from a version (#637)
+
 ## 0.2.87 (2026-12-01)
 
 ### Security
