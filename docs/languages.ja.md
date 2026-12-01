@@ -56,6 +56,27 @@ RUN mise use -g php@8.3.26
 ### npm のグローバルな道具
 
 system 側の node は読み取り専用なので、`npm install -g` は EACCES で失敗します。CLI は mise の道具として入れます: `HOME=/root mise install --system npm:<パッケージ>@<版>`（または `pnpm@<版>`）。
+system 側の ruby も同じで、`gem install` は失敗します。bundler か `gem install --user-install` を使います。
+
+### Rust
+
+mise では入れません。mise の rust は rustup 経由で、ツールチェーンを root の `~/.rustup` に置きます。ユーザーはそこを読めないので、ユーザーの rustup が自分のホームにダウンロードし直します。雛形の Dockerfile と同じく、rustup で `/opt/rustup` と `/opt/cargo` に入れます。
+
+```dockerfile
+USER root
+ENV RUSTUP_HOME=/opt/rustup
+RUN umask 022 \
+ && curl --proto '=https' -sSf https://sh.rustup.rs \
+    | env CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain 1.99.1 -c rustfmt -c clippy \
+ && chmod -R a-w /opt/rustup /opt/cargo
+ENV CARGO_HOME=/home/vscode/.cargo PATH="${PATH}:/opt/cargo/bin"
+```
+
+- ツールチェーンはイメージで固定されます。プロジェクトの `rust-toolchain.toml` は同じ版を書きます。違うと rustup が読み取り専用の場所に別の版を入れようとして失敗します。`rustup update`、`rustup component add`、各自の `mise use rust@…`（同じ rustup を動かす）も同じです。版は Dockerfile で変えてリビルドします。
+- cargo のレジストリとビルドのキャッシュは、各自の `~/.cargo` に置かれます。
+- ログインシェルでは `/opt/cargo/bin` と 2 つの変数を `/etc/profile.d` で足し戻します。雛形は `/etc/profile.d/10-rust.sh` を書きます。
+
 
 ## 各自: コンテナの中で入れる
 
@@ -76,6 +97,7 @@ mise use -p mise.local.toml node@24.21.0   # 同じことを自分だけに（mi
 | python（ビルド済み）、uv | `github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com` |
 | そのほか多く（aqua、GitHub のリリース） | `github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`、`api.github.com` |
 | yarn | `repo.yarnpkg.com` |
+| ruby（ビルド済み） | `github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`、署名の確認に `tuf-repo-cdn.sigstore.dev` |
 | mise 自身（どの言語でも。版の一覧） | `mise.jdx.dev`、`mise-versions.jdx.dev` |
 
 拒否されたダウンロードは、`sgw web` や `sgw audit` にホスト名が出ます。
@@ -89,7 +111,7 @@ Dockerfile のビルドはホストの docker が行い、gateway を通らな�
 - `/usr/local/share` をユーザーに渡さない（`chown -R vscode` をしない）。post-start も chown しない。
 - template は `~/.local/share/mise/installs` を `installs-default` にコピーしない。post-create もそれを mise-store の volume にコピーしない。
 
-プロジェクトの Dockerfile で変えること:
+0.2.73 以降の雛形の Dockerfile（#444）は、すでに 0.3 のやり方で入れています。言語は `/opt/mise`、Rust は `/opt/rustup` と `/opt/cargo` です。変える必要はなく、0.3 の雛形も同じものを入れます。それより古いか、書き換えた Dockerfile で変えること:
 
 | 今していること | 変え方 |
 |---|---|
@@ -99,6 +121,6 @@ Dockerfile のビルドはホストの docker が行い、gateway を通らな�
 | `node@24`、`php@8.3`、`latest` | `x.y.z`。あいまいな指定はイメージと違う版に解決され、mise がその版を volume に入れる（PHP ならソースビルドが始まる） |
 | `npm install -g <CLI>` | `HOME=/root mise install --system npm:<CLI>@<版>`（または `pnpm@<版>`） |
 | `/usr/local/share` の下に書き込む前提 | 専用のディレクトリを Dockerfile で作り、chown する |
-| Dockerfile で rust を入れている | 各自が `mise use -g rust@<版>`（rustup は system ディレクトリでは動かない） |
+| Dockerfile で rust を mise で入れている（`mise use -g rust@<版>` や `mise install --system rust@<版>`） | 雛形と同じく rustup で `/opt/rustup` と `/opt/cargo` に入れる（[Rust](#rust)）。mise の rust はユーザーが読めないホームにツールチェーンを置く |
 
 mise-store の volume には、以前のやり方でコピーされた版が残っていることがあります。volume 側の版は、イメージの同じ版より優先されます。一度だけ空にしてください。dev コンテナを止めて volume を消す（`docker volume rm mise-store-<id>`）か、docker-compose.yml で volume の名前を変えます。
