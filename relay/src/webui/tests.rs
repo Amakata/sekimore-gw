@@ -551,7 +551,7 @@ fn the_dashboard_is_english_by_default() {
 /// #587: a hostile line of Squid's log, recorded by the gateway's follower, is served inertly: the
 /// API returns its text as JSON strings (control characters escaped, markup as text), the rows the
 /// gateway records beyond Python's are told apart, and the page puts every field of a log entry
-/// through `escapeHtml`.
+/// through `escapeLog` (`escapeHtml`, and controls written out: #607).
 #[test]
 fn a_hostile_proxy_line_is_served_inertly() {
     use crate::gateway::pytext::Line;
@@ -660,7 +660,8 @@ fn a_hostile_proxy_line_is_served_inertly() {
     assert_eq!(actions.len(), 3);
     assert_eq!(actions.iter().filter(|a| **a == "UNKNOWN").count(), 2);
 
-    // the page: every `${log.…}` in a log entry's markup is escaped, or only tested
+    // the page: every `${log.…}` in a log entry's markup is escaped (#607: controls written out
+    // too), or only tested
     let html = include_str!("dashboard.html");
     let start = html.find("function buildLogEntry(log)").unwrap();
     let body = &html[start..start + html[start..].find("return entry;").unwrap()];
@@ -673,7 +674,7 @@ fn a_hostile_proxy_line_is_served_inertly() {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
             .unwrap();
         let rest = after[field_end..].trim_start();
-        let escaped = before.ends_with("escapeHtml(") || before.ends_with("escapeHtml(String(");
+        let escaped = before.ends_with("escapeLog(") || before.ends_with("escapeLog(String(");
         let tested = rest.starts_with('?') || rest.starts_with("||");
         assert!(
             escaped || tested,
@@ -685,4 +686,55 @@ fn a_hostile_proxy_line_is_served_inertly() {
     assert!(uses >= 8, "{uses}");
     let esc = html.find("function escapeHtml(str)").unwrap();
     assert!(html[esc..esc + 200].contains("div.textContent = str;"));
+}
+
+/// #607: a log field on the page has its control characters (C0, DEL, C1: `char::is_control`) and
+/// the bidirectional controls written out as `\u{…}`, after it is escaped as HTML, and no other
+/// character: a raw VT or ESC is invisible, and U+202E reorders what the operator reads.
+#[test]
+fn a_log_field_shows_control_and_bidi_characters_written_out() {
+    const BIDI: [char; 12] = [
+        '\u{61c}', '\u{200e}', '\u{200f}', '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}',
+        '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}',
+    ];
+    let html = include_str!("dashboard.html");
+    let f = &html[html.find("function escapeLog(str)").unwrap()..];
+    let f = &f[..f.find("\n        }\n").unwrap()];
+    assert!(f.contains("return escapeHtml(str).replace("), "{f}");
+    assert!(
+        f.contains("c => '\\\\u{' + c.charCodeAt(0).toString(16) + '}'"),
+        "{f}"
+    );
+    // the character class of the regex: `\uXXXX` and `\uXXXX-\uXXXX`, matched by UTF-16 unit
+    let class = &f[f.find("/[").unwrap() + 2..f.find("]/g").unwrap()];
+    let unit = |s: &str| -> u32 {
+        let h = s.strip_prefix("\\u").unwrap_or_else(|| panic!("{s}"));
+        u32::from_str_radix(&h[..4], 16).unwrap()
+    };
+    let mut ranges = vec![];
+    let mut rest = class;
+    while !rest.is_empty() {
+        let lo = unit(rest);
+        rest = &rest[6..];
+        let hi = match rest.strip_prefix('-') {
+            Some(r) => {
+                rest = &r[6..];
+                unit(r)
+            }
+            None => lo,
+        };
+        ranges.push(lo..=hi);
+    }
+    for c in (0..=0xffff).filter_map(char::from_u32) {
+        let shown = ranges.iter().any(|r| r.contains(&u32::from(c)));
+        assert_eq!(
+            shown,
+            c.is_control() || BIDI.contains(&c),
+            "{:?} (U+{:04X})",
+            c,
+            u32::from(c)
+        );
+    }
+    // the page's own text is not written out: only a log entry's fields go through escapeLog
+    assert_eq!(html.matches("escapeLog(").count(), 7);
 }
