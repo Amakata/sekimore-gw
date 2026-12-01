@@ -36,8 +36,13 @@ of the same tag) and, later, the `sgw` binaries. One version number, `pyproject.
 - `next` carries the 0.3 line. Until 0.3.0, it releases prereleases only: `v0.3.0-alpha.N`.
   Tag the merge commit on `next` the same way.
 - A prerelease tag publishes its own version tag on GHCR and nothing else (`0.3`, `0`, `latest`
-  stay where they were), and its Release is marked prerelease, so `releases/latest/download/` and
-  `sgw update` keep handing out the newest release.
+  stay where they were), and its Release is marked prerelease, so `releases/latest/download/` keeps
+  handing out the newest release, and `sgw update` never offers a prerelease to a project on a
+  release.
+- **0.3.0 is published only after a 0.2.x with Issue #619 (0.2.87) has been out.** From that
+  release, `sgw update` stays on the line the project's pins are on and only offers a newer one
+  (`sgw update --to 0.3`). An `sgw` older than that still moves a project to the newest release,
+  whatever its line: projects need a release's time to take 0.2.87 before there is a 0.3.0 to jump to.
 - Fixes land on `main` first. Merge `main` into `next` from time to time; do not rebase `next`.
 - Pull requests for the 0.3 line use `--base next`.
 
@@ -45,8 +50,8 @@ of the same tag) and, later, the `sgw` binaries. One version number, `pyproject.
 
 After 0.3.0, 0.2.x releases are still cut from `main`. None of them may move what means "the
 newest version" back to 0.2: the `latest` and `0` image tags (gateway and base) and GitHub's latest
-Release, which `releases/latest/download/` serves (`install.sh`, and the command `sgw update`
-prints to move sgw on). The workflows decide it by comparing versions, on both lines:
+Release, which `releases/latest/download/` serves (`install.sh` run without a version; the
+install command `sgw update` prints names its version). The workflows decide it by comparing versions, on both lines:
 
 - `scripts/release-tags.sh` takes the version being released and every `v*` tag, and prints the
   floating tags it takes: `X.Y` when no `X.Y.*` release is newer, `X` when no `X.*` is, `latest`

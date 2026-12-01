@@ -45,6 +45,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.2.69 – 0.2.70 | [0.2.71](#0271-claude-code-codex-and-the-skills-come-from-your-image), **everyone: check the Dockerfile has `sgw-install-ai`, then Rebuild Container** |
 | 0.2.71 – 0.2.83 | [0.2.84](#0284-the-squid-template-is-read-from-where-the-template-mounts-it), **only if you have your own Squid template** |
 | 0.2.84 | [0.2.85](#0285-pr-merge-checks-the-pull-requests-base-and-head), **only if the agent merges pull requests** |
+| 0.2.85 – 0.2.86 | [0.2.87](#0287-sgw-update-stays-on-the-projects-line), **everyone, before 0.3.0 is out: take 0.2.87, so that `sgw update` keeps the project on 0.2** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1020,3 +1021,18 @@ relay:
 Nothing to do if the agent merges only the pull requests it opened, against a base in `bases`.
 `sekimore-relay config` shows `merge_any_head=` per repository, and `sgw-agent whoami` says so
 where it is on.
+
+## 0.2.87 `sgw update` stays on the project's line
+
+Nothing in your files changes. From this release, `sgw update` — with `--apply` too, and the
+self-update it starts with — stays on the line the project's pins are on: a 0.2 project moves to
+the newest 0.2.x, never to 0.3. When a newer line is out, it says so in one line, with the command
+that moves there (`sgw update --to 0.3`) and the UPGRADING to read first. Moving down a line takes
+the version in full (`sgw update --to 0.2.87`). A prerelease is taken only when named in full:
+`sgw update --apply --to 0.3.0-alpha.11` installs that `sgw` and moves the project to it, and
+`--to 0.3` while 0.3 has only prereleases names the newest one and stops. `sgw self-update` without
+`--version` stays on its own line as well.
+
+**An `sgw` older than 0.2.87 still moves to the newest release, whatever its line.** Once 0.3.0 is
+published, `sgw update --apply` with such an `sgw` takes a 0.2 project to 0.3.0. Take 0.2.87 before
+that: `sgw update --apply`, or `sgw self-update --version 0.2.87` after 0.3.0 is out.
