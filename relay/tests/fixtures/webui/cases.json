@@ -106,7 +106,7 @@
   },
   {
    "name": "dashboard",
-   "ledger": "#587: the page styles the action UNKNOWN (a proxy row whose Squid result is in neither of Python's lists) with its own colour and mark instead of the blocked style; the Python page had no UNKNOWN. #607: a log entry's fields go through escapeLog, which writes out control and bidirectional-control characters after escapeHtml. the_dashboard_departs_only_by_the_unknown_style_and_escape_log holds the rest of the page to the record",
+   "ledger": "#587: the page styles the action UNKNOWN (a proxy row whose Squid result is in neither of Python's lists) with its own colour and mark instead of the blocked style; the Python page had no UNKNOWN. #607: a log entry's fields go through escapeLog, which writes out control and bidirectional-control characters after escapeHtml. Every value from data (a domain, an address, a count, a configuration field, an error text, a translated string with data in it) goes through escapeLog where it enters the markup, no value from data is put in an attribute, and the controls are bound in the script instead of in on... attributes. The page is served with Content-Security-Policy (its one inline script by hash), and every answer with X-Content-Type-Options: nosniff and Referrer-Policy: no-referrer; the record holds no such header. the_dashboard_departs_only_by_its_page holds the rest of each answer to the record and the page to the one the 0.2 line serves",
    "config": "name: Example GW\ndescription: An example gateway\nallow_domains: [example.com, .allowed.test, Mixed.Example.org]\nblock_domains: [bad.example.com, .blocked.test]\nignore_domains: [noise.example.com, .ignored.test]\n",
    "requests": [
     "/",

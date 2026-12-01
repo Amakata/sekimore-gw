@@ -321,7 +321,7 @@
         <h1>
             <span id="status-indicator" class="status-indicator status-disconnected"></span>
             <span id="gateway-name">Sekimore</span>
-            <select id="lang-select" onchange="setLang(this.value)" aria-label="Language" style="float: right; background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px; padding: 4px 8px; font-size: 13px;">
+            <select id="lang-select" aria-label="Language" style="float: right; background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px; padding: 4px 8px; font-size: 13px;">
                 <option value="en">English</option>
                 <option value="ja">日本語</option>
             </select>
@@ -330,14 +330,14 @@
 
         <!-- Tab navigation -->
         <div class="tabs">
-            <button class="tab active" onclick="switchTab('dashboard')" data-i18n="tab.dashboard">Dashboard</button>
-            <button class="tab" onclick="switchTab('allowed')" data-i18n="tab.allowed">Allowed Domains</button>
-            <button class="tab" onclick="switchTab('blocked')" data-i18n="tab.blocked">Blocked Domains</button>
-            <button class="tab" onclick="switchTab('unique')" data-i18n="tab.all">All Domains</button>
-            <button class="tab" onclick="switchTab('ignored')" data-i18n="tab.ignored">Ignored Domains</button>
-            <button class="tab" onclick="switchTab('blocked-ips')" data-i18n="tab.blocked_ips">Blocked IPs</button>
-            <button class="tab" onclick="switchTab('config')" data-i18n="tab.config">Config</button>
-            <button class="tab" onclick="switchTab('relay')" data-i18n="tab.relay">Relay</button>
+            <button class="tab active" data-tab="dashboard" data-i18n="tab.dashboard">Dashboard</button>
+            <button class="tab" data-tab="allowed" data-i18n="tab.allowed">Allowed Domains</button>
+            <button class="tab" data-tab="blocked" data-i18n="tab.blocked">Blocked Domains</button>
+            <button class="tab" data-tab="unique" data-i18n="tab.all">All Domains</button>
+            <button class="tab" data-tab="ignored" data-i18n="tab.ignored">Ignored Domains</button>
+            <button class="tab" data-tab="blocked-ips" data-i18n="tab.blocked_ips">Blocked IPs</button>
+            <button class="tab" data-tab="config" data-i18n="tab.config">Config</button>
+            <button class="tab" data-tab="relay" data-i18n="tab.relay">Relay</button>
         </div>
 
         <!-- Dashboard tab -->
@@ -405,8 +405,8 @@
 
         <!-- Control buttons -->
         <div class="controls">
-            <button data-i18n="btn.clear_logs" onclick="clearLogs()">Clear Logs</button>
-            <button data-i18n="btn.refresh_stats" onclick="refreshStats()">Refresh Stats</button>
+            <button data-i18n="btn.clear_logs" data-action="clearLogs">Clear Logs</button>
+            <button data-i18n="btn.refresh_stats" data-action="refreshStats">Refresh Stats</button>
         </div>
 
             <!-- Log view -->
@@ -429,7 +429,7 @@
         <div id="tab-blocked" class="tab-content">
             <h2 data-i18n="blocked.title" style="color: #58a6ff; margin-bottom: 20px;">Blocked Domains</h2>
             <div class="controls">
-                <button data-i18n="btn.refresh" onclick="loadBlockedDomains()">Refresh</button>
+                <button data-i18n="btn.refresh" data-action="loadBlockedDomains">Refresh</button>
             </div>
             <div class="domain-list" id="blocked-domains-list">
                 <div data-i18n="loading" class="empty-state">Loading...</div>
@@ -440,7 +440,7 @@
         <div id="tab-unique" class="tab-content">
             <h2 data-i18n="all.title" style="color: #58a6ff; margin-bottom: 20px;">All Domains (access statistics)</h2>
             <div class="controls">
-                <button data-i18n="btn.refresh" onclick="loadUniqueDomains()">Refresh</button>
+                <button data-i18n="btn.refresh" data-action="loadUniqueDomains">Refresh</button>
             </div>
             <div class="domain-list" id="unique-domains-list">
                 <div data-i18n="loading" class="empty-state">Loading...</div>
@@ -451,7 +451,7 @@
         <div id="tab-ignored" class="tab-content">
             <h2 data-i18n="ignored.title" style="color: #58a6ff; margin-bottom: 20px;">Ignored Domains</h2>
             <div class="controls">
-                <button data-i18n="btn.refresh" onclick="loadIgnoredDomains()">Refresh</button>
+                <button data-i18n="btn.refresh" data-action="loadIgnoredDomains">Refresh</button>
             </div>
             <div class="domain-list" id="ignored-domains-list">
                 <div data-i18n="loading" class="empty-state">Loading...</div>
@@ -462,7 +462,7 @@
         <div id="tab-blocked-ips" class="tab-content">
             <h2 data-i18n="ips.title" style="color: #58a6ff; margin-bottom: 20px;">Blocked IP Addresses</h2>
             <div class="controls">
-                <button data-i18n="btn.refresh" onclick="loadBlockedIPs()">Refresh</button>
+                <button data-i18n="btn.refresh" data-action="loadBlockedIPs">Refresh</button>
             </div>
             <div class="domain-list" id="blocked-ips-list">
                 <div data-i18n="loading" class="empty-state">Loading...</div>
@@ -472,7 +472,7 @@
         <div id="tab-config" class="tab-content">
             <h2 data-i18n="config.title" style="color: #58a6ff; margin-bottom: 20px;">Configuration</h2>
             <div class="controls">
-                <button data-i18n="btn.refresh" onclick="loadConfig()">Refresh</button>
+                <button data-i18n="btn.refresh" data-action="loadConfig">Refresh</button>
             </div>
 
             <h3 data-i18n="config.version" style="color: #e6edf3; margin-bottom: 15px;">Version</h3>
@@ -514,7 +514,7 @@
         <div id="tab-relay" class="tab-content">
             <h2 data-i18n="relay.title" style="color: #58a6ff; margin-bottom: 20px;">Relay</h2>
             <div class="controls">
-                <button data-i18n="btn.refresh" onclick="loadRelay()">Refresh</button>
+                <button data-i18n="btn.refresh" data-action="loadRelay">Refresh</button>
                 <span id="relay-disabled-note" data-i18n-html="relay.disabled_note" style="color: #8b949e; font-size: 13px; display: none;">
                     config.yml has no <code>domain_handlers: { &lt;domain&gt;: { handler: git-relay } }</code>, so the relay is not running
                 </span>
@@ -717,9 +717,9 @@
             }
 
             entry.innerHTML = `
-                <span class="log-time">${time}</span>
+                <span class="log-time">${escapeLog(time)}</span>
                 ${componentBadge}
-                <span class="log-action ${actionClass}">${emoji} ${escapeLog(log.action || '')}</span>
+                <span class="log-action ${actionClass}">${escapeLog(emoji)} ${escapeLog(log.action || '')}</span>
                 ${log.src_ip ? `<span class="log-ip" style="color: #8b949e;">from ${escapeLog(log.src_ip)}</span>` : ''}
                 ${log.domain ? `<span class="log-domain">${escapeLog(log.domain)}</span>` : ''}
                 ${log.dst_ip ? `<span class="log-ip">→ ${escapeLog(log.dst_ip)}${log.dst_port ? ':' + escapeLog(String(log.dst_port)) : ''}</span>` : ''}
@@ -776,14 +776,15 @@
             document.getElementById('logs').innerHTML = '';
         }
 
-        // Switch tabs
-        function switchTab(tabName) {
+        // Switch tabs (the tab's button, which names its tab in data-tab)
+        function switchTab(button) {
+            const tabName = button.dataset.tab;
             // Deactivate every tab and its content
             document.querySelectorAll('.tab').forEach(tab => tab.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active'));
 
             // Activate the requested tab and its content
-            event.target.classList.add('active');
+            button.classList.add('active');
             document.getElementById(`tab-${tabName}`).classList.add('active');
 
             // Load the data for the tab being switched to
@@ -819,7 +820,7 @@
 
                 listDiv.innerHTML = domains.map(domain => `
                     <div class="domain-item">
-                        <div class="domain-name">${domain}</div>
+                        <div class="domain-name">${escapeLog(domain)}</div>
                         <span class="badge badge-allowed">ALLOWED</span>
                     </div>
                 `).join('');
@@ -851,12 +852,12 @@
                     return `
                         <div class="domain-item">
                             <div>
-                                <div class="domain-name">${domain.domain}</div>
+                                <div class="domain-name">${escapeLog(domain.domain)}</div>
                                 <div class="historical-info">
-                                    ${tr('blocked.count_line', {n: domain.query_count, time: lastAccess})}
+                                    ${escapeLog(tr('blocked.count_line', {n: domain.query_count, time: lastAccess}))}
                                 </div>
                             </div>
-                            <span class="badge ${badgeClass}">${badgeText}</span>
+                            <span class="badge ${badgeClass}">${escapeLog(badgeText)}</span>
                         </div>
                     `;
                 }).join('');
@@ -912,8 +913,8 @@
                         resolvedIpsHtml = `
                             <div class="historical-info" style="margin-top: 5px;">
                                 <span style="color: #58a6ff;">🌐 IP: </span>
-                                ${displayIps.join(', ')}
-                                ${remainingCount > 0 ? ` <span style="color: #8b949e;">${tr('more_items', {n: remainingCount})}</span>` : ''}
+                                ${escapeLog(displayIps.join(', '))}
+                                ${remainingCount > 0 ? ` <span style="color: #8b949e;">${escapeLog(tr('more_items', {n: remainingCount}))}</span>` : ''}
                             </div>
                         `;
                     }
@@ -921,20 +922,20 @@
                     return `
                         <div class="domain-item">
                             <div>
-                                <div class="domain-name">${domain.domain}</div>
+                                <div class="domain-name">${escapeLog(domain.domain)}</div>
                                 <div class="current-status">
                                     <span class="status-label">${tr('all.current_rule')}</span>
-                                    <span class="badge ${currentBadgeClass}">${currentBadgeText}</span>
+                                    <span class="badge ${currentBadgeClass}">${escapeLog(currentBadgeText)}</span>
                                 </div>
                                 <div class="historical-info">
-                                    ${historicalText} (${tr('last', {time: lastAccess})})
+                                    ${escapeLog(historicalText)} (${escapeLog(tr('last', {time: lastAccess}))})
                                 </div>
                                 ${resolvedIpsHtml}
                             </div>
                             <div class="domain-stats">
-                                <span class="domain-stat">${tr('all.queries')}<strong>${domain.query_count}</strong></span>
-                                <span class="domain-stat">${tr('all.allowed')}<strong>${domain.allowed_count}</strong></span>
-                                <span class="domain-stat">${tr('all.blocked')}<strong>${domain.blocked_count}</strong></span>
+                                <span class="domain-stat">${tr('all.queries')}<strong>${escapeLog(String(domain.query_count))}</strong></span>
+                                <span class="domain-stat">${tr('all.allowed')}<strong>${escapeLog(String(domain.allowed_count))}</strong></span>
+                                <span class="domain-stat">${tr('all.blocked')}<strong>${escapeLog(String(domain.blocked_count))}</strong></span>
                             </div>
                         </div>
                     `;
@@ -970,8 +971,8 @@
                         resolvedIpsHtml = `
                             <div class="historical-info" style="margin-top: 5px;">
                                 <span style="color: #58a6ff;">IP: </span>
-                                ${displayIps.join(', ')}
-                                ${remainingCount > 0 ? ` <span style="color: #8b949e;">${tr('more_items', {n: remainingCount})}</span>` : ''}
+                                ${escapeLog(displayIps.join(', '))}
+                                ${remainingCount > 0 ? ` <span style="color: #8b949e;">${escapeLog(tr('more_items', {n: remainingCount}))}</span>` : ''}
                             </div>
                         `;
                     }
@@ -979,18 +980,18 @@
                     return `
                         <div class="domain-item">
                             <div>
-                                <div class="domain-name">${domain.domain}</div>
+                                <div class="domain-name">${escapeLog(domain.domain)}</div>
                                 <div class="current-status">
                                     <span class="status-label">${tr('ignored.status')}</span>
                                     <span class="badge badge-ignored">IGNORED</span>
                                 </div>
                                 <div class="historical-info">
-                                    ${tr('ignored.queries_line', {n: domain.ignored_count, time: lastAccess})}
+                                    ${escapeLog(tr('ignored.queries_line', {n: domain.ignored_count, time: lastAccess}))}
                                 </div>
                                 ${resolvedIpsHtml}
                             </div>
                             <div class="domain-stats">
-                                <span class="domain-stat">${tr('ignored.count')}<strong>${domain.ignored_count}</strong></span>
+                                <span class="domain-stat">${tr('ignored.count')}<strong>${escapeLog(String(domain.ignored_count))}</strong></span>
                             </div>
                         </div>
                     `;
@@ -1031,20 +1032,20 @@
                     return `
                         <div class="domain-item">
                             <div>
-                                <div class="domain-name" style="color: #f85149;">🚫 ${ipInfo.ip_address}</div>
+                                <div class="domain-name" style="color: #f85149;">🚫 ${escapeLog(ipInfo.ip_address)}</div>
                                 <div class="current-status">
                                     <span class="status-label">${tr('ips.block_count')}</span>
-                                    <span class="badge badge-blocked-explicit">${tr('ips.times', {n: ipInfo.block_count})}</span>
+                                    <span class="badge badge-blocked-explicit">${escapeLog(tr('ips.times', {n: ipInfo.block_count}))}</span>
                                 </div>
                                 <div class="historical-info">
-                                    ${tr('ips.last_blocked', {time: lastBlocked})}
+                                    ${escapeLog(tr('ips.last_blocked', {time: lastBlocked}))}
                                 </div>
                                 <div class="historical-info" style="margin-top: 5px;">
-                                    ${portsText} | ${protocolsText}
+                                    ${escapeLog(portsText)} | ${escapeLog(protocolsText)}
                                 </div>
                             </div>
                             <div class="domain-stats">
-                                <span class="domain-stat">${tr('ips.blocked')}<strong>${ipInfo.block_count}</strong></span>
+                                <span class="domain-stat">${tr('ips.blocked')}<strong>${escapeLog(String(ipInfo.block_count))}</strong></span>
                             </div>
                         </div>
                     `;
@@ -1095,11 +1096,11 @@
                 listDiv.innerHTML = items.map(item => `
                     <div class="domain-item">
                         <div>
-                            <span style="color: #8b949e; font-size: 13px;">${item.label}</span>
+                            <span style="color: #8b949e; font-size: 13px;">${escapeLog(item.label)}</span>
                         </div>
                         <div style="display: flex; align-items: center; gap: 10px;">
-                            <span style="color: #e6edf3; font-family: 'SF Mono', Monaco, monospace; font-size: 14px;">${item.value}</span>
-                            ${item.badge ? `<span class="badge ${item.badge}">${item.badgeText}</span>` : ''}
+                            <span style="color: #e6edf3; font-family: 'SF Mono', Monaco, monospace; font-size: 14px;">${escapeLog(String(item.value))}</span>
+                            ${item.badge ? `<span class="badge ${item.badge}">${escapeLog(item.badgeText)}</span>` : ''}
                         </div>
                     </div>
                 `).join('');
@@ -1120,7 +1121,7 @@
             const el = document.getElementById(elementId);
             if (!data.available) {
                 const msg = data.error || 'Not available';
-                el.innerHTML = `<div class="empty-state">${escapeHtml(msg)}</div>`;
+                el.innerHTML = `<div class="empty-state">${escapeLog(msg)}</div>`;
                 return;
             }
             const text = data[field] || '';
@@ -1132,8 +1133,8 @@
             const natEl = document.getElementById(prefix + '-nat');
             if (!data.available) {
                 const msg = data.error || 'Not available';
-                filterEl.innerHTML = `<div class="empty-state">${escapeHtml(msg)}</div>`;
-                natEl.innerHTML = `<div class="empty-state">${escapeHtml(msg)}</div>`;
+                filterEl.innerHTML = `<div class="empty-state">${escapeLog(msg)}</div>`;
+                natEl.innerHTML = `<div class="empty-state">${escapeLog(msg)}</div>`;
                 return;
             }
             const preStyle = 'margin: 0; white-space: pre-wrap; word-break: break-all; font-family: \'SF Mono\', Monaco, monospace; font-size: 12px; color: #c9d1d9; line-height: 1.5;';
@@ -1149,9 +1150,10 @@
             return div.innerHTML;
         }
 
-        // A log field as HTML, its control and bidirectional-control characters written out
-        // (\u{1b}, \u{202e}): a client chose the text, and none of it may be invisible or reorder
-        // the line
+        // A value from the API as the text of an element, its control and bidirectional-control
+        // characters written out (\u{1b}, \u{202e}): a client in dev chose much of it (a DNS name, a
+        // URL), and none of it may become markup, be invisible or reorder the line. Not for an
+        // attribute: escapeHtml leaves quotes as they are, so no value from data goes in one
         function escapeLog(str) {
             return escapeHtml(str).replace(
                 /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
@@ -1166,15 +1168,18 @@
             if (bytes >= 1024) return `${Math.round(bytes / 1024)} KiB`;
             return `${bytes} B`;
         }
+        // The badge classes a relay row may carry: a class from anywhere else is not put in the markup
+        const BADGE_CLASSES = ['badge-allowed', 'badge-blocked', 'badge-blocked-default', 'badge-ignored', 'badge-mixed'];
         function relayBadge(text, cls) {
-            return `<span class="badge ${cls}">${escapeHtml(String(text))}</span>`;
+            if (!BADGE_CLASSES.includes(cls)) cls = 'badge-ignored';
+            return `<span class="badge ${cls}">${escapeLog(String(text))}</span>`;
         }
         function relayKV(label, value, badge) {
             return `
                 <div class="domain-item">
-                    <div><span style="color: #8b949e; font-size: 13px;">${escapeHtml(label)}</span></div>
+                    <div><span style="color: #8b949e; font-size: 13px;">${escapeLog(String(label))}</span></div>
                     <div style="display: flex; align-items: center; gap: 10px;">
-                        <span style="color: #e6edf3; font-family: 'SF Mono', Monaco, monospace; font-size: 14px;">${escapeHtml(String(value))}</span>
+                        <span style="color: #e6edf3; font-family: 'SF Mono', Monaco, monospace; font-size: 14px;">${escapeLog(String(value))}</span>
                         ${badge || ''}
                     </div>
                 </div>`;
@@ -1185,7 +1190,7 @@
         function renderRelayLog(containerId, entries, emptyText) {
             const el = document.getElementById(containerId);
             if (!entries.length) {
-                el.innerHTML = `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
+                el.innerHTML = `<div class="empty-state">${escapeLog(emptyText)}</div>`;
                 return;
             }
             const compColor = { GIT: '#58a6ff', API: '#d29922', SSH: '#c9d1d9', HTTPS: '#a371f7', BOOTSTRAP: '#3fb950', SYSTEM: '#8b949e', RELAY: '#8b949e' };
@@ -1193,21 +1198,21 @@
                 const logClass = e.action === 'ALLOWED' ? 'log-allowed' : (e.action === 'BLOCKED' ? 'log-blocked' : 'log-ignored');
                 const actionClass = e.action === 'ALLOWED' ? 'action-allowed' : (e.action === 'BLOCKED' ? 'action-blocked' : 'action-ignored');
                 const emoji = e.action === 'ALLOWED' ? '✅' : (e.action === 'BLOCKED' ? '❌' : 'ℹ️');
-                const color = compColor[e.component] || '#8b949e';
+                const color = Object.hasOwn(compColor, e.component) ? compColor[e.component] : '#8b949e';
                 const what = [e.verb, e.path, e.repo].filter(Boolean).join(' ');
                 return `
                     <div class="log-entry ${logClass}">
-                        <span class="log-time">${escapeHtml(relayTime(e.timestamp))}</span>
-                        <span style="background: rgba(139, 148, 158, 0.15); color: ${color}; padding: 2px 6px; border-radius: 4px; font-size: 11px; margin-right: 8px;">${escapeHtml(e.component)}</span>
-                        <span class="log-action ${actionClass}">${emoji} ${escapeHtml(e.event)}</span>
-                        ${e.peer ? `<span class="log-ip" style="color: #8b949e;">from ${escapeHtml(e.peer)}</span>` : ''}
-                        ${e.destination ? `<span class="log-domain">${tr('relay.to_destination')} ${escapeHtml(e.destination)}</span>` : ''}
-                        ${what ? `<span class="log-domain">${escapeHtml(what)}</span>` : ''}
-                        ${e.label ? `<span class="log-ip">${escapeHtml(e.label)}</span>` : ''}
-                        ${e.edge ? `<span class="log-ip" style="font-family: monospace; font-size: 11px;" title="docs/paths.yml">${escapeHtml(e.edge)}</span>` : ''}
-                        ${e.reason ? `<span style="color: #f85149; margin-left: 8px;">(${escapeHtml(e.reason)})</span>` : ''}
+                        <span class="log-time">${escapeLog(relayTime(e.timestamp))}</span>
+                        <span style="background: rgba(139, 148, 158, 0.15); color: ${color}; padding: 2px 6px; border-radius: 4px; font-size: 11px; margin-right: 8px;">${escapeLog(e.component)}</span>
+                        <span class="log-action ${actionClass}">${escapeLog(emoji)} ${escapeLog(e.event)}</span>
+                        ${e.peer ? `<span class="log-ip" style="color: #8b949e;">from ${escapeLog(e.peer)}</span>` : ''}
+                        ${e.destination ? `<span class="log-domain">${tr('relay.to_destination')} ${escapeLog(e.destination)}</span>` : ''}
+                        ${what ? `<span class="log-domain">${escapeLog(what)}</span>` : ''}
+                        ${e.label ? `<span class="log-ip">${escapeLog(e.label)}</span>` : ''}
+                        ${e.edge ? `<span class="log-ip" style="font-family: monospace; font-size: 11px;" title="docs/paths.yml">${escapeLog(e.edge)}</span>` : ''}
+                        ${e.reason ? `<span style="color: #f85149; margin-left: 8px;">(${escapeLog(e.reason)})</span>` : ''}
                         ${e.flag === 'large_upload' ? `<span class="badge badge-blocked" style="margin-left: 8px;">${tr('relay.large_upload_badge')}</span>` : ''}
-                        ${e.detail && e.detail !== e.reason ? `<span style="color: #8b949e; margin-left: 8px; font-size: 11px;">${escapeHtml(e.detail)}</span>` : ''}
+                        ${e.detail && e.detail !== e.reason ? `<span style="color: #8b949e; margin-left: 8px; font-size: 11px;">${escapeLog(e.detail)}</span>` : ''}
                     </div>`;
             }).join('');
         }
@@ -1297,15 +1302,15 @@
                 document.getElementById('relay-repos').innerHTML = cfg.repos.length ? cfg.repos.map(r => `
                     <div class="domain-item">
                         <div>
-                            <span class="domain-name">${escapeHtml(multiUpstream && r.host ? `${r.host}/${r.name}` : r.name)}</span>
+                            <span class="domain-name">${escapeLog(multiUpstream && r.host ? `${r.host}/${r.name}` : r.name)}</span>
                             <div class="domain-stats" style="margin-top: 4px;">
-                                <span class="domain-stat">${tr('relay.repo.pr_bases')} <strong>${escapeHtml(r.bases.join(', ') || '-')}</strong></span>
-                                <span class="domain-stat">${tr('relay.repo.direct_push')} <strong>${escapeHtml(r.push.join(', ') || '-')}</strong></span>
-                                <span class="domain-stat">${tr('relay.repo.tags')} <strong>${escapeHtml((r.tags || []).join(', ') || tr('relay.deny'))}</strong></span>
+                                <span class="domain-stat">${tr('relay.repo.pr_bases')} <strong>${escapeLog(r.bases.join(', ') || '-')}</strong></span>
+                                <span class="domain-stat">${tr('relay.repo.direct_push')} <strong>${escapeLog(r.push.join(', ') || '-')}</strong></span>
+                                <span class="domain-stat">${tr('relay.repo.tags')} <strong>${escapeLog((r.tags || []).join(', ') || tr('relay.deny'))}</strong></span>
                                 <span class="domain-stat">${tr('relay.repo.delete')} <strong>${r.delete ? tr('yes') : tr('no')}</strong></span>
                                 <span class="domain-stat">${tr('relay.repo.signed_tags')} <strong>${r.signed_tags === false ? tr('no') : tr('yes')}</strong></span>
-                                <span class="domain-stat">${tr('relay.repo.signing')} <strong>${r.signing || 'optional'}</strong></span>
-                                <span class="domain-stat">${tr('relay.repo.permissions')} <strong>${escapeHtml((r.permissions || []).join(' ') || '(none)')}</strong></span>
+                                <span class="domain-stat">${tr('relay.repo.signing')} <strong>${escapeLog(String(r.signing || 'optional'))}</strong></span>
+                                <span class="domain-stat">${tr('relay.repo.permissions')} <strong>${escapeLog((r.permissions || []).join(' ') || '(none)')}</strong></span>
                             </div>
                         </div>
                         <div>${relayBadge(r.mode, r.mode === 'read-write' ? 'badge-mixed' : 'badge-ignored')}</div>
@@ -1314,12 +1319,12 @@
                 document.getElementById('relay-tokens').innerHTML = tokens.length ? tokens.map(t => `
                     <div class="domain-item">
                         <div>
-                            <span class="domain-name" style="font-family: 'SF Mono', Monaco, monospace;">${escapeHtml(t.label)}</span>
+                            <span class="domain-name" style="font-family: 'SF Mono', Monaco, monospace;">${escapeLog(t.label)}</span>
                             <div class="domain-stats" style="margin-top: 4px;">
-                                <span class="domain-stat">${tr('relay.token.issued')} <strong>${escapeHtml(relayTime(t.issued_at))}</strong></span>
-                                <span class="domain-stat">${tr('relay.token.expires')} <strong>${escapeHtml(relayTime(t.expires_at))}</strong></span>
-                                <span class="domain-stat">${tr('relay.token.last_used')} <strong>${escapeHtml(relayTime(t.last_used))}</strong></span>
-                                <span class="domain-stat">${tr('relay.token.uses')} <strong>${t.use_count}</strong></span>
+                                <span class="domain-stat">${tr('relay.token.issued')} <strong>${escapeLog(relayTime(t.issued_at))}</strong></span>
+                                <span class="domain-stat">${tr('relay.token.expires')} <strong>${escapeLog(relayTime(t.expires_at))}</strong></span>
+                                <span class="domain-stat">${tr('relay.token.last_used')} <strong>${escapeLog(relayTime(t.last_used))}</strong></span>
+                                <span class="domain-stat">${tr('relay.token.uses')} <strong>${escapeLog(String(t.use_count))}</strong></span>
                             </div>
                         </div>
                         <div>${relayBadge(t.state, t.state === 'active' ? 'badge-allowed' : (t.state === 'revoked' ? 'badge-blocked' : 'badge-ignored'))}</div>
@@ -1366,6 +1371,13 @@
                 console.error('Failed to load gateway info:', error);
             }
         }
+
+        // The page's controls, bound here rather than in on* attributes, so the policy can refuse
+        // every inline handler
+        const ACTIONS = { clearLogs, refreshStats, loadBlockedDomains, loadUniqueDomains, loadIgnoredDomains, loadBlockedIPs, loadConfig, loadRelay };
+        document.getElementById('lang-select').addEventListener('change', e => setLang(e.target.value));
+        document.querySelectorAll('.tab[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b)));
+        document.querySelectorAll('[data-action]').forEach(b => b.addEventListener('click', () => ACTIONS[b.dataset.action]()));
 
         // Initialization (load the string dictionary before rendering anything)
         loadI18n().then(() => {

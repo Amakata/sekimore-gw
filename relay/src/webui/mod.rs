@@ -67,9 +67,57 @@ use tokio::sync::{watch, Semaphore};
 
 use http::{Req, Resp};
 
-/// The dashboard page, moved here from `src/web_ui/templates/dashboard.html`; since then it only
-/// styles the action `UNKNOWN` (#587) and writes out the control characters of a log field (#607).
+/// The dashboard page, moved here from `src/web_ui/templates/dashboard.html`; since then it styles
+/// the action `UNKNOWN` (#587), writes out the control characters of a log field (#607), escapes
+/// every value from data where it enters the markup and binds its controls in its script rather
+/// than in `on…` attributes. The 0.2 line serves the same bytes.
 const DASHBOARD: &str = include_str!("dashboard.html");
+
+/// `'sha256-…'` of the text of the page's one `<script>` or `<style>` element, as the policy names
+/// it: the browser runs (or applies) that text and nothing else inline.
+fn inline_hash(page: &str, open: &str, close: &str) -> Option<String> {
+    use sha2::Sha256;
+    let start = page.find(open)? + open.len();
+    let text = page.get(start..)?;
+    let text = text.get(..text.find(close)?)?;
+    let digest = Sha256::digest(text.as_bytes());
+    Some(format!(
+        "'sha256-{}'",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
+}
+
+/// The `Content-Security-Policy` of the page. Its script is allowed by its hash, so markup that
+/// got into the page runs nothing; nothing is loaded from anywhere but this origin, and the page
+/// talks only to its own API and `/ws`. Inline `style` attributes stay allowed (`'unsafe-inline'`
+/// for attributes): the page writes them throughout, and with no image, font or other fetch
+/// allowed a style can change only how the page looks.
+pub fn dashboard_policy(host: Option<&str>) -> String {
+    static HASHES: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (script, style) = HASHES.get_or_init(|| {
+        let none = || "'none'".to_string();
+        (
+            inline_hash(DASHBOARD, "<script>", "</script>").unwrap_or_else(none),
+            inline_hash(DASHBOARD, "<style>", "</style>").unwrap_or_else(none),
+        )
+    });
+    // `'self'` covers the WebSocket in browsers that follow CSP 3; the origin is named for those
+    // that do not. A Host the browser could not have sent is left out rather than written into
+    // the header.
+    let ws = host
+        .filter(|h| {
+            !h.is_empty()
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
+        })
+        .map(|h| format!(" ws://{h} wss://{h}"))
+        .unwrap_or_default();
+    format!(
+        "default-src 'none'; script-src {script}; style-src 'unsafe-inline'; \
+         style-src-elem {style}; connect-src 'self'{ws}; base-uri 'none'; form-action 'none'; \
+         frame-ancestors 'none'; object-src 'none'"
+    )
+}
 
 /// The upstream proxy credential as the store holds it now, with nothing of the credential in it.
 /// The `serve` side writes it (`cli::serve`); the UI turns it into `/api/config`'s
@@ -197,7 +245,13 @@ pub fn route(view: &UiView, req: &Req, now: f64) -> Resp {
     };
     let limit = || http::int_param(req, "limit", 100);
     match req.path.as_str() {
-        "/" => Resp::html(DASHBOARD),
+        "/" => Resp {
+            headers: vec![(
+                "content-security-policy",
+                dashboard_policy(req.host.as_deref()),
+            )],
+            ..Resp::html(DASHBOARD)
+        },
         "/api/gateway-info" => answer(config_api::gateway_info(view)),
         "/api/proxy-env" => answer(config_api::proxy_env(view)),
         "/api/config" => answer(config_api::config(view)),
@@ -284,6 +338,10 @@ fn to_hyper(r: Resp) -> Response<Full<Bytes>> {
     for (k, v) in &r.headers {
         b = b.header(*k, v.as_str());
     }
+    // on every answer: no content sniffing, and no page address sent anywhere
+    b = b
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer");
     b.body(Full::new(Bytes::from(r.body)))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Internal Server Error"))))
 }

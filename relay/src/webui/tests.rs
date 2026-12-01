@@ -393,7 +393,7 @@ fn the_dashboard_offers_every_permission_the_relay_defines() {
 fn the_dashboard_has_the_relay_tab_with_destination_and_edge() {
     for needle in [
         "id=\"tab-relay\"",
-        "switchTab('relay')",
+        "data-tab=\"relay\"",
         "/api/relay/audit",
         "e.destination",
         "relay.to_destination",
@@ -660,30 +660,14 @@ fn a_hostile_proxy_line_is_served_inertly() {
     assert_eq!(actions.len(), 3);
     assert_eq!(actions.iter().filter(|a| **a == "UNKNOWN").count(), 2);
 
-    // the page: every `${log.…}` in a log entry's markup is escaped (#607: controls written out
-    // too), or only tested
-    let html = include_str!("dashboard.html");
+    // the page: every value from data in its markup, a log entry's fields among them, is escaped
+    // (#607: controls written out too), or only tested
+    let problems = markup_problems(DASHBOARD);
+    assert!(problems.is_empty(), "{problems:#?}");
+    let html = DASHBOARD;
     let start = html.find("function buildLogEntry(log)").unwrap();
     let body = &html[start..start + html[start..].find("return entry;").unwrap()];
-    let markup = &body[body.find("entry.innerHTML = `").unwrap()..];
-    let mut uses = 0;
-    for (i, _) in markup.match_indices("log.") {
-        let before = &markup[..i];
-        let after = &markup[i..];
-        let field_end = after
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-            .unwrap();
-        let rest = after[field_end..].trim_start();
-        let escaped = before.ends_with("escapeLog(") || before.ends_with("escapeLog(String(");
-        let tested = rest.starts_with('?') || rest.starts_with("||");
-        assert!(
-            escaped || tested,
-            "unescaped: {}",
-            &after[..field_end.max(1)]
-        );
-        uses += 1;
-    }
-    assert!(uses >= 8, "{uses}");
+    assert!(body.matches("escapeLog(").count() >= 8, "{body}");
     let esc = html.find("function escapeHtml(str)").unwrap();
     assert!(html[esc..esc + 200].contains("div.textContent = str;"));
 }
@@ -735,6 +719,673 @@ fn a_log_field_shows_control_and_bidi_characters_written_out() {
             u32::from(c)
         );
     }
-    // the page's own text is not written out: only a log entry's fields go through escapeLog
-    assert_eq!(html.matches("escapeLog(").count(), 7);
+    // escapeLog is the page's one way of putting text from data into markup; escapeHtml is left
+    // only under the multi-line `<pre>` blocks, where a line break is the text's own
+    assert!(html.matches("escapeLog(").count() > 50);
+    assert_eq!(html.matches("${escapeHtml(").count(), 3);
+}
+
+// ---- the page's markup: every value from data escaped where it enters ------------------------
+
+/// `${…}` values that stand inside a tag (an attribute) without being escaped: each is a value
+/// the code chose from a fixed set, never one from data. `escapeLog` is no use there (it leaves
+/// quotes as they are), so a value from data never goes in an attribute at all.
+const ATTRIBUTE_CONSTANTS: &[&str] = &[
+    // a row's and an action's class: set from literals a few lines above, by `action`
+    "logClass",
+    "actionClass",
+    // a badge's class: one of two literals, by `block_type` / one of four, by `current_rule`
+    "badgeClass",
+    "currentBadgeClass",
+    // the Config tab's rows: `items` sets `badge` from two literals
+    "item.badge",
+    // relayBadge keeps only a class in BADGE_CLASSES
+    "cls",
+    // a relay row's colour: compColor's own value for the component, or a literal
+    "color",
+    // a literal
+    "preStyle",
+];
+
+/// `${…}` values in text that are not escaped: markup the page itself built, never data.
+const MARKUP_CONSTANTS: &[&str] = &[
+    // one of three literal spans (DNS / FIREWALL / PROXY)
+    "componentBadge",
+    // the resolved addresses' markup, built by a template this walk checks
+    "resolvedIpsHtml",
+    // relayKV's third argument: a relayBadge, or nothing
+    "badge || ''",
+];
+
+/// The JavaScript of the page as characters, scanned just far enough to find its template
+/// literals: strings, comments and `${…}` nesting are followed. The page's one regex literal holds
+/// no quote, backtick or brace, so it needs no handling of its own.
+struct Js(Vec<char>);
+
+/// A template literal: its literal pieces, and the expression of each `${…}` between them.
+#[derive(Debug)]
+struct Template {
+    pieces: Vec<String>,
+    exprs: Vec<String>,
+}
+
+impl Js {
+    fn new(s: &str) -> Js {
+        Js(s.chars().collect())
+    }
+    fn text(&self, a: usize, b: usize) -> String {
+        self.0[a..b].iter().collect()
+    }
+    /// The index just past the string literal opening at `i`.
+    fn skip_string(&self, mut i: usize) -> usize {
+        let q = self.0[i];
+        i += 1;
+        while self.0[i] != q {
+            if self.0[i] == '\\' {
+                i += 1;
+            }
+            i += 1;
+        }
+        i + 1
+    }
+    /// The template literal opening at `i`, and the index just past it.
+    fn template(&self, mut i: usize) -> (Template, usize) {
+        let mut t = Template {
+            pieces: vec![String::new()],
+            exprs: vec![],
+        };
+        i += 1;
+        loop {
+            match self.0[i] {
+                '\\' => {
+                    t.pieces.last_mut().unwrap().extend(&self.0[i..i + 2]);
+                    i += 2;
+                }
+                '`' => return (t, i + 1),
+                '$' if self.0.get(i + 1) == Some(&'{') => {
+                    let (end, _) = self.code(i + 2, true);
+                    t.exprs.push(self.text(i + 2, end));
+                    t.pieces.push(String::new());
+                    i = end + 1;
+                }
+                c => {
+                    t.pieces.last_mut().unwrap().push(c);
+                    i += 1;
+                }
+            }
+        }
+    }
+    /// Code from `i` to the `}` closing the `${` it is in (`in_expr`) or to the end: where it ends,
+    /// and the template literals in it (not those nested in them).
+    fn code(&self, mut i: usize, in_expr: bool) -> (usize, Vec<Template>) {
+        let (mut depth, mut found) = (0usize, vec![]);
+        while i < self.0.len() {
+            match (self.0[i], self.0.get(i + 1)) {
+                ('\'' | '"', _) => i = self.skip_string(i),
+                ('`', _) => {
+                    let (t, end) = self.template(i);
+                    found.push(t);
+                    i = end;
+                }
+                ('/', Some('/')) => {
+                    while i < self.0.len() && self.0[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                ('/', Some('*')) => {
+                    i += 2;
+                    while !(self.0[i] == '*' && self.0[i + 1] == '/') {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                ('{' | '(' | '[', _) => {
+                    depth += 1;
+                    i += 1;
+                }
+                ('}', _) if depth == 0 && in_expr => return (i, found),
+                ('}' | ')' | ']', _) => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        (i, found)
+    }
+    /// The index of the bracket closing the one at `i`.
+    fn closing(&self, i: usize) -> usize {
+        let mut j = i + 1;
+        let mut depth = 0usize;
+        loop {
+            match self.0[j] {
+                '\'' | '"' => j = self.skip_string(j),
+                '`' => j = self.template(j).1,
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    j += 1;
+                }
+                ')' | ']' | '}' if depth == 0 => return j,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+        }
+    }
+    /// The index of the `;` that ends the statement this starts.
+    fn statement_end(&self) -> usize {
+        let mut i = 0;
+        loop {
+            match self.0[i] {
+                '\'' | '"' => i = self.skip_string(i),
+                '`' => i = self.template(i).1,
+                '(' | '[' | '{' => i = self.closing(i) + 1,
+                ';' => return i,
+                _ => i += 1,
+            }
+        }
+    }
+    /// `cond ? a : b` at the top level: `a` and `b`.
+    fn ternary(&self) -> Option<(String, String)> {
+        let s = &self.0;
+        let (mut i, mut question) = (0, None);
+        let mut nested = 0;
+        while i < s.len() {
+            match s[i] {
+                '\'' | '"' => {
+                    i = self.skip_string(i);
+                    continue;
+                }
+                '`' => {
+                    i = self.template(i).1;
+                    continue;
+                }
+                '(' | '[' | '{' => {
+                    i = self.closing(i) + 1;
+                    continue;
+                }
+                // `??` and `?.` are not the conditional operator
+                '?' if s.get(i + 1) == Some(&'?') => i += 1,
+                '?' if s.get(i + 1) == Some(&'.') => {}
+                '?' if question.is_none() => question = Some(i),
+                '?' => nested += 1,
+                ':' if question.is_some() && nested > 0 => nested -= 1,
+                ':' if question.is_some() => {
+                    let q = question.unwrap();
+                    return Some((self.text(q + 1, i), self.text(i + 1, s.len())));
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+    /// The parts of this between each `sep` at the top level (the operands of `a + b`, the
+    /// arguments of a call), or this alone.
+    fn split_top(&self, sep: char) -> Vec<String> {
+        let (mut parts, mut from, mut i) = (vec![], 0, 0);
+        while i < self.0.len() {
+            match self.0[i] {
+                '\'' | '"' => i = self.skip_string(i),
+                '`' => i = self.template(i).1,
+                '(' | '[' | '{' => i = self.closing(i) + 1,
+                c if c == sep => {
+                    parts.push(self.text(from, i));
+                    from = i + 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        parts.push(self.text(from, self.0.len()));
+        parts
+    }
+    /// Whether the whole of this is one call of `f`.
+    fn is_call_of(&self, f: &str) -> bool {
+        let open: Vec<char> = format!("{f}(").chars().collect();
+        self.0.starts_with(&open) && self.closing(open.len() - 1) == self.0.len() - 1
+    }
+}
+
+/// Every `${…}` of the page's markup that is neither escaped nor on a list above, every inline
+/// event handler, and every `innerHTML` given something other than markup the page builds.
+fn markup_problems(page: &str) -> Vec<String> {
+    let mut problems = vec![];
+    let script = &page[page.find("<script>").unwrap() + 8..page.find("</script>").unwrap()];
+    let js = Js::new(script);
+    let (end, templates) = js.code(0, false);
+    assert_eq!(end, js.0.len());
+    assert!(templates.len() > 40, "{}", templates.len());
+    let mut walked = 0;
+    let mut stack = templates;
+    while let Some(t) = stack.pop() {
+        if t.pieces.iter().any(|p| p.contains('<')) {
+            walked += 1;
+            walk(&t, false, "", &mut problems);
+        } else {
+            // text, not markup; but a template of markup might be inside one of its values
+            for e in &t.exprs {
+                stack.extend(Js::new(e).code(0, false).1);
+            }
+        }
+    }
+    assert!(walked > 30, "{walked}");
+
+    // no `on…=` attribute anywhere: the page binds its controls in its script
+    let lower = page.to_ascii_lowercase();
+    for (i, _) in lower.match_indices("on") {
+        let before = lower[..i].chars().next_back();
+        let name: String = lower[i..]
+            .chars()
+            .take_while(char::is_ascii_lowercase)
+            .collect();
+        let after = lower[i + name.len()..].trim_start();
+        if before.is_some_and(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '/')
+            && name.len() > 2
+            && after.starts_with('=')
+            && after[1..].trim_start().starts_with(['"', '\''])
+        {
+            problems.push(format!("an inline handler: {name}"));
+        }
+    }
+    // relayKV puts its third argument in as it is: a relayBadge, always
+    for (i, _) in script.match_indices("relayKV(") {
+        if script[..i].ends_with("function ") {
+            continue;
+        }
+        let call = Js::new(&script[i + "relayKV".len()..]);
+        let args = Js::new(&call.text(1, call.closing(0))).split_top(',');
+        if let Some(badge) = args.get(2).map(|b| b.trim()) {
+            if !Js::new(badge).is_call_of("relayBadge") {
+                problems.push(format!("relayKV given {badge}"));
+            }
+        }
+    }
+    for sink in [
+        "javascript:",
+        "insertAdjacentHTML",
+        "outerHTML",
+        "document.write",
+    ] {
+        if page.contains(sink) {
+            problems.push(format!("{sink} in the page"));
+        }
+    }
+    // what is put into innerHTML: markup (checked above), a literal, or the dictionary's own HTML
+    for (i, _) in script.match_indices(".innerHTML =") {
+        let rhs = Js::new(&script[i + ".innerHTML =".len()..]);
+        let rhs = rhs.text(0, rhs.statement_end());
+        if !sink_value_is_markup(rhs.trim()) {
+            problems.push(format!("innerHTML = {}", rhs.trim()));
+        }
+    }
+    problems
+}
+
+/// A value given to `innerHTML`: a template, a literal, the dictionary's HTML (`applyI18n`), a
+/// choice between those, or a list of rows each a template or a relay row joined.
+fn sink_value_is_markup(v: &str) -> bool {
+    let js = Js::new(v);
+    if let Some((a, b)) = js.ternary() {
+        return sink_value_is_markup(a.trim()) && sink_value_is_markup(b.trim());
+    }
+    let row = |body: &str| {
+        let body = body.trim_start();
+        body.starts_with('`') || body.starts_with('{') || body.starts_with("relayKV(")
+    };
+    match v.chars().next() {
+        Some('`') => js.template(0).1 == js.0.len(),
+        Some('\'') => js.skip_string(0) == js.0.len(),
+        _ if v == "html" => true,
+        _ if v.ends_with(".join('')") => {
+            let rows: Vec<&str> = v.split("=>").skip(1).collect();
+            rows.iter().all(|b| {
+                row(b)
+                    || Js::new(b.trim())
+                        .ternary()
+                        .is_some_and(|(x, y)| row(&x) && row(&y))
+            }) && (!rows.is_empty() || v.starts_with('['))
+        }
+        _ => false,
+    }
+}
+
+/// One template of markup: each value checked where it stands, in a tag or in text.
+fn walk(t: &Template, mut in_tag: bool, last_tag: &str, problems: &mut Vec<String>) {
+    let mut tag = last_tag.to_string();
+    for (k, piece) in t.pieces.iter().enumerate() {
+        let chars: Vec<char> = piece.chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            if c == '<' && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphabetic()) {
+                in_tag = true;
+                tag = chars[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+            } else if c == '<' && chars.get(i + 1) == Some(&'/') {
+                in_tag = true;
+                tag.clear();
+            } else if c == '>' {
+                in_tag = false;
+            }
+        }
+        if let Some(e) = t.exprs.get(k) {
+            check_value(e.trim(), in_tag, &tag, problems);
+        }
+    }
+}
+
+fn check_value(e: &str, in_tag: bool, tag: &str, problems: &mut Vec<String>) {
+    let js = Js::new(e);
+    if let Some((a, b)) = js.ternary() {
+        check_value(a.trim(), in_tag, tag, problems);
+        check_value(b.trim(), in_tag, tag, problems);
+        return;
+    }
+    if e.starts_with('`') && js.template(0).1 == js.0.len() {
+        return walk(&js.template(0).0, in_tag, tag, problems);
+    }
+    if e.starts_with(['\'', '"']) && js.skip_string(0) == js.0.len() {
+        return;
+    }
+    let operands = js.split_top('+');
+    if operands.len() > 1 {
+        for o in operands {
+            check_value(o.trim(), in_tag, tag, problems);
+        }
+        return;
+    }
+    let ok = if in_tag {
+        ATTRIBUTE_CONSTANTS.contains(&e)
+    } else {
+        js.is_call_of("escapeLog")
+            // the multi-line text of `<pre>`: escaped, its line breaks kept
+            || (js.is_call_of("escapeHtml") && tag == "pre")
+            // the relay rows' helpers, which escape what they are given (their templates walked)
+            || js.is_call_of("relayKV")
+            || js.is_call_of("relayBadge")
+            // a string of the dictionary, nothing substituted into it
+            || (e.starts_with("tr('") && e.ends_with("')") && !e.contains(','))
+            || MARKUP_CONSTANTS.contains(&e)
+    };
+    if !ok {
+        problems.push(format!(
+            "{} ${{{e}}}",
+            if in_tag { "in a tag:" } else { "in text:" }
+        ));
+    }
+}
+
+/// The walk finds what it is there to find: a value from data put in raw, escaped but in an
+/// attribute, an inline handler, and data given straight to innerHTML; and each list above names
+/// values the page has.
+#[test]
+fn the_markup_walk_catches_what_it_guards() {
+    let seeded = DASHBOARD
+        .replacen("${escapeLog(domain)}", "${domain}", 1)
+        .replacen(
+            "<div class=\"domain-name\">${escapeLog(domain.domain)}</div>",
+            "<div class=\"domain-name\" title=\"${escapeLog(domain.domain)}\">x</div>",
+            1,
+        )
+        .replacen(
+            "${escapeLog(ipInfo.ip_address)}",
+            "${ok ? `<b>${ipInfo.ip_address}</b>` : ''}",
+            1,
+        )
+        .replacen(
+            "<button data-i18n=\"btn.clear_logs\" data-action=\"clearLogs\">",
+            "<button data-i18n=\"btn.clear_logs\" onclick=\"clearLogs()\">",
+            1,
+        )
+        .replacen(
+            "document.getElementById('logs').innerHTML = '';",
+            "document.getElementById('logs').innerHTML = log.domain;",
+            1,
+        )
+        .replacen(
+            "relayKV(tr('relay.kv.status'), tr('common.enabled'), relayBadge('ON', 'badge-allowed'))",
+            "relayKV(tr('relay.kv.status'), tr('common.enabled'), cfg.domain)",
+            1,
+        );
+    let problems = markup_problems(&seeded);
+    assert_eq!(
+        problems,
+        [
+            "in text: ${ipInfo.ip_address}",
+            "in a tag: ${escapeLog(domain.domain)}",
+            "in text: ${domain}",
+            "an inline handler: onclick",
+            "relayKV given cfg.domain",
+            "innerHTML = log.domain",
+        ],
+        "{problems:#?}"
+    );
+    for v in ATTRIBUTE_CONSTANTS.iter().chain(MARKUP_CONSTANTS) {
+        assert!(
+            DASHBOARD.contains(&format!("${{{v}}}")),
+            "{v} is not in the page"
+        );
+    }
+}
+
+/// `escapeLog(tr(…))` escapes the dictionary's text as well: none that the page puts through
+/// `tr()` has markup in it, in either language.
+#[test]
+fn no_string_the_page_translates_has_markup() {
+    for lang in ["en", "ja"] {
+        let strings = super::i18n::strings(lang);
+        let mut rest = DASHBOARD;
+        while let Some(i) = rest.find("tr('") {
+            let after = &rest[i + 4..];
+            let key = &after[..after.find('\'').unwrap()];
+            let text = strings.iter().find(|(k, _)| k == key).unwrap().1.as_str();
+            assert!(!text.contains(['<', '>', '&']), "{lang}: {key}: {text}");
+            rest = after;
+        }
+    }
+}
+
+// ---- the page's response headers ---------------------------------------------------------------
+
+/// The page is served with a policy that runs its one inline script by hash and nothing else
+/// inline, loads nothing from elsewhere, and talks only to its own origin; and every answer with
+/// `nosniff` and `no-referrer`.
+#[test]
+fn the_page_is_served_with_a_content_security_policy() {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    assert_eq!(DASHBOARD.matches("<script").count(), 1);
+    assert_eq!(DASHBOARD.matches("<style").count(), 1);
+    assert!(!DASHBOARD.contains('\r'));
+    let hash = |open: &str, close: &str| {
+        let text = &DASHBOARD[DASHBOARD.find(open).unwrap() + open.len()..];
+        let text = &text[..text.find(close).unwrap()];
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(text.as_bytes()))
+    };
+    let (script, style) = (hash("<script>", "</script>"), hash("<style>", "</style>"));
+
+    let r = dispatch(
+        &view(),
+        "GET",
+        &Req::new("/", None, Some("127.0.0.1:8080"), None, None),
+        0.0,
+        "x",
+    );
+    assert_eq!(r.content_type, Some("text/html; charset=utf-8"));
+    let csp = &r
+        .headers
+        .iter()
+        .find(|(k, _)| *k == "content-security-policy")
+        .unwrap()
+        .1;
+    let directives: Vec<&str> = csp.split("; ").collect();
+    assert_eq!(
+        directives,
+        [
+            "default-src 'none'",
+            &format!("script-src 'sha256-{script}'"),
+            "style-src 'unsafe-inline'",
+            &format!("style-src-elem 'sha256-{style}'"),
+            "connect-src 'self' ws://127.0.0.1:8080 wss://127.0.0.1:8080",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+        ]
+    );
+    // a Host no browser sends is not written into the policy
+    for host in ["x; script-src *", "a b", "", "x\"y"] {
+        let p = dashboard_policy(Some(host));
+        assert!(p.contains("connect-src 'self'; "), "{host}: {p}");
+        assert_eq!(p.matches(';').count(), 8, "{host}: {p}");
+    }
+    assert!(dashboard_policy(None).contains("connect-src 'self'; "));
+
+    // the two headers on every answer, the page's and the API's
+    for path in ["/", "/api/stats", "/nothing"] {
+        let r = to_hyper(dispatch(
+            &view(),
+            "GET",
+            &Req::new(path, None, None, None, None),
+            0.0,
+            "x",
+        ));
+        let h = r.headers();
+        assert_eq!(h["x-content-type-options"], "nosniff", "{path}");
+        assert_eq!(h["referrer-policy"], "no-referrer", "{path}");
+        assert_eq!(
+            h.contains_key("content-security-policy"),
+            path == "/",
+            "{path}"
+        );
+    }
+}
+
+// ---- a hostile DNS name, from the query to the page --------------------------------------------
+
+/// Answers nothing: every name here is refused before it would be resolved, or ignored.
+struct NoUpstream;
+
+#[async_trait::async_trait]
+impl crate::gateway::dns::Resolve for NoUpstream {
+    async fn lookup(&self, _: &str, _: crate::gateway::dns::Family) -> Result<Vec<String>, String> {
+        Err("no upstream in this test".into())
+    }
+}
+
+/// A name with markup in it, asked by a client in dev through the DNS server's own path, is
+/// stored with its markup (the name keeps printable ASCII), and comes back from every list the
+/// page shows as the same JSON string. The page puts each of these fields through `escapeLog`
+/// (the walk above), and `escapeLog`'s HTML step turns it into text with no tag in it.
+#[test]
+fn a_hostile_dns_name_comes_back_as_text() {
+    use crate::gateway::dns::{DnsServer, DnsSetup, Gateway, ManualClock, RecordingFirewall};
+    const BLOCKED: &[u8] = b"<img/src=x/onerror=alert(1)>";
+    const QUOTES: &[u8] = b"x'\"><b>\x1b";
+    const IGNORED: &[u8] = b"<svg/onload=alert(1)>";
+    let query = |labels: &[&[u8]]| {
+        let mut v = vec![1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for l in labels {
+            v.push(l.len() as u8);
+            v.extend_from_slice(l);
+        }
+        v.extend_from_slice(&[0, 0, 1, 0, 1]);
+        v
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("gw.db");
+    let config = dir.path().join("config.yml");
+    let yaml = "allow_domains: [example.com]\nignore_domains: [.ignored.test]\n";
+    std::fs::write(&config, yaml).unwrap();
+    let s = crate::settings::parse(yaml, &|_| None).unwrap();
+    let server = DnsServer::new(
+        DnsSetup {
+            rules: crate::settings::rules::Rules::build(&s, None),
+            lan_subnets: vec!["10.100.0.0/16".into()],
+            db_path: db.clone(),
+            cache_enabled: false,
+            refresh_interval: Duration::from_secs(30),
+            record_events: false,
+        },
+        Arc::new(NoUpstream),
+        Arc::new(RecordingFirewall::default()),
+        Arc::new(ManualClock::new(1000.0)),
+    );
+    server.init_db().unwrap();
+    server.set_gateway(Gateway {
+        hostname: Some("gw".into()),
+        ip: Some("10.100.0.2".parse().unwrap()),
+    });
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for labels in [
+        &[BLOCKED, b"test"][..],
+        &[QUOTES, b"test"][..],
+        &[IGNORED, b"ignored", b"test"][..],
+    ] {
+        rt.block_on(server.handle_query(&query(labels), "10.100.0.5".parse().unwrap()))
+            .unwrap();
+    }
+    let blocked = "<img/src=x/onerror=alert(1)>.test";
+    // the escape byte is written as `\027` by the server; the quotes and markup are kept
+    let quotes = "x'\"><b>\\027.test";
+    let ignored = "<svg/onload=alert(1)>.ignored.test";
+
+    let (_tx, rx) = watch::channel(CredentialState::Unreachable);
+    let mut v = UiView::from_env(config, rx);
+    v.db_path = db.clone();
+    let get = |path: &str| -> serde_json::Value {
+        let r = dispatch(&v, "GET", &Req::new(path, None, None, None, None), 0.0, "x");
+        assert_eq!(r.status, 200, "{path}");
+        assert_eq!(r.content_type, Some("application/json"));
+        serde_json::from_slice(&r.body).unwrap()
+    };
+    let names = |v: &serde_json::Value, field: &str| -> Vec<String> {
+        let mut n: Vec<String> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e[field].as_str().unwrap().to_string())
+            .collect();
+        n.sort();
+        n
+    };
+    assert_eq!(
+        names(&get("/api/domains/blocked-actual"), "domain"),
+        [blocked, quotes]
+    );
+    assert_eq!(
+        names(&get("/api/domains/unique"), "domain"),
+        [blocked, quotes]
+    );
+    assert_eq!(names(&get("/api/domains/ignored"), "domain"), [ignored]);
+    // the log and the live log leave ignored names out
+    assert_eq!(names(&get("/api/logs"), "domain"), [blocked, quotes]);
+    let snap: serde_json::Value =
+        serde_json::from_str(&stream::snapshot(&db, 50).unwrap()).unwrap();
+    assert_eq!(names(&snap["entries"], "domain"), [blocked, quotes]);
+
+    // escapeLog as the browser runs it: escapeHtml (a text node's HTML: `&`, `<`, `>`, U+00A0),
+    // then the controls written out
+    let escape_log = |s: &str| -> String {
+        s.chars()
+            .map(|c| match c {
+                '&' => "&amp;".into(),
+                '<' => "&lt;".into(),
+                '>' => "&gt;".into(),
+                '\u{a0}' => "&nbsp;".into(),
+                c if c.is_control() => format!("\\u{{{:x}}}", u32::from(c)),
+                c => c.to_string(),
+            })
+            .collect()
+    };
+    for name in [blocked, quotes, ignored] {
+        let text = escape_log(name);
+        assert!(!text.contains(['<', '>']), "{text}");
+    }
+    let html = DASHBOARD;
+    let f = &html[html.find("function escapeHtml(str)").unwrap()..];
+    assert!(f[..200].contains("div.textContent = str;\n            return div.innerHTML;"));
 }
