@@ -926,6 +926,10 @@ mod tests {
             banner_version("# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.2.85\r\n").as_deref(),
             Some("0.2.85")
         );
+        assert_eq!(
+            banner_version("# 10.0.0.2:22 SSH-2.0-sekimore-relay_0.3.0-beta.1\n").as_deref(),
+            Some("0.3.0-beta.1")
+        );
         // no version, another server, or something that is not a version: nothing
         for bad in [
             "",

@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.11 -->
+<!-- reviewed-up-to: 0.3.0-beta.1 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -97,18 +97,18 @@ the permission shape (Issue #412) come first. See
      newest 0.3 `sgw` and runs again as it. While 0.3 has only prereleases, name one in full —
      `--to 0.3` alone names the newest prerelease and stops:
      ```sh
-     sgw update --to 0.3.0-alpha.11
+     sgw update --to 0.3.0-beta.1
      ```
      From then on the project is on a prerelease, and a plain `sgw update` offers the 0.3 line's
      newer ones.
    - **An older 0.2 `sgw`** does not know `--to`: install the 0.3 `sgw` by name first, then go on
      with step 2.
      ```sh
-     sgw self-update --version 0.3.0-alpha.11
+     sgw self-update --version 0.3.0-beta.1
      sgw --version
      ```
      `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` does the same
-     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.11`.
+     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-beta.1`.
 2. **`sgw update --to 0.3`** (or the version in full): what moves (gateway and base pins, the
    template's files, the UPGRADING sections crossed). Nothing is written yet. Without `--to`, a 0.3
    `sgw` in a 0.2 project writes nothing and says so.
@@ -1132,7 +1132,7 @@ self-update it starts with — stays on the line the project's pins are on: a 0.
 the newest 0.2.x, never to 0.3. When a newer line is out, it says so in one line, with the command
 that moves there (`sgw update --to 0.3`) and the UPGRADING to read first. Moving down a line takes
 the version in full (`sgw update --to 0.2.87`). A prerelease is taken only when named in full:
-`sgw update --apply --to 0.3.0-alpha.11` installs that `sgw` and moves the project to it, and
+`sgw update --apply --to 0.3.0-beta.1` installs that `sgw` and moves the project to it, and
 `--to 0.3` while 0.3 has only prereleases names the newest one and stops. `sgw self-update` without
 `--version` stays on its own line as well.
 

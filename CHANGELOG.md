@@ -12,6 +12,23 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0-beta.1 (2026-12-01)
+
+This is the first beta: 0.3.0 is feature-complete as the 0.2-compatible version. What remains before 0.3.0 is trying the move on real 0.2 projects.
+
+### Security
+
+- russh 0.65.2 -> 0.65.4, for the advisories fixed in 0.65.3 and 0.65.4 (GHSA-xm3f-jwj9-3x8m, GHSA-7qgr-cjxw-6vjf) (#626)
+
+### Fix
+
+- `sgw update` run again after a self-update on a Linux host failed: the replaced binary's path read as "... (deleted)" (#621)
+
+### Enhancement
+
+- `sgw update` stays on the project's own line (0.3.x): a newer line is announced with the command, not taken. `--to X.Y` and `--to X.Y.Z[-pre]` choose one; plain `sgw self-update` stays on its line too (#621)
+- A project on 0.2.87 or later moves to this line with `sgw update --apply --to 0.3.0-beta.1` (#621)
+
 ## 0.3.0-alpha.11 (2026-12-01)
 
 0.3.0-alpha.10 was tagged but never published: its publish failed. This release has what it was to have.
