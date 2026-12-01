@@ -63,7 +63,7 @@ sgw update --apply    # 更新する
    両方なら、この版のファイルを `<file>.sgw-new` として隣に書く（取り込んだら消す。`--force` で上書き）
 3. 確認のうえ、ゲートウェイを作り直す
 4. パスフレーズが保存されていれば解錠する
-5. 運用者にしかできない作業を表示する: Rebuild Container、またぐ [UPGRADING.ja.md](../UPGRADING.ja.md) の節（`sgw update --notes`）、コミット
+5. 運用者にしかできない作業を表示する: Rebuild Container、またぐ [UPGRADING.ja.md](../UPGRADING.ja.md) の節（`sgw update --notes --since <移る前の版>`）、コミット
 
 0.2.52 より前のプロジェクトには `.devcontainer/sgw/`（mise の層）と、それを include する `mise.toml` がある。
 `sgw update --apply` がそのディレクトリと行を消し、自分のタスクは残す。

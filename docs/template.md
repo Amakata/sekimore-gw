@@ -65,7 +65,7 @@ sgw update --apply    # move to it
    `<file>.sgw-new` for you to merge (`--force` overwrites)
 3. recreates the gateway, after asking
 4. unlocks the store when the passphrase is stored
-5. lists what only the operator can do: Rebuild Container, the [UPGRADING.md](../UPGRADING.md) sections crossed (`sgw update --notes`), a commit
+5. lists what only the operator can do: Rebuild Container, the [UPGRADING.md](../UPGRADING.md) sections crossed (`sgw update --notes --since <the version it moved from>`), a commit
 
 A project from before 0.2.52 still has `.devcontainer/sgw/` (the mise layer) and a `mise.toml`
 that includes it; `sgw update --apply` removes the directory and those lines, and keeps your

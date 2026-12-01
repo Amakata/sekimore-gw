@@ -335,13 +335,17 @@ fn recreate_brings_up_the_command_sidecars_the_config_lists() {
     let lines: Vec<&str> = log.lines().collect();
     let gw = lines
         .iter()
-        .position(|l| l.ends_with(" up -d --force-recreate sekimore-gw sekimore-github"))
+        .position(|l| {
+            l.ends_with(" up -d --force-recreate --remove-orphans sekimore-gw sekimore-github")
+        })
         .unwrap_or_else(|| panic!("the gateway and the forge relay first: {log}"));
     let side = lines
         .iter()
         .position(|l| l.contains(" --no-deps "))
         .unwrap_or_else(|| panic!("no sidecar up: {log}"));
     assert!(side > gw, "{log}");
+    // #632: the gateway's up removes this project's orphans; the sidecars' up touches nothing else
+    assert!(lines[gw].starts_with("compose -p "), "{}", lines[gw]);
     assert!(
         lines[side].ends_with(" up -d --force-recreate --no-deps sekimore-notes"),
         "only the command sidecar, recreated, never dev: {}",
@@ -442,7 +446,7 @@ fn recreate_without_sidecars_starts_nothing_more() {
     let log = log(&f);
     assert!(!log.contains("--no-deps"), "{log}");
     assert!(
-        log.contains(" up -d --force-recreate sekimore-gw\n"),
+        log.contains(" up -d --force-recreate --remove-orphans sekimore-gw\n"),
         "{log}"
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("relay.sidecars"));
@@ -462,8 +466,9 @@ fn recreate_names_every_compose_file_the_container_was_created_with() {
     let log = log(&f);
     let up = log
         .lines()
-        .find(|l| l.contains(" up -d --force-recreate sekimore-gw"))
+        .find(|l| l.contains(" up -d --force-recreate --remove-orphans sekimore-gw"))
         .unwrap_or_else(|| panic!("no compose up in {log}"));
+    // #632: the orphans it removes are this compose project's (`-p`), against these files
     assert!(
         up.starts_with("compose -p proj_devcontainer --project-directory "),
         "{up}"
@@ -493,7 +498,7 @@ fn recreate_names_every_compose_file_the_container_was_created_with() {
         .unwrap_or_else(|| panic!("no setup in dev after the recreate: {log}"));
     let up_at = log
         .lines()
-        .position(|l| l.contains(" up -d --force-recreate sekimore-gw"))
+        .position(|l| l.contains(" up -d --force-recreate --remove-orphans sekimore-gw"))
         .unwrap();
     assert!(
         setup > up_at,
@@ -644,6 +649,14 @@ fn help_lists_the_commands_by_group() {
         "{text}"
     );
     assert!(text.contains("sgw unlock is sgw store unlock"), "{text}");
+    // #634: the commands whose name alone is another word are named
+    assert!(
+        text.contains("sgw store-status (store status)")
+            && text.contains("sgw store-export (store export)")
+            && text.contains("sgw tokens (token list)")
+            && text.contains("sgw dev (dev shell)"),
+        "{text}"
+    );
     assert!(
         text.contains("Usage: sgw [OPTIONS] <COMMAND> [ARGS]"),
         "{text}"
@@ -1074,7 +1087,7 @@ fn update_reports_and_applies_against_the_embedded_template() {
     );
     assert!(splash.with_extension("zsh.sgw-new").is_file());
     assert!(
-        log(&f).contains(" up -d --force-recreate sekimore-gw"),
+        log(&f).contains(" up -d --force-recreate --remove-orphans sekimore-gw"),
         "the gateway was recreated"
     );
     assert!(stdout.contains("Rebuild Container"), "{stdout}");
@@ -1384,6 +1397,11 @@ fn a_template_that_changed_only_in_its_pin_leaves_an_edited_file_alone() {
         .find(|l| l.contains(".devcontainer/Dockerfile"))
         .unwrap_or_else(|| panic!("no Dockerfile line in {stdout}"));
     assert!(line.contains("yours"), "pin-only change is yours: {line}");
+    // #634: and said to be the pins, which --apply rewrites, not "this version does not change it"
+    assert!(
+        line.contains("this version changes only its pins, which --apply rewrites"),
+        "{line}"
+    );
     assert!(!line.contains("sgw-new"), "{line}");
 
     let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
@@ -2271,19 +2289,22 @@ fn update_to_a_line_or_a_version_moves_there() {
     );
 }
 
-/// A project on a newer line than this sgw: `--to` this sgw's line is refused, the version in
-/// full is taken; without `--to`, sgw moves up to the project's line.
+/// #630: a project on a newer line than this sgw: `--to` this sgw's line, or a version of it
+/// named in full, is refused before anything is installed, with the way back; without `--to`,
+/// sgw moves up to the project's line. A project on a prerelease of that line is read too.
 #[test]
-fn update_moves_down_a_line_only_to_a_version_named_in_full() {
+fn update_never_moves_down_a_line() {
     let r = releases();
     let registry = fake_registry(leak_tags(vec![
         env!("CARGO_PKG_VERSION").to_string(),
         r.patch.clone(),
+        format!("{}-beta.1", r.next_0),
         r.next_0.clone(),
         r.next_1.clone(),
     ]));
     let f = fixture();
     let dir = project_at(&f, "down", &r.next_1);
+    let compose = std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap();
 
     let out = sgw(&f, &["update", "--to", &r.own_line])
         .env("SGW_REGISTRY_URL", &registry)
@@ -2294,26 +2315,44 @@ fn update_moves_down_a_line_only_to_a_version_named_in_full() {
     assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
     assert!(
         stderr.contains(&format!(
-            "--to {}: the project is on {}, and moving down a line takes the version in full: --to {}",
-            r.own_line, r.next_line, r.patch
-        )),
+            "--to {}: the project is on {}, and sgw update does not move a project down a line.",
+            r.own_line, r.next_line
+        )) && stderr.contains(&format!("sgw self-update --version {}", r.patch))
+            && stderr.contains("git switch")
+            && stderr.contains("sgw recreate")
+            && stderr.contains(&format!("blob/v{}/UPGRADING.md", r.next_1)),
         "{stderr}"
     );
     assert!(stderr.contains("Nothing was changed."), "{stderr}");
-
-    let su = self_updating(&f, "down");
-    let out = su.run(
-        &f,
-        &dir,
-        &registry,
-        &["update", "--apply", "--to", &r.patch],
+    assert!(
+        !stdout.contains("Next:"),
+        "the preview offers no command: {stdout}"
     );
-    let (stdout, stderr) = text(&out);
-    assert!(out.status.success(), "{stdout}{stderr}");
-    assert_eq!(su.fetched().as_deref(), Some(r.patch.as_str()));
+
+    // named in full, from a release or from a prerelease of the newer line: refused, and this sgw
+    // is not replaced
+    let pre = project_at(&f, "down-pre", &format!("{}-beta.1", r.next_0));
+    for (name, dir) in [("down-named", &dir), ("down-from-pre", &pre)] {
+        let su = self_updating(&f, name);
+        let out = su.run(
+            &f,
+            dir,
+            &registry,
+            &["update", "--apply", "--yes", "--to", &r.patch],
+        );
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("does not move a project down a line")
+                && stderr.contains(&format!("sgw self-update --version {}", r.patch)),
+            "{stderr}"
+        );
+        assert_eq!(su.fetched(), None, "{name}: nothing installed");
+        assert_eq!(su.ran(), "", "{name}");
+    }
     assert_eq!(
-        su.ran(),
-        format!("ran: update --apply to={} again=1\n", r.patch)
+        std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap(),
+        compose
     );
 
     // the sgw on the older line, without --to: the project's line, so sgw moves up to it
@@ -2335,6 +2374,209 @@ fn update_moves_down_a_line_only_to_a_version_named_in_full() {
         "{stdout}"
     );
     assert!(stdout.contains("Next: sgw update --apply —"), "{stdout}");
+}
+
+/// #630: the second run of a command that installed this sgw stops (here: a move down a line,
+/// asked of an sgw from before the refusal, which installed this one): it says how to put the
+/// previous sgw back, with its version when the first run handed it over.
+#[test]
+fn a_second_run_that_stops_says_how_to_put_the_previous_sgw_back() {
+    let r = releases();
+    let registry = fake_registry(leak_tags(vec![
+        env!("CARGO_PKG_VERSION").to_string(),
+        r.next_1.clone(),
+    ]));
+    let f = fixture();
+    let dir = project_at(&f, "rerun", &r.next_1);
+    let own = env!("CARGO_PKG_VERSION");
+    for (from, says) in [
+        (
+            Some(r.next_1.as_str()),
+            format!(
+                "sgw {own} was installed for this command, in place of sgw {0}, and the command did not finish. To put sgw {0} back: sgw self-update --version {0}",
+                r.next_1
+            ),
+        ),
+        (
+            None,
+            format!("sgw {own} was installed for this command, in place of the sgw you ran"),
+        ),
+    ] {
+        let mut cmd = sgw(&f, &["update", "--apply", "--yes"]);
+        cmd.env("SGW_REGISTRY_URL", &registry)
+            .env("SGW_SELF_UPDATED", "1")
+            .env("SGW_UPDATE_TO", own)
+            .current_dir(&dir);
+        match from {
+            Some(v) => cmd.env("SGW_UPDATED_FROM", v),
+            None => cmd.env_remove("SGW_UPDATED_FROM"),
+        };
+        let out = cmd.output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("does not move a project down a line") && stderr.contains(&says),
+            "{stderr}"
+        );
+    }
+    // a first run that stops says nothing of the kind
+    let out = sgw(&f, &["update", "--to", own])
+        .env("SGW_REGISTRY_URL", &registry)
+        .env_remove("SGW_SELF_UPDATED")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (_, stderr) = text(&out);
+    assert!(
+        !stderr.contains("was installed for this command"),
+        "{stderr}"
+    );
+}
+
+/// #631: a move another sgw writes (a newer line, named): the preview and `--notes` say that this
+/// sgw cannot show that version's files and UPGRADING sections, and where to read them, instead
+/// of an empty list.
+#[test]
+fn a_move_another_sgw_writes_says_what_cannot_be_shown() {
+    let r = releases();
+    let registry = fake_registry(leak_tags(vec![
+        env!("CARGO_PKG_VERSION").to_string(),
+        r.next_0.clone(),
+    ]));
+    let f = fixture();
+    let dir = project_at(&f, "elsewhere", env!("CARGO_PKG_VERSION"));
+    let own = env!("CARGO_PKG_VERSION");
+    let says = format!(
+        "sgw {own} cannot show what {0} does to the template's files, nor its UPGRADING sections",
+        r.next_0
+    );
+    let section = format!(
+        "This move goes from {0} to {1}: start with the section \"From {0} to {1}\" there.",
+        r.own_line, r.next_line
+    );
+    let out = sgw(&f, &["update", "--to", &r.next_0])
+        .env("SGW_REGISTRY_URL", &registry)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&says)
+            && stdout.contains(&section)
+            && stdout.contains(&format!("blob/v{}/UPGRADING.md", r.next_0)),
+        "{stdout}"
+    );
+    assert!(
+        stdout.find(&says) < stdout.find("Next: sgw update --apply --to"),
+        "{stdout}"
+    );
+
+    let out = sgw(&f, &["update", "--notes", "--to", &r.next_0])
+        .env("SGW_REGISTRY_URL", &registry)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&says) && stdout.contains(&section),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("no release in between"), "{stdout}");
+}
+
+/// #631: the move into this sgw's line from the line before: the apply lists the section of that
+/// move when UPGRADING has one, and points at `--notes --since`, which prints what the apply
+/// crossed after the pins have moved.
+#[test]
+fn the_notes_of_a_move_are_there_after_the_apply() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let registry = fake_registry(leak_tags(vec![r.prev.clone(), own.to_string()]));
+    let f = fixture();
+    let dir = project_at(&f, "since", &r.prev);
+    let prev_line = r.prev.rsplit_once('.').unwrap().0.to_string();
+    let heading = format!("From {prev_line} to {}", r.own_line);
+    let has_move_section =
+        include_str!("../../UPGRADING.md").contains(&format!("\n## {heading}\n"));
+    let out = sgw(&f, &["update", "--apply", "--yes", "--to", own])
+        .env("SGW_REGISTRY_URL", &registry)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(
+        stdout.contains(&format!("  {heading}\n")),
+        has_move_section,
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!(
+            "read the UPGRADING sections listed above: sgw update --notes --since {}",
+            r.prev
+        )),
+        "{stdout}"
+    );
+    // the pins say this version now: nothing between, and --since names the start
+    let out = sgw(&f, &["update", "--notes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no release in between"));
+    let out = sgw(&f, &["update", "--notes", "--offline", "--since", &r.prev])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(!stdout.contains("no release in between"), "{stdout}");
+    assert_eq!(
+        stdout.contains(&format!("## {heading}\n")),
+        has_move_section,
+        "{stdout}"
+    );
+    // --since is a version, and goes with --notes only
+    let out = sgw(&f, &["update", "--notes", "--offline", "--since", "0.2"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--since 0.2: not a version"));
+    let out = sgw(&f, &["update", "--offline", "--since", &r.prev])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// #634: a version named below the pins is shown as older, not as an update.
+#[test]
+fn a_move_to_an_older_version_is_not_shown_as_an_update() {
+    let (a, b, c, pre) = own_version();
+    let older = match pre {
+        Some(_) => format!("{a}.{b}.{c}-alpha.0"),
+        None => format!("{a}.{b}.{}", c - 1),
+    };
+    let registry = fake_registry(leak_tags(vec![
+        older.clone(),
+        env!("CARGO_PKG_VERSION").to_string(),
+    ]));
+    let f = fixture();
+    let dir = project_at(&f, "older-row", env!("CARGO_PKG_VERSION"));
+    let out = sgw(&f, &["update", "--to", &older])
+        .env("SGW_REGISTRY_URL", &registry)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let gateway = stdout.lines().find(|l| l.starts_with("gateway")).unwrap();
+    assert!(
+        gateway.contains(&older) && gateway.contains("← older") && !gateway.contains("← update"),
+        "{stdout}"
+    );
 }
 
 /// A project on a release is never offered a prerelease: a newer line that has only
@@ -2373,7 +2615,7 @@ fn a_newer_line_of_prereleases_only_is_not_offered() {
     assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
     assert!(
         stderr.contains(&format!(
-            "--to {0}: {0} has no release yet; its newest prerelease is {alpha}: sgw update --to {alpha}",
+            "--to {0}: {0} has no release yet; its newest prerelease is {alpha}. To move to it, name it in full: --to {alpha}",
             r.next_line
         )),
         "{stderr}"
