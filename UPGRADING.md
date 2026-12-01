@@ -85,6 +85,8 @@ the permission shape (Issue #412) come first. See
   the 0.2 sections above ask. From 0.2.87, `sgw update` stays on 0.2 and only offers 0.3; an `sgw`
   older than that moves a 0.2 project to the newest release, whatever its line.
 - Commit, and work on a branch: going back is then `git switch` (below).
+- Export the secret store, a copy outside the gateway's volume: `sgw store export > store.json`.
+  It is sealed, with the passphrase as its only protection: keep it out of the repository.
 - Read [the exceptions](#what-does-not-carry-over-from-02). Two stop the gateway from starting:
   an `allow_ips` / `block_ips` range over 1,024 addresses, and `SEKIMORE_CORE` set to anything but
   `rust`.
@@ -93,14 +95,10 @@ the permission shape (Issue #412) come first. See
 
 1. **Install the 0.3 `sgw`.** Every 0.2 `sgw` is older than 0.3.0-alpha.5, and its log and reload
    commands fail against a 0.3 gateway, so `sgw` moves first.
-   - **An `sgw` of 0.2.87 or later** does it in step 3: `sgw update --apply --to 0.3` installs the
-     newest 0.3 `sgw` and runs again as it. While 0.3 has only prereleases, name one in full —
-     `--to 0.3` alone names the newest prerelease and stops:
-     ```sh
-     sgw update --to 0.3.0-beta.1
-     ```
-     From then on the project is on a prerelease, and a plain `sgw update` offers the 0.3 line's
-     newer ones.
+   - **An `sgw` of 0.2.87 or later** installs it in step 3, as part of `sgw update --apply --to …`,
+     and runs again as it; until then the 0.2 `sgw` stays. Name the version in full while 0.3 has
+     only prereleases: `--to 0.3` alone stops with `0.3 has no release yet; its newest prerelease
+     is …` and installs nothing.
    - **An older 0.2 `sgw`** does not know `--to`: install the 0.3 `sgw` by name first, then go on
      with step 2.
      ```sh
@@ -109,20 +107,42 @@ the permission shape (Issue #412) come first. See
      ```
      `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` does the same
      into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-beta.1`.
-2. **`sgw update --to 0.3`** (or the version in full): what moves (gateway and base pins, the
-   template's files, the UPGRADING sections crossed). Nothing is written yet. Without `--to`, a 0.3
-   `sgw` in a 0.2 project writes nothing and says so.
-3. **`sgw update --apply --to 0.3`** (or the version in full): rewrites the pins and the template's
-   files, after installing that `sgw` when it is not the one running. A file you edited is left
-   alone, with the new one beside it as `<file>.sgw-new`: merge it in. At the end it asks
-   `Recreate the gateway on … now? [y/N]`. `y` does step 4 and 5; `N` leaves them to you.
+2. **`sgw update --to 0.3.0-beta.1`**: the preview. Nothing is written. A 0.3 `sgw` shows what moves:
+   the gateway and base pins, the template's files, and the UPGRADING sections crossed, this one
+   first. A 0.2 `sgw` shows the pins only, since the 0.3 template comes with the 0.3 `sgw` (from
+   0.2.88 it says so and links to this guide; 0.2.87 shows the pins and nothing more). Either way,
+   read [What does not carry over](#what-does-not-carry-over-from-02) before step 3. Without `--to`,
+   a 0.3 `sgw` in a 0.2 project writes nothing and says so.
+3. **`sgw update --apply --to 0.3.0-beta.1`**: a 0.2 `sgw` installs the 0.3 `sgw` and runs again as
+   it; the 0.3 `sgw` rewrites the pins and the template's files, listing the files and the
+   UPGRADING sections as it goes (from 0.3.0-beta.2, this section first). A file you edited is left alone, with the new one beside it as
+   `<file>.sgw-new`: merge it in (below). On a terminal it asks at the end
+   `Recreate the gateway on … now? [y/N]`: `y` does steps 4 and 5; `N` leaves them to you. Without
+   a terminal (`--no-tty`, a pipe) it does not ask: the recreate, the unlock and the Rebuild are
+   listed under "What is left", and it exits 0.
+
+   A `<file>.sgw-new` merges best three ways, against the template of the version you moved from
+   (here 0.2.87; `git show HEAD:<file>` is your own file as it was before the move):
+   ```sh
+   curl -fsSL -o /tmp/Dockerfile.0.2.87 \
+     https://raw.githubusercontent.com/Amakata/sekimore-gw/v0.2.87/relay/templates/devcontainer/.devcontainer/Dockerfile
+   git merge-file .devcontainer/Dockerfile /tmp/Dockerfile.0.2.87 .devcontainer/Dockerfile.sgw-new
+   rm .devcontainer/Dockerfile.sgw-new
+   ```
+   `git merge-file` writes the result into your file, marking what it could not merge with
+   `<<<<<<<`.
+
+   The UPGRADING sections the move crossed, whole: `sgw update --notes --since 0.2.87` (the version
+   you moved from; an `sgw` of 0.3.0-beta.2 or later). A plain `sgw update --notes` after the move
+   prints nothing: the pins are already the new version.
 4. **`sgw recreate`**: the gateway on the new version.
 5. **`sgw unlock`**: the secret store, if the recreate did not open it.
 6. **Rebuild Container** (VS Code command palette): the dev container on the new base. Steps 4 and
    6 are both needed; Rebuild Container alone leaves the old gateway running.
 7. **`sgw verify`**: every item passes, and the gateway and dev both report the version the
    project pins.
-8. `git diff`, then commit.
+8. **`git status`**, then commit. A `<file>.sgw-new` is untracked, so `git diff` does not show it:
+   delete each one you have merged before `git add -A`.
 
 ### What does not carry over from 0.2
 
@@ -143,8 +163,8 @@ the permission shape (Issue #412) come first. See
 ### Going back to 0.2
 
 The gateway's volumes stay. The secret store has the same format on both lines, and 0.2 ignores
-the column 0.3 adds to the log database. Export the store before the move anyway:
-`sgw store export > store.json`.
+the column 0.3 adds to the log database; the copy from [Before you start](#before-you-start) is
+there if anything goes wrong.
 
 ```sh
 sgw self-update --version 0.2.87     # the newest 0.2 (0.2.87 or later)
@@ -154,6 +174,22 @@ sgw unlock
 ```
 
 Then Rebuild Container, and `sgw verify`.
+
+- **Not `sgw update --apply --to 0.2.87`.** `sgw update` does not move a project down a line: from
+  0.3.0-beta.2 it refuses before installing anything and prints the steps above. A 0.3.0-beta.1
+  `sgw` installs the 0.2 `sgw` first, which then stops: the 0.2.87 one with `… is not pinned to an
+  X.Y.Z tag`, a later one with the steps above. The project is unchanged either way, and the
+  `sgw` that is left is the 0.2 one: go on with `git switch`.
+- **The `sekimore-github` sidecar container.** 0.3 runs it beside the gateway; the 0.2 files do
+  not define it. From 0.2.88, `sgw recreate` removes it (with any other container of this compose
+  project whose service the files no longer define). With the 0.2.87 `sgw` it stays, and comes
+  back with Docker: `docker compose` warns `Found orphan containers (<project>-sekimore-github-1)`.
+  Remove it by hand, then the volume it shared with the gateway:
+  ```sh
+  docker rm -f <project>-sekimore-github-1
+  docker volume ls -q --filter name=sekimore-sidecars-
+  docker volume rm sekimore-sidecars-<id>
+  ```
 
 ---
 
