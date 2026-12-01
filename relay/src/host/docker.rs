@@ -451,11 +451,16 @@ impl Docker {
         if rc != 0 {
             bail!("docker pull {image} failed");
         }
+        // #632: `--remove-orphans` takes away the containers of this compose project whose service
+        // the compose files no longer define — a sidecar of a newer line after going back to an
+        // older one's files, left running and restarted with Docker otherwise. Only this project's
+        // (`-p`), and only services no file names: dev and every other defined service stay
         let mut up = compose.clone();
         up.extend([
             "up".into(),
             "-d".into(),
             "--force-recreate".into(),
+            "--remove-orphans".into(),
             GATEWAY.into(),
         ]);
         let rc = self.run(&up)?;

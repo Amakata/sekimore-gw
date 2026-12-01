@@ -217,9 +217,24 @@ pub fn commands_help() -> String {
         }
     }
     s.push('\n');
-    s.push_str(&t("sgw.help.shortcut"));
+    s.push_str(&tf(
+        "sgw.help.shortcut",
+        &[("own", &own_names().join(", "))],
+    ));
     s.push_str("\n\n");
     s
+}
+
+/// #634: the commands whose name alone is not their name in the group (`sgw store status` is
+/// `sgw store-status`, not `sgw status`), as they are typed without it: `sgw store-status (store
+/// status)`.
+fn own_names() -> Vec<String> {
+    GROUPS
+        .iter()
+        .flat_map(|g| g.leaves.iter().map(move |l| (g, l)))
+        .filter(|(_, l)| l.name != l.flat)
+        .map(|(g, l)| format!("sgw {} ({} {})", l.flat, g.name, l.name))
+        .collect()
 }
 
 /// One group's commands, for `sgw <group> --help`.
