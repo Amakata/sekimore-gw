@@ -1,4 +1,4 @@
-# sgw line snapshot: 0.2.87
+# sgw line snapshot: 0.2.88
 # Written by `cargo run -q --bin line-snapshot -- <tag>` in tools/; do not edit by hand (#629)
 ===== file: base/Dockerfile
 # syntax=docker/dockerfile:1.7
@@ -37,7 +37,7 @@
 # agent-setup script. Taking both from the SAME tag keeps them in lock-step.
 # Override for local testing: --build-arg SEKIMORE_GW_IMAGE=sekimore-gw:relay-dev
 # ---------------------------------------------------------------------------
-ARG SEKIMORE_GW_IMAGE=ghcr.io/amakata/sekimore-gw:0.2.87
+ARG SEKIMORE_GW_IMAGE=ghcr.io/amakata/sekimore-gw:0.2.88
 FROM ${SEKIMORE_GW_IMAGE} AS sekimore-gw
 
 FROM mcr.microsoft.com/devcontainers/base:bookworm
@@ -652,7 +652,7 @@ SEKIMORE_BOOTSTRAP=auto
 # Builds on sgw-devcontainer-base. Only project-specific extras go here.
 # Base tools (zsh, mise, aws-cli, docker, sekimore agent-setup script, ...)
 # are already baked in.
-FROM ghcr.io/amakata/sgw-devcontainer-base:0.2.87
+FROM ghcr.io/amakata/sgw-devcontainer-base:0.2.88
 
 # Claude Code, Codex and the Anthropic skills: not in the base image, downloaded here when you
 # build this image. `sgw-install-ai claude codex skills` picks; remove the lines for none of them
@@ -1236,7 +1236,7 @@ networks:
 
 services:
   sekimore-gw:
-    image: ghcr.io/amakata/sekimore-gw:0.2.87
+    image: ghcr.io/amakata/sekimore-gw:0.2.88
     cap_add:
       - NET_ADMIN
       - NET_RAW
