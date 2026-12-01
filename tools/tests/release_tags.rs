@@ -147,3 +147,27 @@ fn the_release_workflows_ask_the_script_and_nothing_else_moves_latest() {
     assert!(latest.contains("scripts/release-tags.sh --newest"));
     assert!(latest.contains("make_latest=true"));
 }
+
+/// The workflow pipes `git ls-remote` into the script under `set -o pipefail`. A prerelease needs
+/// none of that input, and must still read it: a writer left with a closed pipe dies of SIGPIPE
+/// and the step fails (v0.3.0-alpha.10's publish did). More lines than a pipe holds, so the
+/// writer is still writing when the script decides.
+#[test]
+fn a_prerelease_reads_its_input_to_the_end() {
+    let script = repo_root().join("scripts/release-tags.sh");
+    for version in ["0.3.0-alpha.11", "0.3.0"] {
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg("set -euo pipefail; awk 'BEGIN { for (i = 0; i < 200000; i++) print \"abc\\trefs/tags/v0.2.86\" }' | \"$0\" \"$1\"")
+            .arg(&script)
+            .arg(version)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{version}: {:?} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
