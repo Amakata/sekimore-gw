@@ -143,6 +143,7 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 - `whoami` lists their permissions on a line of their own (`sidecar permissions`). They are the project's alone: a repository line never changes them.
 - What you cannot use is hidden. `--show-unavailable` lists it too, with why (`[not allowed: needs notes:delete]`, `[not available: …]`).
 - The commands come from what `sgw-agent setup` saved when the container started. When a sidecar is added or changed, ask a human to run `sgw refresh` on the host.
+- Sidecars are experimental in 0.3.0: a sidecar's commands, arguments and permission names may change when the gateway is updated. Read `sgw-agent <sidecar> --help` again after an update rather than relying on what worked before.
 
 ## The usual flow
 

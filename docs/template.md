@@ -37,7 +37,7 @@ carries the same files, byte for byte. Do not copy them by hand.
 - What it cannot turn off: `BROWSER` and the `code` command open a URL in the host's browser, which does not go through the gateway. The browser shows it; nothing reads the reply back into dev
 - The secret store is locked after every recreate. Locked, the relay cannot use the GitHub API; git over SSH still works
 - After adding or changing an upstream in `config.yml`: `sgw restart`, then `sgw refresh`
-- A command sidecar `<name>` (`relay.sidecars.<name>`) is the compose service `sekimore-<name>`; `sgw recreate` recreates it with the gateway (what it keeps in memory is lost). See [docs/sidecar-protocol.md](sidecar-protocol.md#configuration)
+- A command sidecar `<name>` (`relay.sidecars.<name>`) is the compose service `sekimore-<name>`; `sgw recreate` recreates it with the gateway (what it keeps in memory is lost). Experimental in 0.3.0: its protocol may change in 0.3.x, so it is updated with the gateway. See [docs/sidecar-protocol.md](sidecar-protocol.md#configuration)
 - The signing key's title on GitHub is `sekimore-agent-signing: <project> / <name> <email>`; `SEKIMORE_SIGNING_KEY_COMMENT` in `.env` changes it
 - When the project ends: `sgw revoke-project`
 - The base's Debian is the tag on the `FROM` line (#507): the plain `<version>` and `<version>-bookworm` are Debian 12, `<version>-trixie` is Debian 13. `sgw init --debian trixie` writes `-trixie`; to move a project, add the suffix by hand and Rebuild Container. What differs between the two: [UPGRADING.md](../UPGRADING.md#030-alpha5-the-base-image-is-also-on-debian-13-prerelease)

@@ -151,6 +151,17 @@ Does not fit when the agent should:
 - be limited in destinations only (an allowlist is enough)
 - never touch GitHub
 
+## 0.3 and 0.2
+
+0.3.0 is compatible with 0.2: a 0.2 project's `config.yml` and the `sgw` / `sgw-agent` commands 0.2
+had keep working. The exceptions, the steps and the way back are in
+[UPGRADING](UPGRADING.md#from-02-to-03).
+
+Command sidecars are new in 0.3 and **experimental in 0.3.0**: the wire format, the queries and the
+permission names a sidecar declares may change in 0.3.x. A sidecar is updated together with the
+gateway (`sgw recreate` moves both). A sidecar built outside this repository is not supported yet
+(Issue #594 version negotiation and Issue #412 permission shape come first).
+
 ## Documentation
 
 - [docs/template.md](docs/template.md) — the files `sgw init` writes
@@ -163,7 +174,7 @@ Does not fit when the agent should:
 - [CHANGELOG.md](CHANGELOG.md) — the changes
 - [docs/paths.md](docs/paths.md) — every path a request can take, who checks it, and what `sgw verify` probes
 - [docs/localization.md](docs/localization.md) — English and Japanese
-- [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — write a command sidecar: commands of your own, checked and audited by the gateway
+- [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — write a command sidecar: commands of your own, checked and audited by the gateway (experimental in 0.3.0)
 - [CONTRIBUTING.md](CONTRIBUTING.md), [RELEASING.md](RELEASING.md)
 
 ## Troubleshooting

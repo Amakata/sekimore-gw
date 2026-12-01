@@ -143,6 +143,7 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 - 権限は `whoami` の別の行（`sidecar permissions`）に出ます。案件だけが決めるもので、リポジトリの行では変わりません。
 - 使えないものは表示されません。`--show-unavailable` を付けると、理由つきで出ます（`[not allowed: needs notes:delete]`、`[not available: …]`）。
 - コマンドの定義は、コンテナの起動時に `sgw-agent setup` が保存したものです。サイドカーが追加・変更されたら、ホストで `sgw refresh` を実行するよう人間に頼んでください。
+- サイドカーは 0.3.0 では試験的な機能です。gateway の更新で、サイドカーのコマンド、引数、権限の名前が変わることがあります。更新のあとは、前に動いたものに頼らず `sgw-agent <サイドカー> --help` を読み直してください。
 
 ## 標準的な流れ
 

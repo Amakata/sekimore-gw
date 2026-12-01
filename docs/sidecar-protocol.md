@@ -3,6 +3,15 @@
 For people writing a **command sidecar**: a small service that gives the agent commands of its own
 (`sgw-agent notes note add …`), checked and audited by the gateway. sekimore-gw 0.3.0 and later.
 
+> **Experimental in 0.3.0.** The wire format, the queries and the permission names a sidecar
+> declares may change in 0.3.x. A sidecar is updated together with the gateway: `sgw recreate`
+> moves both, so run a sidecar built from the same release as the gateway. A sidecar built outside
+> this repository is not supported yet; version negotiation (Issue #594) and the permission shape
+> (Issue #412) come first.
+>
+> What 0.3.0 does promise: a 0.2 project's `config.yml` and the `sgw` / `sgw-agent` commands 0.2
+> had keep working ([UPGRADING](../UPGRADING.md#from-02-to-03) lists the exceptions).
+
 A working example is [examples/sidecar-template](../examples/sidecar-template/) (Go, standard
 library only). The protocol does not depend on the language: anything that serves HTTP on a Unix
 socket and reads and writes JSON can be a sidecar.

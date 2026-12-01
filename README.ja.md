@@ -148,6 +148,16 @@ dev コンテナから外に出る道はゲートウェイだけです。
 - 宛先の制限だけを受ける（許可リストで足りる）
 - GitHub に触らない
 
+## 0.3 と 0.2
+
+0.3.0 は 0.2 と互換です。0.2 のプロジェクトの `config.yml` と、0.2 にあった `sgw` / `sgw-agent` のコマンドは
+そのまま動きます。例外、手順、戻し方は [UPGRADING](UPGRADING.ja.md#02-から-03-へ) にあります。
+
+コマンドサイドカーは 0.3 で入った機能で、**0.3.0 では試験的です**。やりとりの形式、問い合わせ、サイドカーが
+宣言する権限の名前は 0.3.x で変わることがあります。サイドカーは gateway と一緒に更新します（`sgw recreate` が
+両方を動かします）。このリポジトリの外で作ったサイドカーは、まだサポートしません（先に Issue #594 の
+バージョンの取り決めと Issue #412 の権限の形を決めます）。
+
 ## ドキュメント
 
 - [docs/template.ja.md](docs/template.ja.md) — `sgw init` が書くファイル
@@ -160,7 +170,7 @@ dev コンテナから外に出る道はゲートウェイだけです。
 - [CHANGELOG.ja.md](CHANGELOG.ja.md) — 変更履歴
 - [docs/paths.ja.md](docs/paths.ja.md) — 通信が通りうる経路の一覧。誰が確かめ、`sgw verify` が何を見るか
 - [docs/localization.ja.md](docs/localization.ja.md) — 英語と日本語
-- [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — コマンドサイドカーの書き方。独自のコマンドを関所が確かめ、監査する（英語）
+- [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — コマンドサイドカーの書き方。独自のコマンドを関所が確かめ、監査する（英語。0.3.0 では試験的な機能）
 - [CONTRIBUTING.md](CONTRIBUTING.md)、[RELEASING.md](RELEASING.md)
 
 ## トラブルシューティング
