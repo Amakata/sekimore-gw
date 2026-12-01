@@ -4056,9 +4056,9 @@ relay:
             ),
             // a sidecar's permission on a GitHub target
             (
-                "      github:\n        app: { repo: Org/App, mode: read-only, allow: [issue:read, redmine:read] }\n",
+                "      github:\n        app: { repo: Org/App, mode: read-only, allow: [issue:read, ticket:read] }\n",
                 none,
-                "unknown resource",
+                "is a sidecar's permission",
             ),
             // one repository, two names; or a target and a repos[] entry
             (

@@ -1408,7 +1408,7 @@ mod tests {
     /// #412: a target under `permissions.github` is listed with its logical name, and with what
     /// the relay allows on it: its own allow, less every deny, the project's allow not added.
     #[test]
-    fn a_github_target_is_listed_as_the_relay_decides_it() {
+    fn a_github_target_is_listed_with_its_own_allow_only() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.yml");
         let text = "domain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: x\n    repos:\n      - {name: Org/App, mode: read-write}\n    permissions:\n      allow: [pr:read, ci:read, pr:create]\n      deny: [issue:read]\n      github:\n        lib:\n          repo: github.com/Third/Lib\n          mode: read-only\n          allow: [pr:read, issue:read, pr:create]\n";
@@ -1433,7 +1433,6 @@ mod tests {
                 ("Third/Lib", &json!(["pr:read"]), Some(&json!("lib"))),
             ]
         );
-        // the relay's decision on the same shape: config::service_shape_tests
     }
 
     #[test]
