@@ -287,7 +287,7 @@ names a toolchain other than `go`. Without one the test is skipped, or fails und
 
 ### The repository's tools and checks (`tools/`)
 
-`tools/` is a crate of its own (#506): nothing in it ships in the image or in `sgw`. It holds two
+`tools/` is a crate of its own (#506): nothing in it ships in the image or in `sgw`. It holds its
 tools and the checks that are about the repository rather than the gateway, run by
 `mise run ci:tools` and the `Tools` workflow on every pull request:
 
