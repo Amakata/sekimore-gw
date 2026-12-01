@@ -158,7 +158,7 @@ async fn a_sidecar_claiming_more_than_configured_is_not_connected() {
     fake_sidecar(
         sock.clone(),
         serde_json::json!({
-            "name": "github", "version": "0", "guide": "g",
+            "name": "github", "version": "0", "protocol": 1, "guide": "g",
             "resources": ["pr", "s3"]
         }),
     )
@@ -176,11 +176,11 @@ async fn a_sidecar_claiming_more_than_configured_is_not_connected() {
 async fn a_sidecar_that_is_not_what_was_configured_is_not_connected() {
     for (describe, says) in [
         (
-            serde_json::json!({"name": "gitlab", "version": "0", "guide": "g", "resources": ["pr"]}),
+            serde_json::json!({"name": "gitlab", "version": "0", "protocol": 1, "guide": "g", "resources": ["pr"]}),
             "gitlab",
         ),
         (
-            serde_json::json!({"name": "github", "version": "0", "guide": " ", "resources": ["pr"]}),
+            serde_json::json!({"name": "github", "version": "0", "protocol": 1, "guide": " ", "resources": ["pr"]}),
             "guide",
         ),
     ] {
@@ -245,7 +245,7 @@ async fn scripted_sidecar(sock: std::path::PathBuf, query: Answering) -> Seen {
                                 serde_json::from_slice(&body).unwrap_or_default();
                             let reply = match path.as_str() {
                                 "/describe" => serde_json::json!({
-                                    "name": "github", "version": "0", "guide": "g",
+                                    "name": "github", "version": "0", "protocol": 1, "guide": "g",
                                     "resources": ["pr", "issue", "project", "repo", "ci", "release", "search", "security"]
                                 }),
                                 "/query" => query(&body["query"]),
@@ -328,27 +328,118 @@ fn calls(seen: &Seen) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// An old sidecar beside a new gateway (between updating one and the other) cannot answer the
-/// merge check's question. The merge is not made, and the agent is told why and what fixes it —
-/// it is not merged unchecked.
+/// #594: a sidecar of the same protocol, built before the merge check's question was added,
+/// answers it as unsupported. The merge is not made, and the agent is told why and what fixes
+/// it — it is not merged unchecked.
 #[tokio::test]
 async fn a_sidecar_older_than_the_merge_check_fails_the_merge_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("github.sock");
-    // what the old sidecar answers: its own parse error, as a 400 in `error`
     let seen = scripted_sidecar(sock.clone(), |q| {
         match serde_json::from_value::<QueryBefore553>(q.clone()) {
             Ok(_) => serde_json::json!({"answer": {"bool": true}}),
-            Err(e) => serde_json::json!({"error": {"status": 400, "message": e.to_string()}}),
+            Err(_) => serde_json::json!({"unsupported": format!("the query {}", q["query"])}),
         }
     })
     .await;
     let (code, err) = merge_through(sock, 42).await;
-    assert_eq!(code, 503, "{err}");
-    assert!(err.contains("older than the gateway"), "{err}");
+    assert_eq!(code, 501, "{err}");
+    assert!(err.contains("does not support"), "{err}");
     assert!(err.contains("merge_target"), "{err}");
+    assert!(err.contains("not done"), "{err}");
     assert!(err.contains("sgw recreate"), "{err}");
     assert!(calls(&seen).is_empty(), "nothing was merged");
+}
+
+/// #594: the gateway's own sidecar answers a query or an operation it does not have as
+/// unsupported — not as a request it could not read — and one it has but cannot read as a 400.
+#[tokio::test]
+async fn the_sidecar_answers_what_it_does_not_have_as_unsupported() {
+    use http_body_util::BodyExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("github.sock");
+    let listener = sidecar::bind(&sock).unwrap();
+    tokio::spawn(sidecar::run(
+        listener,
+        Arc::new(sidecar::Sidecar::new(None)),
+    ));
+    let up = serde_json::json!({"api_base": "http://127.0.0.1:9/", "graphql_base": "http://127.0.0.1:9/graphql"});
+    let ask = |path: &'static str, body: serde_json::Value| {
+        let sock = sock.clone();
+        async move {
+            let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let req = hyper::Request::builder()
+                .method(if path == "/describe" { "GET" } else { "POST" })
+                .uri(path)
+                .header("host", "sidecar")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap();
+            let resp = send.send_request(req).await.unwrap();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        }
+    };
+    let d = ask("/describe", serde_json::Value::Null).await;
+    assert_eq!(d["protocol"], 1, "{d}");
+
+    let r = ask(
+        "/query",
+        serde_json::json!({"query": {"query": "from_a_later_release", "x": 1}, "upstream": up, "token": "t"}),
+    )
+    .await;
+    assert_eq!(r["unsupported"], "the query from_a_later_release", "{r}");
+    assert!(r.get("error").is_none(), "{r}");
+
+    let r = ask(
+        "/query",
+        serde_json::json!({"query": {"query": "merge_target", "number": "x"}, "upstream": up, "token": "t"}),
+    )
+    .await;
+    assert_eq!(r["error"]["status"], 400, "{r}");
+    assert!(r.get("unsupported").is_none(), "{r}");
+
+    let r = ask(
+        "/call",
+        serde_json::json!({"op": "/pr/from-a-later-release", "upstream": up, "token": "t",
+            "grants": [{"repo": "LibOrg/awesome-lib", "permission": "pr:read"}], "req": {}}),
+    )
+    .await;
+    assert_eq!(
+        r["unsupported"], "the operation /pr/from-a-later-release",
+        "{r}"
+    );
+}
+
+/// #594: a forge sidecar of another protocol version is not connected; the agent is told both
+/// versions and which side to update, and the upstream is never called.
+#[tokio::test]
+async fn a_forge_sidecar_of_another_protocol_is_not_connected() {
+    for (protocol, says) in [
+        (serde_json::Value::Null, "update the github sidecar"),
+        (serde_json::json!(2), "update the gateway"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("github.sock");
+        fake_sidecar(
+            sock.clone(),
+            serde_json::json!({"name": "github", "version": "9.9.9", "protocol": protocol,
+                "guide": "g", "resources": ["pr"]}),
+        )
+        .await;
+        let f = start(Forge::SocketAt(sock)).await;
+        let (code, resp) = post(f.addr, "/pr/status", Some(&f.token), &status_req()).await;
+        assert_eq!(code, 503, "{resp:?}");
+        let msg = resp.error.unwrap_or_default();
+        assert!(msg.contains(says), "{msg}");
+        assert!(msg.contains("github 9.9.9"), "{msg}");
+        assert!(msg.contains("speaks protocol 1"), "{msg}");
+        assert!(recorded(&f.recorder).is_empty());
+        assert!(has(&audit_events(&f), "relay.sidecar", "sidecar_refused"));
+    }
 }
 
 /// The gateway checks the answer it was given and sends exactly that back to be merged: the base

@@ -373,9 +373,14 @@ func badLine(text string) bool {
 		strings.ContainsAny(text, "[]")
 }
 
+// gatewayProtocols are the protocol versions the gateway speaks (sidecar.rs PROTOCOLS).
+var gatewayProtocols = []int{1}
+
 type wireDescribe struct {
 	Name      *string       `json:"name"`
 	Version   *string       `json:"version"`
+	Protocol  *int          `json:"protocol"`
+	Features  []string      `json:"features"`
 	Resources *[]string     `json:"resources"`
 	About     string        `json:"about"`
 	Guide     *string       `json:"guide"`
@@ -405,6 +410,14 @@ func refusals(t *testing.T, raw []byte, name string, declared []string) []string
 		return []string{"name, version, resources and guide are required"}
 	}
 	var out []string
+	if d.Protocol == nil || !slices.Contains(gatewayProtocols, *d.Protocol) {
+		out = append(out, "a protocol the gateway does not speak")
+	}
+	for _, f := range d.Features {
+		if !word.MatchString(f) {
+			out = append(out, "feature "+f)
+		}
+	}
 	if *d.Name != name {
 		out = append(out, "names itself otherwise")
 	}
@@ -499,7 +512,7 @@ func allWords(words []string) bool {
 }
 
 func TestTheCopyOfTheRulesRefusesWhatTheGatewayRefuses(t *testing.T) {
-	base := `{"name": "notes", "version": "1", "resources": ["notes"], "guide": "[notes:write]",
+	base := `{"name": "notes", "version": "1", "protocol": 1, "resources": ["notes"], "guide": "[notes:write]",
 		"commands": [{"name": "note add", "about": "x", "permission": "notes:write"}]}`
 	declared := []string{"notes", "pr"}
 	if got := refusals(t, []byte(base), "notes", declared); len(got) > 0 {
@@ -511,6 +524,9 @@ func TestTheCopyOfTheRulesRefusesWhatTheGatewayRefuses(t *testing.T) {
 	for _, change := range []string{
 		`{"name": "memo"}`,
 		`{"version": null}`,
+		`{"protocol": null}`,
+		`{"protocol": 2}`,
+		`{"features": ["Not A Word"]}`,
 		`{"guide": " "}`,
 		`{"guide": "merge with [pr:merge]"}`,
 		`{"guide": "[notes:write]\u001b[2J"}`,

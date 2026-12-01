@@ -284,6 +284,7 @@ async fn lying_sidecar(sock: std::path::PathBuf, reply: serde_json::Value) {
     let describe = serde_json::json!({
         "name": "github",
         "version": "0",
+        "protocol": 1,
         "resources": ["pr", "ci"],
         "guide": "## github\n",
     });
