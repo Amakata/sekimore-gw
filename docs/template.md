@@ -56,8 +56,10 @@ sgw update --apply    # move to it
 
 `sgw update --apply`:
 
-1. raises the gateway's `image:` tag and the `FROM` tag to `sgw`'s own version, the `FROM` tag on
-   the Debian it names: `-trixie` stays `-trixie`, the plain tag stays plain
+1. raises the gateway's `image:` tag and the `FROM` tag to the newest release of the project's
+   line (`X.Y`, read off those tags), installing that release's `sgw` first when it is not the one
+   running, the `FROM` tag on the Debian it names: `-trixie` stays `-trixie`, the plain tag stays
+   plain. A newer line is only offered: `sgw update --to X.Y` moves there, after its UPGRADING
 2. overwrites a template file that is still as sgw wrote it when this version changes it; leaves
    one you edited alone; when both happened, writes this version's file beside yours as
    `<file>.sgw-new` for you to merge (`--force` overwrites)

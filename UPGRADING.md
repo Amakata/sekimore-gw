@@ -81,7 +81,8 @@ the permission shape (Issue #412) come first. See
 ### Before you start
 
 - Bring the project to the newest 0.2 first (`sgw update --apply` on the 0.2 `sgw`), and do what
-  the 0.2 sections above ask.
+  the 0.2 sections above ask. From 0.2.87, `sgw update` stays on 0.2 and only offers 0.3; an `sgw`
+  older than that moves a 0.2 project to the newest release, whatever its line.
 - Commit, and work on a branch: going back is then `git switch` (below).
 - Read [the exceptions](#what-does-not-carry-over-from-02). Two stop the gateway from starting:
   an `allow_ips` / `block_ips` range over 1,024 addresses, and `SEKIMORE_CORE` set to anything but
@@ -90,18 +91,28 @@ the permission shape (Issue #412) come first. See
 ### The move, in order
 
 1. **Install the 0.3 `sgw`.** Every 0.2 `sgw` is older than 0.3.0-alpha.5, and its log and reload
-   commands fail against a 0.3 gateway, so `sgw` moves first. From 0.3.0 on, `sgw update --apply`
-   does it (it installs the newer `sgw` and runs again as it). A 0.2 `sgw` never offers a
-   prerelease, so for one, name it:
-   ```sh
-   sgw self-update --version 0.3.0-alpha.9
-   sgw --version
-   ```
-   `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` does the same
-   into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.9`.
-2. **`sgw update`**: what moves (gateway and base pins, the template's files, the UPGRADING
-   sections crossed). Nothing is written yet.
-3. **`sgw update --apply`**: rewrites the pins and the template's files. A file you edited is left
+   commands fail against a 0.3 gateway, so `sgw` moves first.
+   - **An `sgw` of 0.2.87 or later** does it in step 3: `sgw update --apply --to 0.3` installs the
+     newest 0.3 `sgw` and runs again as it. While 0.3 has only prereleases, name one in full —
+     `--to 0.3` alone names the newest prerelease and stops:
+     ```sh
+     sgw update --to 0.3.0-alpha.11
+     ```
+     From then on the project is on a prerelease, and a plain `sgw update` offers the 0.3 line's
+     newer ones.
+   - **An older 0.2 `sgw`** does not know `--to`: install the 0.3 `sgw` by name first, then go on
+     with step 2.
+     ```sh
+     sgw self-update --version 0.3.0-alpha.11
+     sgw --version
+     ```
+     `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` does the same
+     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.11`.
+2. **`sgw update --to 0.3`** (or the version in full): what moves (gateway and base pins, the
+   template's files, the UPGRADING sections crossed). Nothing is written yet. Without `--to`, a 0.3
+   `sgw` in a 0.2 project writes nothing and says so.
+3. **`sgw update --apply --to 0.3`** (or the version in full): rewrites the pins and the template's
+   files, after installing that `sgw` when it is not the one running. A file you edited is left
    alone, with the new one beside it as `<file>.sgw-new`: merge it in. At the end it asks
    `Recreate the gateway on … now? [y/N]`. `y` does step 4 and 5; `N` leaves them to you.
 4. **`sgw recreate`**: the gateway on the new version.
@@ -135,7 +146,7 @@ the column 0.3 adds to the log database. Export the store before the move anyway
 `sgw store export > store.json`.
 
 ```sh
-sgw self-update --version 0.2.86     # the newest 0.2
+sgw self-update --version 0.2.87     # the newest 0.2 (0.2.87 or later)
 git switch <your 0.2 branch>          # the pins and files as they were
 sgw recreate
 sgw unlock
@@ -1303,8 +1314,9 @@ only one.
   `python -m src.maint`) and to wait for the gateway in `sgw recreate`. Against this gateway those
   commands fail with a message that says to update `sgw`, and `sgw recreate` never sees the
   gateway become ready. An `sgw` from 0.3.0-alpha.5 on works. On a 0.3 prerelease `sgw`, run
-  `sgw update --apply`, which moves `sgw` first; a 0.2 `sgw` does not offer a prerelease, so
-  install one by name ([From 0.2 to 0.3](#from-02-to-03), step 1).
+  `sgw update --apply`, which moves `sgw` first. A 0.2 `sgw` does not offer a prerelease: from
+  0.2.87 it takes one named with `sgw update --apply --to <version>`; an older one needs
+  `sgw self-update --version <version>` first ([From 0.2 to 0.3](#from-02-to-03), step 1).
 - **`SEKIMORE_CORE=python` no longer works.** If you set it in `.devcontainer/docker-compose.yml`
   for 0.3.0-alpha.7, remove the line before `sgw recreate`: with it, the gateway does not start and
   its log says the Python core was removed. Unset, or `rust`, starts the gateway as before. The

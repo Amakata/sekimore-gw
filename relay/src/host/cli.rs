@@ -148,6 +148,8 @@ macro_rules! passthrough {
                 force: bool,
                 #[arg(long, help = t("sgw.cmd.update.offline"))]
                 offline: bool,
+                #[arg(long, value_name = "X.Y", conflicts_with = "offline", help = t("sgw.cmd.update.to"))]
+                to: Option<String>,
             },
             #[command(hide = true, name = "self-update", about = t("sgw.cmd.self_update"))]
             SelfUpdate {
@@ -388,8 +390,17 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             yes,
             force,
             offline,
+            to,
         } => {
-            use super::update::{Mode, Options};
+            use super::update::{Mode, Options, To};
+            // #619: a second run after a self-update gets --to from the first (selfupdate::reexec)
+            let to = match to.or_else(super::selfupdate::handed_to) {
+                Some(arg) => match To::parse(&arg) {
+                    Some(parsed) => Some((arg, parsed)),
+                    None => anyhow::bail!(crate::i18n::tf("sgw.update.to_bad", &[("to", &arg)])),
+                },
+                None => None,
+            };
             let mode = if owned {
                 Mode::Owned
             } else if notes {
@@ -407,6 +418,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     yes,
                     force,
                     offline,
+                    to,
                 },
             )
         }
