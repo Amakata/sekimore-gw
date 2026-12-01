@@ -223,12 +223,16 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
 /// Runs this command line again as the binary now at `exe`, in place of this process.
 /// `SGW_SELF_UPDATED` marks the second run, so it never updates again. #619: `--to` goes as
 /// `SGW_UPDATE_TO`, not on the command line: an sgw from before `--to` would refuse the flag,
-/// and without it does what was asked anyway — moves the project to its own version.
+/// and without it does what was asked anyway — moves the project to its own version. #630: this
+/// sgw's version goes as `SGW_UPDATED_FROM`, so a second run that stops can say how to put it
+/// back.
 pub fn reexec(exe: &Path, to: Option<&str>) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
     let args = without_to(std::env::args().skip(1));
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&args).env("SGW_SELF_UPDATED", "1");
+    cmd.args(&args)
+        .env("SGW_SELF_UPDATED", "1")
+        .env(super::update::UPDATED_FROM, super::update::VERSION);
     match to {
         Some(to) => cmd.env(UPDATE_TO, to),
         None => cmd.env_remove(UPDATE_TO),
