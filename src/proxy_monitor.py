@@ -13,9 +13,14 @@ not read as an ordinary entry (see ``PROXY_NOTES``):
 - a line longer than ``MAX_LINE`` is cut there, noted ``truncated``; the rest of it is read and
   dropped, so the follower's memory stays bounded.
 
+Fields are split on the ASCII space Squid's logformat puts between them and on nothing else, and
+only ASCII whitespace is trimmed from a line's ends (#607): Squid writes a U+00A0 from a request's
+path or host raw, and Unicode's whitespace (a pattern's ``\\s``, ``str.strip()``) ended the URL
+there.
+
 A failed open or read is logged and tried again after a wait that grows to ``RETRY_MAX``; it no
-longer ends the follower. What is still not recorded: a line of only whitespace, and a row SQLite
-refuses to store (logged).
+longer ends the follower. What is still not recorded: a line of only ASCII whitespace, and a row
+SQLite refuses to store (logged).
 """
 
 import asyncio
@@ -28,7 +33,17 @@ import aiosqlite
 
 from .logger import ComponentType, log_error, log_system_event, log_warning
 
-SQUID_LOG_PATTERN = re.compile(r"^(\d+\.\d+)\s+\d+\s+(\S+)\s+(\S+)/(\d+)\s+\d+\s+(\S+)\s+(\S+)")
+# Squid's ``squid`` logformat (``access_log ... squid`` in squid.conf.template):
+#   %ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt
+# Its fields are joined by the ASCII space (``%6tr`` pads with more of them), so only a run of
+# those separates: a U+00A0 Squid writes raw in a URL stays in it (#607). Its numbers are ASCII
+# digits: ``\d`` would also take other scripts' digits, and float() and int() read them.
+SQUID_LOG_PATTERN = re.compile(
+    r"^([0-9]+\.[0-9]+) +[0-9]+ +([^ ]+) +([^ ]+)/([0-9]+) +[0-9]+ +([^ ]+) +([^ ]+)"
+)
+
+# The whitespace trimmed from a line's ends, and all a line may hold to be no request
+_LINE_SPACE = " \t\n\r\x0b\x0c"
 
 ALLOWED_RESULTS = frozenset(
     {
@@ -262,7 +277,7 @@ class ProxyMonitor:
         }
 
     def _row_for_line(self, line: str, truncated: bool) -> dict | None:
-        """The row for one line as readline() gave it; None for a line of only whitespace."""
+        """The row for one line as readline() gave it; None for a line of only ASCII whitespace."""
         undecodable = False
         try:
             line.encode("utf-8")
@@ -270,7 +285,7 @@ class ProxyMonitor:
             # surrogateescape held the bytes that are not UTF-8: each sequence becomes U+FFFD
             undecodable = True
             line = line.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
-        text = line.strip()
+        text = line.strip(_LINE_SPACE)
         if not text:
             return None
         row = self._parse_squid_log_line(text)
