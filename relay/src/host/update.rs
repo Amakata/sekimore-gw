@@ -2242,6 +2242,50 @@ mod tests {
         assert_eq!(split_debian("0.3.0-beta.1"), ("0.3.0-beta.1", None));
     }
 
+    /// 0.3.0 among the tags published when it was cut: what each project and `sgw` decides once
+    /// the 0.3 line has its first release.
+    #[test]
+    fn the_first_release_of_a_line_is_taken_by_its_prereleases_and_offered_to_the_older_line() {
+        let mut tags = strings(&["0.2", "0.3", "0", "latest", "0.2.86", "0.2.87", "0.2.88"]);
+        tags.extend((1..=11).map(|n| format!("0.3.0-alpha.{n}")));
+        tags.extend(strings(&["0.3.0-beta.1", "0.3.0-beta.2", "0.3.0"]));
+        // a project on beta.2, its sgw beta.2: plain `sgw update` moves to the release
+        let p = plan("0.3.0-beta.2", None, Ok(&tags), "0.3.0-beta.2").unwrap();
+        assert_eq!(p.role("0.3.0-beta.2"), Role::First("0.3.0".into()));
+        let p = plan("0.3.0-beta.2", None, Ok(&tags), "0.3.0").unwrap();
+        assert_eq!((p.role("0.3.0"), p.newer_line), (Role::Writes, None));
+        // a project on 0.3.0 is offered no prerelease, of its line or the next
+        let mut later = tags.clone();
+        later.extend(strings(&["0.3.1-beta.1", "0.4.0-alpha.1"]));
+        let p = plan("0.3.0", None, Ok(&later), "0.3.0").unwrap();
+        assert_eq!((p.role("0.3.0"), p.newer_line), (Role::Writes, None));
+        // a 0.2.88 project stays on 0.2 and is told of 0.3.0
+        let p = plan("0.2.88", None, Ok(&tags), "0.2.88").unwrap();
+        assert_eq!(p.role("0.2.88"), Role::Writes);
+        assert_eq!(p.newer_line.as_deref(), Some("0.3.0"));
+        // `--to 0.3` now names the release, from the 0.2.88 sgw and the 0.2.87 one
+        for sgw in ["0.2.88", "0.2.87"] {
+            let p = plan("0.2.88", Some(&To::Line((0, 3))), Ok(&tags), sgw).unwrap();
+            assert_eq!(p.role(sgw), Role::First("0.3.0".into()), "{sgw}");
+        }
+        // the 0.3.0 sgw it installs, run again with `--to 0.3`, writes
+        let p = plan("0.2.88", Some(&To::Line((0, 3))), Ok(&tags), "0.3.0").unwrap();
+        assert_eq!(p.role("0.3.0"), Role::Writes);
+        // ... and without `--to` (installed by an sgw older than 0.2.87), writes nothing
+        let p = plan("0.2.86", None, Ok(&tags), "0.3.0").unwrap();
+        assert_eq!(p.role("0.3.0"), Role::Other(Some("0.2.88".into())));
+        // `sgw self-update` without `--version`: a release stays on its line's releases, a
+        // prerelease takes the release
+        assert_eq!(
+            newest_in_line(&later, (0, 3), false).as_deref(),
+            Some("0.3.0")
+        );
+        assert_eq!(
+            newest_in_line(&tags, (0, 3), true).as_deref(),
+            Some("0.3.0")
+        );
+    }
+
     #[test]
     fn to_is_a_line_or_a_version_in_full() {
         assert_eq!(

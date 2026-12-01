@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-beta.2 -->
+<!-- reviewed-up-to: 0.3.0 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -9,6 +9,10 @@
 各版で何が変わったかは[変更履歴](CHANGELOG.ja.md)を参照してください。
 
 **0.2 から 0.3 へ移るときは:** 先に [0.2 から 0.3 へ](#02-から-03-へ) を読んでください。
+
+**0.2.87 より古い `sgw` で 0.2 に留まるときは:** 先に 0.2.88 を名指しで入れ（`sgw self-update --version 0.2.88`）、
+それから `sgw update --apply` を実行してください。0.3.0 が出たので、そうした `sgw` でただ `sgw update --apply` を
+実行すると、0.3.0 の `sgw` に入れ替わります。0.3.0 の `sgw` は 0.2 のプロジェクトに何も書かず、そう言って終わります（下の 0.2.87）。
 
 「あなたが持っているファイル」とは、雛形から複製したファイルのことです。
 
@@ -47,9 +51,9 @@
 | 0.2.69 〜 0.2.70 | 下の 0.2.71。**すべてのプロジェクト: Dockerfile に `sgw-install-ai` の行があるか確かめ、Rebuild Container** |
 | 0.2.71 〜 0.2.83 | 下の 0.2.84。**自前の Squid テンプレートがある場合だけ** |
 | 0.2.84 | 下の 0.2.85。**エージェントが pull request をマージする場合だけ** |
-| 0.2.85 – 0.2.86 | 下の 0.2.87。**全員、0.3.0 が出る前に: 0.2.87 にしておくと、`sgw update` がプロジェクトを 0.2 に留める** |
+| 0.2.85 – 0.2.86 | 下の 0.2.87。**全員: 0.2.88 を名指しで入れる（`sgw self-update --version 0.2.88`）と、`sgw update` がプロジェクトを 0.2 に留める** |
 | 0.2.87 | 下の 0.2.88。**0.3 に移る人だけ、先に 0.2.88 にする** |
-| 0.2.x から 0.3 へ移る | [0.2 から 0.3 へ](#02-から-03-へ)。**すべてのプロジェクト**: 手順、「0.2 がそのまま動く」の例外、戻し方。そのあと 0.3.0-alpha.1 以降 |
+| 0.2.x から 0.3.0 へ移る | [0.2 から 0.3 へ](#02-から-03-へ)。**すべてのプロジェクト**: 手順（0.2.88 から `sgw update --apply --to 0.3`）、「0.2 がそのまま動く」の例外、戻し方。そのあと、移行が一覧する 0.3.0-alpha.1 〜 0.3.0-beta.2 の節 |
 | 0.2.86 | 下の 0.3.0-alpha.1。**`docker-compose.relay.yml` を編集した場合、または github サイドカーを使う場合だけ** |
 | 0.3.0-alpha.1 | 下の 0.3.0-alpha.2。**Dockerfile で言語を入れている、または `/usr/local/share` に書く場合だけ** |
 | 0.3.0-alpha.2 | 下の 0.3.0-alpha.3。**コマンドサイドカーを使う、または Actions のストレージがプライベートアドレスにある GitHub Enterprise Server を使う場合だけ** |
@@ -60,6 +64,7 @@
 | 0.3.0-alpha.7 | 下の 0.3.0-alpha.8。**プレリリースを使う全員。先に `sgw` を上げる。`SEKIMORE_CORE=python` を書いていたら消す。エージェントが pull request をマージするなら、下の「0.2.85 から」も** |
 | 0.3.0-alpha.8 | 下の 0.3.0-alpha.9。**`allow_ips` か `block_ips` に 1,024 個を超えるアドレスの範囲（`a-b`）がある場合だけ** |
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | 下の 0.3.0-beta.2。**Dockerfile が 0.3 の雛形由来（`sgw update --apply` で 0.3 に移した、または `sgw init` で作った）場合だけ: `sgw update --apply` が失われたものを戻す** |
+| 0.3.0-beta.2 | なし。0.3.0 は 0.3.0-beta.2 の版番号を正式なものにしただけ。`sgw update --apply` |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -81,8 +86,9 @@
 ### 始める前に
 
 - 先にプロジェクトを 0.2 の最新にし（0.2 の `sgw` で `sgw update --apply`）、上の 0.2 の節が求めることを済ませる。
-  0.2.87 からの `sgw update` は 0.2 に留まり、0.3 は案内するだけ。それより古い `sgw` は、系列にかかわらず
-  0.2 のプロジェクトを最新のリリースに移す。
+  0.2.87 からの `sgw update` は 0.2 に留まり、0.3 は案内するだけ（`A newer line is out: 0.3 (newest 0.3.0) …`）。
+  0.2.87 より古い `sgw` は、代わりに 0.3.0 の `sgw` に入れ替わってしまう。先に 0.2.88 を名指しで入れる:
+  `sgw self-update --version 0.2.88`（0.2.56 より古い `sgw` には `self-update` が無いので、install.sh に `--version 0.2.88`）。
 - コミットし、ブランチで作業する。戻すときは `git switch` で済む（下）。
 - 秘密ストアを書き出し、gateway のボリュームの外に写しを持つ: `sgw store export > store.json`。
   書き出しは封をしてあるが、守るのはパスフレーズだけなので、リポジトリには入れない。
@@ -93,22 +99,21 @@
 
 1. **0.3 の `sgw` を入れる。** 0.2 の `sgw` はどれも 0.3.0-alpha.5 より古く、ログと反映のコマンドが 0.3 の
    gateway に対して失敗するので、`sgw` を先に上げる。
-   - **0.2.87 以降の `sgw`** なら手順 3 の `sgw update --apply --to …` の中で入れ、それで実行し直す。それまでは
-     0.2 の `sgw` のまま。0.3 にプレリリースしか無いうちは版を全桁で名指しする。`--to 0.3` だけだと
-     `0.3 has no release yet; its newest prerelease is …` と言って止まり、何も入れない。
+   - **0.2.87 以降の `sgw`**（[始める前に](#始める前に)のあとなら 0.2.88）なら手順 3 の
+     `sgw update --apply --to 0.3` の中で入れ、それで実行し直す。それまでは 0.2 の `sgw` のまま。
    - **それより古い 0.2 の `sgw`** は `--to` を知らないので、先に 0.3 の `sgw` を版を指定して入れ、手順 2 へ:
      ```sh
-     sgw self-update --version 0.3.0-beta.2
+     sgw self-update --version 0.3.0
      sgw --version
      ```
      `sgw self-update` は実行中の `sgw` を置き換える（0.2.56 以降）。`install.sh` でも同じものが
-     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-beta.2`
-2. **`sgw update --to 0.3.0-beta.2`**: 下見。まだ何も書かない。0.3 の `sgw` は何が動くかを出す（gateway と
+     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0`
+2. **`sgw update --to 0.3`**: 下見。まだ何も書かない。0.3 の `sgw` は何が動くかを出す（gateway と
    base のピン、雛形のファイル、またぐ UPGRADING の節。この節が先頭）。0.2 の `sgw` が出すのはピンだけ。0.3 の
    雛形は 0.3 の `sgw` に入っているから（0.2.88 からはそう言ってこのガイドを示す。0.2.87 はピンだけで何も言わない）。
    どちらでも、手順 3 の前に[引き継がれないもの](#02-から引き継がれないもの)を読む。`--to` が無いと、0.2 の
    プロジェクトで 0.3 の `sgw` は何も書かずにそう言う。
-3. **`sgw update --apply --to 0.3.0-beta.2`**: 0.2 の `sgw` は 0.3 の `sgw` を入れてそれで実行し直す。0.3 の
+3. **`sgw update --apply --to 0.3`**: 0.2 の `sgw` は 0.3 の `sgw` を入れてそれで実行し直す。0.3 の
    `sgw` がピンと雛形のファイルを書き換え、ファイルと UPGRADING の節を一覧する（0.3.0-beta.2 からはこの節が先頭）。
    編集したファイルはそのまま残し、新しいものを `<file>.sgw-new` として隣に置くので取り込む（下）。端末なら最後に
    `gateway を … で作り直します。…よろしいですか? [y/N]` と聞く。`y` なら手順 4 と 5 をやる。`N` なら自分でやる。
@@ -198,7 +203,7 @@ sgw unlock
 ファイルにまとまっているので、追加するのは次の 3 つです。
 
 1. `config.yml` の `domain_handlers` と `relay`
-   ([`config/config.sample.yml`](https://github.com/Amakata/sekimore-gw/blob/main/config/config.sample.yml) の末尾が現在の雛形)
+   ([`config/config.sample.yml`](config/config.sample.yml) の末尾が現在の雛形)
 2. [`docker-compose.relay.yml`](examples/sgw-sample/.devcontainer/docker-compose.relay.yml) の複製。
    `devcontainer.json` の `dockerComposeFile` に、`docker-compose.yml` の**後ろ**に並べます。
    ssh-agent のマウントと使い捨ての鍵の volume はこのファイルに入っています
@@ -1124,9 +1129,11 @@ relay:
 示して止まります。`--version` の無い `sgw self-update` も自分の系列に留まります。
 
 **0.2.87 より古い `sgw` は、これまでどおり系列にかかわらず最新のリリースに移ります。** 0.3.0 が
-公開されると、そうした `sgw` の `sgw update --apply` は 0.2 のプロジェクトを 0.3.0 に移します。
-その前に 0.2.87 にしてください: `sgw update --apply`、0.3.0 が出た後なら
-`sgw self-update --version 0.2.87`。
+公開されたので、そうした `sgw` の `sgw update --apply` は 0.3.0 の `sgw` を代わりに入れ、それで実行し直します。
+0.3.0 の `sgw` は 0.2 のプロジェクトに何も書きません。プロジェクトが 0.2 にあることと、0.2 の `sgw` を入れる
+コマンドを示して、終了コード 1 で終わります。プロジェクトは変わりません。代わりに 0.2.88 を名指しで入れてください:
+`sgw self-update --version 0.2.88`（または install.sh に `--version 0.2.88`）、それから `sgw update --apply`。
+0.3 に移るなら [0.2 から 0.3 へ](#02-から-03-へ) を参照してください。
 
 ## 0.2.88 `sgw` は系列の間を安全に移る
 
