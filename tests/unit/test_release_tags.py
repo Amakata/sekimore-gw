@@ -119,3 +119,19 @@ def test_the_release_workflows_ask_the_script_and_nothing_else_moves_latest() ->
     assert "types: [published]" in latest
     assert "scripts/release-tags.sh --newest" in latest
     assert "make_latest=true" in latest
+
+
+@pytest.mark.parametrize("version", ["0.3.0-alpha.11", "0.3.0"])
+def test_a_prerelease_reads_its_input_to_the_end(version: str) -> None:
+    """The workflow pipes `git ls-remote` into the script under `set -o pipefail`. A prerelease
+    needs none of that input and must still read it: a writer left with a closed pipe dies of
+    SIGPIPE and the step fails (v0.3.0-alpha.10's publish did). More lines than a pipe holds, so
+    the writer is still writing when the script decides."""
+    writer = "awk 'BEGIN { for (i = 0; i < 200000; i++) print \"abc\\trefs/tags/v0.2.86\" }'"
+    done = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail; {writer} | "$0" "$1"', str(SCRIPT), version],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
