@@ -12,7 +12,9 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
-## 0.3.0-alpha.10 (2026-12-01)
+## 0.3.0-alpha.11 (2026-12-01)
+
+0.3.0-alpha.10 was tagged but never published: its publish failed. This release has what it was to have.
 
 ### Security
 
@@ -22,6 +24,7 @@ are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
 ### Fix
 
+- `scripts/release-tags.sh` reads its input for a prerelease; the publish of 0.3.0-alpha.10 failed on it (#616)
 - The action `UNKNOWN` has its own style on the dashboard (it was drawn as blocked) (#601)
 - `sgw verify` warns about a missing AI tool only if the project asked for it; `sgw-install-ai` records what it installed in `/etc/sgw-ai-tools` (#602)
 - The board lines of `sekimore-relay config` and `sgw-agent whoami` are decided on the repository a call resolves to, with its mode (#604)
