@@ -11,7 +11,9 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
-## 0.3.0-alpha.10（2026-12-01）
+## 0.3.0-alpha.11（2026-12-01）
+
+0.3.0-alpha.10 はタグだけが打たれ、公開されていない（公開に失敗した）。この版に、その内容がすべて入っている。
 
 ### Security
 
@@ -21,6 +23,7 @@ base イメージは 0.2.45 まで独立したリポジトリで、版番号も�
 
 ### Fix
 
+- `scripts/release-tags.sh` は、プレリリースでも入力を読む。0.3.0-alpha.10 の公開はこれで失敗した (#616)
 - アクション `UNKNOWN` にダッシュボード上の専用スタイルを付けた（以前は blocked として描かれていた） (#601)
 - `sgw verify` は、AI ツールが無いと警告するのをプロジェクトが求めたものだけにする。`sgw-install-ai` は入れたものを `/etc/sgw-ai-tools` に記録する (#602)
 - `sekimore-relay config` と `sgw-agent whoami` の board の行は、呼び出しが解決するリポジトリとそのモードで判断する (#604)
