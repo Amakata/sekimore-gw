@@ -12,6 +12,23 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0-beta.2 (2026-12-01)
+
+### Fix
+
+- The 0.3 template's Dockerfile had fallen behind 0.2's: a project moved from 0.2.87 lost the Rust toolchain (`/opt/rustup`), and the Python attestation switch covered the whole image, not one command. The template is 0.2.87's again (#635)
+- Affected: a project moved to, or created on, a 0.3.0-alpha or beta template. Take the fix with `sgw update --apply`; if you edited the Dockerfile, merge `Dockerfile.sgw-new` (#635)
+- `tools/` now fails when the 0.3 template or base loses a line the 0.2 line has (#635)
+- `sgw update` never moves a project down a line: it refuses before installing anything and prints the way back; after a self-update that stops, it says how to put the previous `sgw` back (#636)
+- `sgw recreate` removes the containers of services the project's compose files no longer define (a 0.3 sidecar left running after going back to 0.2) (#636)
+- Wording: the version table's columns, an older target shown as older, a pins-only template change said so, the help's list of commands that keep their group (#636)
+
+### Enhancement
+
+- Moving to another line, the preview and `--notes` say what an `sgw` of the other line cannot show (its file list and UPGRADING sections) and where to read; `sgw update --notes --since X.Y.Z` (#636)
+- The 0.3 `sgw` lists "From 0.2 to 0.3" among the UPGRADING sections when a move crosses lines (#636)
+- Docs: UPGRADING "From 0.2 to 0.3" corrected after a trial move there and back (#636)
+
 ## 0.3.0-beta.1 (2026-12-01)
 
 This is the first beta: 0.3.0 is feature-complete as the 0.2-compatible version. What remains before 0.3.0 is trying the move on real 0.2 projects.

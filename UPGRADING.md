@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-beta.1 -->
+<!-- reviewed-up-to: 0.3.0-beta.2 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -59,6 +59,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.6 | [0.3.0-alpha.7](#030-alpha7-the-rust-core-is-the-default-prerelease), **everyone on the prerelease: check the points listed there after the upgrade; and if you have your own Squid template, it must not contain `http_access allow allowed_destinations`** |
 | 0.3.0-alpha.7 | [0.3.0-alpha.8](#030-alpha8-the-gateway-has-no-python-prerelease), **everyone on the prerelease: update `sgw` first; remove `SEKIMORE_CORE=python` if you set it; and if the agent merges pull requests, see From 0.2.84 / 0.2.85 there** |
 | 0.3.0-alpha.8 | [0.3.0-alpha.9](#030-alpha9-a-range-over-1024-addresses-is-refused-prerelease), **only if `allow_ips` or `block_ips` has a range (`a-b`) of more than 1,024 addresses** |
+| 0.3.0-alpha.9 – 0.3.0-beta.1 | [0.3.0-beta.2](#030-beta2-the-templates-dockerfile-keeps-the-languages-of-02-prerelease), **only if your Dockerfile came from a 0.3 template (moved with `sgw update --apply`, or made by `sgw init`): `sgw update --apply` brings back what it lost** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -103,18 +104,18 @@ the permission shape (Issue #412) come first. See
    - **An older 0.2 `sgw`** does not know `--to`: install the 0.3 `sgw` by name first, then go on
      with step 2.
      ```sh
-     sgw self-update --version 0.3.0-beta.1
+     sgw self-update --version 0.3.0-beta.2
      sgw --version
      ```
      `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` does the same
-     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-beta.1`.
-2. **`sgw update --to 0.3.0-beta.1`**: the preview. Nothing is written. A 0.3 `sgw` shows what moves:
+     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-beta.2`.
+2. **`sgw update --to 0.3.0-beta.2`**: the preview. Nothing is written. A 0.3 `sgw` shows what moves:
    the gateway and base pins, the template's files, and the UPGRADING sections crossed, this one
    first. A 0.2 `sgw` shows the pins only, since the 0.3 template comes with the 0.3 `sgw` (from
    0.2.88 it says so and links to this guide; 0.2.87 shows the pins and nothing more). Either way,
    read [What does not carry over](#what-does-not-carry-over-from-02) before step 3. Without `--to`,
    a 0.3 `sgw` in a 0.2 project writes nothing and says so.
-3. **`sgw update --apply --to 0.3.0-beta.1`**: a 0.2 `sgw` installs the 0.3 `sgw` and runs again as
+3. **`sgw update --apply --to 0.3.0-beta.2`**: a 0.2 `sgw` installs the 0.3 `sgw` and runs again as
    it; the 0.3 `sgw` rewrites the pins and the template's files, listing the files and the
    UPGRADING sections as it goes (from 0.3.0-beta.2, this section first). A file you edited is left alone, with the new one beside it as
    `<file>.sgw-new`: merge it in (below). On a terminal it asks at the end
@@ -123,17 +124,17 @@ the permission shape (Issue #412) come first. See
    listed under "What is left", and it exits 0.
 
    A `<file>.sgw-new` merges best three ways, against the template of the version you moved from
-   (here 0.2.87; `git show HEAD:<file>` is your own file as it was before the move):
+   (here 0.2.88; `git show HEAD:<file>` is your own file as it was before the move):
    ```sh
-   curl -fsSL -o /tmp/Dockerfile.0.2.87 \
-     https://raw.githubusercontent.com/Amakata/sekimore-gw/v0.2.87/relay/templates/devcontainer/.devcontainer/Dockerfile
-   git merge-file .devcontainer/Dockerfile /tmp/Dockerfile.0.2.87 .devcontainer/Dockerfile.sgw-new
+   curl -fsSL -o /tmp/Dockerfile.0.2.88 \
+     https://raw.githubusercontent.com/Amakata/sekimore-gw/v0.2.88/relay/templates/devcontainer/.devcontainer/Dockerfile
+   git merge-file .devcontainer/Dockerfile /tmp/Dockerfile.0.2.88 .devcontainer/Dockerfile.sgw-new
    rm .devcontainer/Dockerfile.sgw-new
    ```
    `git merge-file` writes the result into your file, marking what it could not merge with
    `<<<<<<<`.
 
-   The UPGRADING sections the move crossed, whole: `sgw update --notes --since 0.2.87` (the version
+   The UPGRADING sections the move crossed, whole: `sgw update --notes --since 0.2.88` (the version
    you moved from; an `sgw` of 0.3.0-beta.2 or later). A plain `sgw update --notes` after the move
    prints nothing: the pins are already the new version.
 4. **`sgw recreate`**: the gateway on the new version.
@@ -168,7 +169,7 @@ the column 0.3 adds to the log database; the copy from [Before you start](#befor
 there if anything goes wrong.
 
 ```sh
-sgw self-update --version 0.2.87     # the newest 0.2 (0.2.87 or later)
+sgw self-update --version 0.2.88     # the newest 0.2 (0.2.88 or later)
 git switch <your 0.2 branch>          # the pins and files as they were
 sgw recreate
 sgw unlock
@@ -176,7 +177,7 @@ sgw unlock
 
 Then Rebuild Container, and `sgw verify`.
 
-- **Not `sgw update --apply --to 0.2.87`.** `sgw update` does not move a project down a line: from
+- **Not `sgw update --apply --to 0.2.88`.** `sgw update` does not move a project down a line: from
   0.3.0-beta.2 it refuses before installing anything and prints the steps above. A 0.3.0-beta.1
   `sgw` installs the 0.2 `sgw` first, which then stops: the 0.2.87 one with `… is not pinned to an
   X.Y.Z tag`, a later one with the steps above. The project is unchanged either way, and the
@@ -1169,7 +1170,7 @@ self-update it starts with — stays on the line the project's pins are on: a 0.
 the newest 0.2.x, never to 0.3. When a newer line is out, it says so in one line, with the command
 that moves there (`sgw update --to 0.3`) and the UPGRADING to read first. Moving down a line takes
 the version in full (`sgw update --to 0.2.87`). A prerelease is taken only when named in full:
-`sgw update --apply --to 0.3.0-beta.1` installs that `sgw` and moves the project to it, and
+`sgw update --apply --to 0.3.0-beta.2` installs that `sgw` and moves the project to it, and
 `--to 0.3` while 0.3 has only prereleases names the newest one and stops. `sgw self-update` without
 `--version` stays on its own line as well.
 
@@ -1421,3 +1422,24 @@ Before you upgrade, look through `allow_ips` and `block_ips` in `config.yml` for
 (an older gateway's `sgw config` does not report it), and replace it with a CIDR, or several; a
 CIDR is not expanded and has no cap. After the upgrade, `sgw config` reports any that is left, with
 the CIDRs that cover it. A range of 1,024 addresses or fewer is accepted as before.
+
+## 0.3.0-beta.2 The template's Dockerfile keeps the languages of 0.2 (prerelease)
+
+**Only if your `.devcontainer/Dockerfile` was written by a 0.3 template: a project moved to 0.3.0-alpha.2 or later by `sgw update --apply`, or created by `sgw init` on one.** A project that is still on 0.2 is not affected.
+
+The 0.3 template's Dockerfile had fallen behind 0.2.87's. A project moved from 0.2.87 lost its Rust
+toolchain (`/opt/rustup`, `/opt/cargo`) the next time the image was built, and the switch that
+turns off GitHub attestation checks for Python downloads (`MISE_PYTHON_GITHUB_ATTESTATIONS=false`)
+applied to the whole image instead of the one `mise install` command. This release's template is
+0.2.87's again, on the 0.3 base: only the `FROM` line differs.
+
+`sgw update --apply` writes it like any template change:
+
+- A Dockerfile you did not edit since `sgw` wrote it is replaced. Rebuild Container, and the
+  toolchain is back.
+- A Dockerfile you edited is left alone, with the new one beside it as `Dockerfile.sgw-new`. Merge
+  it in three ways, against the template of the 0.2 version you came from (see "The move, in
+  order" in [From 0.2 to 0.3](#from-02-to-03), step 3), then delete `Dockerfile.sgw-new`. If you
+  added Rust yourself after the move, remove your lines when you take the template's.
+
+Then Rebuild Container, and `sgw verify`.
