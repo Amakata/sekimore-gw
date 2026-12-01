@@ -42,6 +42,10 @@ case "$version" in
   *-*)
     # a prerelease: its own version tag only. Its core must still be a version.
     printf '%s\n' "${version%%-*}" | grep -Eq "$stable" || die "'$1' is not X.Y.Z or X.Y.Z-pre"
+    # Read the releases to their end although nothing here needs them: leaving them unread ends
+    # the writer with SIGPIPE, and under `set -o pipefail` that fails the workflow step (it did,
+    # for v0.3.0-alpha.10).
+    cat >/dev/null
     echo
     exit 0
     ;;
