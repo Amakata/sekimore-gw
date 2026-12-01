@@ -357,7 +357,8 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
         let name = py_str(&py_get(r, "name")?.cloned().unwrap_or(PyValue::None));
         Ok(py::strip(&name).trim_start_matches('/').to_string())
     };
-    let mut entries: Vec<(PyValue, String)> = Vec::new();
+    // the third field: #412's logical name, for a target under permissions.github
+    let mut entries: Vec<(PyValue, String, Option<String>)> = Vec::new();
     let repos_v = cfg::get_or_empty(&project, "repos")?;
     let repos_items = if truthy(&repos_v) {
         cfg::iter_items(&repos_v)?
@@ -376,7 +377,7 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
                 host = to_domain(&py::lower(first));
             }
         }
-        entries.push((r, host));
+        entries.push((r, host, None));
     }
     for (d, layer) in &layers {
         let lr = cfg::get_or_empty(layer, "repos")?;
@@ -387,21 +388,54 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
         };
         for r in items {
             if cfg::is_dict(&r) && py_get(&r, "name")?.is_some_and(truthy) {
-                entries.push((r, d.clone()));
+                entries.push((r, d.clone(), None));
             }
+        }
+    }
+    // #412: permissions.github.<name>: a repos[] entry with `repo` for `name`
+    if let Some(PyValue::Dict(targets)) = match py_get(&project, "permissions")? {
+        Some(d @ PyValue::Dict(_)) => py_get(d, "github")?,
+        _ => None,
+    } {
+        for (key, t) in targets {
+            let PyValue::Dict(fields) = t else { continue };
+            let Some(repo) = py_get(t, "repo")?.filter(|v| truthy(v)) else {
+                continue;
+            };
+            let mut fields = fields.clone();
+            fields.push((s("name"), repo.clone()));
+            let r = PyValue::Dict(fields);
+            let name = repo_name(&r)?;
+            let parts: Vec<&str> = name.split('/').collect();
+            let mut host = domain.clone().unwrap_or_default();
+            if let [first, _, _] = parts.as_slice() {
+                if first.contains('.') {
+                    host = to_domain(&py::lower(first));
+                }
+            }
+            entries.push((r, host, Some(py_str(key))));
         }
     }
 
     let empty = PyValue::Dict(vec![]);
     let mut repos = Vec::new();
-    for (r, host) in &entries {
+    for (r, host, target) in &entries {
         let layer = layers
             .iter()
             .find(|(d, _)| d == host)
             .map_or(&empty, |(_, l)| l);
         let (l_allow, l_deny) = perm_spec(py_get(layer, "permissions")?)?;
-        let (r_allow, r_deny) = perm_spec(py_get(r, "permissions")?)?;
-        let allow: BTreeSet<&String> = p_allow.iter().chain(&l_allow).chain(&r_allow).collect();
+        // #412: a target's allow is the whole set; the denies above still apply
+        let (r_allow, r_deny) = if target.is_some() {
+            perm_spec(Some(r))?
+        } else {
+            perm_spec(py_get(r, "permissions")?)?
+        };
+        let allow: BTreeSet<&String> = if target.is_some() {
+            r_allow.iter().collect()
+        } else {
+            p_allow.iter().chain(&l_allow).chain(&r_allow).collect()
+        };
         let deny: BTreeSet<&String> = p_deny.iter().chain(&l_deny).chain(&r_deny).collect();
         let mode = py_str(&cfg::get_or(r, "mode", s("read-only"))?);
         let effective = shown_permissions(allow.difference(&deny).copied(), &mode);
@@ -451,6 +485,10 @@ fn build_config(config: &PyValue) -> Py<RelayConfig> {
         // #553: only where it is on, so a configuration without it answers as it always has
         if let (true, Json::Obj(fields)) = (merge_any_head, &mut repo) {
             fields.push(("merge_any_head".into(), Json::Bool(true)));
+        }
+        // #412: likewise only for a target
+        if let (Some(t), Json::Obj(fields)) = (target, &mut repo) {
+            fields.push(("target".into(), Json::str(t)));
         }
         repos.push(repo);
     }
@@ -1365,6 +1403,37 @@ mod tests {
                 ("Corp/Own", Some(&on))
             ]
         );
+    }
+
+    /// #412: a target under `permissions.github` is listed with its logical name, and with what
+    /// the relay allows on it: its own allow, less every deny, the project's allow not added.
+    #[test]
+    fn a_github_target_is_listed_as_the_relay_decides_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yml");
+        let text = "domain_handlers:\n  github.com: {handler: github}\nrelay:\n  project:\n    name: x\n    repos:\n      - {name: Org/App, mode: read-write}\n    permissions:\n      allow: [pr:read, ci:read, pr:create]\n      deny: [issue:read]\n      github:\n        lib:\n          repo: github.com/Third/Lib\n          mode: read-only\n          allow: [pr:read, issue:read, pr:create]\n";
+        std::fs::write(&path, text).unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(&build_config(&cfg::load(&path)).unwrap().json.to_text()).unwrap();
+        let repos = v.get("repos").and_then(|r| r.as_array()).unwrap();
+        let shown: Vec<(&str, &serde_json::Value, Option<&serde_json::Value>)> = repos
+            .iter()
+            .map(|r| {
+                (
+                    r.get("name").and_then(|n| n.as_str()).unwrap(),
+                    r.get("permissions").unwrap(),
+                    r.get("target"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Org/App", &json!(["ci:read", "pr:create", "pr:read"]), None),
+                ("Third/Lib", &json!(["pr:read"]), Some(&json!("lib"))),
+            ]
+        );
+        // the relay's decision on the same shape: config::service_shape_tests
     }
 
     #[test]

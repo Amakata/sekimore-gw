@@ -249,6 +249,23 @@ relay:
   that was still starting.
 - A sidecar's permissions (`notes:read`) go in `relay.project.permissions` **only**. Repository,
   upstream and board layers refuse them: the resource is not about a repository.
+- Per target (a Redmine project, a Confluence space), the same key holds the sidecar's name, then a
+  logical name, then the target. `allow` / `deny` are the sidecar's permission names (`read`, or
+  `resource:action`); the other keys are the sidecar's own, kept as written:
+
+  ```yaml
+  relay:
+    project:
+      permissions:
+        redmine:
+          tracker:
+            project: ops-tracker
+            allow: [read, comment, status]
+  ```
+
+  **Not enforced yet.** A command does not say which target it is about, so these grant nothing;
+  `sekimore-relay config` lists them as such. The hook-up point is `Project::target_allows`, once
+  the protocol carries the target and a sidecar declares its permission names.
 
 The compose service runs next to the gateway, on the internal network, with the socket volume.
 It is named `sekimore-<name>`, `<name>` being the key under `relay.sidecars`. `sgw recreate`

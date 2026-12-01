@@ -1220,14 +1220,36 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             rp.merge_any_head,
             rp.signing.as_str()
         );
+        // #412: a target written under relay.project.permissions.github, by its logical name
+        if let Some(t) = &rp.target {
+            println!("{}", tf("op.check.repo_target", &[("target", t)]));
+        }
         let eff = r.project.allowed_keys(rp);
-        if eff != granted || !rp.allow.is_empty() || !rp.deny.is_empty() {
+        if eff != granted || !rp.allow.is_empty() || !rp.deny.is_empty() || !rp.inherit {
             let perms = if eff.is_empty() {
                 t("op.check.none")
             } else {
                 eff.join(" ")
             };
             println!("{}", tf("op.check.repo_permissions", &[("perms", &perms)]));
+        }
+    }
+    // #412: the command sidecars' targets. Shown, and said to grant nothing yet
+    if !r.project.targets.is_empty() {
+        println!("\n{}", t("op.check.targets"));
+        for st in &r.project.targets {
+            let list = |v: &std::collections::BTreeSet<String>| {
+                v.iter().cloned().collect::<Vec<_>>().join(" ")
+            };
+            let mut parts = vec![format!("allow={}", list(&st.allow))];
+            if !st.deny.is_empty() {
+                parts.push(format!("deny={}", list(&st.deny)));
+            }
+            println!(
+                "  {:<40} {}",
+                format!("{}.{}", st.service, st.name),
+                parts.join(" ")
+            );
         }
     }
     // #277: the boards, each with the project:* keys effective on it. #588: against the
