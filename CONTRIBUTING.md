@@ -301,8 +301,16 @@ cargo test --test upgrading             # UPGRADING's reviewed-up-to marker
 cargo test --test base_versions         # one version number, relay/Cargo.toml's, everywhere it is written
 cargo test --test no_python             # no .py file, Python manifest, Python in CI or in an image
 cargo test --test agent_setup_sh        # agent-setup.sh, with fake curl / ssh-keyscan
+cargo test --test line_compat           # the template and base keep what the newest 0.2 release has
 cargo run --bin paths -- edges          # ask the path ledger (docs/paths.md)
 ```
+
+`line_compat` (#629) holds what a project receives — the template, `base/Dockerfile`,
+`base/scripts/` — to `tests/fixtures/line-0.2.txt`, the same files at the newest 0.2 release merged
+into `next`: a line of that release which `next` dropped fails it, unless `DELIBERATE` in
+`src/checks/line_compat.rs` lists it with the reason 0.3 differs. A merge of `main` into `next`
+moves the snapshot (`cargo run -q --bin line-snapshot -- v0.2.N > tests/fixtures/line-0.2.txt`)
+and does not resolve a template or base conflict wholesale as next's; RELEASING.md has the steps.
 
 `lang-plan` is what `lang-images.yml` runs to decide which language images to build. It reads
 `lang/` relative to where it runs, so run it from the repository root:
