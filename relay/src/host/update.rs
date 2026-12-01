@@ -1812,6 +1812,21 @@ mod tests {
         assert_eq!(col(lines[0], "最新"), col(lines[2], "0.3.0-alpha.2"));
     }
 
+    /// #630: a project moved to a 0.3 prerelease is read by this sgw, which has to say how to go
+    /// back from there; and moving a pin leaves a longer tag that starts the same alone.
+    #[test]
+    fn a_prerelease_pin_is_read() {
+        let compose = format!("services:\n  sekimore-gw:\n    image: {GW_IMAGE}:0.3.0-beta.1\n");
+        assert_eq!(pinned_gateway(&compose).as_deref(), Some("0.3.0-beta.1"));
+        let df = format!("FROM {BASE_IMAGE}:0.3.0-beta.1\n");
+        assert_eq!(pinned_base(&df).as_deref(), Some("0.3.0-beta.1"));
+        assert!(ver_lt("0.2.87", "0.3.0-beta.1") && ver_lt("0.3.0-beta.1", "0.3.0"));
+        assert_eq!(
+            retag("x:0.3.0-beta.1 x:0.3.0", "x", "0.3.0", "0.3.1"),
+            "x:0.3.0-beta.1 x:0.3.1"
+        );
+    }
+
     /// #378: the language images a Dockerfile copies from, with literal tags only.
     #[test]
     fn a_dockerfile_s_language_images_are_found() {

@@ -571,12 +571,6 @@
   "sgw.update.other_line_unknown": "この sgw は {sgw}、プロジェクトは {line} 系列で、そのリリース一覧を読めなかったので、何も書きません。{line} の sgw で実行してください: {releases}",
   "sgw.update.newer_line": "新しい系列が出ています: {line}（最新 {version}）。このプロジェクトは移すまで {current} のままです。{upgrading} を読んでから: sgw update --to {line}",
   "sgw.update.to_down_line": "--to {to}: プロジェクトは {line} 系列で、sgw update は系列を下げる移行をしません。{to_line} に戻すのは移行前のコミットです（UPGRADING「{to_line} に戻す」: {upgrading}）:\n  sgw self-update --version {example}\n  git switch <{to_line} のブランチ>\n  sgw recreate\n  sgw unlock",
-  "sgw.update.to_no_list": "--to には GHCR のリリース一覧が要りますが、読めませんでした（{error}）",
-  "sgw.update.to_none": "--to {to}: {to} のリリースは公開されていません",
-  "sgw.update.to_unpublished": "--to {to}: {to} は公開されたリリースではありません",
-  "sgw.update.to_bad": "--to {to}: 系列（X.Y）でも版（X.Y.Z）でもありません",
-  "sgw.update.first_failed": "sgw {version} を入れられませんでした（{error}）。この sgw（{sgw}）は {version} のファイルを書きません。手で入れるなら: {install}",
-  "sgw.update.to_pre_only": "--to {to}: {to} にはまだリリースがありません。最新のプレリリースは {version} です。そこへ移るなら全桁で名指ししてください: --to {version}",
   "sgw.update.rerun_failed": "このコマンドのために sgw {from} を sgw {sgw} に入れ替えましたが、コマンドは最後まで進みませんでした。sgw {from} に戻すなら: sgw self-update --version {from}",
   "sgw.update.rerun_failed_unknown": "このコマンドのために、実行した sgw を sgw {sgw} に入れ替えましたが、コマンドは最後まで進みませんでした。元に戻すなら: sgw self-update --version <元の版>",
   "sgw.update.elsewhere": "sgw {sgw} には、{version} がテンプレートのファイルに何をするかも、その UPGRADING の節も出せません。それらは sgw {version} に入っていて、--apply がそれを入れ、書きながら一覧します。先に読んでください: {upgrading}",
@@ -585,5 +579,11 @@
   "sgw.update.older_sgw_first": "← 古い版へ（sgw update --apply が先に sgw を替える）",
   "sgw.update.f_pins_only": "あなたのもの（この版が変えるのは pin だけで、--apply が書き換える）",
   "sgw.cmd.update.since": "--notes と使う: pin の版ではなく、この版からの節を出す（--apply の後なら、移る前の版）",
-  "sgw.update.since_bad": "--since {since}: 版（X.Y.Z）ではありません"
+  "sgw.update.since_bad": "--since {since}: 版（X.Y.Z）ではありません",
+  "sgw.update.to_no_list": "--to には GHCR のリリース一覧が要りますが、読めませんでした（{error}）",
+  "sgw.update.to_none": "--to {to}: {to} のリリースは公開されていません",
+  "sgw.update.to_unpublished": "--to {to}: {to} は公開されたリリースではありません",
+  "sgw.update.to_bad": "--to {to}: 系列（X.Y）でも版（X.Y.Z）でもありません",
+  "sgw.update.first_failed": "sgw {version} を入れられませんでした（{error}）。この sgw（{sgw}）は {version} のファイルを書きません。手で入れるなら: {install}",
+  "sgw.update.to_pre_only": "--to {to}: {to} にはまだリリースがありません。最新のプレリリースは {version} です。そこへ移るなら全桁で名指ししてください: --to {version}"
 }
