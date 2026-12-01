@@ -78,6 +78,8 @@
 ### 始める前に
 
 - 先にプロジェクトを 0.2 の最新にし（0.2 の `sgw` で `sgw update --apply`）、上の 0.2 の節が求めることを済ませる。
+  0.2.87 からの `sgw update` は 0.2 に留まり、0.3 は案内するだけ。それより古い `sgw` は、系列にかかわらず
+  0.2 のプロジェクトを最新のリリースに移す。
 - コミットし、ブランチで作業する。戻すときは `git switch` で済む（下）。
 - [例外](#02-から引き継がれないもの)を読む。gateway が起動しなくなるものが 2 つある: 1,024 個を超えるアドレスの
   `allow_ips` / `block_ips` の範囲と、`rust` 以外の `SEKIMORE_CORE`。
@@ -85,16 +87,25 @@
 ### 移行の手順
 
 1. **0.3 の `sgw` を入れる。** 0.2 の `sgw` はどれも 0.3.0-alpha.5 より古く、ログと反映のコマンドが 0.3 の
-   gateway に対して失敗するので、`sgw` を先に上げる。0.3.0 からは `sgw update --apply` がやる（新しい `sgw` を
-   入れ、それで実行し直す）。0.2 の `sgw` はプレリリースを勧めないので、プレリリースは版を指定して入れる:
-   ```sh
-   sgw self-update --version 0.3.0-alpha.9
-   sgw --version
-   ```
-   `sgw self-update` は実行中の `sgw` を置き換える（0.2.56 以降）。`install.sh` でも同じものが
-   `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.9`
-2. **`sgw update`**: 何が動くか（gateway と base のピン、雛形のファイル、またぐ UPGRADING の節）。まだ何も書かない。
-3. **`sgw update --apply`**: ピンと雛形のファイルを書き換える。編集したファイルはそのまま残し、新しいものを
+   gateway に対して失敗するので、`sgw` を先に上げる。
+   - **0.2.87 以降の `sgw`** なら手順 3 でやる: `sgw update --apply --to 0.3` が 0.3 の最新の `sgw` を入れ、
+     それで実行し直す。0.3 にプレリリースしか無いうちは全桁で名指しする（`--to 0.3` だけだと最新の
+     プレリリースを示して止まる）:
+     ```sh
+     sgw update --to 0.3.0-alpha.11
+     ```
+     以後プロジェクトはプレリリースに載り、ただの `sgw update` が 0.3 系の新しいプレリリースを勧める。
+   - **それより古い 0.2 の `sgw`** は `--to` を知らないので、先に 0.3 の `sgw` を版を指定して入れ、手順 2 へ:
+     ```sh
+     sgw self-update --version 0.3.0-alpha.11
+     sgw --version
+     ```
+     `sgw self-update` は実行中の `sgw` を置き換える（0.2.56 以降）。`install.sh` でも同じものが
+     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.11`
+2. **`sgw update --to 0.3`**（または全桁の版）: 何が動くか（gateway と base のピン、雛形のファイル、またぐ
+   UPGRADING の節）。まだ何も書かない。`--to` が無いと、0.2 のプロジェクトで 0.3 の `sgw` は何も書かずにそう言う。
+3. **`sgw update --apply --to 0.3`**（または全桁の版）: 動いている `sgw` がその版でなければ先に入れ、ピンと
+   雛形のファイルを書き換える。編集したファイルはそのまま残し、新しいものを
    `<file>.sgw-new` として隣に置くので取り込む。最後に `gateway を … で作り直します。…よろしいですか? [y/N]` と聞く。
    `y` なら手順 4 と 5 をやる。`N` なら自分でやる。
 4. **`sgw recreate`**: gateway を新しい版で作り直す。
@@ -126,7 +137,7 @@ gateway のボリュームはそのまま残ります。秘密ストアの形式
 0.2 は無視します。それでも、移る前にストアを書き出しておきます: `sgw store export > store.json`。
 
 ```sh
-sgw self-update --version 0.2.86     # 0.2 の最新
+sgw self-update --version 0.2.87     # 0.2 の最新（0.2.87 以降）
 git switch <0.2 のブランチ>            # ピンとファイルを元に戻す
 sgw recreate
 sgw unlock
@@ -1214,7 +1225,7 @@ Rust の中核に戻すには、その行を消すか `rust` にして、もう�
 
 gateway のイメージは Debian の slim の上に作るようになり、Python を持たない。インタプリタも `uv` も Python のパッケージもない。0.3.0-alpha.7 が予備として残した Python の中核はなくなり、中核は Rust だけになった。
 
-- **先に `sgw`。** 0.3.0-alpha.5 より前の `sgw` は gateway の中で Python を動かす。ログと反映のコマンド（`sgw gw db-stats`、`sgw gw reload-follow` など。`python -m src.maint` を呼ぶ）と、`sgw recreate` で gateway の起動を待つところ。この gateway に対しては、それらのコマンドは `sgw` を上げるよう告げて失敗し、`sgw recreate` は起動の完了を見られない。0.3.0-alpha.5 以降の `sgw` は動く。0.3 のプレリリースの `sgw` なら `sgw update --apply`（先に `sgw` を上げる）。0.2 の `sgw` はプレリリースを出さないので、版を指定して入れる（[0.2 から 0.3 へ](#02-から-03-へ) の手順 1）。
+- **先に `sgw`。** 0.3.0-alpha.5 より前の `sgw` は gateway の中で Python を動かす。ログと反映のコマンド（`sgw gw db-stats`、`sgw gw reload-follow` など。`python -m src.maint` を呼ぶ）と、`sgw recreate` で gateway の起動を待つところ。この gateway に対しては、それらのコマンドは `sgw` を上げるよう告げて失敗し、`sgw recreate` は起動の完了を見られない。0.3.0-alpha.5 以降の `sgw` は動く。0.3 のプレリリースの `sgw` なら `sgw update --apply`（先に `sgw` を上げる）。0.2 の `sgw` はプレリリースを勧めない。0.2.87 以降なら `sgw update --apply --to <版>` で名指しして入れ、それより古ければ先に `sgw self-update --version <版>`（[0.2 から 0.3 へ](#02-から-03-へ) の手順 1）。
 - **`SEKIMORE_CORE=python` は効かなくなった。** 0.3.0-alpha.7 のために `.devcontainer/docker-compose.yml` に書いていたら、`sgw recreate` の前にその行を消す。残っていると gateway は起動せず、ログに Python の中核は削除されたと出る。書かないか `rust` なら、これまでどおり起動する。テンプレートの compose ファイルからは、コメントにしてあった行を消した。
 - **`sgw shell` で手で使っていたもの:** `python`、`python3`、`pip` はない（`python` は上の案内を出すだけ）。`python -m src.maint …` の代わりは `sekimore-relay maint …`、名前を引くのは `getent hosts <名前>`。
 - テンプレートの `config.sample.yml` は、`python -m src.maint` と書いていたところを `sgw gw reload-follow` / `sgw gw reload-freeze` にした。`sgw update` で更新される。`config.yml` は変わらない。

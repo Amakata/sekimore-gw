@@ -1,8 +1,9 @@
 //! `sgw update`: keep a project's gateway, base image and `.devcontainer/sgw/` current — the
 //! former `upgrade.sh`, with one difference that removes most of it: what is written is
 //! embedded. This build of `sgw` carries the template of its own version and its UPGRADING, so
-//! the only question that needs the network is "is there a release newer than this sgw?", and
-//! the answer to that is "install the newer sgw first", never a file fetched from a tag.
+//! the only question that needs the network is "which release of the project's line (#619) is
+//! the newest?", and when that is not this sgw the answer is "install that sgw first", never a
+//! file fetched from a tag.
 //!
 //! The project's own files (`mise.toml`, `config.yml`) are never written — not with `--force`
 //! either, because neither is in `templates::FILES`: what they need is said at the end, the way
@@ -295,6 +296,220 @@ pub fn sections(
     out
 }
 
+// ---- #619: the line a project is on ---------------------------------------------------------
+
+use crate::version as semver;
+
+/// A line, `X.Y`.
+pub type Line = (u64, u64);
+
+/// A version's line: `0.2.87` → (0, 2), `0.3.0-alpha.11` → (0, 3). SemVer throughout this
+/// section (`crate::version`), so a prerelease can be named and is told from a release.
+pub fn line_of(v: &str) -> Option<Line> {
+    semver::ver_key(v).map(|k| (k.core.0, k.core.1))
+}
+
+pub fn line_str(l: Line) -> String {
+    format!("{}.{}", l.0, l.1)
+}
+
+/// What `sgw update --to` names: a line (`0.3`), or a version in full (`0.3.0`,
+/// `0.3.0-alpha.11`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum To {
+    Line(Line),
+    Version(String),
+}
+
+impl To {
+    pub fn parse(s: &str) -> Option<To> {
+        let s = s.strip_prefix('v').unwrap_or(s);
+        if semver::ver_key(s).is_some() {
+            return Some(To::Version(s.to_string()));
+        }
+        let digits = |p: &str| -> Option<u64> {
+            (!p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| p.parse().ok())
+                .flatten()
+        };
+        let (a, b) = s.split_once('.')?;
+        Some(To::Line((digits(a)?, digits(b)?)))
+    }
+}
+
+/// The newest version among `tags` that `keep` takes (`latest`, `0.2`, `sha256-…` are not
+/// versions).
+fn newest(tags: &[String], keep: impl Fn(&semver::Ver) -> bool) -> Option<String> {
+    tags.iter()
+        .filter_map(|t| semver::ver_key(t).map(|k| (k, t)))
+        .filter(|(k, _)| keep(k))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, t)| t.clone())
+}
+
+/// The newest release of `line` among the gateway's tags; prereleases count only with `pre`.
+pub fn newest_in_line(tags: &[String], line: Line, pre: bool) -> Option<String> {
+    newest(tags, |k| {
+        (k.core.0, k.core.1) == line && (pre || k.pre.is_empty())
+    })
+}
+
+/// The newest release on a line above `line`: what the notice offers. Releases only: a line
+/// with nothing but prereleases is not offered.
+pub fn newer_line(tags: &[String], line: Line) -> Option<String> {
+    newest(tags, |k| (k.core.0, k.core.1) > line && k.pre.is_empty())
+}
+
+/// The UPGRADING of a release, at its tag: what to read before moving to its line.
+pub fn upgrading_url(version: &str, lang: &str) -> String {
+    let file = if lang == "ja" {
+        "UPGRADING.ja.md"
+    } else {
+        "UPGRADING.md"
+    };
+    format!("https://github.com/Amakata/sekimore-gw/blob/v{version}/{file}")
+}
+
+/// install.sh for one release: without `--version` it takes the newest, which may be a line the
+/// project is not on.
+pub fn install_cmd(version: &str) -> String {
+    format!("{INSTALL} -s -- --version {version}")
+}
+
+/// What `sgw update` moves a project to (#619).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// the line the project is on, or the one `--to` names
+    pub line: Line,
+    /// the version the project moves to; None when the releases could not be read and this sgw
+    /// is on another line
+    pub want: Option<String>,
+    /// `--to` named the version in full, so the pins may go down to it
+    pub named: bool,
+    /// the newest release of a newer line, for the one-line notice
+    pub newer_line: Option<String>,
+}
+
+/// What this sgw does about a plan.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Role {
+    /// it is the version the project moves to, and writes its files
+    Writes,
+    /// the project moves to this sgw version: `--apply` installs it first
+    First(String),
+    /// this sgw is on a newer line than the project (it is not replaced by an older one unless
+    /// `--to` names it), or the project's releases could not be read: nothing is written
+    Other(Option<String>),
+}
+
+impl Plan {
+    pub fn role(&self, sgw: &str) -> Role {
+        match &self.want {
+            Some(w) if w == sgw => Role::Writes,
+            Some(w) if self.named || semver::ver_lt(sgw, w) => Role::First(w.clone()),
+            w => Role::Other(w.clone()),
+        }
+    }
+}
+
+/// The plan for a project at `project` (the newer of sgw.toml's version and the gateway pin),
+/// with `releases` the gateway's tags on GHCR, or why they could not be read. Without `--to` the
+/// project stays on its line: the newest release of it, or this sgw when that is newer still
+/// (an unreleased build). A project on a prerelease is offered its line's newer prereleases; one
+/// on a release is offered a prerelease only when `--to` names it. An Err is a refusal, worded
+/// for the operator.
+pub fn plan(
+    project: &str,
+    to: Option<&To>,
+    releases: Result<&[String], &str>,
+    sgw: &str,
+) -> Result<Plan, String> {
+    let cur =
+        line_of(project).ok_or_else(|| format!("the project's version {project} is not X.Y.Z"))?;
+    let pre = semver::is_prerelease(project);
+    let on = |line: Line, pre: bool, tags: &[String]| -> Option<String> {
+        let mine = (line_of(sgw) == Some(line) && (pre || !semver::is_prerelease(sgw)))
+            .then(|| sgw.to_string());
+        match (newest_in_line(tags, line, pre), mine) {
+            (Some(n), Some(m)) if !semver::ver_lt(&m, &n) => Some(m),
+            (Some(n), _) => Some(n),
+            (None, m) => m,
+        }
+    };
+    let no_list = |e: &str| tf("sgw.update.to_no_list", &[("error", e)]);
+    match to {
+        None => Ok(match releases {
+            Ok(tags) => Plan {
+                line: cur,
+                want: on(cur, pre, tags),
+                named: false,
+                newer_line: newer_line(tags, cur),
+            },
+            Err(_) => Plan {
+                line: cur,
+                want: on(cur, pre, &[]),
+                named: false,
+                newer_line: None,
+            },
+        }),
+        Some(To::Line(l)) => {
+            if *l < cur {
+                let example = releases
+                    .ok()
+                    .and_then(|tags| {
+                        newest_in_line(tags, *l, false).or_else(|| newest_in_line(tags, *l, true))
+                    })
+                    .unwrap_or_else(|| format!("{}.Z", line_str(*l)));
+                return Err(tf(
+                    "sgw.update.to_down",
+                    &[
+                        ("to", &line_str(*l)),
+                        ("line", &line_str(cur)),
+                        ("example", &example),
+                    ],
+                ));
+            }
+            let tags = releases.map_err(no_list)?;
+            // the project's own line keeps its prereleases; another line's are only named
+            let want = match on(*l, pre && *l == cur, tags) {
+                Some(w) => w,
+                None => {
+                    let to = line_str(*l);
+                    return Err(match newest_in_line(tags, *l, true) {
+                        Some(p) => tf("sgw.update.to_pre_only", &[("to", &to), ("version", &p)]),
+                        None => tf("sgw.update.to_none", &[("to", &to)]),
+                    });
+                }
+            };
+            Ok(Plan {
+                line: *l,
+                want: Some(want),
+                named: false,
+                newer_line: newer_line(tags, *l),
+            })
+        }
+        Some(To::Version(v)) => {
+            let line = line_of(v).expect("To::Version holds a version");
+            let mut newer = None;
+            if v != sgw {
+                let tags = releases.map_err(no_list)?;
+                if !tags.iter().any(|t| t == v) {
+                    return Err(tf("sgw.update.to_unpublished", &[("to", v)]));
+                }
+                newer = newer_line(tags, line);
+            } else if let Ok(tags) = releases {
+                newer = newer_line(tags, line);
+            }
+            Ok(Plan {
+                line,
+                want: Some(v.clone()),
+                named: true,
+                newer_line: newer,
+            })
+        }
+    }
+}
+
 // ---- the template's files -------------------------------------------------------------------
 
 pub use super::sgwtoml::{sha256_hex, SgwToml};
@@ -516,17 +731,6 @@ pub fn owned_notes(root: &Path) -> Vec<String> {
 
 // ---- GHCR: is there a newer release than this sgw? ------------------------------------------
 
-/// The newest version among tags (`latest`, `0.2`, `sha256-…` are not versions). A prerelease
-/// (`0.3.0-alpha.1`) counts only with `pre`, for an sgw that is one itself: a 0.2 sgw is never
-/// told to move to the 0.3 line while that line is in alpha (#325).
-pub fn newest_tag(tags: &[String], pre: bool) -> Option<String> {
-    tags.iter()
-        .filter_map(|t| ver_key(t).map(|k| (k, t)))
-        .filter(|(k, _)| pre || k.pre.is_empty())
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, t)| t.clone())
-}
-
 /// The `rel="next"` target of a Link header.
 pub fn next_link(header: &str) -> Option<String> {
     header.split(',').find_map(|part| {
@@ -540,13 +744,6 @@ pub fn next_link(header: &str) -> Option<String> {
     })
 }
 
-pub async fn newest_on_ghcr(image: &str) -> anyhow::Result<Option<String>> {
-    Ok(newest_tag(
-        &tags_on_ghcr(image).await?,
-        is_prerelease(VERSION),
-    ))
-}
-
 /// Every tag of an image on GHCR, every page.
 pub async fn tags_on_ghcr(image: &str) -> anyhow::Result<Vec<String>> {
     let (host, name) = image.split_once('/').context("image without a registry")?;
@@ -557,10 +754,12 @@ pub async fn tags_on_ghcr(image: &str) -> anyhow::Result<Vec<String>> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .build()?;
+    // #619: a refusal (a rate limit, an outage) is an error, not an empty list of tags
     let tok: serde_json::Value = client
         .get(format!("{base}/token?scope=repository:{name}:pull"))
         .send()
         .await?
+        .error_for_status()?
         .json()
         .await?;
     let token = tok["token"].as_str().unwrap_or("").to_string();
@@ -572,7 +771,12 @@ pub async fn tags_on_ghcr(image: &str) -> anyhow::Result<Vec<String>> {
             break;
         }
         pages += 1;
-        let resp = client.get(&u).bearer_auth(&token).send().await?;
+        let resp = client
+            .get(&u)
+            .bearer_auth(&token)
+            .send()
+            .await?
+            .error_for_status()?;
         let link = resp
             .headers()
             .get("link")
@@ -737,6 +941,8 @@ pub struct Options {
     pub force: bool,
     /// `--offline`: do not ask GHCR whether a newer release exists
     pub offline: bool,
+    /// `--to`: the line or version to move to, in place of the project's own line (#619)
+    pub to: Option<(String, To)>,
 }
 
 pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<i32> {
@@ -766,10 +972,69 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
             &[("image", BASE_IMAGE), ("file", &rel(&dockerfile_path))]
         ))
     })?;
+    let toml_path = root.join(super::sgwtoml::NAME);
+    let recorded = std::fs::read_to_string(&toml_path)
+        .ok()
+        .map(|s| SgwToml::parse(&s));
+    // #619: the line is the project's, read off its pins — the newer of sgw.toml's version and
+    // the gateway's — never this sgw's: one sgw serves every project on the host
+    let project_ver = match recorded.as_ref().map(|r| r.version.as_str()) {
+        Some(v) if semver::ver_lt(&cur_gw, v) => v.to_string(),
+        _ => cur_gw.clone(),
+    };
 
-    // The version this sgw moves to is its own. A project ahead of it is not walked backwards;
-    // a registry ahead of it says "install the newer sgw"
-    let (new_gw, new_base) = {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // #619: every release, not "the newest": staying on a line needs the list
+    let releases: Result<Vec<String>, String> = if opts.offline {
+        Err("--offline".to_string())
+    } else {
+        rt.block_on(tags_on_ghcr(GW_IMAGE))
+            .map_err(|e| format!("{e:#}"))
+    };
+    let to = opts.to.as_ref().map(|(_, to)| to);
+    let plan = match plan(
+        &project_ver,
+        to,
+        releases.as_deref().map_err(String::as_str),
+        VERSION,
+    ) {
+        Ok(p) => p,
+        Err(refusal) => {
+            eprintln!("{refusal}");
+            eprintln!("{}", t("sgw.update.unchanged"));
+            return Ok(1);
+        }
+    };
+    if let (Err(e), None, false) = (&releases, to, opts.offline) {
+        eprintln!(
+            "{}",
+            tf("sgw.update.no_newest", &[("image", GW_IMAGE), ("error", e)])
+        );
+    }
+    let role = plan.role(VERSION);
+    let first = match &role {
+        Role::First(v) => Some(v.clone()),
+        _ => None,
+    };
+    // the command as the operator runs it next: with the same --to
+    let apply_cmd = match &opts.to {
+        Some((arg, _)) => format!("sgw update --apply --to {arg}"),
+        None => "sgw update --apply".to_string(),
+    };
+    // Within this sgw's line, a project can still go part of the way — to this sgw's version —
+    // when the newer sgw cannot be installed. Another line, or a version named, cannot.
+    let partial = matches!(&role, Role::First(w) if !plan.named && line_of(w) == line_of(VERSION));
+    let writes = role == Role::Writes || partial;
+
+    // What this sgw writes is its own version. A project ahead of it is not walked backwards,
+    // unless --to named this version in full
+    let (new_gw, new_base) = if !writes {
+        (cur_gw.clone(), cur_base.clone())
+    } else if plan.named {
+        (VERSION.to_string(), VERSION.to_string())
+    } else {
         let v = VERSION.to_string();
         (
             if ver_lt(&v, &cur_gw) {
@@ -784,23 +1049,8 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
             },
         )
     };
-    let mut newer_sgw: Option<String> = None;
     let mut lang_rows: Vec<(LangPin, Option<String>)> = Vec::new();
     if !opts.offline {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        match rt.block_on(newest_on_ghcr(GW_IMAGE)) {
-            Ok(Some(v)) if ver_lt(VERSION, &v) => newer_sgw = Some(v),
-            Ok(_) => {}
-            Err(e) => eprintln!(
-                "{}",
-                tf(
-                    "sgw.update.no_newest",
-                    &[("image", GW_IMAGE), ("error", &format!("{e:#}"))]
-                )
-            ),
-        }
         // #378: each language image the Dockerfile copies from, raised within its tracked line
         let tracked = tracked_lines(LANG_VERSIONS);
         for pin in lang_pins(&dockerfile) {
@@ -822,11 +1072,12 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
     let lang_moves: Vec<&(LangPin, Option<String>)> =
         lang_rows.iter().filter(|(_, to)| to.is_some()).collect();
 
-    // #294: a newer release means a newer sgw. With --apply, become it first and run this
-    // command again as it, so the pins are raised by the sgw of the release the project moves
-    // to. A self-update that fails leaves the note below and the old behaviour.
+    // #294: the project moves to another sgw's version. With --apply, become it first and run
+    // this command again as it, so the pins are raised by the sgw of the release the project
+    // moves to. A self-update that fails within this sgw's line leaves the note below and the
+    // old behaviour; one to another line, or to a version named, stops here.
     if opts.mode == Mode::Apply && !super::selfupdate::already_updated() {
-        if let Some(v) = &newer_sgw {
+        if let Some(v) = &first {
             println!(
                 "{}",
                 tf(
@@ -834,26 +1085,40 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
                     &[("version", v), ("sgw", VERSION)]
                 )
             );
+            // where this sgw runs from, read before it is replaced: on Linux, after the rename
+            // the running binary's path reads as "… (deleted)"
+            let exe = super::selfupdate::current_exe()?;
             match super::selfupdate::run(Some(v)) {
                 Ok(_) => {
-                    let exe = super::selfupdate::current_exe()?;
-                    return Err(super::selfupdate::reexec(&exe));
+                    let to = opts.to.as_ref().map(|(arg, _)| arg.as_str());
+                    return Err(super::selfupdate::reexec(&exe, to));
                 }
-                Err(e) => eprintln!(
+                Err(e) if partial => eprintln!(
                     "{}",
                     tf(
                         "sgw.update.self_update_failed",
                         &[("error", &format!("{e:#}"))]
                     )
                 ),
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        tf(
+                            "sgw.update.first_failed",
+                            &[
+                                ("version", v),
+                                ("sgw", VERSION),
+                                ("error", &format!("{e:#}")),
+                                ("install", &install_cmd(v)),
+                            ]
+                        )
+                    );
+                    eprintln!("{}", t("sgw.update.unchanged"));
+                    return Ok(1);
+                }
             }
         }
     }
-
-    let toml_path = root.join(super::sgwtoml::NAME);
-    let recorded = std::fs::read_to_string(&toml_path)
-        .ok()
-        .map(|s| SgwToml::parse(&s));
 
     if opts.mode == Mode::Notes {
         let out = sections(upgrading(l), &cur_gw, &new_gw, &cur_base, &new_base, true);
@@ -881,9 +1146,15 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
     ]];
     // #390: a release newer than this sgw is what the project moves to, through `--apply`; showing
     // this sgw's own version as the newest read as "nothing to do"
+    // #619: or the version --to names, below the pin; or, for an sgw on another line than the
+    // project, that line's newest, which this sgw does not write
     let row = |cur: &str, new: &str| -> (String, String) {
-        match &newer_sgw {
-            Some(v) if ver_lt(cur, v) => (v.clone(), t("sgw.update.update_sgw_first")),
+        match &role {
+            Role::First(v) if v != cur => (v.clone(), t("sgw.update.update_sgw_first")),
+            Role::Other(v) => (
+                v.clone().unwrap_or_else(|| "?".to_string()),
+                t("sgw.update.row_other"),
+            ),
             _ => (new.to_string(), state(cur, new)),
         }
     };
@@ -910,14 +1181,85 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
         ]);
     }
     print!("{}", columns(&table));
-    if let Some(v) = &newer_sgw {
+    match &role {
+        Role::Writes => {}
+        Role::First(v) => {
+            println!(
+                "{}",
+                tf(
+                    "sgw.update.newer_sgw",
+                    &[
+                        ("version", v),
+                        ("sgw", VERSION),
+                        ("cmd", &apply_cmd),
+                        ("install", &install_cmd(v)),
+                    ]
+                )
+            );
+        }
+        Role::Other(Some(v)) => println!(
+            "{}",
+            tf(
+                "sgw.update.other_line",
+                &[
+                    ("sgw", VERSION),
+                    ("sgw_line", &line_str(line_of(VERSION).unwrap_or_default())),
+                    ("line", &line_str(plan.line)),
+                    ("install", &install_cmd(v)),
+                    // a line with only prereleases is moved to by naming one
+                    (
+                        "to",
+                        &if semver::is_prerelease(VERSION) {
+                            VERSION.to_string()
+                        } else {
+                            line_str(line_of(VERSION).unwrap_or_default())
+                        },
+                    ),
+                ]
+            )
+        ),
+        Role::Other(None) => println!(
+            "{}",
+            tf(
+                "sgw.update.other_line_unknown",
+                &[
+                    ("sgw", VERSION),
+                    ("line", &line_str(plan.line)),
+                    ("releases", &super::selfupdate::releases_url()),
+                ]
+            )
+        ),
+    }
+    // #619: a newer line is offered, in one line, and never taken without --to
+    if let Some(n) = &plan.newer_line {
+        let newer = line_str(line_of(n).unwrap_or_default());
         println!(
             "{}",
             tf(
-                "sgw.update.newer_sgw",
-                &[("version", v), ("sgw", VERSION), ("install", INSTALL)]
+                "sgw.update.newer_line",
+                &[
+                    ("line", &newer),
+                    ("version", n),
+                    ("current", &line_str(plan.line)),
+                    ("upgrading", &upgrading_url(n, l)),
+                ]
             )
         );
+    }
+    // nothing this sgw writes is the project's next version: say what comes first and stop
+    if !writes {
+        println!();
+        if opts.mode == Mode::Apply {
+            eprintln!("{}", t("sgw.update.unchanged"));
+            return Ok(1);
+        }
+        if first.is_some() {
+            println!(
+                "{}",
+                tf("sgw.update.next_apply_sgw", &[("cmd", &apply_cmd)])
+            );
+        }
+        return Ok(0);
     }
     println!();
     println!("{}", t("sgw.update.files_hdr"));
@@ -1063,12 +1405,15 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
             println!();
         }
         // #390: a newer release first: the project is current only against this sgw
-        if newer_sgw.is_some() && cur_gw == new_gw {
-            println!("{}", t("sgw.update.next_apply_sgw"));
+        if first.is_some() && cur_gw == new_gw {
+            println!(
+                "{}",
+                tf("sgw.update.next_apply_sgw", &[("cmd", &apply_cmd)])
+            );
         } else if up_to_date {
             println!("{}", t("sgw.update.all_current"));
         } else {
-            println!("{}", t("sgw.update.next_apply"));
+            println!("{}", tf("sgw.update.next_apply", &[("cmd", &apply_cmd)]));
         }
         return Ok(0);
     }
@@ -1085,9 +1430,12 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
         eprintln!("{}", t("sgw.update.unchanged"));
         return Ok(1);
     }
-    if newer_sgw.is_some() && cur_gw == new_gw {
+    if let (Some(v), true) = (&first, cur_gw == new_gw) {
         // nothing this sgw can render is newer than what the project has
-        println!("{}", tf("sgw.update.next_sgw", &[("install", INSTALL)]));
+        println!(
+            "{}",
+            tf("sgw.update.next_sgw", &[("install", &install_cmd(v))])
+        );
         return Ok(0);
     }
     let mut remain: Vec<String> = Vec::new();
@@ -1453,27 +1801,28 @@ mod tests {
         assert!(!ver_lt("0.2.10", "0.2.9"));
         assert!(!ver_lt("0.2.10", "0.2.10"));
         assert!(!ver_lt("latest", "0.2.10"));
+        // `latest`, `0.2`, `sha256-…`, `0.2.11-rc1` are not versions
+        let tags = [
+            "0.2.1",
+            "0.2.9",
+            "0.2.10",
+            "0.2",
+            "latest",
+            "0.2.11-rc1",
+            "sha256-abc",
+        ]
+        .map(String::from);
         assert_eq!(
-            newest_tag(
-                &[
-                    "0.2.1",
-                    "0.2.9",
-                    "0.2.10",
-                    "0.2",
-                    "latest",
-                    "0.2.11-rc1",
-                    "sha256-abc"
-                ]
-                .map(String::from),
-                false
-            )
-            .as_deref(),
+            newest_in_line(&tags, (0, 2), false).as_deref(),
             Some("0.2.10")
         );
-        assert_eq!(newest_tag(&[], false), None);
+        assert_eq!(
+            newest_in_line(&tags, (0, 2), true).as_deref(),
+            Some("0.2.11-rc1")
+        );
+        assert_eq!(newest_in_line(&[], (0, 2), false), None);
     }
 
-    // #325: the 0.3 line ships prereleases from `next` while 0.2 ships from `main`
     #[test]
     fn a_prerelease_sorts_below_its_release_and_by_semver() {
         let order = [
@@ -1519,11 +1868,23 @@ mod tests {
             "latest",
         ]
         .map(String::from);
-        assert_eq!(newest_tag(&tags, false).as_deref(), Some("0.2.62"));
-        assert_eq!(newest_tag(&tags, true).as_deref(), Some("0.3.0-alpha.2"));
+        // #619: a line's prereleases count only with `pre`, and never for a newer line's notice
+        assert_eq!(
+            newest_in_line(&tags, (0, 2), false).as_deref(),
+            Some("0.2.62")
+        );
+        assert_eq!(
+            newest_in_line(&tags, (0, 3), true).as_deref(),
+            Some("0.3.0-alpha.2")
+        );
+        assert_eq!(newest_in_line(&tags, (0, 3), false), None);
+        assert_eq!(newer_line(&tags, (0, 2)), None);
         // Once 0.3.0 is out, it outranks every alpha
         let tags = ["0.3.0-alpha.2", "0.3.0", "0.3.0-rc.1"].map(String::from);
-        assert_eq!(newest_tag(&tags, true).as_deref(), Some("0.3.0"));
+        assert_eq!(
+            newest_in_line(&tags, (0, 3), true).as_deref(),
+            Some("0.3.0")
+        );
     }
 
     #[test]
@@ -1640,6 +2001,190 @@ mod tests {
             heads,
             "0.2.62 last of 0.2\n0.3.0-alpha.1 first alpha\n0.3.0-alpha.2 second\n"
         );
+    }
+
+    // ---- #619: a project stays on its line ----
+
+    fn published() -> Vec<String> {
+        strings(&[
+            "0.2.85",
+            "0.2.86",
+            "0.2.87",
+            "0.3.0",
+            "0.3.1",
+            "0.4.0-alpha.1",
+            "0.2",
+            "0.3",
+            "latest",
+        ])
+    }
+
+    /// The operator's case: a project on a release moves onto a prerelease of a newer line only
+    /// when the prerelease is named; the line alone names it back; and from then on it is on a
+    /// prerelease and is offered its line's newer ones. A line of prereleases is never noticed.
+    #[test]
+    fn a_prerelease_is_taken_only_when_named_and_then_followed() {
+        let tags = strings(&["0.2.87", "0.3.0-alpha.10", "0.3.0-alpha.11"]);
+        let p = plan("0.2.87", None, Ok(&tags), "0.2.87").unwrap();
+        assert_eq!((p.role("0.2.87"), p.newer_line), (Role::Writes, None));
+        let err = plan("0.2.87", Some(&To::Line((0, 3))), Ok(&tags), "0.2.87").unwrap_err();
+        assert!(
+            err.contains("no release yet") && err.contains("sgw update --to 0.3.0-alpha.11"),
+            "{err}"
+        );
+        let to = To::parse("0.3.0-alpha.11").unwrap();
+        let p = plan("0.2.87", Some(&to), Ok(&tags), "0.2.87").unwrap();
+        assert_eq!(p.role("0.2.87"), Role::First("0.3.0-alpha.11".into()));
+        // on the prerelease: its line's newer prereleases, then the release
+        let more = strings(&["0.3.0-alpha.11", "0.3.0-alpha.12"]);
+        let p = plan("0.3.0-alpha.11", None, Ok(&more), "0.3.0-alpha.11").unwrap();
+        assert_eq!(
+            p.role("0.3.0-alpha.11"),
+            Role::First("0.3.0-alpha.12".into())
+        );
+        let p = plan(
+            "0.3.0-alpha.11",
+            Some(&To::Line((0, 3))),
+            Ok(&more),
+            "0.3.0-alpha.11",
+        )
+        .unwrap();
+        assert_eq!(p.want.as_deref(), Some("0.3.0-alpha.12"));
+        let out = strings(&["0.3.0-alpha.12", "0.3.0", "0.4.0-alpha.1"]);
+        let p = plan("0.3.0-alpha.12", None, Ok(&out), "0.3.0-alpha.12").unwrap();
+        assert_eq!((p.want.as_deref(), p.newer_line), (Some("0.3.0"), None));
+        // a project on a release of the line is not offered the next one's prereleases
+        let p = plan(
+            "0.3.0",
+            None,
+            Ok(&strings(&["0.3.0", "0.3.1-alpha.1"])),
+            "0.3.0",
+        )
+        .unwrap();
+        assert_eq!(p.role("0.3.0"), Role::Writes);
+    }
+
+    #[test]
+    fn to_is_a_line_or_a_version_in_full() {
+        assert_eq!(
+            To::parse("0.3.0-alpha.11"),
+            Some(To::Version("0.3.0-alpha.11".into()))
+        );
+        assert_eq!(To::parse("0.3"), Some(To::Line((0, 3))));
+        assert_eq!(To::parse("v0.3"), Some(To::Line((0, 3))));
+        assert_eq!(To::parse("0.3.1"), Some(To::Version("0.3.1".into())));
+        assert_eq!(To::parse("v0.2.87"), Some(To::Version("0.2.87".into())));
+        for bad in [
+            "", "0", "0.", ".3", "0.3.", "0.x", "latest", "0.3.1.2", "+0.3",
+        ] {
+            assert_eq!(To::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_project_stays_on_its_line_and_a_newer_line_is_offered() {
+        let tags = published();
+        // an older sgw of the line: the newest of the line, installed first
+        let p = plan("0.2.80", None, Ok(&tags), "0.2.86").unwrap();
+        assert_eq!(p.line, (0, 2));
+        assert_eq!(p.want.as_deref(), Some("0.2.87"));
+        assert_eq!(p.newer_line.as_deref(), Some("0.3.1"));
+        assert_eq!(p.role("0.2.86"), Role::First("0.2.87".into()));
+        // the newest sgw of the line writes
+        let p = plan("0.2.80", None, Ok(&tags), "0.2.87").unwrap();
+        assert_eq!(p.role("0.2.87"), Role::Writes);
+        // an unreleased build newer than the line's newest is the line's newest
+        let p = plan("0.2.80", None, Ok(&tags), "0.2.88").unwrap();
+        assert_eq!(p.role("0.2.88"), Role::Writes);
+        // nothing newer: no notice
+        let p = plan("0.3.0", None, Ok(&tags), "0.3.1").unwrap();
+        assert_eq!((p.want.as_deref(), p.newer_line), (Some("0.3.1"), None));
+    }
+
+    /// The line is the project's, not the binary's: an sgw of a newer line does not move a
+    /// project off its line, nor replace itself with an older sgw; an sgw of an older line is
+    /// moved up to the project's.
+    #[test]
+    fn an_sgw_on_another_line_than_the_project() {
+        let tags = published();
+        let p = plan("0.2.86", None, Ok(&tags), "0.3.1").unwrap();
+        assert_eq!(p.want.as_deref(), Some("0.2.87"));
+        assert_eq!(p.role("0.3.1"), Role::Other(Some("0.2.87".into())));
+        let p = plan("0.3.0", None, Ok(&tags), "0.2.87").unwrap();
+        assert_eq!(p.role("0.2.87"), Role::First("0.3.1".into()));
+        // the releases unread: this sgw's own version when it is on the line, nothing otherwise
+        let p = plan("0.2.80", None, Err("HTTP 429"), "0.2.86").unwrap();
+        assert_eq!(p.role("0.2.86"), Role::Writes);
+        assert_eq!(p.newer_line, None);
+        let p = plan("0.2.80", None, Err("HTTP 429"), "0.3.1").unwrap();
+        assert_eq!(p.role("0.3.1"), Role::Other(None));
+    }
+
+    #[test]
+    fn to_moves_up_a_line_and_down_only_with_the_version_in_full() {
+        let tags = published();
+        let p = plan("0.2.87", Some(&To::Line((0, 3))), Ok(&tags), "0.2.87").unwrap();
+        assert_eq!(p.role("0.2.87"), Role::First("0.3.1".into()));
+        assert!(!p.named);
+        let p = plan(
+            "0.2.87",
+            Some(&To::Version("0.3.0".into())),
+            Ok(&tags),
+            "0.2.87",
+        )
+        .unwrap();
+        assert_eq!(p.role("0.2.87"), Role::First("0.3.0".into()));
+        assert!(p.named);
+        // the same line as the project: as without --to
+        let p = plan("0.2.80", Some(&To::Line((0, 2))), Ok(&tags), "0.2.87").unwrap();
+        assert_eq!(p.role("0.2.87"), Role::Writes);
+        // down a line: refused with the line, taken with the version
+        let err = plan("0.3.1", Some(&To::Line((0, 2))), Ok(&tags), "0.3.1").unwrap_err();
+        assert!(err.contains("--to 0.2.87"), "{err}");
+        let p = plan(
+            "0.3.1",
+            Some(&To::Version("0.2.87".into())),
+            Ok(&tags),
+            "0.3.1",
+        )
+        .unwrap();
+        assert_eq!(p.role("0.3.1"), Role::First("0.2.87".into()));
+        // a version named in full is written by that sgw, below the pins too
+        let p = plan(
+            "0.2.87",
+            Some(&To::Version("0.2.85".into())),
+            Ok(&tags),
+            "0.2.85",
+        )
+        .unwrap();
+        assert_eq!(p.role("0.2.85"), Role::Writes);
+        assert!(p.named);
+        // not published, no such line, the list unread
+        assert!(plan(
+            "0.2.87",
+            Some(&To::Version("0.3.2".into())),
+            Ok(&tags),
+            "0.2.87"
+        )
+        .unwrap_err()
+        .contains("0.3.2"));
+        assert!(plan("0.2.87", Some(&To::Line((0, 4))), Ok(&tags), "0.2.87")
+            .unwrap_err()
+            .contains("0.4"));
+        assert!(
+            plan("0.2.87", Some(&To::Line((0, 3))), Err("HTTP 503"), "0.2.87")
+                .unwrap_err()
+                .contains("HTTP 503")
+        );
+        // ... which a version this sgw is needs no list for
+        let p = plan(
+            "0.2.80",
+            Some(&To::Version("0.2.87".into())),
+            Err("x"),
+            "0.2.87",
+        )
+        .unwrap();
+        assert_eq!(p.role("0.2.87"), Role::Writes);
     }
 
     #[test]
