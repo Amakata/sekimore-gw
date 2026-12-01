@@ -656,6 +656,66 @@ mod tests {
         assert!(matches!(inert("http://x/"), Cow::Borrowed(_)));
     }
 
+    /// What Squid 6.13 (the image's) wrote with the gateway's `squid` logformat for requests that
+    /// carried raw control bytes, one line per request, in this order (#597):
+    ///
+    /// 1. a path holding CR and then a whole forged log line (its spaces as `%20`)
+    /// 2. the same with the forged line's spaces raw
+    /// 3. a path holding LF (two lines: the 400, and the transaction it ended)
+    /// 4. a CONNECT target holding CR
+    /// 5. a method holding CR
+    /// 6. a path holding NUL
+    /// 7. a path holding VT; 8. a path holding 0xff
+    /// 9. to 12. an origin's Content-Type holding CR, SOH, ESC and DEL
+    const SQUID_CONTROL_BYTES: &[u8] =
+        include_bytes!("../../tests/fixtures/squid_access_control_bytes.txt");
+
+    /// #597: the reader ends a line at a lone CR as Python's universal newlines did, so a CR that
+    /// Squid wrote from a request would let a client write a second line, a row for a request
+    /// that never happened. Squid writes none: CR ends the URL or the header value it is in, and
+    /// the rest is dropped; LF ends the request line. So each request is one line and one row,
+    /// from the client that sent it. relay/tests/image/template-squid.sh checks the Squid in the
+    /// image still does this.
+    #[test]
+    fn a_control_byte_in_a_request_makes_no_line_of_its_own() {
+        assert!(!SQUID_CONTROL_BYTES.contains(&b'\r'));
+        let (_d, mut conn) = db();
+        let mut r = TextReader::new(SQUID_CONTROL_BYTES);
+        loop {
+            let line = r.readline().unwrap();
+            if line.text.is_empty() {
+                break;
+            }
+            assert!(line.text.ends_with('\n'), "{:?}", line.text);
+            handle(&mut conn, &line);
+        }
+        let got = rows(&conn);
+        let base = "http://127.0.0.1:8080";
+        let forged = "1700000000.000%20%20%20%20%20%200%2010.9.9.9%20TCP_MISS/200%201%20GET%20\
+                      http://forged.example/%20-%20HIER_DIRECT/1.2.3.4%20text/html";
+        assert_eq!(got.len(), 13, "{got:#?}");
+        for (row, url) in got.iter().zip([
+            format!("{base}/p{forged}"),
+            format!("{base}/a"),
+            format!("{base}/a"),
+            "error:transaction-end-before-headers".into(),
+            "hz.test:443".into(),
+            "EThttp://127.0.0.1:8080/".into(),
+            "error:invalid-request".into(),
+            format!("{base}/p%0Bz"),
+            format!("{base}/p\u{fffd}z"),
+            format!("{base}/ct/0d"),
+            format!("{base}/ct/01"),
+            format!("{base}/ct/1b"),
+            format!("{base}/ct/7f"),
+        ]) {
+            assert_eq!(row.0, "127.0.0.1", "{row:?}");
+            assert_eq!(row.1, url);
+            let note = url.contains('\u{fffd}').then_some("undecodable");
+            assert_eq!(row.3.as_deref(), note, "{row:?}");
+        }
+    }
+
     #[test]
     fn the_wait_doubles_up_to_its_limit_and_starts_again() {
         let mut r = Retry::new();
