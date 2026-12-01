@@ -36,16 +36,42 @@ of the same tag) and, later, the `sgw` binaries. One version number, `pyproject.
 - `next` carries the 0.3 line. Until 0.3.0, it releases prereleases only: `v0.3.0-alpha.N`.
   Tag the merge commit on `next` the same way.
 - A prerelease tag publishes its own version tag on GHCR and nothing else (`0.3`, `0`, `latest`
-  stay on the 0.2 line), and its Release is marked prerelease, so `releases/latest/download/` and
-  `sgw update` keep handing out 0.2.
+  stay where they were), and its Release is marked prerelease, so `releases/latest/download/` and
+  `sgw update` keep handing out the newest release.
 - Fixes land on `main` first. Merge `main` into `next` from time to time; do not rebase `next`.
 - Pull requests for the 0.3 line use `--base next`.
+
+## `latest` never goes back (#325)
+
+After 0.3.0, 0.2.x releases are still cut from `main`. None of them may move what means "the
+newest version" back to 0.2: the `latest` and `0` image tags (gateway and base) and GitHub's latest
+Release, which `releases/latest/download/` serves (`install.sh`, and the command `sgw update`
+prints to move sgw on). The workflows decide it by comparing versions, on both lines:
+
+- `scripts/release-tags.sh` takes the version being released and every `v*` tag, and prints the
+  floating tags it takes: `X.Y` when no `X.Y.*` release is newer, `X` when no `X.*` is, `latest`
+  when no release is. A prerelease takes none, and never counts as newer than a release. So
+  0.2.87 after 0.3.0 takes `0.2` alone. `tests/unit/test_release_tags.py` holds the table of cases.
+- `docker-publish.yml` tags the gateway and the base with what it prints, and creates the draft
+  Release with `--latest=false` when it does not print `latest`.
+- Publishing a draft makes it GitHub's latest Release whatever its version. `release-latest.yml`
+  runs when a Release is published and puts the mark back on the newest published release.
+
+What is left to a person, publishing a 0.2.x after 0.3.0: the usual steps, then a look that the
+`Latest Release` run went green and that `releases/latest` still names the 0.3 release. If the run
+did not start, start it: `sekimore ci dispatch --repo Amakata/sekimore-gw --workflow
+release-latest.yml --ref main`. Until it finishes (under a minute), `releases/latest/download/`
+serves the 0.2.x just published.
+
+A dispatch of `docker-publish.yml` runs on a tag (or with `base_version`); on a branch without
+`base_version` it builds nothing, since a branch has no version to compare.
 
 ## Tags pushed to GHCR
 
 | Trigger | Gateway image | Base image |
 | --- | --- | --- |
-| Push of a `vX.Y.Z` tag | `X.Y.Z`, `X.Y`, `X`, `latest` | the same |
+| Push of a `vX.Y.Z` tag, the newest release | `X.Y.Z`, `X.Y`, `X`, `latest` | the same |
+| Push of a `vX.Y.Z` tag of an older line (0.2.x after 0.3.0) | `X.Y.Z`, `X.Y` | the same |
 | Push of a `vX.Y.Z-pre` tag (0.3 line) | `X.Y.Z-pre` only | the same |
 
 ## Release assets
@@ -57,7 +83,9 @@ no version, so `releases/latest/download/…` works:
 ```sh
 curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh
 ```
-| Push to `main`, pull request | preview image (`preview.yml`); base built but not pushed (`base.yml`), its files tested (`base-tests.yml`) | — |
+
+A push to `main` or `next`, or a pull request, publishes no release tag: the preview image
+(`preview.yml`); the base is built but not pushed (`base.yml`), its files tested (`base-tests.yml`).
 
 ## Local builds of the base image
 
