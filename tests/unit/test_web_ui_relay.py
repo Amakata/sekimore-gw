@@ -257,7 +257,7 @@ def describe_relay_api():
 
         html = TestClient(app).get("/").text
         assert (
-            'id="tab-relay"' in html and "switchTab('relay')" in html and "/api/relay/audit" in html
+            'id="tab-relay"' in html and 'data-tab="relay"' in html and "/api/relay/audit" in html
         )
 
 

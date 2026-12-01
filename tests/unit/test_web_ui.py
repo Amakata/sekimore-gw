@@ -1,7 +1,11 @@
 """Unit tests for web_ui module."""
 
+import base64
+import hashlib
+import re
 import subprocess
 import unicodedata
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock, mock_open, patch
 
 import pytest
@@ -2171,5 +2175,516 @@ def describe_proxy_rows_beyond_the_two_lists():
             shown = any(lo <= cp <= hi for lo, hi in ranges)
             control = unicodedata.category(chr(cp)) == "Cc"
             assert shown == (control or cp in bidi), hex(cp)
-        # the page's own text is not written out: only a log entry's fields go through it
-        assert page.count("escapeLog(") == 7
+        # escapeLog is the page's one way of putting text from data into markup (the walk in
+        # describe_the_dashboard_markup)
+        assert page.count("escapeLog(") > 50
+
+
+# ---- the page's markup: every value from data escaped where it enters ----------------------------
+
+DASHBOARD_PATH = Path(__file__).parents[2] / "src" / "web_ui" / "templates" / "dashboard.html"
+
+# The page's sha256. The 0.3 line serves the same bytes and pins the same hash
+# (relay/tests/equivalence/main.rs, `the_dashboard_departs_only_by_its_page`): a change to the page
+# is made on both lines.
+DASHBOARD_SHA256 = "bd116aee7aaa1b6e1434c44caa2bbaff4ece85986f0dfaa1932de7871a8afcba"
+
+# ${...} values that stand inside a tag (an attribute) without being escaped: each is a value the
+# code chose from a fixed set, never one from data. escapeLog is no use there (it leaves quotes as
+# they are), so a value from data never goes in an attribute at all.
+ATTRIBUTE_CONSTANTS = {
+    # a row's and an action's class: set from literals a few lines above, by `action`
+    "logClass",
+    "actionClass",
+    # a badge's class: one of two literals, by `block_type` / one of four, by `current_rule`
+    "badgeClass",
+    "currentBadgeClass",
+    # the Config tab's rows: `items` sets `badge` from two literals
+    "item.badge",
+    # relayBadge keeps only a class in BADGE_CLASSES
+    "cls",
+    # a relay row's colour: compColor's own value for the component, or a literal
+    "color",
+    # a literal
+    "preStyle",
+}
+
+# ${...} values in text that are not escaped: markup the page itself built, never data.
+MARKUP_CONSTANTS = {
+    # one of three literal spans (DNS / FIREWALL / PROXY)
+    "componentBadge",
+    # the resolved addresses' markup, built by a template this walk checks
+    "resolvedIpsHtml",
+    # relayKV's third argument: a relayBadge, or nothing
+    "badge || ''",
+}
+
+
+class Js:
+    """The page's JavaScript, scanned just far enough to find its template literals: strings,
+    comments and ${...} nesting are followed. The page's one regex literal holds no quote,
+    backtick or brace, so it needs no handling of its own."""
+
+    def __init__(self, s: str) -> None:
+        self.s = s
+
+    def skip_string(self, i: int) -> int:
+        q = self.s[i]
+        i += 1
+        while self.s[i] != q:
+            if self.s[i] == "\\":
+                i += 1
+            i += 1
+        return i + 1
+
+    def template(self, i: int) -> tuple[list[str], list[str], int]:
+        """The template literal opening at i: its pieces, its ${...} expressions, and its end."""
+        pieces, exprs = [""], []
+        i += 1
+        while True:
+            c = self.s[i]
+            if c == "\\":
+                pieces[-1] += self.s[i : i + 2]
+                i += 2
+            elif c == "`":
+                return pieces, exprs, i + 1
+            elif c == "$" and self.s[i + 1 : i + 2] == "{":
+                end, _ = self.code(i + 2, True)
+                exprs.append(self.s[i + 2 : end])
+                pieces.append("")
+                i = end + 1
+            else:
+                pieces[-1] += c
+                i += 1
+
+    def code(self, i: int, in_expr: bool) -> tuple[int, list]:
+        """Code from i to the } closing the ${ it is in (in_expr) or to the end: where it ends, and
+        the template literals in it (not those nested in them)."""
+        depth, found, s = 0, [], self.s
+        while i < len(s):
+            c, n = s[i], s[i + 1 : i + 2]
+            if c in "'\"":
+                i = self.skip_string(i)
+            elif c == "`":
+                pieces, exprs, i = self.template(i)
+                found.append((pieces, exprs))
+            elif c == "/" and n == "/":
+                while i < len(s) and s[i] != "\n":
+                    i += 1
+            elif c == "/" and n == "*":
+                i = s.index("*/", i + 2) + 2
+            elif c in "{([":
+                depth += 1
+                i += 1
+            elif c == "}" and depth == 0 and in_expr:
+                return i, found
+            elif c in "})]":
+                depth = max(depth - 1, 0)
+                i += 1
+            else:
+                i += 1
+        return i, found
+
+    def closing(self, i: int) -> int:
+        """The index of the bracket closing the one at i."""
+        j, depth = i + 1, 0
+        while True:
+            c = self.s[j]
+            if c in "'\"":
+                j = self.skip_string(j)
+            elif c == "`":
+                j = self.template(j)[2]
+            elif c in "([{":
+                depth += 1
+                j += 1
+            elif c in ")]}" and depth == 0:
+                return j
+            elif c in ")]}":
+                depth -= 1
+                j += 1
+            else:
+                j += 1
+
+    def _top(self):
+        """(index, character) of each character at the top level."""
+        i, s = 0, self.s
+        while i < len(s):
+            c = s[i]
+            if c in "'\"":
+                i = self.skip_string(i)
+            elif c == "`":
+                i = self.template(i)[2]
+            elif c in "([{":
+                i = self.closing(i) + 1
+            else:
+                yield i, c
+                i += 1
+
+    def statement_end(self) -> int:
+        return next(i for i, c in self._top() if c == ";")
+
+    def ternary(self) -> tuple[str, str] | None:
+        """cond ? a : b at the top level: a and b."""
+        s, question, nested, skip = self.s, None, 0, False
+        for i, c in self._top():
+            if skip:
+                skip = False
+                continue
+            if c != "?" and c != ":":
+                continue
+            if c == "?" and s[i + 1 : i + 2] == "?":
+                skip = True  # `??` is not the conditional operator
+            elif c == "?" and s[i + 1 : i + 2] == ".":
+                pass  # nor is `?.`
+            elif c == "?" and question is None:
+                question = i
+            elif c == "?":
+                nested += 1
+            elif question is not None and nested:
+                nested -= 1
+            elif question is not None:
+                return s[question + 1 : i], s[i + 1 :]
+        return None
+
+    def split_top(self, sep: str) -> list[str]:
+        """The parts of this between each sep at the top level (the operands of a + b, the
+        arguments of a call), or this alone."""
+        parts, start = [], 0
+        for i, c in self._top():
+            if c == sep:
+                parts.append(self.s[start:i])
+                start = i + 1
+        parts.append(self.s[start:])
+        return parts
+
+    def is_call_of(self, f: str) -> bool:
+        """Whether the whole of this is one call of f."""
+        return self.s.startswith(f + "(") and self.closing(len(f)) == len(self.s) - 1
+
+
+def markup_problems(page: str) -> list[str]:
+    """Every ${...} of the page's markup that is neither escaped nor on a list above, every inline
+    event handler, and every innerHTML given something other than markup the page builds."""
+    problems: list[str] = []
+    script = page[page.index("<script>") + 8 : page.index("</script>")]
+    end, templates = Js(script).code(0, False)
+    assert end == len(script)
+    assert len(templates) > 40
+    walked = 0
+    stack = list(templates)
+    while stack:
+        pieces, exprs = stack.pop()
+        if any("<" in p for p in pieces):
+            walked += 1
+            _walk(pieces, exprs, False, "", problems)
+        else:
+            # text, not markup; but a template of markup might be inside one of its values
+            for e in exprs:
+                stack.extend(Js(e).code(0, False)[1])
+    assert walked > 30
+
+    # no on...= attribute anywhere: the page binds its controls in its script
+    for m in re.finditer(r"""[\s"'/](on[a-z]{2,})\s*=\s*["']""", page, re.IGNORECASE):
+        problems.append(f"an inline handler: {m.group(1).lower()}")
+    # relayKV puts its third argument in as it is: a relayBadge, always
+    for m in re.finditer(r"relayKV\(", script):
+        if script[: m.start()].endswith("function "):
+            continue
+        call = Js(script[m.end() - 1 :])
+        args = Js(call.s[1 : call.closing(0)]).split_top(",")
+        if len(args) > 2 and not Js(args[2].strip()).is_call_of("relayBadge"):
+            problems.append(f"relayKV given {args[2].strip()}")
+    for sink in ("javascript:", "insertAdjacentHTML", "outerHTML", "document.write"):
+        if sink in page:
+            problems.append(f"{sink} in the page")
+    # what is put into innerHTML: markup (checked above), a literal, or the dictionary's own HTML
+    for m in re.finditer(re.escape(".innerHTML ="), script):
+        rhs = Js(script[m.end() :])
+        value = rhs.s[: rhs.statement_end()].strip()
+        if not _sink_value_is_markup(value):
+            problems.append(f"innerHTML = {value}")
+    return problems
+
+
+def _sink_value_is_markup(v: str) -> bool:
+    """A value given to innerHTML: a template, a literal, the dictionary's HTML (applyI18n), a
+    choice between those, or a list of rows each a template or a relay row joined."""
+    js = Js(v)
+    t = js.ternary()
+    if t:
+        return _sink_value_is_markup(t[0].strip()) and _sink_value_is_markup(t[1].strip())
+
+    def row(body: str) -> bool:
+        return body.lstrip().startswith(("`", "{", "relayKV("))
+
+    if v.startswith("`"):
+        return js.template(0)[2] == len(v)
+    if v.startswith("'"):
+        return js.skip_string(0) == len(v)
+    if v == "html":
+        return True
+    if v.endswith(".join('')"):
+        rows = v.split("=>")[1:]
+        each = all(
+            row(b) or ((t := Js(b.strip()).ternary()) is not None and row(t[0]) and row(t[1]))
+            for b in rows
+        )
+        return each and (bool(rows) or v.startswith("["))
+    return False
+
+
+def _walk(pieces, exprs, in_tag: bool, tag: str, problems: list[str]) -> None:
+    """One template of markup: each value checked where it stands, in a tag or in text."""
+    for k, piece in enumerate(pieces):
+        for i, c in enumerate(piece):
+            nxt = piece[i + 1 : i + 2]
+            if c == "<" and nxt.isascii() and nxt.isalpha():
+                in_tag = True
+                tag = re.match(r"[A-Za-z0-9]*", piece[i + 1 :]).group(0)
+            elif c == "<" and nxt == "/":
+                in_tag, tag = True, ""
+            elif c == ">":
+                in_tag = False
+        if k < len(exprs):
+            _check_value(exprs[k].strip(), in_tag, tag, problems)
+
+
+def _check_value(e: str, in_tag: bool, tag: str, problems: list[str]) -> None:
+    js = Js(e)
+    t = js.ternary()
+    if t:
+        _check_value(t[0].strip(), in_tag, tag, problems)
+        _check_value(t[1].strip(), in_tag, tag, problems)
+        return
+    if e.startswith("`") and js.template(0)[2] == len(e):
+        pieces, exprs, _ = js.template(0)
+        _walk(pieces, exprs, in_tag, tag, problems)
+        return
+    if e[:1] in ("'", '"') and js.skip_string(0) == len(e):
+        return
+    operands = js.split_top("+")
+    if len(operands) > 1:
+        for o in operands:
+            _check_value(o.strip(), in_tag, tag, problems)
+        return
+    if in_tag:
+        ok = e in ATTRIBUTE_CONSTANTS
+    else:
+        ok = (
+            js.is_call_of("escapeLog")
+            # the multi-line text of <pre>: escaped, its line breaks kept
+            or (js.is_call_of("escapeHtml") and tag == "pre")
+            # the relay rows' helpers, which escape what they are given (their templates walked)
+            or js.is_call_of("relayKV")
+            or js.is_call_of("relayBadge")
+            # a string of the dictionary, nothing substituted into it
+            or (e.startswith("tr('") and e.endswith("')") and "," not in e)
+            or e in MARKUP_CONSTANTS
+        )
+    if not ok:
+        problems.append(f"{'in a tag:' if in_tag else 'in text:'} ${{{e}}}")
+
+
+def describe_the_dashboard_markup():
+    """Every value from data is escaped where it enters the page's markup."""
+
+    def it_escapes_every_value_from_data():
+        page = DASHBOARD_PATH.read_text(encoding="utf-8")
+        assert markup_problems(page) == []
+        # escapeLog is the page's one way of putting text from data into markup; escapeHtml is
+        # left only under the multi-line <pre> blocks, where a line break is the text's own
+        assert page.count("escapeLog(") > 50
+        assert page.count("${escapeHtml(") == 3
+
+    def it_catches_what_it_guards():
+        """A value from data put in raw, escaped but in an attribute, an inline handler, and data
+        given straight to innerHTML; and each list above names values the page has."""
+        page = DASHBOARD_PATH.read_text(encoding="utf-8")
+        seeded = (
+            page.replace("${escapeLog(domain)}", "${domain}", 1)
+            .replace(
+                '<div class="domain-name">${escapeLog(domain.domain)}</div>',
+                '<div class="domain-name" title="${escapeLog(domain.domain)}">x</div>',
+                1,
+            )
+            .replace(
+                "${escapeLog(ipInfo.ip_address)}",
+                "${ok ? `<b>${ipInfo.ip_address}</b>` : ''}",
+                1,
+            )
+            .replace(
+                '<button data-i18n="btn.clear_logs" data-action="clearLogs">',
+                '<button data-i18n="btn.clear_logs" onclick="clearLogs()">',
+                1,
+            )
+            .replace(
+                "document.getElementById('logs').innerHTML = '';",
+                "document.getElementById('logs').innerHTML = log.domain;",
+                1,
+            )
+            .replace(
+                "relayKV(tr('relay.kv.status'), tr('common.enabled'), relayBadge('ON', 'badge-allowed'))",
+                "relayKV(tr('relay.kv.status'), tr('common.enabled'), cfg.domain)",
+                1,
+            )
+        )
+        assert sorted(markup_problems(seeded)) == sorted(
+            [
+                "in text: ${ipInfo.ip_address}",
+                "in a tag: ${escapeLog(domain.domain)}",
+                "in text: ${domain}",
+                "an inline handler: onclick",
+                "relayKV given cfg.domain",
+                "innerHTML = log.domain",
+            ]
+        )
+        for v in ATTRIBUTE_CONSTANTS | MARKUP_CONSTANTS:
+            assert "${" + v + "}" in page, v
+
+    def it_translates_no_string_with_markup():
+        """escapeLog(tr(...)) escapes the dictionary's text as well: none that the page puts
+        through tr() has markup in it, in either language."""
+        from src import i18n
+
+        page = DASHBOARD_PATH.read_text(encoding="utf-8")
+        keys = re.findall(r"tr\('([^']+)'", page)
+        assert len(keys) > 50
+        for lang in ("en", "ja"):
+            strings = i18n.strings(lang)
+            for key in keys:
+                assert not re.search(r"[<>&]", strings[key]), (lang, key)
+
+    def it_is_the_page_the_next_line_serves():
+        page = DASHBOARD_PATH.read_bytes()
+        assert hashlib.sha256(page).hexdigest() == DASHBOARD_SHA256
+
+
+def describe_the_page_headers():
+    """The page is served with a policy that runs its one inline script by hash and nothing else
+    inline, loads nothing from elsewhere, and talks only to its own origin; every answer with
+    nosniff and no-referrer."""
+
+    def _hash(page: str, open_tag: str, close_tag: str) -> str:
+        text = page[page.index(open_tag) + len(open_tag) : page.index(close_tag)]
+        return base64.b64encode(hashlib.sha256(text.encode()).digest()).decode()
+
+    def it_sends_a_content_security_policy():
+        from src.web_ui.app import app
+
+        page = DASHBOARD_PATH.read_text(encoding="utf-8")
+        assert page.count("<script") == 1 and page.count("<style") == 1
+        assert "\r" not in page
+        response = TestClient(app).get("/", headers={"host": "127.0.0.1:8080"})
+        assert response.status_code == 200
+        assert response.headers["content-security-policy"].split("; ") == [
+            "default-src 'none'",
+            f"script-src 'sha256-{_hash(page, '<script>', '</script>')}'",
+            "style-src 'unsafe-inline'",
+            f"style-src-elem 'sha256-{_hash(page, '<style>', '</style>')}'",
+            "connect-src 'self' ws://127.0.0.1:8080 wss://127.0.0.1:8080",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+        ]
+
+    def it_writes_no_host_a_browser_could_not_send():
+        from src.web_ui.app import dashboard_policy
+
+        page = DASHBOARD_PATH.read_text(encoding="utf-8")
+        for host in ("x; script-src *", "a b", "", 'x"y', None):
+            policy = dashboard_policy(page, host)
+            assert "connect-src 'self'; " in policy, host
+            assert policy.count(";") == 8, host
+
+    def it_sends_nosniff_and_no_referrer_on_every_answer():
+        from src.web_ui.app import app
+
+        client = TestClient(app)
+        for path in ("/", "/api/i18n", "/nothing"):
+            r = client.get(path)
+            assert r.headers["x-content-type-options"] == "nosniff", path
+            assert r.headers["referrer-policy"] == "no-referrer", path
+            assert ("content-security-policy" in r.headers) == (path == "/"), path
+
+
+def describe_a_hostile_dns_name():
+    """A name with markup in it, asked by a client in dev through the DNS server's own path, is
+    stored with its markup (the name keeps printable ASCII), and comes back from every list the
+    page shows as the same JSON string. The page puts each of these fields through escapeLog (the
+    walk above), whose HTML step turns it into text with no tag in it."""
+
+    @pytest.mark.asyncio
+    async def it_comes_back_as_text(tmp_path):
+        import json
+
+        from dnslib import DNSRecord
+
+        from src.dns_server import DNSMapping, DNSServer
+        from src.web_ui.app import app
+        from src.web_ui.log_stream import LogStreamer
+
+        def query(labels: list[bytes]) -> bytes:
+            packet = bytearray(b"\x01\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            for label in labels:
+                packet += bytes([len(label)]) + label
+            return bytes(packet + b"\x00\x00\x01\x00\x01")
+
+        db_path = tmp_path / "gw.db"
+        config = tmp_path / "config.yml"
+        config.write_text("allow_domains: [example.com]\nignore_domains: [.ignored.test]\n")
+        server = DNSServer.__new__(DNSServer)
+        server.allowed_domains = ["example.com"]
+        server.blocked_domains = []
+        server.ignored_domains = [".ignored.test"]
+        server.mapping = DNSMapping(db_path=str(db_path))
+        server.gateway_hostname = None
+        server.gateway_ip = None
+        await server.mapping.init_db()
+        for labels in (
+            [b"<img/src=x/onerror=alert(1)>", b"test"],
+            [b"x'\"><b>\x1b", b"test"],
+            [b"<svg/onload=alert(1)>", b"ignored", b"test"],
+        ):
+            DNSRecord.parse(await server.handle_query(query(labels), ("10.100.0.5", 53)))
+        await server.mapping.db.close()
+        blocked = "<img/src=x/onerror=alert(1)>.test"
+        # the escape byte is written as \027 by the server; the quotes and markup are kept
+        quotes = "x'\"><b>\\027.test"
+        ignored = "<svg/onload=alert(1)>.ignored.test"
+
+        def names(entries, field="domain"):
+            return sorted(e[field] for e in entries)
+
+        with (
+            patch("src.web_ui.app.DB_PATH", str(db_path)),
+            patch("src.web_ui.app.CONFIG_PATH", str(config)),
+        ):
+            client = TestClient(app)
+
+            def get(url):
+                r = client.get(url)
+                assert r.status_code == 200, url
+                assert r.headers["content-type"].startswith("application/json")
+                return r.json()
+
+            assert names(get("/api/domains/blocked-actual")) == [blocked, quotes]
+            assert names(get("/api/domains/unique")) == [blocked, quotes]
+            assert names(get("/api/domains/ignored")) == [ignored]
+            # the log and the live log leave ignored names out
+            assert names(get("/api/logs")) == [blocked, quotes]
+        snap = await LogStreamer(str(db_path), None, lambda: False).snapshot()
+        assert names(json.loads(json.dumps(snap))["entries"]) == [blocked, quotes]
+
+        # escapeLog as the browser runs it: escapeHtml (a text node's HTML: &, <, >, U+00A0),
+        # then the controls written out
+        def escape_log(s: str) -> str:
+            s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            s = s.replace("\u00a0", "&nbsp;")
+            return re.sub(r"[\x00-\x1f\x7f-\x9f]", lambda m: f"\\u{{{ord(m[0]):x}}}", s)
+
+        for name in (blocked, quotes, ignored):
+            assert not re.search("[<>]", escape_log(name)), name
+        page = DASHBOARD_PATH.read_text(encoding="utf-8")
+        f = page[page.index("function escapeHtml(str)") :][:200]
+        assert "div.textContent = str;\n            return div.innerHTML;" in f
