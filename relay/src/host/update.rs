@@ -2064,6 +2064,39 @@ mod tests {
         assert_eq!(p.role("0.3.0"), Role::Writes);
     }
 
+    /// The first beta: `beta` sorts above every `alpha`, below `rc` and the release, and a project on
+    /// alpha.11 is offered it, as a 0.2.87 sgw is told to move to it by name.
+    #[test]
+    fn a_beta_is_newer_than_the_alphas_and_is_followed() {
+        let tags = strings(&["0.2.87", "0.3.0-alpha.10", "0.3.0-alpha.11", "0.3.0-beta.1"]);
+        assert!(ver_lt("0.3.0-alpha.11", "0.3.0-beta.1"));
+        assert!(ver_lt("0.3.0-beta.1", "0.3.0-beta.2"));
+        assert!(ver_lt("0.3.0-beta.2", "0.3.0-beta.10"));
+        assert!(ver_lt("0.3.0-beta.1", "0.3.0-rc.1"));
+        assert!(ver_lt("0.3.0-rc.1", "0.3.0"));
+        assert!(is_prerelease("0.3.0-beta.1"));
+        assert_eq!(line_of("0.3.0-beta.1"), Some((0, 3)));
+        // plain `sgw update` on alpha.11 (this sgw is alpha.11 too)
+        let p = plan("0.3.0-alpha.11", None, Ok(&tags), "0.3.0-alpha.11").unwrap();
+        assert_eq!(p.role("0.3.0-alpha.11"), Role::First("0.3.0-beta.1".into()));
+        // `sgw update --to 0.3.0-beta.1` from a 0.2.87 project and sgw
+        let to = To::parse("0.3.0-beta.1").unwrap();
+        assert_eq!(to, To::Version("0.3.0-beta.1".into()));
+        let p = plan("0.2.87", Some(&to), Ok(&tags), "0.2.87").unwrap();
+        assert_eq!(p.role("0.2.87"), Role::First("0.3.0-beta.1".into()));
+        // a release project is still not offered the beta; the line names the newest prerelease
+        let p = plan("0.2.87", None, Ok(&tags), "0.2.87").unwrap();
+        assert_eq!(p.role("0.2.87"), Role::Writes);
+        let err = plan("0.2.87", Some(&To::Line((0, 3))), Ok(&tags), "0.2.87").unwrap_err();
+        assert!(err.contains("sgw update --to 0.3.0-beta.1"), "{err}");
+        // the Debian suffix after a beta label
+        assert_eq!(
+            split_debian("0.3.0-beta.1-trixie"),
+            ("0.3.0-beta.1", Some("trixie"))
+        );
+        assert_eq!(split_debian("0.3.0-beta.1"), ("0.3.0-beta.1", None));
+    }
+
     #[test]
     fn to_is_a_line_or_a_version_in_full() {
         assert_eq!(

@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.11 -->
+<!-- reviewed-up-to: 0.3.0-beta.1 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -93,16 +93,16 @@
      それで実行し直す。0.3 にプレリリースしか無いうちは全桁で名指しする（`--to 0.3` だけだと最新の
      プレリリースを示して止まる）:
      ```sh
-     sgw update --to 0.3.0-alpha.11
+     sgw update --to 0.3.0-beta.1
      ```
      以後プロジェクトはプレリリースに載り、ただの `sgw update` が 0.3 系の新しいプレリリースを勧める。
    - **それより古い 0.2 の `sgw`** は `--to` を知らないので、先に 0.3 の `sgw` を版を指定して入れ、手順 2 へ:
      ```sh
-     sgw self-update --version 0.3.0-alpha.11
+     sgw self-update --version 0.3.0-beta.1
      sgw --version
      ```
      `sgw self-update` は実行中の `sgw` を置き換える（0.2.56 以降）。`install.sh` でも同じものが
-     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-alpha.11`
+     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-beta.1`
 2. **`sgw update --to 0.3`**（または全桁の版）: 何が動くか（gateway と base のピン、雛形のファイル、またぐ
    UPGRADING の節）。まだ何も書かない。`--to` が無いと、0.2 のプロジェクトで 0.3 の `sgw` は何も書かずにそう言う。
 3. **`sgw update --apply --to 0.3`**（または全桁の版）: 動いている `sgw` がその版でなければ先に入れ、ピンと
@@ -1085,7 +1085,7 @@ relay:
 の入れ替えも）プロジェクトの pin が載っている系列に留まります。0.2 のプロジェクトは 0.2.x の最新に
 上がり、0.3 には移りません。新しい系列が出ていれば、移るコマンド（`sgw update --to 0.3`）と先に
 読む UPGRADING を 1 行で知らせます。系列を下げるには版を全桁で名指しします（`sgw update --to 0.2.87`）。
-プレリリースは全桁で名指ししたときだけ入ります: `sgw update --apply --to 0.3.0-alpha.11` がその `sgw`
+プレリリースは全桁で名指ししたときだけ入ります: `sgw update --apply --to 0.3.0-beta.1` がその `sgw`
 を入れ、プロジェクトもその版に移します。0.3 にプレリリースしか無いときの `--to 0.3` は、最新のプレリリースを
 示して止まります。`--version` の無い `sgw self-update` も自分の系列に留まります。
 
