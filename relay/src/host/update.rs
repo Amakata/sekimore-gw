@@ -58,21 +58,8 @@ pub fn upgrading(lang: &str) -> &'static str {
 
 // ---- versions -------------------------------------------------------------------------------
 
-fn ver_key(v: &str) -> Option<(u64, u64, u64)> {
-    let mut it = v.split('.').map(|p| p.parse::<u64>().ok());
-    match (it.next(), it.next(), it.next(), it.next()) {
-        (Some(Some(a)), Some(Some(b)), Some(Some(c)), None) => Some((a, b, c)),
-        _ => None,
-    }
-}
-
-/// `a` is an older version than `b`.
-pub fn ver_lt(a: &str, b: &str) -> bool {
-    match (ver_key(a), ver_key(b)) {
-        (Some(x), Some(y)) => x < y,
-        _ => false,
-    }
-}
+use crate::version::ver_key;
+pub use crate::version::{is_prerelease, ver_lt};
 
 /// `image: <GW_IMAGE>:X.Y.Z` in the compose file (quotes and a trailing comment allowed).
 pub fn pinned_gateway(compose: &str) -> Option<String> {
@@ -118,7 +105,8 @@ pub fn retag(text: &str, image: &str, from: &str, to: &str) -> String {
         let after = &rest[i + needle.len()..];
         let ends = match after.chars().next() {
             None => true,
-            Some(c) => !(c.is_ascii_digit() || c == '.'),
+            // `-` and letters too: moving 0.3.0 must leave an `0.3.0-alpha.1` alone (#325)
+            Some(c) => !(c.is_ascii_alphanumeric() || c == '.' || c == '-'),
         };
         out.push_str(&rest[..i]);
         if ends {
@@ -134,7 +122,9 @@ pub fn retag(text: &str, image: &str, from: &str, to: &str) -> String {
 
 /// The UPGRADING sections a move between two pairs of versions crosses. Headings are
 /// `## X.Y.Z title` (a gateway version) or `## base X.Y.Z title`; ones inside code fences are
-/// text. `body` prints them whole, otherwise only the heading.
+/// text. #631: a heading that names two lines and no version (`## From 0.2 to 0.3`, `## 0.2 から
+/// 0.3 へ`) is the section of the move into the second line, and is crossed when the gateway moves
+/// from below that line into it or past it. `body` prints them whole, otherwise only the heading.
 pub fn sections(
     upgrading: &str,
     cur_gw: &str,
@@ -159,7 +149,15 @@ pub fn sections(
             } else {
                 (first, cur_gw, new_gw)
             };
-            if ver_key(v).is_some() && !lo.is_empty() && ver_lt(lo, v) && !ver_lt(hi, v) {
+            let crossed = if ver_key(v).is_some() {
+                !lo.is_empty() && ver_lt(lo, v) && !ver_lt(hi, v)
+            } else {
+                match (into_line(&line[3..]), line_of(cur_gw), line_of(new_gw)) {
+                    (Some(into), Some(from), Some(to)) => from < into && into <= to,
+                    _ => false,
+                }
+            };
+            if crossed {
                 on = true;
                 if !body {
                     out.push_str(&line[3..]);
@@ -174,6 +172,27 @@ pub fn sections(
         }
     }
     out
+}
+
+/// #631: the line a heading's move goes into, when the heading names exactly two lines (`X.Y`),
+/// the lower first, and no version.
+fn into_line(heading: &str) -> Option<Line> {
+    let lines: Vec<Line> = heading
+        .split_whitespace()
+        .filter_map(|w| {
+            let (a, b) = w.split_once('.')?;
+            let num = |p: &str| -> Option<u64> {
+                (!p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+                    .then(|| p.parse().ok())
+                    .flatten()
+            };
+            Some((num(a)?, num(b)?))
+        })
+        .collect();
+    match lines.as_slice() {
+        [from, into] if from < into => Some(*into),
+        _ => None,
+    }
 }
 
 // ---- #619: the line a project is on ---------------------------------------------------------
@@ -292,6 +311,24 @@ impl Plan {
     }
 }
 
+/// #630: `sgw update` never moves a project down a line, not even to a version named in full.
+/// The older line's sgw cannot be trusted to read the newer line's pins (0.2.87 refuses a
+/// prerelease tag, after it has been installed), and what it would write is its own template over
+/// a project whose `config.yml` and other own files it does not touch. Going back is the commit
+/// from before the move; the refusal comes before anything is installed, and says those steps.
+fn down_a_line(to: &str, project: &str, target: Line, example: &str) -> String {
+    tf(
+        "sgw.update.to_down_line",
+        &[
+            ("to", to),
+            ("line", &line_str(line_of(project).unwrap_or_default())),
+            ("to_line", &line_str(target)),
+            ("example", example),
+            ("upgrading", &upgrading_url(project, crate::i18n::lang())),
+        ],
+    )
+}
+
 /// The plan for a project at `project` (the newer of sgw.toml's version and the gateway pin),
 /// with `releases` the gateway's tags on GHCR, or why they could not be read. Without `--to` the
 /// project stays on its line: the newest release of it, or this sgw when that is newer still
@@ -340,14 +377,7 @@ pub fn plan(
                         newest_in_line(tags, *l, false).or_else(|| newest_in_line(tags, *l, true))
                     })
                     .unwrap_or_else(|| format!("{}.Z", line_str(*l)));
-                return Err(tf(
-                    "sgw.update.to_down",
-                    &[
-                        ("to", &line_str(*l)),
-                        ("line", &line_str(cur)),
-                        ("example", &example),
-                    ],
-                ));
+                return Err(down_a_line(&line_str(*l), project, *l, &example));
             }
             let tags = releases.map_err(no_list)?;
             // the project's own line keeps its prereleases; another line's are only named
@@ -370,6 +400,9 @@ pub fn plan(
         }
         Some(To::Version(v)) => {
             let line = line_of(v).expect("To::Version holds a version");
+            if line < cur {
+                return Err(down_a_line(v, project, line, v));
+            }
             let mut newer = None;
             if v != sgw {
                 let tags = releases.map_err(no_list)?;
@@ -735,7 +768,7 @@ pub type LangTag<'a> = ((u64, u64, u64), Option<u64>, &'a str);
 /// `8.3.26-1-bookworm` → (`8.3.26`, Some(1), `bookworm`); `8.3.26-bookworm` → (…, None, …).
 pub fn lang_tag(tag: &str) -> Option<LangTag<'_>> {
     let mut parts = tag.split('-');
-    let version = ver_key(parts.next()?)?;
+    let version = ver_key(parts.next()?)?.core;
     let rest: Vec<&str> = parts.collect();
     match rest.as_slice() {
         [suffix] if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_lowercase()) => {
@@ -777,6 +810,32 @@ pub fn newer_lang_tag(
 pub fn lang_of(image: &str) -> &str {
     image.strip_prefix(LANG_IMAGE).unwrap_or(image)
 }
+
+/// #480: the version table, each column as wide as its widest cell. A fixed width of 10 lost its
+/// columns to a prerelease (`0.3.0-alpha.2`). Widths are display columns: the Japanese headers
+/// (`いま`, `最新`) take two each per character. The last column is not padded.
+fn columns(rows: &[[String; 4]]) -> String {
+    use crate::cli::operator::{display_width, pad_label};
+    let mut widths = [0usize; 3];
+    for row in rows {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(display_width(cell));
+        }
+    }
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::new();
+        for (w, cell) in widths.iter().zip(row) {
+            line.push_str(&pad_label(cell, *w));
+            line.push(' ');
+        }
+        line.push_str(&row[3]);
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 // ---- the run ---------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -797,9 +856,40 @@ pub struct Options {
     pub offline: bool,
     /// `--to`: the line or version to move to, in place of the project's own line (#619)
     pub to: Option<(String, To)>,
+    /// `--notes --since X.Y.Z`: the sections from that version on, in place of the pins (#631):
+    /// after `--apply` the pins are the new version, and nothing is "between" any more
+    pub since: Option<String>,
 }
 
+/// The variable `selfupdate::reexec` hands the second run: the version of the sgw it replaced.
+pub const UPDATED_FROM: &str = "SGW_UPDATED_FROM";
+
 pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<i32> {
+    let result = run_update(docker, project, opts);
+    // #630: this sgw was installed by the command a moment ago, and the command stopped: the
+    // operator is left with another sgw and an unchanged project, so say how to put it back
+    if super::selfupdate::already_updated() && !matches!(result, Ok(0)) {
+        if let Err(e) = &result {
+            use crate::cli::color::{paint_err, Tone};
+            eprintln!("{} {e:#}", paint_err(Tone::Bad, "sgw:"));
+        }
+        let line = match std::env::var(UPDATED_FROM)
+            .ok()
+            .filter(|v| ver_key(v).is_some())
+        {
+            Some(from) => tf(
+                "sgw.update.rerun_failed",
+                &[("sgw", VERSION), ("from", &from)],
+            ),
+            None => tf("sgw.update.rerun_failed_unknown", &[("sgw", VERSION)]),
+        };
+        eprintln!("{line}");
+        return Ok(1);
+    }
+    result
+}
+
+fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<i32> {
     let root = &project.root;
     let compose_path = project.compose_dir.join("docker-compose.yml");
     let dockerfile_path = project.compose_dir.join("Dockerfile");
@@ -972,8 +1062,44 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
         }
     }
 
+    // #631: a move another sgw writes: its template's files and its UPGRADING sections come with
+    // that sgw, and this one cannot show them. Said, with where to read them, rather than an empty
+    // list that reads as "nothing to do"
+    let elsewhere = match &plan.want {
+        Some(v) if !writes && *v != cur_gw && opts.since.is_none() => Some(v.clone()),
+        _ => None,
+    };
+    let elsewhere_note = |v: &str| -> String {
+        let mut s = tf(
+            "sgw.update.elsewhere",
+            &[
+                ("sgw", VERSION),
+                ("version", v),
+                ("upgrading", &upgrading_url(v, l)),
+            ],
+        );
+        if let (Some(from), Some(into)) = (line_of(&cur_gw), line_of(v)) {
+            if from < into {
+                s.push('\n');
+                s.push_str(&tf(
+                    "sgw.update.elsewhere_line",
+                    &[("from", &line_str(from)), ("to", &line_str(into))],
+                ));
+            }
+        }
+        s
+    };
+
     if opts.mode == Mode::Notes {
-        let out = sections(upgrading(l), &cur_gw, &new_gw, &cur_base, &new_base, true);
+        if let Some(v) = &elsewhere {
+            println!("{}", elsewhere_note(v));
+            return Ok(0);
+        }
+        let (lo_gw, lo_base) = match &opts.since {
+            Some(since) => (since.as_str(), since.as_str()),
+            None => (cur_gw.as_str(), cur_base.as_str()),
+        };
+        let out = sections(upgrading(l), lo_gw, &new_gw, lo_base, &new_base, true);
         if out.trim().is_empty() {
             println!("{}", t("sgw.update.notes_none"));
         } else {
@@ -983,25 +1109,31 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
     }
 
     // ---- the report ----
+    // #634: a move to an older version (named with --to) is not an "update"
     let state = |cur: &str, new: &str| {
         if cur == new {
             t("sgw.update.up_to_date")
+        } else if ver_lt(new, cur) {
+            t("sgw.update.older")
         } else {
             t("sgw.update.update")
         }
     };
-    println!(
-        "{:<12} {:<10} {:<10}",
-        "",
+    let mut table: Vec<[String; 4]> = vec![[
+        String::new(),
         t("sgw.update.col_pinned"),
-        t("sgw.update.col_newest")
-    );
+        t("sgw.update.col_newest"),
+        String::new(),
+    ]];
     // #390: a release newer than this sgw is what the project moves to, through `--apply`; showing
     // this sgw's own version as the newest read as "nothing to do"
     // #619: or the version --to names, below the pin; or, for an sgw on another line than the
     // project, that line's newest, which this sgw does not write
     let row = |cur: &str, new: &str| -> (String, String) {
         match &role {
+            Role::First(v) if v != cur && ver_lt(v, cur) => {
+                (v.clone(), t("sgw.update.older_sgw_first"))
+            }
             Role::First(v) if v != cur => (v.clone(), t("sgw.update.update_sgw_first")),
             Role::Other(v) => (
                 v.clone().unwrap_or_else(|| "?".to_string()),
@@ -1015,18 +1147,18 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
         ("base", &cur_base, &new_base),
     ] {
         let (newest, st) = row(cur, new);
-        println!("{:<12} {:<10} {:<10} {}", what, cur, newest, st);
+        table.push([what.to_string(), cur.to_string(), newest, st]);
     }
     for (pin, to) in &lang_rows {
         let to = to.as_deref().unwrap_or(&pin.tag);
-        println!(
-            "{:<12} {:<10} {:<10} {}",
-            lang_of(&pin.image),
-            pin.tag,
-            to,
-            state(&pin.tag, to)
-        );
+        table.push([
+            lang_of(&pin.image).to_string(),
+            pin.tag.clone(),
+            to.to_string(),
+            state(&pin.tag, to),
+        ]);
     }
+    print!("{}", columns(&table));
     match &role {
         Role::Writes => {}
         Role::First(v) => {
@@ -1100,6 +1232,9 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
             return Ok(1);
         }
         if first.is_some() {
+            if let Some(v) = &elsewhere {
+                println!("{}", elsewhere_note(v));
+            }
             println!(
                 "{}",
                 tf("sgw.update.next_apply_sgw", &[("cmd", &apply_cmd)])
@@ -1128,6 +1263,13 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
         let word = match st {
             FileState::Same => t("sgw.update.f_same"),
             FileState::Changes => t("sgw.update.f_changes"),
+            // #634: the template moved only its pins since sgw wrote this file, and --apply
+            // rewrites those in place: "this version does not change it" read as a contradiction
+            FileState::Yours
+                if rec.is_some() && rec != Some(new.as_str()) && rec == old_like.as_deref() =>
+            {
+                t("sgw.update.f_pins_only")
+            }
             FileState::Yours => t("sgw.update.f_yours"),
             FileState::Conflict => {
                 if opts.force {
@@ -1410,7 +1552,9 @@ pub fn run(docker: &Docker, project: &Project, opts: Options) -> anyhow::Result<
         remain.push(tf("sgw.update.r_rebuild", &[("version", &new_base)]));
     }
     if !notes.trim().is_empty() {
-        remain.push(t("sgw.update.r_notes"));
+        // #631: after this run the pins are the new version, so a plain --notes has nothing
+        // between; --since names where the move started
+        remain.push(tf("sgw.update.r_notes", &[("since", &cur_gw)]));
     }
     if !up_to_date {
         remain.push(t("sgw.update.r_commit"));
@@ -1490,6 +1634,45 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// #480: a prerelease is wider than the old fixed column, and the Japanese headers are double
+    /// width; every column still starts where its header does.
+    #[test]
+    fn the_version_table_is_as_wide_as_what_it_holds() {
+        let row = |a: &str, b: &str, c: &str, d: &str| -> [String; 4] {
+            [a.into(), b.into(), c.into(), d.into()]
+        };
+        let out = columns(&[
+            row("", "いま", "最新", ""),
+            row("gateway", "0.3.0-alpha.2", "0.3.0-alpha.2", "最新"),
+            row("base", "0.2.9", "0.3.0-alpha.2", "更新あり"),
+        ]);
+        assert_eq!(
+            out,
+            "        いま          最新\n\
+             gateway 0.3.0-alpha.2 0.3.0-alpha.2 最新\n\
+             base    0.2.9         0.3.0-alpha.2 更新あり\n"
+        );
+        use crate::cli::operator::display_width;
+        let lines: Vec<&str> = out.lines().collect();
+        let col = |line: &str, needle: &str| display_width(&line[..line.find(needle).unwrap()]);
+        assert_eq!(col(lines[0], "最新"), col(lines[2], "0.3.0-alpha.2"));
+    }
+
+    /// #630: a project moved to a 0.3 prerelease is read by this sgw, which has to say how to go
+    /// back from there; and moving a pin leaves a longer tag that starts the same alone.
+    #[test]
+    fn a_prerelease_pin_is_read() {
+        let compose = format!("services:\n  sekimore-gw:\n    image: {GW_IMAGE}:0.3.0-beta.1\n");
+        assert_eq!(pinned_gateway(&compose).as_deref(), Some("0.3.0-beta.1"));
+        let df = format!("FROM {BASE_IMAGE}:0.3.0-beta.1\n");
+        assert_eq!(pinned_base(&df).as_deref(), Some("0.3.0-beta.1"));
+        assert!(ver_lt("0.2.87", "0.3.0-beta.1") && ver_lt("0.3.0-beta.1", "0.3.0"));
+        assert_eq!(
+            retag("x:0.3.0-beta.1 x:0.3.0", "x", "0.3.0", "0.3.1"),
+            "x:0.3.0-beta.1 x:0.3.1"
+        );
     }
 
     /// #378: the language images a Dockerfile copies from, with literal tags only.
@@ -1659,7 +1842,7 @@ mod tests {
         assert_eq!((p.role("0.2.87"), p.newer_line), (Role::Writes, None));
         let err = plan("0.2.87", Some(&To::Line((0, 3))), Ok(&tags), "0.2.87").unwrap_err();
         assert!(
-            err.contains("no release yet") && err.contains("sgw update --to 0.3.0-alpha.11"),
+            err.contains("no release yet") && err.contains("name it in full: --to 0.3.0-alpha.11"),
             "{err}"
         );
         let to = To::parse("0.3.0-alpha.11").unwrap();
@@ -1751,7 +1934,7 @@ mod tests {
     }
 
     #[test]
-    fn to_moves_up_a_line_and_down_only_with_the_version_in_full() {
+    fn to_moves_up_a_line_and_never_down_one() {
         let tags = published();
         let p = plan("0.2.87", Some(&To::Line((0, 3))), Ok(&tags), "0.2.87").unwrap();
         assert_eq!(p.role("0.2.87"), Role::First("0.3.1".into()));
@@ -1768,17 +1951,48 @@ mod tests {
         // the same line as the project: as without --to
         let p = plan("0.2.80", Some(&To::Line((0, 2))), Ok(&tags), "0.2.87").unwrap();
         assert_eq!(p.role("0.2.87"), Role::Writes);
-        // down a line: refused with the line, taken with the version
-        let err = plan("0.3.1", Some(&To::Line((0, 2))), Ok(&tags), "0.3.1").unwrap_err();
-        assert!(err.contains("--to 0.2.87"), "{err}");
+        // #630: down a line, refused before anything is installed, with the line or the version,
+        // from a release or a prerelease, by the newer sgw or the older one: the way back instead
+        for (project, to, sgw, example) in [
+            ("0.3.1", To::Line((0, 2)), "0.3.1", "0.2.87"),
+            ("0.3.1", To::Version("0.2.87".into()), "0.3.1", "0.2.87"),
+            (
+                "0.3.0-beta.1",
+                To::Version("0.2.86".into()),
+                "0.3.0-beta.1",
+                "0.2.86",
+            ),
+            (
+                "0.3.0-beta.1",
+                To::Version("0.2.87".into()),
+                "0.2.87",
+                "0.2.87",
+            ),
+        ] {
+            let err = plan(project, Some(&to), Ok(&tags), sgw).unwrap_err();
+            assert!(
+                err.contains("does not move a project down a line")
+                    && err.contains(&format!("sgw self-update --version {example}"))
+                    && err.contains("git switch")
+                    && err.contains(&format!("blob/v{project}/UPGRADING")),
+                "{err}"
+            );
+        }
+        // with the releases unread, too
+        assert!(
+            plan("0.3.1", Some(&To::Line((0, 2))), Err("HTTP 503"), "0.3.1")
+                .unwrap_err()
+                .contains("sgw self-update --version 0.2.Z")
+        );
+        // down within the line, named, is still a move
         let p = plan(
             "0.3.1",
-            Some(&To::Version("0.2.87".into())),
+            Some(&To::Version("0.3.0".into())),
             Ok(&tags),
             "0.3.1",
         )
         .unwrap();
-        assert_eq!(p.role("0.3.1"), Role::First("0.2.87".into()));
+        assert_eq!(p.role("0.3.1"), Role::First("0.3.0".into()));
         // a version named in full is written by that sgw, below the pins too
         let p = plan(
             "0.2.87",
@@ -1815,6 +2029,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.role("0.2.87"), Role::Writes);
+    }
+
+    /// #631: the section of the move into a line, in either language, is crossed when the gateway
+    /// moves into that line, and not within a line or back down.
+    #[test]
+    fn the_section_of_a_move_into_a_line_is_crossed_on_that_move() {
+        let en = "## From 0.2 to 0.3\nsteps\n### What does not carry over from 0.2\ntable\n## 0.2.87 last\n## 0.3.0-alpha.1 first\n";
+        let ja = "## 0.2 から 0.3 へ\n手順\n## 0.3.0-alpha.1 first\n";
+        assert_eq!(
+            sections(
+                en,
+                "0.2.86",
+                "0.3.0-beta.1",
+                "0.2.86",
+                "0.3.0-beta.1",
+                false
+            ),
+            "From 0.2 to 0.3\n0.2.87 last\n0.3.0-alpha.1 first\n"
+        );
+        let body = sections(en, "0.2.87", "0.3.1", "0.2.87", "0.3.1", true);
+        assert!(body.starts_with("## From 0.2 to 0.3\nsteps\n### What does not carry over"));
+        assert_eq!(
+            sections(ja, "0.2.87", "0.3.0", "0.2.87", "0.3.0", false),
+            "0.2 から 0.3 へ\n0.3.0-alpha.1 first\n"
+        );
+        for (from, to) in [
+            ("0.3.0-alpha.1", "0.3.0-beta.1"),
+            ("0.2.80", "0.2.87"),
+            ("0.3.0", "0.2.87"),
+        ] {
+            assert!(
+                !sections(en, from, to, from, to, false).contains("From"),
+                "{from} → {to}"
+            );
+        }
+        // a heading that only mentions lines in another shape is not one
+        assert_eq!(into_line("Going back to 0.2"), None);
+        assert_eq!(into_line("From 0.3 to 0.2"), None);
+        assert_eq!(into_line("From 0.2 to 0.3"), Some((0, 3)));
     }
 
     #[test]
