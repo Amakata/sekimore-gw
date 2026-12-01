@@ -733,6 +733,7 @@ fn update_reports_and_applies_against_the_embedded_template() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
+        // #480: the columns are as wide as what they hold
         stdout.contains(&format!("gateway 0.2.40 {version}")),
         "{stdout}"
     );

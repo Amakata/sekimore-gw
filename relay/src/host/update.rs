@@ -810,6 +810,7 @@ pub fn newer_lang_tag(
 pub fn lang_of(image: &str) -> &str {
     image.strip_prefix(LANG_IMAGE).unwrap_or(image)
 }
+
 /// #480: the version table, each column as wide as its widest cell. A fixed width of 10 lost its
 /// columns to a prerelease (`0.3.0-alpha.2`). Widths are display columns: the Japanese headers
 /// (`いま`, `最新`) take two each per character. The last column is not padded.
@@ -2030,8 +2031,6 @@ mod tests {
         assert_eq!(p.role("0.2.87"), Role::Writes);
     }
 
-    /// #631: the section of the move into a line, in either language, is crossed when the gateway
-    /// moves into that line, and not within a line or back down.
     /// #631: the section of the move into a line, in either language, is crossed when the gateway
     /// moves into that line, and not within a line or back down.
     #[test]

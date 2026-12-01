@@ -508,12 +508,6 @@
   "sgw.update.other_line_unknown": "This sgw is {sgw}; the project is on {line}, and its releases could not be read, so nothing is written. Run an sgw of {line}: {releases}",
   "sgw.update.newer_line": "A newer line is out: {line} (newest {version}). This project stays on {current} until you move it: read {upgrading}, then sgw update --to {line}",
   "sgw.update.to_down_line": "--to {to}: the project is on {line}, and sgw update does not move a project down a line. Going back to {to_line} is the commit from before the move, as UPGRADING says (\"Going back to {to_line}\", {upgrading}):\n  sgw self-update --version {example}\n  git switch <your {to_line} branch>\n  sgw recreate\n  sgw unlock",
-  "sgw.update.to_no_list": "--to needs the list of releases on GHCR, which could not be read ({error})",
-  "sgw.update.to_none": "--to {to}: no release of {to} is published",
-  "sgw.update.to_unpublished": "--to {to}: {to} is not a published release",
-  "sgw.update.to_bad": "--to {to}: not a line (X.Y) or a version (X.Y.Z)",
-  "sgw.update.first_failed": "sgw {version} could not be installed ({error}); this sgw ({sgw}) does not write {version}'s files. By hand: {install}",
-  "sgw.update.to_pre_only": "--to {to}: {to} has no release yet; its newest prerelease is {version}. To move to it, name it in full: --to {version}",
   "sgw.update.rerun_failed": "sgw {sgw} was installed for this command, in place of sgw {from}, and the command did not finish. To put sgw {from} back: sgw self-update --version {from}",
   "sgw.update.rerun_failed_unknown": "sgw {sgw} was installed for this command, in place of the sgw you ran, and the command did not finish. To put that one back: sgw self-update --version <its version>",
   "sgw.update.elsewhere": "sgw {sgw} cannot show what {version} does to the template's files, nor its UPGRADING sections: they come with sgw {version}, which --apply installs and which lists them as it writes. Read them first: {upgrading}",
@@ -522,5 +516,11 @@
   "sgw.update.older_sgw_first": "← older (sgw update --apply moves sgw first)",
   "sgw.update.f_pins_only": "yours (this version changes only its pins, which --apply rewrites)",
   "sgw.cmd.update.since": "with --notes: the sections from this version on, in place of the pinned one (after --apply, the version it moved from)",
-  "sgw.update.since_bad": "--since {since}: not a version (X.Y.Z)"
+  "sgw.update.since_bad": "--since {since}: not a version (X.Y.Z)",
+  "sgw.update.to_no_list": "--to needs the list of releases on GHCR, which could not be read ({error})",
+  "sgw.update.to_none": "--to {to}: no release of {to} is published",
+  "sgw.update.to_unpublished": "--to {to}: {to} is not a published release",
+  "sgw.update.to_bad": "--to {to}: not a line (X.Y) or a version (X.Y.Z)",
+  "sgw.update.first_failed": "sgw {version} could not be installed ({error}); this sgw ({sgw}) does not write {version}'s files. By hand: {install}",
+  "sgw.update.to_pre_only": "--to {to}: {to} has no release yet; its newest prerelease is {version}. To move to it, name it in full: --to {version}"
 }
