@@ -144,6 +144,32 @@ expect "a name outside the allow list in the allowed range is refused (#557)" "h
 expect "an address literal in the allowed range is refused (#557)" "http://$INSIDE/" 403
 expect "an allowed name resolving into a denied range is refused (#178)" "http://$ALLOWED_BUT_DENIED/" 403
 
+# ---- a request writes no log line of its own (#597) ---------------------------------------------
+# The proxy follower ends a line at a lone CR (as Python's universal newlines did). Squid ends the
+# URL at a CR and the request line at an LF, so neither reaches access.log from a request, and a
+# client cannot add a row for a request that never happened. A Squid that starts to log them
+# raw fails here.
+FORGED="1700000000.000      0 192.0.2.99 TCP_MISS/200 1 GET http://forged.squid-test.example/ - HIER_DIRECT/192.0.2.1 text/html"
+raw() { # raw REQUEST: sent to Squid as written, \r and \n as the bytes
+    docker exec "$P-client" sh -c 'printf "%b" "$1" | nc -w 3 "$2" 3128 >/dev/null 2>&1' _ "$1" "$GW_LAN" || true
+}
+raw "GET http://web/line-end-cr\r$FORGED HTTP/1.1\r\nHost: web\r\n\r\n"
+raw "GET http://web/line-end-lf\n$FORGED HTTP/1.1\r\nHost: web\r\n\r\n"
+raw "CONNECT web:443\r$FORGED HTTP/1.1\r\n\r\n"
+proxy_logs=
+for _ in $(seq 1 20); do # the follower's rows
+    proxy_logs=$(docker exec "$P-client" wget -q -T 5 -O- "http://$GW_LAN:8080/api/proxy-logs?limit=1000" 2>&1 || true)
+    grep -q "line-end-cr" <<<"$proxy_logs" && grep -q "line-end-lf" <<<"$proxy_logs" && break
+    sleep 1
+done
+access_log=$(docker exec "$P-gw" cat /var/log/squid/access.log | od -An -c)
+r=0; grep -qF '\r' <<<"$access_log" && r=1
+check "access.log holds no CR from a request" $r "$(grep -F '\r' <<<"$access_log" | head -3)"
+r=0; grep -q "line-end-cr" <<<"$proxy_logs" && grep -q "line-end-lf" <<<"$proxy_logs" || r=1
+check "the requests carrying CR and LF are rows" $r "${proxy_logs:0:300}"
+r=0; grep -qF '"src_ip":"192.0.2.99"' <<<"$proxy_logs" && r=1
+check "no row for the request written after the CR or LF" $r "$(grep -oF '"src_ip":"192.0.2.99"' <<<"$proxy_logs" | head -1)"
+
 if [ "$fails" -gt 0 ]; then
     echo "--- the gateway's log"
     logs | tail -40
