@@ -170,6 +170,24 @@ check "the requests carrying CR and LF are rows" $r "${proxy_logs:0:300}"
 r=0; grep -qF '"src_ip":"192.0.2.99"' <<<"$proxy_logs" && r=1
 check "no row for the request written after the CR or LF" $r "$(grep -oF '"src_ip":"192.0.2.99"' <<<"$proxy_logs" | head -1)"
 
+# ---- a URL holding U+00A0 is recorded whole (#607) ----------------------------------------------
+# Squid writes a U+00A0 from a request's path raw (NEL, U+2028, U+3000 and the rest of Unicode's
+# whitespace it percent-encodes). The follower splits a line only at the ASCII space between its
+# fields, so the row holds the whole URL; one that splits at Unicode's whitespace records
+# `http://web/nbsp-a` and drops the rest. A Squid that starts to encode it fails the first check.
+raw "GET http://web/nbsp-a\0302\0240-\0302\0240nbsp-tail HTTP/1.1\r\nHost: web\r\n\r\n"
+nbsp=$(printf 'nbsp-a\302\240-\302\240nbsp-tail')
+nbsp_json='nbsp-a\u00a0-\u00a0nbsp-tail'
+for _ in $(seq 1 20); do
+    proxy_logs=$(docker exec "$P-client" wget -q -T 5 -O- "http://$GW_LAN:8080/api/proxy-logs?limit=1000" 2>&1 || true)
+    grep -q "nbsp-a" <<<"$proxy_logs" && break
+    sleep 1
+done
+r=0; docker exec "$P-gw" cat /var/log/squid/access.log | grep -qF "http://web/$nbsp " || r=1
+check "access.log holds the U+00A0 of a request's path raw" $r "$(docker exec "$P-gw" grep -a nbsp-a /var/log/squid/access.log | od -An -c | head -3)"
+r=0; grep -qF "\"http://web/$nbsp\"" <<<"$proxy_logs" || grep -qF "\"http://web/$nbsp_json\"" <<<"$proxy_logs" || r=1
+check "the row of a URL holding U+00A0 has the whole URL" $r "$(grep -o '"domain":"[^"]*nbsp-a[^"]*"' <<<"$proxy_logs" | head -1)"
+
 if [ "$fails" -gt 0 ]; then
     echo "--- the gateway's log"
     logs | tail -40

@@ -719,11 +719,11 @@
             entry.innerHTML = `
                 <span class="log-time">${time}</span>
                 ${componentBadge}
-                <span class="log-action ${actionClass}">${emoji} ${escapeHtml(log.action || '')}</span>
-                ${log.src_ip ? `<span class="log-ip" style="color: #8b949e;">from ${escapeHtml(log.src_ip)}</span>` : ''}
-                ${log.domain ? `<span class="log-domain">${escapeHtml(log.domain)}</span>` : ''}
-                ${log.dst_ip ? `<span class="log-ip">→ ${escapeHtml(log.dst_ip)}${log.dst_port ? ':' + escapeHtml(String(log.dst_port)) : ''}</span>` : ''}
-                ${log.reason ? `<span style="color: #8b949e; margin-left: 8px;">(${escapeHtml(log.reason)})</span>` : ''}
+                <span class="log-action ${actionClass}">${emoji} ${escapeLog(log.action || '')}</span>
+                ${log.src_ip ? `<span class="log-ip" style="color: #8b949e;">from ${escapeLog(log.src_ip)}</span>` : ''}
+                ${log.domain ? `<span class="log-domain">${escapeLog(log.domain)}</span>` : ''}
+                ${log.dst_ip ? `<span class="log-ip">→ ${escapeLog(log.dst_ip)}${log.dst_port ? ':' + escapeLog(String(log.dst_port)) : ''}</span>` : ''}
+                ${log.reason ? `<span style="color: #8b949e; margin-left: 8px;">(${escapeLog(log.reason)})</span>` : ''}
             `;
             return entry;
         }
@@ -1147,6 +1147,16 @@
             const div = document.createElement('div');
             div.textContent = str;
             return div.innerHTML;
+        }
+
+        // A log field as HTML, its control and bidirectional-control characters written out
+        // (\u{1b}, \u{202e}): a client chose the text, and none of it may be invisible or reorder
+        // the line
+        function escapeLog(str) {
+            return escapeHtml(str).replace(
+                /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+                c => '\\u{' + c.charCodeAt(0).toString(16) + '}'
+            );
         }
 
         // ---- Relay tab ----

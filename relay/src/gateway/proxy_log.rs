@@ -30,9 +30,13 @@
 //! - A read that failed ended Python's follower. Here it is logged and tried again, after half a
 //!   second and then twice as long each time up to [`RETRY_MAX`], as a file that cannot be opened
 //!   is.
+//! - Python's whitespace (`\s`, `strip()`) was Unicode's, so a U+00A0 that Squid writes raw from a
+//!   request's path or host ended the URL, and the rest of it was not recorded. Here fields are
+//!   split on the ASCII space Squid's logformat puts between them and on nothing else, and only
+//!   ASCII whitespace is trimmed from a line's ends (#607).
 //!
-//! What is still not recorded: a line of only whitespace (no request), and a row SQLite refuses
-//! to store (the error is logged, as Python logged it).
+//! What is still not recorded: a line of only ASCII whitespace (no request), and a row SQLite
+//! refuses to store (the error is logged, as Python logged it).
 //!
 //! One difference comes from the move to a process of its own. Python started the follower after
 //! Squid, so the file was there; a file missing at that point ended the follower at once. This
@@ -50,7 +54,6 @@ use rusqlite::Connection;
 
 use super::logdb::{self, Access};
 use super::pytext::{self, Line, TextReader};
-use crate::settings::py::{is_space, strip};
 
 /// `ProxyMonitor`'s default `log_path`.
 pub const ACCESS_LOG: &str = "/var/log/squid/access.log";
@@ -88,22 +91,33 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The runs of non-whitespace in `line`, Python's whitespace (`\s` of a `str` pattern).
+/// The whitespace trimmed from a line's ends, and all a line may hold to be no request: ASCII's
+/// (` `, `\t`, `\n`, `\r`, VT, FF). Python stripped Unicode's, which takes U+00A0 and the like
+/// off the end of an unparsed line (#607).
+fn is_line_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{b}' | '\u{c}')
+}
+
+/// The fields of a line: what lies between the ASCII spaces of Squid's `squid` logformat
+/// (`%ts.%03tu %6tr %>a %Ss/%03>Hs %<st %rm %ru %[un %Sh/%<a %mt`; `%6tr` pads with more of them).
+/// Nothing else separates: Squid writes U+00A0 from a request's path or host raw, and Python's
+/// `\s` ended the URL there, so a client could keep the rest of its URL out of the row (#607).
 fn tokens(line: &str) -> impl Iterator<Item = &str> {
-    line.split(is_space).filter(|t| !t.is_empty())
+    line.split(' ').filter(|t| !t.is_empty())
 }
 
 /// `SQUID_LOG_PATTERN.match(line)` and the classification:
 ///
 /// `^(\d+\.\d+)\s+\d+\s+(\S+)\s+(\S+)/(\d+)\s+\d+\s+(\S+)\s+(\S+)`
 ///
-/// Every `\S+` here is bounded by whitespace on both sides, so the pattern reads whole tokens: the
-/// time, the elapsed time, the client, `result/status` (split at its last `/`, the backtracking
-/// `\S+` gives that), the size, the method and the URL. Anything after the URL is ignored. `\d` is
-/// ASCII here (difference ledger, as for the config's integers).
+/// Every `\S+` here is bounded by a separator on both sides, so the pattern reads whole tokens:
+/// the time, the elapsed time, the client, `result/status` (split at its last `/`, the
+/// backtracking `\S+` gives that), the size, the method and the URL. Anything after the URL is
+/// ignored. Here `\s` is the ASCII space alone and `\S` anything else ([`tokens`], #607), and
+/// `\d` is ASCII (difference ledger, as for the config's integers).
 pub fn parse(line: &str) -> Option<Entry> {
-    // `^` with no whitespace allowed before the time
-    if line.starts_with(is_space) {
+    // `^` with no separator allowed before the time
+    if line.starts_with(' ') {
         return None;
     }
     let mut t = tokens(line);
@@ -175,9 +189,9 @@ fn inert(s: &str) -> Cow<'_, str> {
     )
 }
 
-/// One line as `readline()` gave it, recorded as a row unless it is only whitespace.
+/// One line as `readline()` gave it, recorded as a row unless it is only ASCII whitespace.
 pub fn handle(conn: &mut Connection, line: &Line) -> Outcome {
-    let text = strip(&line.text);
+    let text = line.text.trim_matches(is_line_space);
     if text.is_empty() {
         return Outcome::Skipped;
     }
@@ -515,16 +529,35 @@ mod tests {
         assert_eq!(entry("1.5 0 c TCP_MISS/x/200 0 GET u").action, UNKNOWN);
         assert_eq!(parse("1.5 0 c TCP_MISS/200x 0 GET u"), None);
         assert_eq!(parse("1.5 0 c /200 0 GET u"), None);
-        // Python's whitespace separates, NBSP and U+001F included; nothing after the URL matters
-        let e = entry("1.5\t0\u{a0}c\u{1f}TCP_HIT/200  0 GET u trailing junk");
+        // runs of ASCII spaces separate (`%6tr` pads); nothing after the URL matters
+        let e = entry("1.5      0 c TCP_HIT/200  0 GET u trailing junk");
         assert_eq!((e.client_ip.as_str(), e.url.as_str()), ("c", "u"));
-        // the URL is required; leading whitespace is not allowed (the caller strips)
+        // the URL is required; a leading space is not allowed (the caller trims)
         assert_eq!(parse("1.5 0 c TCP_HIT/200 0 GET"), None);
         assert_eq!(parse(" 1.5 0 c TCP_HIT/200 0 GET u"), None);
         // the time needs digits on both sides of one dot
         assert_eq!(parse("1. 0 c TCP_HIT/200 0 GET u"), None);
         assert_eq!(parse("1.2.3 0 c TCP_HIT/200 0 GET u"), None);
         assert_eq!(entry("007.50 0 c TCP_HIT/200 0 GET u").timestamp, 7.5);
+    }
+
+    /// #607: only the ASCII space separates. Python's `\s` also took a tab, U+001F, U+00A0 and
+    /// the rest of Unicode's whitespace, so a URL Squid wrote with a raw U+00A0 ended there
+    #[test]
+    fn only_the_ascii_space_separates_fields() {
+        let e = entry("1.5 0 c TCP_HIT/200 0 GET http://x/a\u{a0}-\u{a0}HIER_DIRECT/1.2.3.4 - x");
+        assert_eq!(e.url, "http://x/a\u{a0}-\u{a0}HIER_DIRECT/1.2.3.4");
+        for ws in [
+            '\t', '\u{b}', '\u{c}', '\u{1c}', '\u{1f}', '\u{85}', '\u{a0}', '\u{1680}', '\u{2000}',
+            '\u{2028}', '\u{202f}', '\u{3000}',
+        ] {
+            let e = entry(&format!("1.5 0 c TCP_HIT/200 0 GET u{ws}v w"));
+            assert_eq!(e.url, format!("u{ws}v"), "{:?}", ws);
+            assert_eq!(e.method, "GET");
+            // between other fields it separates nothing: the line is not an entry
+            assert_eq!(parse(&format!("1.5{ws}0 c TCP_HIT/200 0 GET u")), None);
+            assert_eq!(parse(&format!("1.5 0 c{ws}TCP_HIT/200 0 GET u")), None);
+        }
     }
 
     fn db() -> (tempfile::TempDir, Connection) {
@@ -584,6 +617,10 @@ mod tests {
         let rec = |conn: &mut Connection, l: Line| handle(conn, &l);
         assert_eq!(rec(&mut conn, Line::text("  \t \n")), Outcome::Skipped);
         assert_eq!(rec(&mut conn, Line::text("")), Outcome::Skipped);
+        assert_eq!(
+            rec(&mut conn, Line::text("\u{b}\u{c}\r\n")),
+            Outcome::Skipped
+        );
         let before = super::super::now();
         for (line, want) in [
             (
@@ -656,6 +693,30 @@ mod tests {
         assert!(matches!(inert("http://x/"), Cow::Borrowed(_)));
     }
 
+    /// #607: only ASCII whitespace is trimmed from a line's ends or makes it blank; Python's
+    /// `strip()` also took U+00A0 and the rest of Unicode's off an unparsed line, or out of the row
+    #[test]
+    fn only_ascii_whitespace_is_trimmed() {
+        let (_d, mut conn) = db();
+        for line in [
+            " 1.5 0 c TCP_HIT/200 0 GET http://x/\u{a0} \t\n",
+            "Invalid\u{2028}\u{a0}\n",
+            "\u{a0}\u{3000}\n",
+        ] {
+            assert_ne!(
+                handle(&mut conn, &Line::text(line)),
+                Outcome::Skipped,
+                "{line:?}"
+            );
+        }
+        let got = rows(&conn);
+        assert_eq!(got[0].1, "http://x/\u{a0}");
+        assert_eq!(got[0].3, None);
+        assert_eq!(got[1].1, "Invalid\u{2028}\u{a0}");
+        assert_eq!(got[2].1, "\u{a0}\u{3000}");
+        assert_eq!(got[2].3.as_deref(), Some("unparsed"));
+    }
+
     /// What Squid 6.13 (the image's) wrote with the gateway's `squid` logformat for requests that
     /// carried raw control bytes, one line per request, in this order (#597):
     ///
@@ -667,6 +728,12 @@ mod tests {
     /// 6. a path holding NUL
     /// 7. a path holding VT; 8. a path holding 0xff
     /// 9. to 12. an origin's Content-Type holding CR, SOH, ESC and DEL
+    ///
+    /// and then (#607), from a path or host holding U+00A0 (Squid writes it raw, where it
+    /// percent-encodes NEL, U+2028, U+3000 and the other Unicode whitespace):
+    ///
+    /// 13. a path holding U+00A0; 14. a path holding a log line's tail joined by U+00A0
+    /// 15. a host holding U+00A0 (no name resolves in the container: aborted)
     const SQUID_CONTROL_BYTES: &[u8] =
         include_bytes!("../../tests/fixtures/squid_access_control_bytes.txt");
 
@@ -693,7 +760,7 @@ mod tests {
         let base = "http://127.0.0.1:8080";
         let forged = "1700000000.000%20%20%20%20%20%200%2010.9.9.9%20TCP_MISS/200%201%20GET%20\
                       http://forged.example/%20-%20HIER_DIRECT/1.2.3.4%20text/html";
-        assert_eq!(got.len(), 13, "{got:#?}");
+        assert_eq!(got.len(), 16, "{got:#?}");
         for (row, url) in got.iter().zip([
             format!("{base}/p{forged}"),
             format!("{base}/a"),
@@ -708,6 +775,9 @@ mod tests {
             format!("{base}/ct/01"),
             format!("{base}/ct/1b"),
             format!("{base}/ct/7f"),
+            format!("{base}/p\u{a0}z"),
+            format!("{base}/a\u{a0}-\u{a0}HIER_DIRECT/1.2.3.4\u{a0}text/html"),
+            "http://n\u{a0}b.test/".into(),
         ]) {
             assert_eq!(row.0, "127.0.0.1", "{row:?}");
             assert_eq!(row.1, url);

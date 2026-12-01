@@ -62,7 +62,7 @@
   {
    "name": "proxy/whitespace",
    "follower": "proxy",
-   "ledger": "Python skipped a line without a URL; Rust records it whole in url as an unparsed row (#587)",
+   "ledger": "Python skipped a line without a URL; Rust records it whole in url as an unparsed row (#587). Python's \\s also split at a tab, U+001F, U+00A0 and U+2028; Rust splits only at the ASCII space Squid's logformat writes (Squid writes U+00A0 raw in a URL), so the lines separated so are unparsed rows too (#607)",
    "text": "1.5\t0 c1\u001fTCP_HIT/200  0 GET u1 trailing junk\n   2.5 0 c2 TCP_HIT/200 0 GET u2   \n3.5 0 c3 TCP_HIT/200 0 GET\n4.5 0 c4 TCP_HIT/200 0 GET  u4\n"
   },
   {
