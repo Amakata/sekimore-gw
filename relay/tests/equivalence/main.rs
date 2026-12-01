@@ -255,43 +255,27 @@ fn read_only_repositories_list_no_writes() {
     assert!(dropped > 0);
 }
 
-/// #587 and #607 depart from the Web UI's record on the dashboard page, and only there: the page
-/// styles the action `UNKNOWN` (#587), and puts a log entry's fields through `escapeLog`, which
-/// writes out control characters after `escapeHtml` (#607). The case marked so is the record with
-/// the page's hash being that of the page served now less exactly these lines, each present once,
-/// and with `escapeHtml` for each of the six `escapeLog` calls.
+/// #587, #607 and the escaping of the page's data depart from the Web UI's record on the
+/// dashboard page, and only in its bytes: the page styles the action `UNKNOWN` (#587), writes out
+/// a log field's control characters (#607), and escapes every value from data where it enters
+/// the markup, with its controls bound in its script. The page changed too much for "the record
+/// less these pieces" to say anything, so this holds the rest of each answer to the record and
+/// the page to the one the 0.2 line serves: its tests pin the same hash
+/// (`tests/unit/test_web_ui.py`, `DASHBOARD_SHA256`). The response headers the page gained
+/// (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`) are not in the record,
+/// which holds no such header; `webui::tests` checks them.
 #[test]
-fn the_dashboard_departs_only_by_the_unknown_style_and_escape_log() {
+fn the_dashboard_departs_only_by_its_page() {
     use sha2::{Digest, Sha256};
-    const ADDED: [&str; 4] = [
-        "\n        .log-unknown {\n            background: rgba(210, 153, 34, 0.1);\n            \
-         border-left: 3px solid #d29922;\n        }\n\n        .action-unknown {\n            \
-         color: #d29922;\n        }\n",
-        "            else if (log.action === 'UNKNOWN') logClass = 'log-unknown';\n",
-        "            else if (log.action === 'UNKNOWN') { emoji = '❔'; actionClass = 'action-unknown'; }\n",
-        ESCAPE_LOG,
-    ];
-    const ESCAPE_LOG: &str = "\n        \
-         // A log field as HTML, its control and bidirectional-control characters written out\n        \
-         // (\\u{1b}, \\u{202e}): a client chose the text, and none of it may be invisible or reorder\n        \
-         // the line\n        \
-         function escapeLog(str) {\n            \
-         return escapeHtml(str).replace(\n                \
-         /[\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]/g,\n                \
-         c => '\\\\u{' + c.charCodeAt(0).toString(16) + '}'\n            \
-         );\n        \
-         }\n";
-    let page = include_str!("../../src/webui/dashboard.html");
-    let mut before = page.to_string();
-    for a in ADDED {
-        assert_eq!(before.matches(a).count(), 1, "{a}");
-        before = before.replacen(a, "", 1);
-    }
-    assert_eq!(before.matches("escapeLog(").count(), 6);
-    before = before.replace("escapeLog(", "escapeHtml(");
-    let (now, then) = (
-        hex::encode(Sha256::digest(page)),
-        hex::encode(Sha256::digest(&before)),
+    const RECORDED: &str = "2594164411186680f070e391b62d7aad0d3a4ccee5f4c3d0aef2ac21081e68a3";
+    const DASHBOARD_SHA256: &str =
+        "bd116aee7aaa1b6e1434c44caa2bbaff4ece85986f0dfaa1932de7871a8afcba";
+    let now = hex::encode(Sha256::digest(include_str!(
+        "../../src/webui/dashboard.html"
+    )));
+    assert_eq!(
+        now, DASHBOARD_SHA256,
+        "the page is not the one the 0.2 line serves"
     );
 
     let cmp = webui::WebUi::new();
@@ -306,7 +290,7 @@ fn the_dashboard_departs_only_by_the_unknown_style_and_escape_log() {
     let mut expected = record[&case.id].clone();
     let mut pages = 0;
     for r in expected["responses"].as_array_mut().unwrap() {
-        assert_eq!(r["body"]["sha256"], json!(then));
+        assert_eq!(r["body"]["sha256"], json!(RECORDED));
         r["body"]["sha256"] = json!(now);
         pages += 1;
     }
