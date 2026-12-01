@@ -1075,7 +1075,11 @@ impl Project {
     /// Whether the permission is allowed anywhere, in the project defaults or on any repo. A coarse check that
     /// keeps the response uniform for repositories outside the project.
     fn granted_anywhere(&self, resource: Resource, action: Action) -> bool {
-        if self.is_granted(resource, action) {
+        // #412: the defaults reach only repos[] entries; with targets alone they reach nothing,
+        // and a repository outside the project must still be refused as "not allowed"
+        if self.is_granted(resource, action)
+            && (self.repos.is_empty() || self.repos.iter().any(|r| r.inherit))
+        {
             return true;
         }
         self.repos

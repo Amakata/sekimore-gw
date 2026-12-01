@@ -310,25 +310,34 @@ pub struct ProjectPermissions {
 impl<'de> Deserialize<'de> for ProjectPermissions {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Raw {
-            List(Vec<String>),
-            Map(BTreeMap<String, serde_yaml_ng::Value>),
-        }
-        let map = match Raw::deserialize(d)? {
-            Raw::List(v) => {
+        // A Value, not an untagged enum: an untagged one buffers the input first, so a key
+        // written twice came back as "did not match any variant" instead of saying so
+        let map = match serde_yaml_ng::Value::deserialize(d)? {
+            v @ serde_yaml_ng::Value::Sequence(_) => {
                 return Ok(ProjectPermissions {
-                    spec: PermissionSpec::List(v),
+                    spec: PermissionSpec::List(
+                        serde_yaml_ng::from_value(v)
+                            .map_err(|e| D::Error::custom(format!("permissions: {e}")))?,
+                    ),
                     services: BTreeMap::new(),
-                })
+                });
             }
-            Raw::Map(m) => m,
+            serde_yaml_ng::Value::Mapping(m) => m,
+            _ => {
+                return Err(D::Error::custom(
+                    "permissions: a list [pr:create, …], or a map {allow, deny, <service>: …}",
+                ))
+            }
         };
         let mut allow = Vec::new();
         let mut deny = Vec::new();
         let mut services = BTreeMap::new();
         for (k, v) in map {
+            let serde_yaml_ng::Value::String(k) = k else {
+                return Err(D::Error::custom(format!(
+                    "permissions: {k:?} is not a key: allow, deny or a service"
+                )));
+            };
             let at = |e: serde_yaml_ng::Error| D::Error::custom(format!("permissions.{k}: {e}"));
             match k.as_str() {
                 "allow" => allow = serde_yaml_ng::from_value(v).map_err(at)?,
@@ -3777,8 +3786,8 @@ relay:
       - { name: ghe.example.com/Corp/Legacy, mode: read-only }
 "#;
 
-    /// The same project in the new spelling. Each target lists its whole set. The ghe layer
-    /// still adds `issue:create` and denies `pr:merge`: the allow must not reach a target, the
+    /// The same project in the new spelling. Each target lists its whole set. The project's
+    /// `security:read` and the ghe layer's `issue:create` must not reach a target; the layer's
     /// deny must (`internal` allows pr:merge and is refused it all the same).
     const NEW: &str = r#"
 relay:
@@ -3791,6 +3800,7 @@ relay:
         permissions: { allow: [pr:create, issue:create], deny: [pr:merge] }
         delete: true
     permissions:
+      allow: [security:read]
       github:
         legacy:
           repo: ghe.example.com/Corp/Legacy
@@ -4081,6 +4091,17 @@ relay:
                 "      redmine:\n        t: { allow: [\"wiki write\"] }\n",
                 none,
                 "not a permission of redmine",
+            ),
+            // a logical name twice, or allow twice: not the last one silently
+            (
+                "      github:\n        a: { repo: Org/App, mode: read-only }\n        a: { repo: Org/Lib, mode: read-only }\n",
+                none,
+                "duplicate",
+            ),
+            (
+                "      allow: [pr:read]\n      allow: [pr:merge]\n",
+                none,
+                "duplicate",
             ),
             // an upstream that is not a git-relay domain
             (
