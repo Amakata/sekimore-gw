@@ -23,7 +23,7 @@ use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::sidecar::{exchange, CallRecord, Describe, WireError};
+use super::sidecar::{exchange, read_describe, CallRecord, Describe, WireError};
 use crate::api::types::ApiResponse;
 use crate::api::ApiError;
 use crate::audit::{Actor, Audit};
@@ -170,6 +170,9 @@ pub struct CommandReply {
     pub data: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<WireError>,
+    /// #594: in place of a result, what the sidecar does not have for this call
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
     #[serde(default)]
     pub calls: Vec<CallRecord>,
 }
@@ -436,14 +439,19 @@ impl CommandSidecar {
         let raw = exchange(&self.socket, Method::GET, "/describe", Bytes::new())
             .await
             .map_err(|e| self.unavailable(&e))?;
-        let d: Describe = serde_json::from_slice(&raw)
-            .map_err(|e| self.refused(format!("its /describe is not readable: {e}")))?;
+        let d = read_describe(&raw, &self.name).map_err(|e| self.refused(e))?;
         check_describe(&d, &self.name, &self.declared).map_err(|e| self.refused(e))?;
         log::info!(
-            "{} sidecar {} at {}: {} command(s) on {}",
+            "{} sidecar {} at {} (protocol {}{}): {} command(s) on {}",
             self.name,
             d.version,
             self.socket.display(),
+            d.protocol.unwrap_or_default(),
+            if d.features.is_empty() {
+                String::new()
+            } else {
+                format!(", features {}", d.features.join(" "))
+            },
             d.commands.len(),
             d.resources.join(" ")
         );
@@ -552,6 +560,19 @@ impl CommandSidecar {
                 ],
             );
         }
+        if let Some(what) = reply.unsupported {
+            // read the describe again next time, in case the sidecar is replaced
+            *self.describe.lock().await = None;
+            return Err(ApiError {
+                status: StatusCode::NOT_IMPLEMENTED,
+                message: format!(
+                    "the {name} sidecar does not support {}, so {} is not done; ask a human to update the {name} sidecar and run `sgw recreate`",
+                    what.escape_debug(),
+                    spec.name,
+                    name = self.name,
+                ),
+            });
+        }
         if let Some(e) = reply.error {
             return Err(ApiError {
                 status: StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -603,6 +624,8 @@ mod tests {
         Describe {
             name: "notes".into(),
             version: "1".into(),
+            protocol: Some(1),
+            features: Vec::new(),
             resources: vec!["notes".into()],
             about: String::new(),
             guide: guide.into(),
