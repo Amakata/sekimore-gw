@@ -1,6 +1,7 @@
 """Unit tests for web_ui module."""
 
 import subprocess
+import unicodedata
 from unittest.mock import AsyncMock, Mock, mock_open, patch
 
 import pytest
@@ -2136,9 +2137,39 @@ def describe_proxy_rows_beyond_the_two_lists():
         uses = re.findall(r"\$\{([^`]*?)\}", markup)
         for use in uses:
             for field in re.findall(r"log\.\w+", use):
-                # each field shown is passed through escapeHtml; a bare one may only be tested
-                shown = re.sub(r"escapeHtml\([^)]*\)", "", use)
+                # each field shown is passed through escapeLog (escapeHtml, and its controls
+                # written out: #607); a bare one may only be tested
+                shown = re.sub(r"escapeLog\([^)]*\)", "", use)
                 shown = re.sub(r"log\.\w+\s*\?", "", shown)
                 assert field not in shown, use
         assert "log.action === 'UNKNOWN'" in body
         assert "escapeHtml(str)" in page and "div.textContent = str" in page
+
+    def it_writes_out_control_and_bidi_characters_in_a_log_field():
+        """#607: after escaping as HTML, a log field's control characters (C0, DEL, C1) and the
+        bidirectional controls are written out as \\u{...}, and no other character: a raw VT or
+        ESC is invisible, and U+202E reorders what the operator reads."""
+        page = (
+            Path(__file__).parents[2] / "src" / "web_ui" / "templates" / "dashboard.html"
+        ).read_text(encoding="utf-8")
+        f = page[page.index("function escapeLog(str)") :]
+        f = f[: f.index("\n        }\n")]
+        assert "return escapeHtml(str).replace(" in f
+        assert "c => '\\\\u{' + c.charCodeAt(0).toString(16) + '}'" in f
+        # the regex's character class, \\uXXXX and \\uXXXX-\\uXXXX, matched by UTF-16 unit
+        cls = f[f.index("/[") + 2 : f.index("]/g")]
+        ranges = [
+            (int(lo, 16), int(hi or lo, 16))
+            for lo, hi in re.findall(r"\\u([0-9a-f]{4})(?:-\\u([0-9a-f]{4}))?", cls)
+        ]
+        assert (
+            "".join(f"\\u{lo:04x}" + (f"-\\u{hi:04x}" if hi != lo else "") for lo, hi in ranges)
+            == cls
+        )
+        bidi = {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+        for cp in range(0x10000):
+            shown = any(lo <= cp <= hi for lo, hi in ranges)
+            control = unicodedata.category(chr(cp)) == "Cc"
+            assert shown == (control or cp in bidi), hex(cp)
+        # the page's own text is not written out: only a log entry's fields go through it
+        assert page.count("escapeLog(") == 7

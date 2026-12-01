@@ -217,6 +217,46 @@ def describe_proxy_monitor():
             action="blocked",
         )
 
+    def it_splits_fields_only_at_the_ascii_space():
+        """#607: Squid writes U+00A0 raw in a URL; ``\\s`` ended the URL there."""
+        monitor = ProxyMonitor(db_path="/tmp/test.db")
+        parse = monitor._parse_squid_log_line
+        result = parse(
+            "1.5      0 c TCP_HIT/200  0 GET http://x/a\u00a0-\u00a0HIER_DIRECT/1.2.3.4 - x"
+        )
+        assert result is not None
+        assert result["url"] == "http://x/a\u00a0-\u00a0HIER_DIRECT/1.2.3.4"
+        assert result["client_ip"] == "c"
+        for ws in "\t\x0b\x0c\x1c\x1f\x85\u00a0\u1680\u2000\u2028\u202f\u3000":
+            result = parse(f"1.5 0 c TCP_HIT/200 0 GET u{ws}v w")
+            assert result is not None, repr(ws)
+            assert (result["method"], result["url"]) == ("GET", f"u{ws}v")
+            # between other fields it separates nothing: the line is not an entry
+            assert parse(f"1.5{ws}0 c TCP_HIT/200 0 GET u") is None, repr(ws)
+            assert parse(f"1.5 0 c{ws}TCP_HIT/200 0 GET u") is None, repr(ws)
+
+    def it_reads_only_ascii_digits():
+        """#607: Squid writes ASCII digits; ``\\d``, float() and int() also take other scripts'."""
+        monitor = ProxyMonitor(db_path="/tmp/test.db")
+        parse = monitor._parse_squid_log_line
+        assert parse("\u0661.\u0665 0 c TCP_MISS/200 0 GET u") is None
+        assert parse("1.5 \u0660 c TCP_MISS/200 0 GET u") is None
+        assert parse("1.5 0 c TCP_MISS/\u0662\u0660\u0660 0 GET u") is None
+        assert parse("1.5 0 c TCP_MISS/200 \uff10 GET u") is None
+        result = parse("1.5 0 c TCP_MISS/200 0 GET u")
+        assert result is not None and result["status_code"] == 200
+
+    def it_trims_and_skips_only_ascii_whitespace():
+        """#607: ``str.strip()`` took U+00A0 and the rest of Unicode's off an unparsed line."""
+        monitor = ProxyMonitor(db_path="/tmp/test.db")
+        assert monitor._row_for_line(" \t\x0b\x0c\r\n", False) is None
+        row = monitor._row_for_line(" 1.5 0 c TCP_HIT/200 0 GET http://x/\u00a0 \t\n", False)
+        assert row is not None and (row["url"], row["note"]) == ("http://x/\u00a0", None)
+        row = monitor._row_for_line("Invalid\u2028\u00a0\n", False)
+        assert row is not None and row["url"] == "Invalid\u2028\u00a0"
+        row = monitor._row_for_line("\u00a0\u3000\n", False)
+        assert row is not None and (row["url"], row["note"]) == ("\u00a0\u3000", "unparsed")
+
     def it_parses_connect_with_port():
         """Test _parse_squid_log_line parses CONNECT with port number."""
         monitor = ProxyMonitor(db_path="/tmp/test.db")
@@ -399,7 +439,10 @@ def describe_every_line_squid_writes_is_a_row():
         line per request, for: a path holding CR then a forged log line (spaces as %20); the same
         with raw spaces; a path holding LF (two lines); a CONNECT target holding CR; a method
         holding CR; a path holding NUL; a path holding VT; a path holding 0xff; an origin's
-        Content-Type holding CR, SOH, ESC and DEL.
+        Content-Type holding CR, SOH, ESC and DEL. Then (#607) a path holding U+00A0, a path
+        holding a log line's tail joined by U+00A0, and a host holding U+00A0 (no name resolves in
+        the container: aborted). Squid writes U+00A0 raw, where it percent-encodes NEL, U+2028,
+        U+3000 and the other Unicode whitespace.
         """
         fixture = (FIXTURES / "squid_access_control_bytes.txt").read_bytes()
         assert b"\r" not in fixture
@@ -416,7 +459,7 @@ def describe_every_line_squid_writes_is_a_row():
             with open(log_path, "ab") as f:
                 f.write(fixture)
             rows = await _rows(
-                monitor, 13, "SELECT client_ip, url, note FROM proxy_logs ORDER BY rowid"
+                monitor, 16, "SELECT client_ip, url, note FROM proxy_logs ORDER BY rowid"
             )
             assert rows == [
                 ("127.0.0.1", url, "undecodable" if "�" in url else None)
@@ -434,6 +477,9 @@ def describe_every_line_squid_writes_is_a_row():
                     f"{base}/ct/01",
                     f"{base}/ct/1b",
                     f"{base}/ct/7f",
+                    f"{base}/p\u00a0z",
+                    f"{base}/a\u00a0-\u00a0HIER_DIRECT/1.2.3.4\u00a0text/html",
+                    "http://n\u00a0b.test/",
                 ]
             ]
         finally:
