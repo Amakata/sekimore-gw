@@ -12,6 +12,26 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.87 (2026-12-01)
+
+### Security
+
+- The Web UI put values from data into the page without escaping: a DNS query name (a client in dev chooses it), resolved addresses, configuration values. A client in dev could put markup and script into the operator's page. Update (#613)
+- Every value is now escaped, the page has no inline handlers, and it is sent with a Content-Security-Policy plus `nosniff` and no-referrer headers. The Web UI is read-only: it has no endpoint that changes state (#613)
+- The proxy follower records a URL holding a non-breaking space (U+00A0) whole; the row's `url` was cut there. The dashboard shows control and bidirectional-control characters escaped, so they are visible (#610)
+- russh 0.65.2 -> 0.65.4, for the advisories fixed in 0.65.3 and 0.65.4 (GHSA-xm3f-jwj9-3x8m, GHSA-7qgr-cjxw-6vjf) (#570)
+
+### Fix
+
+- `sgw update` run again after a self-update on a Linux host failed: the replaced binary's path read as "... (deleted)" (#620)
+- A release of an older line never moves `latest` or the `X.Y` tags back; a prerelease takes none of them. `scripts/release-tags.sh` decides, and a `Latest Release` workflow runs when a Release is published (#609)
+- `scripts/release-tags.sh` reads its input to the end for a prerelease, so the writer is not ended by SIGPIPE (#617)
+
+### Enhancement
+
+- `sgw update` stays on the project's own line (0.2.x): a newer line is announced with the command (`sgw update --to 0.3`), not taken. `--to X.Y` and `--to X.Y.Z[-pre]` choose one; plain `sgw self-update` stays on its line too (#620)
+- Take 0.2.87 before 0.3.0 is published: an older `sgw` still moves a project to the newest release, whatever its line (#620)
+
 ## 0.2.86 (2026-11-30)
 
 ### Security
