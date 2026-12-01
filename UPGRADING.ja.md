@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-alpha.9 -->
+<!-- reviewed-up-to: 0.3.0-alpha.10 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*

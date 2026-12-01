@@ -11,6 +11,26 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.0-alpha.10（2026-12-01）
+
+### Security
+
+- Web UI は、データ由来の値（DNS クエリ名＝dev のクライアントが決める、解決されたアドレス、設定値）をエスケープせずにページへ入れていた。dev のクライアントが運用者の画面にマークアップとスクリプトを入れられた。更新すること (#614)
+- すべての値をエスケープし、インラインのハンドラをなくし、Content-Security-Policy と `nosniff`・no-referrer のヘッダ付きで配信する。Web UI は読み取り専用で、状態を変えるエンドポイントはない (#614)
+- プロキシの follower は、ノーブレークスペース（U+00A0）を含む URL を丸ごと記録する（行の `url` がそこで切れていた）。ダッシュボードは制御文字と双方向制御文字をエスケープして見えるように表示する (#612)
+
+### Fix
+
+- アクション `UNKNOWN` にダッシュボード上の専用スタイルを付けた（以前は blocked として描かれていた） (#601)
+- `sgw verify` は、AI ツールが無いと警告するのをプロジェクトが求めたものだけにする。`sgw-install-ai` は入れたものを `/etc/sgw-ai-tools` に記録する (#602)
+- `sekimore-relay config` と `sgw-agent whoami` の board の行は、呼び出しが解決するリポジトリとそのモードで判断する (#604)
+- 古い系列のリリースが `latest` や `X.Y` タグを戻すことはなく、プレリリースはどれも取らない。決めるのは `scripts/release-tags.sh` で、Release の公開時に `Latest Release` ワークフローが動く (#608)
+
+### Enhancement
+
+- `sgw` がプロジェクトの固定した版より古いと、`sgw verify` は失敗し、`sgw recreate` と `sgw check` もそう伝える (#603)
+- ドキュメント: 0.3.0 は 0.2 互換の版で、コマンド型サイドカーは 0.3.0 では実験的。UPGRADING に 0.2 から 0.3 への手順と引き継がれないものを載せた (#611)
+
 ## 0.3.0-alpha.9（2026-11-30）
 
 ### Security
