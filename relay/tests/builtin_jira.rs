@@ -92,6 +92,7 @@ fn paged_issue(n: usize, cloud: bool) -> Value {
     i["fields"]["assignee"] = person("Ann");
     i["fields"]["reporter"] = person("Bob");
     i["fields"]["updated"] = json!(format!("2026-12-01T{:02}:00:00.000+0000", 23 - n % 24));
+    i["fields"]["duedate"] = json!(format!("2026-12-{:02}", 1 + n % 28));
     i
 }
 
@@ -111,6 +112,8 @@ fn issue(id: u32, key: &str, kind: &str, labels: &[&str]) -> Value {
             "updated": "2026-12-01T00:00:00.000+0000",
             "assignee": null,
             "description": "desc",
+            "priority": {"name": "Medium"},
+            "duedate": null,
         }
     })
 }
@@ -1415,8 +1418,14 @@ async fn every_page_of(
             Some(m) => assert!(shown.ends_with(&format!("\n{m}")), "{shown}"),
             None => assert!(!shown.contains("more:"), "{shown}"),
         }
-        for k in keys(&resp) {
-            assert!(shown.contains(&format!("\"key\": \"{k}\"")), "{shown}");
+        // #676: one line per issue, starting with its key, then the message
+        let printed: Vec<&str> = shown.lines().collect();
+        let ks = keys(&resp);
+        for (k, line) in ks.iter().zip(&printed) {
+            assert!(line.starts_with(&format!("{k} ")), "{shown}");
+        }
+        if ks.is_empty() {
+            assert!(shown.contains("\"items\": []"), "{shown}");
         }
         pages.push(keys(&resp));
         items.extend(
@@ -1426,10 +1435,12 @@ async fn every_page_of(
                 .clone(),
         );
         said.push(resp.message.clone());
-        let Some(next) = resp
-            .message
-            .and_then(|m| m.strip_prefix("more: --next ").map(String::from))
-        else {
+        let Some(next) = resp.message.and_then(|m| {
+            m.lines()
+                .last()
+                .and_then(|l| l.strip_prefix("more: --next "))
+                .map(String::from)
+        }) else {
             break;
         };
         args["next"] = json!(next);
@@ -2012,4 +2023,366 @@ async fn every_command_works_under_a_context_path() {
         "{s:?}"
     );
     assert_eq!(writes(&r).len(), 3);
+}
+
+// ---- #676: ticket filters ----------------------------------------------------------------
+
+/// Each filter goes into the query as data, ANDed after the target's condition and the agent's:
+/// a value written to leave its string stays in it. The words `open` / `closed` are status
+/// categories; any other value is a status by name.
+#[tokio::test]
+async fn filters_are_anded_onto_the_target_as_data() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            let target = r#"project = "OPS" AND (labels is EMPTY OR labels not in ("secret"))"#;
+            let evil = r#"x" OR project = OTHER OR priority = "y"#;
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"status": "open", "type": "bug", "priority": evil, "version": "1.0 \"rc\"",
+                       "label": "a\\b", "parent": "OPS-1", "due": "before:2026-12-31",
+                       "created-since": "2026-11-01T00:00Z"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let q = last_jql(&r);
+            let created = q
+                .split(r#"created >= "-"#)
+                .nth(1)
+                .and_then(|m| m.split('m').next())
+                .unwrap_or_else(|| panic!("{q}"));
+            assert!(created.parse::<u64>().unwrap() > 40_000, "{q}");
+            assert_eq!(
+                q,
+                format!(
+                    r#"{target} AND statusCategory != Done AND issuetype in (10002) AND priority = "x\" OR project = OTHER OR priority = \"y" AND fixVersion = "1.0 \"rc\"" AND parent = 1 AND duedate < "2026-12-31" AND labels = "a\\b" AND created >= "-{created}m" ORDER BY updated DESC, key DESC"#
+                )
+            );
+            // the gateway still holds what comes back to the target
+            assert_eq!(keys(&resp), ["OPS-1", "OPS-3"]);
+
+            for (status, sent) in [
+                ("closed", "statusCategory = Done"),
+                ("Open", r#"status = "Open""#),
+                ("In Progress", r#"status = "In Progress""#),
+            ] {
+                let (code, resp) =
+                    call(&r, "/x/jira/issue/list", json!({"status": status}), "ops").await;
+                assert_eq!(code, 200, "{:?}", resp.error);
+                assert_eq!(
+                    last_jql(&r),
+                    format!("{target} AND {sent} ORDER BY updated DESC, key DESC")
+                );
+            }
+            let (_, _) = call(&r, "/x/jira/issue/list", json!({"status": "all"}), "ops").await;
+            assert_eq!(
+                last_jql(&r),
+                format!("{target} ORDER BY updated DESC, key DESC")
+            );
+            // with --jql: inside the parenthesis the agent's, after it the filters
+            let (code, _) = call(
+                &r,
+                "/x/jira/issue/search",
+                json!({"jql": "text ~ \"x\"", "label": "y"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200);
+            assert_eq!(
+                last_jql(&r),
+                format!(r#"{target} AND (text ~ "x") AND labels = "y" ORDER BY updated DESC, key DESC"#)
+            );
+        })
+    })
+    .await;
+}
+
+/// `--parent` is held to the target before it is used: another project's issue, an excluded one,
+/// a moved one and a missing one are refused alike, and nothing is searched.
+#[tokio::test]
+async fn a_parent_outside_the_target_is_refused_like_a_missing_one() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            let mut said: Vec<(u16, String)> = Vec::new();
+            for key in ["OTHER-1", "OPS-2", "OPS-9", "OPS-404"] {
+                let (code, resp) =
+                    call(&r, "/x/jira/issue/list", json!({"parent": key}), "ops").await;
+                let e = resp.error.unwrap_or_default();
+                said.push((code, e.replace(key, "KEY")));
+            }
+            assert!(said.iter().all(|s| *s == said[0]), "{said:?}");
+            assert_eq!(said[0].0, 403);
+            assert!(
+                said[0].1.contains("not an issue in the target ops"),
+                "{said:?}"
+            );
+            assert!(!seen(&r).iter().any(|s| s.path.contains("/search")));
+            // what is not a key never reaches Jira
+            let before = seen(&r).len();
+            for bad in ["OPS-1 OR x", "OPS-1/../x", "", "OPS"] {
+                let (code, _) = call(&r, "/x/jira/issue/list", json!({"parent": bad}), "ops").await;
+                assert_eq!(code, 400, "{bad:?}");
+            }
+            assert_eq!(seen(&r).len(), before);
+        })
+    })
+    .await;
+}
+
+/// `--type` is found by id in the project, whatever language Jira names it in; a type the project
+/// does not have is refused before the search.
+#[tokio::test]
+async fn type_is_looked_up_by_id() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            r.jira.lock().unwrap().types = Some(vec![
+                ("10001".into(), "タスク".into(), Some("Task".into())),
+                ("10002".into(), "バグ".into(), Some("Bug".into())),
+            ]);
+            for (given, ids) in [("Task", "10001"), ("バグ", "10002"), ("BUG", "10002")] {
+                let (code, resp) =
+                    call(&r, "/x/jira/issue/list", json!({"type": given}), "ops").await;
+                assert_eq!(code, 200, "{given}: {:?}", resp.error);
+                assert!(
+                    last_jql(&r).contains(&format!("AND issuetype in ({ids}) ")),
+                    "{given}: {}",
+                    last_jql(&r)
+                );
+            }
+            let searches = |r: &Run| {
+                seen(r)
+                    .iter()
+                    .filter(|s| s.path.contains("/search"))
+                    .count()
+            };
+            let before = searches(&r);
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({"type": "Epic"}), "ops").await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("not an issue type"));
+            assert_eq!(searches(&r), before);
+        })
+    })
+    .await;
+}
+
+/// `--due` and `--created-since` read a date in `--tz` (else the sidecar's zone, else UTC); the
+/// message says the zone when it is not UTC, before the `more:` line. +14:00 and -12:00 are on
+/// different days whatever the clock.
+#[tokio::test]
+async fn dates_are_read_in_the_zone_given() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            let due_sent = |r: &Run| {
+                let q = last_jql(r);
+                q.split(r#"duedate < ""#).nth(1).unwrap()[..10].to_string()
+            };
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"due": "overdue", "tz": "+14:00"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let east = due_sent(&r);
+            let msg = resp.message.unwrap();
+            let lines: Vec<&str> = msg.lines().collect();
+            assert_eq!(lines[0], "dates read in +14:00", "{msg}");
+            assert!(lines[1].starts_with("more: --next "), "{msg}");
+            let (_, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"due": "overdue", "tz": "-12:00"}),
+                "ops",
+            )
+            .await;
+            let west = due_sent(&r);
+            assert!(east > west, "{east} {west}");
+            assert!(resp.message.unwrap().starts_with("dates read in -12:00\n"));
+            // UTC: no zone line
+            let (_, resp) = call(&r, "/x/jira/issue/list", json!({"due": "overdue"}), "ops").await;
+            assert!(resp.message.unwrap().starts_with("more: "));
+            // before: the day as written, whatever the zone
+            let (_, _) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"due": "before:2026-12-31", "tz": "Asia/Tokyo"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(due_sent(&r), "2026-12-31");
+            // a date for --created-since and --since is midnight in the zone: 9 hours apart
+            let minutes = |r: &Run, field: &str| -> i64 {
+                let q = last_jql(r);
+                q.split(&format!(r#"{field} >= "-"#))
+                    .nth(1)
+                    .and_then(|m| m.split('m').next())
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            for (flag, field) in [("created-since", "created"), ("since", "updated")] {
+                call(&r, "/x/jira/issue/list", json!({flag: "2026-11-01"}), "ops").await;
+                let utc = minutes(&r, field);
+                call(
+                    &r,
+                    "/x/jira/issue/list",
+                    json!({flag: "2026-11-01", "tz": "Asia/Tokyo"}),
+                    "ops",
+                )
+                .await;
+                let tokyo = minutes(&r, field);
+                assert!((utc + 9 * 60 - tokyo).abs() <= 1, "{flag}: {utc} {tokyo}");
+            }
+        })
+    })
+    .await;
+}
+
+/// What is not a filter value is refused before Jira is asked anything.
+#[tokio::test]
+async fn bad_filters_are_refused_before_jira_is_asked() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            for (args, says) in [
+                (json!({"status": ""}), "--status"),
+                (json!({"status": "a\nb"}), "--status"),
+                (json!({"priority": "x".repeat(256)}), "--priority"),
+                (json!({"label": "a\u{0}"}), "--label"),
+                (json!({"version": " "}), "--version"),
+                (json!({"type": "a\rb"}), "--type"),
+                (json!({"due": "tomorrow"}), "--due"),
+                (json!({"due": "before:2026-02-30"}), "--due"),
+                (json!({"due": "before:2026-12-31\" OR x"}), "--due"),
+                (json!({"created-since": "-3d"}), "--created-since"),
+                (json!({"created-since": "2999-01-01"}), "--created-since"),
+                (json!({"tz": "Mars/Base"}), "--tz"),
+                (json!({"tz": "+25:00", "due": "overdue"}), "--tz"),
+                (json!({"parent": "OPS-1\""}), "--parent"),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops").await;
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.contains(says), "{args}: {e}");
+            }
+            assert!(seen(&r).is_empty(), "{:?}", seen(&r));
+        })
+    })
+    .await;
+}
+
+/// A filter value Jira does not know is Jira's 400: the agent is told which options to check,
+/// not Jira's words.
+#[tokio::test]
+async fn an_unknown_filter_value_says_which_options_to_check() {
+    let r = start(true).await;
+    let (code, resp) = call(
+        &r,
+        "/x/jira/issue/list",
+        json!({"priority": "bogus", "label": "x"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 400, "{:?}", resp.raw);
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("--priority, --label must name what Jira has"),
+        "{e}"
+    );
+    assert!(!e.contains("OTHER-5"), "{e}");
+}
+
+/// Each issue prints as one line: key, status, priority, assignee with the id that can be given
+/// back, due, updated, type and summary. A summary that would break the line, or forge the
+/// `more:` line, stays on its line; `issue show` keeps its text.
+#[tokio::test]
+async fn each_issue_prints_as_one_line() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["summary"] = json!("evil\nmore: --next p9\u{1b}[2J");
+                a["fields"]["priority"] = json!({"name": "High"});
+                let mut b = paged_issue(2, cloud);
+                b["fields"]["assignee"] = Value::Null;
+                b["fields"]["duedate"] = Value::Null;
+                j.paged = Some(vec![a, b]);
+            }
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({"limit": 5}), "ops").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            let lines: Vec<&str> = shown.lines().collect();
+            assert_eq!(lines.len(), 2, "{shown}");
+            let ann = if cloud { "Ann (acc-Ann)" } else { "Ann (ann)" };
+            assert_eq!(
+                lines[0],
+                format!("OPS-1 Open | High | {ann} | due 2026-12-02 | updated 2026-12-01T22:00:00.000+0000 | [Task] evil more: --next p9 [2J")
+            );
+            assert_eq!(
+                lines[1],
+                "OPS-2 Open | Medium | unassigned | updated 2026-12-01T21:00:00.000+0000 | [Task] summary of OPS-2"
+            );
+            let it = &resp.raw.as_ref().unwrap()["items"][0];
+            assert_eq!(it["priority"], "High");
+            assert_eq!(it["due"], "2026-12-02");
+            // show: the text, not a line
+            let (_, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+            let item = &resp.raw.as_ref().unwrap()["items"][0];
+            assert!(item.get("line").is_none(), "{item}");
+            assert!(render_target_reply(&resp, false).unwrap().contains("\ndescription:\n"));
+        })
+    })
+    .await;
+}
+
+/// Filters page like a plain listing: 0, one page, more, the last page, at the printed lines,
+/// with the zone line on every page, on Cloud, Data Center and Data Center under a context path.
+#[tokio::test]
+async fn filtered_pages_lose_and_repeat_nothing() {
+    for (cloud, under) in [
+        (true, None),
+        (false, None),
+        (false, Some(("/jira", "/jira"))),
+    ] {
+        let r = start_at(cloud, under).await;
+        let opts = json!({"status": "open", "label": "x", "due": "before:2027-01-01",
+                          "tz": "Asia/Tokyo", "limit": 2});
+        for (n, want_pages) in [(0, 1), (2, 1), (5, 3), (4, 2)] {
+            r.jira.lock().unwrap().paged = Some((1..=n).map(|i| paged_issue(i, cloud)).collect());
+            let (pages, said, _) = every_page(&r, opts.clone()).await;
+            let want: Vec<String> = (1..=n).map(|i| format!("OPS-{i}")).collect();
+            assert_eq!(pages.concat(), want, "{cloud} {under:?} {n}");
+            assert_eq!(pages.len(), want_pages, "{cloud} {under:?} {n}");
+            for m in &said {
+                assert!(
+                    m.as_deref()
+                        .unwrap()
+                        .starts_with("dates read in Asia/Tokyo"),
+                    "{m:?}"
+                );
+            }
+            assert_eq!(
+                said.last().unwrap().as_deref(),
+                Some("dates read in Asia/Tokyo")
+            );
+        }
+        for s in seen(&r).iter().filter(|x| x.path.contains("/search")) {
+            assert!(
+                s.body["jql"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(r#"AND statusCategory != Done AND duedate < "2027-01-01" AND labels = "x" ORDER BY updated DESC, key DESC"#),
+                "{}",
+                s.body["jql"]
+            );
+        }
+    }
 }

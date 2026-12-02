@@ -110,9 +110,9 @@ Each is granted per target, on its own; none implies another.
 | `--author <who>` | Reported by them | `reporter = …` |
 | `--updated-by <who>` | Has a change by them, within `--since` when given | `issue in updatedBy(…[, "-<minutes>m"])` |
 
-- `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
+- `<when>`: a date (`2026-12-01`, midnight in `--tz`), a date-time with its zone
   (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is
-  refused. It is sent as minutes back from now, so the account's time zone plays no part.
+  refused. It is sent as minutes back from now, so the Jira account's time zone plays no part.
 - `<who>`: `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows
   (Cloud: `accountId`; Data Center: the user name). Sent as a quoted JQL string; `me` is
   `currentUser()`, and for `--updated-by` the sidecar's account from `/myself`.
@@ -122,8 +122,7 @@ Each is granted per target, on its own; none implies another.
   agent's `ORDER BY`, else `updated DESC, key DESC`. An `ORDER BY` of the agent's gets `, key DESC`
   added unless it already orders by `key`, `issuekey` or `id`: issues equal in the order keep one
   order from page to page (#678).
-- Each item has `updated`, `assignee`, `assignee_id`, `reporter`, `reporter_id`. Jira's search does
-  not say who made the last change.
+- Jira's search does not say who made the last change.
 - With `--next`, give the same options again. A change made while paging can move an issue
   between pages.
 - Cloud's token is passed to the agent sealed (AES-256-GCM, a key made from the sidecar's
@@ -133,6 +132,38 @@ Each is granted per target, on its own; none implies another.
   0 to 1000000.
 - A query Jira refuses (400) is answered with a fixed text: Jira's can say that an issue outside
   the target exists. Jira's own words are in the gateway's audit (`api_call`, `detail`).
+
+## Filters
+
+`issue list` and `issue search` also take these (#676), with the options above and with each other.
+Each value is sent as a quoted JQL string, ANDed after the target's condition and the agent's
+`--jql`; the target's narrowing always applies.
+
+| Option | Meaning | JQL added |
+|---|---|---|
+| `--status open\|closed\|all\|<name>` | `open` / `closed`: Jira's status categories; another value: a status by name | `statusCategory != Done` / `statusCategory = Done` / `status = "…"` |
+| `--type <name>` | An issue type, looked up in the project (name or untranslated name) | `issuetype in (<id>)` |
+| `--priority <name>` | A priority | `priority = "…"` |
+| `--version <name>` | A fix version | `fixVersion = "…"` |
+| `--parent <KEY-1>` | Its children (Cloud: also an epic's issues) | `parent = <id>` |
+| `--due overdue\|before:<date>` | Due before today in `--tz` / before that day | `duedate < "<date>"` |
+| `--label <name>` | A label | `labels = "…"` |
+| `--created-since <when>` | Created at or after it | `created >= "-<minutes>m"` |
+| `--tz <zone>` | The zone dates are read in: `Asia/Tokyo`, `UTC`, `+09:00` | — |
+
+- The zone: `--tz`, else `relay.sidecars.<name>.timezone`, else UTC. When a date was read in
+  another zone than UTC, the message says `dates read in <zone>` before the `more:` line.
+  `--since` and `--created-since` are sent as minutes back from now, `--due` as a date, so the Jira
+  account's own time zone plays no part.
+- `--parent` is read first and held to the target: one outside it, excluded, or missing is refused
+  alike, and nothing is searched.
+- `--type` not in the project is refused before the search. A status, priority or version Jira does
+  not know is Jira's 400; the agent is told which options to check.
+- Sprints are not filtered (`--version` is the fix version).
+- Each issue prints as one line: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated
+  … | [Task] summary`; `unassigned` when no one is. The item also has `key`, `summary`, `type`,
+  `labels`, `status`, `priority`, `assignee`, `assignee_id`, `reporter`, `reporter_id`, `due`,
+  `updated` (`--json`). `issue show` gives the whole issue.
 
 ## Target settings
 
@@ -181,6 +212,19 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
 - The credential is in the secret store, sent with each call, and never reaches dev. The sidecar
   reaches only `host`, through the gateway's 443 passthrough. `host` is reachable from dev too,
   without the credential ([sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)).
+
+## Known limits (0.3.x)
+
+- **A query can still tell whether an issue exists.** A search answers Jira's refusal (400) with a
+  fixed text, but a condition on a key outside the target (`issuekey = OTHER-5`) may be a 400 when
+  the issue does not exist and an empty result when it does. Accepted for 0.3.x.
+- **Both narrowings on writes.** Where a target sets both `read_labels` and `write_labels` (or both
+  `…_types`), a write needs a label (type) that is in both lists: stricter than "one of each", never
+  looser. Lists with none in common are refused when the configuration is loaded.
+- **No sprint filter.** `--version` is the fix version. A sprint name Jira does not know, or a site
+  without Jira Software, would fail the whole query.
+- **`--parent` on Data Center** finds sub-tasks only, not an epic's issues (those are linked through
+  Jira Software's Epic Link, which is not sent). On Cloud it finds both.
 
 ## The Jira API it uses
 

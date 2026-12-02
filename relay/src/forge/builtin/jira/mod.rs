@@ -81,6 +81,8 @@ const BASE_FIELDS: &[&str] = &[
     "updated",
     "assignee",
     "reporter",
+    "priority",
+    "duedate",
 ];
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -577,6 +579,23 @@ impl<'a> Api<'a> {
             .map(Some)
             .map_err(|e| refused(&e))
     }
+
+    /// #676: the ids of the issue type `--type` names, looked up in the target's project as the
+    /// target's own types are; none: it names no type of the project.
+    async fn type_ids(&self, t: &Target, name: &str) -> Result<Vec<String>, WireError> {
+        let v = self
+            .ok(
+                Method::GET,
+                &format!("/project/{}", t.project),
+                None,
+                "the project",
+            )
+            .await?;
+        let list = v["issueTypes"].as_array().cloned().unwrap_or_default();
+        Ok(Types::resolve(&[fold(name)], &list)
+            .map(|ty| ty.ids(&[name.to_string()]))
+            .unwrap_or_default())
+    }
 }
 
 /// What Jira's refusal means for the agent. Jira's own messages are kept short; they are about the
@@ -677,6 +696,39 @@ fn split_labels(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// #676: one issue of a listing, as the agent gets it: short, the keys Redmine's has where they
+/// mean the same, and a line to read — what `sgw-agent` prints. The whole issue is `issue show`'s.
+fn listed(issue: &Value) -> Value {
+    let mut v = summary_of(issue);
+    let f = &issue["fields"];
+    let (priority, due) = (s(f, &["priority", "name"]), s(f, &["duedate"]));
+    v["priority"] = Value::from(priority);
+    v["due"] = Value::from(due);
+    let mut line = format!(
+        "{} {} | {priority}",
+        s(issue, &["key"]),
+        s(f, &["status", "name"])
+    );
+    let assignee_id = user_id(&f["assignee"]);
+    line.push_str(&if assignee_id.is_empty() {
+        " | unassigned".to_string()
+    } else {
+        format!(" | {} ({assignee_id})", s(f, &["assignee", "displayName"]))
+    });
+    if !due.is_empty() {
+        line.push_str(&format!(" | due {due}"));
+    }
+    line.push_str(&format!(
+        " | updated {} | [{}] {}",
+        s(f, &["updated"]),
+        s(f, &["issuetype", "name"]),
+        s(f, &["summary"])
+    ));
+    // one line, whatever a summary or a name holds
+    v["line"] = Value::from(line.replace(|c: char| c.is_control(), " "));
+    v
+}
+
 /// One issue of a listing, as the agent gets it.
 fn summary_of(issue: &Value) -> Value {
     json!({
@@ -716,7 +768,8 @@ fn recent(call: &Call<'_>) -> Result<(Option<i64>, bool, People), WireError> {
     let minutes = match call.arg_str("since") {
         Some(w) => {
             let now = since::now();
-            Some(since::minutes_back(since::parse(w, now).map_err(bad)?, now))
+            let at = since::parse_in(w, now, &zone(call)?).map_err(bad)?;
+            Some(since::minutes_back(at, now))
         }
         None => None,
     };
@@ -755,7 +808,107 @@ fn recent_args() -> Vec<ArgSpec> {
             "Has a change by them (within --since): me, or an id a listing shows",
         ),
     ]);
+    a.extend(since::filter_args());
     a
+}
+
+/// The zone a listing's dates are read in (#676): `--tz`, else the sidecar's `timezone`, else UTC.
+fn zone(call: &Call<'_>) -> Result<since::Zone, WireError> {
+    since::Zone::of(call.arg_str("tz"), call.service.timezone.as_deref())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
+}
+
+/// A listing's message: the zone its dates were read in, when not UTC; then where to go on,
+/// last, as `more: --next <token>` (#676, the same words as Redmine's).
+fn listing_message(call: &Call<'_>, next: Option<String>) -> Result<Option<String>, WireError> {
+    let mut lines: Vec<String> = Vec::new();
+    let z = zone(call)?;
+    let reads_a_date = ["since", "created-since", "due"]
+        .iter()
+        .any(|f| call.arg_str(f).is_some());
+    if !z.is_utc() && reads_a_date {
+        lines.push(format!("dates read in {}", z.name()));
+    }
+    if let Some(n) = next {
+        lines.push(format!("more: --next {n}"));
+    }
+    Ok((!lines.is_empty()).then(|| lines.join("\n")))
+}
+
+/// `--status`: Jira's status categories for the words, a status by its name otherwise.
+#[derive(Debug, Clone, PartialEq)]
+enum Status {
+    Open,
+    Closed,
+    All,
+    Named(String),
+}
+
+/// The ticket filters of a listing (#676), read and checked before anything is asked of Jira.
+#[derive(Debug, Default)]
+struct Filters {
+    status: Option<Status>,
+    kind: Option<String>,
+    priority: Option<String>,
+    version: Option<String>,
+    parent: Option<String>,
+    due: Option<since::Due>,
+    label: Option<String>,
+    /// minutes back from now
+    created: Option<i64>,
+}
+
+/// A name the agent filters by, as JQL will quote it: not empty, one line, not too long.
+fn name_arg(flag: &str, s: &str) -> Result<String, WireError> {
+    let t = s.trim();
+    if t.is_empty() || t.chars().count() > 255 || t.chars().any(char::is_control) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("--{flag} {s:?}: a name as Jira shows it (one line, up to 255 characters)"),
+        ));
+    }
+    Ok(t.to_string())
+}
+
+fn filters(call: &Call<'_>) -> Result<Filters, WireError> {
+    let bad = |e: String| err(StatusCode::BAD_REQUEST, e);
+    let name = |flag: &str| call.arg_str(flag).map(|s| name_arg(flag, s)).transpose();
+    let status = match call.arg_str("status").map(str::trim) {
+        None => None,
+        // the words as written; a status that is called `Open` is `--status Open`
+        Some("open") => Some(Status::Open),
+        Some("closed") => Some(Status::Closed),
+        Some("all") => Some(Status::All),
+        Some(s) => Some(Status::Named(name_arg("status", s)?)),
+    };
+    let parent = match call.arg_str("parent").map(str::trim) {
+        None => None,
+        Some(k) if valid_issue_key(k) => Some(k.to_string()),
+        Some(k) => return Err(bad(format!("--parent {k:?}: an issue key (OPS-12) or id"))),
+    };
+    let now = since::now();
+    let created = call
+        .arg_str("created-since")
+        .map(|w| {
+            since::parse_in(w, now, &zone(call)?)
+                .map(|at| since::minutes_back(at, now))
+                .map_err(|e| bad(e.replacen("--since", "--created-since", 1)))
+        })
+        .transpose()?;
+    Ok(Filters {
+        status,
+        kind: name("type")?,
+        priority: name("priority")?,
+        version: name("version")?,
+        parent,
+        due: call
+            .arg_str("due")
+            .map(since::due)
+            .transpose()
+            .map_err(bad)?,
+        label: name("label")?,
+        created,
+    })
 }
 
 /// `-90m`, as JQL takes a time relative to now: the account's time zone plays no part.
@@ -898,6 +1051,9 @@ impl Jira {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
         let (minutes, sort, people) = recent(call)?;
+        let f = filters(call)?;
+        // a zone given is checked, whether or not a date reads it
+        zone(call)?;
         let user = |w: &Who| match w {
             Who::Id(id) => jql::quote(id),
             _ => "currentUser()".to_string(),
@@ -970,6 +1126,9 @@ impl Jira {
                 None => format!("issue in updatedBy({})", jql::quote(&id)),
             });
         }
+        if cloud_next.is_none() {
+            extra.extend(self.filter_conditions(&api, &t, types.as_ref(), &f).await?);
+        }
         // a next page of Cloud's asks with the first page's query, which its token holds
         let jql = match &cloud_next {
             Some((_, q)) => q.clone(),
@@ -994,11 +1153,21 @@ impl Jira {
             // OTHER-5`) or speak of the target's own condition: the operator reads it in the audit
             let said = jira_messages(&v);
             call.upstream.note(said.strip_prefix(": ").unwrap_or(&said));
-            let hint = if people.updated_by.is_some() {
-                " --updated-by uses JQL's updatedBy(), which not every Jira has."
-            } else {
-                ""
-            };
+            let mut hint = String::new();
+            if people.updated_by.is_some() {
+                hint.push_str(" --updated-by uses JQL's updatedBy(), which not every Jira has.");
+            }
+            let named: Vec<String> = ["status", "priority", "version", "label"]
+                .iter()
+                .filter(|n| call.arg_str(n).is_some())
+                .map(|n| format!("--{n}"))
+                .collect();
+            if !named.is_empty() {
+                hint.push_str(&format!(
+                    " {} must name what Jira has (a status, priority or version Jira does not know is refused).",
+                    named.join(", ")
+                ));
+            }
             return Err(err(
                 StatusCode::BAD_REQUEST,
                 format!("Jira refused the query (400): a field, function or value in it is not one Jira takes, or the syntax is wrong.{hint} Jira's own words are not passed on; they are in the gateway's audit"),
@@ -1034,17 +1203,89 @@ impl Jira {
                 xs.iter()
                     .map(|i| ScopedItem {
                         scope: scope_of(i, types.as_ref()),
-                        data: summary_of(i),
+                        data: listed(i),
                     })
                     .collect()
             })
             .unwrap_or_default();
         Ok(Outcome {
-            // a token only: the message is not held to the target
-            message: more.map(|t| format!("more: --next {t}")),
+            // the zone and a token only: the message is not held to the target
+            message: listing_message(call, more)?,
             items,
             data: None,
         })
+    }
+
+    /// #676: the ticket filters as JQL, each value quoted as data, ANDed after the target's
+    /// condition and the agent's. `--type` is looked up by id in the project; `--parent` is read
+    /// and held to the target first, and refused alike when it is outside, excluded or missing:
+    /// a filter on another project's issue would tell whether it has children.
+    async fn filter_conditions(
+        &self,
+        api: &Api<'_>,
+        t: &Target,
+        types: Option<&Types>,
+        f: &Filters,
+    ) -> Result<Vec<String>, WireError> {
+        let q = |v: &str| jql::quote(v);
+        let mut out: Vec<String> = Vec::new();
+        match &f.status {
+            // Jira's status categories, whatever the workflow calls its statuses
+            Some(Status::Open) => out.push("statusCategory != Done".into()),
+            Some(Status::Closed) => out.push("statusCategory = Done".into()),
+            Some(Status::Named(n)) => out.push(format!("status = {}", q(n))),
+            Some(Status::All) | None => {}
+        }
+        if let Some(k) = &f.kind {
+            let ids = api.type_ids(t, k).await?;
+            if ids.is_empty() {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("--type {k:?} is not an issue type of the target's project"),
+                ));
+            }
+            out.push(format!("issuetype in ({})", ids.join(", ")));
+        }
+        if let Some(p) = &f.priority {
+            out.push(format!("priority = {}", q(p)));
+        }
+        if let Some(v) = &f.version {
+            out.push(format!("fixVersion = {}", q(v)));
+        }
+        if let Some(key) = &f.parent {
+            let outside = || {
+                err(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "--parent {key}: not an issue in the target {}",
+                        api.call
+                            .target()
+                            .map(|t| t.name.as_str())
+                            .unwrap_or_default()
+                    ),
+                )
+            };
+            let issue = api.issue_if_shown(key, &[]).await?.ok_or_else(outside)?;
+            let admitted =
+                scope_of(&issue, types).is_some_and(|sc| t.rule(READ).admits(&sc).is_ok());
+            let id = s(&issue, &["id"]);
+            if !admitted || !valid_id(id) {
+                return Err(outside());
+            }
+            out.push(format!("parent = {id}"));
+        }
+        if let Some(d) = f.due {
+            // a date field: before that day, the day as written, whatever the account's zone
+            let day = since::ymd(d.until(since::now(), &zone(api.call)?));
+            out.push(format!("duedate < {}", q(&day)));
+        }
+        if let Some(l) = &f.label {
+            out.push(format!("labels = {}", q(l)));
+        }
+        if let Some(m) = f.created {
+            out.push(format!("created >= {}", relative(m)));
+        }
+        Ok(out)
     }
 
     async fn show(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
@@ -1394,14 +1635,15 @@ impl Builtin for Jira {
             "## {name}\n\n\
              Jira issues, in the Jira projects this project's configuration names as targets. Each command acts on one target (`--target <name>`); each needs its own permission on that target.\n\n\
              - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>]` shows an issue: fields, description and the last comments, as text (target, read)\n\
-             - `sgw-agent {name} issue list --target <t> [<recent>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
-             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
+             - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
+             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\
              - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels (target, update)\n\
              - `sgw-agent {name} issue create --target <t> --type <type> --summary <text> [--description <text>] [--label <l>]...` creates an issue of a type the target allows (target, create)\n\n\
-             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Each item shows `updated`; Jira's listing does not say who made the last change.\n\n\
+             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Jira's listing does not say who made the last change.\n\n\
+             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name), `--type <name>`, `--priority <name>`, `--version <name>` (fix version), `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field.\n\n\
              `--next` takes the token the previous page printed (`more: --next <token>`); give the same options again with it. An issue that is not in the target is refused or left out, wherever it was before: an issue moved to another project follows its new project. Text is plain; Jira Cloud's rich text is shown as plain text.\n"
         )
     }
