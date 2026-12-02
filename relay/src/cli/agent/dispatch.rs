@@ -755,8 +755,6 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// 0.2.8: the read commands all share one shape — call, then print either the raw JSON or the
-/// human-readable message the relay already rendered.
 /// #652: `issue list` / `pr list`. A gateway before #652 drops the filters it does not know and
 /// lists everything, which would read as the filtered answer; its items carry no `updated_at`,
 /// so a filtered listing without one is refused rather than printed.
@@ -801,6 +799,8 @@ fn predates_652(raw: Option<&Value>) -> bool {
         .is_some_and(|i| i.get("updated_at").is_none())
 }
 
+/// 0.2.8: the read commands all share one shape — call, then print either the raw JSON or the
+/// human-readable message the relay already rendered.
 async fn call_and_print(
     client: &AgentClient,
     path: &str,
