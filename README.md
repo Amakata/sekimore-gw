@@ -175,6 +175,7 @@ sidecar built outside this repository is not supported until Issue #412 is settl
 - [docs/paths.md](docs/paths.md) — every path a request can take, who checks it, and what `sgw verify` probes
 - [docs/localization.md](docs/localization.md) — English and Japanese
 - [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — write a command sidecar: commands of your own, checked and audited by the gateway (experimental in 0.3.0)
+- [docs/confluence.md](docs/confluence.md) — the Confluence sidecar: the agent reads, comments on, creates and updates pages in the spaces a project names (experimental in 0.3.x)
 - [CONTRIBUTING.md](CONTRIBUTING.md), [RELEASING.md](RELEASING.md)
 
 ## Troubleshooting

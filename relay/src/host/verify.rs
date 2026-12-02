@@ -405,9 +405,13 @@ pub fn sidecar_lines(check: &str) -> Vec<(String, bool, String)> {
         .lines()
         .map(plain)
         .filter_map(|l| {
-            let rest = l.trim().strip_prefix("sidecar ")?;
-            let (name, said) = rest.split_once(": ")?;
-            let ok = said.starts_with("ok ");
+            let t = l.trim();
+            // the label is localized (op.check.sidecar_ok); the state word ok is not
+            let rest = t
+                .strip_prefix("sidecar ")
+                .or_else(|| t.strip_prefix("サイドカー "))?;
+            let (name, said) = rest.split_once(':')?;
+            let ok = said.trim_start().starts_with("ok ");
             Some((name.to_string(), ok, l.trim().to_string()))
         })
         .collect()
@@ -1605,7 +1609,7 @@ mod tests {
     /// #595: the built-ins' lines of `sekimore-relay check`, coloured or not, in either language.
     #[test]
     fn sidecar_lines_are_read_off_check() {
-        let check = "  project tokens:  1 active / 1 total\n  sidecar redmine: \u{1b}[32mok\u{1b}[0m — redmine.example.com: the API key signs in as bot\n  sidecar jira: \u{1b}[31mエラー\u{1b}[0m — jira.example.com refused the API key (401)\n";
+        let check = "  project tokens:  1 active / 1 total\n  sidecar redmine:  \u{1b}[32mok\u{1b}[0m — redmine.example.com: the API key signs in as bot\n  サイドカー jira: \u{1b}[31mエラー\u{1b}[0m — jira.example.com refused the API key (401)\n";
         let got = sidecar_lines(check);
         assert_eq!(got.len(), 2);
         assert_eq!((got[0].0.as_str(), got[0].1), ("redmine", true));

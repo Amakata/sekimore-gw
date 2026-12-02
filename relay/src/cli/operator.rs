@@ -1709,24 +1709,23 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             ]
         )
     );
-    // #595: each built-in command sidecar, asked whether its service takes its credential: one
-    // authenticated call, so a wrong key or host is named here
-    let quiet = Arc::new(crate::audit::Audit::disabled());
+    // #596: each built-in sidecar's `/verify` — its host and its credential work. `sgw verify`
+    // shows these lines when one is red (its gateway_check item runs this)
     for (name, s) in &r.relay.sidecars {
-        if s.builtin.is_none() || !crate::config::SidecarConfig::is_command(name) {
+        if s.builtin.is_none() {
             continue;
         }
-        let c = crate::forge::command::CommandSidecar::configured(
+        let sidecar = crate::forge::command::CommandSidecar::configured(
             name,
             s,
             &r.project,
             vars.clone(),
-            quiet.clone(),
+            Arc::new(crate::audit::Audit::disabled()),
         );
-        // what the sidecar says may carry the service's text: no control character reaches the
-        // terminal
+        // #595: what the sidecar says may carry the service's text (a login): no control
+        // character reaches the terminal
         let clean = |m: &str| m.chars().filter(|c| !c.is_control()).collect::<String>();
-        let line = match c.verify(&r.project.name).await {
+        let line = match sidecar.verify(&r.project.name).await {
             Ok(m) => tf(
                 "op.check.sidecar_ok",
                 &[

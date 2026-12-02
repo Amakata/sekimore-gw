@@ -19,6 +19,10 @@
 /// The example, for the tests only: a release build refuses `builtin: echo`
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod echo;
+
+/// #596: Confluence Cloud and Data Center
+pub mod confluence;
+/// #595: Redmine
 pub mod redmine;
 
 use std::collections::BTreeMap;
@@ -40,10 +44,10 @@ use super::target::{ItemScope, ScopeRule, ScopedItem, WireTarget, FEATURE};
 
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(any(test, feature = "test-hooks"))]
-pub const KINDS: &[&str] = &[EXAMPLE, redmine::KIND];
+pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND, EXAMPLE];
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub const KINDS: &[&str] = &[redmine::KIND];
+pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND];
 
 /// The example kind, which only a test build has.
 pub const EXAMPLE: &str = "echo";
@@ -114,10 +118,11 @@ pub fn kind(name: &str) -> Option<&'static dyn Builtin> {
     if name == EXAMPLE {
         return Some(&echo::Echo);
     }
-    if name == redmine::KIND {
-        return Some(&redmine::Redmine);
+    match name {
+        confluence::KIND => Some(&confluence::Confluence),
+        redmine::KIND => Some(&redmine::Redmine),
+        _ => None,
     }
-    None
 }
 
 /// The permission names a kind's targets may grant: those of its commands that declare a target.
@@ -313,9 +318,11 @@ impl Upstream {
             Ok(r) => r,
             Err(e) => {
                 self.record(method.as_str(), &logged, 0);
+                // #596: never the URL: its query can carry the target's settings (a Confluence
+                // CQL names the excluded page trees), which the agent is not told
                 return Err(fail(
                     StatusCode::BAD_GATEWAY,
-                    format!("{host} did not answer: {e}"),
+                    format!("{host} did not answer: {}", e.without_url()),
                 ));
             }
         };
@@ -338,7 +345,7 @@ impl Upstream {
                 Err(e) => {
                     return Err(fail(
                         StatusCode::BAD_GATEWAY,
-                        format!("{host}'s answer: {e}"),
+                        format!("{host}'s answer: {}", e.without_url()),
                     ))
                 }
             }
@@ -425,8 +432,8 @@ pub struct Server {
     kind: &'static dyn Builtin,
     /// The gateway, dialed for the service's host (`--via`)
     via: Option<String>,
-    /// Plain HTTP to the service, for a kind's tests against a local mock
-    #[cfg(any(test, feature = "test-hooks"))]
+    /// #596: plain HTTP to the service, for a kind's tests against a local mock (test builds)
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
     plain_http: bool,
 }
 
@@ -443,13 +450,13 @@ impl Server {
             name: name.to_string(),
             kind,
             via,
-            #[cfg(any(test, feature = "test-hooks"))]
             plain_http: false,
         }
     }
 
-    /// Every call reaches the service over plain HTTP ([`Upstream::plain_http`]), `via` being
-    /// the address of a local mock: for a kind's tests. Never in a build that ships.
+    /// #596: every call's [`Upstream`] speaks plain HTTP: a kind's end-to-end tests, the gateway
+    /// in front and a local mock of the service behind (`via` its address). Never in a build
+    /// that ships.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn plain_http(mut self) -> Self {
         self.plain_http = true;
