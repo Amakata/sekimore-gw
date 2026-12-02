@@ -165,28 +165,44 @@ pub fn print_project_items(resp: &ApiResponse) {
         print_response(resp);
         return;
     };
-    let heads: Vec<String> = nodes.iter().map(item_head).collect();
-    // Repository names differ in length, so the column is as wide as this listing's widest
-    let width = heads.iter().map(String::len).max().unwrap_or(0);
-    for (item, head) in nodes.iter().zip(&heads) {
-        let title = item
-            .pointer("/content/title")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
-        let fields = field_values(item);
-        let fields = if fields.is_empty() {
-            String::new()
-        } else {
-            format!("  {fields}")
-        };
-        println!("{head:<width$} {id}{fields}  {title}");
+    let items = super::board::items(resp.raw.as_ref().unwrap_or(&Value::Null));
+    let rows: Vec<(&Value, String)> = nodes
+        .iter()
+        .zip(&items)
+        .map(|(n, i)| (n, super::board::line_tail(i, false)))
+        .collect();
+    for line in project_lines(&rows) {
+        println!("{line}");
     }
     // #344: say when there is more, and how to read it. On stderr, so the listing itself stays
     // one item per line for whatever reads it
     if let Some(more) = more_items(resp) {
         eprintln!("{more}");
     }
+}
+
+/// One line per item: what 0.3.1 printed, then its tail (#652: who has it, its milestone).
+pub fn project_lines(rows: &[(&Value, String)]) -> Vec<String> {
+    let heads: Vec<String> = rows.iter().map(|(n, _)| item_head(n)).collect();
+    // Repository names differ in length, so the column is as wide as this listing's widest
+    let width = heads.iter().map(String::len).max().unwrap_or(0);
+    rows.iter()
+        .zip(&heads)
+        .map(|((item, tail), head)| {
+            let title = item
+                .pointer("/content/title")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let id = item.get("id").and_then(Value::as_str).unwrap_or("?");
+            let fields = field_values(item);
+            let fields = if fields.is_empty() {
+                String::new()
+            } else {
+                format!("  {fields}")
+            };
+            format!("{head:<width$} {id}{fields}  {title}{tail}")
+        })
+        .collect()
 }
 
 /// What an item is: `owner/repo#12` for an issue or pull request. #427: a board spans
@@ -212,7 +228,7 @@ fn item_head(item: &Value) -> String {
 }
 
 /// The line that says a board has items past this listing, with the cursor to carry on from.
-fn more_items(resp: &ApiResponse) -> Option<String> {
+pub fn more_items(resp: &ApiResponse) -> Option<String> {
     let items = resp.raw.as_ref()?.pointer("/data/node/items")?;
     let page = items.get("pageInfo")?;
     if page.get("hasNextPage").and_then(Value::as_bool) != Some(true) {
@@ -326,5 +342,68 @@ mod tests {
     fn an_item_with_no_field_values_renders_nothing() {
         assert_eq!(field_values(&item(json!([]))), "");
         assert_eq!(field_values(&json!({})), "");
+    }
+
+    /// The lines of `project list` the way `print_project_items` builds them.
+    fn lines(raw: serde_json::Value) -> Vec<String> {
+        let nodes = raw
+            .pointer("/data/node/items/nodes")
+            .and_then(serde_json::Value::as_array)
+            .unwrap()
+            .clone();
+        let items = crate::cli::agent::board::items(&raw);
+        let rows: Vec<(&serde_json::Value, String)> = nodes
+            .iter()
+            .zip(&items)
+            .map(|(n, i)| (n, crate::cli::agent::board::line_tail(i, false)))
+            .collect();
+        super::project_lines(&rows)
+    }
+
+    fn board(nodes: serde_json::Value) -> serde_json::Value {
+        json!({"data": {"node": {"items": {"nodes": nodes}}}})
+    }
+
+    /// #652: a 0.3.1 `project list` line is printed as it was. What is new — the issue's
+    /// assignees and milestone — is appended after the title, and only when it has them; the new
+    /// iteration value and a draft's title, which would land mid-line, are not on the line.
+    #[test]
+    fn a_031_project_line_is_kept_and_only_appended_to() {
+        let status = json!({"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": "Todo",
+                            "field": {"name": "Status"}});
+        let sprint = json!({"__typename": "ProjectV2ItemFieldIterationValue", "title": "Sprint 2",
+                            "startDate": "2026-12-01", "duration": 14, "field": {"name": "Sprint"}});
+        // What 0.3.1 printed, from what 0.3.1 asked for
+        let old = lines(board(json!([
+            {"id": "PVTI_1", "type": "ISSUE", "fieldValues": {"nodes": [status]},
+             "content": {"number": 7, "title": "an issue",
+                         "repository": {"nameWithOwner": "LibOrg/awesome-lib"}}},
+            {"id": "PVTI_2", "type": "DRAFT_ISSUE", "fieldValues": {"nodes": [status]},
+             "content": {}}
+        ])));
+        assert_eq!(
+            old,
+            [
+                "LibOrg/awesome-lib#7 PVTI_1  Status: Todo  an issue",
+                "DRAFT_ISSUE          PVTI_2  Status: Todo  ",
+            ]
+        );
+        // The same items as the #652 query answers them
+        let new = lines(board(json!([
+            {"id": "PVTI_1", "type": "ISSUE", "updatedAt": "2026-12-01T00:00:00Z",
+             "fieldValues": {"nodes": [status, sprint]},
+             "content": {"number": 7, "title": "an issue", "issueState": "OPEN",
+                         "repository": {"nameWithOwner": "LibOrg/awesome-lib"},
+                         "assignees": {"nodes": [{"login": "bob"}]}, "milestone": {"title": "0.3.2"},
+                         "labels": {"nodes": [{"name": "bug"}]}, "updatedAt": "2026-12-01T00:00:00Z"}},
+            {"id": "PVTI_2", "type": "DRAFT_ISSUE", "fieldValues": {"nodes": [status, sprint]},
+             "content": {"draftTitle": "an idea", "assignees": {"nodes": []},
+                         "updatedAt": "2026-12-01T00:00:00Z"}}
+        ])));
+        assert_eq!(
+            new[0],
+            format!("{} (assignees: bob, milestone: 0.3.2)", old[0])
+        );
+        assert_eq!(new[1], old[1]);
     }
 }

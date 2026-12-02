@@ -153,6 +153,32 @@ pub struct ListFilters {
     pub sort: Option<String>,
 }
 
+/// #652: what `project list` and `project summary` narrow a board by. Any of them reads the
+/// whole board (`--all`) and narrows it here.
+#[derive(Args, Debug, Default)]
+pub struct BoardFlags {
+    #[arg(long, help = t("agent.board.status"))]
+    pub status: Option<String>,
+    #[arg(long, help = t("agent.board.field"))]
+    pub field: Vec<String>,
+    #[arg(long, help = t("agent.board.iteration"))]
+    pub iteration: Option<String>,
+    #[arg(long, help = t("agent.board.assignee"))]
+    pub assignee: Option<String>,
+    #[arg(long, help = t("agent.list.milestone"))]
+    pub milestone: Option<String>,
+    #[arg(long, help = t("agent.board.labels"))]
+    pub labels: Option<String>,
+    #[arg(long, help = t("agent.board.repository"))]
+    pub repository: Option<String>,
+    #[arg(long, help = t("agent.board.state"))]
+    pub state: Option<String>,
+    #[arg(long = "type", help = t("agent.board.type"))]
+    pub kind: Option<String>,
+    #[arg(long, help = t("agent.board.since"))]
+    pub since: Option<String>,
+}
+
 /// #652: `issue milestone` / `pr milestone`: a milestone by title, or `--clear`.
 #[derive(Args, Debug, Default)]
 pub struct MilestoneSet {
@@ -679,6 +705,22 @@ endpoints! {
             after: Option<String>,
             #[arg(long, help = t("agent.project.list.all"), conflicts_with = "first")]
             all: bool,
+            #[command(flatten)]
+            filters: Box<BoardFlags>,
+            #[arg(long, value_parser = ["updated"], help = t("agent.board.sort"))]
+            sort: Option<String>,
+            #[arg(long, help = t("agent.project.list.json"))]
+            json: bool,
+        },
+        Summary("/project/list") = t("agent.project.summary") => {
+            #[arg(long, help = t("agent.project.board"))]
+            board: Option<u32>,
+            #[arg(long, help = t("agent.project.project_id"))]
+            project_id: Option<String>,
+            #[arg(long, default_value = "Status", help = t("agent.project.summary.by"))]
+            by: String,
+            #[command(flatten)]
+            filters: Box<BoardFlags>,
         },
         Fields("/project/fields") = t("agent.project.fields") => {
             #[arg(long, help = t("agent.project.board"))]

@@ -123,6 +123,14 @@ sekimore project list --board 2                               [project:read]  �
                                                               #   --after に渡すカーソルを表示する。--all ですべてのページ
                                                               #   --all は 1 ページ 100 件（GitHub の上限）で、--first は取らない
                                                               #   --all --after <カーソル> はそのカーソルから後のすべてのページ
+                                                              #   担当者とマイルストーンがあればタイトルの後に付く
+                                                              #   --status S --field "Name=v" --iteration current|next|previous
+                                                              #   --assignee A|none --milestone T|none --labels a,b
+                                                              #   --repository Org/Repo --state open|closed|all --type issue|pr|draft
+                                                              #   --since YYYY-MM-DD --sort updated: どれもボード全体を読んで絞る
+                                                              #   --json: 全フィールドを名前で。状態・ラベル・担当者・マイルストーンも
+sekimore project summary --board 2 [--milestone T]            [project:read]  Status（--by <field>）ごと・担当者ごとの件数
+                                                              #   同じ絞り込みが使える。例: --iteration current
 sekimore project fields --board 2                             [project:read]  update-item に渡す field と option の id
 sekimore project add-item / update-item --board 2             [project:add_item] / [project:update_item]
                                                               #   add-item で足したばかりのアイテムは、しばらく project list に
