@@ -100,7 +100,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 |---|---|
 | `page show --page <id>` — ページをテキストで表示 | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語で探す。引用符・ワイルドカード・演算子は空白として扱う | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |
 | `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す | `read` |
 | `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
@@ -179,7 +179,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 |---|---|---|
 | ページ | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`、`GET /wiki/api/v2/pages/{id}/ancestors`、`GET /wiki/api/v2/pages/{id}/labels`、`GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
 | 一覧、検索 | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version,history` | `GET /rest/api/content/search?…`（同じ） |
-| 子、ツリー | 検索に `parent in (…)` を付けて 1 階層ずつ。スペースの最上位は `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
+| 子、ツリー | 検索に `parent in (…)` を付けて 1 階層ずつ。スペースの最上位は `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/content/{id}/child/page?expand=…` を 1 ページずつ（CQL は使わない）。スペースの最上位は `GET /rest/api/space/{key}/content/page?depth=root` |
 | コメント | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content`（`type: comment`） |
 | 作成 | `GET /wiki/api/v2/spaces?keys=…`、`POST /wiki/api/v2/pages` | `POST /rest/api/content`（`type: page`） |
 | 更新 | `PUT /wiki/api/v2/pages/{id}`（親とスペースは送らない） | `PUT /rest/api/content/{id}`（同じ） |

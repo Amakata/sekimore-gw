@@ -303,6 +303,34 @@ fn reply(status: u16, v: Value) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// #696: whether the `text ~ "…"` of a CQL query holds what Lucene's parser chokes on: an
+/// escaped quote or backslash (a lone `"`, a trailing `\`), or its operators at an end
+fn lucene_breaks(cql: &str) -> bool {
+    let Some(i) = cql.find("text ~ \"") else {
+        return false;
+    };
+    let mut raw = String::new();
+    let mut cs = cql[i + 8..].chars();
+    while let Some(c) = cs.next() {
+        match c {
+            '\\' => {
+                raw.push('\\');
+                raw.push(cs.next().unwrap_or_default());
+            }
+            '"' => break,
+            c => raw.push(c),
+        }
+    }
+    let v = raw.trim();
+    raw.contains('\\')
+        || ["*", "?", "(", ")", "[", "]", "{", "}", "~", "^", ":", "!"]
+            .iter()
+            .any(|x| v.starts_with(x) || v.contains(x))
+        || ["AND", "OR", "NOT"]
+            .iter()
+            .any(|x| v.ends_with(&format!(" {x}")) || v.starts_with(&format!("{x} ")) || v == *x)
+}
+
 fn answer(
     m: &mut Mock,
     dep: Dep,
@@ -345,6 +373,52 @@ fn answer(
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "spaces", sid]) => {
             let key = if *sid == "100" { "HB" } else { "XX" };
             (200, json!({"id": sid, "key": key}))
+        }
+        // #691: Data Center answers a CQL `parent` query with a 500, its text the server's
+        // #696: and a full-text value its query parser cannot read: a quote or a backslash in it
+        (Dep::DataCenter, "GET", ["rest", "api", "content", "search"])
+            if q["cql"].contains(" parent ") || lucene_breaks(&q["cql"]) =>
+        {
+            m.cqls.push(q["cql"].clone());
+            (
+                500,
+                json!({"statusCode": 500, "message": format!("java.lang.NullPointerException at {SECRET}")}),
+            )
+        }
+        // #691: Data Center's child pages of a page, expanded and paged by `start`
+        (Dep::DataCenter, "GET", ["rest", "api", "content", id, "child", "page"]) => {
+            let ids: Vec<String> = m
+                .pages
+                .iter()
+                .filter(|(_, p)| p.parent.as_deref() == Some(*id))
+                .map(|(k, _)| k.clone())
+                .collect();
+            let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+            let start: usize = q.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let results: Vec<Value> = ids
+                .iter()
+                .skip(start)
+                .take(limit)
+                .map(|k| {
+                    let v = m.v1(k, false);
+                    if m.bare_search {
+                        Mock::bare(v)
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let mut links = json!({"self": path});
+            if start + limit < ids.len() {
+                links["next"] = json!(format!(
+                    "/rest/api/content/{id}/child/page?limit={limit}&start={}",
+                    start + limit
+                ));
+            }
+            (
+                200,
+                json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
+            )
         }
         (Dep::Cloud, "GET", ["wiki", "rest", "api", "content", "search"])
         | (Dep::DataCenter, "GET", ["rest", "api", "content", "search"]) => {
@@ -2167,6 +2241,133 @@ async fn children_are_the_direct_ones_in_the_target() {
     }
 }
 
+/// #696: a search's text goes to Confluence as words: a lone quote, a backslash or the query
+/// syntax never reach its parser (the mock answers those with a 500, as Data Center did), and
+/// what is only syntax is refused.
+#[tokio::test]
+async fn a_search_s_text_is_words() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        for t in [
+            "\"",
+            "\"\"",
+            "\\",
+            "\\\"",
+            "*",
+            "( ) [ ] { }",
+            "- + ! ~ ^ : / && ||",
+        ] {
+            let (code, resp) =
+                call(&r, "/x/confluence/page/search", json!({"text": t}), "hb").await;
+            assert_eq!(code, 400, "{dep:?} {t:?}: {:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("no words"), "{t:?}");
+        }
+        for (t, want) in [
+            ("\"Guide\"", vec!["10", "11"]),
+            ("Guide\\", vec!["10", "11"]),
+            ("Guide*", vec!["10", "11"]),
+            ("(Guide)", vec!["10", "11"]),
+            ("AND", vec![]),
+            ("Guide\" OR space = \"XX", vec![]),
+            ("Guide\" or space = \"XX", vec![]),
+            (&format!("{SECRET}\" or ancestor = \"20"), vec![]),
+        ] {
+            let (code, resp) =
+                call(&r, "/x/confluence/page/search", json!({"text": t}), "hb").await;
+            assert_eq!(code, 200, "{dep:?} {t:?}: {:?}", resp.error);
+            assert_eq!(ids(&resp), want, "{dep:?} {t:?}");
+        }
+        // an operator at the end is a word in lower case
+        let (code, _) = call(
+            &r,
+            "/x/confluence/page/search",
+            json!({"text": "Guide child AND"}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?}");
+        let cqls = r.mock.lock().unwrap().cqls.clone();
+        assert!(
+            cqls.last().unwrap().contains("text ~ \"Guide child and\""),
+            "{cqls:?}"
+        );
+        for q in &cqls {
+            let text = &q[q.find("text ~ \"").unwrap() + 8..];
+            let text = &text[..text.find('"').unwrap()];
+            assert!(
+                !text.contains('\\') && !text.contains("AND") && !text.contains("OR"),
+                "{q}"
+            );
+            // the target's narrowing stays in front
+            assert!(
+                q.starts_with("space = \"HB\" and type = page and id not in (20)"),
+                "{q}"
+            );
+        }
+    }
+}
+
+/// #691: on Data Center, children and a tree ask no CQL `parent` query (the mock answers one
+/// with a 500, as Data Center did), and a 500's text stays out of the reply.
+#[tokio::test]
+async fn data_center_reads_children_by_its_children_call() {
+    let r = start_at(
+        Dep::DataCenter,
+        TARGETS,
+        true,
+        Some(("/confluence/", "/confluence")),
+    )
+    .await;
+    for (path, args) in [
+        ("children", json!({"under": "10"})),
+        ("tree", json!({})),
+        ("tree", json!({"under": "40", "depth": 6})),
+    ] {
+        let (code, resp) = call(
+            &r,
+            &format!("/x/confluence/page/{path}"),
+            args.clone(),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{path} {args}: {:?}", resp.error);
+        assert!(!ids(&resp).is_empty(), "{path} {args}");
+    }
+    let (_, resp) = call(&r, "/x/confluence/page/tree", json!({}), "hb").await;
+    assert_eq!(
+        lines(&resp),
+        [
+            "1 Home",
+            "  10 Guide",
+            "    11 Guide child",
+            "    70 Moving",
+            "    40 Writable … (2 children)",
+        ]
+    );
+    let (cqls, log) = {
+        let m = r.mock.lock().unwrap();
+        (m.cqls.clone(), m.log.clone())
+    };
+    assert!(cqls.iter().all(|q| !q.contains(" parent ")), "{cqls:?}");
+    assert!(
+        log.iter()
+            .any(|l| l == "GET /confluence/rest/api/content/10/child/page"),
+        "{log:?}"
+    );
+    // what Data Center says with a 500 is the audit's, not the agent's
+    let (code, resp) = call(
+        &r,
+        "/x/confluence/page/search",
+        json!({"text": "a parent page"}),
+        "hb",
+    )
+    .await;
+    assert_eq!(code, 502, "{:?}", resp.raw);
+    let e = resp.error.unwrap();
+    assert!(e.contains("Confluence answered 500"), "{e}");
+    assert!(!e.contains(SECRET) && !e.contains("NullPointer"), "{e}");
+}
+
 /// #670: a tree larger than one call reads is cut short, and says where to go on.
 #[tokio::test]
 async fn a_tree_larger_than_one_call_reads_says_which_branch_to_show() {
@@ -2185,17 +2386,19 @@ async fn a_tree_larger_than_one_call_reads_says_which_branch_to_show() {
         }
         let (code, resp) = call(&r, "/x/confluence/page/tree", json!({"under": "40"}), "hb").await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        // Cloud asks for 41's and 42's children together, Data Center one page at a time (#691):
+        // 42's, which has none, is read whole before the reads run out
+        let (forty_two, from) = match dep {
+            Dep::Cloud => ("  42 Agent's own … (not read)", "from 42"),
+            Dep::DataCenter => ("  42 Agent's own", "from 41"),
+        };
         assert_eq!(
             lines(&resp),
-            [
-                "40 Writable",
-                "  42 Agent's own … (not read)",
-                "  41 Writable child … (not read)",
-            ],
+            ["40 Writable", forty_two, "  41 Writable child … (not read)",],
             "{dep:?}"
         );
         let m = resp.message.unwrap();
-        assert!(m.contains("--under") && m.contains("from 42"), "{m}");
+        assert!(m.contains("--under") && m.contains(from), "{m}");
         assert!(!m.contains("Leaf") && !m.contains("Writable"), "{m}");
         // the branch on its own fits more
         let before = r.mock.lock().unwrap().log.len();

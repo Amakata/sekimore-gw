@@ -1,7 +1,7 @@
 //! #670: a target's pages as a tree — `page children`, `page tree`.
 //!
-//! Read level by level: the pages whose parent is one of the level above (`parent in (…)` with
-//! the target's CQL), each placed as a listing's are (#669) — with its ancestors always, since
+//! Read level by level: the pages whose parent is one of the level above (Cloud: `parent in (…)`
+//! with the target's CQL; Data Center: each page's children call, #691), each placed as a listing's are (#669) — with its ancestors always, since
 //! the tree is drawn from them — and held to the read rule here. A page outside the target is
 //! not shown, not counted and not followed. The level below the deepest shown is read for its
 //! counts only. One call makes at most [`READS`] reads upstream; a tree larger than that is cut
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
-use super::api::{Api, Page};
+use super::api::{Api, Deployment, Page};
 use crate::forge::sidecar::WireError;
 use crate::forge::target::ScopeRule;
 
@@ -140,7 +140,11 @@ impl Reader<'_> {
     ) -> Result<(BTreeMap<String, Vec<Page>>, BTreeSet<String>), WireError> {
         let mut kids: BTreeMap<String, Vec<Page>> = BTreeMap::new();
         let mut done = BTreeSet::new();
-        for batch in ids.chunks(BATCH) {
+        // #691: Data Center a page at a time by its children call, which takes no CQL; Cloud
+        // many at a time by `parent in (…)` with the target's CQL. Either way each child is held
+        // to the rule below
+        let dc = self.api.deployment == Deployment::DataCenter;
+        for batch in ids.chunks(if dc { 1 } else { BATCH }) {
             let cql = format!("{} and parent in ({})", self.cql, batch.join(", "));
             let mut cursor: Option<String> = None;
             let mut whole = true;
@@ -149,7 +153,11 @@ impl Reader<'_> {
                     whole = false;
                     break;
                 }
-                let found = self.api.search(&cql, PAGE, cursor.as_deref()).await?;
+                let found = if dc {
+                    self.api.dc_children(&batch[0], cursor.as_deref()).await?
+                } else {
+                    self.api.search(&cql, PAGE, cursor.as_deref()).await?
+                };
                 for p in found.pages {
                     // a page that cannot be read for want of reads: the batch is not whole
                     if !self.whole(&p) && self.left == 0 {

@@ -265,6 +265,36 @@ impl Settings {
     }
 }
 
+/// #696: `--text` as the words Confluence's full-text search takes. Inside the CQL string the
+/// value is a Lucene query, and Data Center answered a lone `"` with a 500: its query syntax
+/// (`" \ + - ! ( ) { } [ ] ^ ~ * ? : / & |`, `AND` `OR` `NOT`) is taken as spaces and lower
+/// case, so what is searched is words only. Nothing but spaces left is refused.
+fn search_words(t: &str) -> Result<String, WireError> {
+    let spaced: String = t
+        .chars()
+        .map(|c| {
+            if "\"\\+-!(){}[]^~*?:/&|".contains(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words: Vec<String> = spaced
+        .split_whitespace()
+        .map(|w| match w {
+            "AND" | "OR" | "NOT" | "TO" => w.to_lowercase(),
+            _ => w.to_string(),
+        })
+        .collect();
+    if words.is_empty() {
+        return Err(bad(
+            "--text: no words to look for (quotes, wildcards and operators are not taken)",
+        ));
+    }
+    Ok(words.join(" "))
+}
+
 /// A CQL string literal.
 pub fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -445,7 +475,7 @@ impl Confluence {
                     "--text: one line of 1 to {SEARCH_MAX} characters"
                 )));
             }
-            cql.push_str(&format!(" and text ~ {}", quote(t)));
+            cql.push_str(&format!(" and text ~ {}", quote(&search_words(t)?)));
         }
         let recent = Recent::read(call)?;
         if let Some(a) = &recent.author {
@@ -850,7 +880,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`); a deeper branch is folded as `… (N children)` (target, read)\n\
-             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages (target, read)\n\
+             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages for the words (quotes, wildcards and operators count as spaces) (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\

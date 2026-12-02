@@ -436,6 +436,29 @@ impl<'a> Api<'a> {
         })
     }
 
+    /// #691: one page of Data Center's child pages of `id`, each with where it is, paged by
+    /// `start`. Data Center answered the tree's CQL `parent in (…)` with a 500 whatever the
+    /// pages; this call asks for no CQL, and a page's children are what it is for.
+    pub async fn dc_children(&self, id: &str, start: Option<&str>) -> Result<Found, WireError> {
+        let mut path = format!(
+            "/rest/api/content/{id}/child/page?limit=100&expand=space,ancestors,metadata.labels,version,history"
+        );
+        if let Some(s) = start {
+            path.push_str(&format!("&start={}", enc(s)));
+        }
+        let v = self.get_ok(&path, "the pages under it").await?;
+        let results = v["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pages: Vec<Page> = results.iter().filter_map(from_v1).collect();
+        Ok(Found {
+            skipped: results.len() - pages.len(),
+            pages,
+            next: next_start(&v),
+        })
+    }
+
     /// #670: one page of the space's top-level pages (`depth=root`), each with where it is as
     /// far as the call says: Data Center's v1 content of the space (paged by `start`), Cloud's v2
     /// pages of the space (paged by its cursor; no labels, and a page above it only as

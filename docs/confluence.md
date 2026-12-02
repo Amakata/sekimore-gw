@@ -101,7 +101,7 @@ Data Center; the agent's commands are the same for both.
 |---|---|
 | `page show --page <id>` — a page as text | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words: quotes, wildcards and query operators count as spaces | `read` |
 | `page children --under <id>` — the direct children, each with how many it has | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`) | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
@@ -199,7 +199,7 @@ exactly what was checked.
 |---|---|---|
 | A page | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`, `GET /wiki/api/v2/pages/{id}/ancestors`, `GET /wiki/api/v2/pages/{id}/labels`, `GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
 | List, search | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version,history` | `GET /rest/api/content/search?…` (the same) |
-| Children, tree | the search with `parent in (…)`, a level at a time; the space's top: `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
+| Children, tree | the search with `parent in (…)`, a level at a time; the space's top: `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/content/{id}/child/page?expand=…`, a page at a time (no CQL); the space's top: `GET /rest/api/space/{key}/content/page?depth=root` |
 | Comment | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content` (`type: comment`) |
 | Create | `GET /wiki/api/v2/spaces?keys=…`, `POST /wiki/api/v2/pages` | `POST /rest/api/content` (`type: page`) |
 | Update | `PUT /wiki/api/v2/pages/{id}` (no parent or space sent) | `PUT /rest/api/content/{id}` (the same) |
