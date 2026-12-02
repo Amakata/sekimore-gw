@@ -1645,6 +1645,24 @@ async fn a_status_changed_meanwhile_is_said() {
     );
 }
 
+/// Asking for the status an issue already has changes nothing, whatever an older journal entry
+/// into that status says: no write, no false "changed while this ran".
+#[tokio::test]
+async fn the_status_an_issue_already_has_is_nothing_to_do() {
+    let r = start().await;
+    let to = json!({"id": 14, "status": "In Progress"});
+    let (code, resp) = call(&r, "/x/redmine/issue/status", to.clone(), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(writes(&r).len(), 1);
+    let (code, resp) = call(&r, "/x/redmine/issue/status", to, "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(
+        resp.message.as_deref(),
+        Some("issue #14 is already In Progress; nothing was done")
+    );
+    assert_eq!(writes(&r).len(), 1, "{:?}", writes(&r));
+}
+
 /// A Redmine without `allowed_statuses` is asked for its statuses instead.
 #[tokio::test]
 async fn an_older_redmine_s_statuses_are_read_from_the_list() {

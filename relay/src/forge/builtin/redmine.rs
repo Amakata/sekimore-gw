@@ -640,17 +640,25 @@ fn written_unread(scope: ItemScope, id: u64, what: &str, e: &WireError) -> Outco
 /// (`details: [{property: attr, name: status_id, old_value, new_value}]`). `None` when the issue
 /// has no such journal (Redmine read without them, or the change not recorded).
 fn changed_from(issue: &Value, to: u64) -> Option<u64> {
-    issue["journals"].as_array()?.iter().rev().find_map(|j| {
-        j["details"].as_array()?.iter().find_map(|d| {
-            let is_status = d["property"] == "attr" && d["name"] == "status_id";
-            let new = text_of(&d["new_value"]).parse::<u64>().ok();
-            if is_status && new == Some(to) {
-                text_of(&d["old_value"]).parse::<u64>().ok()
-            } else {
-                None
-            }
+    issue["journals"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(at, j)| {
+            let old = j["details"].as_array()?.iter().find_map(|d| {
+                let is_status = d["property"] == "attr" && d["name"] == "status_id";
+                let new = text_of(&d["new_value"]).parse::<u64>().ok();
+                if is_status && new == Some(to) {
+                    text_of(&d["old_value"]).parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })?;
+            // the latest by its id: the order of the list may follow the account's preference
+            Some(((int(&j["id"]).unwrap_or(0), at), old))
         })
-    })
+        .max_by_key(|(k, _)| *k)
+        .map(|(_, old)| old)
 }
 
 /// One value as text, as `--set` writes it.
@@ -931,6 +939,17 @@ impl Redmine {
                 "Redmine named a status without its id",
             )
         })?;
+        let from_id = int(&issue["status"]["id"]);
+        // nothing to change; and the journal would only show an older change into it
+        if from_id == Some(to_id) {
+            return Ok(Outcome {
+                message: Some(format!(
+                    "issue #{id} is already {to_name}; nothing was done"
+                )),
+                items: vec![item(scope, json!({"id": id, "status": to_name}))],
+                ..Outcome::default()
+            });
+        }
         if let Some(ts) = allowed_by_target {
             let (f, t) = (from.trim().to_lowercase(), to_name.trim().to_lowercase());
             let ok = ts
@@ -952,7 +971,6 @@ impl Redmine {
                 ));
             }
         }
-        let from_id = int(&issue["status"]["id"]);
         let body = json!({"issue": {"status_id": to_id}});
         r.send(
             Method::PUT,
@@ -1505,6 +1523,20 @@ mod tests {
 
     fn s(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    /// #675: the change into a status is the latest by journal id, whatever the list's order.
+    #[test]
+    fn the_change_into_a_status_is_the_latest_by_id() {
+        let d = |old: &str, new: &str| json!({"property": "attr", "name": "status_id", "old_value": old, "new_value": new});
+        let issue = json!({"journals": [
+            {"id": 9, "details": [d("3", "2")]},
+            {"id": 4, "details": [d("1", "2")]},
+            {"id": 7, "details": [{"property": "attr", "name": "subject"}]},
+        ]});
+        assert_eq!(changed_from(&issue, 2), Some(3));
+        assert_eq!(changed_from(&issue, 5), None);
+        assert_eq!(changed_from(&json!({}), 2), None);
     }
 
     /// #675: more is judged from Redmine's count and what it answered, at the edges of the count.
