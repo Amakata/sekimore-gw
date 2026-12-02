@@ -325,11 +325,34 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
 /// the message alone, which left a listing with a next page empty. `None`: not such a reply —
 /// the gateway's `{target, items}` shape only, so what a sidecar of one's own returns as `data`
 /// (which may hold an `items` of its own) prints as it did.
-fn render_target_reply(resp: &crate::api::types::ApiResponse) -> Option<String> {
+///
+/// #678: an item's `text` (an issue or a page as text) is printed as text after the JSON, not as
+/// a JSON string with `\n` in it; control characters other than line breaks and tabs are left
+/// out, since it is the service's untrusted text. What the agent sees is this.
+pub fn render_target_reply(resp: &crate::api::types::ApiResponse) -> Option<String> {
     let raw = resp.raw.as_ref()?;
     raw.get("target")?.as_str()?;
     raw.get("items")?.as_array()?;
-    let mut text = serde_json::to_string_pretty(raw).unwrap_or_default();
+    let mut raw = raw.clone();
+    let mut texts: Vec<String> = Vec::new();
+    for it in raw["items"].as_array_mut().into_iter().flatten() {
+        let Some(o) = it.as_object_mut() else {
+            continue;
+        };
+        if let Some(Value::String(t)) = o.get("text") {
+            texts.push(
+                t.chars()
+                    .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                    .collect(),
+            );
+            o.remove("text");
+        }
+    }
+    let mut text = serde_json::to_string_pretty(&raw).unwrap_or_default();
+    for t in texts {
+        text.push_str("\n\n");
+        text.push_str(t.trim_end());
+    }
     if let Some(m) = &resp.message {
         text.push('\n');
         text.push_str(m);
@@ -426,6 +449,27 @@ mod tests {
             ..resp.clone()
         };
         assert!(render_target_reply(&own).is_none());
+    }
+
+    /// #678: an item's text is printed as text, after the JSON, without control characters.
+    #[test]
+    fn an_item_s_text_is_printed_as_text() {
+        let resp = crate::api::types::ApiResponse {
+            ok: true,
+            raw: Some(serde_json::json!({"target": "ops", "items": [
+                {"key": "OPS-1", "text": "OPS-1  [Task] s\nstatus: Open\x1b[2J\tx\n"}
+            ]})),
+            ..Default::default()
+        };
+        let text = render_target_reply(&resp).unwrap();
+        assert!(
+            text.ends_with("}\n\nOPS-1  [Task] s\nstatus: Open[2J\tx"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("\"text\"") && !text.contains("\\n"),
+            "{text}"
+        );
     }
 
     fn list() -> RelayList {

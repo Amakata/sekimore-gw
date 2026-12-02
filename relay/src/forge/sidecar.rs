@@ -199,6 +199,10 @@ pub struct CallRecord {
     pub method: String,
     pub path: String,
     pub status: u16,
+    /// #678: what the service said of a refusal the agent is answered with a fixed text for (a
+    /// search's 400): for the operator, in the audit only. Short, no control characters
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -711,6 +715,7 @@ impl CallLog for Collected {
                 method: method.to_string(),
                 path: path.to_string(),
                 status,
+                detail: None,
             });
     }
 }

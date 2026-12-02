@@ -7,10 +7,16 @@
 //! | Search | `POST /rest/api/3/search/jql`, `nextPageToken` | `POST /rest/api/2/search`, `startAt` |
 //!
 //! A target is one Jira project (`project: OPS`), narrowed by issue type and label for reading
-//! and writing separately. An item's scope is `[project key]`, its labels and its issue type,
-//! always read from the issue as Jira has it at the time of the call: an issue moved to another
-//! project is where it is now. Before a write the issue is read again here and held to the
-//! target's rule, and written by its id.
+//! and writing separately; a write is held to the reading narrowing as well (#678: an issue the
+//! agent may not read is not written either). An item's scope is `[project key]`, its labels and
+//! its issue type, always read from the issue as Jira has it at the time of the call: an issue
+//! moved to another project is where it is now. Before a write the issue is read again here and
+//! held to the target's rule, and written by its id.
+//!
+//! #678: issue types are compared by Jira's id. The names a target writes are looked up in the
+//! project's issue types on each call that needs them; a name the project does not have (a typo,
+//! a renamed type, a name in another language than the account's) refuses the call rather than
+//! excluding nothing. An issue's scope then carries the target's own name for its type.
 
 pub mod adf;
 pub mod jql;
@@ -18,6 +24,7 @@ pub mod jql;
 use base64::Engine;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
@@ -26,6 +33,7 @@ use crate::forge::sidecar::WireError;
 use crate::forge::target::{
     known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem,
 };
+use crate::store::crypto::{self, Secret};
 use jql::Narrowing;
 
 pub struct Jira;
@@ -77,6 +85,14 @@ const BASE_FIELDS: &[&str] = &[
 
 const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 100;
+/// The furthest Data Center's `startAt` a `--next` may name
+const MAX_START: i64 = 1_000_000;
+/// The longest next-page token of Jira Cloud's the sidecar passes on, sealed ([`seal_token`])
+const JIRA_TOKEN_MAX: usize = 4096;
+/// The longest `--next` taken: a sealed token of [`JIRA_TOKEN_MAX`] and its envelope
+const TOKEN_MAX: usize = 8192;
+/// What a sealed token starts with: its format
+const TOKEN_TAG: &str = "j1.";
 
 /// A target's settings, read.
 #[derive(Debug, Clone, Default)]
@@ -107,6 +123,14 @@ impl Target {
                 "project {project:?} is not a Jira project key (letters, digits and _, starting with a letter)"
             ));
         }
+        // #678: Jira's keys are upper case, and the scope compares them as they are: `ops` would
+        // load and match nothing
+        if project.chars().any(|c| c.is_ascii_lowercase()) {
+            return Err(format!(
+                "project {project:?}: a Jira project key is upper case ({})",
+                project.to_ascii_uppercase()
+            ));
+        }
         let fields = string_list(s, "fields")?;
         // they go into a query string as they are written
         if let Some(f) = fields.iter().find(|f| {
@@ -127,38 +151,195 @@ impl Target {
                 "fields: {f} cannot be updated through the sidecar (moving an issue or its status has a command of its own, or none)"
             ));
         }
-        Ok(Target {
+        let t = Target {
             project,
             read: narrowing(s, "read")?,
             write: narrowing(s, "write")?,
             transitions: string_list(s, "transitions")?,
             fields,
             create_types: string_list(s, "create_types")?,
-        })
-    }
-
-    fn narrowing(&self, permission: &str) -> &Narrowing {
-        if permission == READ {
-            &self.read
-        } else {
-            &self.write
+        };
+        for (key, xs) in [
+            ("read_types", &t.read.types),
+            ("read_exclude_types", &t.read.exclude_types),
+            ("write_types", &t.write.types),
+            ("write_exclude_types", &t.write.exclude_types),
+            ("create_types", &t.create_types),
+            ("read_labels", &t.read.labels),
+            ("read_exclude_labels", &t.read.exclude_labels),
+            ("write_labels", &t.write.labels),
+            ("write_exclude_labels", &t.write.exclude_labels),
+        ] {
+            if xs.iter().any(|x| x.trim().is_empty()) {
+                return Err(format!("{key}: an empty name"));
+            }
         }
+        // a write is held to both narrowings: one that nothing could pass is a mistake
+        for (what, r, w) in [
+            ("labels", &t.read.labels, &t.write.labels),
+            ("types", &t.read.types, &t.write.types),
+        ] {
+            if !r.is_empty() && !w.is_empty() && both(folded(r), folded(w)).is_empty() {
+                return Err(format!(
+                    "read_{what} and write_{what} have none in common: a write needs an issue the target lets the agent read, so nothing could be written"
+                ));
+            }
+        }
+        Ok(t)
     }
 
     /// The rule, its type and label names folded to lower case as an item's scope is
-    /// ([`scope_of`]): a name written in another case than Jira's still excludes.
+    /// ([`scope_of`]): a name written in another case than Jira's still excludes. #678: a write's
+    /// rule is the reading narrowing's and the writing one's together — every exclusion of both;
+    /// where both take only some types or labels, those both take.
     fn rule(&self, permission: &str) -> ScopeRule {
-        let n = self.narrowing(permission);
-        let folded = |xs: &[String]| xs.iter().map(|x| fold(x)).collect();
-        ScopeRule {
+        let r = &self.read;
+        let mut rule = ScopeRule {
             root: self.project.clone(),
             subtree: false,
-            labels_only: folded(&n.labels),
-            labels_exclude: folded(&n.exclude_labels),
-            kinds_only: folded(&n.types),
-            kinds_exclude: folded(&n.exclude_types),
+            labels_only: folded(&r.labels),
+            labels_exclude: folded(&r.exclude_labels),
+            kinds_only: folded(&r.types),
+            kinds_exclude: folded(&r.exclude_types),
             ..ScopeRule::default()
+        };
+        if permission == READ {
+            return rule;
         }
+        let w = &self.write;
+        rule.labels_exclude = union(rule.labels_exclude, folded(&w.exclude_labels));
+        rule.kinds_exclude = union(rule.kinds_exclude, folded(&w.exclude_types));
+        rule.labels_only = both(rule.labels_only, folded(&w.labels));
+        rule.kinds_only = both(rule.kinds_only, folded(&w.types));
+        rule
+    }
+
+    /// The issue type names (folded) a command needing `permission` is held to: those its rule
+    /// names, and for `create` the types it creates. Empty: no type needs looking up.
+    fn type_names(&self, permission: &str) -> Vec<String> {
+        let mut out = folded(&self.read.types);
+        out = union(out, folded(&self.read.exclude_types));
+        if permission != READ {
+            out = union(out, folded(&self.write.types));
+            out = union(out, folded(&self.write.exclude_types));
+        }
+        if permission == CREATE {
+            out = union(out, folded(&self.create_types));
+        }
+        out
+    }
+}
+
+fn folded(xs: &[String]) -> Vec<String> {
+    union(Vec::new(), xs.iter().map(|x| fold(x)).collect())
+}
+
+/// Both lists' names, once each.
+fn union(mut a: Vec<String>, b: Vec<String>) -> Vec<String> {
+    for x in b {
+        if !a.contains(&x) {
+            a.push(x);
+        }
+    }
+    a
+}
+
+/// What two "only these" lists take together: either one when the other takes anything, else
+/// the names in both.
+fn both(a: Vec<String>, b: Vec<String>) -> Vec<String> {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b,
+        (_, true) => a,
+        _ => a.into_iter().filter(|x| b.contains(x)).collect(),
+    }
+}
+
+/// The issue types a target names, as the project has them (#678): each name, folded, with the
+/// ids it stands for in the project.
+#[derive(Debug, Default)]
+struct Types(Vec<(String, Vec<String>)>);
+
+/// A Jira id (an issue type's, an issue's): what may go into a query unquoted.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 18 && id.chars().all(|c| c.is_ascii_digit())
+}
+
+impl Types {
+    /// `names` (folded) looked up in a project's `issueTypes`, by name or by the untranslated
+    /// name Cloud gives, without case. A name the project does not have, or two names for one
+    /// type, is the operator's to fix: said for them (`sgw check`), never guessed at.
+    fn resolve(names: &[String], issue_types: &[Value]) -> Result<Types, String> {
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        let mut missing: Vec<&str> = Vec::new();
+        for n in names {
+            let mut ids: Vec<String> = issue_types
+                .iter()
+                .filter(|t| {
+                    [s(t, &["name"]), s(t, &["untranslatedName"])]
+                        .iter()
+                        .any(|x| !x.is_empty() && fold(x) == *n)
+                })
+                .map(|t| s(t, &["id"]).to_string())
+                .filter(|id| valid_id(id))
+                .collect();
+            ids.sort();
+            ids.dedup();
+            if ids.is_empty() {
+                missing.push(n);
+            } else {
+                out.push((n.clone(), ids));
+            }
+        }
+        if !missing.is_empty() {
+            let has: Vec<&str> = issue_types.iter().map(|t| s(t, &["name"])).collect();
+            return Err(format!(
+                "the project has no issue type {} (misspelt, renamed, or in another language than the sidecar's account?); it has {}",
+                missing.join(", "),
+                has.join(", ")
+            ));
+        }
+        for (i, (a, ai)) in out.iter().enumerate() {
+            if let Some((b, _)) = out[i + 1..]
+                .iter()
+                .find(|(_, bi)| ai.iter().any(|x| bi.contains(x)))
+            {
+                return Err(format!(
+                    "{a} and {b} are one issue type in the project; write one name for it"
+                ));
+            }
+        }
+        Ok(Types(out))
+    }
+
+    /// The ids of `names` (as a target writes them), for a query.
+    fn ids(&self, names: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for n in names {
+            let n = fold(n);
+            for (_, ids) in self.0.iter().filter(|(m, _)| *m == n) {
+                out = union(out, ids.clone());
+            }
+        }
+        out
+    }
+
+    /// The kind of an issue for its scope: the target's name for its type, found by id. A type
+    /// the target does not name keeps its own name, made unlike any the target writes; an issue
+    /// whose type has no id cannot be placed.
+    fn kind(&self, issue: &Value) -> Option<String> {
+        let id = s(issue, &["fields", "issuetype", "id"]);
+        if !valid_id(id) {
+            return None;
+        }
+        if let Some((n, _)) = self.0.iter().find(|(_, ids)| ids.iter().any(|x| x == id)) {
+            return Some(n.clone());
+        }
+        let own = fold(s(issue, &["fields", "issuetype", "name"]));
+        Some(if self.0.iter().any(|(n, _)| *n == own) {
+            format!("{own} (id {id})")
+        } else {
+            own
+        })
     }
 }
 
@@ -333,6 +514,69 @@ impl<'a> Api<'a> {
         self.ok(Method::GET, &path, None, &format!("issue {key}"))
             .await
     }
+
+    /// The issue as Jira has it now, or `None` where Jira does not show it to the sidecar's
+    /// account (404, or 403): either is answered like an issue outside the target, which a
+    /// refusal of its own would tell apart.
+    async fn issue_if_shown(
+        &self,
+        key: &str,
+        fields: &[String],
+    ) -> Result<Option<Value>, WireError> {
+        match self.issue(key, fields).await {
+            Ok(i) => Ok(Some(i)),
+            Err(e) if [403, 404].contains(&e.status) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// #678: the ids of the custom fields that hold rich text (a paragraph field, `textarea`):
+    /// Cloud takes them in ADF only.
+    async fn rich_text_fields(&self) -> Result<Vec<String>, WireError> {
+        let v = self
+            .ok(Method::GET, "/field", None, "the field list")
+            .await?;
+        Ok(v.as_array()
+            .map(|xs| {
+                xs.iter()
+                    .filter(|f| s(f, &["schema", "custom"]).ends_with(":textarea"))
+                    .map(|f| s(f, &["id"]).to_string())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    /// #678: the issue types a command needing `permission` is held to, looked up in the
+    /// target's project; `None` when the target names none. A name the project does not have
+    /// refuses the call: the agent is told to ask for `sgw check`, the audit has which.
+    async fn types(&self, t: &Target, permission: &str) -> Result<Option<Types>, WireError> {
+        let names = t.type_names(permission);
+        if names.is_empty() {
+            return Ok(None);
+        }
+        let refused = |why: &str| {
+            self.call.upstream.note(why);
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the target's issue types could not be looked up in its Jira project, so nothing was done; ask a human to run `sgw check`, which says why",
+            )
+        };
+        let (status, v) = self
+            .send(Method::GET, &format!("/project/{}", t.project), None)
+            .await?;
+        if !(200..300).contains(&status) {
+            if status == 401 || status == 429 {
+                return Err(upstream_error(status, &v, "the project"));
+            }
+            return Err(refused(&format!("project {}: {status}", t.project)));
+        }
+        let Some(list) = v["issueTypes"].as_array() else {
+            return Err(refused("the project's answer has no issueTypes"));
+        };
+        Types::resolve(&names, list)
+            .map(Some)
+            .map_err(|e| refused(&e))
+    }
 }
 
 /// What Jira's refusal means for the agent. Jira's own messages are kept short; they are about the
@@ -392,17 +636,22 @@ fn s<'v>(v: &'v Value, path: &[&str]) -> &'v str {
     at.as_str().unwrap_or_default()
 }
 
-/// Where an issue is, from what Jira says of it, its labels and type folded ([`fold`]). Without a
-/// project it cannot be placed: no scope.
-fn scope_of(issue: &Value) -> Option<ItemScope> {
+/// Where an issue is, from what Jira says of it, its labels and type folded ([`fold`]); with
+/// `types`, its type as the target names it ([`Types::kind`]). Without a project, or without a
+/// type id where types are compared, it cannot be placed: no scope.
+fn scope_of(issue: &Value, types: Option<&Types>) -> Option<ItemScope> {
     let project = s(issue, &["fields", "project", "key"]);
     if project.is_empty() {
         return None;
     }
+    let kind = match types {
+        Some(t) => t.kind(issue)?,
+        None => fold(s(issue, &["fields", "issuetype", "name"])),
+    };
     Some(ItemScope {
         path: vec![project.to_string()],
         labels: labels_of(issue).iter().map(|l| fold(l)).collect(),
-        kind: fold(s(issue, &["fields", "issuetype", "name"])),
+        kind,
     })
 }
 
@@ -415,6 +664,16 @@ fn labels_of(issue: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// `a, b,,c` as the labels `a`, `b`, `c`.
+fn split_labels(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// One issue of a listing, as the agent gets it.
@@ -503,7 +762,11 @@ fn relative(minutes: i64) -> String {
     jql::quote(&format!("-{minutes}m"))
 }
 
-/// A field's value as a line of text.
+/// What [`field_text`] shows for a value it does not know the shape of.
+const NOT_SHOWN: &str = "(not shown)";
+
+/// A field's value as a line of text. #678: an object is shown by its name only; one without
+/// (issue links, a parent) is not shown, since it can name issues outside the target.
 fn field_text(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
@@ -513,12 +776,12 @@ fn field_text(v: &Value) -> String {
             if o.get("type").and_then(Value::as_str) == Some("doc") {
                 return adf::to_text(v);
             }
-            for k in ["displayName", "name", "value", "key"] {
+            for k in ["displayName", "name", "value"] {
                 if let Some(s) = o.get(k).and_then(Value::as_str) {
                     return s.to_string();
                 }
             }
-            v.to_string()
+            NOT_SHOWN.to_string()
         }
         other => other.to_string(),
     }
@@ -539,12 +802,66 @@ fn limit(call: &Call<'_>) -> Result<i64, WireError> {
     Ok(n)
 }
 
-/// A page token as the agent may pass it back: an opaque word, never prose from the service.
-fn usable_token(t: &str) -> bool {
-    !t.is_empty()
-        && t.len() <= 1024
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+/=_-.".contains(c))
+/// #678: Jira Cloud's next-page token can carry the query, the target's narrowing in it, which the
+/// agent is not told. The agent gets it sealed (AES-256-GCM) under a key made from the sidecar's
+/// credential, bound to the target: opaque to it, and only a token the sidecar gave for this
+/// target ever reaches Jira. The sidecar keeps nothing between calls.
+fn token_key(api: &Api<'_>) -> Secret {
+    let mut h = Sha256::new();
+    h.update(b"sekimore jira next-page token v1\0");
+    h.update(api.auth.as_bytes());
+    Secret::new(h.finalize().to_vec())
+}
+
+fn token_aad(target: &str, project: &str) -> Vec<u8> {
+    format!("jira next page\0{target}\0{project}").into_bytes()
+}
+
+fn seal_token(api: &Api<'_>, t: &Target, raw: &str) -> Result<String, WireError> {
+    let target = api.call.target()?.name.as_str();
+    let (nonce, ct) = crypto::seal(
+        &token_key(api),
+        &token_aad(target, &t.project),
+        raw.as_bytes(),
+    )
+    .map_err(|e| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("seal the next-page token: {e}"),
+        )
+    })?;
+    let mut bytes = nonce;
+    bytes.extend(ct);
+    Ok(format!(
+        "{TOKEN_TAG}{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+/// The token Jira gave, from what the agent passed back; refused unless the sidecar sealed it
+/// for this target.
+fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<String, WireError> {
+    let bad = || {
+        err(
+            StatusCode::BAD_REQUEST,
+            "--next is not a token a previous page of this target gave; give it as printed, with the same options",
+        )
+    };
+    let body = given
+        .strip_prefix(TOKEN_TAG)
+        .filter(|b| given.len() <= TOKEN_MAX && !b.is_empty())
+        .ok_or_else(bad)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body)
+        .map_err(|_| bad())?;
+    if bytes.len() <= crypto::NONCE_LEN {
+        return Err(bad());
+    }
+    let (nonce, ct) = bytes.split_at(crypto::NONCE_LEN);
+    let target = api.call.target()?.name.as_str();
+    let raw = crypto::open(&token_key(api), &token_aad(target, &t.project), nonce, ct)
+        .map_err(|_| bad())?;
+    String::from_utf8(raw.as_bytes().to_vec()).map_err(|_| bad())
 }
 
 impl Jira {
@@ -590,21 +907,38 @@ impl Jira {
         if let Some(w) = &people.author {
             extra.push(format!("reporter = {}", user(w)));
         }
-        let constraint = jql::constraint(&t.project, &t.read);
-        let wrap = |extra: &[String]| {
-            jql::wrap_with(&constraint, agent_jql, extra, sort)
+        let wrap = |constraint: &str, extra: &[String]| {
+            jql::wrap_with(constraint, agent_jql, extra, sort)
                 .map_err(|e| err(StatusCode::BAD_REQUEST, format!("--jql: {e}")))
         };
-        // the agent's query is checked before anything is asked of Jira, `/myself` included
-        let mut jql = wrap(&extra)?;
+        // the agent's query, the limit and the token are checked before anything is asked of
+        // Jira, `/myself` and the project's issue types included
+        wrap(&jql::constraint(&t.project, &t.read), &extra)?;
         let max = limit(call)?;
         let next = call.arg_str("next").unwrap_or_default();
-        if !next.is_empty() && !usable_token(next) {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                "--next is the token a previous page gave",
-            ));
-        }
+        let cloud_next = if api.cloud && !next.is_empty() {
+            Some(open_token(&api, &t, next)?)
+        } else {
+            None
+        };
+        let start: i64 = if api.cloud || next.is_empty() {
+            0
+        } else {
+            next.parse()
+                .ok()
+                .filter(|n| (0..=MAX_START).contains(n))
+                .ok_or_else(|| {
+                    err(
+                        StatusCode::BAD_REQUEST,
+                        "--next is the token a previous page gave",
+                    )
+                })?
+        };
+        let types = api.types(&t, READ).await?;
+        let constraint = match &types {
+            Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
+            None => jql::constraint(&t.project, &t.read),
+        };
         if let Some(w) = &people.updated_by {
             // `updatedBy()` takes a user, not `currentUser()`: `me` is the sidecar's account
             let id = match w {
@@ -628,55 +962,67 @@ impl Jira {
                 Some(m) => format!("issue in updatedBy({}, {})", jql::quote(&id), relative(m)),
                 None => format!("issue in updatedBy({})", jql::quote(&id)),
             });
-            jql = wrap(&extra)?;
         }
+        let jql = wrap(&constraint, &extra)?;
         let fields: Vec<&str> = BASE_FIELDS.to_vec();
-        let (v, more) = if api.cloud {
+        let (path, body) = if api.cloud {
             let mut body = json!({"jql": jql, "maxResults": max, "fields": fields});
-            if !next.is_empty() {
-                body["nextPageToken"] = Value::from(next);
+            if let Some(n) = &cloud_next {
+                body["nextPageToken"] = Value::from(n.as_str());
             }
-            let v = api
-                .ok(Method::POST, "/search/jql", Some(&body), "the search")
-                .await?;
-            let token = v["nextPageToken"].as_str().unwrap_or_default().to_string();
+            ("/search/jql", body)
+        } else {
+            (
+                "/search",
+                json!({"jql": jql, "startAt": start, "maxResults": max, "fields": fields}),
+            )
+        };
+        let (status, v) = api.send(Method::POST, path, Some(&body)).await?;
+        if status == 400 {
+            // #678: Jira's text can confirm an issue outside the target exists (`issuekey =
+            // OTHER-5`) or speak of the target's own condition: the operator reads it in the audit
+            let said = jira_messages(&v);
+            call.upstream.note(said.strip_prefix(": ").unwrap_or(&said));
+            let hint = if people.updated_by.is_some() {
+                " --updated-by uses JQL's updatedBy(), which not every Jira has."
+            } else {
+                ""
+            };
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("Jira refused the query (400): a field, function or value in it is not one Jira takes, or the syntax is wrong.{hint} Jira's own words are not passed on; they are in the gateway's audit"),
+            ));
+        }
+        if !(200..300).contains(&status) {
+            return Err(upstream_error(status, &v, "the search"));
+        }
+        let more = if api.cloud {
+            let token = v["nextPageToken"].as_str().unwrap_or_default();
             let last = v["isLast"].as_bool().unwrap_or(token.is_empty());
-            // a token the agent could not pass back is said, not dropped: a missing page would
-            // read as the end of the results
-            if !last && !usable_token(&token) {
+            if last {
+                None
+            } else if token.is_empty() || token.len() > JIRA_TOKEN_MAX {
+                // a token not passed on is said, not dropped: a missing page would read as the
+                // end of the results
                 return Err(err(
                     StatusCode::BAD_GATEWAY,
                     "Jira gave a next-page token the sidecar does not pass on, so the results are not complete; narrow the search, and report it to a human",
                 ));
-            }
-            let more = (!last).then_some(token);
-            (v, more)
-        } else {
-            let start: i64 = if next.is_empty() {
-                0
             } else {
-                next.parse().map_err(|_| {
-                    err(
-                        StatusCode::BAD_REQUEST,
-                        "--next is the token a previous page gave",
-                    )
-                })?
-            };
-            let body = json!({"jql": jql, "startAt": start, "maxResults": max, "fields": fields});
-            let v = api
-                .ok(Method::POST, "/search", Some(&body), "the search")
-                .await?;
+                Some(seal_token(&api, &t, token)?)
+            }
+        } else {
             let got = v["issues"].as_array().map_or(0, Vec::len) as i64;
             let total = v["total"].as_i64().unwrap_or(0);
-            let more = (got > 0 && start + got < total).then(|| (start + got).to_string());
-            (v, more)
+            let end = start.saturating_add(got);
+            (got > 0 && end < total).then(|| end.to_string())
         };
         let items = v["issues"]
             .as_array()
             .map(|xs| {
                 xs.iter()
                     .map(|i| ScopedItem {
-                        scope: scope_of(i),
+                        scope: scope_of(i, types.as_ref()),
                         data: summary_of(i),
                     })
                     .collect()
@@ -701,13 +1047,23 @@ impl Jira {
             "created".into(),
         ];
         fields.extend(t.fields.iter().cloned());
-        let issue = match api.issue(&key, &fields).await {
-            Ok(i) => i,
-            // answered like an issue outside the target: a 404 here would tell the two apart
-            Err(e) if e.status == StatusCode::NOT_FOUND.as_u16() => return Ok(Outcome::default()),
-            Err(e) => return Err(e),
+        let want = call
+            .args
+            .get("comments")
+            .and_then(Value::as_i64)
+            .unwrap_or(DEFAULT_LIMIT);
+        if !(0..=MAX_LIMIT).contains(&want) {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("--comments is 0 to {MAX_LIMIT}"),
+            ));
+        }
+        let types = api.types(&t, READ).await?;
+        // answered like an issue outside the target: a 404 here would tell the two apart
+        let Some(issue) = api.issue_if_shown(&key, &fields).await? else {
+            return Ok(Outcome::default());
         };
-        let scope = scope_of(&issue);
+        let scope = scope_of(&issue, types.as_ref());
         // outside the target: no comments are read, and the gateway leaves the item out
         if scope
             .as_ref()
@@ -720,17 +1076,6 @@ impl Jira {
                 }],
                 ..Outcome::default()
             });
-        }
-        let want = call
-            .args
-            .get("comments")
-            .and_then(Value::as_i64)
-            .unwrap_or(DEFAULT_LIMIT);
-        if !(0..=MAX_LIMIT).contains(&want) {
-            return Err(err(
-                StatusCode::BAD_REQUEST,
-                format!("--comments is 0 to {MAX_LIMIT}"),
-            ));
         }
         let id = s(&issue, &["id"]).to_string();
         let id = if valid_issue_key(&id) {
@@ -798,31 +1143,34 @@ impl Jira {
     }
 
     /// The issue a write acts on, read now and held to the target's rule for `permission` by the
-    /// sidecar itself as well: it may have moved since `/locate`.
+    /// sidecar itself as well: it may have moved since `/locate`. Gone, moved out, or no longer
+    /// placeable: one refusal, so that a write does not tell them apart.
     async fn writable(
         &self,
         api: &Api<'_>,
         t: &Target,
+        types: Option<&Types>,
         permission: &str,
         key: &str,
     ) -> Result<(Value, ItemScope), WireError> {
-        let issue = api.issue(key, &[]).await?;
-        let Some(scope) = scope_of(&issue) else {
-            return Err(err(
-                StatusCode::BAD_GATEWAY,
-                format!("Jira did not say which project {key} is in; nothing was done"),
-            ));
-        };
-        if t.rule(permission).admits(&scope).is_err() {
-            return Err(err(
+        let issue = api.issue_if_shown(key, &[]).await?;
+        let placed = issue.as_ref().and_then(|i| {
+            scope_of(i, types)
+                .filter(|sc| t.rule(permission).admits(sc).is_ok())
+                .map(|sc| (i.clone(), sc))
+        });
+        placed.ok_or_else(|| {
+            err(
                 StatusCode::FORBIDDEN,
                 format!(
                     "{key} is not in the target {}; nothing was done",
-                    api.call.target()?.name
+                    api.call
+                        .target()
+                        .map(|t| t.name.as_str())
+                        .unwrap_or_default()
                 ),
-            ));
-        }
-        Ok((issue, scope))
+            )
+        })
     }
 
     fn id_of(issue: &Value, key: &str) -> String {
@@ -870,8 +1218,10 @@ impl Jira {
             .unwrap_or_default())
     }
 
-    /// `--set name=value`, each a field the target names: what Jira's `fields` gets.
-    fn updates(
+    /// `--set name=value`, each a field the target names: what Jira's `fields` gets. Run only
+    /// once the issue is admitted (#678): its refusals name fields, and an issue outside the
+    /// target is not to be told apart from a missing one by them.
+    async fn updates(
         api: &Api<'_>,
         t: &Target,
         sets: &[String],
@@ -891,7 +1241,7 @@ impl Jira {
                 "give --set <field>=<value> at least once",
             ));
         }
-        let mut out = Map::new();
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
         for set in sets {
             let Some((name, value)) = set.split_once('=') else {
                 return Err(err(
@@ -910,20 +1260,26 @@ impl Jira {
                     ),
                 ));
             }
+            pairs.push((name, value));
+        }
+        // #678: Cloud takes a paragraph (multi-line text) custom field in ADF only
+        let rich = if api.cloud && pairs.iter().any(|(n, _)| n.starts_with("customfield_")) {
+            api.rich_text_fields().await?
+        } else {
+            Vec::new()
+        };
+        let mut out = Map::new();
+        for (name, value) in pairs {
             let v = match name {
                 "description" | "environment" => api.body_text(value),
                 "summary" => Value::String(value.to_string()),
-                "labels" => Value::Array(
-                    value
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .map(Value::from)
-                        .collect(),
-                ),
+                "labels" => {
+                    Value::Array(split_labels(value).into_iter().map(Value::from).collect())
+                }
                 "priority" => json!({"name": value}),
                 "assignee" if api.cloud => json!({"accountId": value}),
                 "assignee" => json!({"name": value}),
+                _ if rich.iter().any(|r| r == name) => api.body_text(value),
                 // a custom field: JSON when it reads as JSON, a string otherwise
                 _ => {
                     serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
@@ -944,36 +1300,20 @@ impl Jira {
         after
     }
 
-    /// An update may not take an issue out of what the target excludes: a label or a type
-    /// excluded for reading or writing stays, and an issue the target does not let the agent read
-    /// is not made readable by its labels or type.
-    fn keeps_exclusions(
-        t: &Target,
-        before: &ItemScope,
-        after: &ItemScope,
-    ) -> Result<(), WireError> {
-        let read = t.rule(READ);
-        if read.admits(before).is_err() && read.admits(after).is_ok() {
-            return Err(err(
-                StatusCode::FORBIDDEN,
-                "the update would make an issue the target does not let you read readable; nothing was done",
-            ));
-        }
-        // the scopes are folded; so are the names they are compared with
-        for n in [&t.read, &t.write] {
-            let excluded = |xs: &[String], name: &str| xs.iter().any(|x| fold(x) == name);
-            if let Some(l) = before
-                .labels
-                .iter()
-                .find(|l| excluded(&n.exclude_labels, l) && !after.labels.contains(l))
-            {
-                return Err(err(StatusCode::FORBIDDEN, format!("the label {l} is excluded by the target and cannot be removed; nothing was done")));
-            }
-            if excluded(&n.exclude_types, &before.kind) && after.kind != before.kind {
-                return Err(err(StatusCode::FORBIDDEN, "the issue type is excluded by the target and cannot be changed; nothing was done"));
-            }
-        }
-        Ok(())
+    /// #678: for `/locate`, where an issue would be after `--set labels=…`, read leniently: never
+    /// an error. What is wrong with the `--set`s is said by `run`, once the gateway has admitted
+    /// the issue; said here, it would tell an issue outside the target from a missing one.
+    fn located_after(scope: &ItemScope, sets: &[String]) -> Option<ItemScope> {
+        let labels = sets
+            .iter()
+            .filter_map(|s| s.split_once('='))
+            .filter(|(n, _)| n.trim() == "labels")
+            .map(|(_, v)| v)
+            .next_back()?;
+        Some(ItemScope {
+            labels: split_labels(labels).iter().map(|l| fold(l)).collect(),
+            ..scope.clone()
+        })
     }
 
     /// What `create` would make, and where (folded, as [`scope_of`]), with the type's name as the
@@ -1194,24 +1534,20 @@ impl Builtin for Jira {
             return Ok(vec![Self::to_create(call, &t)?.0]);
         }
         let key = Self::key(call)?;
-        let issue = match api.issue(&key, &[]).await {
-            Ok(i) => i,
-            // unplaceable, so refused like an issue outside the target: a 404 would tell the two
-            // apart
-            Err(e) if e.status == StatusCode::NOT_FOUND.as_u16() => {
-                return Ok(vec![ItemScope::default()])
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(scope) = scope_of(&issue) else {
+        let types = api.types(&t, call.permission).await?;
+        // #678: where the issue is, and nothing else. Missing, not shown, or unplaceable: refused
+        // by the gateway like an issue outside the target, with the same words. Nothing that can
+        // fail on the command's own arguments runs here: its refusal would tell the two apart
+        let Some(scope) = api
+            .issue_if_shown(&key, &[])
+            .await?
+            .and_then(|i| scope_of(&i, types.as_ref()))
+        else {
             return Ok(vec![ItemScope::default()]);
         };
         let mut out = vec![scope.clone()];
         if call.command == "issue update" {
-            let fields = Self::updates(&api, &t, &call.arg_list("set"))?;
-            let after = Self::after_update(&scope, &fields);
-            Self::keeps_exclusions(&t, &scope, &after)?;
-            out.push(after);
+            out.extend(Self::located_after(&scope, &call.arg_list("set")));
         }
         Ok(out)
     }
@@ -1235,6 +1571,7 @@ impl Builtin for Jira {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
         let permission = call.permission;
+        let types = api.types(&t, permission).await?;
         if call.command == "issue create" {
             let (scope, kind) = Self::to_create(call, &t)?;
             if t.rule(CREATE).admits(&scope).is_err() {
@@ -1243,9 +1580,15 @@ impl Builtin for Jira {
                     "the issue would not be in the target; nothing was done",
                 ));
             }
+            // by id where the type was looked up: the name the target writes may be another
+            // language's than the account's
+            let issuetype = match types.as_ref().map(|ty| ty.ids(std::slice::from_ref(&kind))) {
+                Some(ids) if ids.len() == 1 => json!({"id": ids[0]}),
+                _ => json!({"name": kind}),
+            };
             let mut fields = json!({
                 "project": {"key": t.project},
-                "issuetype": {"name": kind},
+                "issuetype": issuetype,
                 "summary": call.arg_str("summary").unwrap_or_default(),
             });
             if let Some(d) = call.arg_str("description") {
@@ -1267,7 +1610,9 @@ impl Builtin for Jira {
             return Ok(Self::done(scope, &key, "created"));
         }
         let key = Self::key(call)?;
-        let (issue, scope) = self.writable(&api, &t, permission, &key).await?;
+        let (issue, scope) = self
+            .writable(&api, &t, types.as_ref(), permission, &key)
+            .await?;
         let id = Self::id_of(&issue, &key);
         let key = match s(&issue, &["key"]) {
             k if valid_issue_key(k) => k.to_string(),
@@ -1325,9 +1670,9 @@ impl Builtin for Jira {
                 Ok(Self::done(scope, &key, &format!("transition {name} done")))
             }
             "issue update" => {
-                let fields = Self::updates(&api, &t, &call.arg_list("set"))?;
+                let fields = Self::updates(&api, &t, &call.arg_list("set")).await?;
                 let after = Self::after_update(&scope, &fields);
-                Self::keeps_exclusions(&t, &scope, &after)?;
+                // the issue is admitted (#678: reading's exclusions included), and stays so
                 if t.rule(UPDATE).admits(&after).is_err() {
                     return Err(err(
                         StatusCode::FORBIDDEN,
@@ -1370,11 +1715,57 @@ impl Builtin for Jira {
         .filter(|c| !c.is_control())
         .take(200)
         .collect::<String>();
-        Ok(format!(
+        let signed_in = format!(
             "{} ({}): signed in as {who}",
             call.service.site(),
             call.service.deployment.as_deref().unwrap_or_default()
-        ))
+        );
+        // #678: each target's project, and every issue type it names, as Jira has them: a name
+        // the project does not have would otherwise refuse every call that needs it
+        let mut wrong: Vec<String> = Vec::new();
+        for wt in call.targets {
+            let t = match Target::read(&wt.settings) {
+                Ok(t) => t,
+                Err(e) => {
+                    wrong.push(format!("target {}: {e}", wt.name));
+                    continue;
+                }
+            };
+            let (status, v) = api
+                .send(Method::GET, &format!("/project/{}", t.project), None)
+                .await?;
+            if !(200..300).contains(&status) {
+                if status == 401 || status == 429 {
+                    return Err(upstream_error(status, &v, "the project"));
+                }
+                wrong.push(format!(
+                    "target {}: project {} does not exist, or the sidecar's account cannot see it ({status})",
+                    wt.name, t.project
+                ));
+                continue;
+            }
+            let names = t.type_names(CREATE);
+            if names.is_empty() {
+                continue;
+            }
+            let list = v["issueTypes"].as_array().cloned().unwrap_or_default();
+            if let Err(e) = Types::resolve(&names, &list) {
+                wrong.push(format!("target {}: {e}", wt.name));
+            }
+        }
+        if !wrong.is_empty() {
+            let said: String = wrong
+                .join("; ")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(2000)
+                .collect();
+            return Err(err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("{signed_in}, but {said}"),
+            ));
+        }
+        Ok(signed_in)
     }
 }
 
@@ -1394,11 +1785,11 @@ mod tests {
         let r = Jira.scope_rule(&ok, READ).unwrap();
         assert_eq!(r.root, "OPS");
         assert_eq!(r.labels_exclude, ["secret"]);
-        assert!(Jira
-            .scope_rule(&ok, COMMENT)
-            .unwrap()
-            .labels_exclude
-            .is_empty());
+        // #678: a write is held to reading's exclusions too
+        assert_eq!(
+            Jira.scope_rule(&ok, COMMENT).unwrap().labels_exclude,
+            ["secret"]
+        );
         for (bad, says) in [
             (
                 json!({"read_exclude_label": ["x"], "project": "OPS"}),
@@ -1406,13 +1797,28 @@ mod tests {
             ),
             (json!({}), "project is required"),
             (json!({"project": "OPS AND x"}), "not a Jira project key"),
+            // #678: a lower-case key loads and matches nothing
+            (json!({"project": "ops"}), "upper case (OPS)"),
+            (json!({"project": "Ops"}), "upper case (OPS)"),
             (
                 json!({"project": "OPS", "fields": ["IssueType"]}),
                 "cannot be updated",
             ),
+            (
+                json!({"project": "OPS", "read_exclude_types": [" "]}),
+                "an empty name",
+            ),
+            (
+                json!({"project": "OPS", "read_labels": ["a"], "write_labels": ["b"]}),
+                "none in common",
+            ),
+            (
+                json!({"project": "OPS", "read_types": ["Task"], "write_types": ["Bug"]}),
+                "none in common",
+            ),
         ] {
-            let e = Jira.scope_rule(&settings(bad), READ).unwrap_err();
-            assert!(e.contains(says), "{says}: {e}");
+            let e = Jira.scope_rule(&settings(bad.clone()), READ).unwrap_err();
+            assert!(e.contains(says), "{bad} {says}: {e}");
         }
     }
 
@@ -1450,12 +1856,12 @@ mod tests {
         let t = Target::read(&settings(json!({
             "project": "OPS",
             "read_exclude_labels": ["SECRET"],
-            "read_types": ["task"],
+            "read_types": ["task", "bug"],
             "write_exclude_types": ["BUG"],
         })))
         .unwrap();
         let issue = |labels: &[&str], kind: &str| {
-            scope_of(&json!({"fields": {"project": {"key": "OPS"}, "labels": labels, "issuetype": {"name": kind}}})).unwrap()
+            scope_of(&json!({"fields": {"project": {"key": "OPS"}, "labels": labels, "issuetype": {"name": kind}}}), None).unwrap()
         };
         assert!(t.rule(READ).admits(&issue(&["Secret"], "Task")).is_err());
         assert!(t.rule(READ).admits(&issue(&["secret"], "Task")).is_err());
@@ -1466,41 +1872,117 @@ mod tests {
         assert!(t.rule(COMMENT).admits(&issue(&[], "Task")).is_ok());
     }
 
+    /// #678: a write's rule is reading's and writing's together: every exclusion of both, and
+    /// only what both narrow to.
     #[test]
-    fn an_update_keeps_the_exclusions() {
-        // scopes are folded, as scope_of makes them; the configuration's case does not matter
-        let t = Target::read(&settings(json!({"project": "OPS", "read_exclude_labels": ["Secret"], "write_exclude_types": ["Epic"]}))).unwrap();
-        let before = ItemScope {
+    fn a_write_is_held_to_the_reading_narrowing_too() {
+        let t = Target::read(&settings(json!({
+            "project": "OPS",
+            "read_exclude_labels": ["Secret"],
+            "read_exclude_types": ["Epic"],
+            "read_labels": ["public", "team"],
+            "write_labels": ["team", "ops"],
+            "read_types": ["Task", "Bug"],
+            "write_types": ["bug"],
+            "write_exclude_labels": ["frozen"],
+        })))
+        .unwrap();
+        let sc = |labels: &[&str], kind: &str| ItemScope {
             path: vec!["OPS".into()],
-            labels: vec!["secret".into(), "a".into()],
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            kind: kind.into(),
+        };
+        for p in [COMMENT, TRANSITION, UPDATE, CREATE] {
+            let r = t.rule(p);
+            assert!(r.admits(&sc(&["team"], "bug")).is_ok(), "{p}");
+            // read excludes it
+            assert!(r.admits(&sc(&["team", "secret"], "bug")).is_err(), "{p}");
+            // write excludes it
+            assert!(r.admits(&sc(&["team", "frozen"], "bug")).is_err(), "{p}");
+            // readable, not writable: only reading takes `public`; only writing takes `ops`
+            assert!(r.admits(&sc(&["public"], "bug")).is_err(), "{p}");
+            assert!(r.admits(&sc(&["ops"], "bug")).is_err(), "{p}");
+            // `task` is read, not written
+            assert!(r.admits(&sc(&["team"], "task")).is_err(), "{p}");
+        }
+        assert!(t.rule(READ).admits(&sc(&["public"], "task")).is_ok());
+        assert!(t
+            .rule(READ)
+            .admits(&sc(&["frozen", "team"], "task"))
+            .is_ok());
+    }
+
+    /// #678: types are found by id; a name the project does not have, or two names for one
+    /// type, is refused; an issue's kind is the target's name for its type.
+    #[test]
+    fn issue_types_are_compared_by_id() {
+        let project = json!([
+            {"id": "10001", "name": "タスク", "untranslatedName": "Task"},
+            {"id": "10002", "name": "Bug"},
+            {"id": "10003", "name": "Epic"},
+            {"id": "x", "name": "Odd"},
+        ]);
+        let list = project.as_array().unwrap();
+        let names = |xs: &[&str]| xs.iter().map(|x| fold(x)).collect::<Vec<_>>();
+        let ty = Types::resolve(&names(&["task", "EPIC"]), list).unwrap();
+        assert_eq!(ty.ids(&["Task".into(), "epic".into()]), ["10001", "10003"]);
+        let issue = |id: &str, name: &str| json!({"fields": {"project": {"key": "OPS"}, "issuetype": {"id": id, "name": name}}});
+        // the account's language names it otherwise; the id is the same
+        assert_eq!(ty.kind(&issue("10001", "タスク")).as_deref(), Some("task"));
+        // a renamed type keeps its id
+        assert_eq!(
+            ty.kind(&issue("10003", "Initiative")).as_deref(),
+            Some("epic")
+        );
+        assert_eq!(ty.kind(&issue("10002", "Bug")).as_deref(), Some("bug"));
+        // a type of the same name the target means is not taken for it
+        assert_eq!(
+            ty.kind(&issue("10009", "Epic")).as_deref(),
+            Some("epic (id 10009)")
+        );
+        // no id: not placeable
+        assert_eq!(ty.kind(&issue("", "Epic")), None);
+        assert!(scope_of(&issue("", "Epic"), Some(&ty)).is_none());
+
+        for (bad, says) in [
+            (&["Tsak"][..], "no issue type tsak"),
+            (&["Odd"][..], "no issue type odd"),
+            (&["タスク", "Task"][..], "one issue type"),
+        ] {
+            let e = Types::resolve(&names(bad), list).unwrap_err();
+            assert!(e.contains(says), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn located_after_reads_the_labels_leniently() {
+        let sc = ItemScope {
+            path: vec!["OPS".into()],
+            labels: vec!["a".into()],
             kind: "task".into(),
         };
-        let strip = ItemScope {
-            labels: vec!["a".into()],
-            ..before.clone()
-        };
-        assert!(Jira::keeps_exclusions(&t, &before, &strip).is_err());
-        assert!(Jira::keeps_exclusions(&t, &before, &before).is_ok());
-        let epic = ItemScope {
-            kind: "epic".into(),
-            ..before.clone()
-        };
-        assert!(Jira::keeps_exclusions(&t, &epic, &before).is_err());
-        // reading narrowed to a label: adding it would expose an issue the agent cannot read
-        let only = Target::read(&settings(
-            json!({"project": "OPS", "read_labels": ["public"]}),
-        ))
-        .unwrap();
-        let hidden = ItemScope {
-            labels: vec![],
-            ..before.clone()
-        };
-        let shown = ItemScope {
-            labels: vec!["public".into()],
-            ..before.clone()
-        };
-        assert!(Jira::keeps_exclusions(&only, &hidden, &shown).is_err());
-        assert!(Jira::keeps_exclusions(&only, &shown, &hidden).is_ok());
-        assert!(Jira::keeps_exclusions(&only, &hidden, &hidden).is_ok());
+        assert!(Jira::located_after(&sc, &["summary=x".into()]).is_none());
+        assert!(Jira::located_after(&sc, &["bogus".into()]).is_none());
+        let after = Jira::located_after(&sc, &["labels=X, y".into(), "summary=s".into()]).unwrap();
+        assert_eq!(after.labels, ["x", "y"]);
+        assert_eq!(after.path, sc.path);
+    }
+
+    /// #678: an object field is shown by its name, never as raw JSON that may name issues
+    /// outside the target.
+    #[test]
+    fn an_unknown_object_field_is_not_shown() {
+        let links =
+            json!([{"id": "1", "type": {"name": "Blocks"}, "outwardIssue": {"key": "OTHER-5"}}]);
+        assert_eq!(field_text(&links), NOT_SHOWN);
+        assert_eq!(
+            field_text(&json!({"key": "OTHER-5", "fields": {}})),
+            NOT_SHOWN
+        );
+        assert_eq!(field_text(&json!({"value": "Red"})), "Red");
+        assert_eq!(
+            field_text(&json!([{"name": "1.0"}, {"name": "1.1"}])),
+            "1.0, 1.1"
+        );
     }
 }

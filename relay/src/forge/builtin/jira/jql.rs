@@ -38,12 +38,18 @@ pub struct Narrowing {
 
 /// The condition a target puts on every search: its project, and its narrowing for reading.
 pub fn constraint(project: &str, n: &Narrowing) -> String {
+    constraint_by(project, n, &list)
+}
+
+/// [`constraint`], the issue types written by `types`: the target's names quoted ([`list`]), or
+/// the ids Jira has for them (#678), which a translated or renamed name does not change.
+pub fn constraint_by(project: &str, n: &Narrowing, types: &dyn Fn(&[String]) -> String) -> String {
     let mut parts = vec![format!("project = {}", quote(project))];
     if !n.types.is_empty() {
-        parts.push(format!("issuetype in ({})", list(&n.types)));
+        parts.push(format!("issuetype in ({})", types(&n.types)));
     }
     if !n.exclude_types.is_empty() {
-        parts.push(format!("issuetype not in ({})", list(&n.exclude_types)));
+        parts.push(format!("issuetype not in ({})", types(&n.exclude_types)));
     }
     if !n.labels.is_empty() {
         parts.push(format!("labels in ({})", list(&n.labels)));
@@ -148,9 +154,23 @@ pub fn wrap(constraint: &str, agent: &str) -> Result<String, String> {
     wrap_with(constraint, agent, &[], false)
 }
 
-/// `--sort updated`: newest change first, then by key, so that issues changed in the same
-/// instant keep one order from page to page.
+/// `--sort updated`, and the order when none is given: newest change first, then by key, so that
+/// issues changed in the same instant keep one order from page to page (#678).
 pub const BY_UPDATED: &str = "updated DESC, key DESC";
+
+/// What breaks a tie in an order of the agent's, unless it orders by the key already: without
+/// it, issues equal in that order can come back in another order on the next page.
+const TIEBREAK: &str = "key DESC";
+
+/// Whether an `ORDER BY` names a field that is unique to an issue.
+fn orders_by_key(order: &str) -> bool {
+    order.split(',').any(|f| {
+        let field = f.split_whitespace().next().unwrap_or_default();
+        ["key", "issuekey", "id"]
+            .iter()
+            .any(|k| field.eq_ignore_ascii_case(k))
+    })
+}
 
 /// [`wrap`], with conditions the sidecar wrote itself (`--since`, `--assignee`, …), each made of
 /// quoted values, ANDed after the agent's parenthesis; and with `sort_updated`, [`BY_UPDATED`] as
@@ -173,9 +193,9 @@ pub fn wrap_with(
         (Some(_), true) => {
             return Err("ORDER BY and --sort updated both order the results; give one".into())
         }
-        (Some(o), false) => o,
-        (None, true) => BY_UPDATED.to_string(),
-        (None, false) => "updated DESC".to_string(),
+        (Some(o), false) if orders_by_key(&o) => o,
+        (Some(o), false) => format!("{o}, {TIEBREAK}"),
+        (None, _) => BY_UPDATED.to_string(),
     };
     out.push_str(&format!(" ORDER BY {order}"));
     Ok(out)
@@ -191,11 +211,11 @@ mod tests {
         assert_eq!(c, "project = \"OPS\"");
         assert_eq!(
             wrap(&c, "status = Open order by created asc").unwrap(),
-            "project = \"OPS\" AND (status = Open) ORDER BY created asc"
+            "project = \"OPS\" AND (status = Open) ORDER BY created asc, key DESC"
         );
         assert_eq!(
             wrap(&c, "").unwrap(),
-            "project = \"OPS\" ORDER BY updated DESC"
+            "project = \"OPS\" ORDER BY updated DESC, key DESC"
         );
         assert_eq!(
             wrap(&c, "ORDER BY key").unwrap(),
@@ -204,8 +224,33 @@ mod tests {
         // an ORDER BY inside a string or a name is not one
         assert_eq!(
             wrap(&c, "summary ~ \"order by x\" AND reorder by = 1").unwrap(),
-            "project = \"OPS\" AND (summary ~ \"order by x\" AND reorder by = 1) ORDER BY updated DESC"
+            "project = \"OPS\" AND (summary ~ \"order by x\" AND reorder by = 1) ORDER BY updated DESC, key DESC"
         );
+    }
+
+    /// #678: an order of the agent's gets the key as its tiebreak, unless it orders by something
+    /// unique already; a field whose name only starts like one is not.
+    #[test]
+    fn an_order_has_a_tiebreak() {
+        let c = constraint("OPS", &Narrowing::default());
+        for (given, sent) in [
+            ("ORDER BY priority", "priority, key DESC"),
+            (
+                "ORDER BY priority DESC, created",
+                "priority DESC, created, key DESC",
+            ),
+            ("ORDER BY key ASC", "key ASC"),
+            ("ORDER BY priority, issuekey", "priority, issuekey"),
+            ("ORDER BY ID desc", "ID desc"),
+            ("ORDER BY keyword", "keyword, key DESC"),
+            ("ORDER BY \"key\"", "\"key\", key DESC"),
+        ] {
+            assert_eq!(
+                wrap(&c, given).unwrap(),
+                format!("project = \"OPS\" ORDER BY {sent}"),
+                "{given}"
+            );
+        }
     }
 
     #[test]
@@ -245,7 +290,7 @@ mod tests {
         );
         assert_eq!(
             wrap_with(&c, "", &extra[..1], false).unwrap(),
-            r#"project = "OPS" AND updated >= "-90m" ORDER BY updated DESC"#
+            r#"project = "OPS" AND updated >= "-90m" ORDER BY updated DESC, key DESC"#
         );
         // two orders are refused, not one of them dropped
         let e = wrap_with(&c, "x = 1 ORDER BY key", &[], true).unwrap_err();

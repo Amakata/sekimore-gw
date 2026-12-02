@@ -117,13 +117,21 @@ Each is granted per target, on its own; none implies another.
   (Cloud: `accountId`; Data Center: the user name). Sent as a quoted JQL string; `me` is
   `currentUser()`, and for `--updated-by` the sidecar's account from `/myself`.
 - `--updated-by` is Jira's `updatedBy()`: any change by them, not only the last one. A Jira
-  without it refuses the query with its own message.
-- `--sort updated` with an `ORDER BY` in `--jql` is refused. Without `--sort`, the order is as
-  before: the agent's `ORDER BY`, else `updated DESC`.
+  without it refuses the query.
+- `--sort updated` with an `ORDER BY` in `--jql` is refused. Without `--sort`, the order is the
+  agent's `ORDER BY`, else `updated DESC, key DESC`. An `ORDER BY` of the agent's gets `, key DESC`
+  added unless it already orders by `key`, `issuekey` or `id`: issues equal in the order keep one
+  order from page to page (#678).
 - Each item has `updated`, `assignee`, `assignee_id`, `reporter`, `reporter_id`. Jira's search does
   not say who made the last change.
 - With `--next`, give the same options again. A change made while paging can move an issue
   between pages.
+- Cloud's token is passed to the agent sealed (AES-256-GCM, a key made from the sidecar's
+  credential, bound to the target): Jira's token can carry the query, the target's narrowing in it.
+  A token the sidecar did not give for this target is refused. Data Center's is the next `startAt`,
+  0 to 1000000.
+- A query Jira refuses (400) is answered with a fixed text: Jira's can say that an issue outside
+  the target exists. Jira's own words are in the gateway's audit (`api_call`, `detail`).
 
 ## Target settings
 
@@ -137,9 +145,22 @@ Each is granted per target, on its own; none implies another.
 | `fields` | The fields `update` may change (`summary`, `description`, `labels`, `priority`, `assignee`, `customfield_…`) | `update` refused |
 | `create_types` | The issue types `create` may make | `create` refused |
 
-An exclusion wins over an allow. An update may not remove an excluded label, nor make an issue the
-target does not let the agent read readable. `project`, `status` and `issuetype` are never updatable.
-Type and label names are compared without case, so a name in another case than Jira's still narrows and excludes.
+An exclusion wins over an allow. `project`, `status` and `issuetype` are never updatable.
+
+- **A write is held to the reading narrowing too** (#678, decided 2026-12-02): an issue the target
+  does not let the agent read is not commented on, moved, updated or listed for transitions, and
+  `create` makes only issues it could read. Where both `read_labels` and `write_labels` (or both
+  `…_types`) are set, a write needs a label (type) that is in both; lists with none in common are
+  refused when the configuration is loaded. An update may not take an issue out of the target
+  (adding an excluded label, removing the one it is narrowed to).
+- **Issue types are compared by Jira's id.** The names are looked up in the project's issue types
+  (by name, or Cloud's untranslated name), without case, on each call that needs them. A name the
+  project does not have — misspelt, renamed, in another language than the sidecar's account — refuses
+  every such call instead of excluding nothing; `sgw check` says which. The query and `create` use
+  the id.
+- Label names are compared without case, so a name in another case than Jira's still narrows and
+  excludes.
+- `project` is upper case, as Jira's keys are.
 
 ## How it is held to the target
 
@@ -149,7 +170,12 @@ Type and label names are compared without case, so a name in another case than J
 - An issue is checked where it is at the time of the call: an issue moved to another project
   follows its new project. Before a write, the gateway asks the sidecar where the issue is
   (`/locate`) and refuses one outside the target; the sidecar reads it once more and writes by its
-  id.
+  id. An issue outside the target, one Jira does not show, and a missing one get the same answer;
+  what is wrong with the command's own options (`--set`) is said only for an issue in the target.
+- `issue show` prints a field the target names by its name or value; an object without one
+  (issue links, a parent) is `(not shown)`, since it can name issues outside the target.
+- `sgw check` signs in, then checks each target: its project exists and the sidecar's account sees
+  it, and every issue type it names is in the project.
 - What Jira returns is untrusted text; the agent's guide says so.
 - The credential is in the secret store, sent with each call, and never reaches dev. The sidecar
   reaches only `host`, through the gateway's 443 passthrough. `host` is reachable from dev too,
@@ -163,11 +189,13 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | | Cloud | Data Center |
 |---|---|---|
 | Sign-in check; `--updated-by me` | `GET /rest/api/3/myself` (`accountId`) | `GET /rest/api/2/myself` (`name`) |
+| A target's project and issue types (`sgw check`; a call whose target names types) | `GET /rest/api/3/project/{key}` (`issueTypes`: `id`, `name`, `untranslatedName`) | `GET /rest/api/2/project/{key}` |
+| Rich-text custom fields (`update` of a `customfield_…`) | `GET /rest/api/3/field` (`schema.custom` `…:textarea`: sent in ADF) | not used |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |
 | Search, list | `POST /rest/api/3/search/jql` (`jql`, `maxResults`, `fields`, `nextPageToken`) | `POST /rest/api/2/search` (`jql`, `startAt`, `maxResults`, `fields`) |
 | Comment | `POST /rest/api/3/issue/{id}/comment` (body in ADF) | `POST /rest/api/2/issue/{id}/comment` (text) |
 | Transitions | `GET`, `POST /rest/api/3/issue/{id}/transitions` | the same on `/2` |
 | Update | `PUT /rest/api/3/issue/{id}` (`fields`) | the same on `/2` |
-| Create | `POST /rest/api/3/issue` (`fields.project.key`, `issuetype.name`, …) | the same on `/2` |
+| Create | `POST /rest/api/3/issue` (`fields.project.key`, `issuetype.id`, …) | the same on `/2` |
 | Auth | `Basic base64(email:api_token)` | `Bearer <personal access token>` |

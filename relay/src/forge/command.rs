@@ -135,6 +135,11 @@ pub struct CommandRequest {
     /// #595: a built-in's `relay.sidecars.<name>` settings: the host it reaches, the deployment
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<ServiceSettings>,
+    /// #678: `/verify` only: every target of the project on this sidecar, with its settings as
+    /// written, so the sidecar can hold them to the service (an issue type it does not have).
+    /// Empty for a command
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<WireTarget>,
 }
 
 /// #330: what `/relays` says about one relay — for agent setup to save, and for the CLI to build
@@ -482,6 +487,8 @@ pub struct CommandSidecar {
     /// #595: every permission name this sidecar's targets allow or deny. Each must be one a
     /// command of the describe declares a target with: a misspelt deny would deny nothing
     target_names: Vec<String>,
+    /// #678: a built-in's targets in the project, sent to `/verify` only
+    targets: Vec<WireTarget>,
 }
 
 impl CommandSidecar {
@@ -504,6 +511,7 @@ impl CommandSidecar {
             builtin: None,
             service: None,
             target_names: Vec::new(),
+            targets: Vec::new(),
         }
     }
 
@@ -541,7 +549,17 @@ impl CommandSidecar {
             .filter(|t| t.service == name)
             .flat_map(|t| t.allow.iter().chain(&t.deny).cloned())
             .collect();
-        sidecar.builtin(kind, s.service_settings(), names.into_iter().collect())
+        let mut sidecar = sidecar.builtin(kind, s.service_settings(), names.into_iter().collect());
+        sidecar.targets = project
+            .targets
+            .iter()
+            .filter(|t| t.service == name)
+            .map(|t| WireTarget {
+                name: t.name.clone(),
+                settings: t.settings.clone(),
+            })
+            .collect();
+        sidecar
     }
 
     /// #595: the sidecar is the built-in `kind`, configured with `service`; its targets (from
@@ -759,17 +777,19 @@ impl CommandSidecar {
             message: format!("the {} sidecar's reply is not readable: {e}", self.name),
         })?;
         for c in &reply.calls {
-            self.audit.log_edge(
-                paths::SIDECAR_API,
-                "api_call",
-                Actor::System,
-                &[
-                    ("sidecar", &self.name),
-                    ("method", &c.method),
-                    ("path", &c.path),
-                    ("status", &c.status.to_string()),
-                ],
-            );
+            let status = c.status.to_string();
+            let mut fields: Vec<(&str, &str)> = vec![
+                ("sidecar", &self.name),
+                ("method", &c.method),
+                ("path", &c.path),
+                ("status", &status),
+            ];
+            // #678: what the service said where the agent got a fixed text
+            if let Some(d) = &c.detail {
+                fields.push(("detail", d));
+            }
+            self.audit
+                .log_edge(paths::SIDECAR_API, "api_call", Actor::System, &fields);
         }
         if let Some(what) = &reply.unsupported {
             // read the describe again next time, in case the sidecar is replaced
@@ -844,6 +864,7 @@ impl CommandSidecar {
                 settings: t.settings.clone(),
             }),
             service: self.service.clone(),
+            targets: Vec::new(),
         };
         let bytes = serde_json::to_vec(&body).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -945,6 +966,7 @@ impl CommandSidecar {
             credentials: self.credentials()?,
             target: None,
             service: self.service.clone(),
+            targets: self.targets.clone(),
         };
         let bytes = serde_json::to_vec(&body).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
