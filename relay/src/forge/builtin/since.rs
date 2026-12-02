@@ -52,6 +52,86 @@ pub fn who_arg(name: &str, help: &str) -> ArgSpec {
     }
 }
 
+/// #676: the ticket filters of a list or search command, the same spelling for every kind:
+/// `--status`, `--type`, `--priority`, `--version`, `--parent`, `--due` ([`due`]), `--label` and
+/// `--created-since` ([`parse`]'s forms). Each kind reads the values into its own filter.
+pub fn filter_args() -> Vec<ArgSpec> {
+    let a = |name: &str, help: &str| ArgSpec {
+        name: name.into(),
+        help: help.into(),
+        kind: ArgKind::String,
+        required: false,
+    };
+    vec![
+        a(
+            "status",
+            "open, closed, all, or a status by name or id (Redmine's default: open)",
+        ),
+        a("type", "An issue type by name (Redmine: a tracker)"),
+        a("priority", "A priority by name"),
+        a(
+            "version",
+            "A version by name (Jira: fix version; Redmine: target version)",
+        ),
+        a(
+            "parent",
+            "The parent issue's key or id: its children (Jira: also an epic's issues)",
+        ),
+        a(
+            "due",
+            "overdue (due before today, UTC), or before:2026-12-31 (due before that day)",
+        ),
+        a("label", "A label (Redmine: an issue category, by name)"),
+        a(
+            "created-since",
+            "Created at or after: 2026-12-01 (midnight UTC), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back",
+        ),
+    ]
+}
+
+/// `--due` (#676): what is due before a day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// Due before today (UTC), as `now` says it
+    Overdue,
+    /// Due before this day: its midnight UTC, in Unix seconds. Not on the day itself
+    Before(i64),
+}
+
+impl Due {
+    /// The first day not taken (midnight UTC): today for overdue, the day named for `before:`.
+    pub fn until(self, now: i64) -> i64 {
+        match self {
+            Due::Overdue => now.div_euclid(86_400) * 86_400,
+            Due::Before(day) => day,
+        }
+    }
+}
+
+/// `--due overdue` or `--due before:<date>`; a date as `2026-12-31`, nothing else.
+pub fn due(s: &str) -> Result<Due, String> {
+    let t = s.trim();
+    if t == "overdue" {
+        return Ok(Due::Overdue);
+    }
+    t.strip_prefix("before:")
+        .and_then(date)
+        .map(Due::Before)
+        .ok_or_else(|| {
+            format!("--due {s:?} is not one of: overdue, before:<date> (before:2026-12-31)")
+        })
+}
+
+/// A date (`2026-12-01`), a day that exists, as its midnight UTC in Unix seconds.
+pub fn day(s: &str) -> Option<i64> {
+    date(s.trim())
+}
+
+/// An instant's day in UTC: `2026-12-01`.
+pub fn ymd(at: i64) -> String {
+    rfc3339(at)[..10].to_string()
+}
+
 /// Now, in Unix seconds.
 pub fn now() -> i64 {
     SystemTime::now()
@@ -418,6 +498,62 @@ mod tests {
         assert_eq!(minutes_back(NOW - 60, NOW), 1);
         assert_eq!(minutes_back(NOW - 61, NOW), 2);
         assert_eq!(minutes_back(NOW - 3 * 86_400, NOW), 3 * 1_440);
+    }
+
+    /// #676: `--due`, and the first day it does not take, across month, year and leap days.
+    #[test]
+    fn due_is_overdue_or_before_a_day() {
+        assert_eq!(Due::Overdue.until(NOW), day("2026-12-02").unwrap());
+        // just before and at midnight UTC
+        let midnight = day("2026-12-02").unwrap();
+        assert_eq!(ymd(Due::Overdue.until(midnight - 1)), "2026-12-01");
+        assert_eq!(ymd(Due::Overdue.until(midnight)), "2026-12-02");
+        for (s, until, last_taken) in [
+            ("before:2026-12-31", "2026-12-31", "2026-12-30"),
+            ("before:2027-01-01", "2027-01-01", "2026-12-31"),
+            ("before:2026-03-01", "2026-03-01", "2026-02-28"),
+            ("before:2028-03-01", "2028-03-01", "2028-02-29"),
+            (" before:2026-12-01 ", "2026-12-01", "2026-11-30"),
+        ] {
+            let at = due(s).unwrap().until(NOW);
+            assert_eq!(ymd(at), until, "{s}");
+            assert_eq!(ymd(at - 86_400), last_taken, "{s}");
+        }
+        for bad in [
+            "",
+            "Overdue",
+            "late",
+            "before:",
+            "before:2026-02-30",
+            "before: 2026-12-01",
+            "before:2026-12-01T00:00Z",
+            "before:3d",
+            "after:2026-12-01",
+            "before:2026-12-01|2027-01-01",
+            "<=2026-12-01",
+            "before:２０２６-12-01",
+        ] {
+            let e = due(bad).unwrap_err();
+            assert!(e.contains("overdue, before:<date>"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn filters_have_one_spelling() {
+        let names: Vec<String> = filter_args().into_iter().map(|a| a.name).collect();
+        assert_eq!(
+            names,
+            [
+                "status",
+                "type",
+                "priority",
+                "version",
+                "parent",
+                "due",
+                "label",
+                "created-since"
+            ]
+        );
     }
 
     #[test]
