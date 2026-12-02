@@ -728,14 +728,15 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
         prs.iter()
             .map(|p| {
                 format!(
-                    "#{} [{}{}] {} ({}, {} ← {})",
+                    "#{} [{}{}] {} ({}, {} ← {}{})",
                     p.number,
                     p.state,
                     if p.draft { ", draft" } else { "" },
                     p.title,
                     p.author,
                     p.base,
-                    p.head
+                    p.head,
+                    assignees_part(&p.assignees)
                 )
             })
             .collect::<Vec<_>>()
@@ -769,6 +770,16 @@ async fn pr_request_review(
 }
 
 // ---- issues ----
+
+/// #644: what a listing line says about who an item is assigned to — the label and separator
+/// `issue view` uses — or nothing at all for an unassigned one, which is most of them.
+fn assignees_part(logins: &[String]) -> String {
+    if logins.is_empty() {
+        String::new()
+    } else {
+        format!(", assignees: {}", logins.join(", "))
+    }
+}
 
 /// One issue. GitHub serves pull requests from this endpoint too, so the answer says which it got
 /// rather than presenting a PR as an issue; the payload is still returned.
@@ -840,8 +851,13 @@ async fn issue_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
             .iter()
             .map(|i| {
                 format!(
-                    "#{} [{}] {} ({}, {} comments)",
-                    i.number, i.state, i.title, i.author, i.comments
+                    "#{} [{}] {} ({}, {} comments{})",
+                    i.number,
+                    i.state,
+                    i.title,
+                    i.author,
+                    i.comments,
+                    assignees_part(&i.assignees)
                 )
             })
             .collect::<Vec<_>>()
