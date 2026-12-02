@@ -177,5 +177,10 @@ it is set (`path: /confluence`: `https://<host>/confluence/rest/api/…`, `sgw c
 `path` narrows where on `host` the calls go; the gateway still lets the sidecar reach `host` only.
 Cloud has no `path`.
 
-A page whose ancestors or labels do not come back whole (a next page of them) is placed nowhere,
-and left out.
+A page's ancestors and labels count only where the target looks at them: trees (`trees`,
+`exclude.trees`) need the ancestors, labels (`labels`, `exclude.labels`) the labels. A search
+result without what its target needs (absent, or with a next page of it) is read by id, as
+`page show` reads it. A page still not read whole is left out. A target with neither, only
+`space`, needs neither.
+
+A page of results that were all left out says how many, and the `--cursor` to go on with.

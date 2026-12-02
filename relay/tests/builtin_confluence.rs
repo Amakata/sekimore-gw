@@ -70,6 +70,11 @@ struct Mock {
     sent: Vec<(String, String, Value)>,
     /// #666: the context path it is served under; anything outside it is a 404
     prefix: String,
+    /// #669: a search answers without the pages above each result and its labels, as
+    /// `_expandable` only
+    bare_search: bool,
+    /// #669: reading a page by id does not bring them whole either
+    bare_by_id: bool,
 }
 
 fn space_id(key: &str) -> &'static str {
@@ -110,6 +115,18 @@ impl Mock {
         v
     }
 
+    /// [`Self::v1`] without the pages above it and its labels
+    fn bare(mut v: Value) -> Value {
+        let o = v.as_object_mut().unwrap();
+        o.remove("ancestors");
+        o.remove("metadata");
+        o.insert(
+            "_expandable".into(),
+            json!({"ancestors": "", "metadata": "", "children": "/rest/api/content/1/child"}),
+        );
+        v
+    }
+
     /// The search: the space and the text, and the agent's `--under`, nothing else
     fn search(&self, cql: &str) -> Vec<Value> {
         let quoted = |after: &str| -> Option<String> {
@@ -139,7 +156,13 @@ impl Mock {
                     .as_ref()
                     .is_none_or(|u| *id == u || self.ancestors(id).contains(u))
             })
-            .map(|(id, _)| self.v1(id, false))
+            .map(|(id, _)| {
+                if self.bare_search {
+                    Self::bare(self.v1(id, false))
+                } else {
+                    self.v1(id, false)
+                }
+            })
             .collect()
     }
 }
@@ -225,13 +248,16 @@ fn answer(
             }
             None => (404, json!({"errors": [{"status": 404}]})),
         },
+        // bare_by_id: a next page of each, which the sidecar does not follow
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "ancestors"]) => (
             200,
-            json!({"results": m.ancestors(id).iter().map(|a| json!({"id": a, "type": "page"})).collect::<Vec<_>>(), "_links": {}}),
+            json!({"results": m.ancestors(id).iter().map(|a| json!({"id": a, "type": "page"})).collect::<Vec<_>>(),
+                   "_links": if m.bare_by_id { json!({"next": "/wiki/api/v2/pages/x/ancestors?cursor=n"}) } else { json!({}) }}),
         ),
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "labels"]) => (
             200,
-            json!({"results": m.pages[*id].labels.iter().map(|l| json!({"id": "9", "name": l, "prefix": "global"})).collect::<Vec<_>>(), "_links": {}}),
+            json!({"results": m.pages[*id].labels.iter().map(|l| json!({"id": "9", "name": l, "prefix": "global"})).collect::<Vec<_>>(),
+                   "_links": if m.bare_by_id { json!({"next": "https://elsewhere.example.com/x"}) } else { json!({}) }}),
         ),
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "spaces", sid]) => {
             let key = if *sid == "100" { "HB" } else { "XX" };
@@ -239,10 +265,29 @@ fn answer(
         }
         (Dep::Cloud, "GET", ["wiki", "rest", "api", "content", "search"])
         | (Dep::DataCenter, "GET", ["rest", "api", "content", "search"]) => {
-            let results = m.search(&q["cql"]);
+            // paged as each deployment pages: Data Center by `start`, Cloud by its `cursor`
+            let all = m.search(&q["cql"]);
+            let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+            let from = match dep {
+                Dep::DataCenter => q.get("start"),
+                Dep::Cloud => q.get("cursor"),
+            };
+            let start: usize = from.and_then(|s| s.parse().ok()).unwrap_or(0);
+            let results: Vec<Value> = all.iter().skip(start).take(limit).cloned().collect();
+            let mut links = json!({"base": format!("https://{HOST}"), "self": path});
+            if start + limit < all.len() {
+                let at = start + limit;
+                links["next"] = json!(match dep {
+                    Dep::DataCenter => format!(
+                        "/rest/api/content/search?next=true&cursor=_sa_WyJ4Il0%3D&limit={limit}&start={at}&cql=x"
+                    ),
+                    Dep::Cloud =>
+                        format!("/rest/api/content/search?next=true&cursor={at}&limit={limit}&cql=x"),
+                });
+            }
             (
                 200,
-                json!({"results": results, "size": results.len(), "_links": {}}),
+                json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
             )
         }
         (Dep::Cloud, "GET", ["wiki", "rest", "api", "user", "current"]) => (
@@ -256,7 +301,8 @@ fn answer(
         (Dep::DataCenter, "GET", ["rest", "api", "content", id]) => match page_of(m, id) {
             Some(p) if p.status == "current" => {
                 let expand = q.get("expand").cloned().unwrap_or_default();
-                (200, m.v1(id, expand.contains("body.storage")))
+                let v = m.v1(id, expand.contains("body.storage"));
+                (200, if m.bare_by_id { Mock::bare(v) } else { v })
             }
             _ => (404, json!({"statusCode": 404})),
         },
@@ -455,6 +501,9 @@ const TARGETS: &str = r#"
         commentonly:
           space: HB
           allow: [comment]
+        plain:
+          space: HB
+          allow: [read]
 "#;
 
 fn config(sock: &Path, dep: Dep, targets: &str) -> String {
@@ -742,6 +791,228 @@ async fn a_target_narrowed_by_tree_or_label_holds_to_it() {
         )
         .await;
         assert_eq!(code, 200, "{dep:?}");
+    }
+}
+
+/// The requests that read one page by id, not the search
+fn by_id(r: &Run) -> Vec<String> {
+    r.mock
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|l| {
+            l.starts_with("GET /wiki/api/v2/pages/")
+                || (l.starts_with("GET /rest/api/content/") && !l.ends_with("/search"))
+        })
+        .cloned()
+        .collect()
+}
+
+/// #669: a search whose results come without the pages above them and their labels.
+#[tokio::test]
+async fn a_target_without_trees_or_labels_lists_what_a_bare_search_returns() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().bare_search = true;
+        let (code, resp) = call(&r, "/x/confluence/page/list", json!({}), "plain").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        // the whole space, the draft and the other space's page still out
+        assert_eq!(
+            ids(&resp),
+            ["1", "10", "11", "20", "21", "30", "40", "41", "42", "70"],
+            "{dep:?}"
+        );
+        assert_eq!(resp.message, None);
+        // what was not read is not shown as none
+        let first = &resp.raw.as_ref().unwrap()["items"][0];
+        assert!(
+            first.get("parent").is_none() && first.get("labels").is_none(),
+            "{first}"
+        );
+        // nothing the rule does not need was read page by page
+        assert!(by_id(&r).is_empty(), "{dep:?} {:?}", by_id(&r));
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/search",
+            json!({"text": "Guide"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(ids(&resp), ["10", "11"], "{dep:?}");
+        // the agent's --under, below a page with children
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"under": "40"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(ids(&resp), ["40", "41", "42"], "{dep:?}");
+        // nothing found: no message
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/search",
+            json!({"text": "no-such-words"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert!(ids(&resp).is_empty() && resp.message.is_none(), "{dep:?}");
+    }
+}
+
+/// #669: where the target's rule needs them, a result without them is read by id.
+#[tokio::test]
+async fn a_bare_result_is_read_by_id_where_the_target_needs_its_place() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().bare_search = true;
+        let (code, resp) = call(&r, "/x/confluence/page/list", json!({}), "hb").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(
+            ids(&resp),
+            ["1", "10", "11", "40", "41", "42", "70"],
+            "{dep:?}"
+        );
+        assert!(!by_id(&r).is_empty(), "{dep:?}");
+        let raw = resp.raw.unwrap();
+        assert!(!raw.to_string().contains("Secret"), "{raw}");
+        // read by id, its place is shown
+        let guide = raw["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "11")
+            .unwrap();
+        assert_eq!(guide["parent"], "10");
+        for (target, want) in [
+            ("guide", vec!["10", "11", "30", "40", "41", "42", "70"]),
+            (
+                "public",
+                vec!["10", "11", "20", "21", "30", "40", "41", "42", "70"],
+            ),
+        ] {
+            let (_, resp) = call(&r, "/x/confluence/page/list", json!({}), target).await;
+            assert_eq!(ids(&resp), want, "{dep:?} {target}");
+        }
+    }
+}
+
+/// #669: what cannot be read whole by id either is left out where the rule needs it, and a page
+/// of results all left out says so, with no title.
+#[tokio::test]
+async fn a_page_that_cannot_be_placed_is_left_out_and_the_agent_is_told() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.bare_search = true;
+            m.bare_by_id = true;
+        }
+        for target in ["hb", "guide", "public"] {
+            let (code, resp) = call(&r, "/x/confluence/page/list", json!({}), target).await;
+            assert_eq!(code, 200, "{dep:?} {target} {:?}", resp.error);
+            assert!(ids(&resp).is_empty(), "{dep:?} {target} {:?}", resp.raw);
+            let m = resp.message.unwrap();
+            assert_eq!(
+                m,
+                "11 results on this page were outside the target or could not be placed, and there are no more",
+                "{dep:?} {target}"
+            );
+        }
+        let a = audit(&r);
+        assert!(
+            a.contains("item_left_out") && a.contains("was not read"),
+            "{a}"
+        );
+        // reading by id with the same holes: refused where the rule needs what is missing
+        let (code, _) = call(&r, "/x/confluence/page/show", json!({"page": "11"}), "hb").await;
+        assert_eq!(code, 403, "{dep:?}");
+        // and not where it does not
+        let (_, resp) = call(&r, "/x/confluence/page/list", json!({}), "plain").await;
+        assert_eq!(ids(&resp).len(), 10, "{dep:?}");
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/show",
+            json!({"page": "11"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        // writing too: refused where the target has trees, nothing sent
+        for (target, path, args) in [
+            ("hb", "comment", json!({"page": "41", "text": "x"})),
+            (
+                "creator",
+                "create",
+                json!({"parent": "41", "title": "T", "body": "<p>b</p>"}),
+            ),
+            ("mine", "update", json!({"page": "42", "body": "<p>b</p>"})),
+        ] {
+            let (code, resp) = call(&r, &format!("/x/confluence/page/{path}"), args, target).await;
+            assert_eq!(code, 403, "{dep:?} {target}: {:?}", resp.raw);
+        }
+        assert!(writes(&r).is_empty(), "{dep:?} {:?}", writes(&r));
+        // and allowed where it has none
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/comment",
+            json!({"page": "41", "text": "x"}),
+            "commentonly",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(writes(&r).len(), 1, "{dep:?}");
+    }
+}
+
+/// #669: paging as each deployment pages, a page of results all left out giving the cursor.
+#[tokio::test]
+async fn a_listing_pages_on_and_says_where_to_go_on_past_a_page_left_out() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let mut got = Vec::new();
+        let mut messages = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..10 {
+            let mut args = json!({"limit": 2});
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let (code, resp) = call(&r, "/x/confluence/page/list", args, "hb").await;
+            assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+            got.extend(ids(&resp));
+            let m = resp.message.clone().unwrap_or_default();
+            assert!(!m.contains("Secret") && !m.contains(SECRET), "{m}");
+            messages.push(m.clone());
+            cursor = m.rsplit_once("--cursor ").map(|(_, c)| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        got.sort();
+        assert_eq!(got, ["1", "10", "11", "40", "41", "42", "70"], "{dep:?}");
+        // 1 10 | 11 20 | 21 30 | 40 41 | 42 60 | 70
+        assert_eq!(
+            messages,
+            [
+                "There is more: add --cursor 2",
+                "There is more: add --cursor 4",
+                "2 results on this page were outside the target or could not be placed; continue with --cursor 6",
+                "There is more: add --cursor 8",
+                "There is more: add --cursor 10",
+                "",
+            ],
+            "{dep:?}"
+        );
+        let full = r.mock.lock().unwrap().full.join("\n");
+        let key = if dep == Dep::DataCenter {
+            "&start=6"
+        } else {
+            "&cursor=6"
+        };
+        assert!(full.contains(key), "{full}");
     }
 }
 
