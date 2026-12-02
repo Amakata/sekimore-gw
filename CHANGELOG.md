@@ -244,6 +244,13 @@ This is the first beta: 0.3.0 is feature-complete as the 0.2-compatible version.
 - `GET /relays` lists each relay and its commands. `sgw-agent setup` saves it and adds the sidecars' guides to the skill file; `sgw-agent <sidecar> <words>` runs a command sidecar's commands (#368)
 - `docs/sidecar-protocol.md` describes the command sidecar protocol; `examples/sidecar-template` is a working sidecar in standard-library Python (#369)
 
+## 0.2.89 (2026-12-02)
+
+### Enhancement
+
+- `issue list` and `pr list` show the assignees of an item (`assignees: a, b` in the text line, nothing for an unassigned item; `assignees` in `--json`) (#646)
+- Docs: the README and UPGRADING say that 0.3.0 is out and that this branch is the 0.2 line; RELEASING describes the two lines (#642)
+
 ## 0.2.88 (2026-12-01)
 
 ### Fix
