@@ -11,6 +11,18 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.2（2026-12-02）
+
+0.3 系列のプレリリース。プロジェクトに求めることはない。`docker-compose.relay.yml` の `sekimore-github` に `depends_on` を手で足したプロジェクトは、`sgw update` で `.sgw-new` が出ることがある。その場合は取り込む。
+
+### Fix
+
+- `sgw-agent setup` が、大きなサブネットでは自分の /24 全体を試す。/16 の `.3` にある gateway が見つかる。テンプレートの `sekimore-github` は gateway に依存する (#665)
+
+### Enhancement
+
+- 組み込みサイドカー（Jira、Confluence、Redmine）が任意の `path` を取り、コンテキストパスの下にあるインスタンス（Data Center や Redmine に多い）を指せる (#667)
+
 ## 0.3.2-beta.1（2026-12-02）
 
 0.3 系列のプレリリース。プロジェクトに求めることはない。新しい権限は既定で無効で、組み込みサイドカー（Jira、Confluence、Redmine）は試験的で、`config.yml` に書かなければ何もしない。

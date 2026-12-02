@@ -12,6 +12,18 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.2 (2026-12-02)
+
+A prerelease of the 0.3 line: nothing in it asks anything of a project. A project that added `depends_on` to `sekimore-github` in `docker-compose.relay.yml` by hand may get a `.sgw-new` for that file at `sgw update`; take it.
+
+### Fix
+
+- `sgw-agent setup` tries the whole own /24 on a larger subnet, so a gateway at `.3` on a /16 is found. The template's `sekimore-github` depends on the gateway (#665)
+
+### Enhancement
+
+- The built-in sidecars (Jira, Confluence, Redmine) take an optional `path`, for an instance served under a context path, as Data Center and Redmine often are (#667)
+
 ## 0.3.2-beta.1 (2026-12-02)
 
 A prerelease of the 0.3 line: nothing in it asks anything of a project. The new permissions are off by default, and the built-in sidecars (Jira, Confluence, Redmine) are experimental and do nothing unless `config.yml` configures them.
