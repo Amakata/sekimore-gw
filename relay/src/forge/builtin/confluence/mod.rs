@@ -36,6 +36,8 @@ pub mod body;
 mod cursor;
 mod entities;
 pub mod storage;
+/// #670: `page children`, `page tree`
+pub mod tree;
 
 use serde_json::{json, Map, Value};
 
@@ -438,6 +440,64 @@ impl Confluence {
         })
     }
 
+    /// #670: `page children` (`children`) and `page tree`.
+    async fn tree(&self, call: &Call<'_>, children: bool) -> Result<Outcome, WireError> {
+        let s = Self::settings(call)?;
+        let under = match call.arg_str("under").map(str::trim) {
+            None if children => return Err(bad("--under is required")),
+            None => None,
+            Some(u) if valid_id(u) => Some(u.to_string()),
+            Some(u) => return Err(bad(format!("--under {u:?} is not a page id"))),
+        };
+        let depth = if children {
+            1
+        } else {
+            match call.args.get("depth").and_then(Value::as_i64) {
+                None => tree::DEPTH,
+                Some(n) if (1..=tree::DEPTH_MAX).contains(&n) => n,
+                Some(_) => return Err(bad(format!("--depth: 1 to {}", tree::DEPTH_MAX))),
+            }
+        };
+        let start = match under {
+            Some(u) if children => tree::Start::Below(u),
+            Some(u) => tree::Start::Pages(vec![u]),
+            None if !s.read.trees.is_empty() => tree::Start::Pages(s.read.trees.clone()),
+            None => tree::Start::Top,
+        };
+        let api = Api::new(call)?;
+        let t = tree::read(
+            &api,
+            &s.read_rule(),
+            &s.space,
+            s.cql(),
+            start,
+            depth as usize,
+        )
+        .await?;
+        let items = t
+            .nodes
+            .iter()
+            .map(|n| {
+                let data = if children {
+                    json!({
+                        "id": n.page.id,
+                        "title": n.page.title,
+                        "children": n.children,
+                        "has_children": n.children.map(|c| c > 0),
+                    })
+                } else {
+                    tree::data(n)
+                };
+                item(&n.page, data)
+            })
+            .collect();
+        Ok(Outcome {
+            message: tree::cut_message(&t),
+            items,
+            data: None,
+        })
+    }
+
     async fn show(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
         let id = page_arg(call)?;
         let api = Api::new(call)?;
@@ -689,6 +749,8 @@ impl Builtin for Confluence {
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
              - `sgw-agent {name} page show --target <t> --page <id>` shows a page as text (target, read)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
+             - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
+             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` shows the target's pages as a tree, each item one `line` of it; a deeper branch is folded as `… (N children)` (target, read)\n\
              - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [--limit <n>] [--cursor <c>]` searches the target's pages (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
@@ -748,6 +810,38 @@ impl Builtin for Confluence {
                     ),
                 ],
                 true,
+            ),
+            target(
+                "page children",
+                "List a page's direct children",
+                READ,
+                vec![arg(
+                    "under",
+                    "The page whose children to list",
+                    ArgKind::String,
+                    true,
+                )],
+                false,
+            ),
+            target(
+                "page tree",
+                "Show the target's pages as a tree",
+                READ,
+                vec![
+                    arg(
+                        "under",
+                        "From this page; without, the space's top (or the target's trees)",
+                        ArgKind::String,
+                        false,
+                    ),
+                    arg(
+                        "depth",
+                        &format!("Levels shown, 1 to {} ({})", tree::DEPTH_MAX, tree::DEPTH),
+                        ArgKind::Int,
+                        false,
+                    ),
+                ],
+                false,
             ),
             target(
                 "page list",
@@ -895,6 +989,8 @@ impl Builtin for Confluence {
                 let text = call.arg_str("text").unwrap_or_default().to_string();
                 self.find(call, Some(&text)).await
             }
+            "page children" => self.tree(call, true).await,
+            "page tree" => self.tree(call, false).await,
             "page comment" => self.comment(call).await,
             "page create" => self.create(call).await,
             "page update" => self.update(call).await,
