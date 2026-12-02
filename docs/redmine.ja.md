@@ -23,6 +23,7 @@
          socket: /run/sekimore-sidecars/redmine.sock
          resources: [redmine]
          host: redmine.example.com
+         # path: /redmine                     # サブ URI の下で動かしているとき
          credentials:
            api_key: "{redmine/api_key}"
      project:
@@ -137,6 +138,9 @@
 Redmine 5.x 以降を想定（版は未確認）。実機で確かめること。`any_searchable` の無い Redmine は
 これを無視し、`issue search` は普通の一覧を返す（ターゲットの中のまま）。リダイレクトは追わない
 （3xx はエラー）。
+
+`path` を書くと（`path: /redmine`）、下の呼び出しはすべてその下に行く
+（`https://<host>/redmine/issues.json`。`sgw check` も）。サイドカーが届くのは引き続き `host` だけ。
 
 | 呼び出し | 用途 |
 |---|---|

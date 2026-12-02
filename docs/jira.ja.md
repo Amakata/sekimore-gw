@@ -22,6 +22,7 @@
          resources: [jira]
          host: example.atlassian.net
          deployment: cloud                    # または datacenter
+         # path: /jira                        # コンテキストパスの下にある Data Center
          credentials:                         # cloud
            email: "{jira/email}"
            api_token: "{jira/api_token}"
@@ -116,6 +117,9 @@
 - 資格情報は秘密ストアにあり、呼び出しごとに送られ、dev には届かない。サイドカーは関所の 443 パススルーを通って `host` にだけ届く。`host` には資格情報なしで dev からも届く（[sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)）。
 
 ## 使う Jira API
+
+`path` を書くと（Data Center のみ。`path: /jira`）、下の呼び出しはすべてその下に行く
+（`https://<host>/jira/rest/api/2/…`。`sgw check` も）。サイドカーが届くのは引き続き `host` だけ。
 
 | | Cloud | Data Center |
 |---|---|---|

@@ -23,6 +23,7 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
          socket: /run/sekimore-sidecars/redmine.sock
          resources: [redmine]
          host: redmine.example.com
+         # path: /redmine                     # when Redmine is served under a sub-URI
          credentials:
            api_key: "{redmine/api_key}"
      project:
@@ -137,6 +138,9 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 Written for Redmine 5.x and later; the versions are not confirmed. To be confirmed on a real
 instance. A Redmine without `any_searchable` ignores it, and `issue search` then answers the plain
 listing (still within the target). No redirect is followed: a 3xx is an error.
+
+With `path` set (`path: /redmine`), every call below goes under it
+(`https://<host>/redmine/issues.json`), `sgw check` included. The sidecar still reaches `host` only.
 
 | Call | For |
 |---|---|

@@ -54,6 +54,11 @@ const TARGETS: &str = r#"
 "#;
 
 fn config(sock: &Path) -> String {
+    config_at(sock, None)
+}
+
+fn config_at(sock: &Path, path: Option<&str>) -> String {
+    let path = path.map(|p| format!("path: {p}")).unwrap_or_default();
     format!(
         r#"
 allow_domains: [{HOST}]
@@ -67,6 +72,7 @@ relay:
       socket: {}
       resources: [redmine]
       host: {HOST}
+      {path}
       credentials:
         api_key: "{{{KEY}}}"
   project:
@@ -94,6 +100,8 @@ struct Mock {
     leaky: bool,
     /// A Redmine whose workflow drops a status change and still answers 204
     drops_status: bool,
+    /// #666: the sub-URI it is served under; anything outside it is a 404
+    prefix: String,
 }
 
 const STATUSES: &[(u64, &str)] = &[
@@ -289,8 +297,10 @@ impl Mock {
 
 type Shared = Arc<Mutex<Mock>>;
 
-async fn start_mock() -> (Shared, String) {
-    let mock: Shared = Arc::new(Mutex::new(Mock::new()));
+async fn start_mock(prefix: &str) -> (Shared, String) {
+    let mut m = Mock::new();
+    m.prefix = prefix.to_string();
+    let mock: Shared = Arc::new(Mutex::new(m));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let m = mock.clone();
@@ -323,6 +333,18 @@ async fn start_mock() -> (Shared, String) {
                                 format!("{path}?{query}")
                             };
                             m.seen.push((method.to_string(), full, key.clone()));
+                            let Some(path) = path
+                                .strip_prefix(m.prefix.as_str())
+                                .filter(|p| p.starts_with('/'))
+                                .map(String::from)
+                            else {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(404)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            };
                             if key != SECRET {
                                 (401, Value::Null)
                             } else if path == "/projects/5/wiki/Moved.json" {
@@ -375,7 +397,12 @@ async fn start() -> Run {
 }
 
 async fn start_keyed(key: &str) -> Run {
-    let (mock, addr) = start_mock().await;
+    start_at(key, None).await
+}
+
+/// #666: `path` set (the first), the mock served under the second
+async fn start_at(key: &str, under: Option<(&str, &str)>) -> Run {
+    let (mock, addr) = start_mock(under.map(|(_, p)| p).unwrap_or_default()).await;
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("redmine.sock");
     let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
@@ -383,10 +410,11 @@ async fn start_keyed(key: &str) -> Run {
         Server::new("redmine", builtin::kind("redmine").unwrap(), Some(addr)).plain_http(),
     );
     tokio::spawn(builtin::run(listener, server));
-    let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock))
-        .unwrap()
-        .resolve()
-        .unwrap();
+    let r =
+        sekimore_relay::config::parse(Path::new("t.yml"), &config_at(&sock, under.map(|(c, _)| c)))
+            .unwrap()
+            .resolve()
+            .unwrap();
     let project = r.project.clone();
     let s = r.relay.sidecars["redmine"].clone();
     let vars = Vars::new();
@@ -800,6 +828,38 @@ async fn verify_names_the_account_and_a_wrong_key() {
         e.message
     );
     assert!(!e.message.contains("wrong"), "{}", e.message);
+}
+
+/// #666: Redmine under a sub-URI: every call goes under it, `/verify` included, and the target
+/// still holds.
+#[tokio::test]
+async fn redmine_under_a_sub_uri_is_called_there() {
+    let r = start_at(SECRET, Some(("/redmine/", "/redmine"))).await;
+    let said = r.sidecar.verify("case-redmine").await.unwrap();
+    assert_eq!(said, "redmine.test/redmine: the API key signs in as bot");
+    let (code, resp) = call(&r, "/x/redmine/issue/show", json!({"id": 11}), "platform").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, _) = call(&r, "/x/redmine/issue/show", json!({"id": 12}), "platform").await;
+    assert_eq!(code, 403, "the target holds under a sub-URI too");
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/comment",
+        json!({"id": 11, "text": "seen"}),
+        "platform",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(writes(&r), ["PUT /redmine/issues/11.json"]);
+    let seen = r.mock.lock().unwrap().seen.clone();
+    assert!(
+        seen.iter().all(|(_, p, _)| p.starts_with("/redmine/")),
+        "{seen:?}"
+    );
+    assert!(audit(&r).contains("/redmine/issues/11.json"));
+
+    // without `path`, the same instance is not found
+    let root = start_at(SECRET, Some(("/", "/redmine"))).await;
+    assert!(root.sidecar.verify("case-redmine").await.is_err());
 }
 
 /// What `config.yml` may say for a Redmine target is checked when it is loaded.

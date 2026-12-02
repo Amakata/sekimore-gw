@@ -44,6 +44,8 @@ struct Jira {
     refuse_auth: bool,
     /// Cloud's next-page token, when not the default
     page_token: Option<String>,
+    /// #666: the context path it is served under; anything outside it is a 404
+    prefix: String,
 }
 
 type Mock = Arc<Mutex<Jira>>;
@@ -181,10 +183,14 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             auth,
                             body: body.clone(),
                         });
-                        let (status, out) = if j.refuse_auth {
-                            (401, Value::Null)
-                        } else {
-                            answer(&mut j, &method, &path, &body, cloud)
+                        let under = path
+                            .strip_prefix(j.prefix.as_str())
+                            .filter(|p| p.starts_with('/'))
+                            .map(String::from);
+                        let (status, out) = match under {
+                            None => (404, Value::Null),
+                            Some(_) if j.refuse_auth => (401, Value::Null),
+                            Some(p) => answer(&mut j, &method, &p, &body, cloud),
                         };
                         let text = if out.is_null() {
                             String::new()
@@ -227,6 +233,11 @@ const TARGETS: &str = r#"
 "#;
 
 fn config(sock: &Path, cloud: bool) -> String {
+    config_at(sock, cloud, None)
+}
+
+fn config_at(sock: &Path, cloud: bool, path: Option<&str>) -> String {
+    let path = path.map(|p| format!("path: {p}")).unwrap_or_default();
     let (deployment, creds) = if cloud {
         (
             "cloud",
@@ -248,6 +259,7 @@ relay:
       socket: {}
       resources: [jira]
       host: {HOST}
+      {path}
       deployment: {deployment}
       credentials: {creds}
   project:
@@ -268,7 +280,13 @@ struct Run {
 }
 
 async fn start(cloud: bool) -> Run {
+    start_at(cloud, None).await
+}
+
+/// #666: `path` set (the first), the mock served under the second
+async fn start_at(cloud: bool, under: Option<(&str, &str)>) -> Run {
     let jira = mock_jira();
+    jira.lock().unwrap().prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
     let addr = serve_mock(jira.clone(), cloud).await;
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("jira.sock");
@@ -282,10 +300,13 @@ async fn start(cloud: bool) -> Run {
         .plain_http(),
     );
     tokio::spawn(builtin::run(listener, server));
-    let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock, cloud))
-        .unwrap()
-        .resolve()
-        .unwrap();
+    let r = sekimore_relay::config::parse(
+        Path::new("t.yml"),
+        &config_at(&sock, cloud, under.map(|(c, _)| c)),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
     let vars = Vars::new();
     vars.replace_all(HashMap::from([
         (
@@ -414,6 +435,38 @@ async fn verify_signs_in_with_the_deployment_s_credential() {
         })
     })
     .await;
+}
+
+/// #666: Data Center under a context path: every call goes under it, `/verify` included, and the
+/// target still holds.
+#[tokio::test]
+async fn data_center_under_a_context_path_is_called_there() {
+    let r = start_at(false, Some(("/jira", "/jira"))).await;
+    let said = r.sidecar.verify("case-jira").await.unwrap();
+    assert!(
+        said.starts_with(&format!("{HOST}/jira (datacenter)")),
+        "{said}"
+    );
+    let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, resp) = call(
+        &r,
+        "/x/jira/issue/comment",
+        json!({"key": "OPS-1", "body": "hello"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let s = seen(&r);
+    assert!(
+        s.iter().all(|x| x.path.starts_with("/jira/rest/api/2/")),
+        "{s:?}"
+    );
+    assert_eq!(writes(&r)[0].path, "/jira/rest/api/2/issue/1/comment");
+
+    // without `path`, the same instance is not found
+    let root = start_at(false, Some(("/", "/jira"))).await;
+    assert!(root.sidecar.verify("case-jira").await.is_err());
 }
 
 #[tokio::test]

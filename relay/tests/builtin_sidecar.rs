@@ -384,16 +384,26 @@ async fn a_built_in_s_configuration_is_checked_when_it_is_loaded() {
             .to_string();
         assert!(e.contains(says), "{says}: {e}");
     }
-    // host and deployment are a built-in's only
-    let text = config(sock, "")
-        .replace("      builtin: echo\n", "")
-        .replace("socket:", "host: x.example\n      socket:");
+    // host, path and deployment are a built-in's only
+    for key in ["host: x.example", "path: /x"] {
+        let text = config(sock, "")
+            .replace("      builtin: echo\n", "")
+            .replace("socket:", &format!("{key}\n      socket:"));
+        let e = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+            .unwrap()
+            .resolve()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("for a built-in sidecar"), "{key}: {e}");
+    }
+    // #666: a path needs a host to be under
+    let text = config(sock, "").replace("socket:", "path: /x\n      socket:");
     let e = sekimore_relay::config::parse(Path::new("t.yml"), &text)
         .unwrap()
         .resolve()
         .unwrap_err()
         .to_string();
-    assert!(e.contains("for a built-in sidecar"), "{e}");
+    assert!(e.contains("has no host"), "{e}");
     // and never on the forge relay
     let text = config(sock, "").replace(
         "  sidecars:\n",

@@ -217,8 +217,12 @@ impl<'a> Redmine_<'a> {
         })
     }
 
-    fn host(&self) -> &str {
-        self.call.service.host.as_deref().unwrap_or("Redmine")
+    /// The host and its context path (#666), for what is said about the service
+    fn host(&self) -> String {
+        match self.call.service.host {
+            Some(_) => self.call.service.site(),
+            None => "Redmine".into(),
+        }
     }
 
     /// One call; its status said as the agent can act on it. `what` names the thing asked for.

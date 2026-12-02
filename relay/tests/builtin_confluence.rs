@@ -68,6 +68,8 @@ struct Mock {
     comments: Vec<(String, String)>,
     /// Every create and update: method, path, the request's body
     sent: Vec<(String, String, Value)>,
+    /// #666: the context path it is served under; anything outside it is a 404
+    prefix: String,
 }
 
 fn space_id(key: &str) -> &'static str {
@@ -394,10 +396,14 @@ async fn mock_confluence(dep: Dep, state: Arc<Mutex<Mock>>) -> SocketAddr {
                         let mut m = state.lock().unwrap();
                         m.log.push(format!("{method} {path}"));
                         m.full.push(format!("{method} {path}?{query}"));
-                        let (status, v) = if auth != want {
-                            (401, json!({"message": "unauthorized"}))
-                        } else {
-                            answer(&mut m, dep, &method, &path, &query, body)
+                        let under = path
+                            .strip_prefix(m.prefix.as_str())
+                            .filter(|p| p.starts_with('/'))
+                            .map(String::from);
+                        let (status, v) = match under {
+                            None => (404, json!({"message": "not under the context path"})),
+                            Some(_) if auth != want => (401, json!({"message": "unauthorized"})),
+                            Some(p) => answer(&mut m, dep, &method, &p, &query, body),
                         };
                         if let Some((at, n, id, parent)) = m.move_after.clone() {
                             let seen = m.log.iter().filter(|l| l.ends_with(&at)).count();
@@ -452,6 +458,11 @@ const TARGETS: &str = r#"
 "#;
 
 fn config(sock: &Path, dep: Dep, targets: &str) -> String {
+    config_at(sock, dep, targets, None)
+}
+
+fn config_at(sock: &Path, dep: Dep, targets: &str, path: Option<&str>) -> String {
+    let path = path.map(|p| format!("path: {p}")).unwrap_or_default();
     let credentials = match dep {
         Dep::Cloud => r#"{ email: "{confluence/email}", api_token: "{confluence/api_token}" }"#,
         Dep::DataCenter => r#"{ token: "{confluence/token}" }"#,
@@ -469,6 +480,7 @@ relay:
       socket: {}
       resources: [confluence]
       host: {HOST}
+      {path}
       deployment: {}
       credentials: {credentials}
   project:
@@ -517,9 +529,16 @@ async fn start(dep: Dep) -> Run {
 }
 
 async fn start_with(dep: Dep, targets: &str, good: bool) -> Run {
+    start_at(dep, targets, good, None).await
+}
+
+/// #666: `path` set, the mock served under `prefix`
+async fn start_at(dep: Dep, targets: &str, good: bool, under: Option<(&str, &str)>) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("confluence.sock");
-    let mock = Arc::new(Mutex::new(site()));
+    let mut site = site();
+    site.prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
+    let mock = Arc::new(Mutex::new(site));
     let addr = mock_confluence(dep, mock.clone()).await;
     let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
     let server = Arc::new(
@@ -531,10 +550,13 @@ async fn start_with(dep: Dep, targets: &str, good: bool) -> Run {
         .plain_http(),
     );
     tokio::spawn(builtin::run(listener, server));
-    let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock, dep, targets))
-        .unwrap()
-        .resolve()
-        .unwrap();
+    let r = sekimore_relay::config::parse(
+        Path::new("t.yml"),
+        &config_at(&sock, dep, targets, under.map(|(c, _)| c)),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
     let project = r.project.clone();
     let s = r.relay.sidecars["confluence"].clone();
     let for_sidecar = project.clone();
@@ -866,6 +888,53 @@ async fn verify_signs_in_and_a_wrong_credential_says_so() {
     }
 }
 
+/// #666: Data Center under a context path: every call goes under it, `/verify` included, and the
+/// target still holds.
+#[tokio::test]
+async fn data_center_under_a_context_path_is_called_there() {
+    let r = start_at(
+        Dep::DataCenter,
+        TARGETS,
+        true,
+        Some(("/confluence/", "/confluence")),
+    )
+    .await;
+    let said = r.sidecar.verify("case-confluence").await.unwrap();
+    assert!(
+        said.starts_with(&format!("{HOST}/confluence (datacenter)")),
+        "{said}"
+    );
+    let (code, resp) = call(&r, "/x/confluence/page/show", json!({"page": "10"}), "hb").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert!(!resp.raw.unwrap().to_string().contains(SECRET));
+    let (code, _) = call(&r, "/x/confluence/page/show", json!({"page": "21"}), "hb").await;
+    assert_eq!(code, 403, "the target holds under a context path too");
+    let (code, resp) = call(
+        &r,
+        "/x/confluence/page/comment",
+        json!({"page": "41", "text": "ok"}),
+        "hb",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let log = r.mock.lock().unwrap().log.clone();
+    assert!(
+        log.iter().all(|l| l
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .starts_with("/confluence/rest/api/")),
+        "{log:?}"
+    );
+    assert!(log.contains(&"POST /confluence/rest/api/content".to_string()));
+    // the audit has the path that was called
+    assert!(audit(&r).contains("/confluence/rest/api/content"));
+
+    // without `path`, the same instance is not found
+    let root = start_at(Dep::DataCenter, TARGETS, true, Some(("/", "/confluence"))).await;
+    assert!(root.sidecar.verify("case-confluence").await.is_err());
+}
+
 #[tokio::test]
 async fn the_configuration_is_held_to_the_deployment() {
     let sock = Path::new("/run/s/confluence.sock");
@@ -889,6 +958,26 @@ async fn the_configuration_is_held_to_the_deployment() {
             "host: wiki.test",
             "host: other.test",
             "not an https-relay domain",
+        ),
+        (
+            "host: wiki.test\n",
+            "host: wiki.test\n      path: /wiki\n",
+            "a Cloud site is served at its host's root",
+        ),
+        (
+            "host: wiki.test\n",
+            "host: wiki.test\n      path: /a/../b\n",
+            "no empty, . or .. segment",
+        ),
+        (
+            "host: wiki.test\n",
+            "host: wiki.test\n      path: confluence\n",
+            "has to start with /",
+        ),
+        (
+            "host: wiki.test\n",
+            "host: wiki.test\n      path: /c?x=1\n",
+            "no query or fragment",
         ),
         (
             "read: { trees: [\"10\"] }",
