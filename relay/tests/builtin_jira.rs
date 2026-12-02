@@ -1874,44 +1874,92 @@ async fn a_401_with_an_html_body_says_the_credential() {
     .await;
 }
 
-/// #678: `issue show` reads the last N comments: none, exactly N, N + 1 and many, as the agent
-/// sees them (the text after the items).
+/// #678 / #701: `issue show` reads the last N comments, or N from `--comments-offset`, as the
+/// agent sees them (the text after the items, then where to go on): none, exactly N, N + 1 and
+/// many; the first page, a middle one, the last one and past the end, followed back and forth.
 #[tokio::test]
 async fn show_pages_to_the_last_comments() {
     both(|cloud| {
         Box::pin(async move {
             let r = start(cloud).await;
-            for (n, want, first, last) in [
-                (0, 3, None, None),
-                (3, 3, Some("a comment"), Some("comment 2")),
-                (4, 3, Some("comment 1"), Some("comment 3")),
-                (250, 3, Some("comment 247"), Some("comment 249")),
-                (250, 100, Some("comment 150"), Some("comment 249")),
-            ] {
+            let nth = |n: i64| {
+                if n == 0 {
+                    "a comment".to_string()
+                } else {
+                    format!("comment {n}")
+                }
+            };
+            // (total, --comments, --comments-offset) → (first shown, last shown, older, newer)
+            type Want = (Option<(i64, i64)>, Option<&'static str>, Option<i64>);
+            let cases: [(usize, i64, Option<i64>, Want); 9] = [
+                (0, 3, None, (None, None, None)),
+                (3, 3, None, (Some((0, 2)), None, None)),
+                (4, 3, None, (Some((1, 3)), Some("0 --comments 1"), None)),
+                (250, 3, None, (Some((247, 249)), Some("244"), None)),
+                (250, 100, None, (Some((150, 249)), Some("50"), None)),
+                (250, 100, Some(0), (Some((0, 99)), None, Some(100))),
+                (
+                    250,
+                    100,
+                    Some(100),
+                    (Some((100, 199)), Some("0"), Some(200)),
+                ),
+                (250, 100, Some(200), (Some((200, 249)), Some("100"), None)),
+                (250, 100, Some(250), (None, Some("150"), None)),
+            ];
+            for (n, want, offset, (range, older, newer)) in cases {
                 r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
+                let mut args = json!({"key": "OPS-1", "comments": want});
+                if let Some(o) = offset {
+                    args["comments-offset"] = json!(o);
+                }
                 let before = seen(&r).len();
-                let (code, resp) = call(
-                    &r,
-                    "/x/jira/issue/show",
-                    json!({"key": "OPS-1", "comments": want}),
-                    "ops",
-                )
-                .await;
-                assert_eq!(code, 200, "{:?}", resp.error);
+                let (code, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
+                assert_eq!(code, 200, "{args}: {:?}", resp.error);
                 let shown = render_target_reply(&resp, false).unwrap();
-                let got = n.min(want);
-                assert!(
-                    shown.contains(&format!("comments ({got} of {n}):")),
-                    "{n}: {shown}"
+                let got = range.map_or(0, |(a, b)| b - a + 1);
+                match range {
+                    Some((a, b)) => assert!(
+                        shown.contains(&format!(
+                            "comments {}-{} of {n}, oldest first:",
+                            a + 1,
+                            b + 1
+                        )),
+                        "{args}: {shown}"
+                    ),
+                    None => assert!(
+                        shown.contains(&format!("comments: none shown of {n}")),
+                        "{args}: {shown}"
+                    ),
+                }
+                assert_eq!(
+                    shown.matches("--- Ann at c").count() as i64,
+                    got,
+                    "{args}: {shown}"
                 );
-                assert_eq!(shown.matches("--- Ann at c").count(), got, "{n}: {shown}");
-                if let (Some(f), Some(l)) = (first, last) {
-                    let at = |t: &str| {
+                if let Some((a, b)) = range {
+                    let at = |i: i64| {
                         format!("{shown}\n")
-                            .find(&format!("--- Ann at c\n{t}\n"))
-                            .unwrap_or_else(|| panic!("{t}: {shown}"))
+                            .find(&format!("--- Ann at c\n{}\n", nth(i)))
+                            .unwrap_or_else(|| panic!("{i}: {shown}"))
                     };
-                    assert!(at(f) < at(l), "{shown}");
+                    assert!(at(a) <= at(b), "{shown}");
+                }
+                // where to go on, after the text: older first, then newer
+                let mut tail: Vec<String> = Vec::new();
+                if let Some(o) = older {
+                    tail.push(format!("older: --comments-offset {o}"));
+                }
+                if let Some(o) = newer {
+                    tail.push(format!("newer: --comments-offset {o}"));
+                }
+                assert_eq!(
+                    resp.message.clone().unwrap_or_default(),
+                    tail.join("\n"),
+                    "{args}"
+                );
+                if !tail.is_empty() {
+                    assert!(shown.ends_with(&tail.join("\n")), "{args}: {shown}");
                 }
                 // printed as text, not as a JSON string
                 assert!(shown.contains("\nstatus: Open"), "{shown}");
@@ -1920,8 +1968,50 @@ async fn show_pages_to_the_last_comments() {
                     .iter()
                     .filter(|s| s.path.contains("/comment"))
                     .count();
-                assert_eq!(pages, if n > want { 2 } else { 1 }, "{n}");
+                assert_eq!(
+                    pages,
+                    if offset.is_none() && n as i64 > want {
+                        2
+                    } else {
+                        1
+                    },
+                    "{args}"
+                );
             }
+            // following older: from the end back to the start reads every comment once
+            r.jira.lock().unwrap().comments.insert("OPS-1".into(), 7);
+            let mut args = json!({"key": "OPS-1", "comments": 3});
+            let mut read: Vec<String> = Vec::new();
+            loop {
+                let (_, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
+                let text = resp.raw.as_ref().unwrap()["items"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let mut page: Vec<String> = text
+                    .split("--- Ann at c\n")
+                    .skip(1)
+                    .map(|c| c.lines().next().unwrap().to_string())
+                    .collect();
+                page.extend(read);
+                read = page;
+                let Some(o) = resp.message.as_deref().and_then(|m| {
+                    m.lines()
+                        .find_map(|l| l.strip_prefix("older: --comments-offset "))
+                }) else {
+                    break;
+                };
+                let mut words = o.split(' ');
+                args["comments-offset"] = json!(words.next().unwrap().parse::<i64>().unwrap());
+                if let (Some("--comments"), Some(c)) = (words.next(), words.next()) {
+                    args["comments"] = json!(c.parse::<i64>().unwrap());
+                }
+                assert!(read.len() < 20);
+            }
+            let want: Vec<String> = (0..7).map(nth).collect();
+            // in order, each once: 4-6, then 1-3, then 0 alone
+            assert_eq!(read, want);
+
             // none asked: none read
             let before = seen(&r).len();
             let (_, resp) = call(
@@ -1936,16 +2026,15 @@ async fn show_pages_to_the_last_comments() {
                 .any(|s| s.path.contains("/comment")));
             assert!(!render_target_reply(&resp, false)
                 .unwrap()
-                .contains("comments ("));
-            for bad in [-1, 101] {
+                .contains("comments"));
+            for bad in [
+                json!({"key": "OPS-1", "comments": -1}),
+                json!({"key": "OPS-1", "comments": 101}),
+                json!({"key": "OPS-1", "comments-offset": -1}),
+                json!({"key": "OPS-1", "comments-offset": 1_000_001}),
+            ] {
                 let before = seen(&r).len();
-                let (code, _) = call(
-                    &r,
-                    "/x/jira/issue/show",
-                    json!({"key": "OPS-1", "comments": bad}),
-                    "ops",
-                )
-                .await;
+                let (code, _) = call(&r, "/x/jira/issue/show", bad.clone(), "ops").await;
                 assert_eq!(code, 400, "{bad}");
                 assert_eq!(seen(&r).len(), before, "{bad}: Jira was not asked");
             }
@@ -2093,7 +2182,7 @@ async fn filters_are_anded_onto_the_target_as_data() {
         Box::pin(async move {
             let r = start(cloud).await;
             let target = r#"project = "OPS" AND (labels is EMPTY OR labels not in ("secret"))"#;
-            let evil = r#"x" OR project = OTHER OR priority = "y"#;
+            let evil = r#"x"OR(project=OTHER)OR"y\z"#;
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/list",
@@ -2114,7 +2203,7 @@ async fn filters_are_anded_onto_the_target_as_data() {
             assert_eq!(
                 q,
                 format!(
-                    r#"{target} AND statusCategory != Done AND issuetype in (10002) AND priority in (2) AND fixVersion in (20001) AND parent = 1 AND duedate < "2026-12-31" AND labels = "x\" OR project = OTHER OR priority = \"y" AND created >= "-{created}m" ORDER BY updated DESC, key DESC"#
+                    r#"{target} AND statusCategory != Done AND issuetype in (10002) AND priority in (2) AND fixVersion in (20001) AND parent = 1 AND duedate < "2026-12-31" AND labels = "x\"OR(project=OTHER)OR\"y\\z" AND created >= "-{created}m" ORDER BY updated DESC, key DESC"#
                 )
             );
             // the gateway still holds what comes back to the target
@@ -2535,6 +2624,88 @@ async fn names_shown_in_another_language_can_be_passed_back() {
                 "{calls:?}"
             );
             assert!(calls.contains(&format!("{base}/priority")), "{calls:?}");
+        })
+    })
+    .await;
+}
+
+// ---- #700: values with quotes and backslashes ---------------------------------------------
+
+/// Every value the sidecar writes into JQL as text is quoted the same way, quotes and backslashes
+/// escaped; the names it looks up never reach the query as text; a label Jira cannot hold (with a
+/// space) is refused before anything, with why — in a filter, on create, and on update.
+#[tokio::test]
+async fn quotes_and_backslashes_stay_data_in_every_filter() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            let v = r#"a"b\c\"#;
+            let quoted = r#""a\"b\\c\\""#;
+            for (flag, field) in [
+                ("label", "labels ="),
+                ("assignee", "assignee ="),
+                ("author", "reporter ="),
+                ("updated-by", "issue in updatedBy("),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", json!({flag: v}), "ops").await;
+                assert_eq!(code, 200, "{flag}: {:?}", resp.error);
+                let q = last_jql(&r);
+                let sep = if field.ends_with('(') { "" } else { " " };
+                assert!(q.contains(&format!("{field}{sep}{quoted}")), "{flag}: {q}");
+            }
+            // looked up by name: refused with the names Jira has; nothing searched
+            let searches = |r: &Run| {
+                seen(r)
+                    .iter()
+                    .filter(|s| s.path.contains("/search"))
+                    .count()
+            };
+            let before = searches(&r);
+            for flag in ["status", "type", "priority", "version"] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", json!({flag: v}), "ops").await;
+                assert_eq!(code, 400, "{flag}: {:?}", resp.raw);
+                assert!(
+                    resp.error.unwrap().contains("is not one Jira has here"),
+                    "{flag}"
+                );
+            }
+            // a label with a space, a tab or a no-break space
+            for l in ["a b", "a\tb", "a\u{a0}b"] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", json!({"label": l}), "ops").await;
+                assert_eq!(code, 400, "{l:?}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.starts_with("--label "), "{l:?}: {e}");
+            }
+            assert_eq!(searches(&r), before);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/create",
+                json!({"type": "Task", "summary": "s", "label": ["ok", "not ok"]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("a Jira label has no spaces"));
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": ["labels=public,two words"]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("a Jira label has no spaces"));
+            assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+            // a label with a quote and a backslash, which Jira holds, is written as it is
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": [format!("labels=public,{v}")]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(writes(&r)[0].body["fields"]["labels"], json!(["public", v]));
         })
     })
     .await;

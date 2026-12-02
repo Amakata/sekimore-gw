@@ -209,6 +209,13 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   (`/locate`) and refuses one outside the target; the sidecar reads it once more and writes by its
   id. An issue outside the target, one Jira does not show, and a missing one get the same answer;
   what is wrong with the command's own options (`--set`) is said only for an issue in the target.
+- `issue show --comments <n>` (0 to 100, 20 by default) shows the last comments; `--comments-offset
+  <m>` shows `n` from the `m`-th, counted from the oldest (0). The text says `comments 81-100 of 250,
+  oldest first`; the reply ends with `older: --comments-offset …` / `newer: --comments-offset …` when
+  there are more (#701).
+- Labels (`--label`, `create --label`, `update --set labels=`) are one word each: a label with a
+  space is refused before Jira is asked (#700). Every value written into JQL as text is quoted, its
+  quotes and backslashes escaped.
 - `issue show` refuses an issue outside the target, one Jira does not show, and a missing one with
   the same answer (`OPS-9 is not in the target ops`, #697); `sgw-agent` exits with an error.
 - `issue show` prints a field the target names by its name or value; an object without one

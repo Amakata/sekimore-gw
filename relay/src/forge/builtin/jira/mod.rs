@@ -934,6 +934,19 @@ struct Filters {
     created: Option<i64>,
 }
 
+/// #700: a label as Jira can hold one: one word — no space or other whitespace — of at most 255
+/// characters. Refused before anything is asked of Jira, with why.
+fn label_arg(flag: &str, l: &str) -> Result<String, WireError> {
+    let t = name_arg(flag, l)?;
+    if t.chars().any(char::is_whitespace) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("--{flag} {l:?}: a Jira label has no spaces"),
+        ));
+    }
+    Ok(t)
+}
+
 /// A name the agent filters by, as JQL will quote it: not empty, one line, not too long.
 fn name_arg(flag: &str, s: &str) -> Result<String, WireError> {
     let t = s.trim();
@@ -982,7 +995,10 @@ fn filters(call: &Call<'_>) -> Result<Filters, WireError> {
             .map(since::due)
             .transpose()
             .map_err(bad)?,
-        label: name("label")?,
+        label: call
+            .arg_str("label")
+            .map(|l| label_arg("label", l))
+            .transpose()?,
         created,
     })
 }
@@ -1386,6 +1402,20 @@ impl Jira {
                 format!("--comments is 0 to {MAX_LIMIT}"),
             ));
         }
+        // #701: where the comments start, from the oldest; none given: the last `want`
+        let offset = match call.args.get("comments-offset") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_i64()
+                    .filter(|n| (0..=MAX_START).contains(n))
+                    .ok_or_else(|| {
+                        err(
+                            StatusCode::BAD_REQUEST,
+                            format!("--comments-offset is 0 to {MAX_START}"),
+                        )
+                    })?,
+            ),
+        };
         let types = api.types(&t, READ).await?;
         // #697: outside the target, not shown to the sidecar's account, or missing: one refusal,
         // as a write's, so that neither an empty answer nor a 404 tells them apart. No comments
@@ -1415,20 +1445,23 @@ impl Jira {
         };
         let mut comments: Vec<Value> = Vec::new();
         let mut total = 0;
+        let mut start = 0;
         if want > 0 {
             let path =
                 |start: i64| format!("/issue/{id}/comment?startAt={start}&maxResults={want}");
             let what = format!("the comments of {key}");
-            let mut page = api.ok(Method::GET, &path(0), None, &what).await?;
+            start = offset.unwrap_or(0);
+            let mut page = api.ok(Method::GET, &path(start), None, &what).await?;
             total = page["total"].as_i64().unwrap_or(0);
             // the last `want`: Jira lists the oldest first
-            if total > want {
-                page = api
-                    .ok(Method::GET, &path(total - want), None, &what)
-                    .await?;
+            if offset.is_none() && total > want {
+                start = total - want;
+                page = api.ok(Method::GET, &path(start), None, &what).await?;
             }
             comments = page["comments"].as_array().cloned().unwrap_or_default();
+            comments.truncate(want as usize);
         }
+        let shown = comments.len() as i64;
         let f = &issue["fields"];
         let mut text = format!(
             "{}  [{}] {}\nstatus: {}  priority: {}\nassignee: {}  reporter: {}\nlabels: {}\ncreated: {}  updated: {}\n",
@@ -1454,7 +1487,15 @@ impl Jira {
             adf::to_text(&f["description"])
         ));
         if want > 0 {
-            text.push_str(&format!("\ncomments ({} of {total}):\n", comments.len()));
+            text.push_str(&if shown == 0 {
+                format!("\ncomments: none shown of {total}\n")
+            } else {
+                format!(
+                    "\ncomments {}-{} of {total}, oldest first:\n",
+                    start + 1,
+                    start + shown
+                )
+            });
             for c in &comments {
                 text.push_str(&format!(
                     "\n--- {} at {}\n{}\n",
@@ -1466,7 +1507,23 @@ impl Jira {
         }
         let mut data = summary_of(&issue);
         data["text"] = Value::String(text);
+        // #701: how to read the comments before and after these: numbers only
+        let mut more: Vec<String> = Vec::new();
+        if want > 0 && start > 0 && total > 0 {
+            // the comments just before these, no more: the oldest page can be a short one
+            let end = start.min(total);
+            let from = (end - want).max(0);
+            let mut line = format!("older: --comments-offset {from}");
+            if end - from < want {
+                line.push_str(&format!(" --comments {}", end - from));
+            }
+            more.push(line);
+        }
+        if want > 0 && start + shown < total {
+            more.push(format!("newer: --comments-offset {}", start + shown));
+        }
         Ok(Outcome {
+            message: (!more.is_empty()).then(|| more.join("\n")),
             items: vec![ScopedItem { scope, data }],
             ..Outcome::default()
         })
@@ -1604,7 +1661,11 @@ impl Jira {
                 "description" | "environment" => api.body_text(value),
                 "summary" => Value::String(value.to_string()),
                 "labels" => {
-                    Value::Array(split_labels(value).into_iter().map(Value::from).collect())
+                    let ls = split_labels(value)
+                        .iter()
+                        .map(|l| label_arg("set labels", l))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Value::Array(ls.into_iter().map(Value::from).collect())
                 }
                 "priority" => json!({"name": value}),
                 "assignee" if api.cloud => json!({"accountId": value}),
@@ -1650,6 +1711,9 @@ impl Jira {
     /// target writes it: refused before anything when its type is not one the target creates.
     fn to_create(call: &Call<'_>, t: &Target) -> Result<(ItemScope, String), WireError> {
         let kind = call.arg_str("type").unwrap_or_default().to_string();
+        for l in call.arg_list("label") {
+            label_arg("label", &l)?;
+        }
         if !t.create_types.iter().any(|c| c.eq_ignore_ascii_case(&kind)) {
             return Err(err(
                 StatusCode::FORBIDDEN,
@@ -1712,7 +1776,7 @@ impl Builtin for Jira {
         format!(
             "## {name}\n\n\
              Jira issues, in the Jira projects this project's configuration names as targets. Each command acts on one target (`--target <name>`); each needs its own permission on that target.\n\n\
-             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>]` shows an issue: fields, description and the last comments, as text (target, read)\n\
+             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>]` shows an issue: fields, description and the last comments, as text; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say (target, read)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
              - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
@@ -1752,7 +1816,13 @@ impl Builtin for Jira {
                     key(),
                     arg(
                         "comments",
-                        "How many of the last comments, 0 to 100 (20)",
+                        "How many comments, 0 to 100 (20): the last ones, or from --comments-offset",
+                        ArgKind::Int,
+                        false,
+                    ),
+                    arg(
+                        "comments-offset",
+                        "The first comment shown, counted from the oldest (0); as the reply's older: / newer: says",
                         ArgKind::Int,
                         false,
                     ),
