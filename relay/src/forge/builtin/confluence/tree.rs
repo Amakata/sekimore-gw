@@ -331,9 +331,11 @@ fn plural(n: usize) -> &'static str {
     }
 }
 
-/// The message of a tree cut short: an id shown, numbers, nothing else.
+/// The message of a tree cut short: an id shown, numbers, nothing else. None when nothing is
+/// shown: reads spent on pages that were all left out (under an excluded page, say) would
+/// otherwise tell such a page from one that is not there.
 pub fn cut_message(t: &Tree) -> Option<String> {
-    if !t.cut {
+    if !t.cut || t.nodes.is_empty() {
         return None;
     }
     let n = t.reads;

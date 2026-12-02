@@ -2439,6 +2439,24 @@ async fn children_of_a_missing_excluded_or_outside_page_answer_alike() {
                 );
             }
         }
+        // children that are each read by id (a listing without where they are) and more than
+        // one call reads: under the excluded page as under the missing one
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.bare_search = true;
+            for i in 0..160 {
+                m.pages.insert(
+                    format!("{}", 7000 + i),
+                    page("HB", Some("20"), &format!("Hidden {i:03}"), &["public"]),
+                );
+            }
+        }
+        for path in ["/x/confluence/page/children", "/x/confluence/page/tree"] {
+            let (_, missing) = call(&r, path, json!({"under": "999"}), "hb").await;
+            let (_, hidden) = call(&r, path, json!({"under": "20"}), "hb").await;
+            assert_eq!(hidden.raw, missing.raw, "{dep:?} {path}");
+            assert_eq!(hidden.message, missing.message, "{dep:?} {path}");
+        }
         if dep == Dep::DataCenter {
             let log = r.mock.lock().unwrap().log.clone();
             assert!(
