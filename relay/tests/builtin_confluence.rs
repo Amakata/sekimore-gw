@@ -3103,6 +3103,7 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         let (part, item, printed) = shown_part(&resp, "text");
         let size = item["size"].as_u64().unwrap() as usize;
         assert!(size > 70_000, "{size}");
+        assert_eq!(item["complete"], false, "{dep:?}");
         assert_eq!(part.chars().count(), 30_000);
         assert!(part.starts_with("# Intro"), "{dep:?}");
         assert!(
@@ -3135,6 +3136,8 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         // at the cap: whole, no message; one over: the last character next
         let (_, resp) = show(json!({"max": size})).await;
         assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
+        let (_, item, _) = shown_part(&resp, "text");
+        assert!(item.get("complete").is_none(), "{dep:?} {item}");
         let (_, resp) = show(json!({"max": size - 1})).await;
         assert!(resp
             .message
@@ -3184,10 +3187,141 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             (json!({"max": 0}), "--max"),
             (json!({"max": 200_001}), "--max"),
             (json!({"outline": true, "storage": true}), "--outline"),
+            (json!({"outline": true, "offset": 0}), "--outline"),
+            (json!({"outline": true, "max": 9}), "--outline"),
         ] {
             let (code, resp) = show(args.clone()).await;
             assert_eq!(code, 400, "{dep:?} {args}");
             assert!(resp.error.unwrap().contains(says), "{args}");
         }
+    }
+}
+
+/// #699: the text a `page show` reply prints, after its JSON and before its message
+fn printed_text(resp: &ApiResponse) -> String {
+    let printed = render_target_reply(resp, false).unwrap();
+    let body = match &resp.message {
+        Some(m) => printed.strip_suffix(&format!("\n{m}")).unwrap().to_string(),
+        None => printed,
+    };
+    let at = body.find("\n}\n\n").unwrap() + 4;
+    body[at..].to_string()
+}
+
+async fn show_page(r: &Run, page: &str, args: Value) -> (u16, ApiResponse) {
+    let mut a = json!({"page": page});
+    for (k, v) in args.as_object().unwrap() {
+        a[k] = v.clone();
+    }
+    call(r, "/x/confluence/page/show", a, "hb").await
+}
+
+/// #699: parts cut next to multibyte characters, a space and a control character, followed as
+/// the messages say, join up as printed to the page printed whole.
+#[tokio::test]
+async fn parts_printed_join_up_to_the_page() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body =
+            format!("<p>{}あ😀 {}\u{7}c</p>", "a".repeat(29_998), "b".repeat(10));
+        let (code, resp) = show_page(&r, "11", json!({"max": 200_000})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let whole = printed_text(&resp);
+        let size = resp.raw.as_ref().unwrap()["items"][0]["size"]
+            .as_u64()
+            .unwrap() as usize;
+        assert_eq!(whole.chars().count(), size, "{dep:?}");
+        assert!(whole.ends_with("😀 bbbbbbbbbbc"), "{dep:?}");
+        // cut before あ, between あ and 😀, after 😀, after the space
+        for max in [29_998usize, 29_999, 30_000, 30_001, 7_000] {
+            let mut joined = String::new();
+            let mut at = 0usize;
+            loop {
+                let (code, resp) = show_page(&r, "11", json!({"offset": at, "max": max})).await;
+                assert_eq!(code, 200, "{dep:?} {max} {at}");
+                let item = resp.raw.as_ref().unwrap()["items"][0].clone();
+                assert_eq!(item["complete"], false, "{dep:?} {max}");
+                let part = printed_text(&resp);
+                joined.push_str(&part);
+                let m = resp.message.clone().unwrap();
+                match m.split("--offset ").nth(1) {
+                    Some(n) => {
+                        let n: usize = n.split(' ').next().unwrap().parse().unwrap();
+                        assert_eq!(n, at + part.chars().count(), "{dep:?} {max}: {m}");
+                        at = n;
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(joined, whole, "{dep:?} {max}");
+        }
+    }
+}
+
+/// #699: the outline lists the page's own headings: not a `#` in a paragraph or a code block;
+/// each offset starts its heading in the text printed; at most 500 are listed.
+#[tokio::test]
+async fn an_outline_lists_the_page_s_own_headings() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = "<p># not a heading</p><h1>Start</h1><p>あ😀</p><ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[# x\n#!/bin/sh\n]]></ac:plain-text-body></ac:structured-macro><h2>あ😀 End</h2><p>tail</p>".into();
+        let (code, resp) = show_page(&r, "11", json!({"outline": true})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let heads = resp.raw.as_ref().unwrap()["items"][0]["outline"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let names: Vec<&str> = heads
+            .iter()
+            .map(|h| h["heading"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["# Start", "## あ😀 End"], "{dep:?}");
+        for h in &heads {
+            let name = h["heading"].as_str().unwrap();
+            let (_, resp) = show_page(
+                &r,
+                "11",
+                json!({"offset": h["offset"], "max": name.chars().count()}),
+            )
+            .await;
+            assert_eq!(printed_text(&resp), name, "{dep:?}");
+        }
+        // many headings: the first 500, and the message says so
+        let many: String = (0..600).map(|i| format!("<h2>H{i}</h2><p>x</p>")).collect();
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = many;
+        let (_, resp) = show_page(&r, "11", json!({"outline": true})).await;
+        let heads = resp.raw.as_ref().unwrap()["items"][0]["outline"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(heads.len(), 500, "{dep:?}");
+        assert_eq!(heads[499]["heading"], "## H499");
+        let m = resp.message.unwrap();
+        assert!(
+            m.contains("600 headings") && m.contains("the first 500"),
+            "{m}"
+        );
+    }
+}
+
+/// #699: a page moved out of the target between `/locate` and the read answers as one that is
+/// not there, and nothing of it comes back.
+#[tokio::test]
+async fn a_page_moved_out_before_it_is_shown_answers_as_not_found() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let at = match dep {
+            Dep::Cloud => "/wiki/api/v2/pages/41/labels",
+            Dep::DataCenter => "/rest/api/content/41",
+        };
+        r.mock.lock().unwrap().move_after =
+            Some((at.to_string(), 1, "41".to_string(), "20".to_string()));
+        let (code, resp) = show_page(&r, "41", json!({})).await;
+        assert_eq!(code, 404, "{dep:?} {:?}", resp.raw);
+        assert_eq!(resp.error.as_deref(), Some("page 41: not found"), "{dep:?}");
+        assert!(resp
+            .raw
+            .as_ref()
+            .is_none_or(|v| !v.to_string().contains("Writable child")));
     }
 }

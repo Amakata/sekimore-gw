@@ -246,12 +246,29 @@ pub fn paragraphs(text: &str) -> String {
 
 /// The text a storage-format body shows a reader: headings as `#`, list items as `- `, table
 /// cells between `|`, a macro as `[name]` before what it holds, a code body fenced. Lenient:
-/// what is not well-formed is shown as the text it is, never refused.
+/// what is not well-formed is shown as the text it is, never refused. Control characters other
+/// than line breaks and tabs are left out, as `sgw-agent` prints none (#699: so what is counted
+/// here is what the agent sees).
 pub fn to_text(src: &str) -> String {
+    text_and_headings(src).0
+}
+
+/// #699: [`to_text`], and the character offset of each line that is one of the body's own
+/// headings (`h1`–`h6`): not a `#` in a paragraph or a code block.
+pub fn text_and_headings(src: &str) -> (String, Vec<usize>) {
     let toks = match tokens(src) {
         Ok(t) => t,
-        Err(_) => return src.to_string(),
+        Err(_) => {
+            let shown = src
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .collect();
+            return (shown, Vec::new());
+        }
     };
+    // the lines (by index, before tidying) a heading starts, and the newlines counted so far
+    let mut heads: Vec<usize> = Vec::new();
+    let (mut counted, mut newlines) = (0usize, 0usize);
     let mut out = String::new();
     // whether the text of an `ac:parameter` (a macro's settings) is being skipped
     let mut in_param = 0usize;
@@ -299,6 +316,9 @@ pub fn to_text(src: &str) -> String {
                     _ => {
                         if let Some(h) = heading(n) {
                             block(&mut out);
+                            newlines += out[counted..].matches('\n').count();
+                            counted = out.len();
+                            heads.push(newlines);
                             out.push_str(&"#".repeat(h));
                             out.push(' ');
                         }
@@ -341,7 +361,7 @@ pub fn to_text(src: &str) -> String {
             _ => {}
         }
     }
-    tidy(&out)
+    tidy(&out, &heads)
 }
 
 fn heading(n: &str) -> Option<usize> {
@@ -381,23 +401,42 @@ fn block(out: &mut String) {
     }
 }
 
-/// Trailing spaces off each line, at most one blank line in a row, no blank line at either end.
-fn tidy(s: &str) -> String {
+/// Trailing spaces off each line, at most one blank line in a row, no blank line at either end,
+/// no control character but a tab. With the character offset each of `heads` (line indexes in
+/// `s`, ascending) starts at in what is returned.
+fn tidy(s: &str, heads: &[usize]) -> (String, Vec<usize>) {
     let mut out = String::new();
+    let mut chars = 0usize;
+    let mut at = Vec::new();
+    let mut next = heads.iter().peekable();
     let mut blank = 0;
-    for l in s.lines() {
+    for (i, l) in s.lines().enumerate() {
+        let l: String = l
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect();
         let l = l.trim_end();
+        let mut head = false;
+        while let Some(h) = next.next_if(|h| **h <= i) {
+            head |= *h == i;
+        }
         if l.is_empty() {
             blank += 1;
             continue;
         }
         if !out.is_empty() {
-            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+            let sep = if blank > 0 { "\n\n" } else { "\n" };
+            out.push_str(sep);
+            chars += sep.len();
         }
         blank = 0;
+        if head {
+            at.push(chars);
+        }
         out.push_str(l);
+        chars += l.chars().count();
     }
-    out
+    (out, at)
 }
 
 #[cfg(test)]
@@ -450,6 +489,22 @@ mod tests {
         assert!(text.contains("see Other page and this"), "{text}");
         // an include shows what the page says, a reference, and nothing of the other page
         assert!(text.ends_with("[include]\nSecret"), "{text}");
+    }
+
+    /// #699: the body's own headings, where they start in the text: not a `#` in a paragraph or
+    /// a code block, nor where blank lines and control characters were taken out
+    #[test]
+    fn the_headings_are_the_body_s_own() {
+        let body = "<p># no</p><p></p><p>\u{7}x</p><h1>One</h1><ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[# x\n#!/bin/sh]]></ac:plain-text-body></ac:structured-macro><h2>あ😀</h2><h3></h3>";
+        let (text, at) = text_and_headings(body);
+        assert_eq!(text, to_text(body));
+        assert!(!text.contains('\u{7}'), "{text:?}");
+        let heads: Vec<String> = at
+            .iter()
+            .map(|o| text.chars().skip(*o).take_while(|c| *c != '\n').collect())
+            .collect();
+        assert_eq!(heads, ["# One", "## あ😀", "###"], "{text:?}");
+        assert_eq!(text_and_headings("<p>a < b").0, "<p>a < b");
     }
 
     #[test]

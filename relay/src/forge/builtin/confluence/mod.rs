@@ -322,16 +322,28 @@ fn search_text(t: &str) -> Result<String, WireError> {
 const SHOW_MAX: usize = 30_000;
 const SHOW_MAX_MAX: i64 = 200_000;
 
-/// #699: the headings of a page's text (`# Title` lines, as `storage::to_text` writes them),
-/// each with the character offset its line starts at.
-fn outline(text: &str) -> Vec<Value> {
-    let mut at = 0usize;
+/// #699: the most headings an outline lists, and the characters of each it shows
+const OUTLINE_MAX: usize = 500;
+const HEADING_MAX: usize = 200;
+
+/// #699: the lines of `text` that start at the character offsets `at` (ascending, the page's
+/// own headings), each with its offset; the first [`OUTLINE_MAX`].
+fn outline(text: &str, at: &[usize]) -> Vec<Value> {
     let mut out = Vec::new();
-    for line in text.split('\n') {
-        if line.starts_with('#') {
-            out.push(json!({"offset": at, "heading": line}));
+    let mut want = at.iter().take(OUTLINE_MAX).peekable();
+    for (n, (b, _)) in text.char_indices().enumerate() {
+        let Some(&&o) = want.peek() else { break };
+        if o == n {
+            want.next();
+            let line: String = text[b..]
+                .split('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(HEADING_MAX)
+                .collect();
+            out.push(json!({"offset": n, "heading": line}));
         }
-        at += line.chars().count() + 1;
     }
     out
 }
@@ -711,7 +723,14 @@ impl Confluence {
     async fn show(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
         let id = page_arg(call)?;
         let api = Api::new(call)?;
-        let Some(p) = api.page(&id, true).await? else {
+        // held to the target here too, before anything of it is said: a page moved out of it
+        // since `/locate` answers as one that is not there
+        let rule = Self::settings(call)?.read_rule();
+        let Some(p) = api
+            .page(&id, true)
+            .await?
+            .filter(|p| p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()))
+        else {
             return Err(fail(StatusCode::NOT_FOUND, format!("page {id}: not found")));
         };
         let raw = p.body.as_deref().unwrap_or_default();
@@ -726,23 +745,38 @@ impl Confluence {
         );
         let flag = |k: &str| call.args.get(k).and_then(Value::as_bool) == Some(true);
         // the storage form, for an update; an include in it is a title, not the other page
-        let (key, content) = if flag("storage") {
-            ("storage", raw.to_string())
+        if flag("outline") {
+            if flag("storage") {
+                return Err(bad("--outline is of the text: without --storage"));
+            }
+            if call.args.contains_key("offset") || call.args.contains_key("max") {
+                return Err(bad(
+                    "--outline lists every heading: without --offset or --max",
+                ));
+            }
+        }
+        let (key, content, heads) = if flag("storage") {
+            ("storage", raw.to_string(), Vec::new())
         } else {
-            ("text", storage::to_text(raw))
+            let (text, heads) = storage::text_and_headings(raw);
+            ("text", text, heads)
         };
         let size = content.chars().count();
         data["size"] = json!(size);
         // #699: the headings only, each where it starts, to show a part from
         if flag("outline") {
-            if key == "storage" {
-                return Err(bad("--outline is of the text: without --storage"));
-            }
-            let heads = outline(&content);
-            let message = format!(
+            let listed = outline(&content, &heads);
+            let mut message = format!(
                 "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>",
                 heads.len()
             );
+            if listed.len() < heads.len() {
+                message.push_str(&format!(
+                    "; the first {} are listed: show the rest a part at a time",
+                    listed.len()
+                ));
+            }
+            let heads = listed;
             data["outline"] = json!(heads);
             return Ok(Outcome {
                 message: Some(message),
@@ -769,7 +803,12 @@ impl Confluence {
         let end = offset + shown.chars().count();
         data[key] = json!(shown);
         data["offset"] = json!(offset);
-        let message = (end < size || offset > 0).then(|| {
+        let part = end < size || offset > 0;
+        if part {
+            // not the whole page: not a body to send back as it is
+            data["complete"] = json!(false);
+        }
+        let message = part.then(|| {
             let mut m = format!("page {id} is {size} characters; this is {offset} to {end}");
             if end < size {
                 m.push_str(&format!(
@@ -782,7 +821,9 @@ impl Confluence {
                 ));
             }
             if key == "storage" {
-                m.push_str("; a part of the storage form is not a body to send back");
+                m.push_str(
+                    "; a part of the storage form is not a body to send back: join every part, each of the same version, first",
+                );
             }
             m
         });
@@ -1014,7 +1055,7 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`); `--outline` gives its headings with their offsets (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `complete: false`; compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max` (target, read)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
@@ -1024,7 +1065,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
-             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
+             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with `complete: false` is a part, never a body to send back on its own; join every part, each of the same `version`, and send the whole. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
 
