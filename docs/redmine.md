@@ -24,6 +24,7 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
          resources: [redmine]
          host: redmine.example.com
          # path: /redmine                     # when Redmine is served under a sub-URI
+         # timezone: Asia/Tokyo               # the zone dates are read in (default UTC)
          credentials:
            api_key: "{redmine/api_key}"
      project:
@@ -130,15 +131,58 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 | `--author <who>` | Written by them | `author_id=me\|<id>` |
 | `--updated-by <who>` | Refused: Redmine's API has no filter for it | — |
 
-- `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
+- `<when>`: a date (`2026-12-01`, its midnight in the zone in use), a date-time with its zone
   (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is
   refused.
 - `<who>`: `me`, `none` (`--assignee` only), or a Redmine user id (digits), as an item's
-  `assigned_to.id` / `author.id` shows it. Anything else (`!*`, `5|6`, `>=1`) is refused, so no
+  `assignee_id` / `author_id` shows it. Anything else (`!*`, `5|6`, `>=1`) is refused, so no
   value reads as a filter operator. `--mine` and `--assignee` together are refused.
 - Without `--sort`, the newest issue first (`id:desc`), which does not move while the agent pages (#675). With `--sort updated`, a change made while paging can move an issue to another page.
-- Each item has `updated_on`, `author` and `assigned_to`. Redmine's listing does not say who made
-  the last change.
+- Redmine's listing does not say who made the last change.
+
+### Ticket filters
+
+Also on `issue list` and `issue search`, combinable with the above (#676). The spelling is Jira's
+too.
+
+| Option | Meaning | Redmine filter |
+|---|---|---|
+| `--status <s>` | `open` (default), `closed`, `all`, or a status by name or id | `status_id` |
+| `--type <name>` | A tracker | `tracker_id` |
+| `--priority <name>` | A priority | `priority_id` |
+| `--version <name>` | A target version of the listed project | `fixed_version_id` |
+| `--label <name>` | An issue category of the listed project | `category_id` |
+| `--parent <n>` | The children of issue `n`, which must be in the target | `parent_id` |
+| `--due overdue` | Due before today | `due_date=<=<yesterday>` |
+| `--due before:<date>` | Due before that day | `due_date=<=<the day before>` |
+| `--created-since <when>` | Created at or after it (`--since`'s forms) | `created_on=>=` |
+| `--tz <zone>` | The zone dates are read in | — |
+
+- A name is looked up in Redmine's list (`/issue_statuses.json`, `/trackers.json`,
+  `/enumerations/issue_priorities.json`, the project's `versions.json` and
+  `issue_categories.json`) and sent as its id: as Redmine writes it, or in another case when that
+  names only one. A name it does not have is refused with the names it has. A keyword (`open`,
+  `closed`, `all`) wins over a status of that name.
+- A version or category is the listed project's own: on a target with `subprojects`, give
+  `--project` for a subproject's. Not confirmed on a real instance.
+- `--parent` reads the parent first and refuses one outside the target, as it would refuse to
+  show it.
+- Dates (`--since` and `--created-since` with a bare date, `--due`) are read in `--tz`, else
+  `relay.sidecars.<name>.timezone`, else UTC. A zone is an IANA name (`Asia/Tokyo`, from the tz
+  database built in), `UTC`, or a fixed offset (`+09:00`); anything else is refused, at load for
+  `timezone`. `overdue` is before today in that zone. A reply whose dates were read in another
+  zone than UTC says `dates read in <zone>`, before `more: --offset <n>`.
+
+### Each item of a listing
+
+Short (#676): `id`, `subject`, `type`, `status`, `priority`, `assignee` and `assignee_id`,
+`author` and `author_id`, `due`, `updated`, and `line`, the same on one line:
+
+```text
+#200 In Progress | High | Ann (7) | due 2026-12-01 | updated 2026-12-01T00:00:00Z | [Feature] Fix the login
+```
+
+`issue show` has the whole issue, its description and notes.
 
 ## What holds it to the target
 
@@ -154,8 +198,9 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 - A write Redmine took whose read-back fails is said as done, so it is not repeated.
 - A status change checks, in the issue's journal, that the status it was checked from is the one
   it changed from; a change by someone else in between is an error (409).
-- `tracker_id` is not set on a target with `transitions`: a new tracker can bring a status the
-  transitions do not allow.
+- `tracker_id` is refused on a target with `transitions` (nothing is written): a new tracker can bring a status the
+  transitions do not allow. To change it, change the tracker in Redmine, or configure a target
+  without `transitions` for it.
 - An issue is shown without `parent` and without journal entries of a move between projects, a
   parent or a relation: they name issues and projects that may be outside the target.
 - A redirect (a renamed wiki page) is said as moved, not followed.
@@ -180,7 +225,8 @@ With `path` set (`path: /redmine`), every call below goes under it
 |---|---|
 | `GET /users/current.json` | `sgw check` (401 without a valid key) |
 | `GET /projects/<id or identifier>.json` → `project.id`, `identifier`, `parent.id` | where a project is |
-| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&sort=&limit=&offset=` | `issue list` |
+| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&tracker_id=&priority_id=&fixed_version_id=&category_id=&parent_id=&due_date=<=&created_on=>=&sort=&limit=&offset=` | `issue list` |
+| `GET /issue_statuses.json`, `/trackers.json`, `/enumerations/issue_priorities.json`, `/projects/<id>/versions.json`, `/projects/<id>/issue_categories.json` | a filter's name to its id |
 | the same with `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`, locate |
 | `GET /issues/<id>.json?include=allowed_statuses`, else `GET /issue_statuses.json` | `issue status` |

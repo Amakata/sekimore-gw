@@ -576,8 +576,36 @@ struct Filters {
     created: Option<i64>,
 }
 
+/// The zone a listing's dates are read in (#676): `--tz`, else the sidecar's `timezone`, else UTC.
+fn zone(call: &Call<'_>) -> Result<since::Zone, WireError> {
+    since::Zone::of(call.arg_str("tz"), call.service.timezone.as_deref())
+        .map_err(|e| fail(StatusCode::BAD_REQUEST, e))
+}
+
+/// Whether a listing reads a date in its zone: what its message then names the zone for.
+fn reads_a_date(call: &Call<'_>) -> bool {
+    ["since", "created-since", "due"]
+        .iter()
+        .any(|f| call.arg_str(f).is_some())
+}
+
+/// A listing's message: the zone its dates were read in, when not UTC; then where to go on,
+/// last, as `more: --offset <n>`.
+fn listing_message(call: &Call<'_>, next: Option<i64>) -> Result<Option<String>, WireError> {
+    let mut lines: Vec<String> = Vec::new();
+    let z = zone(call)?;
+    if !z.is_utc() && reads_a_date(call) {
+        lines.push(format!("dates read in {}", z.name()));
+    }
+    if let Some(n) = next {
+        lines.push(format!("more: --offset {n}"));
+    }
+    Ok((!lines.is_empty()).then(|| lines.join("\n")))
+}
+
 fn filters(call: &Call<'_>) -> Result<Filters, WireError> {
     let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
+    let zone = zone(call)?;
     let name = |flag: &str| call.arg_str(flag).map(|s| name_arg(flag, s)).transpose();
     let parent = match call.arg_str("parent") {
         None => None,
@@ -605,7 +633,7 @@ fn filters(call: &Call<'_>) -> Result<Filters, WireError> {
         created: call
             .arg_str("created-since")
             .map(|w| {
-                since::parse(w, since::now())
+                since::parse_in(w, since::now(), &zone)
                     .map_err(|e| e.replacen("--since", "--created-since", 1))
             })
             .transpose()
@@ -733,7 +761,7 @@ fn recent(call: &Call<'_>, mine: bool) -> Result<Recent, WireError> {
     let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
     let mut filters = Vec::new();
     if let Some(w) = call.arg_str("since") {
-        let at = since::parse(w, since::now()).map_err(bad)?;
+        let at = since::parse_in(w, since::now(), &zone(call)?).map_err(bad)?;
         filters.push(("updated_on", format!(">={}", since::rfc3339(at))));
     }
     let sort = match call.arg_str("sort") {
@@ -992,7 +1020,10 @@ impl Redmine {
             // before that day: on or before the day before, as Redmine's <= takes a date
             picked.push((
                 "due_date",
-                format!("<={}", since::ymd(d.until(since::now()) - 86_400)),
+                format!(
+                    "<={}",
+                    since::ymd(d.until(since::now(), &zone(r.call)?) - 86_400)
+                ),
             ));
         }
         if let Some(at) = f.created {
@@ -1049,7 +1080,7 @@ impl Redmine {
         // no count, only where to go on: Redmine's total_count counts what the target leaves out
         Ok(Outcome {
             items,
-            message: next.map(|n| format!("more: --offset {n}")),
+            message: listing_message(r.call, next)?,
             ..Outcome::default()
         })
     }
@@ -1328,7 +1359,7 @@ impl Redmine {
             return Err(fail(
                 StatusCode::FORBIDDEN,
                 format!(
-                    "the target {} lists transitions, and a new tracker can change an issue's status past them; tracker_id is not set here",
+                    "the target {} lists transitions, and a new tracker can change an issue's status past them, so tracker_id is not set here; nothing was done. Ask a human to change the tracker in Redmine, or to name a target without transitions for it",
                     t.name
                 ),
             ));
@@ -1502,8 +1533,8 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue status --target <t> --id <n> --status <name>` changes the status (status)\n\
              - `sgw-agent {name} issue update --target <t> --id <n> --set <field>=<value>...` sets the fields the target names (update)\n\
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
-             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assignee_id` / `author_id` shows it; `--updated-by` is refused (Redmine's API has no filter for it).\n\n\
-             `<filters>`, any of: `--status open|closed|all|<name>` (default open), `--type <tracker>`, `--priority <name>`, `--version <target version>`, `--label <issue category>`, `--parent <issue number>` (its children), `--due overdue` (due before today, UTC) or `--due before:<date>` (before that day), `--created-since <when>`. Names are Redmine's, as it writes them (another case is taken when it names only one); a version or category is the listed project's own. Each item is short: `id`, `subject`, `type`, `status`, `priority`, `assignee` and `assignee_id`, `author` and `author_id`, `due`, `updated`, and `line`, all of it on one line; `issue show` has the rest. Redmine's listing does not say who made the last change.\n\n\
+             `--since <when>`: changed at or after it: a date, its midnight in the zone in use (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assignee_id` / `author_id` shows it; `--updated-by` is refused (Redmine's API has no filter for it).\n\n\
+             `<filters>`, any of: `--status open|closed|all|<name>` (default open), `--type <tracker>`, `--priority <name>`, `--version <target version>`, `--label <issue category>`, `--parent <issue number>` (its children), `--due overdue` (due before today) or `--due before:<date>` (before that day), `--created-since <when>`, `--tz <zone>` (`Asia/Tokyo`, `+09:00`: the zone dates are read in; default the sidecar's, else UTC; a reply read in another zone says so). Names are Redmine's, as it writes them (another case is taken when it names only one); a version or category is the listed project's own. Each item is short: `id`, `subject`, `type`, `status`, `priority`, `assignee` and `assignee_id`, `author` and `author_id`, `due`, `updated`, and `line`, all of it on one line; `issue show` has the rest. Redmine's listing does not say who made the last change.\n\n\
              `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target). An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
         )
     }

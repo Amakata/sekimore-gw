@@ -675,11 +675,11 @@ async fn start_keyed(key: &str) -> Run {
 
 /// #666: `path` set (the first), the mock served under the second
 async fn start_at(key: &str, under: Option<(&str, &str)>) -> Run {
-    start_with(key, under, TARGETS).await
+    start_with(key, under, TARGETS, "").await
 }
 
 /// #675: with targets of the test's own
-async fn start_with(key: &str, under: Option<(&str, &str)>, targets: &str) -> Run {
+async fn start_with(key: &str, under: Option<(&str, &str)>, targets: &str, extra: &str) -> Run {
     let (mock, addr) = start_mock(under.map(|(_, p)| p).unwrap_or_default()).await;
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("redmine.sock");
@@ -690,7 +690,10 @@ async fn start_with(key: &str, under: Option<(&str, &str)>, targets: &str) -> Ru
     tokio::spawn(builtin::run(listener, server));
     let r = sekimore_relay::config::parse(
         Path::new("t.yml"),
-        &config_with(&sock, under.map(|(c, _)| c), targets),
+        &config_with(&sock, under.map(|(c, _)| c), targets).replace(
+            "      builtin: redmine\n",
+            &format!("      builtin: redmine\n{extra}"),
+        ),
     )
     .unwrap()
     .resolve()
@@ -1165,6 +1168,17 @@ async fn a_redmine_target_is_checked_when_loaded() {
             "not a permission of the built-in redmine",
         ),
         ("      host: redmine.test\n", "", "needs host"),
+        // #676: a zone the sidecar could not read
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      timezone: Asia/Nowhere\n",
+            "timezone \"Asia/Nowhere\" is not a time zone",
+        ),
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      timezone: \"+0900\"\n",
+            "is not a time zone",
+        ),
     ] {
         let text = config(sock).replace(from, to);
         assert_ne!(text, config(sock), "{from}");
@@ -1553,7 +1567,7 @@ async fn verify_checks_what_each_target_names() {
             "exclude hidden-child is not a project under platform",
         ),
     ] {
-        let r = start_with(SECRET, None, &platform_target(more)).await;
+        let r = start_with(SECRET, None, &platform_target(more), "").await;
         let e = r.sidecar.verify("case-redmine").await.unwrap_err();
         assert!(
             e.message.contains("target platform: ") && e.message.contains(says),
@@ -1565,6 +1579,7 @@ async fn verify_checks_what_each_target_names() {
         SECRET,
         None,
         "\n      redmine:\n        gone: { project: nope, allow: [read] }\n",
+        "",
     )
     .await;
     let e = r.sidecar.verify("case-redmine").await.unwrap_err();
@@ -1579,6 +1594,7 @@ async fn verify_checks_what_each_target_names() {
         SECRET,
         None,
         &platform_target("exclude: [platform-secret-child, platform-api]"),
+        "",
     )
     .await;
     assert_eq!(
@@ -2272,4 +2288,111 @@ async fn a_filtered_listing_pages_to_its_end() {
     .await;
     assert_eq!(pages, [vec![202, 201], vec![200, 14]]);
     assert_eq!(said, [Some("more: --offset 2".to_string()), None]);
+}
+
+/// Dates are read in `--tz`, else the sidecar's `timezone`, else UTC; a reply whose dates were
+/// read in another zone than UTC names it, before where to go on.
+#[tokio::test]
+async fn dates_are_read_in_the_zone_chosen() {
+    let r = start().await;
+    add_ops_issues(&r);
+    let q = |args: Value| {
+        let r = &r;
+        async move {
+            let (code, resp) = call(r, "/x/redmine/issue/list", args.clone(), "ops").await;
+            assert_eq!(code, 200, "{args}: {:?}", resp.error);
+            (resp.message, listing_queries(r).pop().unwrap())
+        }
+    };
+    // UTC: as before, and nothing said
+    let (said, query) = q(json!({"since": "2026-11-15"})).await;
+    assert!(
+        query.contains("updated_on=%3E%3D2026-11-15T00%3A00%3A00Z"),
+        "{query}"
+    );
+    assert_eq!(said, None);
+    // Tokyo: the day starts 9 hours earlier in UTC, across the month
+    let (said, query) = q(json!({"since": "2026-12-01", "tz": "Asia/Tokyo"})).await;
+    assert!(
+        query.contains("updated_on=%3E%3D2026-11-30T15%3A00%3A00Z"),
+        "{query}"
+    );
+    assert_eq!(said.as_deref(), Some("dates read in Asia/Tokyo"));
+    // New York in summer and in winter
+    let (_, query) = q(json!({"created-since": "2026-07-01", "tz": "America/New_York"})).await;
+    assert!(
+        query.contains("created_on=%3E%3D2026-07-01T04%3A00%3A00Z"),
+        "{query}"
+    );
+    let (_, query) = q(json!({"created-since": "2026-01-01", "tz": "America/New_York"})).await;
+    assert!(
+        query.contains("created_on=%3E%3D2026-01-01T05%3A00%3A00Z"),
+        "{query}"
+    );
+    // a fixed offset; a date-time with its own zone does not move
+    let (_, query) = q(json!({"since": "2026-11-10T00:00Z", "tz": "+09:00"})).await;
+    assert!(
+        query.contains("updated_on=%3E%3D2026-11-10T00%3A00%3A00Z"),
+        "{query}"
+    );
+    // before:<date> is a day, whatever the zone
+    let (_, query) = q(json!({"due": "before:2026-12-01", "tz": "Asia/Tokyo"})).await;
+    assert!(query.contains("due_date=%3C%3D2026-11-30&"), "{query}");
+    // the zone said, then where to go on
+    let (said, _) =
+        q(json!({"since": "2026-11-01", "tz": "Asia/Tokyo", "status": "all", "limit": 1})).await;
+    assert_eq!(
+        said.as_deref(),
+        Some("dates read in Asia/Tokyo\nmore: --offset 1")
+    );
+    // no date read: nothing said about the zone
+    let (said, _) = q(json!({"tz": "Asia/Tokyo"})).await;
+    assert_eq!(said, None);
+
+    // a zone that is not one is refused before Redmine is asked
+    let before = seen_count(&r);
+    for tz in ["Asia/Nowhere", "../../etc/localtime", "+0900", "JST"] {
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/list",
+            json!({"since": "2026-12-01", "tz": tz}),
+            "ops",
+        )
+        .await;
+        assert_eq!(code, 400, "{tz}: {:?}", resp.raw);
+        assert!(resp.error.unwrap().contains("--tz"), "{tz}");
+    }
+    assert_eq!(seen_count(&r), before);
+}
+
+/// The sidecar's `timezone` is the default; `--tz` wins over it.
+#[tokio::test]
+async fn the_sidecar_s_zone_is_the_default() {
+    let r = start_with(SECRET, None, TARGETS, "      timezone: Asia/Tokyo\n").await;
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/list",
+        json!({"since": "2026-12-01"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.message.as_deref(), Some("dates read in Asia/Tokyo"));
+    assert!(listing_queries(&r)
+        .pop()
+        .unwrap()
+        .contains("updated_on=%3E%3D2026-11-30T15%3A00%3A00Z"));
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/list",
+        json!({"since": "2026-12-01", "tz": "UTC"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.message, None);
+    assert!(listing_queries(&r)
+        .pop()
+        .unwrap()
+        .contains("updated_on=%3E%3D2026-12-01T00%3A00%3A00Z"));
 }

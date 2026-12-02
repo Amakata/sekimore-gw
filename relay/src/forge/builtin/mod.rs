@@ -165,6 +165,10 @@ pub struct ServiceSettings {
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<String>,
+    /// #676: the zone a date is read in when the command names none (`--tz`); checked when the
+    /// configuration was loaded. `None`: UTC
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
 }
 
 impl ServiceSettings {
@@ -806,6 +810,7 @@ mod tests {
             host: Some("h.example.com".into()),
             path: None,
             deployment: Some("datacenter".into()),
+            timezone: None,
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),

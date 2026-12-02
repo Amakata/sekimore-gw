@@ -942,6 +942,10 @@ pub struct SidecarConfig {
     /// #596 / #651: which deployment of the service a built-in reaches (`cloud`, `datacenter`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<String>,
+    /// #676: the time zone a built-in reads a date in when a command names none (`--tz`): an
+    /// IANA name (`Asia/Tokyo`) or a fixed offset (`+09:00`). Absent: UTC
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
 }
 
 /// The forge relays that exist. A sidecar named one of these is that forge relay; any other name
@@ -1013,9 +1017,10 @@ impl SidecarConfig {
             || self.host.is_some()
             || self.path.is_some()
             || self.deployment.is_some()
+            || self.timezone.is_some()
         {
             return Err(bad(
-                "builtin, host, path and deployment are for a built-in command sidecar; a forge relay is built in already"
+                "builtin, host, path, deployment and timezone are for a built-in command sidecar; a forge relay is built in already"
                     .to_string(),
             ));
         }
@@ -1063,10 +1068,13 @@ impl SidecarConfig {
             ));
         }
         if self.builtin.is_none()
-            && (self.host.is_some() || self.path.is_some() || self.deployment.is_some())
+            && (self.host.is_some()
+                || self.path.is_some()
+                || self.deployment.is_some()
+                || self.timezone.is_some())
         {
             return Err(bad(
-                "host, path and deployment are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
+                "host, path, deployment and timezone are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
                     .to_string(),
             ));
         }
@@ -1155,6 +1163,11 @@ impl SidecarConfig {
             }
             _ => {}
         }
+        // #676: a zone the sidecar could not read would refuse every listing with a date
+        if let Some(z) = &self.timezone {
+            crate::forge::builtin::since::Zone::parse(z)
+                .map_err(|e| bad(format!("timezone {e}")))?;
+        }
         // #666: the context path narrows where on the host the calls go, never which host: the
         // gateway's passthrough is still by host
         if let Some(p) = &self.path {
@@ -1217,6 +1230,7 @@ impl SidecarConfig {
                 .as_deref()
                 .and_then(|p| crate::forge::builtin::context_path(p).ok().flatten()),
             deployment: self.deployment.clone(),
+            timezone: self.timezone.clone(),
         }
     }
 }

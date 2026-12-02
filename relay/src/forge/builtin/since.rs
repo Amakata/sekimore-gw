@@ -13,7 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::forge::command::{ArgKind, ArgSpec};
 
 /// The forms `--since` takes, for a refusal and for help texts.
-pub const FORMS: &str = "a date (2026-12-01, midnight UTC), a date-time with its zone \
+pub const FORMS: &str =
+    "a date (2026-12-01, its midnight in --tz, UTC by default), a date-time with its zone \
 (2026-12-01T09:00+09:00, 2026-12-01T00:00:00Z), or a span back from now: a whole number and \
 h, d or w (12h, 3d, 2w)";
 
@@ -29,7 +30,7 @@ pub fn args() -> Vec<ArgSpec> {
     vec![
         ArgSpec {
             name: "since".into(),
-            help: "Changed at or after: 2026-12-01 (midnight UTC), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back".into(),
+            help: "Changed at or after: 2026-12-01 (midnight in --tz), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back".into(),
             kind: ArgKind::String,
             required: false,
         },
@@ -79,12 +80,16 @@ pub fn filter_args() -> Vec<ArgSpec> {
         ),
         a(
             "due",
-            "overdue (due before today, UTC), or before:2026-12-31 (due before that day)",
+            "overdue (due before today in --tz, UTC by default), or before:2026-12-31 (due before that day)",
         ),
         a("label", "A label (Redmine: an issue category, by name)"),
         a(
             "created-since",
-            "Created at or after: 2026-12-01 (midnight UTC), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back",
+            "Created at or after: 2026-12-01 (midnight in --tz), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back",
+        ),
+        a(
+            "tz",
+            "The time zone dates are read in: Asia/Tokyo, UTC, +09:00 (default: the sidecar's timezone, else UTC)",
         ),
     ]
 }
@@ -92,19 +97,131 @@ pub fn filter_args() -> Vec<ArgSpec> {
 /// `--due` (#676): what is due before a day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Due {
-    /// Due before today (UTC), as `now` says it
+    /// Due before today, as `now` is in the zone in use
     Overdue,
-    /// Due before this day: its midnight UTC, in Unix seconds. Not on the day itself
+    /// Due before this calendar day (see [`day`]). Not on the day itself
     Before(i64),
 }
 
 impl Due {
-    /// The first day not taken (midnight UTC): today for overdue, the day named for `before:`.
-    pub fn until(self, now: i64) -> i64 {
+    /// The first calendar day not taken (see [`day`]; [`ymd`] writes it): today in `zone` for
+    /// overdue, the day named for `before:`.
+    pub fn until(self, now: i64, zone: &Zone) -> i64 {
         match self {
-            Due::Overdue => now.div_euclid(86_400) * 86_400,
+            Due::Overdue => zone.today(now),
             Due::Before(day) => day,
         }
+    }
+}
+
+/// #676: the time zone a date (`2026-12-01`) is read in: `--tz`, else the sidecar's
+/// `relay.sidecars.<name>.timezone`, else UTC. An IANA name (`Asia/Tokyo`, from the tz database
+/// bundled with the build) or a fixed offset (`+09:00`).
+#[derive(Debug, Clone)]
+pub struct Zone {
+    name: String,
+    tz: jiff::tz::TimeZone,
+}
+
+/// The forms a zone takes, for a refusal and for help texts.
+pub const ZONE_FORMS: &str =
+    "an IANA time zone name (Asia/Tokyo, America/New_York), UTC, or a fixed offset (+09:00)";
+
+impl Zone {
+    pub fn utc() -> Zone {
+        Zone {
+            name: "UTC".into(),
+            tz: jiff::tz::TimeZone::UTC,
+        }
+    }
+
+    /// A zone by name, refused unless it is one of [`ZONE_FORMS`].
+    pub fn parse(s: &str) -> Result<Zone, String> {
+        let t = s.trim();
+        let bad = || format!("{s:?} is not a time zone: {ZONE_FORMS}");
+        if t == "UTC" || t == "Z" {
+            return Ok(Zone::utc());
+        }
+        if let Some(sign) = t.chars().next().filter(|c| *c == '+' || *c == '-') {
+            let b = t.as_bytes();
+            if t.len() != 6 || b[3] != b':' {
+                return Err(bad());
+            }
+            let (hh, mm) = (
+                digits(&t[1..], 2).ok_or_else(bad)?,
+                digits(&t[4..], 2).ok_or_else(bad)?,
+            );
+            if hh > 23 || mm > 59 {
+                return Err(bad());
+            }
+            let secs = (hh * 3_600 + mm * 60) as i32 * if sign == '-' { -1 } else { 1 };
+            let offset = jiff::tz::Offset::from_seconds(secs).map_err(|_| bad())?;
+            return Ok(Zone {
+                name: t.to_string(),
+                tz: jiff::tz::TimeZone::fixed(offset),
+            });
+        }
+        // a name of the database, nothing that reads as a path
+        if t.is_empty()
+            || t.len() > 64
+            || t.starts_with('/')
+            || t.contains("..")
+            || !t
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+        {
+            return Err(bad());
+        }
+        let tz = jiff::tz::TimeZone::get(t).map_err(|_| bad())?;
+        Ok(Zone {
+            name: t.to_string(),
+            tz,
+        })
+    }
+
+    /// `--tz`, else the sidecar's configured zone, else UTC.
+    pub fn of(flag: Option<&str>, configured: Option<&str>) -> Result<Zone, String> {
+        match (flag, configured) {
+            (Some(f), _) => Zone::parse(f).map_err(|e| format!("--tz {e}")),
+            (None, Some(c)) => {
+                Zone::parse(c).map_err(|e| format!("relay.sidecars.<name>.timezone {e}"))
+            }
+            (None, None) => Ok(Zone::utc()),
+        }
+    }
+
+    /// As it was given (`Asia/Tokyo`, `+09:00`, `UTC`).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_utc(&self) -> bool {
+        self.name == "UTC"
+    }
+
+    /// The first instant (Unix seconds) of a calendar day (see [`day`]) in this zone: its
+    /// midnight, or the first instant after a gap that skips it.
+    pub fn start_of(&self, day: i64) -> i64 {
+        let civil = || -> Option<i64> {
+            let (y, m, d) = civil_from_days(day.div_euclid(86_400));
+            let date = jiff::civil::Date::new(y as i16, m as i8, d as i8).ok()?;
+            let start = date
+                .to_zoned_datetime(self.tz.clone())
+                .ok()?
+                .start_of_day()
+                .ok()?;
+            Some(start.timestamp().as_second())
+        };
+        civil().unwrap_or(day)
+    }
+
+    /// Today in this zone at `now`, as a calendar day (see [`day`]).
+    pub fn today(&self, now: i64) -> i64 {
+        let Ok(t) = jiff::Timestamp::from_second(now) else {
+            return now.div_euclid(86_400) * 86_400;
+        };
+        let d = self.tz.to_datetime(t).date();
+        days_from_civil(d.year().into(), d.month().into(), d.day().into()) * 86_400
     }
 }
 
@@ -122,12 +239,19 @@ pub fn due(s: &str) -> Result<Due, String> {
         })
 }
 
-/// A date (`2026-12-01`), a day that exists, as its midnight UTC in Unix seconds.
+/// A date (`2026-12-01`), a day that exists, as a calendar day: the Unix seconds of its
+/// midnight UTC, which is how a day is counted here, whatever zone it is later read in
+/// ([`Zone::start_of`]). `- 86_400` is the day before.
 pub fn day(s: &str) -> Option<i64> {
     date(s.trim())
 }
 
-/// An instant's day in UTC: `2026-12-01`.
+/// A date (`2026-12-01`) as the first instant of that day in `zone`, in Unix seconds.
+pub fn day_in(s: &str, zone: &Zone) -> Option<i64> {
+    day(s).map(|d| zone.start_of(d))
+}
+
+/// A calendar day (see [`day`]), or an instant's day in UTC: `2026-12-01`.
 pub fn ymd(at: i64) -> String {
     rfc3339(at)[..10].to_string()
 }
@@ -145,9 +269,14 @@ pub fn now() -> i64 {
 /// a date-time without a zone, a date that does not exist, a negative or zero span, a time in
 /// the future or before 1970 — is refused with the accepted forms.
 pub fn parse(when: &str, now: i64) -> Result<i64, String> {
+    parse_in(when, now, &Zone::utc())
+}
+
+/// [`parse`], a bare date read as its first instant in `zone` (#676).
+pub fn parse_in(when: &str, now: i64, zone: &Zone) -> Result<i64, String> {
     let s = when.trim();
     let at = span(s, now)
-        .or_else(|| date(s))
+        .or_else(|| date(s).map(|d| zone.start_of(d)))
         .or_else(|| date_time(s))
         .ok_or_else(|| {
             let why = if s.len() > 10 && s.is_char_boundary(10) && date(&s[..10]).is_some() {
@@ -167,7 +296,8 @@ pub fn parse(when: &str, now: i64) -> Result<i64, String> {
     }
     if at > now {
         return Err(format!(
-            "--since {when:?} is in the future (a date is its midnight UTC)"
+            "--since {when:?} is in the future (a date is its midnight in {})",
+            zone.name()
         ));
     }
     Ok(at)
@@ -309,9 +439,18 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 /// An instant as RFC 3339 in UTC, to the second: `2026-12-01T00:00:00Z`.
 pub fn rfc3339(at: i64) -> String {
-    let days = at.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(at.div_euclid(86_400));
     let secs = at.rem_euclid(86_400);
-    // H. Hinnant's `civil_from_days`
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3_600,
+        secs % 3_600 / 60,
+        secs % 60
+    )
+}
+
+/// The date of a count of days from 1970-01-01 (H. Hinnant's `civil_from_days`).
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -321,12 +460,7 @@ pub fn rfc3339(at: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        secs / 3_600,
-        secs % 3_600 / 60,
-        secs % 60
-    )
+    (y, m, d)
 }
 
 /// Whole minutes from `at` back from `now`, rounded up: a relative filter of this many minutes
@@ -503,11 +637,28 @@ mod tests {
     /// #676: `--due`, and the first day it does not take, across month, year and leap days.
     #[test]
     fn due_is_overdue_or_before_a_day() {
-        assert_eq!(Due::Overdue.until(NOW), day("2026-12-02").unwrap());
+        let utc = Zone::utc();
+        assert_eq!(Due::Overdue.until(NOW, &utc), day("2026-12-02").unwrap());
         // just before and at midnight UTC
         let midnight = day("2026-12-02").unwrap();
-        assert_eq!(ymd(Due::Overdue.until(midnight - 1)), "2026-12-01");
-        assert_eq!(ymd(Due::Overdue.until(midnight)), "2026-12-02");
+        assert_eq!(ymd(Due::Overdue.until(midnight - 1, &utc)), "2026-12-01");
+        assert_eq!(ymd(Due::Overdue.until(midnight, &utc)), "2026-12-02");
+        // 23:30 UTC is already the next day in Tokyo; in New York still the day before
+        let late = day("2026-12-01").unwrap() + 23 * 3_600 + 30 * 60;
+        let tokyo = Zone::parse("Asia/Tokyo").unwrap();
+        let new_york = Zone::parse("America/New_York").unwrap();
+        assert_eq!(ymd(Due::Overdue.until(late, &utc)), "2026-12-01");
+        assert_eq!(ymd(Due::Overdue.until(late, &tokyo)), "2026-12-02");
+        assert_eq!(ymd(Due::Overdue.until(late, &new_york)), "2026-12-01");
+        assert_eq!(
+            ymd(Due::Overdue.until(late, &Zone::parse("+09:00").unwrap())),
+            "2026-12-02"
+        );
+        // a day before:<date> names does not move with the zone
+        assert_eq!(
+            ymd(due("before:2026-12-31").unwrap().until(late, &tokyo)),
+            "2026-12-31"
+        );
         for (s, until, last_taken) in [
             ("before:2026-12-31", "2026-12-31", "2026-12-30"),
             ("before:2027-01-01", "2027-01-01", "2026-12-31"),
@@ -515,7 +666,7 @@ mod tests {
             ("before:2028-03-01", "2028-03-01", "2028-02-29"),
             (" before:2026-12-01 ", "2026-12-01", "2026-11-30"),
         ] {
-            let at = due(s).unwrap().until(NOW);
+            let at = due(s).unwrap().until(NOW, &Zone::utc());
             assert_eq!(ymd(at), until, "{s}");
             assert_eq!(ymd(at - 86_400), last_taken, "{s}");
         }
@@ -551,8 +702,94 @@ mod tests {
                 "parent",
                 "due",
                 "label",
-                "created-since"
+                "created-since",
+                "tz"
             ]
+        );
+    }
+
+    /// #676: a zone is a name of the bundled database, UTC, or a fixed offset; nothing else.
+    #[test]
+    fn a_zone_is_a_name_utc_or_an_offset() {
+        for ok in [
+            "Asia/Tokyo",
+            "America/New_York",
+            "Europe/London",
+            "UTC",
+            "Z",
+            "+09:00",
+            "-05:30",
+            "Etc/GMT+9",
+        ] {
+            assert!(Zone::parse(ok).is_ok(), "{ok}");
+        }
+        assert!(Zone::parse("UTC").unwrap().is_utc());
+        assert!(!Zone::parse("Asia/Tokyo").unwrap().is_utc());
+        for bad in [
+            "",
+            "Tokyo",
+            "Asia/Nowhere",
+            "asia tokyo",
+            "/etc/localtime",
+            "../../etc/passwd",
+            "Asia/../Tokyo",
+            "+9",
+            "+0900",
+            "+24:00",
+            "+09:60",
+            "JST\u{0}",
+            "Asia/Tokyo\nx",
+            &"A".repeat(65),
+        ] {
+            let e = Zone::parse(bad).unwrap_err();
+            assert!(e.contains("is not a time zone"), "{bad:?}: {e}");
+        }
+        // the flag wins over the configured zone, and says which was wrong
+        assert_eq!(
+            Zone::of(Some("+09:00"), Some("UTC")).unwrap().name(),
+            "+09:00"
+        );
+        assert_eq!(
+            Zone::of(None, Some("Asia/Tokyo")).unwrap().name(),
+            "Asia/Tokyo"
+        );
+        assert!(Zone::of(None, None).unwrap().is_utc());
+        assert!(Zone::of(Some("x"), None).unwrap_err().starts_with("--tz "));
+    }
+
+    /// #676: a bare date is its first instant in the zone; across a day boundary and both sides
+    /// of a DST change; a date-time with its own zone and a span do not move.
+    #[test]
+    fn a_date_is_read_in_the_zone() {
+        let at = |s: &str, z: &str| rfc3339(parse_in(s, NOW, &Zone::parse(z).unwrap()).unwrap());
+        assert_eq!(at("2026-12-01", "UTC"), "2026-12-01T00:00:00Z");
+        assert_eq!(at("2026-12-01", "Asia/Tokyo"), "2026-11-30T15:00:00Z");
+        assert_eq!(at("2026-12-01", "+09:00"), "2026-11-30T15:00:00Z");
+        // New York: EST (-05:00) in winter, EDT (-04:00) in summer
+        assert_eq!(at("2026-01-15", "America/New_York"), "2026-01-15T05:00:00Z");
+        assert_eq!(at("2026-07-15", "America/New_York"), "2026-07-15T04:00:00Z");
+        // the days DST starts (2026-03-08) and ends (2026-11-01) start at local midnight
+        assert_eq!(at("2026-03-08", "America/New_York"), "2026-03-08T05:00:00Z");
+        assert_eq!(at("2026-03-09", "America/New_York"), "2026-03-09T04:00:00Z");
+        assert_eq!(at("2026-11-01", "America/New_York"), "2026-11-01T04:00:00Z");
+        assert_eq!(at("2026-11-02", "America/New_York"), "2026-11-02T05:00:00Z");
+        // not moved by the zone
+        assert_eq!(
+            at("2026-12-01T09:00+09:00", "America/New_York"),
+            "2026-12-01T00:00:00Z"
+        );
+        assert_eq!(at("3d", "Asia/Tokyo"), "2026-11-29T12:00:00Z");
+        assert_eq!(
+            rfc3339(day_in("2026-12-01", &Zone::parse("Asia/Tokyo").unwrap()).unwrap()),
+            "2026-11-30T15:00:00Z"
+        );
+        // at NOW (12:00 UTC, 21:00 in Tokyo) today in Tokyo has begun; tomorrow has not
+        let tokyo = Zone::parse("Asia/Tokyo").unwrap();
+        assert!(parse_in("2026-12-02", NOW, &tokyo).is_ok());
+        let e = parse_in("2026-12-03", NOW, &tokyo).unwrap_err();
+        assert!(
+            e.contains("in the future") && e.contains("Asia/Tokyo"),
+            "{e}"
         );
     }
 
