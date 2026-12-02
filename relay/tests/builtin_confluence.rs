@@ -144,9 +144,22 @@ impl Mock {
                 .unwrap_or_default()
                 .to_string()
         });
+        // #670: `parent in (1, 2)`
+        let parents: Option<Vec<String>> = cql.find(" and parent in (").map(|i| {
+            let rest = &cql[i + 16..];
+            rest[..rest.find(')').unwrap()]
+                .split(", ")
+                .map(String::from)
+                .collect()
+        });
         self.pages
             .iter()
             .filter(|(_, p)| p.space == space)
+            .filter(|(_, p)| {
+                parents
+                    .as_ref()
+                    .is_none_or(|ps| p.parent.as_ref().is_some_and(|x| ps.contains(x)))
+            })
             .filter(|(_, p)| {
                 text.as_ref()
                     .is_none_or(|t| p.body.contains(t.as_str()) || p.title.contains(t.as_str()))
@@ -284,6 +297,38 @@ fn answer(
                     Dep::Cloud =>
                         format!("/rest/api/content/search?next=true&cursor={at}&limit={limit}&cql=x"),
                 });
+            }
+            (
+                200,
+                json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
+            )
+        }
+        // #670: the space's top-level pages, paged by `start` on both
+        (Dep::Cloud, "GET", ["wiki", "rest", "api", "space", key, "content", "page"])
+        | (Dep::DataCenter, "GET", ["rest", "api", "space", key, "content", "page"]) => {
+            assert_eq!(q.get("depth").map(String::as_str), Some("root"));
+            let all: Vec<Value> = m
+                .pages
+                .iter()
+                .filter(|(_, p)| p.space == *key && p.parent.is_none())
+                .map(|(id, _)| {
+                    let v = m.v1(id, false);
+                    if m.bare_search {
+                        Mock::bare(v)
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+            let start: usize = q.get("start").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let results: Vec<Value> = all.iter().skip(start).take(limit).cloned().collect();
+            let mut links = json!({});
+            if start + limit < all.len() {
+                links["next"] = json!(format!(
+                    "/rest/api/space/{key}/content/page?depth=root&limit={limit}&start={}",
+                    start + limit
+                ));
             }
             (
                 200,
@@ -1554,5 +1599,217 @@ async fn create_and_update_are_each_granted_on_their_own() {
         )
         .await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+    }
+}
+
+/// #670: the `line`s of a tree, in order
+fn lines(resp: &ApiResponse) -> Vec<String> {
+    resp.raw.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["line"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// #670: a tree from the space's top, the excluded tree and the excluded label left out of it,
+/// and of the counts.
+#[tokio::test]
+async fn a_tree_shows_the_target_s_pages_and_folds_what_is_deeper() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let (code, resp) = call(&r, "/x/confluence/page/tree", json!({}), "hb").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(
+            lines(&resp),
+            [
+                "1 Home",
+                "  10 Guide",
+                "    11 Guide child",
+                "    70 Moving",
+                "    40 Writable … (2 children)",
+            ],
+            "{dep:?}"
+        );
+        let items = resp.raw.as_ref().unwrap()["items"].clone();
+        assert_eq!(items[0]["children"], 1, "the excluded tree is not counted");
+        assert_eq!(
+            items[1]["children"], 3,
+            "nor the excluded label, nor the draft"
+        );
+        assert_eq!(resp.message, None);
+        let raw = resp.raw.unwrap().to_string();
+        assert!(!raw.contains("Secret") && !raw.contains("Draft"), "{raw}");
+        // from a page, one level
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/tree",
+            json!({"under": "10", "depth": 1}),
+            "hb",
+        )
+        .await;
+        assert_eq!(lines(&resp), ["10 Guide … (3 children)"], "{dep:?}");
+        // the whole depth
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/tree",
+            json!({"under": "40", "depth": 6}),
+            "hb",
+        )
+        .await;
+        assert_eq!(
+            lines(&resp),
+            ["40 Writable", "  42 Agent's own", "  41 Writable child"],
+            "{dep:?}"
+        );
+        // under an excluded tree, a missing page, another space's: nothing, and no refusal
+        // that tells them apart
+        for under in ["20", "999", "50"] {
+            let (code, resp) =
+                call(&r, "/x/confluence/page/tree", json!({"under": under}), "hb").await;
+            assert_eq!(code, 200, "{dep:?} {under} {:?}", resp.error);
+            assert!(lines(&resp).is_empty(), "{dep:?} {under} {:?}", resp.raw);
+            assert!(!resp.raw.unwrap().to_string().contains(SECRET));
+        }
+        for (args, says) in [
+            (json!({"depth": 0}), "--depth"),
+            (json!({"depth": 7}), "--depth"),
+            (json!({"under": "1 or 1=1"}), "not a page id"),
+        ] {
+            let (code, resp) = call(&r, "/x/confluence/page/tree", args, "hb").await;
+            assert_eq!(code, 400, "{dep:?}");
+            assert!(resp.error.unwrap().contains(says));
+        }
+    }
+}
+
+/// #670: a target narrowed to a tree starts there; one narrowed by label starts from the top
+/// and shows only what has the label.
+#[tokio::test]
+async fn a_narrowed_target_s_tree_starts_where_it_is_narrowed_to() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let (_, resp) = call(&r, "/x/confluence/page/tree", json!({}), "guide").await;
+        assert_eq!(
+            lines(&resp),
+            [
+                "10 Guide",
+                "  11 Guide child",
+                "  30 Labelled secret",
+                "  70 Moving",
+                "  40 Writable",
+                "    42 Agent's own",
+                "    41 Writable child",
+            ],
+            "{dep:?}"
+        );
+        // Home has no label: not shown, what is under it is
+        let (_, resp) = call(&r, "/x/confluence/page/tree", json!({}), "public").await;
+        let l = lines(&resp);
+        assert_eq!(l[0], "10 Guide", "{dep:?} {l:?}");
+        assert!(!l.iter().any(|x| x.contains("Home")), "{l:?}");
+        assert_eq!(
+            ids(&resp),
+            ["10", "11", "20", "21", "30", "40", "41", "42", "70"],
+            "{dep:?}"
+        );
+    }
+}
+
+/// #670: a page's direct children, each with whether it has its own.
+#[tokio::test]
+async fn children_are_the_direct_ones_in_the_target() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/children",
+            json!({"under": "10"}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let items = resp.raw.unwrap()["items"].clone();
+        let got: Vec<(String, bool)> = items
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["id"].as_str().unwrap().to_string(),
+                    i["has_children"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("11".to_string(), false),
+                ("70".to_string(), false),
+                ("40".to_string(), true)
+            ],
+            "{dep:?}"
+        );
+        // a page with none, and one in an excluded tree: none
+        for under in ["11", "20"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/children",
+                json!({"under": under}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200);
+            assert!(ids(&resp).is_empty(), "{dep:?} {under}");
+        }
+        let (code, _) = call(&r, "/x/confluence/page/children", json!({}), "hb").await;
+        assert_eq!(code, 400, "--under is required");
+    }
+}
+
+/// #670: a tree larger than one call reads is cut short, and says where to go on.
+#[tokio::test]
+async fn a_tree_larger_than_one_call_reads_says_which_branch_to_show() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        {
+            let mut m = r.mock.lock().unwrap();
+            // every page read by id: the target needs what the search leaves out
+            m.bare_search = true;
+            for i in 0..60 {
+                m.pages.insert(
+                    format!("{}", 5000 + i),
+                    page("HB", Some("41"), &format!("Leaf {i:02}"), &["public"]),
+                );
+            }
+        }
+        let (code, resp) = call(&r, "/x/confluence/page/tree", json!({"under": "40"}), "hb").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(
+            lines(&resp),
+            [
+                "40 Writable",
+                "  42 Agent's own … (not read)",
+                "  41 Writable child … (not read)",
+            ],
+            "{dep:?}"
+        );
+        let m = resp.message.unwrap();
+        assert!(m.contains("--under") && m.contains("from 42"), "{m}");
+        assert!(!m.contains("Leaf") && !m.contains("Writable"), "{m}");
+        // the branch on its own fits more
+        let before = r.mock.lock().unwrap().log.len();
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/children",
+            json!({"under": "41"}),
+            "hb",
+        )
+        .await;
+        assert!(ids(&resp).len() > 40, "{dep:?} {}", ids(&resp).len());
+        assert!(resp.message.is_some());
+        // a bounded number of reads, whatever the tree
+        let reads = r.mock.lock().unwrap().log.len() - before;
+        assert!(reads <= 4 * 50, "{dep:?} {reads}");
     }
 }

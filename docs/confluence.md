@@ -102,6 +102,8 @@ Data Center; the agent's commands are the same for both.
 | `page show --page <id>` — a page as text | `read` |
 | `page list [--under <id>] [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page children --under <id>` — the direct children, each with how many it has | `read` |
+| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
@@ -165,6 +167,7 @@ exactly what was checked.
 |---|---|---|
 | A page | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`, `GET /wiki/api/v2/pages/{id}/ancestors`, `GET /wiki/api/v2/pages/{id}/labels`, `GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
 | List, search | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version` | `GET /rest/api/content/search?…` (the same) |
+| Children, tree | the search with `parent in (…)`, a level at a time; the space's top: `GET /wiki/rest/api/space/{key}/content/page?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
 | Comment | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content` (`type: comment`) |
 | Create | `GET /wiki/api/v2/spaces?keys=…`, `POST /wiki/api/v2/pages` | `POST /rest/api/content` (`type: page`) |
 | Update | `PUT /wiki/api/v2/pages/{id}` (no parent or space sent) | `PUT /rest/api/content/{id}` (the same) |
@@ -184,3 +187,8 @@ result without what its target needs (absent, or with a next page of it) is read
 `space`, needs neither.
 
 A page of results that were all left out says how many, and the `--cursor` to go on with.
+
+`page children` and `page tree` show and count only pages in the target, and do not follow a page
+that is outside it; a page found only under one (a label its parent lacks) is in `page list`. One
+call makes at most 50 reads; a larger tree shows `… (not read)` where it stopped and says which
+branch to show with `--under`.
