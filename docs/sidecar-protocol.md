@@ -451,7 +451,8 @@ declare a target.
 
 Command sidecars in the gateway's image, written in Rust like the forge relay: Redmine (#595),
 Confluence (#596) and Jira (#651) are to come; `echo` is the example (no network; each item is
-where the agent says it is). Experimental in 0.3.x.
+where the agent says it is), in test builds only: a release gateway refuses `builtin: echo`.
+Experimental in 0.3.x.
 
 ```yaml
 relay:
@@ -472,7 +473,16 @@ one of the kind's, or a target names a permission or a setting the kind does not
 `deployment` are refused on a sidecar of one's own.
 
 It runs as its own compose service, only when configured: the operator adds it with the config,
-and `sgw recreate` recreates it like any `sekimore-<name>` service.
+and `sgw recreate` recreates it like any `sekimore-<name>` service. Put it in
+`docker-compose.relay.yml`, beside `sekimore-github`: `sgw update --apply` moves every
+`sekimore-gw` image pin there with the gateway's, so the sidecar stays on the gateway's version.
+
+**`host` is reachable from dev too.** An `https-relay` domain resolves to the gateway for every
+container, and the 443 passthrough forwards dev's TLS to it as it does the sidecar's (SNI check,
+upload cap, `https_passthrough` in the audit). Without the credential, which never reaches dev,
+dev can do there what anyone without an account can: the login page, and whatever the instance
+shows anonymously (public projects or spaces, an anonymous API). Turn anonymous access off on the
+instance, or accept that. Targets and permissions hold only for what goes through the sidecar.
 
 ```yaml
 services:

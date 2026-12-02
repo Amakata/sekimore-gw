@@ -10,7 +10,7 @@
   "cli.maint.args": "the command and its arguments, as python -m src.maint took them",
   "cli.ready": "Exit 0 when the Web UI answers on 127.0.0.1:8080, 1 otherwise (for sgw)",
   "cli.sidecar": "Run a forge relay or a built-in command sidecar, which the gateway calls over a Unix socket",
-  "cli.sidecar.name": "The forge relay (github) or the built-in kind (echo)",
+  "cli.sidecar.name": "The forge relay (github) or a built-in kind",
   "cli.sidecar.as": "A built-in: its key under relay.sidecars (default: the kind)",
   "cli.sidecar.socket": "The socket to listen on, on a volume shared with the gateway only",
   "cli.sidecar.via": "Reach the upstream API through this gateway's 443 passthrough (host[:port]); omit only in tests",

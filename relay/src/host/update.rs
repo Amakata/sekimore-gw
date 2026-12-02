@@ -2665,6 +2665,18 @@ mod tests {
         assert_eq!(repin(&out, "0.3.1", "0.3.1"), (out.clone(), vec![]));
     }
 
+    /// #595: a built-in command sidecar the operator adds to docker-compose.relay.yml by hand
+    /// moves with the gateway, as the forge sidecar does.
+    #[test]
+    fn a_hand_added_built_in_sidecar_follows_the_gateway() {
+        let relay = "services:\n  sekimore-github:\n    image: ghcr.io/amakata/sekimore-gw:0.3.1\n  sekimore-redmine:\n    image: ghcr.io/amakata/sekimore-gw:0.3.1\n    entrypoint: [sekimore-relay, sidecar, redmine]\n";
+        let (out, moved) = repin(relay, "0.3.2", "0.3.2");
+        assert_eq!(out.matches("sekimore-gw:0.3.2").count(), 2, "{out}");
+        assert!(!out.contains("0.3.1"), "{out}");
+        assert_eq!(moved.len(), 1, "one tag, moved everywhere it is written");
+        assert!(sidecar_pins_off(&out, "0.3.2").is_empty());
+    }
+
     /// #405: a project's Dockerfile from before gets the template's lines after the base's FROM,
     /// once, on the move past the base that dropped the AI tools.
     #[test]

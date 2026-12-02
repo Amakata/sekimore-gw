@@ -16,6 +16,8 @@
 //! The gateway side is the ordinary [`super::command::CommandSidecar`]; it knows a built-in by its
 //! kind, which is what lets its commands declare targets.
 
+/// The example, for the tests only: a release build refuses `builtin: echo`
+#[cfg(any(test, feature = "test-hooks"))]
 pub mod echo;
 
 use std::collections::BTreeMap;
@@ -36,7 +38,24 @@ use super::sidecar::{CallRecord, Describe, WireError, PROTOCOLS, REQUEST_CAP};
 use super::target::{ItemScope, ScopeRule, ScopedItem, WireTarget, FEATURE};
 
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
-pub const KINDS: &[&str] = &["echo"];
+#[cfg(any(test, feature = "test-hooks"))]
+pub const KINDS: &[&str] = &[EXAMPLE];
+/// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
+#[cfg(not(any(test, feature = "test-hooks")))]
+pub const KINDS: &[&str] = &[];
+
+/// The example kind, which only a test build has.
+pub const EXAMPLE: &str = "echo";
+
+/// [`KINDS`] for a message: `none yet` in a build that has none.
+pub fn kinds_named() -> String {
+    let named = KINDS.join(", ");
+    if named.is_empty() {
+        "none yet".into()
+    } else {
+        named
+    }
+}
 
 /// The largest upstream answer a built-in reads.
 pub const UPSTREAM_CAP: usize = 16 * 1024 * 1024;
@@ -90,10 +109,12 @@ pub trait Builtin: Send + Sync + 'static {
 
 /// The kind `relay.sidecars.<name>.builtin` names.
 pub fn kind(name: &str) -> Option<&'static dyn Builtin> {
-    match name {
-        "echo" => Some(&echo::Echo),
-        _ => None,
+    #[cfg(any(test, feature = "test-hooks"))]
+    if name == EXAMPLE {
+        return Some(&echo::Echo);
     }
+    let _ = name;
+    None
 }
 
 /// The permission names a kind's targets may grant: those of its commands that declare a target.

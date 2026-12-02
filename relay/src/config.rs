@@ -1102,10 +1102,14 @@ impl SidecarConfig {
         };
         let bad = |m: String| ConfigError::Invalid(format!("relay.sidecars.{name}: {m}"));
         let b = crate::forge::builtin::kind(kind).ok_or_else(|| {
-            bad(format!(
-                "builtin {kind:?} is not a built-in sidecar of this gateway; the built-in ones are {}",
-                crate::forge::builtin::KINDS.join(", ")
-            ))
+            bad(if kind == crate::forge::builtin::EXAMPLE {
+                format!("builtin {kind} is the example for the tests, and a release build does not have it")
+            } else {
+                format!(
+                    "builtin {kind:?} is not a built-in sidecar of this gateway; the built-in ones are {}",
+                    crate::forge::builtin::kinds_named()
+                )
+            })
         })?;
         let mut want: Vec<&str> = b.resources().to_vec();
         want.sort_unstable();

@@ -342,7 +342,7 @@ async fn sidecar(
         anyhow::bail!(
             "there is no forge relay or built-in sidecar named {name:?}; the forge relays are {}, the built-in ones {}",
             crate::config::FORGE_RELAYS.join(", "),
-            crate::forge::builtin::KINDS.join(", ")
+            crate::forge::builtin::kinds_named()
         );
     }
 
