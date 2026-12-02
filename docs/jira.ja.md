@@ -65,7 +65,7 @@
 
    ```sh
    sgw recreate
-   sgw check        # サイドカー jira: ok example.atlassian.net (cloud): signed in as …
+   sgw check        # サイドカー jira: ok — example.atlassian.net (cloud): signed in as …
    ```
 
 5. dev で:

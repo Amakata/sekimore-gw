@@ -1,0 +1,493 @@
+//! #596: the Confluence calls, for both deployments.
+//!
+//! | | Cloud | Data Center |
+//! |---|---|---|
+//! | A page | `GET /wiki/api/v2/pages/{id}`, `…/ancestors`, `…/labels`, `GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=…` |
+//! | List, search (CQL) | `GET /wiki/rest/api/content/search` | `GET /rest/api/content/search` |
+//! | Comment | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content` (`type: comment`) |
+//! | Who the credential is | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+//!
+//! Where a page is — its space, the pages above it, its labels — is read from the service on
+//! every call, never from what the agent or the target says. What cannot be read whole (a list
+//! that has a next page the client did not follow) leaves the page without a place, and the
+//! gateway leaves out a page it cannot place.
+
+use base64::Engine;
+use hyper::{Method, StatusCode};
+use serde_json::{json, Value};
+
+use super::super::{Call, Upstream};
+use crate::forge::sidecar::WireError;
+use crate::forge::target::ItemScope;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deployment {
+    Cloud,
+    DataCenter,
+}
+
+/// The most pages of labels a Cloud page is read with; a page with more is left without a place.
+const LABEL_PAGES: usize = 5;
+
+pub fn fail(status: StatusCode, message: impl Into<String>) -> WireError {
+    WireError {
+        status: status.as_u16(),
+        message: message.into(),
+    }
+}
+
+/// A page, as far as it was read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Page {
+    pub id: String,
+    pub title: String,
+    /// Its space's key. `None`: not read
+    pub space: Option<String>,
+    /// The ids of the pages above it, from the top. `None`: not read whole
+    pub ancestors: Option<Vec<String>>,
+    /// `None`: not read whole
+    pub labels: Option<Vec<String>>,
+    pub version: Option<u64>,
+    /// The account that created it: an `accountId` (Cloud), a `userKey` (Data Center)
+    pub creator: Option<String>,
+    /// Storage format, when asked for
+    pub body: Option<String>,
+}
+
+impl Page {
+    /// Where it is: its space, the pages above it, itself. `None` when any of it is not known:
+    /// such a page is placed nowhere, and the gateway leaves it out.
+    pub fn scope(&self) -> Option<ItemScope> {
+        let mut path = vec![self.space.clone()?];
+        path.extend(self.ancestors.clone()?);
+        path.push(self.id.clone());
+        Some(ItemScope {
+            path,
+            // lower case, as the target's labels are read
+            labels: self
+                .labels
+                .as_ref()?
+                .iter()
+                .map(|l| l.to_lowercase())
+                .collect(),
+            kind: String::new(),
+        })
+    }
+
+    pub fn parent(&self) -> Option<&str> {
+        self.ancestors.as_ref()?.last().map(String::as_str)
+    }
+}
+
+/// One page of a listing or a search, and the cursor of the next.
+pub struct Found {
+    pub pages: Vec<Page>,
+    pub next: Option<String>,
+}
+
+pub struct Api<'a> {
+    up: &'a Upstream,
+    pub deployment: Deployment,
+    auth: String,
+}
+
+fn id_of(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(s.clone())
+        }
+        Value::Number(n) => n.as_u64().map(|n| n.to_string()),
+        _ => None,
+    }
+}
+
+/// `+`-free percent-encoding of a query value.
+pub fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20")
+}
+
+/// A query parameter's value in a `_links.next`, decoded.
+fn query_param(link: &str, key: &str) -> Option<String> {
+    let q = link.split_once('?')?.1;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+/// A page as the v1 API gives it (Data Center's content, and search results on both): `None`
+/// for what is not a current page.
+pub fn from_v1(v: &Value) -> Option<Page> {
+    if v["type"].as_str() != Some("page") {
+        return None;
+    }
+    if let Some(s) = v["status"].as_str() {
+        if s != "current" {
+            return None;
+        }
+    }
+    let id = id_of(&v["id"])?;
+    let ancestors = v["ancestors"]
+        .as_array()
+        .map(|xs| {
+            xs.iter()
+                .map(|a| id_of(&a["id"]))
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or(None);
+    let l = &v["metadata"]["labels"];
+    let whole = l["_links"]["next"].is_null()
+        && match (l["size"].as_u64(), l["limit"].as_u64()) {
+            (Some(size), Some(limit)) => limit == 0 || size < limit,
+            _ => true,
+        };
+    let labels = l["results"]
+        .as_array()
+        .filter(|_| whole)
+        .map(|xs| {
+            xs.iter()
+                .map(|x| x["name"].as_str().map(String::from))
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or(None);
+    let creator = v["history"]["createdBy"]["accountId"]
+        .as_str()
+        .or_else(|| v["history"]["createdBy"]["userKey"].as_str())
+        .map(String::from);
+    Some(Page {
+        id,
+        title: v["title"].as_str().unwrap_or_default().to_string(),
+        space: v["space"]["key"].as_str().map(String::from),
+        ancestors,
+        labels,
+        version: v["version"]["number"].as_u64(),
+        creator,
+        body: v["body"]["storage"]["value"].as_str().map(String::from),
+    })
+}
+
+impl<'a> Api<'a> {
+    pub fn new(call: &'a Call<'_>) -> Result<Self, WireError> {
+        let deployment = match call.service.deployment.as_deref() {
+            Some("cloud") => Deployment::Cloud,
+            Some("datacenter") => Deployment::DataCenter,
+            other => {
+                return Err(fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("deployment {other:?} is not cloud or datacenter"),
+                ))
+            }
+        };
+        let auth = match deployment {
+            Deployment::Cloud => format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!(
+                    "{}:{}",
+                    call.credential("email")?,
+                    call.credential("api_token")?
+                ))
+            ),
+            Deployment::DataCenter => format!("Bearer {}", call.credential("token")?),
+        };
+        Ok(Api {
+            up: call.upstream,
+            deployment,
+            auth,
+        })
+    }
+
+    /// The v1 REST API's root: what v2 does not have (CQL search, the current user) on Cloud,
+    /// and everything on Data Center.
+    fn v1(&self) -> &'static str {
+        match self.deployment {
+            Deployment::Cloud => "/wiki/rest/api",
+            Deployment::DataCenter => "/rest/api",
+        }
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), WireError> {
+        self.up
+            .send(
+                method,
+                path,
+                &[
+                    ("authorization", self.auth.as_str()),
+                    ("accept", "application/json"),
+                ],
+                body,
+            )
+            .await
+    }
+
+    /// A `GET` that has to succeed.
+    async fn get_ok(&self, path: &str, what: &str) -> Result<Value, WireError> {
+        let (status, v) = self.send(Method::GET, path, None).await?;
+        if (200..300).contains(&status) {
+            return Ok(v);
+        }
+        Err(refused(status, what))
+    }
+
+    /// The page `id`, where it is and — with `body` — its storage-format body. `None`: no such
+    /// current page that the credential can see.
+    pub async fn page(&self, id: &str, body: bool) -> Result<Option<Page>, WireError> {
+        match self.deployment {
+            Deployment::DataCenter => {
+                let path = format!(
+                    "/rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history{}",
+                    if body { ",body.storage" } else { "" }
+                );
+                let (status, v) = self.send(Method::GET, &path, None).await?;
+                match status {
+                    200 => Ok(from_v1(&v)),
+                    400 | 404 => Ok(None),
+                    s => Err(refused(s, &format!("page {id}"))),
+                }
+            }
+            Deployment::Cloud => self.cloud_page(id, body).await,
+        }
+    }
+
+    async fn cloud_page(&self, id: &str, body: bool) -> Result<Option<Page>, WireError> {
+        let path = format!(
+            "/wiki/api/v2/pages/{id}{}",
+            if body { "?body-format=storage" } else { "" }
+        );
+        let (status, v) = self.send(Method::GET, &path, None).await?;
+        match status {
+            200 => {}
+            400 | 404 => return Ok(None),
+            s => return Err(refused(s, &format!("page {id}"))),
+        }
+        if v["status"].as_str() != Some("current") || id_of(&v["id"]).as_deref() != Some(id) {
+            return Ok(None);
+        }
+        let mut page = Page {
+            id: id.to_string(),
+            title: v["title"].as_str().unwrap_or_default().to_string(),
+            version: v["version"]["number"].as_u64(),
+            creator: v["authorId"].as_str().map(String::from),
+            body: v["body"]["storage"]["value"].as_str().map(String::from),
+            ..Page::default()
+        };
+        if let Some(space) = id_of(&v["spaceId"]) {
+            let s = self
+                .get_ok(&format!("/wiki/api/v2/spaces/{space}"), "its space")
+                .await?;
+            page.space = s["key"].as_str().map(String::from);
+        }
+        let a = self
+            .get_ok(
+                &format!("/wiki/api/v2/pages/{id}/ancestors?limit=250"),
+                "the pages above it",
+            )
+            .await?;
+        if a["_links"]["next"].is_null() {
+            page.ancestors = a["results"]
+                .as_array()
+                .map(|xs| {
+                    xs.iter()
+                        .map(|x| id_of(&x["id"]))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .unwrap_or(None);
+        }
+        page.labels = self.cloud_labels(id).await?;
+        Ok(Some(page))
+    }
+
+    /// A Cloud page's labels, every page of them; `None` when there are more than
+    /// [`LABEL_PAGES`] pages.
+    async fn cloud_labels(&self, id: &str) -> Result<Option<Vec<String>>, WireError> {
+        let mut path = format!("/wiki/api/v2/pages/{id}/labels?limit=250");
+        let mut out = Vec::new();
+        for _ in 0..LABEL_PAGES {
+            let v = self.get_ok(&path, "its labels").await?;
+            let Some(xs) = v["results"].as_array() else {
+                return Ok(None);
+            };
+            for x in xs {
+                let Some(n) = x["name"].as_str() else {
+                    return Ok(None);
+                };
+                out.push(n.to_string());
+            }
+            match v["_links"]["next"].as_str() {
+                None => return Ok(Some(out)),
+                // the next page, on this host and this API only
+                Some(next) if next.starts_with("/wiki/api/v2/") => path = next.to_string(),
+                Some(_) => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// A CQL query, one page of `limit` results from `cursor`, each page with where it is.
+    pub async fn search(
+        &self,
+        cql: &str,
+        limit: u64,
+        cursor: Option<&str>,
+    ) -> Result<Found, WireError> {
+        let mut path = format!(
+            "{}/content/search?cql={}&limit={limit}&expand=space,ancestors,metadata.labels,version",
+            self.v1(),
+            enc(cql)
+        );
+        let key = match self.deployment {
+            Deployment::Cloud => "cursor",
+            Deployment::DataCenter => "start",
+        };
+        if let Some(c) = cursor {
+            path.push_str(&format!("&{key}={}", enc(c)));
+        }
+        let v = self.get_ok(&path, "the search").await?;
+        let pages = v["results"]
+            .as_array()
+            .map(|xs| xs.iter().filter_map(from_v1).collect())
+            .unwrap_or_default();
+        let next = v["_links"]["next"]
+            .as_str()
+            .and_then(|l| query_param(l, key));
+        Ok(Found { pages, next })
+    }
+
+    /// Who the credential is: its display name and its account (`accountId`, `userKey`).
+    pub async fn whoami(&self) -> Result<(String, String), WireError> {
+        let v = self
+            .get_ok(&format!("{}/user/current", self.v1()), "the current user")
+            .await?;
+        if v["type"].as_str() == Some("anonymous") {
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Confluence took the call as anonymous: the credential was not accepted",
+            ));
+        }
+        let account = v["accountId"]
+            .as_str()
+            .or_else(|| v["userKey"].as_str())
+            .or_else(|| v["username"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let name = v["displayName"]
+            .as_str()
+            .unwrap_or(account.as_str())
+            .to_string();
+        Ok((name, account))
+    }
+
+    /// Add a footer comment, storage format, to page `id`. Its id.
+    pub async fn comment(&self, id: &str, storage: &str) -> Result<String, WireError> {
+        let (path, body) = match self.deployment {
+            Deployment::Cloud => (
+                "/wiki/api/v2/footer-comments".to_string(),
+                json!({"pageId": id, "body": {"representation": "storage", "value": storage}}),
+            ),
+            Deployment::DataCenter => (
+                "/rest/api/content".to_string(),
+                json!({
+                    "type": "comment",
+                    "container": {"id": id, "type": "page"},
+                    "body": {"storage": {"value": storage, "representation": "storage"}}
+                }),
+            ),
+        };
+        let (status, v) = self.send(Method::POST, &path, Some(&body)).await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &format!("a comment on page {id}")));
+        }
+        Ok(id_of(&v["id"]).unwrap_or_default())
+    }
+}
+
+/// A status Confluence answered with, as the agent's error. Never the answer's text: it can
+/// carry what the page holds.
+pub fn refused(status: u16, what: &str) -> WireError {
+    let (code, why) = match status {
+        401 => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the credential was not accepted (401); ask a human to check it with sgw check"
+                .to_string(),
+        ),
+        403 => (
+            StatusCode::FORBIDDEN,
+            "the account behind the credential may not (403)".to_string(),
+        ),
+        404 => (StatusCode::NOT_FOUND, "not found (404)".to_string()),
+        409 => (
+            StatusCode::CONFLICT,
+            "it changed meanwhile (409); read it again".to_string(),
+        ),
+        429 => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Confluence asks to slow down (429); try again later".to_string(),
+        ),
+        s => (StatusCode::BAD_GATEWAY, format!("Confluence answered {s}")),
+    };
+    fail(code, format!("{what}: {why}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_v1_page_is_placed_only_when_read_whole() {
+        let v = json!({
+            "id": "12", "type": "page", "status": "current", "title": "T",
+            "space": {"key": "HB"},
+            "ancestors": [{"id": "1"}, {"id": "5"}],
+            "metadata": {"labels": {"results": [{"name": "a"}], "size": 1, "limit": 200}},
+            "version": {"number": 3},
+            "history": {"createdBy": {"userKey": "u1"}}
+        });
+        let p = from_v1(&v).unwrap();
+        let s = p.scope().unwrap();
+        assert_eq!(s.path, ["HB", "1", "5", "12"]);
+        assert_eq!(s.labels, ["a"]);
+        assert_eq!(p.parent(), Some("5"));
+        assert_eq!(p.creator.as_deref(), Some("u1"));
+        // labels with a next page: not whole, placed nowhere
+        let mut more = v.clone();
+        more["metadata"]["labels"]["_links"] = json!({"next": "/x"});
+        assert!(from_v1(&more).unwrap().scope().is_none());
+        let mut full = v.clone();
+        full["metadata"]["labels"]["size"] = json!(200);
+        assert!(from_v1(&full).unwrap().scope().is_none());
+        // no ancestors, no labels, no space: nowhere
+        for k in ["ancestors", "metadata", "space"] {
+            let mut x = v.clone();
+            x.as_object_mut().unwrap().remove(k);
+            assert!(from_v1(&x).unwrap().scope().is_none(), "{k}");
+        }
+        // what is not a current page is not a page
+        let mut c = v.clone();
+        c["type"] = json!("comment");
+        assert!(from_v1(&c).is_none());
+        let mut d = v.clone();
+        d["status"] = json!("trashed");
+        assert!(from_v1(&d).is_none());
+        let mut bad = v.clone();
+        bad["id"] = json!("../1");
+        assert!(from_v1(&bad).is_none());
+    }
+
+    #[test]
+    fn query_values_are_encoded_and_cursors_read_back() {
+        assert_eq!(enc("a b\"&="), "a%20b%22%26%3D");
+        assert_eq!(
+            query_param(
+                "/rest/api/content/search?next=true&cursor=ab%2Bc&limit=2",
+                "cursor"
+            ),
+            Some("ab+c".into())
+        );
+        assert_eq!(query_param("/x?start=25", "start"), Some("25".into()));
+    }
+}

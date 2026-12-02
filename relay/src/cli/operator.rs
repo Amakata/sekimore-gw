@@ -1432,51 +1432,6 @@ fn token_line(acceptance: &TokenAcceptance, scope: &str, when: &str, hint: &str)
     }
 }
 
-/// How long `check` waits for a built-in sidecar's `/verify`: it signs in to its service.
-const SIDECAR_VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// #651: the `sidecar <name>:` line of `check` — the built-in's `/verify`, with its credentials
-/// from the store. Red when the service refuses it or the sidecar does not answer.
-async fn builtin_line(
-    r: &Resolved,
-    name: &str,
-    s: &crate::config::SidecarConfig,
-    vars: &crate::vars::Vars,
-) -> String {
-    let audit = open_audit(r).unwrap_or_else(|_| Arc::new(crate::audit::Audit::disabled()));
-    let sidecar =
-        crate::forge::command::CommandSidecar::configured(name, s, &r.project, vars.clone(), audit);
-    let answer = tokio::time::timeout(SIDECAR_VERIFY_TIMEOUT, sidecar.verify(&r.project.name))
-        .await
-        .unwrap_or_else(|_| {
-            Err(crate::api::ApiError {
-                status: hyper::StatusCode::GATEWAY_TIMEOUT,
-                message: tf(
-                    "op.check.sidecar_timeout",
-                    &[("secs", &SIDECAR_VERIFY_TIMEOUT.as_secs().to_string())],
-                ),
-            })
-        });
-    match answer {
-        Ok(said) => tf(
-            "op.check.sidecar_ok",
-            &[
-                ("name", name),
-                ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
-                ("said", &said),
-            ],
-        ),
-        Err(e) => tf(
-            "op.check.sidecar_bad",
-            &[
-                ("name", name),
-                ("state", &bad_word(&t("op.check.word.error"))),
-                ("error", &e.message),
-            ],
-        ),
-    }
-}
-
 /// #355: the state — what the agent, the store, known_hosts and the upstream login are right now.
 /// What the configuration says is `config`.
 pub async fn check(path: &Path) -> anyhow::Result<i32> {
@@ -1723,11 +1678,6 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             ),
         }
     }
-    // #651: each built-in sidecar signs in to its service with its credential: a wrong host or a
-    // refused credential is red here, and `sgw verify` (which runs check) says so
-    for (name, s) in r.relay.sidecars.iter().filter(|(_, s)| s.builtin.is_some()) {
-        println!("{}", builtin_line(&r, name, s, &vars).await);
-    }
     let keys = AuthorizedKeys::new(&r.paths.authorized_keys, 64);
     println!(
         "{}",
@@ -1759,6 +1709,39 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             ]
         )
     );
+    // #596: each built-in sidecar's `/verify` — its host and its credential work. `sgw verify`
+    // shows these lines when one is red (its gateway_check item runs this)
+    for (name, s) in &r.relay.sidecars {
+        if s.builtin.is_none() {
+            continue;
+        }
+        let sidecar = crate::forge::command::CommandSidecar::configured(
+            name,
+            s,
+            &r.project,
+            vars.clone(),
+            Arc::new(crate::audit::Audit::disabled()),
+        );
+        let line = match sidecar.verify(&r.project.name).await {
+            Ok(m) => tf(
+                "op.check.sidecar_ok",
+                &[
+                    ("name", name),
+                    ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
+                    ("message", &m),
+                ],
+            ),
+            Err(e) => tf(
+                "op.check.sidecar_bad",
+                &[
+                    ("name", name),
+                    ("state", &bad_word(&t("op.check.word.error"))),
+                    ("error", &e.message),
+                ],
+            ),
+        };
+        println!("{line}");
+    }
     // #355: a state that needs a human is exit 1, so `sgw verify` can say so without printing
     // every line of a check that passed
     Ok(i32::from(CHECK_BAD.load(Ordering::Relaxed)))

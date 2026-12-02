@@ -68,7 +68,7 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
 
    ```sh
    sgw recreate
-   sgw check        # sidecar jira: ok example.atlassian.net (cloud): signed in as …
+   sgw check        # sidecar jira:  ok — example.atlassian.net (cloud): signed in as …
    ```
 
 5. In dev:
