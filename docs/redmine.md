@@ -118,6 +118,28 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 
 `--project` names a project inside the target; without it, the target's own.
 
+### Recent change and people
+
+`issue list` and `issue search` also take these, in any combination (#673):
+
+| Option | Meaning | Redmine filter |
+|---|---|---|
+| `--since <when>` | Changed at or after it | `updated_on=>=<UTC date-time>` |
+| `--sort updated` | Newest change first, then the highest id | `sort=updated_on:desc,id:desc` |
+| `--assignee <who>` | Assigned to them; `none`: to no one | `assigned_to_id=me\|<id>\|!*` |
+| `--author <who>` | Written by them | `author_id=me\|<id>` |
+| `--updated-by <who>` | Refused: Redmine's API has no filter for it | — |
+
+- `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
+  (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is
+  refused.
+- `<who>`: `me`, `none` (`--assignee` only), or a Redmine user id (digits), as an item's
+  `assigned_to.id` / `author.id` shows it. Anything else (`!*`, `5|6`, `>=1`) is refused, so no
+  value reads as a filter operator. `--mine` and `--assignee` together are refused.
+- Without `--sort`, the order is as before (`updated_on:desc`).
+- Each item has `updated_on`, `author` and `assigned_to`. Redmine's listing does not say who made
+  the last change.
+
 ## What holds it to the target
 
 - Every command first locates what it acts on (the project, or the issue's project); the gateway
@@ -146,7 +168,7 @@ With `path` set (`path: /redmine`), every call below goes under it
 |---|---|
 | `GET /users/current.json` | `sgw check` (401 without a valid key) |
 | `GET /projects/<id or identifier>.json` → `project.id`, `identifier`, `parent.id` | where a project is |
-| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=me&sort=&limit=&offset=` | `issue list` |
+| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&sort=&limit=&offset=` | `issue list` |
 | the same with `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`, locate |
 | `GET /issues/<id>.json?include=allowed_statuses`, else `GET /issue_statuses.json` | `issue status` |

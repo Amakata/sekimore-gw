@@ -124,14 +124,37 @@ impl Mock {
         ] {
             m.projects.insert(id, (ident.to_string(), parent));
         }
-        for (id, project) in [(10, 1), (11, 2), (12, 3), (13, 4), (14, 5), (15, 6)] {
+        // #673: when each changed, who wrote it (user 1 is the API key's account), who has it
+        for (id, project, updated, author, assignee) in [
+            (10, 1, "2026-12-01T10:00:00Z", 1, Some(7)),
+            (11, 2, "2026-11-20T00:00:00Z", 7, None),
+            (12, 3, "2026-12-01T10:00:00Z", 1, Some(1)),
+            (13, 4, "2026-11-01T00:00:00Z", 7, None),
+            (14, 5, "2026-11-30T23:59:59Z", 1, Some(1)),
+            (15, 6, "2026-12-01T00:00:00Z", 7, None),
+        ] {
             m.issues.insert(
                 id,
                 json!({"project_id": project, "subject": format!("issue {id}"), "status_id": 1,
-                       "priority_id": 2, "notes": []}),
+                       "priority_id": 2, "notes": [], "updated_on": updated,
+                       "author_id": author, "assigned_to_id": assignee}),
             );
         }
         m
+    }
+
+    /// #673: Redmine's short filter on a user field, as the mock reads it: `me` (user 1), `!*`
+    /// (no one), or one id. Anything else matches nothing.
+    fn user_matches(want: Option<&String>, have: &Value) -> bool {
+        match want.map(String::as_str) {
+            None => true,
+            Some("me") => have.as_u64() == Some(1),
+            Some("!*") => have.is_null(),
+            Some(id) => id
+                .parse::<u64>()
+                .ok()
+                .is_some_and(|i| have.as_u64() == Some(i)),
+        }
     }
 
     fn project_json(&self, id: u64) -> Value {
@@ -178,7 +201,12 @@ impl Mock {
             "subject": i["subject"],
             "status": {"id": sid, "name": sname},
             "priority": {"id": i["priority_id"], "name": "P"},
+            "author": {"id": i["author_id"], "name": format!("user {}", i["author_id"])},
+            "updated_on": i["updated_on"],
         });
+        if let Some(a) = i["assigned_to_id"].as_u64() {
+            out["assigned_to"] = json!({"id": a, "name": format!("user {a}")});
+        }
         if include.contains("journals") {
             out["journals"] = json!(i["notes"]
                 .as_array()
@@ -246,6 +274,17 @@ impl Mock {
                     .filter(|(_, i)| {
                         text.as_ref()
                             .is_none_or(|t| i["subject"].as_str().unwrap().contains(t.as_str()))
+                    })
+                    // #673: `>=<RFC 3339 UTC>` compares as text
+                    .filter(|(_, i)| {
+                        q.get("updated_on").is_none_or(|u| {
+                            let from = u.strip_prefix(">=").expect("updated_on is >=…");
+                            i["updated_on"].as_str().unwrap() >= from
+                        })
+                    })
+                    .filter(|(_, i)| {
+                        Self::user_matches(q.get("assigned_to_id"), &i["assigned_to_id"])
+                            && Self::user_matches(q.get("author_id"), &i["author_id"])
                     })
                     .map(|(id, _)| self.issue_json(*id, ""))
                     .collect();
@@ -937,4 +976,153 @@ async fn the_built_in_rechecks_a_write_before_it_writes() {
     // every call it made is in the reply, for the audit, without the key
     assert!(!reply.to_string().contains(SECRET));
     assert!(reply["calls"].as_array().unwrap().len() >= 2, "{reply}");
+}
+
+// ---- #673: recent change and people ------------------------------------------------------
+
+fn seen_count(r: &Run) -> usize {
+    r.mock.lock().unwrap().seen.len()
+}
+
+async fn list_on(r: &Run, args: Value) -> (Vec<u64>, ApiResponse, String) {
+    let (code, resp) = call(r, "/x/redmine/issue/list", args.clone(), "platform").await;
+    assert_eq!(code, 200, "{args}: {:?}", resp.error);
+    (ids(&resp), resp, listing_queries(r).pop().unwrap())
+}
+
+/// `--since`, `--sort updated`, `--assignee`, `--author` reach Redmine as its own filters, beside
+/// the target's narrowing (never instead of it), and each item shows when it changed and who has
+/// and wrote it, as ids that can be given back.
+#[tokio::test]
+async fn recent_changes_are_asked_with_redmine_s_filters_inside_the_target() {
+    let r = start().await;
+    // a date is its midnight UTC; 12 (the excluded subtree) is asked for and left out
+    let (got, resp, q) = list_on(&r, json!({"since": "2026-12-01"})).await;
+    assert_eq!(got, [10]);
+    assert!(
+        q.contains("project_id=1&subproject_id=*&status_id=open&updated_on=%3E%3D2026-12-01T00%3A00%3A00Z&sort=updated_on%3Adesc&"),
+        "{q}"
+    );
+    let item = &resp.raw.unwrap()["items"][0];
+    assert_eq!(item["updated_on"], "2026-12-01T10:00:00Z");
+    assert_eq!(item["author"]["id"], 1);
+    assert_eq!(item["assigned_to"]["id"], 7);
+    // a date-time with its zone, the day before in UTC: the same instant
+    let (_, _, q) = list_on(&r, json!({"since": "2026-12-01T09:00+09:00"})).await;
+    assert!(
+        q.contains("updated_on=%3E%3D2026-12-01T00%3A00%3A00Z"),
+        "{q}"
+    );
+    // a span: an instant back from now, to the second
+    let (_, _, q) = list_on(&r, json!({"since": "3d"})).await;
+    assert!(q.contains("updated_on=%3E%3D20") && q.contains("Z&"), "{q}");
+
+    let (_, _, q) = list_on(&r, json!({"sort": "updated"})).await;
+    assert!(q.contains("&sort=updated_on%3Adesc%2Cid%3Adesc&"), "{q}");
+    assert!(!q.contains("updated_on=%3E"), "no --since, no filter: {q}");
+
+    // people: 11 is no one's and written by 7; 10 is 7's and written by the key's account
+    let (got, _, q) = list_on(&r, json!({"assignee": "none"})).await;
+    assert_eq!(got, [11]);
+    assert!(q.contains("assigned_to_id=%21*"), "{q}");
+    assert_eq!(list_on(&r, json!({"assignee": "7"})).await.0, [10]);
+    assert_eq!(list_on(&r, json!({"author": "7"})).await.0, [11]);
+    let (got, _, q) = list_on(&r, json!({"author": "me", "since": "2026-11-15"})).await;
+    assert_eq!(got, [10]);
+    assert!(q.contains("author_id=me"), "{q}");
+    // the key's account has only the excluded 12: nothing comes back, and nothing is counted
+    let (got, resp, _) = list_on(&r, json!({"assignee": "me"})).await;
+    assert!(got.is_empty());
+    assert_eq!(resp.message, None);
+
+    // search takes them too
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/search",
+        json!({"query": "issue", "since": "2026-12-01", "author": "1"}),
+        "platform",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(ids(&resp), [10]);
+
+    // a Redmine that answers beyond the project: the target still holds
+    r.mock.lock().unwrap().leaky = true;
+    assert_eq!(list_on(&r, json!({"since": "2026-12-01"})).await.0, [10]);
+}
+
+/// What is not a `<when>` or a Redmine `<who>` is refused before Redmine is asked anything:
+/// nothing that reads as a filter operator (`!*`, `|`, `>=`) gets through as a value.
+#[tokio::test]
+async fn bad_recent_options_are_refused_before_redmine_is_asked() {
+    let r = start().await;
+    let before = seen_count(&r);
+    for (args, says) in [
+        (json!({"since": "-3d"}), "is not one of"),
+        (json!({"since": "0d"}), "is not one of"),
+        (json!({"since": "3日"}), "is not one of"),
+        (json!({"since": "3ｗ"}), "is not one of"),
+        (json!({"since": "2026-02-30"}), "is not one of"),
+        (json!({"since": "2026-12-01|2026-01-01"}), "is not one of"),
+        (json!({"since": "><2026-01-01|2026-12-01"}), "is not one of"),
+        (json!({"since": "2026-12-01T09:00"}), "has no zone"),
+        (json!({"since": "9999-01-01"}), "in the future"),
+        (json!({"since": "1969-12-31"}), "before 1970"),
+        (json!({"sort": "created"}), "the order taken is updated"),
+        (
+            json!({"sort": "updated_on:asc"}),
+            "the order taken is updated",
+        ),
+        (json!({"assignee": "!*"}), "a Redmine user id"),
+        (json!({"assignee": "5|6"}), "a Redmine user id"),
+        (json!({"assignee": "me|5"}), "a Redmine user id"),
+        (json!({"assignee": ">=1"}), "a Redmine user id"),
+        (json!({"assignee": "0"}), "a Redmine user id"),
+        (json!({"assignee": "-1"}), "a Redmine user id"),
+        (json!({"assignee": "１"}), "a Redmine user id"),
+        (json!({"assignee": "a\nb"}), "no control characters"),
+        (json!({"author": "none"}), "--author none"),
+        (json!({"author": "*"}), "a Redmine user id"),
+        (json!({"updated-by": "me"}), "not supported for Redmine"),
+        (json!({"mine": true, "assignee": "7"}), "give one"),
+    ] {
+        for path in ["/x/redmine/issue/list", "/x/redmine/issue/search"] {
+            let mut args = args.clone();
+            if path.ends_with("search") {
+                args["query"] = json!("issue");
+            }
+            let (code, resp) = call(&r, path, args.clone(), "platform").await;
+            assert_eq!(code, 400, "{path} {args}: {:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(e.contains(says), "{args}: {e}");
+        }
+    }
+    assert_eq!(seen_count(&r), before, "Redmine was asked");
+}
+
+/// #666: under a sub-URI the filters go to the same place, and the target holds.
+#[tokio::test]
+async fn recent_changes_under_a_sub_uri() {
+    let r = start_at(SECRET, Some(("/redmine/", "/redmine"))).await;
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/list",
+        json!({"since": "2026-12-01", "author": "me", "sort": "updated"}),
+        "platform",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(ids(&resp), [10]);
+    let seen = r.mock.lock().unwrap().seen.clone();
+    let q = &seen
+        .iter()
+        .find(|(_, p, _)| p.contains("issues.json?"))
+        .unwrap()
+        .1;
+    assert!(
+        q.starts_with("/redmine/issues.json?")
+            && q.contains("updated_on=%3E%3D2026-12-01T00%3A00%3A00Z")
+            && q.contains("author_id=me"),
+        "{q}"
+    );
 }
