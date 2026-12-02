@@ -2311,9 +2311,9 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
     items(first:$first,after:$after){ totalCount pageInfo{ hasNextPage endCursor } nodes{
       id type updatedAt
       content{
-        ... on Issue       { number title repository{ nameWithOwner } state updatedAt
+        ... on Issue       { number title repository{ nameWithOwner } issueState: state updatedAt
                              assignees(first:10){ nodes{ login } } milestone{ title } labels(first:20){ nodes{ name } } }
-        ... on PullRequest { number title repository{ nameWithOwner } state updatedAt
+        ... on PullRequest { number title repository{ nameWithOwner } prState: state updatedAt
                              assignees(first:10){ nodes{ login } } milestone{ title } labels(first:20){ nodes{ name } } }
         ... on DraftIssue  { draftTitle: title updatedAt assignees(first:10){ nodes{ login } } }
       }

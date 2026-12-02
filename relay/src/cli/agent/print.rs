@@ -392,7 +392,7 @@ mod tests {
         let new = lines(board(json!([
             {"id": "PVTI_1", "type": "ISSUE", "updatedAt": "2026-12-01T00:00:00Z",
              "fieldValues": {"nodes": [status, sprint]},
-             "content": {"number": 7, "title": "an issue", "state": "OPEN",
+             "content": {"number": 7, "title": "an issue", "issueState": "OPEN",
                          "repository": {"nameWithOwner": "LibOrg/awesome-lib"},
                          "assignees": {"nodes": [{"login": "bob"}]}, "milestone": {"title": "0.3.2"},
                          "labels": {"nodes": [{"name": "bug"}]}, "updatedAt": "2026-12-01T00:00:00Z"}},

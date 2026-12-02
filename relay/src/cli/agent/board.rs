@@ -1,9 +1,10 @@
 //! #652: a board's items as a team reads them — flattened from the GraphQL answer, narrowed by
 //! filters, and counted for `project summary`.
 //!
-//! All of it runs in the CLI over the items the gateway already returns (`project list --all`),
-//! so the gateway and the forge relay decide nothing new, and a CLI beside an older gateway still
-//! filters. Projects v2 has no filter argument on `items` that this could hand the work to.
+//! All of it runs in the CLI over the items the gateway returns (`project list --all`), so the
+//! gateway and the forge relay decide nothing new. Projects v2 has no filter argument on `items`
+//! that this could hand the work to. A gateway before #652 does not ask for what the filters read
+//! ([`predates_652`]), and a filtered listing from one is refused rather than narrowed wrongly.
 
 use std::collections::BTreeMap;
 
@@ -140,7 +141,10 @@ fn item(n: &Value) -> BoardItem {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-        state: c("state")
+        // Aliased in the query: Issue and PullRequest name different enum types `state`, which
+        // GraphQL does not let one selection merge
+        state: c("issueState")
+            .or_else(|| c("prState"))
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase),
         labels: strs(c("labels"), "name"),
@@ -153,6 +157,39 @@ fn item(n: &Value) -> BoardItem {
         fields,
         iterations,
     }
+}
+
+/// Whether a `project list` answer comes from a gateway before #652: none of its items carries
+/// the item's `updatedAt`, which #652's query asks for. An empty board cannot tell.
+pub fn predates_652(raw: &Value) -> bool {
+    raw.pointer("/data/node/items/nodes")
+        .and_then(Value::as_array)
+        .is_some_and(|n| !n.is_empty() && n.iter().all(|i| i.get("updatedAt").is_none()))
+}
+
+/// The note for a board read whole that still had items past the read: what the filters or the
+/// summary saw is not the whole board.
+pub fn cut_short(raw: &Value) -> Option<String> {
+    let items = raw.pointer("/data/node/items")?;
+    let more = items
+        .pointer("/pageInfo/hasNextPage")
+        .and_then(Value::as_bool)
+        == Some(true);
+    if !more {
+        return None;
+    }
+    let read = items
+        .get("nodes")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let total = items
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .map(|n| format!(" of {n}"))
+        .unwrap_or_default();
+    Some(format!(
+        "read the first {read}{total} items and stopped; what is shown covers only those"
+    ))
 }
 
 /// Which iteration `--iteration` names.
@@ -433,14 +470,19 @@ mod tests {
             json!({"draftTitle": format!("idea {n}"), "updatedAt": updated,
                    "assignees": {"nodes": assignees.iter().map(|a| json!({"login": a})).collect::<Vec<_>>()}})
         } else {
-            json!({"number": n, "title": format!("item {n}"), "state": state,
+            let key = if kind == "ISSUE" {
+                "issueState"
+            } else {
+                "prState"
+            };
+            json!({"number": n, "title": format!("item {n}"), (key): state,
                    "repository": {"nameWithOwner": if n % 2 == 0 { "Org/App" } else { "Org/Lib" }},
                    "labels": {"nodes": if n == 1 { vec![json!({"name": "bug"})] } else { vec![] }},
                    "assignees": {"nodes": assignees.iter().map(|a| json!({"login": a})).collect::<Vec<_>>()},
                    "milestone": milestone.map(|m| json!({"title": m})),
                    "updatedAt": updated})
         };
-        json!({"id": format!("PVTI_{n}"), "type": kind, "content": content,
+        json!({"id": format!("PVTI_{n}"), "type": kind, "content": content, "updatedAt": updated,
                "fieldValues": {"nodes": values}})
     }
 
@@ -730,5 +772,21 @@ mod tests {
         assert_eq!(plus_days("2026-11-17", 14).as_deref(), Some("2026-12-01"));
         assert_eq!(plus_days("2026-12-25", 14).as_deref(), Some("2027-01-08"));
         assert_eq!(plus_days("not a date", 14), None);
+    }
+
+    #[test]
+    fn a_board_from_an_older_gateway_or_one_cut_short_is_told_apart() {
+        let raw = |nodes: Value, more: bool| {
+            json!({"data": {"node": {"items": {"totalCount": 1500,
+                "pageInfo": {"hasNextPage": more, "endCursor": "C"}, "nodes": nodes}}}})
+        };
+        let old = json!([{"id": "PVTI_1", "type": "ISSUE", "content": {"number": 1}}]);
+        let new = json!([{"id": "PVTI_1", "type": "ISSUE", "updatedAt": "2026-12-01T00:00:00Z"}]);
+        assert!(predates_652(&raw(old, false)));
+        assert!(!predates_652(&raw(new.clone(), false)));
+        assert!(!predates_652(&raw(json!([]), false)));
+        assert_eq!(cut_short(&raw(new.clone(), false)), None);
+        let note = cut_short(&raw(new, true)).unwrap();
+        assert!(note.contains("first 1 of 1500"), "{note}");
     }
 }

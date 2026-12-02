@@ -29,6 +29,11 @@ fn apply_filters(req: &mut ApiRequest, f: ListFilters) {
     req.sort = f.sort.unwrap_or_default();
 }
 
+/// #652: what a gateway before #652 cannot answer: its board query asks for none of what the
+/// filters, the order, the JSON and the summary read.
+const OLDER_BOARD: &str =
+    "the gateway predates the board filters, --sort, --json and summary; it needs sekimore-gw 0.3.2 or later";
+
 /// #652: the board flags as a filter, refusing what cannot be one before anything is read.
 fn board_filter(b: BoardFlags) -> anyhow::Result<board::BoardFilter> {
     let since = match b.since {
@@ -74,6 +79,9 @@ fn print_board(
     one_page: bool,
 ) -> anyhow::Result<()> {
     let raw = resp.raw.clone().unwrap_or_default();
+    if board::predates_652(&raw) && (!f.is_empty() || sorted || json) {
+        return Err(anyhow!(OLDER_BOARD));
+    }
     let nodes: Vec<Value> = raw
         .pointer("/data/node/items/nodes")
         .and_then(Value::as_array)
@@ -104,6 +112,8 @@ fn print_board(
         if let Some(more) = more_items(resp) {
             eprintln!("{more}");
         }
+    } else if let Some(note) = board::cut_short(&raw) {
+        eprintln!("{note}");
     }
     Ok(())
 }
@@ -713,8 +723,15 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                         return Ok(1);
                     }
                     let raw = resp.raw.unwrap_or_default();
+                    if board::predates_652(&raw) {
+                        eprintln!("{NAME}: {OLDER_BOARD}");
+                        return Ok(1);
+                    }
                     let items = board::filter(board::items(&raw), &f, &board::today());
                     println!("{}", board::summary(&items, &by));
+                    if let Some(note) = board::cut_short(&raw) {
+                        eprintln!("{note}");
+                    }
                     return Ok(0);
                 }
                 ProjectCmd::Fields {
@@ -876,8 +893,6 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// 0.2.8: the read commands all share one shape — call, then print either the raw JSON or the
-/// human-readable message the relay already rendered.
 /// #652: `issue list` / `pr list`. A gateway before #652 drops the filters it does not know and
 /// lists everything, which would read as the filtered answer; its items carry no `updated_at`,
 /// so a filtered listing without one is refused rather than printed.
@@ -922,6 +937,8 @@ fn predates_652(raw: Option<&Value>) -> bool {
         .is_some_and(|i| i.get("updated_at").is_none())
 }
 
+/// 0.2.8: the read commands all share one shape — call, then print either the raw JSON or the
+/// human-readable message the relay already rendered.
 async fn call_and_print(
     client: &AgentClient,
     path: &str,
