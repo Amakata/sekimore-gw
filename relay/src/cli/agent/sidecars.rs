@@ -412,16 +412,25 @@ pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) ->
 }
 
 /// #693: the reply as the one JSON document `--json` prints: `raw` as it is, with the gateway's
-/// message as `message`; a reply without `raw` is `{"message": ...}` alone.
+/// message as `message`. A `raw` that is not an object, or already has a `message` of its own
+/// (a sidecar of one's own may return one), is wrapped as `{"data": raw, "message": ...}` so
+/// neither is lost; a reply without `raw` is `{"message": ...}` alone.
 fn json_reply(resp: &crate::api::types::ApiResponse) -> String {
-    let mut doc = match &resp.raw {
-        Some(Value::Object(o)) => Value::Object(o.clone()),
-        Some(other) => serde_json::json!({ "data": other }),
-        None => serde_json::json!({}),
+    let doc = match (&resp.raw, &resp.message) {
+        (Some(Value::Object(o)), Some(m)) if !o.contains_key("message") => {
+            let mut o = o.clone();
+            o.insert("message".into(), Value::from(m.clone()));
+            Value::Object(o)
+        }
+        (Some(raw), Some(m)) if !raw.is_object() || raw.get("message").is_some() => {
+            serde_json::json!({"data": raw, "message": m})
+        }
+        (Some(raw), _) if raw.is_object() => raw.clone(),
+        (Some(raw), None) => serde_json::json!({"data": raw}),
+        (None, Some(m)) => serde_json::json!({"message": m}),
+        (None, None) => serde_json::json!({}),
+        (Some(raw), Some(m)) => serde_json::json!({"data": raw, "message": m}),
     };
-    if let (Some(m), Some(o)) = (&resp.message, doc.as_object_mut()) {
-        o.insert("message".into(), Value::from(m.clone()));
-    }
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
@@ -537,6 +546,18 @@ mod tests {
             doc.as_object_mut().unwrap().remove("message");
             assert_eq!(doc, raw);
         }
+        // a `message` of the sidecar's own is kept: the reply is wrapped, not overwritten
+        let mine = serde_json::json!({"target": "ops", "items": [], "message": "mine"});
+        let resp = crate::api::types::ApiResponse {
+            message: Some("more: --next 34".into()),
+            raw: Some(mine.clone()),
+            ..Default::default()
+        };
+        let doc: Value = serde_json::from_str(&render_target_reply(&resp, true).unwrap()).unwrap();
+        assert_eq!(
+            doc,
+            serde_json::json!({"data": mine, "message": "more: --next 34"})
+        );
         // not the target shape: still one document
         let own = crate::api::types::ApiResponse {
             message: Some("noted".into()),
