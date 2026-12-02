@@ -128,6 +128,7 @@ impl Page {
 }
 
 /// One page of a listing or a search, and the cursor of the next.
+#[derive(Default)]
 pub struct Found {
     pub pages: Vec<Page>,
     /// #669: results that were not a current page
@@ -438,7 +439,9 @@ impl<'a> Api<'a> {
 
     /// #691: one page of Data Center's child pages of `id`, each with where it is, paged by
     /// `start`. Data Center answered the tree's CQL `parent in (…)` with a 500 whatever the
-    /// pages; this call asks for no CQL, and a page's children are what it is for.
+    /// pages; this call asks for no CQL, and a page's children are what it is for. A page that
+    /// is not there or not visible (400, 404) has none, as [`Self::page`] has no page: an
+    /// excluded page's children are all left out, and the two answer alike.
     pub async fn dc_children(&self, id: &str, start: Option<&str>) -> Result<Found, WireError> {
         let mut path = format!(
             "/rest/api/content/{id}/child/page?limit=100&expand=space,ancestors,metadata.labels,version,history"
@@ -446,7 +449,12 @@ impl<'a> Api<'a> {
         if let Some(s) = start {
             path.push_str(&format!("&start={}", enc(s)));
         }
-        let v = self.get_ok(&path, "the pages under it").await?;
+        let (status, v) = self.send(Method::GET, &path, None).await?;
+        match status {
+            200..=299 => {}
+            400 | 404 => return Ok(Found::default()),
+            s => return Err(refused(s, "the pages under it")),
+        }
         let results = v["results"]
             .as_array()
             .map(Vec::as_slice)

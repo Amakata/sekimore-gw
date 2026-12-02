@@ -1,11 +1,12 @@
 //! #670: a target's pages as a tree — `page children`, `page tree`.
 //!
 //! Read level by level: the pages whose parent is one of the level above (Cloud: `parent in (…)`
-//! with the target's CQL; Data Center: each page's children call, #691), each placed as a listing's are (#669) — with its ancestors always, since
-//! the tree is drawn from them — and held to the read rule here. A page outside the target is
-//! not shown, not counted and not followed. The level below the deepest shown is read for its
-//! counts only. One call makes at most [`READS`] reads upstream; a tree larger than that is cut
-//! short, and says which branch to show with `--under`.
+//! with the target's CQL; Data Center: each page's children call, #691), each placed as a
+//! listing's are (#669) — with its ancestors always, since the tree is drawn from them — and held
+//! to the read rule here. A page outside the target is not shown, not counted and not followed.
+//! The level below the deepest shown is read for its counts only. One call makes at most
+//! [`reads`] reads upstream; a tree larger than that is cut short, and says which branch to show
+//! with `--under`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,8 +19,17 @@ use crate::forge::target::ScopeRule;
 /// Levels shown by default, and at most
 pub const DEPTH: i64 = 3;
 pub const DEPTH_MAX: i64 = 6;
-/// The most reads upstream (a search's page, a page by id) one call makes
+/// The most reads upstream (a search's page, a page by id) one call makes: Cloud's read many
+/// pages' children at once; Data Center's one page's (#691), so it has more
 pub const READS: usize = 50;
+pub const READS_DC: usize = 150;
+
+pub fn reads(d: Deployment) -> usize {
+    match d {
+        Deployment::Cloud => READS,
+        Deployment::DataCenter => READS_DC,
+    }
+}
 /// The most ids in one `parent in (…)`
 const BATCH: usize = 50;
 /// A search's page size here
@@ -52,6 +62,8 @@ pub struct Tree {
     pub cut_at: Option<String>,
     /// Pages could not be read whole within the reads, and were not shown
     pub cut: bool,
+    /// The reads one call makes at most
+    pub reads: usize,
 }
 
 struct Reader<'a> {
@@ -198,11 +210,12 @@ pub async fn read(
     start: Start,
     depth: usize,
 ) -> Result<Tree, WireError> {
+    let budget = reads(api.deployment);
     let mut r = Reader {
         api,
         rule,
         cql,
-        left: READS,
+        left: budget,
         cut: false,
     };
     // the first level: (page, shown); a start page outside the target is not shown, and what is
@@ -289,6 +302,7 @@ pub async fn read(
         nodes,
         cut_at,
         cut: r.cut,
+        reads: budget,
     })
 }
 
@@ -322,12 +336,13 @@ pub fn cut_message(t: &Tree) -> Option<String> {
     if !t.cut {
         return None;
     }
+    let n = t.reads;
     Some(match &t.cut_at {
         Some(id) => format!(
-            "The tree is larger than one call reads ({READS} reads); show the rest a branch at a time with --under, from {id}"
+            "The tree is larger than one call reads ({n} reads); show the rest a branch at a time with --under, from {id}"
         ),
         None => format!(
-            "The tree is larger than one call reads ({READS} reads): some pages were not read; show a branch with --under"
+            "The tree is larger than one call reads ({n} reads): some pages were not read; show a branch with --under"
         ),
     })
 }

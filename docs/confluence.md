@@ -101,7 +101,7 @@ Data Center; the agent's commands are the same for both.
 |---|---|
 | `page show --page <id> [--offset <n>] [--max <n>] [--outline]` — a page as text, 30000 characters at a time (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings, each with the offset it starts at. `--storage` is cut the same way (a part of it is not a body to send back) | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words: quotes, wildcards and query operators count as spaces | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused | `read` |
 | `page children --under <id>` — the direct children, each with how many it has | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`) | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
@@ -222,5 +222,6 @@ A page of results that were all left out says how many, and the `--cursor` to go
 
 `page children` and `page tree` show and count only pages in the target, and do not follow a page
 that is outside it; a page found only under one (a label its parent lacks) is in `page list`. One
-call makes at most 50 reads; a larger tree shows `… (not read)` where it stopped and says which
-branch to show with `--under`.
+call makes at most 50 reads on Cloud and 150 on Data Center, which reads a page's children a page
+at a time, so a wide tree stops sooner there. A larger tree shows `… (not read)` where it stopped
+and says which branch to show with `--under`.
