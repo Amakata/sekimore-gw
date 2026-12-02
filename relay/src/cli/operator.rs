@@ -1709,6 +1709,39 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             ]
         )
     );
+    // #596: each built-in sidecar's `/verify` — its host and its credential work. `sgw verify`
+    // shows these lines when one is red (its gateway_check item runs this)
+    for (name, s) in &r.relay.sidecars {
+        if s.builtin.is_none() {
+            continue;
+        }
+        let sidecar = crate::forge::command::CommandSidecar::configured(
+            name,
+            s,
+            &r.project,
+            vars.clone(),
+            Arc::new(crate::audit::Audit::disabled()),
+        );
+        let line = match sidecar.verify(&r.project.name).await {
+            Ok(m) => tf(
+                "op.check.sidecar_ok",
+                &[
+                    ("name", name),
+                    ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
+                    ("message", &m),
+                ],
+            ),
+            Err(e) => tf(
+                "op.check.sidecar_bad",
+                &[
+                    ("name", name),
+                    ("state", &bad_word(&t("op.check.word.error"))),
+                    ("error", &e.message),
+                ],
+            ),
+        };
+        println!("{line}");
+    }
     // #355: a state that needs a human is exit 1, so `sgw verify` can say so without printing
     // every line of a check that passed
     Ok(i32::from(CHECK_BAD.load(Ordering::Relaxed)))
