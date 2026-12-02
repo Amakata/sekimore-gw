@@ -127,7 +127,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 - `<who>`: `me`（`currentUser()`）、または項目が示す `author.id` / `updated_by.id`（Cloud は
   `accountId`、Data Center はユーザー名）。CQL の文字列として引用して送る
 - `--sort` なしは従来どおり、一覧はタイトル順、検索は関連度順
-- 各項目に `updated`、`updated_by`、`author`（`{id, name}`）を付ける
+- 1 ページを 1 行で表示する: `id | space | updated <when> by <name> (<id>) | title`。`--json` で全フィールド（`updated`、`updated_by`・`author`（`{id, name}`）、`space`、`parent`、`labels`、`line`）を出す
 - 対象の絞り込みは常にクエリに入る。これらはさらに絞るだけ
 - `--cursor` で続きを読むときは同じオプションを付ける。読んでいる間に変わったページは順番が動くことがある
 

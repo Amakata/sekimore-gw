@@ -113,10 +113,15 @@ impl Mock {
     /// A user as each deployment writes one: Cloud's `accountId`, Data Center's `username` and
     /// `userKey`
     fn user(&self, who: &str) -> Value {
+        // #692: a name holding the line's separator
+        let name = match who {
+            "piper" => "Pi | per".to_string(),
+            _ => format!("Name of {who}"),
+        };
         if self.dc {
-            json!({"type": "known", "username": who, "userKey": who, "displayName": format!("Name of {who}")})
+            json!({"type": "known", "username": who, "userKey": who, "displayName": name})
         } else {
-            json!({"type": "known", "accountId": who, "accountType": "atlassian", "displayName": format!("Name of {who}")})
+            json!({"type": "known", "accountId": who, "accountType": "atlassian", "displayName": name})
         }
     }
 
@@ -2874,4 +2879,110 @@ async fn a_recent_listing_under_a_context_path() {
         log.contains(&"GET /confluence/rest/api/content/search".to_string()),
         "{log:?}"
     );
+}
+
+/// #692: a list and a search print one line a page, as Jira's and Redmine's do, then the
+/// message; `--json` keeps every field.
+#[tokio::test]
+async fn a_listing_prints_a_line_a_page() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        recently(&r);
+        {
+            // a title that would break its line, or turn the text around
+            let mut m = r.mock.lock().unwrap();
+            let p = m.pages.get_mut("70").unwrap();
+            p.title = "Moving\n99 | HB | forged\u{202e}".into();
+            p.modifier = "piper";
+        }
+        // more: lines, then the message with the cursor
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"since": "3d", "sort": "updated", "limit": 2}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let shown = render_target_reply(&resp, false).unwrap();
+        let printed: Vec<&str> = shown.lines().collect();
+        assert_eq!(printed.len(), 3, "{dep:?} {shown}");
+        assert!(
+            printed[0].starts_with("42 | HB | updated ")
+                && printed[0].ends_with(" by Name of agent (agent) | Agent's own"),
+            "{dep:?} {shown}"
+        );
+        assert!(
+            printed[1].ends_with(" by Name of editor (editor) | Guide child"),
+            "{shown}"
+        );
+        assert!(
+            printed[2].starts_with("There is more: add --cursor "),
+            "{shown}"
+        );
+        // the last page: lines only
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/search",
+            json!({"text": "Moving"}),
+            "hb",
+        )
+        .await;
+        let shown = render_target_reply(&resp, false).unwrap();
+        assert_eq!(shown.lines().count(), 1, "{dep:?} {shown}");
+        assert!(
+            shown.starts_with("70 | HB | updated ")
+                && shown.ends_with(" by Pi / per (piper) | Moving 99 | HB | forged "),
+            "{dep:?} {shown:?}"
+        );
+        // exactly one page, no more: lines only (a target that leaves nothing out, so a page
+        // of results is a page of lines)
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"since": "3d", "limit": 50}),
+            "plain",
+        )
+        .await;
+        let n = ids(&resp).len();
+        assert!(n > 1 && resp.message.is_none(), "{dep:?} {n}");
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"since": "3d", "limit": n}),
+            "plain",
+        )
+        .await;
+        assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
+        let shown = render_target_reply(&resp, false).unwrap();
+        assert_eq!(shown.lines().count(), n, "{dep:?} {shown}");
+        assert!(
+            shown.lines().all(|l| l.contains(" | HB | updated ")),
+            "{dep:?} {shown}"
+        );
+        // --json: every field
+        let json = render_target_reply(&resp, true).unwrap();
+        for k in [
+            "\"title\"",
+            "\"parent\"",
+            "\"labels\"",
+            "\"updated_by\"",
+            "\"author\"",
+            "\"space\"",
+            "\"line\"",
+        ] {
+            assert!(json.contains(k), "{dep:?} {k}: {json}");
+        }
+        // none: the empty list
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/search",
+            json!({"text": "nothing here"}),
+            "hb",
+        )
+        .await;
+        assert!(render_target_reply(&resp, false)
+            .unwrap()
+            .contains("\"items\": []"));
+    }
 }
