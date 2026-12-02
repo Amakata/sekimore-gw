@@ -1040,6 +1040,17 @@ async fn an_include_goes_in_only_when_its_page_may_be_read() {
             assert_eq!(code, 403, "{dep:?} {t}: {:?}", resp.raw);
             assert!(resp.error.unwrap().contains("not in the target"));
         }
+        // an allowed page named twice in one include cannot cover a title written as text in
+        // another
+        let smuggle = r#"<ac:structured-macro ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Guide child"/></ac:link><ac:link><ri:page ri:content-title="Guide child"/></ac:link></ac:parameter></ac:structured-macro><ac:structured-macro ac:name="include"><ac:parameter ac:name="">Secret child</ac:parameter></ac:structured-macro>"#;
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": smuggle}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 400, "{dep:?} {:?}", resp.raw);
         // another space's, named by key
         let other = r#"<ac:structured-macro ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Other space" ri:space-key="XX"/></ac:link></ac:parameter></ac:structured-macro>"#;
         let (code, _) = call(

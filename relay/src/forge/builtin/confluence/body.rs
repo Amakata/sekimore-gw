@@ -263,7 +263,21 @@ pub struct Checked {
 /// Every `&` starts a reference the tokenizer knows: a refused body is better than an unknown
 /// entity sent on as text it did not mean.
 fn entities_known(src: &str) -> Result<(), String> {
-    let mut rest = src;
+    // a CDATA section's `&` is a character (`a && b` in code, `A & B` in a diagram)
+    let mut outside = String::with_capacity(src.len());
+    let mut at = src;
+    while let Some(i) = at.find("<![CDATA[") {
+        outside.push_str(&at[..i]);
+        match at[i..].find("]]>") {
+            Some(end) => at = &at[i + end + 3..],
+            // unterminated: the tokenizer refuses it
+            None => {
+                at = "";
+            }
+        }
+    }
+    outside.push_str(at);
+    let mut rest = outside.as_str();
     while let Some(i) = rest.find('&') {
         rest = &rest[i + 1..];
         let end = rest.find(';').filter(|n| *n <= 10);
@@ -299,7 +313,8 @@ pub fn check(src: &str, policy: &Policy, space: &str) -> Result<Checked, String>
     let mut includes = Vec::new();
     // open elements, and for each structured macro its (written) name
     let mut stack: Vec<String> = Vec::new();
-    let mut macros: Vec<String> = Vec::new();
+    // open macros: the agent's name for each, and the pages an include has named so far
+    let mut macros: Vec<(String, usize)> = Vec::new();
     for t in &toks {
         match t {
             Token::Comment(_) => return Err("a comment (<!-- -->) is not allowed in a body".into()),
@@ -307,7 +322,18 @@ pub fn check(src: &str, policy: &Policy, space: &str) -> Result<Checked, String>
                 let shown: String = s.chars().take(20).collect();
                 return Err(format!("{shown} is not allowed in a body"));
             }
-            Token::Text(s) => out.push_str(&esc_text(s)),
+            Token::Text(s) => {
+                // an include names its page by ri:page only: a title written as text would be
+                // resolved by Confluence, unchecked
+                if macros
+                    .last()
+                    .is_some_and(|m| INCLUDES.contains(&m.0.as_str()))
+                    && !s.trim().is_empty()
+                {
+                    return Err("an include holds one ac:link to one ri:page, and no text".into());
+                }
+                out.push_str(&esc_text(s))
+            }
             Token::CData(s) => {
                 let parent = stack.last().map(String::as_str);
                 if !matches!(
@@ -328,7 +354,13 @@ pub fn check(src: &str, policy: &Policy, space: &str) -> Result<Checked, String>
                     return Err(format!("</{name}> closes nothing that is open"));
                 }
                 if name == "ac:structured-macro" {
-                    macros.pop();
+                    if let Some((m, pages)) = macros.pop() {
+                        if INCLUDES.contains(&m.as_str()) && pages != 1 {
+                            return Err(format!(
+                                "each {m} names exactly one page, by one ri:page in its parameter"
+                            ));
+                        }
+                    }
                 }
                 out.push_str(&format!("</{name}>"));
             }
@@ -365,10 +397,10 @@ pub fn check(src: &str, policy: &Policy, space: &str) -> Result<Checked, String>
                             return Err(format!("the {m} macro names no page"));
                         }
                     } else {
-                        macros.push(m);
+                        macros.push((m, 0));
                     }
                 }
-                if INCLUDES.contains(&macros.last().map(String::as_str).unwrap_or_default())
+                if INCLUDES.contains(&macros.last().map(|m| m.0.as_str()).unwrap_or_default())
                     && name == "ri:page"
                     && stack.iter().any(|s| s == "ac:parameter")
                 {
@@ -384,6 +416,9 @@ pub fn check(src: &str, policy: &Policy, space: &str) -> Result<Checked, String>
                     includes.push(Include {
                         title: title.to_string(),
                     });
+                    if let Some(m) = macros.last_mut() {
+                        m.1 += 1;
+                    }
                 }
                 out.push('<');
                 out.push_str(name);
@@ -402,17 +437,6 @@ pub fn check(src: &str, policy: &Policy, space: &str) -> Result<Checked, String>
     }
     if let Some(open) = stack.last() {
         return Err(format!("<{open}> is not closed"));
-    }
-    // an include macro without a page is refused: it would be resolved by Confluence, unchecked
-    let n_includes = toks
-        .iter()
-        .filter(|t| {
-            matches!(t, Token::Start { name, .. } if name == "ac:structured-macro")
-                && INCLUDES.contains(&t.attr("ac:name").unwrap_or_default())
-        })
-        .count();
-    if n_includes != includes.len() {
-        return Err("each include names exactly one page, by ri:page in its parameter".into());
     }
     Ok(Checked {
         body: out,
@@ -668,6 +692,21 @@ mod tests {
         assert!(e.contains("another space"), "{e}");
         let e = check(&mac("include", ""), &p, "HB").unwrap_err();
         assert!(e.contains("names exactly one page"), "{e}");
+        // counted per macro: two pages in one cannot pay for a title written as text in another
+        let two = mac(
+            "include",
+            r#"<ac:parameter ac:name=""><ac:link><ri:page ri:content-title="A"/></ac:link><ac:link><ri:page ri:content-title="A"/></ac:link></ac:parameter>"#,
+        );
+        let text = mac(
+            "include",
+            r#"<ac:parameter ac:name="">Secret</ac:parameter>"#,
+        );
+        let e = check(&format!("{two}{text}"), &p, "HB").unwrap_err();
+        assert!(e.contains("no text") || e.contains("exactly one"), "{e}");
+        let e = check(&two, &p, "HB").unwrap_err();
+        assert!(e.contains("exactly one"), "{e}");
+        let e = check(&text, &p, "HB").unwrap_err();
+        assert!(e.contains("no text"), "{e}");
         let e = check(&include("Guide", None), &Policy::default(), "HB").unwrap_err();
         assert!(e.contains("the macro include is not allowed"), "{e}");
     }
@@ -707,6 +746,18 @@ mod tests {
         assert!(check(url, &policy(json!({"allow": ["image"]})), "HB")
             .unwrap_err()
             .contains("link-out"));
+    }
+
+    #[test]
+    fn an_ampersand_in_code_is_a_character() {
+        let p = policy(json!({"allow": ["code"]}));
+        let src = mac(
+            "code",
+            "<ac:plain-text-body><![CDATA[a && b; x &y;]]></ac:plain-text-body>",
+        );
+        assert_eq!(check(&src, &p, "HB").unwrap().body, src);
+        // outside CDATA it still has to be a reference
+        assert!(check("<p>a && b</p>", &p, "HB").is_err());
     }
 
     #[test]
