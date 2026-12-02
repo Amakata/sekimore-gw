@@ -224,9 +224,11 @@ type Seen = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 type Answering = fn(&serde_json::Value) -> serde_json::Value;
 
 async fn scripted_sidecar(sock: std::path::PathBuf, query: Answering) -> Seen {
-    scripted_sidecar_with(sock, query, |_| {
-        serde_json::json!({"response": {"ok": true, "message": "merged"}})
-    })
+    scripted_sidecar_with(
+        sock,
+        query,
+        |_| serde_json::json!({"response": {"ok": true, "message": "merged"}}),
+    )
     .await
 }
 
@@ -437,7 +439,10 @@ async fn the_gateway_decides_on_the_sidecars_answer_and_merges_what_it_checked()
 /// 0.3.0 shipped, so the second case is also a newer sidecar beside a 0.3.0 gateway.
 #[tokio::test]
 async fn a_listing_passes_through_whichever_side_is_older() {
-    async fn list_through(sock: std::path::PathBuf, op: &str) -> (u16, Option<String>, serde_json::Value) {
+    async fn list_through(
+        sock: std::path::PathBuf,
+        op: &str,
+    ) -> (u16, Option<String>, serde_json::Value) {
         let f = start_api_on(
             project_case_a(&["issue:read", "pr:read"]),
             BootstrapMode::Auto,
@@ -483,7 +488,8 @@ async fn a_listing_passes_through_whichever_side_is_older() {
         for op in ["/issue/list", "/pr/list"] {
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("github.sock");
-            let seen = scripted_sidecar_with(sock.clone(), |_| serde_json::Value::Null, answer).await;
+            let seen =
+                scripted_sidecar_with(sock.clone(), |_| serde_json::Value::Null, answer).await;
             let (code, msg, raw) = list_through(sock, op).await;
             assert_eq!(code, 200, "{op}: {msg:?}");
             assert_eq!(calls(&seen).len(), 1, "{op}");
