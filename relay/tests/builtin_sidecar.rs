@@ -126,9 +126,13 @@ async fn a_listing_keeps_what_is_in_the_target_and_leaves_out_the_rest() {
         raw["items"],
         json!([{"path": "ops"}, {"path": "ops/api"}, {"path": "top/ops"}])
     );
-    assert_eq!(raw["left_out"], 3);
+    // what was left out is the audit's, and not counted to the agent
+    assert!(raw.get("left_out").is_none(), "{raw}");
     let a = audit(&r);
-    assert!(a.contains("item_left_out"), "{a}");
+    assert!(
+        a.contains("item_left_out") && a.contains("\"count\":\"3\""),
+        "{a}"
+    );
     assert!(a.contains("ops-secret is excluded"), "{a}");
 
     // a target without subtree takes its own items only
@@ -167,7 +171,13 @@ async fn an_item_outside_the_target_is_refused_before_the_call() {
         let (code, resp) = call(&r, "/x/echo/item/show", json!({"path": path}), target).await;
         assert_eq!(code, 403, "{path}");
         let e = resp.error.unwrap();
-        assert!(e.contains(says) && e.contains("nothing was done"), "{e}");
+        assert!(
+            e.contains(&format!("not in the target {target}")) && e.contains("nothing was done"),
+            "{e}"
+        );
+        // why is the audit's: it can name what is excluded
+        assert!(!e.contains("ops-secret"), "{e}");
+        assert!(audit(&r).contains(says), "{says}");
     }
     let (code, resp) = call(
         &r,

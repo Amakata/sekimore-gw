@@ -905,10 +905,8 @@ impl CommandSidecar {
         }
         let mut raw = Map::new();
         raw.insert("target".into(), Value::from(t.name.clone()));
+        // what was left out is not counted to the agent: an excluded item is one it does not see
         raw.insert("items".into(), Value::Array(kept));
-        if !left_out.is_empty() {
-            raw.insert("left_out".into(), Value::from(left_out.len()));
-        }
         Ok(ApiResponse {
             ok: true,
             message: reply.message,
@@ -918,7 +916,8 @@ impl CommandSidecar {
     }
 
     /// #595: a command refused because what it would act on is outside its target. Nothing was
-    /// done; the agent is told why, in the words the rule gave.
+    /// done. The audit has why; the agent only that it is outside, since the why can name what
+    /// is excluded.
     fn refuse_on_target(&self, t: &ServiceTarget, spec: &CommandSpec, why: &str) -> ApiError {
         self.audit.deny_edge(
             paths::RELAY_SIDECAR,
@@ -934,7 +933,7 @@ impl CommandSidecar {
         ApiError {
             status: StatusCode::FORBIDDEN,
             message: format!(
-                "{} {} is refused on the target {}: {why}; nothing was done",
+                "{} {} is refused: what it would act on is not in the target {}; nothing was done",
                 self.name, spec.name, t.name
             ),
         }
@@ -1155,5 +1154,115 @@ mod tests {
         assert!(check_describe(&describe(vec![], "x"), "other", &declared)
             .unwrap_err()
             .contains("names itself"));
+    }
+
+    /// #595: what a describe with targets is held to.
+    #[test]
+    fn a_command_with_a_target_is_held_to_the_feature_a_built_in_and_its_names() {
+        let declared = vec!["notes".to_string()];
+        let on_target = |permission: &str| CommandSpec {
+            name: "note show".into(),
+            permission: permission.into(),
+            target: true,
+            locate: true,
+            args: vec![],
+            ..spec()
+        };
+        let with = |commands: Vec<CommandSpec>| Describe {
+            features: vec![FEATURE.into()],
+            ..describe(commands, "x")
+        };
+        let ok = with(vec![spec(), on_target("read")]);
+        assert!(check_describe_for(&ok, "notes", &declared, Some("echo")).is_ok());
+        assert!(check_describe_for(
+            &with(vec![on_target("notes:read")]),
+            "notes",
+            &declared,
+            Some("echo")
+        )
+        .is_ok());
+        let cases: Vec<(Describe, Option<&str>, &str)> = vec![
+            (ok.clone(), None, "only a built-in"),
+            (
+                describe(vec![on_target("read")], "x"),
+                Some("echo"),
+                "feature targets",
+            ),
+            (
+                with(vec![on_target("pr:read")]),
+                Some("echo"),
+                "a word (read)",
+            ),
+            (with(vec![on_target("Read")]), Some("echo"), "a word (read)"),
+            (
+                with(vec![CommandSpec {
+                    args: vec![ArgSpec {
+                        name: "target".into(),
+                        ..spec().args[0].clone()
+                    }],
+                    ..on_target("read")
+                }]),
+                Some("echo"),
+                "--target",
+            ),
+            (
+                with(vec![
+                    on_target("read"),
+                    CommandSpec {
+                        name: "targets show".into(),
+                        ..spec()
+                    },
+                ]),
+                Some("echo"),
+                "the CLI's own word",
+            ),
+            (
+                with(vec![CommandSpec {
+                    locate: true,
+                    ..spec()
+                }]),
+                Some("echo"),
+                "locates its items and declares no target",
+            ),
+            // a command without a target keeps the resource:action rule
+            (
+                with(vec![CommandSpec {
+                    permission: "read".into(),
+                    ..spec()
+                }]),
+                Some("echo"),
+                "resource:action",
+            ),
+        ];
+        for (d, b, says) in cases {
+            let e = check_describe_for(&d, "notes", &declared, b).unwrap_err();
+            assert!(e.contains(says), "{says}: {e}");
+        }
+    }
+
+    /// #595: a built-in whose describe does not have a name its targets use is not connected:
+    /// a misspelt or newer deny would otherwise deny nothing.
+    #[test]
+    fn a_built_in_is_held_to_the_names_its_targets_use() {
+        let echo = super::super::builtin::kind("echo").unwrap();
+        let d = super::super::builtin::describe(echo, "echo");
+        let s = |names: &[&str]| {
+            CommandSidecar::new(
+                "echo",
+                Path::new("/x"),
+                vec!["echo".into()],
+                BTreeMap::new(),
+                Vars::new(),
+                Arc::new(Audit::disabled()),
+            )
+            .builtin(
+                echo,
+                ServiceSettings::default(),
+                names.iter().map(|n| n.to_string()).collect(),
+            )
+        };
+        assert!(s(&["read", "write"]).check_target_names(&d).is_ok());
+        let e = s(&["read", "wirte"]).check_target_names(&d).unwrap_err();
+        assert!(e.contains("\"wirte\"") && e.contains("read, write"), "{e}");
     }
 }

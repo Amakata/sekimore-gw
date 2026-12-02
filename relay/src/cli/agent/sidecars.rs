@@ -542,4 +542,43 @@ mod tests {
         let c = graft(Command::new("sgw-agent"), &l, false);
         assert!(c.find_subcommand("pr").is_none());
     }
+
+    /// #595: a command with a target takes `--target`, and the sidecar lists its targets.
+    #[test]
+    fn a_command_with_a_target_names_it_and_the_targets_are_listed() {
+        let mut l = list();
+        l.relays[1].commands.push(GrantedCommand {
+            spec: CommandSpec {
+                name: "page show".into(),
+                about: "Show a page".into(),
+                permission: "read".into(),
+                args: vec![],
+                target: true,
+                locate: false,
+            },
+            granted: true,
+            targets: vec!["ops".into(), "docs".into()],
+        });
+        let argv = ["sgw-agent", "notes", "page", "show", "--target", "ops"];
+        let m = graft(Command::new("sgw-agent"), &l, false)
+            .try_get_matches_from(argv)
+            .unwrap();
+        let call = matched(&m, &l).unwrap();
+        assert_eq!(call.target, "ops");
+        assert_eq!(call.words, ["page", "show"]);
+        // without it, clap says so before the gateway is asked
+        assert!(graft(Command::new("sgw-agent"), &l, false)
+            .try_get_matches_from(&argv[..4])
+            .is_err());
+        let m = graft(Command::new("sgw-agent"), &l, false)
+            .try_get_matches_from(["sgw-agent", "notes", "targets"])
+            .unwrap();
+        let listed = matched(&m, &l).unwrap().local.unwrap();
+        assert_eq!(listed, "ops  page show\ndocs  page show\n");
+        assert!(guides(&l).contains("`sgw-agent notes page show` on ops, docs"));
+        // a sidecar without targets has no such word
+        assert!(graft(Command::new("sgw-agent"), &list(), false)
+            .try_get_matches_from(["sgw-agent", "notes", "targets"])
+            .is_err());
+    }
 }

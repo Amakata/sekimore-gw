@@ -674,3 +674,72 @@ fn the_go_version_agrees_across_the_files() {
     let minor: Vec<&str> = mise.split('.').take(2).collect();
     assert_eq!(go_mod, minor.join("."), "go.mod's go line and mise.toml");
 }
+
+/// #595: every request offers the `targets` feature; a sidecar that does not list it is used as
+/// before, whatever its commands say about targets.
+#[tokio::test]
+async fn a_target_is_read_only_from_a_sidecar_that_lists_the_feature() {
+    let mut d = describe();
+    d["commands"][0]["target"] = json!(true);
+    d["commands"][0]["locate"] = json!(true);
+    let r = run(&["notes:write"], d.clone(), State::Set(SECRET.into())).await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let sent = commands_sent(&r.seen);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].get("target").is_none(), "{}", sent[0]);
+    let (path, headers) = r.seen.lock().unwrap()[0].clone();
+    assert_eq!(path, "/describe");
+    assert_eq!(headers["sekimore-features"], "targets");
+
+    // a call that names a target for a command without one is refused, and nothing is sent
+    let mut req = add(json!("hi"));
+    req.target = "ops".into();
+    let (code, resp) = post(r.f.addr, "/x/notes/note/add", Some(&r.f.token), &req).await;
+    assert_eq!(code, 400);
+    assert!(resp.error.unwrap().contains("does not act on a target"));
+    assert_eq!(commands_sent(&r.seen).len(), 1);
+
+    // a sidecar of 0.3.0 / 0.3.1 (no protocol) is not read for features at all
+    d.as_object_mut().unwrap().remove("protocol");
+    d["features"] = json!(["targets"]);
+    let r = run(&["notes:write"], d, State::Set(SECRET.into())).await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+}
+
+/// #595: in 0.3.x only a built-in sidecar's commands act on a target. A sidecar of one's own that
+/// declares one is not connected, rather than run with nothing to hold its items to.
+#[tokio::test]
+async fn a_sidecar_of_ones_own_with_targets_is_not_connected() {
+    let mut d = describe();
+    d["features"] = json!(["targets"]);
+    d["commands"][1]["target"] = json!(true);
+    d["commands"][1]["permission"] = json!("read");
+    let r = run(&["notes:write"], d, State::Set(SECRET.into())).await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 503);
+    assert!(resp.error.unwrap().contains("only a built-in sidecar"));
+    assert!(commands_sent(&r.seen).is_empty());
+    assert!(std::fs::read_to_string(&r.f.audit_path)
+        .unwrap()
+        .contains("sidecar_refused"));
+}

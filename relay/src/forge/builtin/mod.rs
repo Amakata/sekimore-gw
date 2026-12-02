@@ -486,7 +486,6 @@ impl Server {
                 },
             },
         };
-        drop(call);
         reply.calls = upstream.take_calls();
         reply
     }
