@@ -64,6 +64,7 @@ services:
     build: ./sidecars/notes
     pull_policy: build               # rebuilt on each `sgw recreate`, so a change to main.go is picked up
     command: [--socket=/run/sekimore-sidecars/notes.sock]
+    depends_on: [sekimore-gw]
     networks:
       internal-net: {}
     volumes:

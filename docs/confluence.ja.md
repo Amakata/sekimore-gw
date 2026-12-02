@@ -64,6 +64,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
        image: ghcr.io/amakata/sekimore-gw:<ゲートウェイの版>
        entrypoint: [sekimore-relay, sidecar, confluence, --name=confluence,
                     --socket=/run/sekimore-sidecars/confluence.sock, --via=sekimore-gw]
+       depends_on: [sekimore-gw]
        networks: { internal-net: {} }
        volumes: [sekimore-sidecars:/run/sekimore-sidecars]
        cap_drop: [ALL]

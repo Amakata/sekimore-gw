@@ -41,29 +41,22 @@ pub fn iface() -> anyhow::Result<Iface> {
     parse_iface(&out).context("could not read eth0's address and prefix")
 }
 
-/// The addresses worth trying, our own left out: the whole /24 around us for a /24 or smaller,
-/// the usual gateway addresses of the nearby /24s for a larger subnet.
+/// The addresses worth trying, our own left out: the whole /24 around us, then, for a larger
+/// subnet, the usual gateway addresses (.1 .2 .253 .254) of the other /24s. Docker hands out a
+/// /16's addresses from the bottom, so the gateway is usually in our /24 but not always at .1/.2:
+/// another service on the network, or a recreate, moves it up (#664).
 pub fn candidates(me: &Iface) -> Vec<Ipv4Addr> {
     let o = me.ip.octets();
-    let mut v = Vec::new();
-    if me.prefix >= 24 {
-        for i in 1..=254u8 {
-            let c = Ipv4Addr::new(o[0], o[1], o[2], i);
-            if c != me.ip {
-                v.push(c);
+    let mut v: Vec<Ipv4Addr> = (1..=254u8)
+        .map(|i| Ipv4Addr::new(o[0], o[1], o[2], i))
+        .filter(|c| *c != me.ip)
+        .collect();
+    if me.prefix < 24 {
+        for third in (0..=255u8).filter(|t| *t != o[2]) {
+            for fourth in [1u8, 2, 253, 254] {
+                v.push(Ipv4Addr::new(o[0], o[1], third, fourth));
             }
         }
-    } else {
-        for third in 0..=255u8 {
-            for fourth in [1u8, 2, 254, 253] {
-                let c = Ipv4Addr::new(o[0], o[1], third, fourth);
-                if c != me.ip {
-                    v.push(c);
-                }
-            }
-        }
-        // our own /24 first
-        v.sort_by_key(|c| (c.octets()[2] != o[2], c.octets()));
     }
     v
 }
@@ -234,8 +227,80 @@ mod tests {
             "10.200.6.1".parse::<Ipv4Addr>().unwrap(),
             "our own /24 first"
         );
-        assert!(c.len() > 1000 && c.len() <= 1024);
+        assert_eq!(c.len(), 253 + 255 * 4);
         assert!(parse_iface("").is_none());
+    }
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    /// A /24 (or smaller) is tried as it always was: every host of it, in order, but us.
+    #[test]
+    fn a_24_is_every_host_but_us_in_order() {
+        for prefix in [24, 28] {
+            let me = Iface {
+                ip: ip("10.200.6.3"),
+                prefix,
+            };
+            let want: Vec<Ipv4Addr> = (1..=254u8)
+                .filter(|i| *i != 3)
+                .map(|i| Ipv4Addr::new(10, 200, 6, i))
+                .collect();
+            assert_eq!(candidates(&me), want, "/{prefix}");
+        }
+    }
+
+    /// #664: on a /16 the gateway at .3, .17 or .200 of our own /24 is a candidate, and tried
+    /// before any other /24.
+    #[test]
+    fn a_16_tries_the_whole_own_24_first_then_the_usual_addresses_of_the_others() {
+        let me = Iface {
+            ip: ip("172.18.0.4"),
+            prefix: 16,
+        };
+        let c = candidates(&me);
+        let own: Vec<Ipv4Addr> = (1..=254u8)
+            .filter(|i| *i != 4)
+            .map(|i| Ipv4Addr::new(172, 18, 0, i))
+            .collect();
+        assert_eq!(c[..253], own[..], "our own /24 first, in order");
+        for gw in ["172.18.0.3", "172.18.0.17", "172.18.0.200"] {
+            let at = c.iter().position(|a| *a == ip(gw)).unwrap();
+            assert!(at < 253, "{gw} at {at}");
+        }
+        assert_eq!(
+            &c[253..257],
+            &[
+                ip("172.18.1.1"),
+                ip("172.18.1.2"),
+                ip("172.18.1.253"),
+                ip("172.18.1.254")
+            ]
+        );
+        assert!(c[253..].iter().all(|a| a.octets()[2] != 0));
+        assert!(!c.contains(&me.ip));
+        let mut uniq = c.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), c.len(), "no address twice");
+        assert_eq!(c.len(), 253 + 255 * 4);
+    }
+
+    /// #664 end to end: a /16's candidates scanned against a listener at .200 of our /24 (on
+    /// loopback, where all of 127/8 is ours on Linux).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_scan_finds_a_gateway_deep_in_our_own_24() {
+        let gw = ip("127.77.0.200");
+        let listener = tokio::net::TcpListener::bind((gw, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = Iface {
+            ip: ip("127.77.0.4"),
+            prefix: 16,
+        };
+        let found = scan(&candidates(&me), port, Duration::from_secs(5)).await;
+        assert_eq!(found, Some(gw));
     }
 
     /// #274: a gateway that comes up after the first pass is still found, within the budget.

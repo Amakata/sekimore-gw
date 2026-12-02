@@ -81,6 +81,8 @@ services:
       - github
       - --socket=/run/sekimore-sidecars/github.sock
       - --via=sekimore-gw     # the upstream API only through the gateway's 443 passthrough
+    # Started after the gateway, so on a fresh network the gateway takes the lower address (#664)
+    depends_on: [sekimore-gw]
     networks:
       internal-net: {}
     volumes:
