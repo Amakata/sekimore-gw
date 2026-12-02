@@ -98,7 +98,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 | コマンド | 権限 |
 |---|---|
-| `page show --page <id>` — ページをテキストで表示 | `read` |
+| `page show --page <id> [--offset <n>] [--max <n>] [--outline]` — ページをテキストで表示。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出しとその開始位置だけ。`--storage` も同じく分ける（一部分は本文として送り返せない） | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語で探す。引用符・ワイルドカード・演算子は空白として扱う | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |

@@ -2868,3 +2868,129 @@ async fn a_date_is_read_in_the_zone_asked() {
         assert_eq!(r.mock.lock().unwrap().cqls.len(), n);
     }
 }
+
+/// #699: the shown part of a `page show` reply, and what sgw-agent prints
+fn shown_part(resp: &ApiResponse, key: &str) -> (String, Value, String) {
+    let item = resp.raw.as_ref().unwrap()["items"][0].clone();
+    let printed = render_target_reply(resp, false).unwrap();
+    (
+        item[key].as_str().unwrap_or_default().to_string(),
+        item,
+        printed,
+    )
+}
+
+/// #699: a large page is shown a part at a time, the reply saying its size and where the next
+/// part starts; its headings with their offsets on asking.
+#[tokio::test]
+async fn a_large_page_is_shown_a_part_at_a_time() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let big = format!(
+            "<h1>Intro</h1><p>{}</p><h2>Middle</h2><p>{}</p><h2>End</h2><p>{}</p>",
+            "a".repeat(40_000),
+            "b".repeat(20_000),
+            "c".repeat(10_000)
+        );
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = big;
+        let show = |args: Value| {
+            let mut a = json!({"page": "40"});
+            for (k, v) in args.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            call(&r, "/x/confluence/page/show", a, "hb")
+        };
+        // over the cap: 30000 characters, then the next part's offset, to the end
+        let (code, resp) = show(json!({})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let (part, item, printed) = shown_part(&resp, "text");
+        let size = item["size"].as_u64().unwrap() as usize;
+        assert!(size > 70_000, "{size}");
+        assert_eq!(part.chars().count(), 30_000);
+        assert!(part.starts_with("# Intro"), "{dep:?}");
+        assert!(
+            printed.ends_with(&format!(
+                "\npage 40 is {size} characters; this is 0 to 30000; the next part: --offset 30000 (--outline for its headings)"
+            )),
+            "{dep:?} {}",
+            &printed[printed.len() - 200..]
+        );
+        let mut whole = part;
+        let mut at = 30_000usize;
+        let mut last = String::new();
+        while at < size {
+            let (_, resp) = show(json!({"offset": at})).await;
+            let (part, item, _) = shown_part(&resp, "text");
+            assert_eq!(item["offset"], at);
+            at += part.chars().count();
+            whole.push_str(&part);
+            last = resp.message.unwrap();
+        }
+        assert_eq!(whole.chars().count(), size);
+        assert!(
+            whole.contains("# Middle") && whole.contains("# End"),
+            "{dep:?}"
+        );
+        assert_eq!(
+            last,
+            format!("page 40 is {size} characters; this is 60000 to {size}")
+        );
+        // at the cap: whole, no message; one over: the last character next
+        let (_, resp) = show(json!({"max": size})).await;
+        assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
+        let (_, resp) = show(json!({"max": size - 1})).await;
+        assert!(resp
+            .message
+            .unwrap()
+            .contains(&format!("the next part: --offset {}", size - 1)));
+        // under it: a small page whole, its size said
+        let (_, resp) = call(&r, "/x/confluence/page/show", json!({"page": "11"}), "hb").await;
+        let (part, item, printed) = shown_part(&resp, "text");
+        assert_eq!(
+            item["size"].as_u64().unwrap() as usize,
+            part.chars().count()
+        );
+        assert!(
+            resp.message.is_none() && !printed.contains("characters; this is"),
+            "{dep:?} {printed}"
+        );
+        // the outline: each heading where it starts, and a part from there
+        let (_, resp) = show(json!({"outline": true})).await;
+        let item = resp.raw.as_ref().unwrap()["items"][0].clone();
+        assert!(item.get("text").is_none(), "{item}");
+        let heads = item["outline"].as_array().unwrap().clone();
+        let names: Vec<&str> = heads
+            .iter()
+            .map(|h| h["heading"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["# Intro", "## Middle", "## End"], "{dep:?}");
+        assert!(resp.message.unwrap().contains("3 headings"));
+        let middle = heads[1]["offset"].as_u64().unwrap();
+        let (_, resp) = show(json!({"offset": middle, "max": 9})).await;
+        let (part, _, _) = shown_part(&resp, "text");
+        assert_eq!(part, "## Middle", "{dep:?}");
+        // the storage form the same way, said not to be a body to send back
+        let (_, resp) = show(json!({"storage": true, "max": 15})).await;
+        let (part, item, _) = shown_part(&resp, "storage");
+        assert_eq!(part, "<h1>Intro</h1><");
+        let m = resp.message.unwrap();
+        assert!(
+            m.contains("the next part: --offset 15 --storage")
+                && m.contains("not a body to send back"),
+            "{m}"
+        );
+        assert!(item["size"].as_u64().unwrap() > 70_000);
+        // what is out of range is refused
+        for (args, says) in [
+            (json!({"offset": -1}), "--offset"),
+            (json!({"offset": size + 1}), "--offset"),
+            (json!({"max": 0}), "--max"),
+            (json!({"max": 200_001}), "--max"),
+            (json!({"outline": true, "storage": true}), "--outline"),
+        ] {
+            let (code, resp) = show(args.clone()).await;
+            assert_eq!(code, 400, "{dep:?} {args}");
+            assert!(resp.error.unwrap().contains(says), "{args}");
+        }
+    }
+}

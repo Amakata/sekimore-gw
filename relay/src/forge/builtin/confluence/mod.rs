@@ -295,6 +295,24 @@ fn search_words(t: &str) -> Result<String, WireError> {
     Ok(words.join(" "))
 }
 
+/// #699: what `page show` returns at a time, in characters, by default and at most
+const SHOW_MAX: usize = 30_000;
+const SHOW_MAX_MAX: i64 = 200_000;
+
+/// #699: the headings of a page's text (`# Title` lines, as `storage::to_text` writes them),
+/// each with the character offset its line starts at.
+fn outline(text: &str) -> Vec<Value> {
+    let mut at = 0usize;
+    let mut out = Vec::new();
+    for line in text.split('\n') {
+        if line.starts_with('#') {
+            out.push(json!({"offset": at, "heading": line}));
+        }
+        at += line.chars().count() + 1;
+    }
+    out
+}
+
 /// A CQL string literal.
 pub fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -680,15 +698,72 @@ impl Confluence {
                 "version": p.version,
             }),
         );
+        let flag = |k: &str| call.args.get(k).and_then(Value::as_bool) == Some(true);
         // the storage form, for an update; an include in it is a title, not the other page
-        if call.args.get("storage").and_then(Value::as_bool) == Some(true) {
-            data["storage"] = json!(raw);
+        let (key, content) = if flag("storage") {
+            ("storage", raw.to_string())
         } else {
-            data["text"] = json!(storage::to_text(raw));
+            ("text", storage::to_text(raw))
+        };
+        let size = content.chars().count();
+        data["size"] = json!(size);
+        // #699: the headings only, each where it starts, to show a part from
+        if flag("outline") {
+            if key == "storage" {
+                return Err(bad("--outline is of the text: without --storage"));
+            }
+            let heads = outline(&content);
+            let message = format!(
+                "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>",
+                heads.len()
+            );
+            data["outline"] = json!(heads);
+            return Ok(Outcome {
+                message: Some(message),
+                items: vec![item(&p, data)],
+                data: None,
+            });
         }
+        // #699: a part at a time, `--max` characters from `--offset`
+        let offset = match call.args.get("offset").and_then(Value::as_i64) {
+            None => 0,
+            Some(n) if n >= 0 && (n as usize) <= size => n as usize,
+            Some(_) => {
+                return Err(bad(format!(
+                    "--offset: 0 to {size}, the page's size in characters"
+                )))
+            }
+        };
+        let max = match call.args.get("max").and_then(Value::as_i64) {
+            None => SHOW_MAX,
+            Some(n) if (1..=SHOW_MAX_MAX).contains(&n) => n as usize,
+            Some(_) => return Err(bad(format!("--max: 1 to {SHOW_MAX_MAX} characters"))),
+        };
+        let shown: String = content.chars().skip(offset).take(max).collect();
+        let end = offset + shown.chars().count();
+        data[key] = json!(shown);
+        data["offset"] = json!(offset);
+        let message = (end < size || offset > 0).then(|| {
+            let mut m = format!("page {id} is {size} characters; this is {offset} to {end}");
+            if end < size {
+                m.push_str(&format!(
+                    "; the next part: --offset {end}{}",
+                    if key == "storage" {
+                        " --storage"
+                    } else {
+                        " (--outline for its headings)"
+                    }
+                ));
+            }
+            if key == "storage" {
+                m.push_str("; a part of the storage form is not a body to send back");
+            }
+            m
+        });
         Ok(Outcome {
+            message,
             items: vec![item(&p, data)],
-            ..Outcome::default()
+            data: None,
         })
     }
 
@@ -913,7 +988,7 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id>` shows a page as text (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`); `--outline` gives its headings with their offsets (target, read)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`); a deeper branch is folded as `… (N children)` (target, read)\n\
@@ -985,6 +1060,25 @@ impl Builtin for Confluence {
                     arg(
                         "storage",
                         "Its storage format instead of text, to edit",
+                        ArgKind::Bool,
+                        false,
+                    ),
+                    // #699
+                    arg(
+                        "offset",
+                        "From this character (0); the message gives the next part's",
+                        ArgKind::Int,
+                        false,
+                    ),
+                    arg(
+                        "max",
+                        &format!("At most this many characters, 1 to {SHOW_MAX_MAX} ({SHOW_MAX})"),
+                        ArgKind::Int,
+                        false,
+                    ),
+                    arg(
+                        "outline",
+                        "Its headings only, each with the --offset it starts at",
                         ArgKind::Bool,
                         false,
                     ),

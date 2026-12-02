@@ -99,7 +99,7 @@ Data Center; the agent's commands are the same for both.
 
 | Command | Permission |
 |---|---|
-| `page show --page <id>` — a page as text | `read` |
+| `page show --page <id> [--offset <n>] [--max <n>] [--outline]` — a page as text, 30000 characters at a time (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings, each with the offset it starts at. `--storage` is cut the same way (a part of it is not a body to send back) | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words: quotes, wildcards and query operators count as spaces | `read` |
 | `page children --under <id>` — the direct children, each with how many it has | `read` |
