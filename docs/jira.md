@@ -160,9 +160,13 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 - `--status`, `--type`, `--priority` and `--version` are looked up by id before the search (#694):
   in the project's statuses (`GET …/project/{key}/statuses`), its issue types, the priorities
   (`GET …/priority`) and the project's versions (`GET …/project/{key}/versions`), by the name Jira
-  shows in the account's language or the untranslated one, without case. So a name printed by a
-  listing can be passed back on an instance in any language. A name Jira does not have is refused
-  with the names it has, never Jira's 400. A label is sent as it is; if Jira refuses the query, the
+  shows in the account's language, else the untranslated one, without case. So a name printed by a
+  listing can be passed back on an instance in any language. Only what the target reads is looked
+  in: not an issue type its reading narrowing leaves out, nor a status only such a type has. A name
+  not found is refused with the names there are, never Jira's 400. Where Jira gives no untranslated
+  names to look in (Data Center's statuses; priorities; versions), a name not found is sent quoted —
+  Jira takes an untranslated name — and Jira's 400 for it becomes that same refusal. Cloud's
+  priorities are read from `/priority/search`, page by page (`/priority` where it is missing). A label is sent as it is; if Jira refuses the query, the
   agent is told to check `--label`.
 - Sprints are not filtered (`--version` is the fix version).
 - Each issue prints as one line: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated
