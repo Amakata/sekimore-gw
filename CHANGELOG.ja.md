@@ -243,6 +243,13 @@ base イメージは 0.2.45 まで独立したリポジトリで、版番号も�
 - `GET /relays` が各 relay とそのコマンドを返す。`sgw-agent setup` がそれを保存し、サイドカーのガイドをスキルファイルに足す。`sgw-agent <sidecar> <words>` でコマンドサイドカーのコマンドを実行する (#368)
 - `docs/sidecar-protocol.md` にコマンドサイドカーのプロトコルを書いた。`examples/sidecar-template` は標準ライブラリだけの Python で動くサイドカー (#369)
 
+## 0.2.89（2026-12-02）
+
+### Enhancement
+
+- `issue list` と `pr list` が担当者を示す（テキストの行に `assignees: a, b`、担当者のいない項目には何も足さない。`--json` では `assignees`） (#646)
+- ドキュメント: README と UPGRADING に、0.3.0 が出たことと、このブランチが 0.2 系列であることを書いた。RELEASING に 2 系列の運用を書いた (#642)
+
 ## 0.2.88（2026-12-01）
 
 ### Fix
