@@ -108,6 +108,7 @@ sekimore issue unlabel --number N --labels bug                [issue:label]  lab
 sekimore issue assign --number N --assignees alice            [issue:assign]
 sekimore issue unassign --number N --assignees alice          [issue:assign]  assign の逆
 sekimore milestone list [--state open|closed|all]             [issue:read]  タイトル、状態、期日、open / closed の件数
+                                                              #   milestone という名前のサイドカーがある案件では sekimore github milestone …
 sekimore issue milestone --number N --milestone "0.3.2"       [issue:milestone]  --clear で外す。無いタイトルは拒否
 sekimore pr milestone --number N --milestone "0.3.2"          [pr:milestone]  Pull Request に同じことをする
 sekimore search "is:open label:bug"                           [search:read]  案件のすべてのリポジトリを横断して検索。担当者とマイルストーンがあれば付く

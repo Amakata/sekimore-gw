@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use super::client::AgentClient;
 use super::print::print_response;
 use crate::api::types::ApiRequest;
-use crate::config::AGENT_COMMANDS;
+use crate::config::{AGENT_COMMANDS, AGENT_COMMANDS_SINCE_SIDECARS};
 use crate::forge::command::{is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList};
 
 pub const DEFAULT_RELAYS_FILE: &str = "/etc/sekimore-agent/relays.json";
@@ -47,9 +47,32 @@ fn sidecars(list: &RelayList, show_unavailable: bool) -> impl Iterator<Item = &R
     })
 }
 
+/// #652: the CLI's own first words a sidecar shown here has taken. Each stays reachable as
+/// `github <word>`.
+pub fn shadowed(list: &RelayList, show_unavailable: bool) -> Vec<&str> {
+    sidecars(list, show_unavailable)
+        .map(|r| r.name.as_str())
+        .filter(|n| AGENT_COMMANDS_SINCE_SIDECARS.contains(n))
+        .collect()
+}
+
+/// The one line that says a sidecar has a word the CLI also has, and where the CLI's went.
+pub fn shadow_warning(word: &str) -> String {
+    format!(
+        "{}: `{word}` is the {word} sidecar's; the built-in {word} commands are `sekimore github {word} …`",
+        super::NAME
+    )
+}
+
 /// `cli` with each command sidecar added as a subcommand.
 pub fn graft(mut cli: Command, list: &RelayList, show_unavailable: bool) -> Command {
     for r in sidecars(list, show_unavailable) {
+        // #652: a sidecar named before the CLI took its name keeps it. The CLI's own command
+        // steps aside under a name nobody types, and stays reachable as `github <name>`
+        if cli.find_subcommand(&r.name).is_some() {
+            let hidden = format!("--shadowed-{}", r.name);
+            cli = cli.mut_subcommand(&r.name, |c| c.name(hidden).hide(true));
+        }
         let shown: Vec<&GrantedCommand> = r
             .commands
             .iter()
@@ -438,6 +461,31 @@ mod tests {
         assert_eq!(about(add), "Add a note");
         let text = add.get_arguments().find(|a| a.get_id() == "text").unwrap();
         assert_eq!(text.get_help().unwrap().to_string(), "The  note");
+    }
+
+    /// #652: `milestone` became a CLI word after sidecars could be named; one named so before
+    /// keeps it, and the CLI's own command moves aside rather than clashing.
+    #[test]
+    fn a_sidecar_keeps_a_name_the_cli_took_later() {
+        let mut l = list();
+        l.relays[1].name = "milestone".into();
+        let cli = Command::new("sgw-agent").subcommand(Command::new("milestone").about("own"));
+        let c = graft(cli, &l, false);
+        let top: Vec<&str> = c.get_subcommands().map(|s| s.get_name()).collect();
+        assert_eq!(
+            top.iter().filter(|n| **n == "milestone").count(),
+            1,
+            "{top:?}"
+        );
+        assert_ne!(
+            c.find_subcommand("milestone")
+                .unwrap()
+                .get_about()
+                .map(|a| a.to_string()),
+            Some("own".to_string())
+        );
+        assert_eq!(shadowed(&l, false), ["milestone"]);
+        assert!(shadow_warning("milestone").contains("sekimore github milestone"));
     }
 
     #[test]

@@ -267,6 +267,13 @@ pub fn parse_with(
 ) -> Result<Parsed, clap::Error> {
     use clap::{CommandFactory, FromArgMatches};
     let show = argv.iter().any(|a| a == "--show-unavailable");
+    // #652: one line when the word typed is one a sidecar took from the CLI
+    let first = argv.iter().skip(1).find(|a| !a.starts_with('-'));
+    for w in super::sidecars::shadowed(list, show) {
+        if first.is_some_and(|f| f == w) {
+            eprintln!("{}", super::sidecars::shadow_warning(w));
+        }
+    }
     let matches = super::sidecars::graft(with_github(AgentCli::command()), list, show)
         .try_get_matches_from(argv)?;
     if let Some(call) = super::sidecars::matched(&matches, list) {
@@ -472,7 +479,10 @@ mod tests {
         let mut missing: Vec<&str> = cli
             .get_subcommands()
             .map(|c| c.get_name())
-            .filter(|n| !crate::config::AGENT_COMMANDS.contains(n))
+            .filter(|n| {
+                !crate::config::AGENT_COMMANDS.contains(n)
+                    && !crate::config::AGENT_COMMANDS_SINCE_SIDECARS.contains(n)
+            })
             .collect();
         missing.sort();
         assert!(
@@ -505,6 +515,38 @@ mod tests {
             Parsed::Cli(c) => panic!("parsed as {:?}", c.cmd),
         }
     }
+    /// #652: a project whose 0.3.1 configuration has a command sidecar named `milestone` keeps
+    /// it: `milestone …` is the sidecar's, and the CLI's own milestone commands are under
+    /// `github`.
+    #[test]
+    fn a_sidecar_named_milestone_keeps_its_name() {
+        let list: crate::forge::command::RelayList = serde_json::from_str(
+            r#"{"relays":[{"name":"milestone","kind":"command","available":true,"guide":"Milestones","commands":[{"name":"list","about":"List","permission":"milestone:read","granted":true}]}]}"#,
+        )
+        .unwrap();
+        let argv = |s: &str| -> Vec<String> { s.split(' ').map(String::from).collect() };
+        match parse_with(&argv("sgw-agent milestone list"), &list).unwrap() {
+            Parsed::Sidecar { call, .. } => {
+                assert_eq!(call.sidecar, "milestone");
+                assert_eq!(call.words, ["list"]);
+            }
+            Parsed::Cli(c) => panic!("parsed as {:?}", c.cmd),
+        }
+        match parse_with(&argv("sgw-agent github milestone list --state all"), &list).unwrap() {
+            Parsed::Cli(c) => {
+                let s = format!("{:?}", c.cmd);
+                assert!(s.contains("Milestone") && s.contains("all"), "{s}");
+            }
+            Parsed::Sidecar { .. } => panic!("github milestone is the CLI's own"),
+        }
+        // without such a sidecar, milestone is the CLI's own
+        let none = crate::forge::command::RelayList::default();
+        assert!(matches!(
+            parse_with(&argv("sgw-agent milestone list"), &none).unwrap(),
+            Parsed::Cli(_)
+        ));
+    }
+
     #[test]
     fn only_the_relays_own_token_reasons_trigger_a_refresh() {
         assert!(is_token_error("token expired at 2026-09-26T19:14:14Z"));
