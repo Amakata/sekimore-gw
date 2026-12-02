@@ -51,6 +51,10 @@ const TARGETS: &str = r#"
           allow: [read, comment]
         plat-only: { project: platform, allow: [read] }
         commenter: { project: ops, allow: [comment] }
+        ops-fields: { project: ops, allow: [update], fields: [subject, cf_3, cf_4, is_private, estimated_hours, tracker_id] }
+        ops-tracker: { project: ops, allow: [update], transitions: { New: [In Progress] }, fields: [tracker_id] }
+        hidden: { project: hidden-child, allow: [read, comment] }
+        lost: { project: lost-child, allow: [read, comment] }
 "#;
 
 fn config(sock: &Path) -> String {
@@ -58,6 +62,11 @@ fn config(sock: &Path) -> String {
 }
 
 fn config_at(sock: &Path, path: Option<&str>) -> String {
+    config_with(sock, path, TARGETS)
+}
+
+/// #675: with targets of the test's own
+fn config_with(sock: &Path, path: Option<&str>, targets: &str) -> String {
     let path = path.map(|p| format!("path: {p}")).unwrap_or_default();
     format!(
         r#"
@@ -81,7 +90,7 @@ relay:
       - {{ name: LibOrg/awesome-lib, mode: read-write }}
     permissions:
       allow: [pr:create]
-{TARGETS}"#,
+{targets}"#,
         sock.display()
     )
 }
@@ -102,6 +111,21 @@ struct Mock {
     drops_status: bool,
     /// #666: the sub-URI it is served under; anything outside it is a 404
     prefix: String,
+    /// #675: a Redmine whose page holds at most this many, whatever `limit` asks
+    page_cap: Option<usize>,
+    /// #675: a Redmine that answers a listing without `total_count`
+    no_total: bool,
+    /// #675: projects the key cannot read: id → the status Redmine answers (403, 404)
+    hidden: HashMap<u64, u16>,
+    /// #675: an older Redmine, whose issue has no `allowed_statuses`
+    no_allowed_statuses: bool,
+    /// #675: someone else sets this status just before the sidecar's status change lands
+    race_status: Option<u64>,
+    /// #675: once a PUT is taken, reading an issue fails (500)
+    read_back_fails: bool,
+    put_taken: bool,
+    /// #675: fields a PUT drops, as Redmine does a field the account may not set
+    ignores: Vec<String>,
 }
 
 const STATUSES: &[(u64, &str)] = &[
@@ -121,9 +145,16 @@ impl Mock {
             (4, "platform-secret-child", Some(3)),
             (5, "ops", None),
             (6, "other", None),
+            // #675: projects under a parent the key cannot read
+            (7, "hidden-child", Some(8)),
+            (8, "hidden-parent", None),
+            (9, "lost-child", Some(16)),
+            (16, "lost-parent", None),
         ] {
             m.projects.insert(id, (ident.to_string(), parent));
         }
+        m.hidden.insert(8, 403);
+        m.hidden.insert(16, 404);
         // #673: when each changed, who wrote it (user 1 is the API key's account), who has it
         for (id, project, updated, author, assignee) in [
             (10, 1, "2026-12-01T10:00:00Z", 1, Some(7)),
@@ -132,14 +163,28 @@ impl Mock {
             (13, 4, "2026-11-01T00:00:00Z", 7, None),
             (14, 5, "2026-11-30T23:59:59Z", 1, Some(1)),
             (15, 6, "2026-12-01T00:00:00Z", 7, None),
+            // #675: in projects whose parent the key cannot read
+            (20, 7, "2026-11-01T00:00:00Z", 7, None),
+            (21, 9, "2026-11-01T00:00:00Z", 7, None),
         ] {
             m.issues.insert(
                 id,
                 json!({"project_id": project, "subject": format!("issue {id}"), "status_id": 1,
                        "priority_id": 2, "notes": [], "updated_on": updated,
-                       "author_id": author, "assigned_to_id": assignee}),
+                       "author_id": author, "assigned_to_id": assignee,
+                       "fields": {}, "details": []}),
             );
         }
+        // #675: 11 is a child of the excluded 12, was moved from other (6), and relates to 15
+        let i = m.issues.get_mut(&11).unwrap();
+        i["parent_id"] = json!(12);
+        i["details"] = json!([
+            {"property": "attr", "name": "project_id", "old_value": "6", "new_value": "2"},
+            {"property": "relation", "name": "relates", "new_value": "15"},
+            {"property": "attr", "name": "subject", "old_value": "old", "new_value": "issue 11"},
+        ]);
+        // #675: 14 has a field of several values
+        m.issues.get_mut(&14).unwrap()["fields"] = json!({"cf_4": ["a"]});
         m
     }
 
@@ -207,15 +252,38 @@ impl Mock {
         if let Some(a) = i["assigned_to_id"].as_u64() {
             out["assigned_to"] = json!({"id": a, "name": format!("user {a}")});
         }
+        if let Some(p) = i["parent_id"].as_u64() {
+            out["parent"] = json!({"id": p});
+        }
+        // #675: what a PUT set, as Redmine answers each kind of field
+        let mut custom = Vec::new();
+        for (k, v) in i["fields"].as_object().into_iter().flatten() {
+            if let Some(cf) = k.strip_prefix("cf_") {
+                custom.push(json!({"id": cf.parse::<u64>().unwrap(), "name": k, "value": v}));
+            } else if let Some(obj) = k.strip_suffix("_id") {
+                out[obj] = json!({"id": v});
+            } else {
+                out[k.as_str()] = v.clone();
+            }
+        }
+        out["custom_fields"] = json!(custom);
         if include.contains("journals") {
-            out["journals"] = json!(i["notes"]
+            let mut js: Vec<Value> = i["notes"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|n| json!({"notes": n}))
-                .collect::<Vec<_>>());
+                .map(|n| json!({"notes": n, "details": []}))
+                .collect();
+            js.extend(
+                i["details"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| json!({"notes": "", "details": [d]})),
+            );
+            out["journals"] = json!(js);
         }
-        if include.contains("allowed_statuses") {
+        if include.contains("allowed_statuses") && !self.no_allowed_statuses {
             out["allowed_statuses"] = json!(STATUSES
                 .iter()
                 .map(|(i, n)| json!({"id": i, "name": n}))
@@ -237,6 +305,7 @@ impl Mock {
             ),
             ("GET", ["projects", p]) if p.ends_with(".json") => {
                 match self.project_ref(p.trim_end_matches(".json")) {
+                    Some(id) if self.hidden.contains_key(&id) => (self.hidden[&id], Value::Null),
                     Some(id) => (200, json!({"project": self.project_json(id)})),
                     None => (404, Value::Null),
                 }
@@ -286,17 +355,49 @@ impl Mock {
                         Self::user_matches(q.get("assigned_to_id"), &i["assigned_to_id"])
                             && Self::user_matches(q.get("author_id"), &i["author_id"])
                     })
+                    // #675: open is any status but Closed (5); `*` all; else the id
+                    .filter(|(_, i)| {
+                        let s = i["status_id"].as_u64().unwrap();
+                        match q.get("status_id").map(String::as_str) {
+                            None | Some("*") => true,
+                            Some("open") => s != 5,
+                            Some("closed") => s == 5,
+                            Some(id) => id.parse::<u64>().ok() == Some(s),
+                        }
+                    })
                     .map(|(id, _)| self.issue_json(*id, ""))
                     .collect();
+                // #675: the order asked for, then the page; the count is of every match, as
+                // Redmine's is (before the gateway drops anything)
+                let mut issues = issues;
+                match q.get("sort").map(String::as_str) {
+                    Some("id:desc") => issues.sort_by_key(|i| std::cmp::Reverse(i["id"].as_u64())),
+                    Some("updated_on:desc,id:desc") => issues.sort_by(|a, b| {
+                        (b["updated_on"].as_str(), b["id"].as_u64())
+                            .cmp(&(a["updated_on"].as_str(), a["id"].as_u64()))
+                    }),
+                    other => {
+                        panic!("the sidecar asked for an order the mock does not know: {other:?}")
+                    }
+                }
                 let n = issues.len();
-                (200, json!({"issues": issues, "total_count": n}))
+                let limit: usize = q.get("limit").map_or(25, |l| l.parse().unwrap());
+                let limit = limit.min(self.page_cap.unwrap_or(100));
+                let offset: usize = q.get("offset").map_or(0, |o| o.parse().unwrap());
+                let page: Vec<Value> = issues.into_iter().skip(offset).take(limit).collect();
+                let mut v =
+                    json!({"issues": page, "total_count": n, "offset": offset, "limit": limit});
+                if self.no_total {
+                    v.as_object_mut().unwrap().remove("total_count");
+                }
+                (200, v)
             }
             ("POST", ["issues.json"]) => {
                 let pid = body["issue"]["project_id"].as_u64().unwrap();
                 let id = self.issues.keys().max().unwrap() + 1;
                 self.issues.insert(
                     id,
-                    json!({"project_id": pid, "subject": body["issue"]["subject"], "status_id": 1, "priority_id": 2, "notes": []}),
+                    json!({"project_id": pid, "subject": body["issue"]["subject"], "status_id": 1, "priority_id": 2, "notes": [], "fields": {}, "details": [], "author_id": 1, "updated_on": "2026-12-02T00:00:00Z"}),
                 );
                 (201, json!({"issue": self.issue_json(id, "")}))
             }
@@ -310,22 +411,72 @@ impl Mock {
                     return (404, Value::Null);
                 };
                 if m == "GET" {
+                    if self.read_back_fails && self.put_taken {
+                        return (500, Value::Null);
+                    }
                     return (
                         200,
                         json!({"issue": self.issue_json(id, q.get("include").map(String::as_str).unwrap_or(""))}),
                     );
                 }
                 let drops = self.drops_status;
+                let race = self.race_status;
+                let ignores = self.ignores.clone();
+                self.put_taken = true;
                 let i = self.issues.get_mut(&id).unwrap();
                 let b = &body["issue"];
                 if let Some(n) = b["notes"].as_str() {
                     i["notes"].as_array_mut().unwrap().push(json!(n));
                 }
                 if let (Some(s), false) = (b["status_id"].as_u64(), drops) {
-                    i["status_id"] = json!(s);
+                    // each change journaled as Redmine does, values as strings
+                    let set = |i: &mut Value, to: u64| {
+                        let from = i["status_id"].as_u64().unwrap();
+                        i["details"].as_array_mut().unwrap().push(json!({
+                            "property": "attr", "name": "status_id",
+                            "old_value": from.to_string(), "new_value": to.to_string()}));
+                        i["status_id"] = json!(to);
+                    };
+                    if let Some(other) = race {
+                        set(i, other);
+                    }
+                    set(i, s);
                 }
                 if let Some(s) = b["subject"].as_str() {
                     i["subject"] = json!(s);
+                }
+                // #675: every other field, stored as Redmine keeps it
+                for (k, v) in b.as_object().unwrap() {
+                    if [
+                        "notes",
+                        "private_notes",
+                        "status_id",
+                        "subject",
+                        "custom_fields",
+                    ]
+                    .contains(&k.as_str())
+                        || ignores.contains(k)
+                    {
+                        continue;
+                    }
+                    let s = v.as_str().unwrap_or_default();
+                    let kept = match k.as_str() {
+                        "is_private" => json!(s == "1" || s == "true"),
+                        "estimated_hours" => json!(match s.split_once(':') {
+                            Some((h, m)) =>
+                                h.parse::<f64>().unwrap() + m.parse::<f64>().unwrap() / 60.0,
+                            None => s.parse::<f64>().unwrap(),
+                        }),
+                        k if k.ends_with("_id") => json!(s.parse::<u64>().unwrap()),
+                        _ => v.clone(),
+                    };
+                    i["fields"][k.as_str()] = kept;
+                }
+                for c in b["custom_fields"].as_array().into_iter().flatten() {
+                    let k = format!("cf_{}", c["id"]);
+                    if !ignores.contains(&k) {
+                        i["fields"][k.as_str()] = c["value"].clone();
+                    }
                 }
                 (204, Value::Null)
             }
@@ -441,6 +592,11 @@ async fn start_keyed(key: &str) -> Run {
 
 /// #666: `path` set (the first), the mock served under the second
 async fn start_at(key: &str, under: Option<(&str, &str)>) -> Run {
+    start_with(key, under, TARGETS).await
+}
+
+/// #675: with targets of the test's own
+async fn start_with(key: &str, under: Option<(&str, &str)>, targets: &str) -> Run {
     let (mock, addr) = start_mock(under.map(|(_, p)| p).unwrap_or_default()).await;
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("redmine.sock");
@@ -449,11 +605,13 @@ async fn start_at(key: &str, under: Option<(&str, &str)>) -> Run {
         Server::new("redmine", builtin::kind("redmine").unwrap(), Some(addr)).plain_http(),
     );
     tokio::spawn(builtin::run(listener, server));
-    let r =
-        sekimore_relay::config::parse(Path::new("t.yml"), &config_at(&sock, under.map(|(c, _)| c)))
-            .unwrap()
-            .resolve()
-            .unwrap();
+    let r = sekimore_relay::config::parse(
+        Path::new("t.yml"),
+        &config_with(&sock, under.map(|(c, _)| c), targets),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
     let project = r.project.clone();
     let s = r.relay.sidecars["redmine"].clone();
     let vars = Vars::new();
@@ -577,7 +735,7 @@ async fn a_listing_is_asked_and_held_within_the_target() {
 
     let (code, resp) = call(&r, "/x/redmine/issue/list", json!({}), "platform").await;
     assert_eq!(code, 200, "{:?}", resp.error);
-    assert_eq!(ids(&resp), [10, 11], "the excluded subtree is left out");
+    assert_eq!(ids(&resp), [11, 10], "the excluded subtree is left out");
     assert!(listing_queries(&r)[1].contains("subproject_id=*"));
     // no count of what was left out reaches the agent
     let raw = resp.raw.unwrap().to_string();
@@ -631,7 +789,7 @@ async fn search_results_outside_the_target_are_left_out() {
     )
     .await;
     assert_eq!(code, 200, "{:?}", resp.error);
-    assert_eq!(ids(&resp), [10, 11]);
+    assert_eq!(ids(&resp), [11, 10]);
 }
 
 /// An issue asked for by id is refused when it is outside the target.
@@ -793,7 +951,8 @@ async fn each_permission_is_granted_on_its_own() {
     let m = r.mock.lock().unwrap();
     assert_eq!(m.issues[&14]["status_id"], 2);
     assert_eq!(m.issues[&14]["subject"], "x");
-    assert_eq!(m.issues[&16]["project_id"], 5, "created in ops");
+    let (_, created) = m.issues.last_key_value().unwrap();
+    assert_eq!(created["project_id"], 5, "created in ops");
 }
 
 /// A status change is held to the target's transitions and to what Redmine takes; an update to
@@ -942,7 +1101,11 @@ async fn a_redirect_to_another_project_is_not_followed() {
     let r = start().await;
     let (code, resp) = call(&r, "/x/redmine/wiki/show", json!({"page": "Moved"}), "ops").await;
     assert_eq!(code, 502, "{:?}", resp.raw);
-    assert!(resp.error.unwrap().contains("answered 302"));
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("has moved") && e.contains("answered 302") && e.contains("outside the target"),
+        "{e}"
+    );
     let seen = r.mock.lock().unwrap().seen.clone();
     assert!(
         seen.iter()
@@ -1000,7 +1163,7 @@ async fn recent_changes_are_asked_with_redmine_s_filters_inside_the_target() {
     let (got, resp, q) = list_on(&r, json!({"since": "2026-12-01"})).await;
     assert_eq!(got, [10]);
     assert!(
-        q.contains("project_id=1&subproject_id=*&status_id=open&updated_on=%3E%3D2026-12-01T00%3A00%3A00Z&sort=updated_on%3Adesc&"),
+        q.contains("project_id=1&subproject_id=*&status_id=open&updated_on=%3E%3D2026-12-01T00%3A00%3A00Z&sort=id%3Adesc&"),
         "{q}"
     );
     let item = &resp.raw.unwrap()["items"][0];
@@ -1125,4 +1288,610 @@ async fn recent_changes_under_a_sub_uri() {
             && q.contains("author_id=me"),
         "{q}"
     );
+}
+
+// ---- #675: paging -------------------------------------------------------------------------
+
+/// `n` more open issues in ops (5), ids from 100, changed in the order of their ids.
+fn add_to_ops(r: &Run, n: u64) {
+    let mut m = r.mock.lock().unwrap();
+    let first = m
+        .issues
+        .keys()
+        .filter(|k| **k >= 100)
+        .max()
+        .map_or(100, |k| k + 1);
+    for id in first..first + n {
+        m.issues.insert(
+            id,
+            json!({"project_id": 5, "subject": format!("issue {id}"), "status_id": 1,
+                   "priority_id": 2, "notes": [], "author_id": 1, "assigned_to_id": null,
+                   "updated_on": format!("2026-11-{:02}T00:00:00Z", id - 99)}),
+        );
+    }
+}
+
+/// Every page of a listing as the agent gets it, going on by the `--offset` each page's message
+/// gives: the ids of each page and each page's message.
+async fn every_page(r: &Run, target: &str, args: Value) -> (Vec<Vec<u64>>, Vec<Option<String>>) {
+    let mut pages = Vec::new();
+    let mut said = Vec::new();
+    let mut args = args;
+    loop {
+        let (code, resp) = call(r, "/x/redmine/issue/list", args.clone(), target).await;
+        assert_eq!(code, 200, "{args}: {:?}", resp.error);
+        pages.push(ids(&resp));
+        said.push(resp.message.clone());
+        let Some(next) = resp
+            .message
+            .as_deref()
+            .and_then(|m| m.strip_prefix("more: --offset "))
+            .map(|n| n.parse::<i64>().unwrap())
+        else {
+            break;
+        };
+        args["offset"] = json!(next);
+        assert!(pages.len() < 10, "{pages:?}");
+    }
+    (pages, said)
+}
+
+/// 0, exactly one page, more, and the last page, at what the agent gets: the issues of each page
+/// and `more: --offset <n>` on every page but the last. Nothing lost or repeated, newest first.
+#[tokio::test]
+async fn a_listing_says_where_to_go_on_until_its_end() {
+    let r = start().await;
+    // 0: nothing closed
+    let (pages, said) = every_page(&r, "ops", json!({"status": "closed", "limit": 2})).await;
+    assert_eq!(pages, [Vec::<u64>::new()]);
+    assert_eq!(said, [None]);
+    // exactly one page
+    add_to_ops(&r, 1);
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 2})).await;
+    assert_eq!(pages, [vec![100, 14]]);
+    assert_eq!(said, [None]);
+    // more, then the last page
+    add_to_ops(&r, 4);
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 4})).await;
+    assert_eq!(pages, [vec![104, 103, 102, 101], vec![100, 14]]);
+    assert_eq!(said, [Some("more: --offset 4".to_string()), None]);
+    // and in the order of the last change, the same issues once each
+    let (pages, _) = every_page(&r, "ops", json!({"limit": 4, "sort": "updated"})).await;
+    let mut all = pages.concat();
+    assert_eq!(all.len(), 6, "{pages:?}");
+    all.sort();
+    all.dedup();
+    assert_eq!(all, [14, 100, 101, 102, 103, 104]);
+    // no count reaches the agent
+    let (_, resp) = call(&r, "/x/redmine/issue/list", json!({"limit": 2}), "ops").await;
+    let raw = resp.raw.unwrap().to_string();
+    assert!(!raw.contains("total_count"), "{raw}");
+    assert_eq!(resp.message.as_deref(), Some("more: --offset 2"));
+}
+
+/// A page whose issues are all outside the target comes back empty and still says there is more:
+/// an empty page is not the end. Under a sub-URI too.
+#[tokio::test]
+async fn a_page_of_only_excluded_issues_is_not_the_end() {
+    for under in [None, Some(("/redmine/", "/redmine"))] {
+        let r = start_at(SECRET, under).await;
+        // newest first: 13 and 12 (the excluded subtree), then 11 and 10
+        let (pages, said) = every_page(&r, "platform", json!({"limit": 2})).await;
+        assert_eq!(pages, [vec![], vec![11, 10]], "{under:?}");
+        assert_eq!(said, [Some("more: --offset 2".to_string()), None]);
+        // search pages the same way
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/search",
+            json!({"query": "issue", "limit": 2}),
+            "platform",
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert!(ids(&resp).is_empty());
+        assert_eq!(resp.message.as_deref(), Some("more: --offset 2"));
+    }
+}
+
+/// A Redmine that answers fewer than `limit` per page goes on past what it answered, so nothing
+/// is skipped; one that gives no count goes on while a page is full.
+#[tokio::test]
+async fn paging_follows_what_redmine_answered() {
+    let r = start().await;
+    add_to_ops(&r, 1);
+    r.mock.lock().unwrap().page_cap = Some(1);
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 3})).await;
+    assert_eq!(pages, [vec![100], vec![14]]);
+    assert_eq!(said, [Some("more: --offset 1".to_string()), None]);
+
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.page_cap = None;
+        m.no_total = true;
+    }
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 2})).await;
+    assert_eq!(pages, [vec![100, 14], vec![]]);
+    assert_eq!(said, [Some("more: --offset 2".to_string()), None]);
+}
+
+/// `|` in `--query` would split Redmine's filter value; it is refused before Redmine is asked.
+#[tokio::test]
+async fn a_query_with_a_bar_is_refused() {
+    let r = start().await;
+    let before = seen_count(&r);
+    for q in ["a|b", "|", "x |*"] {
+        let (code, resp) = call(&r, "/x/redmine/issue/search", json!({"query": q}), "ops").await;
+        assert_eq!(code, 400, "{q}: {:?}", resp.raw);
+        assert!(resp.error.unwrap().contains("cannot hold |"));
+    }
+    assert_eq!(seen_count(&r), before);
+}
+
+// ---- #675: the rest of the review ---------------------------------------------------------
+
+fn platform_target(more: &str) -> String {
+    format!(
+        r#"
+      redmine:
+        platform:
+          project: platform
+          subprojects: true
+          {more}
+          allow: [read]
+"#
+    )
+}
+
+/// `sgw check` (the gateway's verify) fails on a target whose `exclude` names a project the key
+/// cannot see or one not under the target's project, and on a project that is not there: each
+/// would narrow nothing, without a word.
+#[tokio::test]
+async fn verify_checks_what_each_target_names() {
+    for (more, says) in [
+        (
+            "exclude: [platfrom-secret]",
+            "exclude platfrom-secret is not a Redmine project the API key can see",
+        ),
+        (
+            "exclude: [ops]",
+            "exclude ops is not a project under platform",
+        ),
+        (
+            "exclude: [platform]",
+            "exclude platform is not a project under platform",
+        ),
+        (
+            "exclude: [platform-api, other]",
+            "exclude other is not a project under platform",
+        ),
+        // under a project the key cannot read: not placed under the root
+        (
+            "exclude: [hidden-child]",
+            "exclude hidden-child is not a project under platform",
+        ),
+    ] {
+        let r = start_with(SECRET, None, &platform_target(more)).await;
+        let e = r.sidecar.verify("case-redmine").await.unwrap_err();
+        assert!(
+            e.message.contains("target platform: ") && e.message.contains(says),
+            "{more}: {}",
+            e.message
+        );
+    }
+    let r = start_with(
+        SECRET,
+        None,
+        "\n      redmine:\n        gone: { project: nope, allow: [read] }\n",
+    )
+    .await;
+    let e = r.sidecar.verify("case-redmine").await.unwrap_err();
+    assert!(
+        e.message
+            .contains("target gone: project nope is not a Redmine project"),
+        "{}",
+        e.message
+    );
+    // two levels down is under it
+    let r = start_with(
+        SECRET,
+        None,
+        &platform_target("exclude: [platform-secret-child, platform-api]"),
+    )
+    .await;
+    assert_eq!(
+        r.sidecar.verify("case-redmine").await.unwrap(),
+        "redmine.test: the API key signs in as bot"
+    );
+}
+
+/// What an update set is compared with what Redmine answers in Redmine's own forms: a boolean,
+/// hours as `1:30`, a field of several values (sent as a list). Something not taken is said;
+/// nothing taken is an error, not a message after success.
+#[tokio::test]
+async fn an_update_is_read_back_in_redmine_s_forms() {
+    let r = start().await;
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": ["cf_4=b, a", "is_private=1", "estimated_hours=1:30", "cf_3=x"]}),
+        "ops-fields",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(
+        resp.message.as_deref(),
+        Some("issue #14: set cf_4, is_private, estimated_hours, cf_3")
+    );
+    {
+        let m = r.mock.lock().unwrap();
+        let f = &m.issues[&14]["fields"];
+        assert_eq!(f["cf_4"], json!(["b", "a"]), "a list for a list field");
+        assert_eq!(f["cf_3"], "x");
+        assert_eq!(f["is_private"], true);
+    }
+
+    r.mock.lock().unwrap().ignores = vec!["estimated_hours".into()];
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": ["estimated_hours=2", "subject=y"]}),
+        "ops-fields",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let m = resp.message.unwrap();
+    assert!(
+        m.starts_with("issue #14: set subject; Redmine did not take estimated_hours"),
+        "{m}"
+    );
+
+    r.mock.lock().unwrap().ignores = vec!["is_private".into()];
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": ["is_private=0"]}),
+        "ops-fields",
+    )
+    .await;
+    assert_eq!(code, 422, "{:?}", resp.raw);
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("took none of is_private") && e.contains("nothing changed"),
+        "{e}"
+    );
+
+    // a parent is not a field update sets: another project's issue could be named
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": ["parent_issue_id=12"]}),
+        "ops-fields",
+    )
+    .await;
+    assert_eq!(code, 400, "{:?}", resp.raw);
+    assert!(resp.error.unwrap().contains("not a field"));
+}
+
+/// A tracker change can bring a status with it: on a target with transitions it is refused
+/// before anything is written; without transitions it goes through.
+#[tokio::test]
+async fn a_tracker_change_is_refused_where_transitions_hold() {
+    let r = start().await;
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": ["tracker_id=2"]}),
+        "ops-tracker",
+    )
+    .await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert!(resp.error.unwrap().contains("lists transitions"));
+    assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": ["tracker_id=2"]}),
+        "ops-fields",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+}
+
+/// A write Redmine took whose read-back fails is said as done, so the agent does not do it
+/// again.
+#[tokio::test]
+async fn a_write_whose_read_back_fails_is_said_as_done() {
+    for (path, args) in [
+        (
+            "/x/redmine/issue/update",
+            json!({"id": 14, "set": ["subject=z"]}),
+        ),
+        (
+            "/x/redmine/issue/status",
+            json!({"id": 14, "status": "In Progress"}),
+        ),
+    ] {
+        let r = start().await;
+        r.mock.lock().unwrap().read_back_fails = true;
+        let (code, resp) = call(&r, path, args, "ops").await;
+        assert_eq!(code, 200, "{path}: {:?}", resp.error);
+        let m = resp.message.unwrap();
+        assert!(
+            m.contains("was sent and Redmine took it") && m.contains("before doing it again"),
+            "{m}"
+        );
+        assert_eq!(writes(&r).len(), 1);
+    }
+}
+
+/// The status checked against the target's transitions is read before the change; one changed
+/// by someone else in between is found in the journal and said.
+#[tokio::test]
+async fn a_status_changed_meanwhile_is_said() {
+    let r = start().await;
+    r.mock.lock().unwrap().race_status = Some(3);
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/status",
+        json!({"id": 14, "status": "In Progress"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 409, "{:?}", resp.raw);
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("changed while this ran") && e.contains("status 3"),
+        "{e}"
+    );
+}
+
+/// Asking for the status an issue already has changes nothing, whatever an older journal entry
+/// into that status says: no write, no false "changed while this ran".
+#[tokio::test]
+async fn the_status_an_issue_already_has_is_nothing_to_do() {
+    let r = start().await;
+    let to = json!({"id": 14, "status": "In Progress"});
+    let (code, resp) = call(&r, "/x/redmine/issue/status", to.clone(), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(writes(&r).len(), 1);
+    let (code, resp) = call(&r, "/x/redmine/issue/status", to, "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(
+        resp.message.as_deref(),
+        Some("issue #14 is already In Progress; nothing was done")
+    );
+    assert_eq!(writes(&r).len(), 1, "{:?}", writes(&r));
+}
+
+/// A Redmine without `allowed_statuses` is asked for its statuses instead.
+#[tokio::test]
+async fn an_older_redmine_s_statuses_are_read_from_the_list() {
+    let r = start().await;
+    r.mock.lock().unwrap().no_allowed_statuses = true;
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/status",
+        json!({"id": 14, "status": "in progress"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(
+        resp.message.as_deref(),
+        Some("issue #14: New -> In Progress")
+    );
+    let seen = r.mock.lock().unwrap().seen.clone();
+    assert!(
+        seen.iter().any(|(_, p, _)| p == "/issue_statuses.json"),
+        "{seen:?}"
+    );
+}
+
+/// A project under a parent the key cannot read (403) or that is not there (404) cannot be
+/// placed: its issues are refused, read or written, like ones outside the target.
+#[tokio::test]
+async fn a_project_under_an_unreadable_parent_is_placed_nowhere() {
+    let r = start().await;
+    for (target, id) in [("hidden", 20), ("lost", 21)] {
+        let (code, _) = call(&r, "/x/redmine/issue/show", json!({"id": id}), target).await;
+        assert_eq!(code, 403, "{target}");
+        let (code, _) = call(&r, "/x/redmine/issue/list", json!({}), target).await;
+        assert_eq!(code, 403, "{target}");
+        let (code, _) = call(
+            &r,
+            "/x/redmine/issue/comment",
+            json!({"id": id, "text": "x"}),
+            target,
+        )
+        .await;
+        assert_eq!(code, 403, "{target}");
+    }
+    assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+}
+
+/// An issue shows nothing that names other issues or projects: no parent, no journal entry of a
+/// move between projects or of a relation.
+#[tokio::test]
+async fn an_issue_names_no_other_issue_or_project() {
+    let r = start().await;
+    let (code, resp) = call(&r, "/x/redmine/issue/show", json!({"id": 11}), "platform").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let issue = &resp.raw.unwrap()["items"][0];
+    assert!(issue.get("parent").is_none(), "{issue}");
+    let details: Vec<&Value> = issue["journals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|j| j["details"].as_array().unwrap())
+        .collect();
+    assert_eq!(details.len(), 1, "{details:?}");
+    assert_eq!(details[0]["name"], "subject");
+    let (_, resp) = call(&r, "/x/redmine/issue/list", json!({}), "platform").await;
+    let items = resp.raw.unwrap()["items"].clone();
+    assert!(
+        items
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i.get("parent").is_none()),
+        "{items}"
+    );
+}
+
+/// An issue moved to another project is where it is now: refused, read or written.
+#[tokio::test]
+async fn an_issue_moved_out_is_refused() {
+    let r = start().await;
+    let (code, _) = call(&r, "/x/redmine/issue/show", json!({"id": 14}), "ops").await;
+    assert_eq!(code, 200);
+    r.mock.lock().unwrap().issues.get_mut(&14).unwrap()["project_id"] = json!(6);
+    let (code, _) = call(&r, "/x/redmine/issue/show", json!({"id": 14}), "ops").await;
+    assert_eq!(code, 403);
+    let (code, _) = call(
+        &r,
+        "/x/redmine/issue/comment",
+        json!({"id": 14, "text": "x"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 403);
+    assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+}
+
+/// Under a two-level sub-URI, every command reaches Redmine there.
+#[tokio::test]
+async fn every_command_under_a_two_level_sub_uri() {
+    let r = start_at(SECRET, Some(("/a/redmine", "/a/redmine"))).await;
+    for (path, args) in [
+        ("/x/redmine/issue/list", json!({})),
+        ("/x/redmine/issue/search", json!({"query": "issue"})),
+        ("/x/redmine/wiki/list", json!({})),
+        ("/x/redmine/wiki/show", json!({"page": "Runbook"})),
+        ("/x/redmine/issue/create", json!({"subject": "new"})),
+    ] {
+        let (code, resp) = call(&r, path, args, "ops").await;
+        assert_eq!(code, 200, "{path}: {:?}", resp.error);
+    }
+    let seen = r.mock.lock().unwrap().seen.clone();
+    assert!(
+        seen.iter().all(|(_, p, _)| p.starts_with("/a/redmine/")),
+        "{seen:?}"
+    );
+    assert_eq!(writes(&r), ["POST /a/redmine/issues.json"]);
+}
+
+/// `sgw-agent redmine …` as the agent runs it: the process, its stdout, stderr and exit code,
+/// against the gateway's API, with the relays file `sgw-agent setup` would save.
+struct Cli {
+    _dir: tempfile::TempDir,
+    env_file: PathBuf,
+    relays: PathBuf,
+}
+
+async fn cli_for(r: &Run) -> Cli {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, resp) = post(
+        r.f.addr,
+        "/relays",
+        Some(&r.f.token),
+        &ApiRequest::default(),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let relays = dir.path().join("relays.json");
+    std::fs::write(&relays, resp.raw.unwrap().to_string()).unwrap();
+    let env_file = dir.path().join("env");
+    std::fs::write(
+        &env_file,
+        format!(
+            "SEKIMORE_ENDPOINT=http://{}\nSEKIMORE_TOKEN={}\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n",
+            r.f.addr, r.f.token
+        ),
+    )
+    .unwrap();
+    Cli {
+        _dir: dir,
+        env_file,
+        relays,
+    }
+}
+
+async fn sgw_agent(cli: &Cli, args: &[&str]) -> (i32, String, String) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
+    c.env_remove("SEKIMORE_TOKEN")
+        .env_remove("SEKIMORE_TOKEN_EXPIRES")
+        .env_remove("SEKIMORE_ENDPOINT")
+        .env_remove("SEKIMORE_ENV_OVERRIDE")
+        .env_remove("SEKIMORE_REPO")
+        .env("SEKIMORE_AGENT_ENV_FILE", &cli.env_file)
+        .env("SEKIMORE_RELAYS_FILE", &cli.relays)
+        .env("SEKIMORE_LANG", "en")
+        .args(args);
+    // the gateway runs on this runtime; the child must not block one of its threads
+    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// What the agent sees: a page of only excluded issues prints no issue and where to go on; the
+/// next page its issues and nothing more; a write its message; a refusal and a bad option exit
+/// non-zero with the reason on stderr and nothing on stdout.
+#[tokio::test]
+async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
+    let r = start().await;
+    let cli = cli_for(&r).await;
+    let list = [
+        "redmine", "issue", "list", "--target", "platform", "--limit", "2",
+    ];
+    let (code, out, err) = sgw_agent(&cli, &list).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"items\": []"), "{out}");
+    assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--offset", "2"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\"id\": 11") && out.contains("\"id\": 10"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("more:") && !out.contains("\"id\": 12"),
+        "{out}"
+    );
+
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "issue", "comment", "--target", "ops", "--id", "14", "--text", "hi",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("added a note to issue #14"), "{out}");
+
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "issue", "comment", "--target", "ops", "--id", "15", "--text", "hi",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("not in the target ops"), "{err}");
+
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "issue", "list", "--target", "ops", "--since", "3日",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(err.contains("is not one of"), "{err}");
+    assert_eq!(writes(&r), ["PUT /issues/14.json"]);
 }

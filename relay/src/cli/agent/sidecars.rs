@@ -178,6 +178,16 @@ fn add(parent: Command, words: &[&str], c: &GrantedCommand) -> Command {
                     .required(true)
                     .value_parser(clap::value_parser!(String)),
             );
+            // #670: the CLI's own, never sent: the reply as JSON where it would print lines.
+            // Not where the sidecar declares a --json of its own
+            if !c.spec.args.iter().any(|a| a.name == JSON_ARG) {
+                leaf = leaf.arg(
+                    Arg::new(JSON_ARG)
+                        .long(JSON_ARG)
+                        .help("Print the reply as JSON (a tree's items with their line each)")
+                        .action(ArgAction::SetTrue),
+                );
+            }
         }
         for a in &c.spec.args {
             let mut arg = Arg::new(a.name.clone())
@@ -215,7 +225,12 @@ pub struct Call {
     pub target: String,
     /// #595: an answer the CLI has without the gateway (`<sidecar> targets`)
     pub local: Option<String>,
+    /// #670: `--json`: the reply as JSON, never as lines
+    pub json: bool,
 }
+
+/// #670: the CLI's flag for a reply as JSON
+const JSON_ARG: &str = "json";
 
 /// #595: `sgw-agent <sidecar> targets`: each target with the commands it allows, from the saved
 /// relays. The gateway decides each call again.
@@ -261,6 +276,7 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
             args: Map::new(),
             target: String::new(),
             local: Some(targets_text(r)),
+            json: false,
         });
     }
     let c = r.commands.iter().find(|c| c.spec.name == joined)?;
@@ -283,12 +299,16 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
             args.insert(a.name.clone(), v);
         }
     }
+    // the CLI's own --json, where it added one (a declared --json is the sidecar's, in `args`)
+    let json =
+        c.spec.target && !c.spec.args.iter().any(|a| a.name == JSON_ARG) && m.get_flag(JSON_ARG);
     Some(Call {
         sidecar: name.to_string(),
         words,
         args,
         target,
         local: None,
+        json,
     })
 }
 
@@ -313,46 +333,71 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     if !resp.ok {
         anyhow::bail!("{}", resp.error.unwrap_or_else(|| "failed".into()));
     }
-    match render_target_reply(&resp) {
+    match render_target_reply(&resp, call.json) {
         Some(text) => println!("{text}"),
         None => print_response(&resp),
     }
     Ok(0)
 }
 
+/// #670: a reply whose every item carries a `line` (`page tree`): those lines, one under the
+/// other, as the drawn tree. `None`: not such a reply.
+fn lines_of(items: &[Value]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
+    let lines: Option<Vec<&str>> = items.iter().map(|i| i["line"].as_str()).collect();
+    // a line is one line: a newline inside one (a title, say) would draw a page that is not there
+    Some(
+        lines?
+            .iter()
+            .map(|l| plain(l))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
 /// #671: a reply held to a target carries its items in `raw` and, when there is more, a message
 /// with the cursor. Both are printed: the items first, then the message. `print_response` shows
 /// the message alone, which left a listing with a next page empty. `None`: not such a reply —
 /// the gateway's `{target, items}` shape only, so what a sidecar of one's own returns as `data`
-/// (which may hold an `items` of its own) prints as it did.
+/// (which may hold an `items` of its own) prints as it did. #670: items that each carry a `line`
+/// print as those lines, unless `json`.
 ///
-/// #678: an item's `text` (an issue or a page as text) is printed as text after the JSON, not as
-/// a JSON string with `\n` in it; control characters other than line breaks and tabs are left
-/// out, since it is the service's untrusted text. What the agent sees is this.
-pub fn render_target_reply(resp: &crate::api::types::ApiResponse) -> Option<String> {
+/// #678: otherwise, unless `json`, an item's `text` (an issue or a page as text) is printed as
+/// text after the JSON, not as a JSON string with `\n` in it; control characters other than line
+/// breaks and tabs are left out, since it is the service's untrusted text. What the agent sees is
+/// this.
+pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) -> Option<String> {
     let raw = resp.raw.as_ref()?;
     raw.get("target")?.as_str()?;
-    raw.get("items")?.as_array()?;
-    let mut raw = raw.clone();
-    let mut texts: Vec<String> = Vec::new();
-    for it in raw["items"].as_array_mut().into_iter().flatten() {
-        let Some(o) = it.as_object_mut() else {
-            continue;
-        };
-        if let Some(Value::String(t)) = o.get("text") {
-            texts.push(
-                t.chars()
-                    .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-                    .collect(),
-            );
-            o.remove("text");
+    let items = raw.get("items")?.as_array()?;
+    let mut text = match lines_of(items).filter(|_| !json) {
+        Some(lines) => lines,
+        None if json => serde_json::to_string_pretty(raw).unwrap_or_default(),
+        None => {
+            let mut raw = raw.clone();
+            let mut texts: Vec<String> = Vec::new();
+            for it in raw["items"].as_array_mut().into_iter().flatten() {
+                let Some(o) = it.as_object_mut() else {
+                    continue;
+                };
+                if let Some(Value::String(t)) = o.remove("text") {
+                    texts.push(
+                        t.chars()
+                            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                            .collect(),
+                    );
+                }
+            }
+            let mut text = serde_json::to_string_pretty(&raw).unwrap_or_default();
+            for t in texts {
+                text.push_str("\n\n");
+                text.push_str(t.trim_end());
+            }
+            text
         }
-    }
-    let mut text = serde_json::to_string_pretty(&raw).unwrap_or_default();
-    for t in texts {
-        text.push_str("\n\n");
-        text.push_str(t.trim_end());
-    }
+    };
     if let Some(m) = &resp.message {
         text.push('\n');
         text.push_str(m);
@@ -414,7 +459,7 @@ mod tests {
             raw: Some(serde_json::json!({"target": "ops", "items": [{"key": "OPS-1"}]})),
             ..Default::default()
         };
-        let text = render_target_reply(&resp).unwrap();
+        let text = render_target_reply(&resp, false).unwrap();
         assert!(text.contains("OPS-1"), "{text}");
         assert!(text.ends_with("more: --next 34"), "{text}");
 
@@ -422,7 +467,7 @@ mod tests {
             message: None,
             ..resp.clone()
         };
-        let text = render_target_reply(&last).unwrap();
+        let text = render_target_reply(&last, false).unwrap();
         assert!(text.contains("OPS-1") && !text.contains("more"), "{text}");
 
         let plain = crate::api::types::ApiResponse {
@@ -430,14 +475,14 @@ mod tests {
             message: Some("noted".into()),
             ..Default::default()
         };
-        assert!(render_target_reply(&plain).is_none());
+        assert!(render_target_reply(&plain, false).is_none());
 
         // every item of the page held back: the cursor still shows, with the empty list
         let none_kept = crate::api::types::ApiResponse {
             raw: Some(serde_json::json!({"target": "ops", "items": []})),
             ..resp.clone()
         };
-        let text = render_target_reply(&none_kept).unwrap();
+        let text = render_target_reply(&none_kept, false).unwrap();
         assert!(
             text.contains("\"items\": []") && text.ends_with("more: --next 34"),
             "{text}"
@@ -448,7 +493,58 @@ mod tests {
             raw: Some(serde_json::json!({"items": [1, 2]})),
             ..resp.clone()
         };
-        assert!(render_target_reply(&own).is_none());
+        assert!(render_target_reply(&own, false).is_none());
+    }
+
+    /// #670: a tree prints as the tree, then its message; --json, or an item without a line, as
+    /// JSON; a line is one line.
+    #[test]
+    fn a_tree_prints_as_its_lines() {
+        let tree = crate::api::types::ApiResponse {
+            ok: true,
+            message: Some("The tree is larger than one call reads (50 reads); show the rest a branch at a time with --under, from 12420".into()),
+            raw: Some(serde_json::json!({"target": "hb", "items": [
+                {"id": "12345", "title": "Home", "depth": 0, "children": 2, "line": "12345 Home"},
+                {"id": "12400", "title": "Design", "depth": 1, "children": 2, "line": "  12400 Design"},
+                {"id": "12410", "title": "API spec", "depth": 2, "children": 0, "line": "    12410 API spec"},
+                {"id": "12420", "title": "Screens", "depth": 2, "children": 8, "line": "    12420 Screens … (8 children)"},
+            ]})),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_target_reply(&tree, false).unwrap(),
+            "12345 Home\n  12400 Design\n    12410 API spec\n    12420 Screens … (8 children)\nThe tree is larger than one call reads (50 reads); show the rest a branch at a time with --under, from 12420"
+        );
+        let json = render_target_reply(&tree, true).unwrap();
+        assert!(json.contains("\"line\": \"  12400 Design\""), "{json}");
+        // a title that would break a line, or turn the text around, stays on its line
+        let tricky = crate::api::types::ApiResponse {
+            message: None,
+            raw: Some(serde_json::json!({"target": "hb", "items": [
+                {"id": "1", "line": "1 Home\n  2 Not a page\u{202e}x"},
+            ]})),
+            ..tree.clone()
+        };
+        assert_eq!(
+            render_target_reply(&tricky, false).unwrap(),
+            "1 Home   2 Not a page x"
+        );
+        // a listing (no line on its items), or one item without, prints as JSON
+        let mixed = crate::api::types::ApiResponse {
+            raw: Some(serde_json::json!({"target": "hb", "items": [
+                {"id": "1", "line": "1 Home"}, {"id": "2", "title": "x"},
+            ]})),
+            ..tricky.clone()
+        };
+        assert!(render_target_reply(&mixed, false).unwrap().starts_with('{'));
+        // nothing in the tree: the empty list, as JSON
+        let empty = crate::api::types::ApiResponse {
+            raw: Some(serde_json::json!({"target": "hb", "items": []})),
+            ..tricky
+        };
+        assert!(render_target_reply(&empty, false)
+            .unwrap()
+            .contains("\"items\": []"));
     }
 
     /// #678: an item's text is printed as text, after the JSON, without control characters.
@@ -461,7 +557,9 @@ mod tests {
             ]})),
             ..Default::default()
         };
-        let text = render_target_reply(&resp).unwrap();
+        let text = render_target_reply(&resp, false).unwrap();
+        let raw = render_target_reply(&resp, true).unwrap();
+        assert!(raw.contains("\"text\": \"OPS-1"), "{raw}");
         assert!(
             text.ends_with("}\n\nOPS-1  [Task] s\nstatus: Open[2J\tx"),
             "{text}"
@@ -579,6 +677,7 @@ mod tests {
                     .clone(),
                 target: String::new(),
                 local: None,
+                json: false,
             })
         );
         // a required argument is required on the command line too, and an int is an int
@@ -725,6 +824,52 @@ mod tests {
         let call = matched(&m, &l).unwrap();
         assert_eq!(call.target, "ops");
         assert_eq!(call.words, ["page", "show"]);
+        assert!(!call.json);
+        // #670: --json is the CLI's, not sent to the sidecar
+        let m = graft(Command::new("sgw-agent"), &l, false)
+            .try_get_matches_from([
+                "sgw-agent",
+                "notes",
+                "page",
+                "show",
+                "--target",
+                "ops",
+                "--json",
+            ])
+            .unwrap();
+        let call = matched(&m, &l).unwrap();
+        assert!(call.json && call.args.is_empty(), "{call:?}");
+        // a sidecar's own --json stays its own
+        let mut own = l.clone();
+        own.relays[1].commands[0].spec.args.push(ArgSpec {
+            name: "json".into(),
+            help: String::new(),
+            kind: ArgKind::Bool,
+            required: false,
+        });
+        own.relays[1].commands[0].spec.target = true;
+        let words: Vec<String> = own.relays[1].commands[0]
+            .spec
+            .name
+            .split(' ')
+            .map(String::from)
+            .collect();
+        let mut argv = vec!["sgw-agent".to_string(), "notes".to_string()];
+        argv.extend(words);
+        argv.extend(["--target".into(), "ops".into(), "--json".into()]);
+        let required: Vec<String> = own.relays[1].commands[0]
+            .spec
+            .args
+            .iter()
+            .filter(|a| a.required)
+            .flat_map(|a| [format!("--{}", a.name), "1".into()])
+            .collect();
+        argv.extend(required);
+        let m = graft(Command::new("sgw-agent"), &own, false)
+            .try_get_matches_from(&argv)
+            .unwrap();
+        let call = matched(&m, &own).unwrap();
+        assert!(!call.json && call.args["json"] == true, "{call:?}");
         // without it, clap says so before the gateway is asked
         assert!(graft(Command::new("sgw-agent"), &l, false)
             .try_get_matches_from(&argv[..4])

@@ -27,7 +27,7 @@ use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
 use crate::forge::target::{
-    flag, known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem,
+    flag, known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem, WireTarget,
 };
 
 /// `relay.sidecars.<name>.builtin`
@@ -267,6 +267,14 @@ impl<'a> Redmine_<'a> {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("Redmine did not take it: {}", errors_of(v)),
             ),
+            // a wiki page renamed, or a page sent on to another project's wiki (#675)
+            s @ 300..=399 => fail(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{what} has moved: {} answered {s}, a redirect, which is not followed; it may now be outside the target. Look for it by its new name with wiki list",
+                    self.host()
+                ),
+            ),
             s => fail(
                 StatusCode::BAD_GATEWAY,
                 format!("{} answered {s} for {what}", self.host()),
@@ -481,6 +489,39 @@ fn status_filter(call: &Call<'_>) -> Result<String, WireError> {
     }
 }
 
+/// `--query` of `issue search`, trimmed. Not empty, and without `|`: Redmine splits a filter's
+/// value at `|` into values of their own (#675).
+fn query_arg(call: &Call<'_>) -> Result<String, WireError> {
+    let text = call.arg_str("query").unwrap_or_default().trim().to_string();
+    if text.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "--query is empty"));
+    }
+    if text.contains('|') {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "--query cannot hold |: Redmine reads it as between two texts; search for each part on its own",
+        ));
+    }
+    Ok(text)
+}
+
+/// A listing's order without `--sort` (#675): the newest issue first. An id does not change while
+/// the agent pages, so an issue does not move between pages as it would by its last change.
+const SORT_DEFAULT: &str = "id:desc";
+
+/// The `--offset` of the next page, when Redmine has more: judged from what Redmine answered,
+/// before the gateway drops the issues outside the target, so a page whose issues were all left
+/// out (an excluded subproject's) is not taken for the end. Past what this page answered, not
+/// past `limit`: a Redmine that caps a page lower skips nothing. Without `total_count`, a full
+/// page is taken to have more.
+fn next_offset(offset: i64, limit: i64, got: i64, total: Option<i64>) -> Option<i64> {
+    let more = match total {
+        Some(total) => got > 0 && offset + got < total,
+        None => got >= limit,
+    };
+    more.then_some(offset + got)
+}
+
 /// `--sort updated`: newest change first, then the highest id, so that issues changed in the same
 /// second keep one order from page to page.
 const SORT_UPDATED: &str = "updated_on:desc,id:desc";
@@ -490,6 +531,26 @@ const SORT_UPDATED: &str = "updated_on:desc,id:desc";
 struct Recent {
     filters: Vec<(&'static str, String)>,
     sort: bool,
+}
+
+/// An issue as the agent gets it (#675), without what names other issues and projects, which may
+/// be outside the target: its `parent`, and the journal entries that record a move between
+/// projects, a parent or a relation. Only the issue's own place is checked by the gateway.
+fn scrub(mut issue: Value) -> Value {
+    if let Some(o) = issue.as_object_mut() {
+        o.remove("parent");
+    }
+    if let Some(js) = issue["journals"].as_array_mut() {
+        for j in js {
+            if let Some(ds) = j["details"].as_array_mut() {
+                ds.retain(|d| {
+                    let attr = |n: &str| d["property"] == "attr" && d["name"] == n;
+                    !(attr("project_id") || attr("parent_id") || d["property"] == "relation")
+                });
+            }
+        }
+    }
+    issue
 }
 
 /// A Redmine user id: digits, not zero.
@@ -548,8 +609,8 @@ fn recent(call: &Call<'_>, mine: bool) -> Result<Recent, WireError> {
 
 /// A value read back from an issue, as `--set` writes it, for a field of [`FIELDS`] or a
 /// custom field.
-fn current(issue: &Value, field: &str) -> String {
-    let v = if let Some(cf) = custom_field_id(field) {
+fn current(issue: &Value, field: &str) -> Value {
+    if let Some(cf) = custom_field_id(field) {
         issue["custom_fields"]
             .as_array()
             .and_then(|xs| xs.iter().find(|x| int(&x["id"]) == Some(cf)))
@@ -559,24 +620,108 @@ fn current(issue: &Value, field: &str) -> String {
         issue[obj]["id"].clone()
     } else {
         issue[field].clone()
-    };
+    }
+}
+
+/// A write Redmine took whose read-back failed (#675): said as done, so that it is not repeated
+/// (a second note, a second issue), with what could not be checked.
+fn written_unread(scope: ItemScope, id: u64, what: &str, e: &WireError) -> Outcome {
+    Outcome {
+        message: Some(format!(
+            "issue #{id}: {what} was sent and Redmine took it, but reading the issue back failed ({}); check it with issue show before doing it again",
+            e.message
+        )),
+        items: vec![item(scope, json!({"id": id}))],
+        ..Outcome::default()
+    }
+}
+
+/// The status id the latest journal that set `to` changed it from, as Redmine records it
+/// (`details: [{property: attr, name: status_id, old_value, new_value}]`). `None` when the issue
+/// has no such journal (Redmine read without them, or the change not recorded).
+fn changed_from(issue: &Value, to: u64) -> Option<u64> {
+    issue["journals"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(at, j)| {
+            let old = j["details"].as_array()?.iter().find_map(|d| {
+                let is_status = d["property"] == "attr" && d["name"] == "status_id";
+                let new = text_of(&d["new_value"]).parse::<u64>().ok();
+                if is_status && new == Some(to) {
+                    text_of(&d["old_value"]).parse::<u64>().ok()
+                } else {
+                    None
+                }
+            })?;
+            // the latest by its id: the order of the list may follow the account's preference
+            Some(((int(&j["id"]).unwrap_or(0), at), old))
+        })
+        .max_by_key(|(k, _)| *k)
+        .map(|(_, old)| old)
+}
+
+/// One value as text, as `--set` writes it.
+fn text_of(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
-        Value::String(s) => s,
+        Value::String(s) => s.clone(),
         other => other.to_string(),
     }
 }
 
-/// Whether what was set is what Redmine now has. Numbers compare as numbers (`2` and `2.0`).
-fn same(set: &str, now: &str) -> bool {
+/// `1.5`, or `1:30` as Redmine also takes hours, as hours.
+fn hours(s: &str) -> Option<f64> {
+    match s.split_once(':') {
+        Some((h, m)) => {
+            let (h, m): (f64, f64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+            (0.0..60.0).contains(&m).then_some(h + m / 60.0)
+        }
+        None => s.parse().ok(),
+    }
+}
+
+/// `true` / `1`, `false` / `0`, as Redmine takes a boolean field.
+fn boolean(s: &str) -> Option<bool> {
+    match s.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether what was set is what Redmine now has (#675): numbers as numbers (`2` and `2.0`),
+/// hours in either form (`1:30` and `1.5`), a boolean as Redmine answers it, and a multi-value
+/// custom field's list (`a,b`) as a set.
+fn same(set: &str, now: &Value) -> bool {
+    match now {
+        Value::Bool(b) => return boolean(set) == Some(*b),
+        Value::Array(xs) => {
+            let mut want: Vec<String> = set
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut have: Vec<String> = xs.iter().map(|x| text_of(x).trim().to_string()).collect();
+            want.sort();
+            want.dedup();
+            have.sort();
+            have.dedup();
+            return want == have;
+        }
+        _ => {}
+    }
     // Redmine may keep a text field's line ends as \r\n
-    let (a, b) = (set.replace("\r\n", "\n"), now.replace("\r\n", "\n"));
+    let (a, b) = (
+        set.replace("\r\n", "\n"),
+        text_of(now).replace("\r\n", "\n"),
+    );
     let (a, b) = (a.trim(), b.trim());
     if a == b {
         return true;
     }
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => (x - y).abs() < 1e-9,
+    match (hours(a), hours(b)) {
+        (Some(x), Some(y)) => (x - y).abs() < 1e-6,
         _ => false,
     }
 }
@@ -589,16 +734,7 @@ impl Redmine {
         let (limit, offset) = page(r.call)?;
         let status = status_filter(r.call)?;
         let text = if search {
-            let text = r
-                .call
-                .arg_str("query")
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if text.is_empty() {
-                return Err(fail(StatusCode::BAD_REQUEST, "--query is empty"));
-            }
-            Some(text)
+            Some(query_arg(r.call)?)
         } else {
             None
         };
@@ -628,7 +764,7 @@ impl Redmine {
                 if recent.sort {
                     SORT_UPDATED
                 } else {
-                    "updated_on:desc"
+                    SORT_DEFAULT
                 },
             );
             q.append_pair("limit", &limit.to_string());
@@ -641,14 +777,22 @@ impl Redmine {
                 &format!("the issues of {}", project.identifier),
             )
             .await?;
+        let issues = v["issues"].as_array().cloned().unwrap_or_default();
+        let next = next_offset(
+            offset,
+            limit,
+            issues.len() as i64,
+            v["total_count"].as_i64(),
+        );
         let mut items = Vec::new();
-        for issue in v["issues"].as_array().cloned().unwrap_or_default() {
+        for issue in issues {
             let scope = r.scope_of_issue(&issue).await?;
-            items.push(item(scope, issue));
+            items.push(item(scope, scrub(issue)));
         }
-        // no count: Redmine's total_count would count what the target leaves out
+        // no count, only where to go on: Redmine's total_count counts what the target leaves out
         Ok(Outcome {
             items,
+            message: next.map(|n| format!("more: --offset {n}")),
             ..Outcome::default()
         })
     }
@@ -712,7 +856,7 @@ impl Redmine {
         let issue = r.issue(id, "journals").await?;
         let scope = r.scope_of_issue(&issue).await?;
         Ok(Outcome {
-            items: vec![item(scope, issue)],
+            items: vec![item(scope, scrub(issue))],
             ..Outcome::default()
         })
     }
@@ -795,6 +939,17 @@ impl Redmine {
                 "Redmine named a status without its id",
             )
         })?;
+        let from_id = int(&issue["status"]["id"]);
+        // nothing to change; and the journal would only show an older change into it
+        if from_id == Some(to_id) {
+            return Ok(Outcome {
+                message: Some(format!(
+                    "issue #{id} is already {to_name}; nothing was done"
+                )),
+                items: vec![item(scope, json!({"id": id, "status": to_name}))],
+                ..Outcome::default()
+            });
+        }
         if let Some(ts) = allowed_by_target {
             let (f, t) = (from.trim().to_lowercase(), to_name.trim().to_lowercase());
             let ok = ts
@@ -825,7 +980,10 @@ impl Redmine {
         )
         .await?;
         // Redmine drops a status its workflow does not allow, and still answers 204
-        let after = r.issue(id, "").await?;
+        let after = match r.issue(id, "journals").await {
+            Ok(a) => a,
+            Err(e) => return Ok(written_unread(scope, id, "the status change", &e)),
+        };
         if int(&after["status"]["id"]) != Some(to_id) {
             return Err(fail(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -834,6 +992,18 @@ impl Redmine {
                     after["status"]["name"].as_str().unwrap_or("unchanged")
                 ),
             ));
+        }
+        // the status checked against the target was read before the PUT; someone may have
+        // changed it in between. The journal of this change says what it was changed from.
+        if let (Some(was), Some(from_id)) = (changed_from(&after, to_id), from_id) {
+            if was != from_id {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "issue #{id} is now {to_name}, but its status changed while this ran: it was status {was} just before, not {from}, and the target's transitions were checked for {from}; tell a human"
+                    ),
+                ));
+            }
         }
         Ok(Outcome {
             message: Some(format!("issue #{id}: {from} -> {to_name}")),
@@ -892,11 +1062,30 @@ impl Redmine {
                 "--set: at least one field=value",
             ));
         }
-        let (_, scope) = r.admitted_issue(id, "").await?;
+        // a new tracker can bring another status with it, past the target's transitions
+        if sets.iter().any(|(k, _)| k == "tracker_id")
+            && transitions(&t.settings)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                .is_some()
+        {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the target {} lists transitions, and a new tracker can change an issue's status past them; tracker_id is not set here",
+                    t.name
+                ),
+            ));
+        }
+        let (before, scope) = r.admitted_issue(id, "").await?;
         let mut fields_out = Map::new();
         let mut custom = Vec::new();
         for (k, v) in &sets {
             match custom_field_id(k) {
+                // a field that holds several values takes a list: `a,b`
+                Some(cf) if current(&before, k).is_array() => custom.push(json!({
+                    "id": cf,
+                    "value": v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+                })),
                 Some(cf) => custom.push(json!({"id": cf, "value": v})),
                 None => {
                     fields_out.insert(k.clone(), Value::from(v.clone()));
@@ -915,7 +1104,10 @@ impl Redmine {
         )
         .await?;
         // Redmine drops a field the account may not set, and still answers 204
-        let after = r.issue(id, "").await?;
+        let after = match r.issue(id, "").await {
+            Ok(a) => a,
+            Err(e) => return Ok(written_unread(scope, id, "the update", &e)),
+        };
         let not_taken: Vec<&str> = sets
             .iter()
             .filter(|(k, v)| !same(v, &current(&after, k)))
@@ -926,17 +1118,21 @@ impl Redmine {
             .map(|(k, _)| k.as_str())
             .filter(|k| !not_taken.contains(k))
             .collect();
-        let mut message = format!(
-            "issue #{id}: set {}",
-            if taken.is_empty() {
-                "nothing".into()
-            } else {
-                taken.join(", ")
-            }
-        );
+        let why = "the account may not set it, or the value is not one Redmine has";
+        if taken.is_empty() {
+            // nothing done is a failure the agent must see, not a message after exit 0
+            return Err(fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "issue #{id}: Redmine answered, and took none of {} ({why}); nothing changed",
+                    not_taken.join(", ")
+                ),
+            ));
+        }
+        let mut message = format!("issue #{id}: set {}", taken.join(", "));
         if !not_taken.is_empty() {
             message.push_str(&format!(
-                "; Redmine did not take {} (the account may not set it, or the value is not one Redmine has)",
+                "; Redmine did not take {} ({why})",
                 not_taken.join(", ")
             ));
         }
@@ -986,14 +1182,31 @@ impl Redmine {
                 &format!("project {}", project.identifier),
             )
             .await?;
-        let created = int(&v["issue"]["id"]).ok_or_else(|| {
-            fail(
-                StatusCode::BAD_GATEWAY,
-                "Redmine answered the new issue without its id",
-            )
-        })?;
+        // from here the issue exists: a failure is said as such, so that it is not created twice
+        let Some(created) = int(&v["issue"]["id"]) else {
+            return Ok(Outcome {
+                message: Some(format!(
+                    "Redmine took the new issue in {}, but answered without its id; find it with issue list before creating it again",
+                    project.identifier
+                )),
+                items: vec![item(scope, json!({}))],
+                ..Outcome::default()
+            });
+        };
         // where Redmine put it, not where it was asked to
-        let scope = r.scope_of_issue(&v["issue"]).await?;
+        let scope = match r.scope_of_issue(&v["issue"]).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(Outcome {
+                    message: Some(format!(
+                        "created issue #{created} in {}, but where Redmine put it could not be read ({}); check it with issue show before creating it again",
+                        project.identifier, e.message
+                    )),
+                    items: vec![item(scope, json!({"id": created}))],
+                    ..Outcome::default()
+                })
+            }
+        };
         Ok(Outcome {
             message: Some(format!(
                 "created issue #{created} in {}",
@@ -1023,8 +1236,8 @@ impl Builtin for Redmine {
         format!(
             "## {name}\n\n\
              Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
-             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest change first (read)\n\
-             - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes (read)\n\
+             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first (read)\n\
+             - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes; a Redmine without the any_searchable filter answers the plain listing instead, so check what comes back (read)\n\
              - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\
              - `sgw-agent {name} wiki list --target <t> [--project <id>]` lists the wiki pages (read)\n\
              - `sgw-agent {name} wiki show --target <t> --page <title> [--project <id>] [--version n]` shows a wiki page (read)\n\
@@ -1032,8 +1245,8 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue status --target <t> --id <n> --status <name>` changes the status (status)\n\
              - `sgw-agent {name} issue update --target <t> --id <n> --set <field>=<value>...` sets the fields the target names (update)\n\
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
-             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assigned_to.id` / `author.id` shows it; `--updated-by` is refused (Redmine's API has no filter for it). Each item has `updated_on`; Redmine's listing does not say who made the last change.\n\n\
-             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total: ask for the next `--offset` until a page comes back empty. An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
+             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assigned_to.id` / `author.id` shows it; `--updated-by` is refused (Redmine's API has no filter for it). Each item has `updated_on`; Redmine's listing does not say who made the last change.\n\n\
+             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target). An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
         )
     }
 
@@ -1195,6 +1408,9 @@ impl Builtin for Redmine {
             // a listing's options are checked before Redmine is asked where it is
             page(call)?;
             status_filter(call)?;
+            if call.command == "issue search" {
+                query_arg(call)?;
+            }
             recent(
                 call,
                 call.args.get("mine").and_then(Value::as_bool) == Some(true),
@@ -1248,6 +1464,57 @@ impl Builtin for Redmine {
         })?;
         Ok(format!("{}: the API key signs in as {login}", r.host()))
     }
+
+    /// #675: each target's project, and each `exclude` under it, is a project the API key can
+    /// see: a misspelt `exclude` would exclude nothing, without a word.
+    async fn check_targets(
+        &self,
+        call: &Call<'_>,
+        targets: &[WireTarget],
+    ) -> Result<(), WireError> {
+        let mut r = Redmine_::new(call)?;
+        let bad = |t: &str, why: String| {
+            fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("target {t}: {why}; fix it in config.yml"),
+            )
+        };
+        for t in targets {
+            let root = required_string(&t.settings, "project").map_err(|e| bad(&t.name, e))?;
+            let not_seen = |what: &str, e: WireError| -> WireError {
+                if e.status == StatusCode::NOT_FOUND.as_u16() {
+                    bad(
+                        &t.name,
+                        format!("{what} is not a Redmine project the API key can see"),
+                    )
+                } else {
+                    e
+                }
+            };
+            let top = r
+                .project_by_ref(&root)
+                .await
+                .map_err(|e| not_seen(&format!("project {root}"), e))?;
+            for x in string_list(&t.settings, "exclude").map_err(|e| bad(&t.name, e))? {
+                let p = r
+                    .project_by_ref(&x)
+                    .await
+                    .map_err(|e| not_seen(&format!("exclude {x}"), e))?;
+                let path = r.path(p.id).await?;
+                // under the root, not the root itself: the identifiers on the way down from it
+                let under = path.iter().position(|i| *i == top.identifier);
+                if under.is_none_or(|at| at + 1 >= path.len()) {
+                    return Err(bad(
+                        &t.name,
+                        format!(
+                            "exclude {x} is not a project under {root}, so it excludes nothing"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1256,6 +1523,39 @@ mod tests {
 
     fn s(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    /// #675: the change into a status is the latest by journal id, whatever the list's order.
+    #[test]
+    fn the_change_into_a_status_is_the_latest_by_id() {
+        let d = |old: &str, new: &str| json!({"property": "attr", "name": "status_id", "old_value": old, "new_value": new});
+        let issue = json!({"journals": [
+            {"id": 9, "details": [d("3", "2")]},
+            {"id": 4, "details": [d("1", "2")]},
+            {"id": 7, "details": [{"property": "attr", "name": "subject"}]},
+        ]});
+        assert_eq!(changed_from(&issue, 2), Some(3));
+        assert_eq!(changed_from(&issue, 5), None);
+        assert_eq!(changed_from(&json!({}), 2), None);
+    }
+
+    /// #675: more is judged from Redmine's count and what it answered, at the edges of the count.
+    #[test]
+    fn the_next_offset_is_past_what_redmine_answered() {
+        // with a count: the last item answered is the last there is, or not
+        assert_eq!(next_offset(0, 25, 25, Some(26)), Some(25));
+        assert_eq!(next_offset(0, 25, 25, Some(25)), None);
+        assert_eq!(next_offset(0, 25, 24, Some(24)), None);
+        assert_eq!(next_offset(50, 25, 25, Some(76)), Some(75));
+        assert_eq!(next_offset(50, 25, 25, Some(75)), None);
+        // a page capped lower than asked
+        assert_eq!(next_offset(0, 25, 10, Some(30)), Some(10));
+        // nothing answered: the end, whatever the count says
+        assert_eq!(next_offset(100, 25, 0, Some(300)), None);
+        // without a count: a full page may have more, a short one does not
+        assert_eq!(next_offset(0, 25, 25, None), Some(25));
+        assert_eq!(next_offset(0, 25, 24, None), None);
+        assert_eq!(next_offset(0, 25, 0, None), None);
     }
 
     #[test]

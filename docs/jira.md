@@ -127,8 +127,9 @@ Each is granted per target, on its own; none implies another.
 - With `--next`, give the same options again. A change made while paging can move an issue
   between pages.
 - Cloud's token is passed to the agent sealed (AES-256-GCM, a key made from the sidecar's
-  credential, bound to the target): Jira's token can carry the query, the target's narrowing in it.
-  A token the sidecar did not give for this target is refused. Data Center's is the next `startAt`,
+  credential, bound to the target and the options): Jira's token can carry the query, the target's
+  narrowing in it. It holds the first page's query, which the next page is asked with. A token the
+  sidecar did not give for this target and these options is refused. Data Center's is the next `startAt`,
   0 to 1000000.
 - A query Jira refuses (400) is answered with a fixed text: Jira's can say that an issue outside
   the target exists. Jira's own words are in the gateway's audit (`api_call`, `detail`).

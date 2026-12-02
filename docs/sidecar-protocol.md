@@ -514,8 +514,9 @@ The framework (`relay/src/forge/builtin`) gives each kind:
   returns is untrusted text;
 - `/command`, `/locate` and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
   cheap authenticated call that shows the host and the credential work. It names no command and
-  no target; it carries `targets`, the project's targets on the sidecar with their settings, for
-  the kind to check against the service (#678: Jira's issue types). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
+  no target; it carries the project's targets of that sidecar as `targets: [{name, settings}]`
+  (#675), and a kind may check what they name against the service (`Builtin::check_targets`;
+  Redmine: each `project` and `exclude`; Jira: each `project` and the issue types it names). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
   each built-in and prints a line per sidecar; a failure makes it exit 1. `sgw verify`'s item
   `builtin_sidecars` reads those lines and fails on one that is not `ok`;
 - `Upstream::plain_http` and `Server::plain_http` (test builds only), for a kind's tests against a

@@ -862,6 +862,17 @@ async fn a_cloud_page_token_is_sealed_and_bound_to_the_target() {
             "{bad:.40}"
         );
     }
+    // the same token with other options: the query it holds is not theirs
+    for other in [
+        json!({"limit": 3}),
+        json!({"limit": 2, "since": "3d"}),
+        json!({}),
+    ] {
+        let mut args = other.clone();
+        args["next"] = json!(token);
+        let (code, resp) = call(&r, "/x/jira/issue/list", args, "ops").await;
+        assert_eq!(code, 400, "{other}: {:?}", resp.raw);
+    }
     assert_eq!(seen(&r).len(), before, "Jira was not asked");
 }
 
@@ -1399,7 +1410,7 @@ async fn every_page_of(
         let (code, resp) = call(r, path, args.clone(), "ops").await;
         assert_eq!(code, 200, "{args}: {:?}", resp.error);
         // what the agent sees: the items, then the message with the token, if any
-        let shown = render_target_reply(&resp).unwrap();
+        let shown = render_target_reply(&resp, false).unwrap();
         match &resp.message {
             Some(m) => assert!(shown.ends_with(&format!("\n{m}")), "{shown}"),
             None => assert!(!shown.contains("more:"), "{shown}"),
@@ -1742,7 +1753,7 @@ async fn a_misspelt_issue_type_refuses_and_sgw_check_names_it() {
             assert!(audit.contains("no issue type bgu"), "{audit}");
             let e = r.sidecar.verify("case-jira").await.unwrap_err();
             assert!(
-                e.message.contains("signed in as")
+                e.message.contains("fix it in config.yml")
                     && e.message.contains("target ops-typo: the project has no issue type bgu")
                     && e.message.contains("Task, Bug, Epic"),
                 "{}",
@@ -1819,7 +1830,7 @@ async fn show_pages_to_the_last_comments() {
                 )
                 .await;
                 assert_eq!(code, 200, "{:?}", resp.error);
-                let shown = render_target_reply(&resp).unwrap();
+                let shown = render_target_reply(&resp, false).unwrap();
                 let got = n.min(want);
                 assert!(
                     shown.contains(&format!("comments ({got} of {n}):")),
@@ -1855,7 +1866,9 @@ async fn show_pages_to_the_last_comments() {
             assert!(!seen(&r)[before..]
                 .iter()
                 .any(|s| s.path.contains("/comment")));
-            assert!(!render_target_reply(&resp).unwrap().contains("comments ("));
+            assert!(!render_target_reply(&resp, false)
+                .unwrap()
+                .contains("comments ("));
             for bad in [-1, 101] {
                 let before = seen(&r).len();
                 let (code, _) = call(

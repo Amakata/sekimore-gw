@@ -135,9 +135,8 @@ pub struct CommandRequest {
     /// #595: a built-in's `relay.sidecars.<name>` settings: the host it reaches, the deployment
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<ServiceSettings>,
-    /// #678: `/verify` only: every target of the project on this sidecar, with its settings as
-    /// written, so the sidecar can hold them to the service (an issue type it does not have).
-    /// Empty for a command
+    /// #675: on `/verify` only, a built-in's targets, for it to check what they name against the
+    /// service (a misspelt name that would narrow nothing)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<WireTarget>,
 }
@@ -487,7 +486,7 @@ pub struct CommandSidecar {
     /// #595: every permission name this sidecar's targets allow or deny. Each must be one a
     /// command of the describe declares a target with: a misspelt deny would deny nothing
     target_names: Vec<String>,
-    /// #678: a built-in's targets in the project, sent to `/verify` only
+    /// #675: a built-in's targets in this project, sent with `/verify`
     targets: Vec<WireTarget>,
 }
 

@@ -24,10 +24,32 @@ pub const LINK_OUT: &str = "link-out";
 pub const INCLUDE: &str = "include";
 pub const MERMAID: &str = "mermaid";
 pub const ANY: &str = "*";
+/// #679: `ri:user`, a mention: Confluence mails whoever it names
+pub const MENTION: &str = "mention";
 
-/// Macros that `*` never allows: they run HTML or script, or show other pages — their text,
-/// excerpts, titles or attachments — which the target cannot follow. Each has to be named.
+/// #679: what `*` allows — the instance's own macros that show only what the body holds. Any
+/// other macro, an app's included, has to be named: a list of what to refuse would miss the
+/// next one (`unmigrated-wiki-markup` holds wiki markup, an include or HTML among it).
+pub const SAFE: &[&str] = &[
+    "anchor", "code", "column", "details", "excerpt", "expand", "info", "noformat", "note",
+    "panel", "section", "status", "tip", "toc", "toc-zone", "warning",
+];
+
+/// Macros that run HTML or script, or show other pages — their text, excerpts, titles or
+/// attachments — which the target cannot follow, or reach out of the instance. `*` allows none
+/// of them (nor anything else outside [`SAFE`]); named, each is allowed, as written.
 pub const NAMED_ONLY: &[&str] = &[
+    // wiki markup, which can hold any of the rest
+    "unmigrated-wiki-markup",
+    // fetched by the server
+    "rss",
+    "jira",
+    // other pages' properties, tasks, people and labels
+    "detailssummary",
+    "tasks-report-macro",
+    "contributors",
+    "listlabels",
+    "index",
     // HTML and script
     "html",
     "html-include",
@@ -115,7 +137,45 @@ const ELEMENTS: &[&str] = &[
     "time",
 ];
 const ELEMENT_ATTRS: &[&str] = &[
-    "class", "title", "colspan", "rowspan", "align", "start", "datetime", "href",
+    "class",
+    "title",
+    "colspan",
+    "rowspan",
+    "align",
+    "start",
+    "datetime",
+    "href",
+    // #679: what Confluence's own editor writes, each value checked in `attr_value`
+    "style",
+    "data-table-width",
+    "data-layout",
+    "data-highlight-colour",
+    "local-id",
+    "ac:local-id",
+];
+
+/// #679: the CSS properties a `style` may set: alignment, size, colour, emphasis. Nothing that
+/// loads (`url()`), positions over the page or hides.
+const CSS: &[&str] = &[
+    "text-align",
+    "vertical-align",
+    "width",
+    "min-width",
+    "max-width",
+    "height",
+    "color",
+    "background-color",
+    "font-weight",
+    "font-style",
+    "text-decoration",
+    "margin-left",
+    "padding-left",
+    "list-style-type",
+    "white-space",
+    "border",
+    "border-color",
+    "border-style",
+    "border-width",
 ];
 
 /// `ac:` and `ri:` elements, with their attributes.
@@ -207,7 +267,7 @@ impl Policy {
         let allow = string_list(body, "allow").map_err(|e| format!("body.{e}"))?;
         if let Some(x) = allow.iter().find(|x| *x != ANY && !valid_macro(x)) {
             return Err(format!(
-                "body.allow: {x:?} is not a macro name, *, image, attachment, link-out, include or mermaid"
+                "body.allow: {x:?} is not a macro name, *, image, attachment, link-out, include, mention or mermaid"
             ));
         }
         let mermaid_macro = match body.get("mermaid") {
@@ -215,6 +275,14 @@ impl Policy {
             Some(Value::Object(mm)) => {
                 known_keys(mm, &["macro"]).map_err(|e| format!("body.mermaid: {e}"))?;
                 match mm.get("macro") {
+                    // #679: not one that has to be named: Mermaid would bring it in unnamed
+                    Some(Value::String(s))
+                        if NAMED_ONLY.contains(&s.as_str()) && s != MERMAID =>
+                    {
+                        return Err(format!(
+                            "body.mermaid.macro: {s} is not a Mermaid macro (it shows other pages, runs HTML, or reaches out)"
+                        ))
+                    }
                     Some(Value::String(s)) if valid_macro(s) => Some(s.clone()),
                     _ => {
                         return Err(
@@ -243,7 +311,7 @@ impl Policy {
 
     /// Whether the macro `name` may be in a body.
     fn macro_allowed(&self, name: &str) -> bool {
-        self.named(name) || (self.named(ANY) && !NAMED_ONLY.contains(&name))
+        self.named(name) || (self.named(ANY) && SAFE.contains(&name))
     }
 }
 
@@ -444,6 +512,99 @@ pub fn check(src: &str, policy: &Policy, space: &str) -> Result<Checked, String>
     })
 }
 
+/// #679: the value of an attribute the editor writes: an id, a width, a layout, a colour, a
+/// style of [`CSS`] properties.
+fn attr_value(name: &str, k: &str, v: &str) -> Result<(), String> {
+    let bad = || Err(format!("<{name}>: the value of {k} is not allowed"));
+    let ok = match k {
+        "local-id" | "ac:local-id" => {
+            !v.is_empty()
+                && v.len() <= 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(&b))
+        }
+        "data-table-width" => {
+            !v.is_empty() && v.len() <= 5 && v.bytes().all(|b| b.is_ascii_digit())
+        }
+        "data-layout" => matches!(
+            v,
+            "default" | "wide" | "full-width" | "center" | "align-start" | "align-end"
+        ),
+        "data-highlight-colour" => css_value(v),
+        "style" => return css(name, v),
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        bad()
+    }
+}
+
+/// A `style`: `property: value` pairs, each property one of [`CSS`].
+fn css(name: &str, style: &str) -> Result<(), String> {
+    for decl in style.split(';').map(str::trim).filter(|d| !d.is_empty()) {
+        let Some((p, v)) = decl.split_once(':') else {
+            return Err(format!(
+                "<{name}>: the style {decl:?} is not property: value"
+            ));
+        };
+        let p = p.trim().to_ascii_lowercase();
+        if !CSS.contains(&p.as_str()) {
+            return Err(format!(
+                "<{name}>: the style property {p} is not allowed; only {}",
+                CSS.join(", ")
+            ));
+        }
+        if !css_value(v.trim()) {
+            return Err(format!(
+                "<{name}>: the value of the style property {p} is not allowed"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A CSS value of words (`center`, `10px`, `#ff0000`, `50%`) and `rgb()` / `rgba()` of numbers:
+/// no other function (`url()`, `expression()`), quote, escape or comment.
+fn css_value(v: &str) -> bool {
+    let v = v.to_ascii_lowercase();
+    if v.is_empty() || v.len() > 100 {
+        return false;
+    }
+    let mut rest = v.as_str();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(r) = rest
+            .strip_prefix("rgba(")
+            .or_else(|| rest.strip_prefix("rgb("))
+        {
+            let Some(end) = r.find(')') else {
+                return false;
+            };
+            if !r[..end]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b" .,%".contains(&b))
+            {
+                return false;
+            }
+            rest = &r[end + 1..];
+            continue;
+        }
+        let n = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || b"#.%-".contains(b))
+            .count();
+        if n == 0 {
+            return false;
+        }
+        rest = &rest[n..];
+    }
+}
+
 /// One element, in its place.
 fn element(
     name: &str,
@@ -462,8 +623,13 @@ fn element(
     } else {
         return Err(format!("<{name}> is not allowed in a body"));
     };
-    if let Some((k, _)) = attrs.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
-        return Err(format!("<{name}> may not carry the attribute {k}"));
+    for (k, v) in attrs {
+        // #679: an `ac:` element's own id, as the editor writes it on each
+        let own_id = k == "ac:local-id" && name.starts_with("ac:");
+        if !allowed.contains(&k.as_str()) && !own_id {
+            return Err(format!("<{name}> may not carry the attribute {k}"));
+        }
+        attr_value(name, k, v)?;
     }
     let need = |what: &str, why: &str| -> Result<(), String> {
         if policy.named(what) {
@@ -503,10 +669,13 @@ fn element(
             } else if !policy.macro_allowed(m) {
                 return Err(format!(
                     "the macro {m} is not allowed on this target (body.allow){}",
-                    if NAMED_ONLY.contains(&m) {
-                        "; * does not allow it, it has to be named"
+                    if policy.named(ANY) {
+                        format!(
+                            "; * allows only {}, any other has to be named",
+                            SAFE.join(", ")
+                        )
                     } else {
-                        ""
+                        String::new()
                     }
                 ));
             }
@@ -517,6 +686,7 @@ fn element(
             return Err(format!("<{name}> belongs directly in ac:structured-macro"));
         }
         "ac:image" => need(IMAGE, "an image")?,
+        "ri:user" => need(MENTION, "a mention, which mails the person it names")?,
         "ri:attachment" => {
             need(ATTACHMENT, "an attachment")?;
         }
@@ -595,7 +765,10 @@ mod tests {
                 "<p onclick=\"x\">a</p>",
                 "may not carry the attribute onclick",
             ),
-            ("<p style=\"background:url(x)\">a</p>", "attribute style"),
+            (
+                "<p style=\"background:url(x)\">a</p>",
+                "property background",
+            ),
             ("<iframe src=\"x\"/>", "<iframe> is not allowed"),
             ("<p>a", "<p> is not closed"),
             ("<p>a</div>", "closes nothing"),
@@ -618,6 +791,78 @@ mod tests {
         ] {
             let e = check(src, &p, "HB").unwrap_err();
             assert!(e.contains(says), "{src}: {e}");
+        }
+    }
+
+    /// #679: a check reads one value of an attribute, and Confluence may read the other.
+    #[test]
+    fn an_attribute_written_twice_is_refused() {
+        let p = policy(json!({"allow": ["*", "link-out"]}));
+        for src in [
+            r##"<a href="#x" href="javascript:alert(1)">x</a>"##,
+            r#"<a href="https://example.com/" HREF="javascript:x">x</a>"#,
+            r#"<ac:structured-macro ac:name="info" ac:name="html"/>"#,
+            r#"<ac:structured-macro ac:name="info" ac:name="include"/>"#,
+            r#"<p class="a" class='b'>x</p>"#,
+        ] {
+            match check(src, &p, "HB") {
+                Err(e) => assert!(
+                    e.contains("twice") || e.contains("may not carry"),
+                    "{src}: {e}"
+                ),
+                Ok(c) => panic!("{src} passed as {}", c.body),
+            }
+        }
+    }
+
+    /// #679: a page as Confluence's editor writes it goes back as it came.
+    #[test]
+    fn a_page_from_the_editor_round_trips() {
+        let p = policy(json!({"allow": ["*", "mention"]}));
+        let src = concat!(
+            r#"<p local-id="a1b2" style="text-align: center;">Caf&eacute; &mdash; na&iuml;ve &euro;5</p>"#,
+            r#"<table data-table-width="760" data-layout="default" ac:local-id="5f0c-11"><colgroup><col style="width: 380.0px;"/></colgroup>"#,
+            r#"<tbody><tr><th><p><strong>Name</strong></p></th></tr>"#,
+            r##"<tr><td data-highlight-colour="#e3fcef"><p><span style="color: rgb(255,86,48);">red</span></p></td></tr></tbody></table>"##,
+            r#"<ac:structured-macro ac:name="info" ac:schema-version="1" ac:local-id="9e1" ac:macro-id="m1"><ac:rich-text-body><p>x</p></ac:rich-text-body></ac:structured-macro>"#,
+            r#"<p><ac:link><ri:user ri:account-id="557058:abc"/></ac:link></p>"#,
+        );
+        let c = check(src, &p, "HB").unwrap();
+        assert!(c.body.contains("Café — naïve €5"), "{}", c.body);
+        assert!(c.body.contains(r#"data-table-width="760""#), "{}", c.body);
+        assert_eq!(check(&c.body, &p, "HB").unwrap().body, c.body);
+        // a mention only where named: Confluence mails whoever it names
+        let e = check(src, &policy(json!({"allow": ["*"]})), "HB").unwrap_err();
+        assert!(e.contains("mention"), "{e}");
+        for (bad, says) in [
+            (
+                r#"<p style="color: red; position: fixed">x</p>"#,
+                "position",
+            ),
+            (r#"<p style="width: expression(alert(1))">x</p>"#, "value"),
+            (r#"<p style="color: rgb(1,2,3) url(x)">x</p>"#, "value"),
+            (r#"<p style="color: \72 ed">x</p>"#, "value"),
+            (r#"<p style="color: red /* x */">x</p>"#, "value"),
+            (r#"<p style="color:'red'">x</p>"#, "value"),
+            (r#"<p style="color">x</p>"#, "property: value"),
+            (r#"<p local-id="a b">x</p>"#, "local-id"),
+            (
+                r#"<table data-table-width="1e9"><tbody/></table>"#,
+                "data-table-width",
+            ),
+            (
+                r#"<table data-layout="x&quot;"><tbody/></table>"#,
+                "data-layout",
+            ),
+            (
+                r#"<ac:link ac:local-id="a&lt;b"><ri:page ri:content-title="x"/></ac:link>"#,
+                "ac:local-id",
+            ),
+        ] {
+            match check(bad, &p, "HB") {
+                Err(e) => assert!(e.contains(says) || e.contains("not allowed"), "{bad}: {e}"),
+                Ok(c) => panic!("{bad} passed as {}", c.body),
+            }
         }
     }
 
@@ -648,9 +893,27 @@ mod tests {
             "include",
             "excerpt-include",
             "viewfile",
+            // #679: what a list of refusals missed, and an app's macro
+            "unmigrated-wiki-markup",
+            "detailssummary",
+            "tasks-report-macro",
+            "rss",
+            "jira",
+            "contributors",
+            "listlabels",
+            "index",
+            "some-app-macro",
         ] {
             let e = check(&mac(m, ""), &any, "HB").unwrap_err();
-            assert!(e.contains("* does not allow it"), "{m}: {e}");
+            assert!(e.contains("* allows only"), "{m}: {e}");
+            // named, it is allowed (an include still has to name its page)
+            if !INCLUDES.contains(&m) {
+                assert!(check(&mac(m, ""), &policy(json!({"allow": [m]})), "HB").is_ok());
+            }
+        }
+        for m in SAFE {
+            assert!(!NAMED_ONLY.contains(m), "{m}");
+            assert!(check(&mac(m, ""), &any, "HB").is_ok(), "{m}");
         }
         // named, html passes
         let html = policy(json!({"allow": ["html"]}));
@@ -796,6 +1059,15 @@ mod tests {
             (json!({"alow": []}), "\"alow\" is not a setting"),
             (json!({"mermaid": {"macro": "x", "y": 1}}), "\"y\""),
             (json!(["info"]), "body: a map"),
+            // #679: Mermaid does not bring in a macro that has to be named
+            (
+                json!({"allow": ["mermaid"], "mermaid": {"macro": "html"}}),
+                "not a Mermaid macro",
+            ),
+            (
+                json!({"allow": ["mermaid"], "mermaid": {"macro": "include"}}),
+                "not a Mermaid macro",
+            ),
         ] {
             let e = Policy::parse(json!({ "body": v }).as_object().unwrap()).unwrap_err();
             assert!(e.contains(says), "{says}: {e}");

@@ -31,7 +31,7 @@ use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
 use crate::forge::target::{
-    known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem,
+    known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem, WireTarget,
 };
 use crate::store::crypto::{self, Secret};
 use jql::Narrowing;
@@ -89,8 +89,8 @@ const MAX_LIMIT: i64 = 100;
 const MAX_START: i64 = 1_000_000;
 /// The longest next-page token of Jira Cloud's the sidecar passes on, sealed ([`seal_token`])
 const JIRA_TOKEN_MAX: usize = 4096;
-/// The longest `--next` taken: a sealed token of [`JIRA_TOKEN_MAX`] and its envelope
-const TOKEN_MAX: usize = 8192;
+/// The longest `--next` taken: a sealed token of [`JIRA_TOKEN_MAX`], the query, and the envelope
+const TOKEN_MAX: usize = 32 * 1024;
 /// What a sealed token starts with: its format
 const TOKEN_TAG: &str = "j1.";
 
@@ -652,6 +652,7 @@ fn scope_of(issue: &Value, types: Option<&Types>) -> Option<ItemScope> {
         path: vec![project.to_string()],
         labels: labels_of(issue).iter().map(|l| fold(l)).collect(),
         kind,
+        ..ItemScope::default()
     })
 }
 
@@ -806,6 +807,10 @@ fn limit(call: &Call<'_>) -> Result<i64, WireError> {
 /// agent is not told. The agent gets it sealed (AES-256-GCM) under a key made from the sidecar's
 /// credential, bound to the target: opaque to it, and only a token the sidecar gave for this
 /// target ever reaches Jira. The sidecar keeps nothing between calls.
+///
+/// The token holds the query of the first page too, and is bound to the options it was given
+/// with: the next page asks with that query, not one with a `--since` a minute older, and a token
+/// given with other options is refused.
 fn token_key(api: &Api<'_>) -> Secret {
     let mut h = Sha256::new();
     h.update(b"sekimore jira next-page token v1\0");
@@ -813,23 +818,23 @@ fn token_key(api: &Api<'_>) -> Secret {
     Secret::new(h.finalize().to_vec())
 }
 
-fn token_aad(target: &str, project: &str) -> Vec<u8> {
-    format!("jira next page\0{target}\0{project}").into_bytes()
+fn token_aad(api: &Api<'_>, t: &Target) -> Result<Vec<u8>, WireError> {
+    let target = api.call.target()?.name.as_str();
+    let mut options = api.call.args.clone();
+    options.remove("next");
+    let options = serde_json::to_string(&options).unwrap_or_default();
+    Ok(format!("jira next page\0{target}\0{}\0{options}", t.project).into_bytes())
 }
 
-fn seal_token(api: &Api<'_>, t: &Target, raw: &str) -> Result<String, WireError> {
-    let target = api.call.target()?.name.as_str();
-    let (nonce, ct) = crypto::seal(
-        &token_key(api),
-        &token_aad(target, &t.project),
-        raw.as_bytes(),
-    )
-    .map_err(|e| {
-        err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("seal the next-page token: {e}"),
-        )
-    })?;
+fn seal_token(api: &Api<'_>, t: &Target, raw: &str, jql: &str) -> Result<String, WireError> {
+    let sealed = json!({"t": raw, "q": jql}).to_string();
+    let (nonce, ct) = crypto::seal(&token_key(api), &token_aad(api, t)?, sealed.as_bytes())
+        .map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("seal the next-page token: {e}"),
+            )
+        })?;
     let mut bytes = nonce;
     bytes.extend(ct);
     Ok(format!(
@@ -838,9 +843,9 @@ fn seal_token(api: &Api<'_>, t: &Target, raw: &str) -> Result<String, WireError>
     ))
 }
 
-/// The token Jira gave, from what the agent passed back; refused unless the sidecar sealed it
-/// for this target.
-fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<String, WireError> {
+/// The token Jira gave and the query it goes with, from what the agent passed back; refused
+/// unless the sidecar sealed it for this target and these options.
+fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<(String, String), WireError> {
     let bad = || {
         err(
             StatusCode::BAD_REQUEST,
@@ -858,10 +863,12 @@ fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<String, WireErro
         return Err(bad());
     }
     let (nonce, ct) = bytes.split_at(crypto::NONCE_LEN);
-    let target = api.call.target()?.name.as_str();
-    let raw = crypto::open(&token_key(api), &token_aad(target, &t.project), nonce, ct)
-        .map_err(|_| bad())?;
-    String::from_utf8(raw.as_bytes().to_vec()).map_err(|_| bad())
+    let raw = crypto::open(&token_key(api), &token_aad(api, t)?, nonce, ct).map_err(|_| bad())?;
+    let v: Value = serde_json::from_slice(raw.as_bytes()).map_err(|_| bad())?;
+    match (v["t"].as_str(), v["q"].as_str()) {
+        (Some(tok), Some(q)) => Ok((tok.to_string(), q.to_string())),
+        _ => Err(bad()),
+    }
 }
 
 impl Jira {
@@ -939,7 +946,7 @@ impl Jira {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
         };
-        if let Some(w) = &people.updated_by {
+        if let Some(w) = people.updated_by.as_ref().filter(|_| cloud_next.is_none()) {
             // `updatedBy()` takes a user, not `currentUser()`: `me` is the sidecar's account
             let id = match w {
                 Who::Id(id) => id.clone(),
@@ -963,11 +970,15 @@ impl Jira {
                 None => format!("issue in updatedBy({})", jql::quote(&id)),
             });
         }
-        let jql = wrap(&constraint, &extra)?;
+        // a next page of Cloud's asks with the first page's query, which its token holds
+        let jql = match &cloud_next {
+            Some((_, q)) => q.clone(),
+            None => wrap(&constraint, &extra)?,
+        };
         let fields: Vec<&str> = BASE_FIELDS.to_vec();
         let (path, body) = if api.cloud {
             let mut body = json!({"jql": jql, "maxResults": max, "fields": fields});
-            if let Some(n) = &cloud_next {
+            if let Some((n, _)) = &cloud_next {
                 body["nextPageToken"] = Value::from(n.as_str());
             }
             ("/search/jql", body)
@@ -1009,7 +1020,7 @@ impl Jira {
                     "Jira gave a next-page token the sidecar does not pass on, so the results are not complete; narrow the search, and report it to a human",
                 ));
             } else {
-                Some(seal_token(&api, &t, token)?)
+                Some(seal_token(&api, &t, token, &jql)?)
             }
         } else {
             let got = v["issues"].as_array().map_or(0, Vec::len) as i64;
@@ -1345,6 +1356,7 @@ impl Jira {
                 path: vec![t.project.clone()],
                 labels: call.arg_list("label").iter().map(|l| fold(l)).collect(),
                 kind: fold(&kind),
+                ..ItemScope::default()
             },
             kind,
         ))
@@ -1715,15 +1727,24 @@ impl Builtin for Jira {
         .filter(|c| !c.is_control())
         .take(200)
         .collect::<String>();
-        let signed_in = format!(
+        Ok(format!(
             "{} ({}): signed in as {who}",
             call.service.site(),
             call.service.deployment.as_deref().unwrap_or_default()
-        );
-        // #678: each target's project, and every issue type it names, as Jira has them: a name
-        // the project does not have would otherwise refuse every call that needs it
+        ))
+    }
+
+    /// #678: each target's project, and every issue type it names, as Jira has them: a name the
+    /// project does not have would refuse every call that needs it. Every target is said, not
+    /// only the first.
+    async fn check_targets(
+        &self,
+        call: &Call<'_>,
+        targets: &[WireTarget],
+    ) -> Result<(), WireError> {
+        let api = Api::new(call)?;
         let mut wrong: Vec<String> = Vec::new();
-        for wt in call.targets {
+        for wt in targets {
             let t = match Target::read(&wt.settings) {
                 Ok(t) => t,
                 Err(e) => {
@@ -1753,19 +1774,19 @@ impl Builtin for Jira {
                 wrong.push(format!("target {}: {e}", wt.name));
             }
         }
-        if !wrong.is_empty() {
-            let said: String = wrong
-                .join("; ")
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(2000)
-                .collect();
-            return Err(err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("{signed_in}, but {said}"),
-            ));
+        if wrong.is_empty() {
+            return Ok(());
         }
-        Ok(signed_in)
+        let said: String = wrong
+            .join("; ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(2000)
+            .collect();
+        Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("{said}; fix it in config.yml"),
+        ))
     }
 }
 
@@ -1891,6 +1912,7 @@ mod tests {
             path: vec!["OPS".into()],
             labels: labels.iter().map(|l| l.to_string()).collect(),
             kind: kind.into(),
+            ..ItemScope::default()
         };
         for p in [COMMENT, TRANSITION, UPDATE, CREATE] {
             let r = t.rule(p);
@@ -1960,6 +1982,7 @@ mod tests {
             path: vec!["OPS".into()],
             labels: vec!["a".into()],
             kind: "task".into(),
+            ..ItemScope::default()
         };
         assert!(Jira::located_after(&sc, &["summary=x".into()]).is_none());
         assert!(Jira::located_after(&sc, &["bogus".into()]).is_none());

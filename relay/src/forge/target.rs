@@ -53,6 +53,17 @@ pub struct ItemScope {
     /// The item's kind, where the service has one (a Jira issue type)
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// #669: what is between the root and the item was not read: `path` ends with the root and
+    /// the item alone. A rule that looks below the root refuses it
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub path_unread: bool,
+    /// #669: its labels were not read, and `labels` is empty. A rule on labels refuses it
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub labels_unread: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One item of a reply to a command with a target: where it is, and what the agent gets.
@@ -86,9 +97,23 @@ pub struct ScopeRule {
     pub kinds_exclude: Vec<String>,
     /// When not empty, an item is in only with one of these kinds
     pub kinds_only: Vec<String>,
+    /// #679: `root` is the path's first element only, and `exclude` / `only_under` name what is
+    /// below it: a Confluence space key, which can be all digits like the page ids under it
+    pub root_first: bool,
 }
 
 impl ScopeRule {
+    /// #669: whether where an item is below the root counts: a tree it has to be under or may
+    /// not be in, or a target without what is under the root
+    pub fn needs_path(&self) -> bool {
+        !self.subtree || !self.exclude.is_empty() || !self.only_under.is_empty()
+    }
+
+    /// #669: whether an item's labels count
+    pub fn needs_labels(&self) -> bool {
+        !self.labels_exclude.is_empty() || !self.labels_only.is_empty()
+    }
+
     /// Whether the item is in the target; when it is not, why, for the audit and the agent.
     pub fn admits(&self, s: &ItemScope) -> Result<(), String> {
         let at: Vec<usize> = s
@@ -99,10 +124,23 @@ impl ScopeRule {
             .map(|(i, _)| i)
             .collect();
         let i = match at.as_slice() {
+            // a page id further down that reads like the key is a page, not the space
+            [0, ..] if self.root_first => 0,
+            _ if self.root_first => return Err(format!("it is not in {}", self.root)),
             [i] => *i,
             [] => return Err(format!("it is not in {}", self.root)),
             _ => return Err(format!("its path names {} more than once", self.root)),
         };
+        // #669: what was not read is not taken as empty where the rule looks at it
+        if s.path_unread && self.needs_path() {
+            return Err(format!(
+                "where it is under {} was not read, and the target is narrowed by it",
+                self.root
+            ));
+        }
+        if s.labels_unread && self.needs_labels() {
+            return Err("its labels were not read, and the target is narrowed by them".into());
+        }
         let own = &s.path[i..];
         if !self.subtree && own.len() > 1 {
             return Err(format!(
@@ -111,7 +149,9 @@ impl ScopeRule {
                 self.root
             ));
         }
-        if let Some(x) = own.iter().find(|p| self.exclude.contains(p)) {
+        // what is below the root, where the root is a key of its own kind (#679)
+        let below = if self.root_first { &own[1..] } else { own };
+        if let Some(x) = below.iter().find(|p| self.exclude.contains(p)) {
             return Err(format!("{x} is excluded from the target"));
         }
         if let Some(l) = s.labels.iter().find(|l| self.labels_exclude.contains(l)) {
@@ -120,7 +160,7 @@ impl ScopeRule {
         if self.kinds_exclude.contains(&s.kind) {
             return Err(format!("its kind {} is excluded from the target", s.kind));
         }
-        if !self.only_under.is_empty() && !own.iter().any(|p| self.only_under.contains(p)) {
+        if !self.only_under.is_empty() && !below.iter().any(|p| self.only_under.contains(p)) {
             return Err(format!(
                 "it is not under {} in the target",
                 self.only_under.join(" or ")
@@ -263,6 +303,114 @@ mod tests {
         assert!(r
             .admits(&item(&["HB", "777"], &["public"], "Task"))
             .is_err());
+    }
+
+    /// #679: a space key that reads like a page id is the space only at the top of a path.
+    #[test]
+    fn a_root_first_rule_takes_its_root_at_the_top_only() {
+        let r = ScopeRule {
+            root: "65538".into(),
+            subtree: true,
+            root_first: true,
+            ..ScopeRule::default()
+        };
+        assert!(r.admits(&at(&["65538", "1", "2"])).is_ok());
+        // another space's page under a page with that id
+        let e = r.admits(&at(&["XX", "65538", "9"])).unwrap_err();
+        assert!(e.contains("not in 65538"), "{e}");
+        // a page with that id in the space itself
+        assert!(r.admits(&at(&["65538", "65538", "9"])).is_ok());
+        // a tree named like the key narrows to that page, not the whole space
+        let tree = ScopeRule {
+            only_under: vec!["65538".into()],
+            ..r.clone()
+        };
+        assert!(tree.admits(&at(&["65538", "1"])).is_err());
+        assert!(tree.admits(&at(&["65538", "65538", "1"])).is_ok());
+        let ex = ScopeRule {
+            exclude: vec!["65538".into()],
+            ..r.clone()
+        };
+        assert!(ex.admits(&at(&["65538", "1"])).is_ok());
+        assert!(ex.admits(&at(&["65538", "65538", "1"])).is_err());
+        // without it, the root may be anywhere (a Redmine project under others)
+        let anywhere = ScopeRule {
+            root_first: false,
+            ..r
+        };
+        assert!(anywhere.admits(&at(&["XX", "65538", "9"])).is_ok());
+    }
+
+    #[test]
+    fn what_was_not_read_counts_only_where_the_rule_looks_at_it() {
+        let partial = ItemScope {
+            path_unread: true,
+            labels_unread: true,
+            ..at(&["HB", "9"])
+        };
+        let plain = ScopeRule {
+            root: "HB".into(),
+            subtree: true,
+            ..ScopeRule::default()
+        };
+        assert!(plain.admits(&partial).is_ok());
+        assert!(!plain.needs_path() && !plain.needs_labels());
+        for r in [
+            ScopeRule {
+                exclude: vec!["7".into()],
+                ..plain.clone()
+            },
+            ScopeRule {
+                only_under: vec!["7".into()],
+                ..plain.clone()
+            },
+            ScopeRule {
+                subtree: false,
+                ..plain.clone()
+            },
+        ] {
+            let e = r.admits(&partial).unwrap_err();
+            assert!(e.contains("was not read"), "{r:?}: {e}");
+            // its labels read, its path still not
+            let labelled = ItemScope {
+                labels_unread: false,
+                ..partial.clone()
+            };
+            assert!(r.admits(&labelled).is_err(), "{r:?}");
+        }
+        for r in [
+            ScopeRule {
+                labels_exclude: vec!["secret".into()],
+                ..plain.clone()
+            },
+            ScopeRule {
+                labels_only: vec!["public".into()],
+                ..plain.clone()
+            },
+        ] {
+            let e = r.admits(&partial).unwrap_err();
+            assert!(e.contains("labels were not read"), "{e}");
+            // its path read, its labels still not
+            let placed = ItemScope {
+                path_unread: false,
+                ..partial.clone()
+            };
+            assert!(r.admits(&placed).is_err(), "{r:?}");
+            let labelled = ItemScope {
+                labels_unread: false,
+                labels: vec!["public".into()],
+                ..partial.clone()
+            };
+            assert!(r.admits(&labelled).is_ok(), "{r:?}");
+        }
+        // on the wire, a scope read whole says nothing more
+        assert_eq!(
+            serde_json::to_value(at(&["HB"])).unwrap(),
+            serde_json::json!({"path": ["HB"]})
+        );
+        let back: ItemScope =
+            serde_json::from_value(serde_json::to_value(&partial).unwrap()).unwrap();
+        assert_eq!(back, partial);
     }
 
     #[test]

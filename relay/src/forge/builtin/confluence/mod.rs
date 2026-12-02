@@ -33,10 +33,15 @@
 
 pub mod api;
 pub mod body;
+mod cursor;
+mod entities;
 pub mod storage;
+/// #670: `page children`, `page tree`
+pub mod tree;
 
 use serde_json::{json, Map, Value};
 
+use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
@@ -191,6 +196,7 @@ impl Settings {
         ScopeRule {
             root: self.space.clone(),
             subtree: true,
+            root_first: true,
             exclude: self.read.exclude_trees.clone(),
             only_under: self.read.trees.clone(),
             labels_exclude: self.read.exclude_labels.clone(),
@@ -213,6 +219,7 @@ impl Settings {
         ScopeRule {
             root: self.space.clone(),
             subtree: true,
+            root_first: true,
             exclude: both(&self.read.exclude_trees, &self.write.exclude_trees),
             only_under: or(&self.write.trees, &self.read.trees),
             labels_exclude: both(&self.read.exclude_labels, &self.write.exclude_labels),
@@ -308,14 +315,101 @@ fn item(page: &Page, data: Value) -> ScopedItem {
     }
 }
 
-/// A page in a listing: no text of its own.
+/// Its parent and labels, where they were read: what was not is left out, not shown as none.
+fn place(p: &Page, mut v: Value) -> Value {
+    if p.ancestors.is_some() {
+        v["parent"] = json!(p.parent());
+    }
+    if let Some(l) = &p.labels {
+        v["labels"] = json!(l);
+    }
+    v
+}
+
+/// A page in a listing: no text of its own. #673: when it last changed and by whom, and who
+/// created it, each person with the id `--author` takes back.
 fn summary(p: &Page) -> Value {
-    json!({
-        "id": p.id,
-        "title": p.title,
-        "parent": p.parent(),
-        "labels": p.labels.clone().unwrap_or_default(),
-    })
+    let mut v = place(p, json!({"id": p.id, "title": p.title}));
+    let who = |x: &api::Person| json!({"id": x.id, "name": x.name});
+    if let Some(u) = &p.updated {
+        v["updated"] = json!(u);
+    }
+    if let Some(x) = &p.updated_by {
+        v["updated_by"] = who(x);
+    }
+    if let Some(x) = &p.author {
+        v["author"] = who(x);
+    }
+    v
+}
+
+/// #673: `--since`, `--sort`, `--author`, `--updated-by` of a listing, read and checked.
+struct Recent {
+    /// `--since`, as whole minutes back from now
+    minutes: Option<i64>,
+    sort: bool,
+    author: Option<Who>,
+    /// `--updated-by`: has a change by them, as Jira's `updatedBy()`: CQL's `contributor`, who
+    /// created or edited it at any time (CQL cannot bound it by `--since`, nor ask for the last
+    /// change only)
+    updated_by: Option<Who>,
+}
+
+impl Recent {
+    fn read(call: &Call<'_>) -> Result<Self, WireError> {
+        let minutes = match call.arg_str("since") {
+            Some(w) => {
+                let now = since::now();
+                Some(since::minutes_back(since::parse(w, now).map_err(bad)?, now))
+            }
+            None => None,
+        };
+        let sort = match call.arg_str("sort") {
+            None => false,
+            Some("updated") => true,
+            Some(o) => return Err(bad(format!("--sort {o:?}: the order taken is updated"))),
+        };
+        let person = |flag: &str| {
+            call.arg_str(flag)
+                .map(|w| since::who(flag, w, false).map_err(bad))
+                .transpose()
+        };
+        let author = person("author")?;
+        let updated_by = person("updated-by")?;
+        Ok(Recent {
+            minutes,
+            updated_by,
+            sort,
+            author,
+        })
+    }
+}
+
+/// A person in CQL: the account the sidecar signs in as, or an id as data.
+fn who_cql(w: &Who) -> String {
+    match w {
+        Who::Me => "currentUser()".into(),
+        Who::Id(id) => quote(id),
+        // `none` is refused for --author when it is read
+        Who::Nobody => quote(""),
+    }
+}
+
+/// #669: how many results of a page of them are left out, for the agent, when none is kept: a
+/// count and the cursor, nothing of the pages themselves. `more`: there is a next page, whether
+/// or not its cursor could be passed on.
+fn all_left_out(n: usize, next: Option<&str>, more: bool) -> String {
+    let what = if n == 1 {
+        "1 result on this page was".to_string()
+    } else {
+        format!("{n} results on this page were")
+    };
+    let left = format!("{what} outside the target or could not be placed");
+    match next {
+        Some(c) => format!("{left}; continue with --cursor {c}"),
+        None if more => left,
+        None => format!("{left}, and there are no more"),
+    }
 }
 
 impl Confluence {
@@ -352,7 +446,29 @@ impl Confluence {
                 )));
             }
             cql.push_str(&format!(" and text ~ {}", quote(t)));
-        } else {
+        }
+        let recent = Recent::read(call)?;
+        if let Some(a) = &recent.author {
+            cql.push_str(&format!(" and creator = {}", who_cql(a)));
+        }
+        if let Some(u) = &recent.updated_by {
+            cql.push_str(&format!(" and contributor = {}", who_cql(u)));
+        }
+        // #679: a cursor is the agent's for this target and this query only — the query as the
+        // agent asked it: `--since 3d` is the same listing a minute later
+        let key = format!(
+            "{}\n{cql}\n{}\n{}",
+            call.target()?.name,
+            call.arg_str("since").unwrap_or_default(),
+            recent.sort
+        );
+        if let Some(m) = recent.minutes {
+            // relative to Confluence's clock: a date in CQL is the account's time zone's
+            cql.push_str(&format!(" and lastmodified >= now(\"-{m}m\")"));
+        }
+        if recent.sort {
+            cql.push_str(" order by lastmodified desc");
+        } else if text.is_none() {
             cql.push_str(" order by title");
         }
         let limit = match call.args.get("limit").and_then(Value::as_i64) {
@@ -360,24 +476,123 @@ impl Confluence {
             Some(n) if (1..=LIMIT_MAX).contains(&n) => n,
             Some(_) => return Err(bad(format!("--limit: 1 to {LIMIT_MAX}"))),
         };
-        let cursor = call.arg_str("cursor").filter(|c| !c.is_empty());
-        if cursor.is_some_and(|c| c.len() > 2048 || c.chars().any(char::is_control)) {
-            return Err(bad("--cursor: the value a previous list printed"));
-        }
+        let cursor = match call.arg_str("cursor").filter(|c| !c.is_empty()) {
+            None => None,
+            Some(c) => {
+                let (c, asked) = cursor::take(&key, c).map_err(bad)?;
+                // the query the cursor was given for, its `--since` from the first page (#673)
+                if let Some(q) = asked {
+                    cql = q;
+                }
+                Some(c)
+            }
+        };
         let api = Api::new(call)?;
-        let found = api.search(&cql, limit as u64, cursor).await?;
+        let found = api.search(&cql, limit as u64, cursor.as_deref()).await?;
+        let rule = s.read_rule();
+        let mut items = Vec::new();
+        let mut kept = 0;
+        for p in found.pages {
+            // #669: a result without what the rule looks at (a search need not expand it as
+            // reading the page does) is read by id; one still not whole stays as it is, and the
+            // gateway leaves it out. A failed read is not the whole listing's error: that page
+            // only is left out, and the call is in the audit
+            let p = if p.read_for(&rule) {
+                p
+            } else {
+                match api.page(&p.id, false).await {
+                    // #673: Cloud's page by id (v2) has no `version.when` / `by` or `history`:
+                    // the search's are kept
+                    Ok(Some(q)) if q.id == p.id => Page {
+                        updated: q.updated.or(p.updated),
+                        updated_by: q.updated_by.or(p.updated_by),
+                        author: q.author.or(p.author),
+                        ..q
+                    },
+                    _ => p,
+                }
+            };
+            // what the gateway decides, counted here only for the message
+            if p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()) {
+                kept += 1;
+            }
+            items.push(item(&p, summary(&p)));
+        }
+        // the message goes where the gateway does not check: the service's cursor only as a
+        // number, any other behind an id of the sidecar's (#679)
+        let more = found.next.is_some();
+        let next = found.next.and_then(|c| cursor::give(&key, c, &cql));
+        let returned = items.len() + found.skipped;
+        let message = if kept == 0 && returned > 0 {
+            Some(all_left_out(returned, next.as_deref(), more))
+        } else {
+            match next {
+                Some(c) => Some(format!("There is more: add --cursor {c}")),
+                None if more => Some("There is more, and its cursor could not be kept: narrow the list (--under, --label)".into()),
+                None => None,
+            }
+        };
         Ok(Outcome {
-            // the cursor is the service's, and goes into a message the gateway does not check:
-            // only a short one of URL-safe characters
-            message: found
-                .next
-                .filter(|c| {
-                    c.len() <= 512
-                        && c.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b))
-                })
-                .map(|c| format!("There is more: add --cursor {c}")),
-            items: found.pages.iter().map(|p| item(p, summary(p))).collect(),
+            message,
+            items,
+            data: None,
+        })
+    }
+
+    /// #670: `page children` (`children`) and `page tree`.
+    async fn tree(&self, call: &Call<'_>, children: bool) -> Result<Outcome, WireError> {
+        let s = Self::settings(call)?;
+        let under = match call.arg_str("under").map(str::trim) {
+            None if children => return Err(bad("--under is required")),
+            None => None,
+            Some(u) if valid_id(u) => Some(u.to_string()),
+            Some(u) => return Err(bad(format!("--under {u:?} is not a page id"))),
+        };
+        let depth = if children {
+            1
+        } else {
+            match call.args.get("depth").and_then(Value::as_i64) {
+                None => tree::DEPTH,
+                Some(n) if (1..=tree::DEPTH_MAX).contains(&n) => n,
+                Some(_) => return Err(bad(format!("--depth: 1 to {}", tree::DEPTH_MAX))),
+            }
+        };
+        let start = match under {
+            Some(u) if children => tree::Start::Below(u),
+            Some(u) => tree::Start::Pages(vec![u]),
+            None if !s.read.trees.is_empty() => tree::Start::Pages(s.read.trees.clone()),
+            None => tree::Start::Top,
+        };
+        let api = Api::new(call)?;
+        let t = tree::read(
+            &api,
+            &s.read_rule(),
+            &s.space,
+            s.cql(),
+            start,
+            depth as usize,
+        )
+        .await?;
+        let items = t
+            .nodes
+            .iter()
+            .map(|n| {
+                let data = if children {
+                    json!({
+                        "id": n.page.id,
+                        "title": n.page.title,
+                        "children": n.children,
+                        "has_children": n.children.map(|c| c > 0),
+                    })
+                } else {
+                    tree::data(n)
+                };
+                item(&n.page, data)
+            })
+            .collect();
+        Ok(Outcome {
+            message: tree::cut_message(&t),
+            items,
             data: None,
         })
     }
@@ -389,14 +604,15 @@ impl Confluence {
             return Err(fail(StatusCode::NOT_FOUND, format!("page {id}: not found")));
         };
         let raw = p.body.as_deref().unwrap_or_default();
-        let mut data = json!({
-            "id": p.id,
-            "title": p.title,
-            "space": p.space,
-            "parent": p.parent(),
-            "labels": p.labels.clone().unwrap_or_default(),
-            "version": p.version,
-        });
+        let mut data = place(
+            &p,
+            json!({
+                "id": p.id,
+                "title": p.title,
+                "space": p.space,
+                "version": p.version,
+            }),
+        );
         // the storage form, for an update; an include in it is a title, not the other page
         if call.args.get("storage").and_then(Value::as_bool) == Some(true) {
             data["storage"] = json!(raw);
@@ -506,6 +722,20 @@ impl Confluence {
         };
         let api = Api::new(call)?;
         let rule = s.write_rule();
+        // #679: a new page has no labels, and a target narrowed by label would not hold it: it
+        // could not be read or written again
+        if !rule.labels_only.is_empty() || !s.read_rule().labels_only.is_empty() {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the target {} is narrowed by label, and a new page has none, so it would fall outside the target; nothing was done",
+                    call.target()?.name
+                ),
+            ));
+        }
+        // #679: the body first, its includes several calls away; where the page goes last, just
+        // before it is written
+        let body = self.checked_body(call, &api, &s).await?;
         // where the page goes: under its parent, held as the parent is, or the space's top
         let at = match &parent {
             Some(p) => self.writable(call, &api, p, &rule, false).await?,
@@ -532,21 +762,28 @@ impl Confluence {
                 top
             }
         };
-        let body = self.checked_body(call, &api, &s).await?;
         let id = api
             .create(&s.space, parent.as_deref(), &title, &body)
             .await?;
-        let mut ancestors = at.ancestors.clone().unwrap_or_default();
-        if parent.is_some() {
-            ancestors.push(at.id.clone());
-        }
-        let made = Page {
-            id: id.clone(),
-            title,
-            space: Some(s.space.clone()),
-            ancestors: Some(ancestors),
-            labels: Some(Vec::new()),
-            ..Page::default()
+        // #679: where Confluence put it, read back (Cloud may put a page without a parent
+        // under the space's home page); where it was meant to go when it cannot be read
+        let made = match api.page(&id, false).await {
+            Ok(Some(p)) if p.id == id => p,
+            _ => Page {
+                id: id.clone(),
+                title,
+                space: Some(s.space.clone()),
+                // under its parent, as far as the parent's place was read (#669)
+                ancestors: match &parent {
+                    Some(_) => at.ancestors.clone().map(|mut a| {
+                        a.push(at.id.clone());
+                        a
+                    }),
+                    None => Some(Vec::new()),
+                },
+                labels: Some(Vec::new()),
+                ..Page::default()
+            },
         };
         Ok(Outcome {
             message: Some(format!("created page {id}")),
@@ -560,6 +797,8 @@ impl Confluence {
         let id = page_arg(call)?;
         let title = title_arg(call)?;
         let api = Api::new(call)?;
+        // #679: the body first; the page's place and version last, just before the write
+        let body = self.checked_body(call, &api, &s).await?;
         let p = self
             .writable(call, &api, &id, &s.update_rule(), s.own_pages_only)
             .await?;
@@ -579,7 +818,6 @@ impl Confluence {
                 ));
             }
         }
-        let body = self.checked_body(call, &api, &s).await?;
         let title = title.unwrap_or_else(|| p.title.clone());
         api.update(&id, &title, now + 1, &body).await?;
         Ok(Outcome {
@@ -609,12 +847,15 @@ impl Builtin for Confluence {
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
              - `sgw-agent {name} page show --target <t> --page <id>` shows a page as text (target, read)\n\
-             - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
-             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [--limit <n>] [--cursor <c>]` searches the target's pages (target, read)\n\
+             - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
+             - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
+             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`); a deeper branch is folded as `… (N children)` (target, read)\n\
+             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
-             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page.\n\n\
+             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
+             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). Each item shows `updated`, `updated_by` and `author`.\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
@@ -644,6 +885,17 @@ impl Builtin for Confluence {
                     false,
                 ),
             ]
+            .into_iter()
+            // #673
+            .chain(since::args())
+            .chain([
+                since::who_arg("author", "Created by: me, or the author.id a listing shows"),
+                since::who_arg(
+                    "updated-by",
+                    "Has a change by them, at any time (CQL contributor): me, or an id a listing shows",
+                ),
+            ])
+            .collect::<Vec<_>>()
         };
         let target =
             |name: &str, about: &str, permission: &str, args: Vec<ArgSpec>, locate| CommandSpec {
@@ -669,6 +921,38 @@ impl Builtin for Confluence {
                     ),
                 ],
                 true,
+            ),
+            target(
+                "page children",
+                "List a page's direct children",
+                READ,
+                vec![arg(
+                    "under",
+                    "The page whose children to list",
+                    ArgKind::String,
+                    true,
+                )],
+                false,
+            ),
+            target(
+                "page tree",
+                "Show the target's pages as a tree",
+                READ,
+                vec![
+                    arg(
+                        "under",
+                        "From this page; without, the space's top (or the target's trees)",
+                        ArgKind::String,
+                        false,
+                    ),
+                    arg(
+                        "depth",
+                        &format!("Levels shown, 1 to {} ({})", tree::DEPTH_MAX, tree::DEPTH),
+                        ArgKind::Int,
+                        false,
+                    ),
+                ],
+                false,
             ),
             target(
                 "page list",
@@ -816,6 +1100,8 @@ impl Builtin for Confluence {
                 let text = call.arg_str("text").unwrap_or_default().to_string();
                 self.find(call, Some(&text)).await
             }
+            "page children" => self.tree(call, true).await,
+            "page tree" => self.tree(call, false).await,
             "page comment" => self.comment(call).await,
             "page create" => self.create(call).await,
             "page update" => self.update(call).await,
@@ -847,7 +1133,7 @@ mod tests {
         ItemScope {
             path: path.iter().map(|s| s.to_string()).collect(),
             labels: labels.iter().map(|s| s.to_string()).collect(),
-            kind: String::new(),
+            ..ItemScope::default()
         }
     }
 
@@ -951,6 +1237,20 @@ mod tests {
             "space = \"HB\" and type = page and (id in (1, 4) or ancestor in (1, 4)) and id not in (2) and ancestor not in (2) and label in (\"a\") and label not in (\"b\")"
         );
         assert_eq!(quote(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    }
+
+    #[test]
+    fn a_page_of_results_all_left_out_says_how_many_and_where_to_go_on() {
+        assert_eq!(
+            all_left_out(3, Some("25"), true),
+            "3 results on this page were outside the target or could not be placed; continue with --cursor 25"
+        );
+        assert_eq!(
+            all_left_out(1, None, false),
+            "1 result on this page was outside the target or could not be placed, and there are no more"
+        );
+        // a next page whose cursor cannot be passed on is not said to be the last
+        assert!(!all_left_out(2, None, true).contains("no more"));
     }
 
     #[test]
