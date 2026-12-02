@@ -24,6 +24,7 @@
          resources: [redmine]
          host: redmine.example.com
          # path: /redmine                     # サブ URI の下で動かしているとき
+         # timezone: Asia/Tokyo               # 日付を読むタイムゾーン（既定は UTC）
          credentials:
            api_key: "{redmine/api_key}"
      project:
@@ -130,13 +131,53 @@
 | `--author <who>` | その人が作った | `author_id=me\|<id>` |
 | `--updated-by <who>` | 拒否する。Redmine の API にこのフィルタが無い | — |
 
-- `<when>`: 日付（`2026-12-01`。UTC の 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
+- `<when>`: 日付（`2026-12-01`。使うタイムゾーンの 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
   または今からさかのぼる幅（`12h`、`3d`、`2w`）。それ以外は拒否する。
 - `<who>`: `me`、`none`（`--assignee` だけ）、または Redmine のユーザー id（数字）。項目の
-  `assigned_to.id` / `author.id` に出るもの。それ以外（`!*`、`5|6`、`>=1`）は拒否するので、
+  `assignee_id` / `author_id` に出るもの。それ以外（`!*`、`5|6`、`>=1`）は拒否するので、
   フィルタの演算子として読まれる値は通らない。`--mine` と `--assignee` の同時指定は拒否する。
 - `--sort` が無ければ新しいチケット順（`id:desc`）。ページを送る間に動かない（#675）。`--sort updated` では、送る間の変更でチケットが別のページに移ることがある。
-- 各項目に `updated_on`、`author`、`assigned_to` がある。最後に変えた人は Redmine の一覧では分からない。
+- 最後に変えた人は Redmine の一覧では分からない。
+
+### チケットの絞り込み
+
+`issue list` と `issue search` は次も取る。上と組み合わせてよい（#676）。綴りは Jira と同じ。
+
+| オプション | 意味 | Redmine のフィルタ |
+|---|---|---|
+| `--status <s>` | `open`（既定）、`closed`、`all`、またはステータスの名前か id | `status_id` |
+| `--type <名前>` | トラッカー | `tracker_id` |
+| `--priority <名前>` | 優先度 | `priority_id` |
+| `--version <名前>` | 一覧するプロジェクトの対象バージョン | `fixed_version_id` |
+| `--label <名前>` | 一覧するプロジェクトのカテゴリ | `category_id` |
+| `--parent <n>` | チケット `n` の子。`n` はターゲットの中にあること | `parent_id` |
+| `--due overdue` | 期日が今日より前 | `due_date=<=<昨日>` |
+| `--due before:<日付>` | 期日がその日より前 | `due_date=<=<前日>` |
+| `--created-since <when>` | その時刻以降に作られた（`--since` と同じ形） | `created_on=>=` |
+| `--tz <zone>` | 日付を読むタイムゾーン | — |
+
+- 名前は Redmine の一覧で引き、id にして送る。Redmine の書き方どおり、または別の大文字小文字でも
+  1 つに決まるなら取る。無い名前は、ある名前を添えて拒否する。`open`・`closed`・`all` は同名の
+  ステータスより優先する。
+- バージョンとカテゴリは一覧するプロジェクトのもの。`subprojects` のターゲットでサブプロジェクトの
+  ものを使うときは `--project` を付ける。実機では未確認。
+- `--parent` は先に親を読み、ターゲットの外なら拒否する（表示を拒むのと同じ）。
+- 日付（日付だけの `--since` と `--created-since`、`--due`）は `--tz`、無ければ
+  `relay.sidecars.<name>.timezone`、無ければ UTC で読む。タイムゾーンは IANA 名（`Asia/Tokyo`。
+  tz データベースを同梱）、`UTC`、固定オフセット（`+09:00`）。それ以外は拒否する（`timezone` は
+  読み込み時）。`overdue` はそのタイムゾーンの今日より前。UTC 以外で日付を読んだ返事は、
+  `more: --offset <n>` の前に `dates read in <zone>` と書く。
+
+### 一覧の各項目
+
+短い形（#676）: `id`、`subject`、`type`、`status`、`priority`、`assignee` と `assignee_id`、
+`author` と `author_id`、`due`、`updated`、それらを 1 行にした `line`。
+
+```text
+#200 In Progress | High | Ann (7) | due 2026-12-01 | updated 2026-12-01T00:00:00Z | [Feature] Fix the login
+```
+
+説明やノートを含むチケット全体は `issue show` で見る。
 
 ## ターゲットに留めるもの
 
@@ -152,8 +193,8 @@
 - Redmine が受け付けた書き込みの読み直しに失敗したときは、済んだと伝える（繰り返させない）。
 - ステータス変更は、確かめた変更前のステータスが実際の変更前と同じかを履歴（journal）で確かめる。
   その間に別の人が変えていたらエラー（409）。
-- `transitions` のあるターゲットでは `tracker_id` を変えない。トラッカーが変わるとステータスが
-  transitions の外に移ることがある。
+- `transitions` のあるターゲットでは `tracker_id` の変更を拒む（何も書かない）。トラッカーが変わるとステータスが
+  transitions の外に移ることがある。変えるときは Redmine で変えるか、`transitions` の無いターゲットを用意する。
 - チケットは `parent` と、プロジェクト間の移動・親・関連の履歴を除いて見せる。ターゲット外の
   チケットやプロジェクトを指すことがあるため。
 - リダイレクト（名前の変わった wiki ページ）は移動したと伝え、追わない。
@@ -178,7 +219,8 @@ Redmine 5.x 以降を想定（版は未確認）。実機で確かめること�
 |---|---|
 | `GET /users/current.json` | `sgw check`（正しいキーが無ければ 401） |
 | `GET /projects/<id または識別子>.json` → `project.id`、`identifier`、`parent.id` | プロジェクトの位置 |
-| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&sort=&limit=&offset=` | `issue list` |
+| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&tracker_id=&priority_id=&fixed_version_id=&category_id=&parent_id=&due_date=<=&created_on=>=&sort=&limit=&offset=` | `issue list` |
+| `GET /issue_statuses.json`、`/trackers.json`、`/enumerations/issue_priorities.json`、`/projects/<id>/versions.json`、`/projects/<id>/issue_categories.json` | 絞り込みの名前を id に |
 | 同じく `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`、場所の確認 |
 | `GET /issues/<id>.json?include=allowed_statuses`、無ければ `GET /issue_statuses.json` | `issue status` |

@@ -253,7 +253,7 @@ The request. Everything in it has been checked.
 | `args` | Only declared names, every required one, each of its kind. An omitted or `null` argument is absent |
 | `credentials` | `relay.sidecars.<name>.credentials`, values from the secret store. `{}` when none are configured |
 | `target` | For a command with `target` only: `{"name": <logical name>, "settings": {…}}`, the target's keys but `allow` / `deny`, as written ([Targets](#targets)) |
-| `service` | A built-in only: `{"host": …, "path": …, "deployment": …}` from `relay.sidecars.<name>`; `path` only when set |
+| `service` | A built-in only: `{"host": …, "path": …, "deployment": …, "timezone": …}` from `relay.sidecars.<name>`; `path` and `timezone` only when set |
 
 The reply. Every field is optional; `calls` defaults to `[]`.
 
@@ -466,6 +466,7 @@ relay:
       host: redmine.example.com             # an https-relay domain
       path: /redmine                        # optional: the context path on host
       deployment: cloud                     # Atlassian kinds: cloud | datacenter
+      timezone: Asia/Tokyo                  # optional: the zone a date is read in (UTC)
       credentials:
         api_key: "{redmine/api_key}"        # exactly the kind's names
 ```
@@ -473,8 +474,9 @@ relay:
 `config.yml` is refused when the kind is unknown, the resources or credentials are not the kind's,
 `host` is missing or not under `domain_handlers` with `handler: https-relay`, `path` is not a plain
 path (it starts with `/`; no query, fragment, empty, `.` or `..` segment; a trailing `/` is
-dropped) or is set with `deployment: cloud`, `deployment` is not one of the kind's, or a target
-names a permission or a setting the kind does not have. `host`, `path` and `deployment` are
+dropped) or is set with `deployment: cloud`, `deployment` is not one of the kind's, `timezone` is
+not an IANA name, `UTC` or `±HH:MM` (#676), or a target
+names a permission or a setting the kind does not have. `host`, `path`, `deployment` and `timezone` are
 refused on a sidecar of one's own.
 
 `path` (#666) puts every call under the context path, `/verify` included:

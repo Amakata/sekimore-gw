@@ -128,6 +128,20 @@ struct Mock {
     ignores: Vec<String>,
 }
 
+/// #676: two trackers whose names differ only in case, as an instance may have
+const TRACKERS: &[(u64, &str)] = &[(1, "Bug"), (2, "Feature"), (4, "BUG")];
+const PRIORITIES: &[(u64, &str)] = &[(1, "Low"), (2, "Normal"), (3, "High")];
+/// #676: (project, list, id, name): versions and categories are a project's own
+const PROJECT_NAMES: &[(u64, &str, u64, &str)] = &[
+    (5, "versions", 10, "1.0"),
+    (5, "versions", 11, "2.0"),
+    (1, "versions", 20, "2026-Q1"),
+    (6, "versions", 30, "9.9"),
+    (5, "issue_categories", 40, "backend"),
+    (5, "issue_categories", 41, "frontend"),
+    (6, "issue_categories", 50, "secret-cat"),
+];
+
 const STATUSES: &[(u64, &str)] = &[
     (1, "New"),
     (2, "In Progress"),
@@ -245,7 +259,11 @@ impl Mock {
             "project": {"id": pid, "name": self.projects[&pid].0.to_uppercase()},
             "subject": i["subject"],
             "status": {"id": sid, "name": sname},
-            "priority": {"id": i["priority_id"], "name": "P"},
+            "priority": {"id": i["priority_id"], "name": PRIORITIES.iter().find(|(p, _)| Some(*p) == i["priority_id"].as_u64()).map_or("P", |(_, n)| n)},
+            "tracker": {"id": i["tracker_id"].as_u64().unwrap_or(1), "name": TRACKERS.iter().find(|(t, _)| *t == i["tracker_id"].as_u64().unwrap_or(1)).unwrap().1},
+            "due_date": i["due_date"],
+            "created_on": i["created_on"],
+            "description": format!("the long description of {id}"),
             "author": {"id": i["author_id"], "name": format!("user {}", i["author_id"])},
             "updated_on": i["updated_on"],
         });
@@ -254,6 +272,14 @@ impl Mock {
         }
         if let Some(p) = i["parent_id"].as_u64() {
             out["parent"] = json!({"id": p});
+        }
+        for (k, obj) in [
+            ("fixed_version_id", "fixed_version"),
+            ("category_id", "category"),
+        ] {
+            if let Some(v) = i[k].as_u64() {
+                out[obj] = json!({"id": v});
+            }
         }
         // #675: what a PUT set, as Redmine answers each kind of field
         let mut custom = Vec::new();
@@ -299,6 +325,24 @@ impl Mock {
         let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (method.as_str(), parts.as_slice()) {
             ("GET", ["users", "current.json"]) => (200, json!({"user": {"id": 1, "login": "bot"}})),
+            ("GET", ["trackers.json"]) => (
+                200,
+                json!({"trackers": TRACKERS.iter().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}),
+            ),
+            ("GET", ["enumerations", "issue_priorities.json"]) => (
+                200,
+                json!({"issue_priorities": PRIORITIES.iter().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}),
+            ),
+            ("GET", ["projects", p, list @ ("versions.json" | "issue_categories.json")]) => {
+                let pid: u64 = p.parse().expect("listed by project id");
+                let key = list.trim_end_matches(".json");
+                let named: Vec<Value> = PROJECT_NAMES
+                    .iter()
+                    .filter(|(pr, k, _, _)| *pr == pid && *k == key)
+                    .map(|(_, _, i, n)| json!({"id": i, "name": n}))
+                    .collect();
+                (200, json!({ key: named }))
+            }
             ("GET", ["issue_statuses.json"]) => (
                 200,
                 json!({"issue_statuses": STATUSES.iter().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}),
@@ -354,6 +398,45 @@ impl Mock {
                     .filter(|(_, i)| {
                         Self::user_matches(q.get("assigned_to_id"), &i["assigned_to_id"])
                             && Self::user_matches(q.get("author_id"), &i["author_id"])
+                    })
+                    // #676: the ticket filters, each an id Redmine takes as `=`; anything
+                    // else is a fault of the sidecar's
+                    .filter(|(_, i)| {
+                        [
+                            "tracker_id",
+                            "priority_id",
+                            "fixed_version_id",
+                            "category_id",
+                            "parent_id",
+                        ]
+                        .iter()
+                        .all(|k| match q.get(*k) {
+                            None => true,
+                            Some(v) => {
+                                let want: u64 = v.parse().unwrap_or_else(|_| {
+                                    panic!("{k}={v}: not an id the mock knows")
+                                });
+                                let have = if *k == "tracker_id" {
+                                    i[*k].as_u64().or(Some(1))
+                                } else {
+                                    i[*k].as_u64()
+                                };
+                                have == Some(want)
+                            }
+                        })
+                    })
+                    .filter(|(_, i)| {
+                        q.get("due_date").is_none_or(|d| {
+                            let to = d.strip_prefix("<=").expect("due_date is <=…");
+                            assert_eq!(to.len(), 10, "{to}");
+                            i["due_date"].as_str().is_some_and(|due| due <= to)
+                        })
+                    })
+                    .filter(|(_, i)| {
+                        q.get("created_on").is_none_or(|c| {
+                            let from = c.strip_prefix(">=").expect("created_on is >=…");
+                            i["created_on"].as_str().is_some_and(|at| at >= from)
+                        })
                     })
                     // #675: open is any status but Closed (5); `*` all; else the id
                     .filter(|(_, i)| {
@@ -592,11 +675,11 @@ async fn start_keyed(key: &str) -> Run {
 
 /// #666: `path` set (the first), the mock served under the second
 async fn start_at(key: &str, under: Option<(&str, &str)>) -> Run {
-    start_with(key, under, TARGETS).await
+    start_with(key, under, TARGETS, "").await
 }
 
 /// #675: with targets of the test's own
-async fn start_with(key: &str, under: Option<(&str, &str)>, targets: &str) -> Run {
+async fn start_with(key: &str, under: Option<(&str, &str)>, targets: &str, extra: &str) -> Run {
     let (mock, addr) = start_mock(under.map(|(_, p)| p).unwrap_or_default()).await;
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("redmine.sock");
@@ -607,7 +690,10 @@ async fn start_with(key: &str, under: Option<(&str, &str)>, targets: &str) -> Ru
     tokio::spawn(builtin::run(listener, server));
     let r = sekimore_relay::config::parse(
         Path::new("t.yml"),
-        &config_with(&sock, under.map(|(c, _)| c), targets),
+        &config_with(&sock, under.map(|(c, _)| c), targets).replace(
+            "      builtin: redmine\n",
+            &format!("      builtin: redmine\n{extra}"),
+        ),
     )
     .unwrap()
     .resolve()
@@ -1082,6 +1168,17 @@ async fn a_redmine_target_is_checked_when_loaded() {
             "not a permission of the built-in redmine",
         ),
         ("      host: redmine.test\n", "", "needs host"),
+        // #676: a zone the sidecar could not read
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      timezone: Asia/Nowhere\n",
+            "timezone \"Asia/Nowhere\" is not a time zone",
+        ),
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      timezone: \"+0900\"\n",
+            "is not a time zone",
+        ),
     ] {
         let text = config(sock).replace(from, to);
         assert_ne!(text, config(sock), "{from}");
@@ -1167,9 +1264,9 @@ async fn recent_changes_are_asked_with_redmine_s_filters_inside_the_target() {
         "{q}"
     );
     let item = &resp.raw.unwrap()["items"][0];
-    assert_eq!(item["updated_on"], "2026-12-01T10:00:00Z");
-    assert_eq!(item["author"]["id"], 1);
-    assert_eq!(item["assigned_to"]["id"], 7);
+    assert_eq!(item["updated"], "2026-12-01T10:00:00Z");
+    assert_eq!(item["author_id"], 1);
+    assert_eq!(item["assignee_id"], 7);
     // a date-time with its zone, the day before in UTC: the same instant
     let (_, _, q) = list_on(&r, json!({"since": "2026-12-01T09:00+09:00"})).await;
     assert!(
@@ -1470,7 +1567,7 @@ async fn verify_checks_what_each_target_names() {
             "exclude hidden-child is not a project under platform",
         ),
     ] {
-        let r = start_with(SECRET, None, &platform_target(more)).await;
+        let r = start_with(SECRET, None, &platform_target(more), "").await;
         let e = r.sidecar.verify("case-redmine").await.unwrap_err();
         assert!(
             e.message.contains("target platform: ") && e.message.contains(says),
@@ -1482,6 +1579,7 @@ async fn verify_checks_what_each_target_names() {
         SECRET,
         None,
         "\n      redmine:\n        gone: { project: nope, allow: [read] }\n",
+        "",
     )
     .await;
     let e = r.sidecar.verify("case-redmine").await.unwrap_err();
@@ -1496,6 +1594,7 @@ async fn verify_checks_what_each_target_names() {
         SECRET,
         None,
         &platform_target("exclude: [platform-secret-child, platform-api]"),
+        "",
     )
     .await;
     assert_eq!(
@@ -1854,8 +1953,20 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
     let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--offset", "2"]].concat()).await;
     assert_eq!(code, 0, "{err}");
+    // #676: each issue on its line
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
     assert!(
-        out.contains("\"id\": 11") && out.contains("\"id\": 10"),
+        lines[0].starts_with("#11 New | Normal | unassigned | updated ")
+            && lines[1].starts_with("#10 New | Normal | user 7 (7) | updated "),
+        "{out}"
+    );
+    // and as JSON with --json
+    let (code, out, err) =
+        sgw_agent(&cli, &[&list[..], &["--offset", "2", "--json"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\"id\": 11") && out.contains("\"assignee_id\": 7"),
         "{out}"
     );
     assert!(
@@ -1894,4 +2005,406 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     assert_ne!(code, 0, "{out}");
     assert!(err.contains("is not one of"), "{err}");
     assert_eq!(writes(&r), ["PUT /issues/14.json"]);
+}
+
+// ---- #676: ticket filters and the short item ----------------------------------------------
+
+/// Issues in ops for the filters: 14 (already there) and 200.. with these settings.
+fn add_ops_issues(r: &Run) {
+    let mut m = r.mock.lock().unwrap();
+    {
+        let i = m.issues.get_mut(&14).unwrap();
+        i["tracker_id"] = json!(1);
+        i["fixed_version_id"] = json!(10);
+        i["category_id"] = json!(40);
+        i["due_date"] = json!("2026-11-30");
+        i["created_on"] = json!("2026-11-01T00:00:00Z");
+    }
+    for (id, tracker, priority, version, category, due, created, parent, status) in [
+        (
+            200,
+            2,
+            3,
+            Some(11),
+            Some(41),
+            Some("2026-12-01"),
+            "2026-11-20T00:00:00Z",
+            Some(14),
+            2,
+        ),
+        (
+            201,
+            2,
+            2,
+            Some(11),
+            None,
+            Some("2027-01-01"),
+            "2026-11-25T00:00:00Z",
+            Some(14),
+            1,
+        ),
+        (
+            202,
+            1,
+            1,
+            None,
+            Some(40),
+            None,
+            "2026-12-01T00:00:00Z",
+            None,
+            5,
+        ),
+    ] {
+        m.issues.insert(
+            id,
+            json!({"project_id": 5, "subject": format!("issue {id}"), "status_id": status,
+                   "priority_id": priority, "notes": [], "author_id": 1, "assigned_to_id": 7,
+                   "updated_on": "2026-12-01T00:00:00Z", "tracker_id": tracker,
+                   "fixed_version_id": version, "category_id": category, "due_date": due,
+                   "created_on": created, "parent_id": parent, "fields": {}, "details": []}),
+        );
+    }
+}
+
+/// Each filter goes to Redmine as its own filter, a name as the id Redmine's list has for it,
+/// beside the project and the target's narrowing.
+#[tokio::test]
+async fn ticket_filters_go_to_redmine_as_ids() {
+    let r = start().await;
+    add_ops_issues(&r);
+    let list = |args: Value| {
+        let r = &r;
+        async move {
+            let (code, resp) = call(r, "/x/redmine/issue/list", args.clone(), "ops").await;
+            assert_eq!(code, 200, "{args}: {:?}", resp.error);
+            (ids(&resp), listing_queries(r).pop().unwrap())
+        }
+    };
+    for (args, want, query) in [
+        (json!({"type": "Feature"}), vec![201, 200], "tracker_id=2&"),
+        // another case, when it names only one
+        (json!({"type": "feature"}), vec![201, 200], "tracker_id=2&"),
+        (json!({"priority": "High"}), vec![200], "priority_id=3&"),
+        (
+            json!({"version": "2.0"}),
+            vec![201, 200],
+            "fixed_version_id=11&",
+        ),
+        (
+            json!({"label": "backend", "status": "all"}),
+            vec![202, 14],
+            "category_id=40&",
+        ),
+        (json!({"status": "In Progress"}), vec![200], "status_id=2&"),
+        (json!({"status": "closed"}), vec![202], "status_id=closed&"),
+        (json!({"parent": "14"}), vec![201, 200], "parent_id=14&"),
+        (json!({"parent": "#14"}), vec![201, 200], "parent_id=14&"),
+        (
+            json!({"due": "before:2026-12-01"}),
+            vec![14],
+            "due_date=%3C%3D2026-11-30&",
+        ),
+        (
+            json!({"due": "before:2026-12-02"}),
+            vec![200, 14],
+            "due_date=%3C%3D2026-12-01&",
+        ),
+        (
+            json!({"created-since": "2026-11-20"}),
+            vec![201, 200],
+            "created_on=%3E%3D2026-11-20T00%3A00%3A00Z&",
+        ),
+        (
+            json!({"type": "Feature", "priority": "Normal", "assignee": "7", "since": "2026-11-01"}),
+            vec![201],
+            "tracker_id=2&priority_id=2&",
+        ),
+    ] {
+        let (got, q) = list(args.clone()).await;
+        assert_eq!(got, want, "{args}: {q}");
+        assert!(q.contains(query), "{args}: {q}");
+        assert!(q.contains("project_id=5&subproject_id=%21*"), "{q}");
+    }
+    // overdue: before today (UTC); a due date in 2027 is not
+    let (got, q) = list(json!({"due": "overdue"})).await;
+    assert!(q.contains("due_date=%3C%3D20"), "{q}");
+    assert!(!got.contains(&201), "{got:?}");
+}
+
+/// A name Redmine's list does not have, or has twice in another case, is refused with what it
+/// has; a version or category of another project is not taken, by name or by id.
+#[tokio::test]
+async fn a_name_redmine_does_not_have_is_refused_with_what_it_has() {
+    let r = start().await;
+    for (args, says) in [
+        (json!({"type": "Nope"}), "Redmine has: Bug, Feature, BUG"),
+        (json!({"type": "bug"}), "more than one of the trackers"),
+        (
+            json!({"priority": "Urgent"}),
+            "Redmine has: Low, Normal, High",
+        ),
+        (
+            json!({"version": "9.9"}),
+            "not one of the project's versions",
+        ),
+        (
+            json!({"version": "30"}),
+            "not one of the project's versions",
+        ),
+        (
+            json!({"label": "secret-cat"}),
+            "not one of the project's issue categories",
+        ),
+        (
+            json!({"label": "50"}),
+            "not one of the project's issue categories",
+        ),
+        (json!({"status": "Shelved"}), "not one of the statuses"),
+    ] {
+        let (code, resp) = call(&r, "/x/redmine/issue/list", args.clone(), "ops").await;
+        assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(e.contains(says), "{args}: {e}");
+    }
+    assert!(listing_queries(&r).is_empty());
+    // an id the list has is taken
+    let (code, _) = call(&r, "/x/redmine/issue/list", json!({"version": "11"}), "ops").await;
+    assert_eq!(code, 200);
+}
+
+/// `--parent` names an issue the target lets the agent read; another project's, an excluded
+/// one's, or none at all are refused alike, before anything is listed.
+#[tokio::test]
+async fn a_parent_outside_the_target_is_refused() {
+    let r = start().await;
+    for (target, parent) in [
+        ("ops", 15),
+        ("platform", 12),
+        ("platform", 13),
+        ("ops", 9999),
+    ] {
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/list",
+            json!({"parent": parent.to_string()}),
+            target,
+        )
+        .await;
+        assert_eq!(code, 403, "{target} {parent}: {:?}", resp.raw);
+        assert!(
+            resp.error.unwrap().contains("not an issue in the target"),
+            "{target} {parent}"
+        );
+    }
+    assert!(listing_queries(&r).is_empty());
+}
+
+/// What is not a filter's form is refused before Redmine is asked anything.
+#[tokio::test]
+async fn bad_filter_values_are_refused_before_redmine_is_asked() {
+    let r = start().await;
+    let before = seen_count(&r);
+    for (args, says) in [
+        (json!({"parent": "1|2"}), "an issue number"),
+        (json!({"parent": "abc"}), "an issue number"),
+        (json!({"parent": "0"}), "an issue number"),
+        (json!({"parent": "-1"}), "an issue number"),
+        (json!({"parent": "OPS-1"}), "an issue number"),
+        (json!({"due": "late"}), "overdue, before:<date>"),
+        (
+            json!({"due": "before:2026-02-30"}),
+            "overdue, before:<date>",
+        ),
+        (json!({"due": "<=2026-12-01"}), "overdue, before:<date>"),
+        (json!({"created-since": "3日"}), "--created-since"),
+        (json!({"created-since": "-1d"}), "--created-since"),
+        (json!({"type": ""}), "a name (or an id)"),
+        (json!({"version": "a\nb"}), "a name (or an id)"),
+        (json!({"status": " "}), "a name (or an id)"),
+        (json!({"label": "x".repeat(256)}), "a name (or an id)"),
+    ] {
+        let (code, resp) = call(&r, "/x/redmine/issue/list", args.clone(), "ops").await;
+        assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(e.contains(says), "{args}: {e}");
+    }
+    assert_eq!(seen_count(&r), before, "Redmine was asked");
+}
+
+/// A listing's item is short, with the ids that can be given back and one line to read; the
+/// whole issue is `issue show`'s.
+#[tokio::test]
+async fn a_listed_issue_is_short_and_one_line() {
+    let r = start().await;
+    add_ops_issues(&r);
+    r.mock.lock().unwrap().issues.get_mut(&200).unwrap()["subject"] = json!("two\nlines");
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/list",
+        json!({"priority": "High"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let item = resp.raw.unwrap()["items"][0].clone();
+    let mut keys: Vec<&str> = item
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "assignee",
+            "assignee_id",
+            "author",
+            "author_id",
+            "due",
+            "id",
+            "line",
+            "priority",
+            "status",
+            "subject",
+            "type",
+            "updated"
+        ]
+    );
+    assert_eq!(
+        item["line"],
+        "#200 In Progress | High | user 7 (7) | due 2026-12-01 | updated 2026-12-01T00:00:00Z | [Feature] two lines"
+    );
+    assert_eq!(item["assignee_id"], 7);
+    // the full issue, with its description, is show's
+    let (_, resp) = call(&r, "/x/redmine/issue/show", json!({"id": 200}), "ops").await;
+    assert!(resp.raw.unwrap()["items"][0]["description"].is_string());
+}
+
+/// 0, exactly one page, more and the last page, with a filter applied.
+#[tokio::test]
+async fn a_filtered_listing_pages_to_its_end() {
+    let r = start().await;
+    add_ops_issues(&r);
+    let (pages, said) = every_page(&r, "ops", json!({"type": "Feature", "status": "closed"})).await;
+    assert_eq!(pages, [Vec::<u64>::new()]);
+    assert_eq!(said, [None]);
+    let (pages, said) = every_page(&r, "ops", json!({"type": "Feature", "limit": 2})).await;
+    assert_eq!(pages, [vec![201, 200]]);
+    assert_eq!(said, [None]);
+    let (pages, said) = every_page(
+        &r,
+        "ops",
+        json!({"status": "all", "created-since": "2026-11-01", "limit": 2}),
+    )
+    .await;
+    assert_eq!(pages, [vec![202, 201], vec![200, 14]]);
+    assert_eq!(said, [Some("more: --offset 2".to_string()), None]);
+}
+
+/// Dates are read in `--tz`, else the sidecar's `timezone`, else UTC; a reply whose dates were
+/// read in another zone than UTC names it, before where to go on.
+#[tokio::test]
+async fn dates_are_read_in_the_zone_chosen() {
+    let r = start().await;
+    add_ops_issues(&r);
+    let q = |args: Value| {
+        let r = &r;
+        async move {
+            let (code, resp) = call(r, "/x/redmine/issue/list", args.clone(), "ops").await;
+            assert_eq!(code, 200, "{args}: {:?}", resp.error);
+            (resp.message, listing_queries(r).pop().unwrap())
+        }
+    };
+    // UTC: as before, and nothing said
+    let (said, query) = q(json!({"since": "2026-11-15"})).await;
+    assert!(
+        query.contains("updated_on=%3E%3D2026-11-15T00%3A00%3A00Z"),
+        "{query}"
+    );
+    assert_eq!(said, None);
+    // Tokyo: the day starts 9 hours earlier in UTC, across the month
+    let (said, query) = q(json!({"since": "2026-12-01", "tz": "Asia/Tokyo"})).await;
+    assert!(
+        query.contains("updated_on=%3E%3D2026-11-30T15%3A00%3A00Z"),
+        "{query}"
+    );
+    assert_eq!(said.as_deref(), Some("dates read in Asia/Tokyo"));
+    // New York in summer and in winter
+    let (_, query) = q(json!({"created-since": "2026-07-01", "tz": "America/New_York"})).await;
+    assert!(
+        query.contains("created_on=%3E%3D2026-07-01T04%3A00%3A00Z"),
+        "{query}"
+    );
+    let (_, query) = q(json!({"created-since": "2026-01-01", "tz": "America/New_York"})).await;
+    assert!(
+        query.contains("created_on=%3E%3D2026-01-01T05%3A00%3A00Z"),
+        "{query}"
+    );
+    // a fixed offset; a date-time with its own zone does not move
+    let (_, query) = q(json!({"since": "2026-11-10T00:00Z", "tz": "+09:00"})).await;
+    assert!(
+        query.contains("updated_on=%3E%3D2026-11-10T00%3A00%3A00Z"),
+        "{query}"
+    );
+    // before:<date> is a day, whatever the zone
+    let (_, query) = q(json!({"due": "before:2026-12-01", "tz": "Asia/Tokyo"})).await;
+    assert!(query.contains("due_date=%3C%3D2026-11-30&"), "{query}");
+    // the zone said, then where to go on
+    let (said, _) =
+        q(json!({"since": "2026-11-01", "tz": "Asia/Tokyo", "status": "all", "limit": 1})).await;
+    assert_eq!(
+        said.as_deref(),
+        Some("dates read in Asia/Tokyo\nmore: --offset 1")
+    );
+    // no date read: nothing said about the zone
+    let (said, _) = q(json!({"tz": "Asia/Tokyo"})).await;
+    assert_eq!(said, None);
+
+    // a zone that is not one is refused before Redmine is asked
+    let before = seen_count(&r);
+    for tz in ["Asia/Nowhere", "../../etc/localtime", "+0900", "JST"] {
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/list",
+            json!({"since": "2026-12-01", "tz": tz}),
+            "ops",
+        )
+        .await;
+        assert_eq!(code, 400, "{tz}: {:?}", resp.raw);
+        assert!(resp.error.unwrap().contains("--tz"), "{tz}");
+    }
+    assert_eq!(seen_count(&r), before);
+}
+
+/// The sidecar's `timezone` is the default; `--tz` wins over it.
+#[tokio::test]
+async fn the_sidecar_s_zone_is_the_default() {
+    let r = start_with(SECRET, None, TARGETS, "      timezone: Asia/Tokyo\n").await;
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/list",
+        json!({"since": "2026-12-01"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.message.as_deref(), Some("dates read in Asia/Tokyo"));
+    assert!(listing_queries(&r)
+        .pop()
+        .unwrap()
+        .contains("updated_on=%3E%3D2026-11-30T15%3A00%3A00Z"));
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/list",
+        json!({"since": "2026-12-01", "tz": "UTC"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.message, None);
+    assert!(listing_queries(&r)
+        .pop()
+        .unwrap()
+        .contains("updated_on=%3E%3D2026-12-01T00%3A00%3A00Z"));
 }
