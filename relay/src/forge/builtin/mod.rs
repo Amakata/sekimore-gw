@@ -113,6 +113,17 @@ pub trait Builtin: Send + Sync + 'static {
         let _ = call;
         Ok("nothing to check".into())
     }
+    /// #675: on `/verify`, after [`Builtin::verify`]: what the project's targets name, checked
+    /// against the service (a name that would narrow or exclude nothing). An error fails the
+    /// check and says which target
+    async fn check_targets(
+        &self,
+        call: &Call<'_>,
+        targets: &[WireTarget],
+    ) -> Result<(), WireError> {
+        let _ = (call, targets);
+        Ok(())
+    }
 }
 
 /// The kind `relay.sidecars.<name>.builtin` names.
@@ -628,9 +639,15 @@ impl Server {
                 },
             },
             Endpoint::Verify => match self.kind.verify(&call).await {
-                Ok(m) => CommandReply {
-                    message: Some(m),
-                    ..CommandReply::default()
+                Ok(m) => match self.kind.check_targets(&call, &r.targets).await {
+                    Ok(()) => CommandReply {
+                        message: Some(m),
+                        ..CommandReply::default()
+                    },
+                    Err(e) => CommandReply {
+                        error: Some(e),
+                        ..CommandReply::default()
+                    },
                 },
                 Err(e) => CommandReply {
                     error: Some(e),
