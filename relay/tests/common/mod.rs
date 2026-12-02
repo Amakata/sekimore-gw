@@ -307,6 +307,8 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                  "pull_request": {"url": "…"},
                  "repository_url": "https://api.github.example/repos/LibOrg/awesome-lib",
                  "user": {"login": "bob"}, "html_url": "https://github.example/LibOrg/awesome-lib/pull/9",
+                 // #652: who has it and its milestone, which a search line shows
+                 "assignees": [{"login": "carol", "id": 3}], "milestone": {"number": 3, "title": "0.3.2"},
                  "updated_at": "2026-09-17T01:00:00Z"},
                 {"number": 1, "title": "OUTSIDE the project", "state": "open",
                  "repository_url": "https://api.github.example/repos/Other/Secret",
@@ -582,6 +584,24 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
             }),
         );
     }
+    // #652: sorted by update, the listing carries what 0.3.1 did not show: a milestone, and when
+    if method == "GET" && p.ends_with("/issues") && decoded.contains("sort=updated") {
+        return (
+            StatusCode::OK,
+            serde_json::json!([
+                {"number": 52, "title": "Retry the upload", "state": "open",
+                 "user": {"login": "alice"}, "labels": [], "comments": 0,
+                 "assignees": [{"login": "bob"}],
+                 "milestone": {"number": 3, "title": "0.3.2"},
+                 "updated_at": "2026-12-01T09:00:00Z",
+                 "html_url": "https://github.example/issues/52"},
+                {"number": 47, "title": "Crash on empty input", "state": "open",
+                 "user": {"login": "alice"}, "labels": [{"name": "bug"}], "comments": 3,
+                 "updated_at": "2026-11-02T09:00:00Z",
+                 "html_url": "https://github.example/issues/47"}
+            ]),
+        );
+    }
     if method == "GET" && p.ends_with("/issues") {
         return (
             StatusCode::OK,
@@ -604,6 +624,46 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                  "pull_request": {"url": "https://github.example/api/pulls/38"}}
             ]),
         );
+    }
+    // #652: milestones. 0.3.2 is open and has a due date; 0.3.1 is closed and has none.
+    if method == "GET" && p.ends_with("/milestones") {
+        return (
+            StatusCode::OK,
+            serde_json::json!([
+                {"number": 3, "title": "0.3.2", "state": "open", "due_on": "2026-12-20T08:00:00Z",
+                 "open_issues": 4, "closed_issues": 2, "html_url": "https://github.example/milestone/3"},
+                {"number": 2, "title": "0.3.1", "state": "closed", "due_on": null,
+                 "open_issues": 0, "closed_issues": 9, "html_url": "https://github.example/milestone/2"}
+            ]),
+        );
+    }
+    // #652: a filtered `pr list` reads page by page, and only it asks for a `page`. Its pages hold
+    // what the filters pick from; the unfiltered listing below stays as 0.3.1 saw it.
+    if method == "GET" && p.ends_with("/pulls") && decoded.contains("&page=") {
+        let first = decoded.contains("&page=1") && !decoded.contains("&page=10");
+        let page = if first {
+            serde_json::json!([
+                {"number": 45, "html_url": "https://github.example/pr/45", "title": "Newest", "state": "open",
+                 "draft": false, "user": {"login": "dave"}, "labels": [{"name": "bug"}],
+                 "milestone": {"number": 3, "title": "0.3.2"},
+                 "requested_teams": [{"slug": "core", "id": 9}],
+                 "head": {"ref": "sekimore/newest"}, "base": {"ref": "main"},
+                 "updated_at": "2026-12-01T09:00:00Z"},
+                {"number": 43, "html_url": "https://github.example/pr/43", "title": "Tidy the parser",
+                 "state": "open", "draft": true, "user": {"login": "alice"},
+                 "assignees": [{"login": "bob"}], "requested_reviewers": [{"login": "carol"}],
+                 "milestone": {"number": 3, "title": "0.3.2"},
+                 "head": {"ref": "sekimore/parser"}, "base": {"ref": "main"},
+                 "updated_at": "2026-11-20T09:00:00Z"},
+                {"number": 41, "html_url": "https://github.example/pr/41", "title": "Older change",
+                 "state": "open", "draft": false, "user": {"login": "alice"},
+                 "head": {"ref": "sekimore/topic"}, "base": {"ref": "main"},
+                 "updated_at": "2026-10-01T09:00:00Z"}
+            ])
+        } else {
+            serde_json::json!([])
+        };
+        return (StatusCode::OK, page);
     }
     if method == "GET" && p.ends_with("/pulls") {
         return (
@@ -697,6 +757,17 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         // 0.2.15: the items query now asks for `fieldValues(`, which must not be read as the
         // fields query — the two answers have different shapes.
         let query = body.get("query").and_then(|q| q.as_str()).unwrap_or("");
+        // #652: the review decision of the pull requests a listing holds. #41 has none yet.
+        if query.contains("reviewDecision") {
+            return (
+                StatusCode::OK,
+                serde_json::json!({"data": {"repository": {
+                    "p41": {"reviewDecision": null},
+                    "p43": {"reviewDecision": "APPROVED"},
+                    "p45": {"reviewDecision": "CHANGES_REQUESTED"}
+                }}}),
+            );
+        }
         // 0.2.21: resolving a declared board to its node id. Asked on the first Projects request
         // now rather than at start-up, so the mock has to answer it (#99).
         if query.contains("projectV2(number:$number){ id }") {

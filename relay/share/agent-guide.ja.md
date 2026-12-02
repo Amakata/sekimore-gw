@@ -50,6 +50,10 @@ sekimore pr diff --number N [--path p]                        [pr:read]  差分�
                                                               #   その行番号を pr review --comment に渡す
                                                               #   続きは --before <前ページの end>
 sekimore pr list [--state open]                               [pr:read]  番号、状態、タイトル、作成者、ブランチ。担当者がいれば担当者も
+                                                              #   続けてマイルストーン、レビュー依頼先、approved / changes requested
+                                                              #   --milestone T|none --assignee A|none --author A --labels a,b
+                                                              #   --review-requested A --draft|--no-draft --since YYYY-MM-DD
+                                                              #   --sort updated（更新の新しい順。行の末尾に更新日）
 sekimore pr status --number N                                 [pr:read]  CI チェック（--json で機械可読な出力）
 sekimore pr merge --number N                                  [pr:merge]  リポジトリが要求する場合は --method squash|merge|rebase
                                                               #   --delete-branch で head ブランチも削除する（運用者が許可している場合）
@@ -91,6 +95,8 @@ sekimore issue view --number N                                [issue:read]  タ�
 sekimore issue comments --number N                            [issue:read]
 sekimore issue list [--state open] [--labels bug]             [issue:read]  番号、状態、タイトル、作成者、コメント数。担当者がいれば担当者も
                                                               #   --assignee alice でその人の担当だけ。--json の assignees は login の配列
+                                                              #   --assignee none --milestone T|none --author A --since YYYY-MM-DD
+                                                              #   --sort updated。マイルストーンがあれば行に付く
 sekimore issue update --number N [--title "…"] [--body="…"]    [issue:update]  本文は変更指示そのもの。人が書いた本文は書き換えない
 sekimore issue tasks --number N [--comment-id C]              [issue:read]  チェックボックスの一覧。項目ごとの id 付き
 sekimore issue check --number N --match "文言"                [issue:check]  本文を書き換えずにチェックボックスを 1 つ入れる
@@ -101,7 +107,10 @@ sekimore issue label --number N --labels bug                  [issue:label]
 sekimore issue unlabel --number N --labels bug                [issue:label]  label の逆
 sekimore issue assign --number N --assignees alice            [issue:assign]
 sekimore issue unassign --number N --assignees alice          [issue:assign]  assign の逆
-sekimore search "is:open label:bug"                           [search:read]  案件のすべてのリポジトリを横断して検索
+sekimore milestone list [--state open|closed|all]             [issue:read]  タイトル、状態、期日、open / closed の件数
+sekimore issue milestone --number N --milestone "0.3.2"       [issue:milestone]  --clear で外す。無いタイトルは拒否
+sekimore pr milestone --number N --milestone "0.3.2"          [pr:milestone]  Pull Request に同じことをする
+sekimore search "is:open label:bug"                           [search:read]  案件のすべてのリポジトリを横断して検索。担当者とマイルストーンがあれば付く
 sekimore repo vocabulary                                      [repo:read]  そのリポジトリのラベルと担当者候補
 sekimore release create --tag vX.Y.Z                          [release:create]  タグを push した後に実行。本文は GitHub が生成する
 sekimore release view --tag vX.Y.Z                            [release:read]

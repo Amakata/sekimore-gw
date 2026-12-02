@@ -275,6 +275,9 @@ pub struct SearchHit {
     pub author: String,
     pub html_url: String,
     pub updated_at: String,
+    /// #652: who has it and which milestone it is planned for, as on `IssueBrief`
+    pub assignees: Vec<String>,
+    pub milestone: Option<String>,
 }
 
 /// A single CI check on a PR (a check-run or commit status, normalized to one shape).
@@ -407,6 +410,9 @@ pub struct IssueBrief {
     pub assignees: Vec<String>,
     pub comments: u64,
     pub html_url: String,
+    /// #652: the milestone's title, null for none
+    pub milestone: Option<String>,
+    pub updated_at: String,
 }
 
 /// 0.2.8: one line of `pr list`.
@@ -419,11 +425,93 @@ pub struct PrBrief {
     pub author: String,
     pub head: String,
     pub base: String,
-    /// #644: the logins only, as on `IssueBrief`. Requested reviewers are not here: they are a
-    /// different question from who has taken the change
+    /// #644: the logins only, as on `IssueBrief`
     pub assignees: Vec<String>,
     pub html_url: String,
+    /// #652: what a team reads a pull request list for. `requested_reviewers` is whom it waits
+    /// on — logins, and a team as `@slug` — a different question from who has taken it
+    pub labels: Vec<String>,
+    pub milestone: Option<String>,
+    pub requested_reviewers: Vec<String>,
+    /// `approved`, `changes_requested` or `none`; null when the upstream did not say
+    pub review_decision: Option<String>,
+    pub updated_at: String,
 }
+
+/// #652: one milestone, for `milestone list` and for finding one by title.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Milestone {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub due_on: Option<String>,
+    pub open_issues: u64,
+    pub closed_issues: u64,
+    pub html_url: String,
+}
+
+/// #652: a milestone a listing is narrowed to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum MilestoneFilter {
+    #[default]
+    Any,
+    /// Items in no milestone
+    None,
+    /// The one with this number and title (GitHub filters issues by number; a pull request
+    /// carries the title)
+    Is { number: u64, title: String },
+}
+
+/// #652: what `issue list` / `pr list` narrow by besides the state. Empty is no filter;
+/// `assignee` `none` is items nobody has. `since` is already `YYYY-MM-DDTHH:MM:SSZ`.
+#[derive(Debug, Clone, Default)]
+pub struct ListFilter {
+    pub labels: Vec<String>,
+    pub assignee: String,
+    pub author: String,
+    pub milestone: MilestoneFilter,
+    pub review_requested: String,
+    pub draft: Option<bool>,
+    pub since: String,
+    pub sort_updated: bool,
+}
+
+impl ListFilter {
+    /// Whether a pull request passes. `/pulls` filters on none of these, so the relay does.
+    fn admits_pr(&self, p: &PrBrief) -> bool {
+        let has = |v: &[String], who: &str| v.iter().any(|x| x.eq_ignore_ascii_case(who));
+        (self.labels.iter().all(|l| has(&p.labels, l)))
+            && match self.assignee.as_str() {
+                "" => true,
+                "none" => p.assignees.is_empty(),
+                a => has(&p.assignees, a),
+            }
+            && (self.author.is_empty() || p.author.eq_ignore_ascii_case(&self.author))
+            && match &self.milestone {
+                MilestoneFilter::Any => true,
+                MilestoneFilter::None => p.milestone.is_none(),
+                MilestoneFilter::Is { title, .. } => p.milestone.as_deref() == Some(title),
+            }
+            && (self.review_requested.is_empty()
+                || has(&p.requested_reviewers, &self.review_requested))
+            && self.draft.is_none_or(|d| p.draft == d)
+            && (self.since.is_empty() || p.updated_at.as_str() >= self.since.as_str())
+    }
+
+    /// Whether a pull request listing has to be read page by page and filtered here.
+    fn narrows_prs(&self) -> bool {
+        !self.labels.is_empty()
+            || !self.assignee.is_empty()
+            || !self.author.is_empty()
+            || self.milestone != MilestoneFilter::Any
+            || !self.review_requested.is_empty()
+            || self.draft.is_some()
+            || !self.since.is_empty()
+    }
+}
+
+/// #652: how many pull requests a filtered `pr list` reads at most, as the board's `--all` does.
+pub const PR_SCAN_CAP: usize = 1000;
 
 pub struct GitHub {
     api_base: Url,
@@ -2380,6 +2468,8 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
+                assignees: logins(it.get("assignees")),
+                milestone: milestone_title(&it),
             });
         }
         Ok(hits)
@@ -3085,12 +3175,14 @@ impl GitHub {
 
     /// The repository's issues. The endpoint mixes pull requests in; they are dropped here, since
     /// `pr list` is where a PR belongs and `issue:read` is not `pr:read`.
+    ///
+    /// #652: every filter is GitHub's own, and each is sent only when it is set, so a listing
+    /// without one asks exactly what it asked before.
     pub async fn list_issues(
         &self,
         auth: &Grant,
         state: &str,
-        labels: &[String],
-        assignee: Option<&str>,
+        f: &ListFilter,
         limit: u32,
     ) -> Result<Vec<IssueBrief>, GhError> {
         auth.ensure(Resource::Issue, Action::Read)?;
@@ -3100,11 +3192,25 @@ impl GitHub {
             url_escape(state),
             limit.clamp(1, 100)
         );
-        if !labels.is_empty() {
-            path.push_str(&format!("&labels={}", url_escape(&labels.join(","))));
+        if !f.labels.is_empty() {
+            path.push_str(&format!("&labels={}", url_escape(&f.labels.join(","))));
         }
-        if let Some(a) = assignee {
-            path.push_str(&format!("&assignee={}", url_escape(a)));
+        if !f.assignee.is_empty() {
+            path.push_str(&format!("&assignee={}", url_escape(&f.assignee)));
+        }
+        if !f.author.is_empty() {
+            path.push_str(&format!("&creator={}", url_escape(&f.author)));
+        }
+        match &f.milestone {
+            MilestoneFilter::Any => {}
+            MilestoneFilter::None => path.push_str("&milestone=none"),
+            MilestoneFilter::Is { number, .. } => path.push_str(&format!("&milestone={number}")),
+        }
+        if !f.since.is_empty() {
+            path.push_str(&format!("&since={}", url_escape(&f.since)));
+        }
+        if f.sort_updated {
+            path.push_str("&sort=updated&direction=desc");
         }
         let out: Value = self.rest("GET", &path, None).await?;
         Ok(out
@@ -3121,46 +3227,248 @@ impl GitHub {
                 assignees: logins(i.get("assignees")),
                 comments: u64_at(i, "comments"),
                 html_url: str_at(i, "html_url"),
+                milestone: milestone_title(i),
+                updated_at: str_at(i, "updated_at"),
             })
             .collect())
     }
 
-    /// The repository's pull requests.
+    /// The repository's pull requests, and whether a filtered listing stopped at
+    /// [`PR_SCAN_CAP`] before it found `limit`.
+    ///
+    /// #652: `/pulls` filters on the state and the base only. Without any other filter this asks
+    /// what it always asked, one page of `limit`; with one, it reads pages of 100 and keeps what
+    /// passes, up to the cap. The review decision is not on the REST listing: one GraphQL read
+    /// for the listed numbers adds it, and a failure there leaves it null rather than failing
+    /// the listing.
     pub async fn list_pull_requests(
         &self,
         auth: &Grant,
         state: &str,
         base: Option<&str>,
+        f: &ListFilter,
         limit: u32,
-    ) -> Result<Vec<PrBrief>, GhError> {
+    ) -> Result<(Vec<PrBrief>, bool), GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
+        let limit = limit.clamp(1, 100) as usize;
+        let scan = f.narrows_prs();
         let mut path = format!(
             "/repos/{}/pulls?state={}&per_page={}",
             auth.repo(),
             url_escape(state),
-            limit.clamp(1, 100)
+            if scan { 100 } else { limit }
         );
         if let Some(b) = base {
             path.push_str(&format!("&base={}", url_escape(b)));
         }
+        if f.sort_updated {
+            path.push_str("&sort=updated&direction=desc");
+        }
+        let mut prs = Vec::new();
+        let mut capped = false;
+        if !scan {
+            let out: Value = self.rest("GET", &path, None).await?;
+            prs = out
+                .as_array()
+                .unwrap_or(&Vec::new())
+                .iter()
+                .map(pr_brief)
+                .collect();
+        } else {
+            let mut read = 0usize;
+            'pages: for page in 1..=PR_SCAN_CAP / 100 {
+                let out: Value = self
+                    .rest("GET", &format!("{path}&page={page}"), None)
+                    .await?;
+                let items = out.as_array().cloned().unwrap_or_default();
+                for p in items.iter().map(pr_brief) {
+                    read += 1;
+                    // Newest-updated first: past `since`, nothing further can pass
+                    if f.sort_updated && !f.since.is_empty() && p.updated_at < f.since {
+                        break 'pages;
+                    }
+                    if f.admits_pr(&p) {
+                        prs.push(p);
+                        if prs.len() == limit {
+                            break 'pages;
+                        }
+                    }
+                }
+                if items.len() < 100 {
+                    break;
+                }
+                capped = read >= PR_SCAN_CAP;
+            }
+        }
+        if !prs.is_empty() {
+            if let Ok(d) = self.review_decisions(auth, &prs).await {
+                for p in &mut prs {
+                    p.review_decision = d.get(&p.number).cloned();
+                }
+            }
+        }
+        Ok((prs, capped))
+    }
+
+    /// #652: each listed pull request's review decision, in one GraphQL read. A number missing
+    /// from the answer is left out, which the caller shows as unknown.
+    async fn review_decisions(
+        &self,
+        auth: &Grant,
+        prs: &[PrBrief],
+    ) -> Result<HashMap<u64, String>, GhError> {
+        auth.ensure(Resource::Pr, Action::Read)?;
+        let Some((owner, name)) = auth.repo().split_once('/') else {
+            return Ok(HashMap::new());
+        };
+        // The numbers come from the upstream's own listing, as integers
+        let fields: String = prs
+            .iter()
+            .map(|p| {
+                format!(
+                    " p{n}: pullRequest(number:{n}){{ reviewDecision }}",
+                    n = p.number
+                )
+            })
+            .collect();
+        let q = format!(
+            "query($owner:String!,$name:String!){{ repository(owner:$owner,name:$name){{{fields} }} }}"
+        );
+        let out = self
+            .graphql(&q, json!({"owner": owner, "name": name}))
+            .await?;
+        let mut map = HashMap::new();
+        for p in prs {
+            let Some(node) = out.pointer(&format!("/data/repository/p{}", p.number)) else {
+                continue;
+            };
+            if node.is_null() {
+                continue;
+            }
+            let d = match node.get("reviewDecision").and_then(Value::as_str) {
+                Some("APPROVED") => "approved",
+                Some("CHANGES_REQUESTED") => "changes_requested",
+                _ => "none",
+            };
+            map.insert(p.number, d.to_string());
+        }
+        Ok(map)
+    }
+
+    /// #652: one page of the repository's milestones. Reading them is reading issues; the
+    /// grants that set one, or filter a pull request listing by one, read them too.
+    pub async fn list_milestones(
+        &self,
+        auth: &Grant,
+        state: &str,
+        per_page: u32,
+        page: u32,
+    ) -> Result<Vec<Milestone>, GhError> {
+        auth.ensure_any(&[
+            (Resource::Issue, Action::Read),
+            (Resource::Pr, Action::Read),
+            (Resource::Issue, Action::Milestone),
+            (Resource::Pr, Action::Milestone),
+        ])?;
+        let path = format!(
+            "/repos/{}/milestones?state={}&per_page={}&page={}",
+            auth.repo(),
+            url_escape(state),
+            per_page.clamp(1, 100),
+            page.max(1)
+        );
         let out: Value = self.rest("GET", &path, None).await?;
         Ok(out
             .as_array()
             .unwrap_or(&Vec::new())
             .iter()
-            .map(|p| PrBrief {
-                number: p.get("number").and_then(Value::as_u64).unwrap_or(0),
-                title: str_at(p, "title"),
-                state: str_at(p, "state"),
-                draft: p.get("draft").and_then(Value::as_bool).unwrap_or(false),
-                author: pointer_str(p, "/user/login"),
-                head: pointer_str(p, "/head/ref"),
-                base: pointer_str(p, "/base/ref"),
-                assignees: logins(p.get("assignees")),
-                html_url: str_at(p, "html_url"),
+            .map(|m| Milestone {
+                number: u64_at(m, "number"),
+                title: str_at(m, "title"),
+                state: str_at(m, "state"),
+                due_on: m.get("due_on").and_then(Value::as_str).map(str::to_string),
+                open_issues: u64_at(m, "open_issues"),
+                closed_issues: u64_at(m, "closed_issues"),
+                html_url: str_at(m, "html_url"),
             })
             .collect())
     }
+
+    /// #652: the milestone titled exactly `title`, open or closed. Never creates one.
+    pub async fn find_milestone(
+        &self,
+        auth: &Grant,
+        title: &str,
+    ) -> Result<Option<Milestone>, GhError> {
+        for page in 1..=5 {
+            let ms = self.list_milestones(auth, "all", 100, page).await?;
+            let last = ms.len() < 100;
+            if let Some(m) = ms.into_iter().find(|m| m.title == title) {
+                return Ok(Some(m));
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// #652: put an issue or a pull request in milestone `number`, or in none.
+    pub async fn set_milestone(
+        &self,
+        auth: &Grant,
+        number: u64,
+        milestone: Option<u64>,
+    ) -> Result<(), GhError> {
+        // A number reaches either kind (see numbered_write_scope), as `assign_issue`
+        auth.ensure_any(&[
+            (Resource::Issue, Action::Milestone),
+            (Resource::Pr, Action::Milestone),
+        ])?;
+        self.rest::<Value>(
+            "PATCH",
+            &format!("/repos/{}/issues/{number}", auth.repo()),
+            Some(json!({ "milestone": milestone })),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// One item of `/pulls`.
+fn pr_brief(p: &Value) -> PrBrief {
+    let mut requested = logins(p.get("requested_reviewers"));
+    if let Some(teams) = p.get("requested_teams").and_then(Value::as_array) {
+        requested.extend(
+            teams
+                .iter()
+                .filter_map(|t| t.get("slug").and_then(Value::as_str))
+                .map(|s| format!("@{s}")),
+        );
+    }
+    PrBrief {
+        number: p.get("number").and_then(Value::as_u64).unwrap_or(0),
+        title: str_at(p, "title"),
+        state: str_at(p, "state"),
+        draft: p.get("draft").and_then(Value::as_bool).unwrap_or(false),
+        author: pointer_str(p, "/user/login"),
+        head: pointer_str(p, "/head/ref"),
+        base: pointer_str(p, "/base/ref"),
+        assignees: logins(p.get("assignees")),
+        html_url: str_at(p, "html_url"),
+        labels: label_names(p),
+        milestone: milestone_title(p),
+        requested_reviewers: requested,
+        review_decision: None,
+        updated_at: str_at(p, "updated_at"),
+    }
+}
+
+/// #652: an item's milestone title, or None when it has none.
+fn milestone_title(v: &Value) -> Option<String> {
+    v.pointer("/milestone/title")
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 /// A string field, or "" when it is absent or null.
@@ -3298,6 +3606,30 @@ fn rollup_state(checks: &[CheckItem]) -> String {
         "pending".to_string()
     } else {
         "success".to_string()
+    }
+}
+
+/// #652: an updated-since value as GitHub writes a time, `YYYY-MM-DDTHH:MM:SSZ`, from that or a
+/// bare `YYYY-MM-DD` (midnight UTC). None for anything else, so the same form compares as text
+/// against `updated_at`.
+pub fn since_timestamp(s: &str) -> Option<String> {
+    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
+    let date_ok = |d: &str| {
+        let p: Vec<&str> = d.split('-').collect();
+        p.len() == 3
+            && p[0].len() == 4
+            && p[1].len() == 2
+            && p[2].len() == 2
+            && p.iter().all(|x| digits(x))
+    };
+    match s.split_once('T') {
+        None if date_ok(s) => Some(format!("{s}T00:00:00Z")),
+        Some((d, t)) if date_ok(d) => {
+            let t = t.strip_suffix('Z')?;
+            let p: Vec<&str> = t.split(':').collect();
+            (p.len() == 3 && p.iter().all(|x| x.len() == 2 && digits(x))).then(|| s.to_string())
+        }
+        _ => None,
     }
 }
 

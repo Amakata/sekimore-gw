@@ -7,12 +7,31 @@ use anyhow::{anyhow, Context};
 use serde_json::Value;
 
 use super::client::AgentClient;
-use super::cmd::{AgentCmd, CiCmd, IssueCmd, PrCmd, ProjectCmd, ReleaseCmd, RepoCmd, SecurityCmd};
+use super::cmd::{
+    AgentCmd, CiCmd, IssueCmd, ListFilters, MilestoneCmd, MilestoneSet, PrCmd, ProjectCmd,
+    ReleaseCmd, RepoCmd, SecurityCmd,
+};
 use super::print::{
     print_ci_log, print_pr_diff, print_pr_status, print_project_items, print_response,
 };
 use super::NAME;
 use crate::api::types::ApiRequest;
+
+/// #652: the list filters shared by `issue list` and `pr list`, onto the request.
+fn apply_filters(req: &mut ApiRequest, f: ListFilters) {
+    req.labels = f.labels.map(|l| split_csv(&l)).unwrap_or_default();
+    req.assignee = f.assignee.unwrap_or_default();
+    req.milestone = f.milestone.unwrap_or_default();
+    req.author = f.author.unwrap_or_default();
+    req.since = f.since.unwrap_or_default();
+    req.sort = f.sort.unwrap_or_default();
+}
+
+fn apply_milestone(req: &mut ApiRequest, m: MilestoneSet) {
+    req.number = m.number;
+    req.milestone = m.milestone.unwrap_or_default();
+    req.clear_milestone = m.clear;
+}
 
 fn split_csv(s: &str) -> Vec<String> {
     s.split(',')
@@ -298,11 +317,26 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     base,
                     limit,
                     json,
+                    filters,
+                    review_requested,
+                    draft,
+                    no_draft,
                 } => {
                     req.state = state;
                     req.base = base.unwrap_or_default();
                     req.first = limit;
+                    apply_filters(&mut req, *filters);
+                    req.review_requested = review_requested.unwrap_or_default();
+                    req.draft_filter = match (draft, no_draft) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    };
                     return call_and_print(&client, leaf, &req, json).await;
+                }
+                PrCmd::Milestone { set } => {
+                    apply_milestone(&mut req, set);
+                    leaf
                 }
             }
         }
@@ -492,12 +526,29 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     assignee,
                     limit,
                     json,
+                    milestone,
+                    author,
+                    since,
+                    sort,
                 } => {
                     req.state = state;
-                    req.labels = labels.map(|l| split_csv(&l)).unwrap_or_default();
-                    req.assignee = assignee.unwrap_or_default();
                     req.first = limit;
+                    apply_filters(
+                        &mut req,
+                        ListFilters {
+                            labels,
+                            assignee,
+                            milestone,
+                            author,
+                            since,
+                            sort,
+                        },
+                    );
                     return call_and_print(&client, leaf, &req, json).await;
+                }
+                IssueCmd::Milestone { set } => {
+                    apply_milestone(&mut req, set);
+                    leaf
                 }
             }
         }
@@ -554,6 +605,16 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.project_id = project_id.unwrap_or_default();
                     req.first = first;
                     leaf
+                }
+            }
+        }
+        AgentCmd::Milestone { cmd } => {
+            let leaf = cmd.path();
+            match cmd {
+                MilestoneCmd::List { state, limit, json } => {
+                    req.state = state;
+                    req.first = limit;
+                    return call_and_print(&client, leaf, &req, json).await;
                 }
             }
         }

@@ -369,6 +369,8 @@ pub async fn dispatch(
         "/issue/unlabel" => issue_unlabel(ctx, req).await,
         "/issue/assign" => issue_assign(ctx, req).await,
         "/issue/unassign" => issue_unassign(ctx, req).await,
+        "/issue/milestone" => issue_milestone(ctx, req).await,
+        "/milestone/list" => milestone_list(ctx, req).await,
         "/project/add-item" => project_add_item(ctx, req).await,
         "/project/update-item" => project_update_item(ctx, req).await,
         "/project/list" => project_list(ctx, req).await,
@@ -1005,9 +1007,30 @@ async fn pr_diff(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiE
     forward(r, "/pr/diff", &auth, req).await
 }
 
+/// #652: the list filters that are the agent's mistake rather than an upstream error. A filter
+/// a listing does not have is refused, not ignored: ignoring it would list everything.
+fn list_filters(req: &ApiRequest, is_pr: bool) -> Result<(), ApiError> {
+    need(
+        req.sort.is_empty() || req.sort == "updated",
+        "sort must be updated",
+    )?;
+    need(
+        req.since.is_empty() || crate::github::since_timestamp(&req.since).is_some(),
+        crate::forge::github::SINCE_FORM,
+    )?;
+    if !is_pr {
+        need(
+            req.review_requested.is_empty() && req.draft_filter.is_none(),
+            "review-requested and draft are filters of pr list",
+        )?;
+    }
+    Ok(())
+}
+
 async fn pr_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     need_repo(req)?;
     list_state(&req.state)?;
+    list_filters(req, true)?;
     let (auth, r) = repo_scope(ctx, req, Resource::Pr, Action::Read)?;
     forward(r, "/pr/list", &auth, req).await
 }
@@ -1027,8 +1050,17 @@ async fn issue_comments(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiRespons
 async fn issue_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     need_repo(req)?;
     list_state(&req.state)?;
+    list_filters(req, false)?;
     let (auth, r) = repo_scope(ctx, req, Resource::Issue, Action::Read)?;
     forward(r, "/issue/list", &auth, req).await
+}
+
+/// #652: a repository's milestones. Reading them is reading issues.
+async fn milestone_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
+    need_repo(req)?;
+    list_state(&req.state)?;
+    let (auth, r) = repo_scope(ctx, req, Resource::Issue, Action::Read)?;
+    forward(r, "/milestone/list", &auth, req).await
 }
 
 // ---- releases (0.2.6) ----
@@ -1303,6 +1335,18 @@ async fn issue_unassign(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiRespons
     )?;
     let (auth, r, _) = numbered_write_scope(ctx, req, Action::Assign).await?;
     forward(r, "/issue/unassign", &auth, req).await
+}
+
+/// #652: set or clear the milestone of an issue (`issue:milestone`) or a pull request
+/// (`pr:milestone`). Neither `issue:update` nor `pr:assign` reaches it.
+async fn issue_milestone(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
+    need_repo(req)?;
+    need(
+        req.number != 0 && (req.milestone.is_empty() == req.clear_milestone),
+        "number and either a milestone or clear are required",
+    )?;
+    let (auth, r, _) = numbered_write_scope(ctx, req, Action::Milestone).await?;
+    forward(r, "/issue/milestone", &auth, req).await
 }
 
 // ---- task-list boxes (#345) ----

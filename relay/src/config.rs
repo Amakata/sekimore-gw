@@ -710,8 +710,20 @@ pub const FORGE_RELAYS: &[&str] = &["github"];
 /// #330: `sgw-agent`'s own first words. A command sidecar's name sits beside them, so it may not
 /// be one of them. A test holds this to the CLI.
 pub const AGENT_COMMANDS: &[&str] = &[
-    "setup", "guide", "whoami", "github", "pr", "issue", "ci", "project", "release", "repo",
-    "security", "search", "help",
+    "setup",
+    "guide",
+    "whoami",
+    "github",
+    "pr",
+    "issue",
+    "ci",
+    "project",
+    "release",
+    "repo",
+    "security",
+    "search",
+    "milestone",
+    "help",
 ];
 
 /// #366: a sidecar's name, a resource it declares, a word of a command or an argument: lower-case

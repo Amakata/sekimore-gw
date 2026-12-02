@@ -120,6 +120,10 @@ endpoints_root! {
             #[command(subcommand)]
             cmd: SecurityCmd,
         },
+        Milestone(_) = t("agent.milestone") => {
+            #[command(subcommand)]
+            cmd: MilestoneCmd,
+        },
         Search("/search/issues") = t("agent.search") => {
             #[arg(help = t("agent.search.query"))]
             query: String,
@@ -129,6 +133,35 @@ endpoints_root! {
             json: bool,
         },
     }
+}
+
+/// #652: the filters `pr list` shares with `issue list` (which keeps its own `--labels` and
+/// `--assignee`, declared before these were).
+#[derive(Args, Debug, Default)]
+pub struct ListFilters {
+    #[arg(long, help = t("agent.pr.list.labels"))]
+    pub labels: Option<String>,
+    #[arg(long, help = t("agent.pr.list.assignee"))]
+    pub assignee: Option<String>,
+    #[arg(long, help = t("agent.list.milestone"))]
+    pub milestone: Option<String>,
+    #[arg(long, help = t("agent.list.author"))]
+    pub author: Option<String>,
+    #[arg(long, help = t("agent.list.since"))]
+    pub since: Option<String>,
+    #[arg(long, value_parser = ["updated"], help = t("agent.list.sort"))]
+    pub sort: Option<String>,
+}
+
+/// #652: `issue milestone` / `pr milestone`: a milestone by title, or `--clear`.
+#[derive(Args, Debug, Default)]
+pub struct MilestoneSet {
+    #[arg(long, help = t("agent.number"))]
+    pub number: u64,
+    #[arg(long, help = t("agent.milestone.title"), required_unless_present = "clear", conflicts_with = "clear")]
+    pub milestone: Option<String>,
+    #[arg(long, help = t("agent.milestone.clear"))]
+    pub clear: bool,
 }
 
 #[derive(Args, Debug, Default)]
@@ -326,6 +359,18 @@ endpoints! {
             limit: u32,
             #[arg(long, help = t("agent.json"))]
             json: bool,
+            #[command(flatten)]
+            filters: Box<ListFilters>,
+            #[arg(long, help = t("agent.pr.list.review_requested"))]
+            review_requested: Option<String>,
+            #[arg(long, help = t("agent.pr.list.draft"), conflicts_with = "no_draft")]
+            draft: bool,
+            #[arg(long, help = t("agent.pr.list.no_draft"))]
+            no_draft: bool,
+        },
+        Milestone("/issue/milestone") = t("agent.pr.milestone") => {
+            #[command(flatten)]
+            set: MilestoneSet,
         },
     }
 }
@@ -523,6 +568,18 @@ endpoints! {
             limit: u32,
             #[arg(long, help = t("agent.json"))]
             json: bool,
+            #[arg(long, help = t("agent.list.milestone"))]
+            milestone: Option<String>,
+            #[arg(long, help = t("agent.list.author"))]
+            author: Option<String>,
+            #[arg(long, help = t("agent.list.since"))]
+            since: Option<String>,
+            #[arg(long, value_parser = ["updated"], help = t("agent.list.sort"))]
+            sort: Option<String>,
+        },
+        Milestone("/issue/milestone") = t("agent.issue.milestone") => {
+            #[command(flatten)]
+            set: MilestoneSet,
         },
     }
 }
@@ -566,6 +623,19 @@ endpoints! {
         List("/release/list") = t("agent.release.list") => {
             #[arg(long, default_value_t = 20, help = t("agent.release.limit"))]
             limit: u32,
+        },
+    }
+}
+
+endpoints! {
+    pub enum MilestoneCmd {
+        List("/milestone/list") = t("agent.milestone.list") => {
+            #[arg(long, default_value = "open", help = t("agent.list.state"))]
+            state: String,
+            #[arg(long, default_value_t = 30, help = t("agent.list.limit"))]
+            limit: u32,
+            #[arg(long, help = t("agent.json"))]
+            json: bool,
         },
     }
 }
