@@ -213,6 +213,19 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   reaches only `host`, through the gateway's 443 passthrough. `host` is reachable from dev too,
   without the credential ([sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)).
 
+## Known limits (0.3.x)
+
+- **A query can still tell whether an issue exists.** A search answers Jira's refusal (400) with a
+  fixed text, but a condition on a key outside the target (`issuekey = OTHER-5`) may be a 400 when
+  the issue does not exist and an empty result when it does. Accepted for 0.3.x.
+- **Both narrowings on writes.** Where a target sets both `read_labels` and `write_labels` (or both
+  `…_types`), a write needs a label (type) that is in both lists: stricter than "one of each", never
+  looser. Lists with none in common are refused when the configuration is loaded.
+- **No sprint filter.** `--version` is the fix version. A sprint name Jira does not know, or a site
+  without Jira Software, would fail the whole query.
+- **`--parent` on Data Center** finds sub-tasks only, not an epic's issues (those are linked through
+  Jira Software's Epic Link, which is not sent). On Cloud it finds both.
+
 ## The Jira API it uses
 
 With `path` set (Data Center only; `path: /jira`), every call below goes under it
