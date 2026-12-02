@@ -12,6 +12,12 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.1 (2026-12-02)
+
+### Enhancement
+
+- `issue list` and `pr list` show the assignees of an item (`assignees: a, b` in the text line, nothing for an unassigned item; `assignees` in `--json`). With a sidecar older than the gateway, the listing works and has no assignees (#647)
+
 ## 0.3.0 (2026-12-01)
 
 The first release of the 0.3 line: the 0.2-compatible version, with the gateway rewritten in Rust and no Python in the image. A 0.2 project's `config.yml` and the `sgw` / `sgw-agent` commands keep working, with the exceptions UPGRADING lists. New behind the gateway, experimental in 0.3.0: forge relays (the GitHub API through a sidecar) and command sidecars. The dev base is on Debian 12 (the plain tag, as in 0.2) or Debian 13 (`-trixie`). Before moving, read "From 0.2 to 0.3" in UPGRADING; from 0.2.88 the move is `sgw update --apply --to 0.3`. The bullets are the changes since 0.2 an operator should know; the prerelease sections below have the rest. Since 0.3.0-beta.2, nothing changed but the version and the documentation.

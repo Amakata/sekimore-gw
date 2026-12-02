@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0 -->
+<!-- reviewed-up-to: 0.3.1 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -86,7 +86,7 @@
 ### 始める前に
 
 - 先にプロジェクトを 0.2 の最新にし（0.2 の `sgw` で `sgw update --apply`）、上の 0.2 の節が求めることを済ませる。
-  0.2.87 からの `sgw update` は 0.2 に留まり、0.3 は案内するだけ（`A newer line is out: 0.3 (newest 0.3.0) …`）。
+  0.2.87 からの `sgw update` は 0.2 に留まり、0.3 は案内するだけ（`A newer line is out: 0.3 (newest 0.3.1) …`）。
   0.2.87 より古い `sgw` は、代わりに 0.3.0 の `sgw` に入れ替わってしまう。先に 0.2.88 を名指しで入れる:
   `sgw self-update --version 0.2.88`（0.2.56 より古い `sgw` には `self-update` が無いので、install.sh に `--version 0.2.88`）。
 - コミットし、ブランチで作業する。戻すときは `git switch` で済む（下）。
@@ -103,11 +103,11 @@
      `sgw update --apply --to 0.3` の中で入れ、それで実行し直す。それまでは 0.2 の `sgw` のまま。
    - **それより古い 0.2 の `sgw`** は `--to` を知らないので、先に 0.3 の `sgw` を版を指定して入れ、手順 2 へ:
      ```sh
-     sgw self-update --version 0.3.0
+     sgw self-update --version 0.3.1
      sgw --version
      ```
      `sgw self-update` は実行中の `sgw` を置き換える（0.2.56 以降）。`install.sh` でも同じものが
-     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0`
+     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.1`
 2. **`sgw update --to 0.3`**: 下見。まだ何も書かない。0.3 の `sgw` は何が動くかを出す（gateway と
    base のピン、雛形のファイル、またぐ UPGRADING の節。この節が先頭）。0.2 の `sgw` が出すのはピンだけ。0.3 の
    雛形は 0.3 の `sgw` に入っているから（0.2.88 からはそう言ってこのガイドを示す。0.2.87 はピンだけで何も言わない）。
