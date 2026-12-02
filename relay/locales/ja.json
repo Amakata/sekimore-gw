@@ -409,6 +409,7 @@
   "sgw.no_port": "サービス '{service}' はコンテナのポート {port} をホストに公開していません",
   "sgw.waiting": "ゲートウェイの起動を待っています",
   "sgw.sgw_older": "sgw {sgw} はプロジェクトが固定している {pin}（{file}）より古い: sgw update を実行してください",
+  "sgw.sidecar_pin_off": "docker-compose.relay.yml がサイドカーを {pins} に固定し、docker-compose.yml のゲートウェイ {gw} と違う: sgw update --apply を実行してください",
   "sgw.recreated": "完了。Web UI の Relay タブを再読み込みしてください（または sgw check）",
   "sgw.recreate.dev_setup": "== dev: 起動中の dev コンテナを新しいゲートウェイに向け直す（sgw-agent setup）",
   "sgw.recreate.dev_setup_failed": "dev の setup が最後まで動きませんでした。dev が古いゲートウェイを向いたままかもしれません。sgw refresh（または dev コンテナの再起動）を実行してください",
