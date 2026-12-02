@@ -265,34 +265,57 @@ impl Settings {
     }
 }
 
-/// #696: `--text` as the words Confluence's full-text search takes. Inside the CQL string the
-/// value is a Lucene query, and Data Center answered a lone `"` with a 500: its query syntax
-/// (`" \ + - ! ( ) { } [ ] ^ ~ * ? : / & |`, `AND` `OR` `NOT`) is taken as spaces and lower
-/// case, so what is searched is words only. Nothing but spaces left is refused.
-fn search_words(t: &str) -> Result<String, WireError> {
-    let spaced: String = t
-        .chars()
-        .map(|c| {
-            if "\"\\+-!(){}[]^~*?:/&|".contains(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let words: Vec<String> = spaced
-        .split_whitespace()
-        .map(|w| match w {
-            "AND" | "OR" | "NOT" | "TO" => w.to_lowercase(),
-            _ => w.to_string(),
-        })
-        .collect();
-    if words.is_empty() {
+/// #696: `--text` as the full-text query Confluence takes inside the CQL string. That value is
+/// a Lucene query, and Data Center answered a lone `"` with a 500, so it is rebuilt to be one
+/// Lucene reads: words; `"…"` phrases (a quote without its pair is refused); `*` and `?` inside or
+/// at the end of a word (a leading one is dropped). The rest of Lucene's syntax (`\ + - ! ( ) { }
+/// [ ] ^ ~ : / & |`, and `*` `?` inside a phrase) counts as a space, and `AND` `OR` `NOT` `TO` as
+/// words in lower case. [`quote`] then makes it a CQL string. Nothing left to look for is refused.
+fn search_text(t: &str) -> Result<String, WireError> {
+    fn words(s: &str, wild: bool) -> Vec<String> {
+        s.chars()
+            .map(|c| {
+                if "\\+-!(){}[]^~:/&|".contains(c) || (!wild && "*?".contains(c)) {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .filter_map(|w| {
+                let w = w.trim_start_matches(['*', '?']);
+                match w {
+                    "" => None,
+                    "AND" | "OR" | "NOT" | "TO" => Some(w.to_lowercase()),
+                    _ => Some(w.to_string()),
+                }
+            })
+            .collect()
+    }
+    if t.matches('"').count() % 2 == 1 {
         return Err(bad(
-            "--text: no words to look for (quotes, wildcards and operators are not taken)",
+            "--text: a quote without its pair; a phrase is \"two words\"",
         ));
     }
-    Ok(words.join(" "))
+    let mut out: Vec<String> = Vec::new();
+    // outside, inside, outside, … a phrase
+    for (i, part) in t.split('"').enumerate() {
+        if i % 2 == 0 {
+            out.extend(words(part, true));
+        } else {
+            let ws = words(part, false);
+            if !ws.is_empty() {
+                out.push(format!("\"{}\"", ws.join(" ")));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(bad(
+            "--text: no words to look for (query operators and a leading wildcard are not taken)",
+        ));
+    }
+    Ok(out.join(" "))
 }
 
 /// A CQL string literal.
@@ -495,7 +518,7 @@ impl Confluence {
                     "--text: one line of 1 to {SEARCH_MAX} characters"
                 )));
             }
-            cql.push_str(&format!(" and text ~ {}", quote(&search_words(t)?)));
+            cql.push_str(&format!(" and text ~ {}", quote(&search_text(t)?)));
         }
         let recent = Recent::read(call)?;
         if let Some(a) = &recent.author {
@@ -899,8 +922,8 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page show --target <t> --page <id>` shows a page as text (target, read)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
-             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`); a deeper branch is folded as `… (N children)` (target, read)\n\
-             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages for the words (quotes, wildcards and operators count as spaces) (target, read)\n\
+             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
+             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
