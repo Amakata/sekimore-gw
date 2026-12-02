@@ -150,13 +150,17 @@ fn next_cursor(v: &Value, deployment: Deployment) -> Option<String> {
     let link = v["_links"]["next"].as_str()?;
     match deployment {
         Deployment::Cloud => query_param(link, "cursor"),
-        Deployment::DataCenter => {
-            query_param(link, "start").or_else(|| match (v["start"].as_u64(), v["size"].as_u64()) {
-                (Some(start), Some(size)) if size > 0 => Some((start + size).to_string()),
-                _ => None,
-            })
-        }
+        Deployment::DataCenter => next_start(v),
     }
+}
+
+/// The `start` of a v1 listing's next page: from `_links.next`, else where this page ended.
+fn next_start(v: &Value) -> Option<String> {
+    let link = v["_links"]["next"].as_str()?;
+    query_param(link, "start").or_else(|| match (v["start"].as_u64(), v["size"].as_u64()) {
+        (Some(start), Some(size)) if size > 0 => Some((start + size).to_string()),
+        _ => None,
+    })
 }
 
 /// A page as the v1 API gives it (Data Center's content, and search results on both): `None`
@@ -403,6 +407,73 @@ impl<'a> Api<'a> {
             skipped: results.len() - pages.len(),
             pages,
             next: next_cursor(&v, self.deployment),
+        })
+    }
+
+    /// #670: one page of the space's top-level pages (`depth=root`), each with where it is as
+    /// far as the call says: Data Center's v1 content of the space (paged by `start`), Cloud's v2
+    /// pages of the space (paged by its cursor; no labels, and a page above it only as
+    /// `parentId`).
+    pub async fn space_top(&self, key: &str, next: Option<&str>) -> Result<Found, WireError> {
+        if self.deployment == Deployment::Cloud {
+            return self.cloud_space_top(key, next).await;
+        }
+        let start = next;
+        let mut path = format!(
+            "{}/space/{}/content/page?depth=root&limit=100&expand=space,ancestors,metadata.labels,version",
+            self.v1(),
+            enc(key)
+        );
+        if let Some(s) = start {
+            path.push_str(&format!("&start={}", enc(s)));
+        }
+        let v = self.get_ok(&path, "the space's top pages").await?;
+        let results = v["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pages: Vec<Page> = results.iter().filter_map(from_v1).collect();
+        Ok(Found {
+            skipped: results.len() - pages.len(),
+            pages,
+            next: next_start(&v),
+        })
+    }
+
+    async fn cloud_space_top(&self, key: &str, cursor: Option<&str>) -> Result<Found, WireError> {
+        let space = self.cloud_space_id(key).await?;
+        let mut path =
+            format!("/wiki/api/v2/spaces/{space}/pages?depth=root&status=current&limit=250");
+        if let Some(c) = cursor {
+            path.push_str(&format!("&cursor={}", enc(c)));
+        }
+        let v = self.get_ok(&path, "the space's top pages").await?;
+        let results = v["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pages: Vec<Page> = results
+            .iter()
+            .filter(|x| x["status"].as_str() == Some("current"))
+            .filter_map(|x| {
+                Some(Page {
+                    id: id_of(&x["id"])?,
+                    title: x["title"].as_str().unwrap_or_default().to_string(),
+                    // the space asked for, where the page says it is in it
+                    space: (id_of(&x["spaceId"]).as_deref() == Some(space.as_str()))
+                        .then(|| key.to_string()),
+                    // at the top only where it has no parent; else read by id
+                    ancestors: x["parentId"].is_null().then(Vec::new),
+                    ..Page::default()
+                })
+            })
+            .collect();
+        Ok(Found {
+            skipped: results.len() - pages.len(),
+            pages,
+            next: v["_links"]["next"]
+                .as_str()
+                .and_then(|l| query_param(l, "cursor")),
         })
     }
 
