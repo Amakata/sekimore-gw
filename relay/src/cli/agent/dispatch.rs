@@ -7,12 +7,31 @@ use anyhow::{anyhow, Context};
 use serde_json::Value;
 
 use super::client::AgentClient;
-use super::cmd::{AgentCmd, CiCmd, IssueCmd, PrCmd, ProjectCmd, ReleaseCmd, RepoCmd, SecurityCmd};
+use super::cmd::{
+    AgentCmd, CiCmd, IssueCmd, ListFilters, MilestoneCmd, MilestoneSet, PrCmd, ProjectCmd,
+    ReleaseCmd, RepoCmd, SecurityCmd,
+};
 use super::print::{
     print_ci_log, print_pr_diff, print_pr_status, print_project_items, print_response,
 };
 use super::NAME;
 use crate::api::types::ApiRequest;
+
+/// #652: the list filters shared by `issue list` and `pr list`, onto the request.
+fn apply_filters(req: &mut ApiRequest, f: ListFilters) {
+    req.labels = f.labels.map(|l| split_csv(&l)).unwrap_or_default();
+    req.assignee = f.assignee.unwrap_or_default();
+    req.milestone = f.milestone.unwrap_or_default();
+    req.author = f.author.unwrap_or_default();
+    req.since = f.since.unwrap_or_default();
+    req.sort = f.sort.unwrap_or_default();
+}
+
+fn apply_milestone(req: &mut ApiRequest, m: MilestoneSet) {
+    req.number = m.number;
+    req.milestone = m.milestone.unwrap_or_default();
+    req.clear_milestone = m.clear;
+}
 
 fn split_csv(s: &str) -> Vec<String> {
     s.split(',')
@@ -298,11 +317,26 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     base,
                     limit,
                     json,
+                    filters,
+                    review_requested,
+                    draft,
+                    no_draft,
                 } => {
                     req.state = state;
                     req.base = base.unwrap_or_default();
                     req.first = limit;
-                    return call_and_print(&client, leaf, &req, json).await;
+                    apply_filters(&mut req, *filters);
+                    req.review_requested = review_requested.unwrap_or_default();
+                    req.draft_filter = match (draft, no_draft) {
+                        (true, _) => Some(true),
+                        (_, true) => Some(false),
+                        _ => None,
+                    };
+                    return call_list(&client, leaf, &req, json, true).await;
+                }
+                PrCmd::Milestone { set } => {
+                    apply_milestone(&mut req, set);
+                    leaf
                 }
             }
         }
@@ -492,12 +526,29 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     assignee,
                     limit,
                     json,
+                    milestone,
+                    author,
+                    since,
+                    sort,
                 } => {
                     req.state = state;
-                    req.labels = labels.map(|l| split_csv(&l)).unwrap_or_default();
-                    req.assignee = assignee.unwrap_or_default();
                     req.first = limit;
-                    return call_and_print(&client, leaf, &req, json).await;
+                    apply_filters(
+                        &mut req,
+                        ListFilters {
+                            labels,
+                            assignee,
+                            milestone,
+                            author,
+                            since,
+                            sort,
+                        },
+                    );
+                    return call_list(&client, leaf, &req, json, false).await;
+                }
+                IssueCmd::Milestone { set } => {
+                    apply_milestone(&mut req, set);
+                    leaf
                 }
             }
         }
@@ -554,6 +605,16 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.project_id = project_id.unwrap_or_default();
                     req.first = first;
                     leaf
+                }
+            }
+        }
+        AgentCmd::Milestone { cmd } => {
+            let leaf = cmd.path();
+            match cmd {
+                MilestoneCmd::List { state, limit, json } => {
+                    req.state = state;
+                    req.first = limit;
+                    return call_and_print(&client, leaf, &req, json).await;
                 }
             }
         }
@@ -694,6 +755,50 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// #652: `issue list` / `pr list`. A gateway before #652 drops the filters it does not know and
+/// lists everything, which would read as the filtered answer; its items carry no `updated_at`,
+/// so a filtered listing without one is refused rather than printed.
+async fn call_list(
+    client: &AgentClient,
+    path: &str,
+    req: &ApiRequest,
+    json: bool,
+    is_pr: bool,
+) -> anyhow::Result<i32> {
+    let new_filter = !req.milestone.is_empty()
+        || !req.author.is_empty()
+        || !req.since.is_empty()
+        || !req.sort.is_empty()
+        || !req.review_requested.is_empty()
+        || req.draft_filter.is_some()
+        || (is_pr && (!req.labels.is_empty() || !req.assignee.is_empty()));
+    let resp = client.call(path, req).await?;
+    if !resp.ok {
+        eprintln!("{NAME}: {}", resp.error.unwrap_or_default());
+        return Ok(1);
+    }
+    if new_filter && predates_652(resp.raw.as_ref()) {
+        eprintln!(
+            "{NAME}: the gateway predates these filters and listed without them; \
+             it needs sekimore-gw 0.3.2 or later"
+        );
+        return Ok(1);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp.raw)?);
+    } else if let Some(m) = &resp.message {
+        println!("{m}");
+    }
+    Ok(0)
+}
+
+/// Whether a listing's items come from a gateway before #652: they have no `updated_at`.
+fn predates_652(raw: Option<&Value>) -> bool {
+    raw.and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .is_some_and(|i| i.get("updated_at").is_none())
+}
+
 /// 0.2.8: the read commands all share one shape — call, then print either the raw JSON or the
 /// human-readable message the relay already rendered.
 async fn call_and_print(
@@ -713,4 +818,21 @@ async fn call_and_print(
         println!("{m}");
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// #652: what a gateway before #652 lists has no `updated_at` on an item; an empty listing
+    /// cannot tell, and is printed.
+    #[test]
+    fn a_listing_from_an_older_gateway_is_told_apart() {
+        let old = json!([{"number": 1, "title": "t", "assignees": []}]);
+        let new = json!([{"number": 1, "title": "t", "updated_at": "2026-12-01T00:00:00Z"}]);
+        assert!(super::predates_652(Some(&old)));
+        assert!(!super::predates_652(Some(&new)));
+        assert!(!super::predates_652(Some(&json!([]))));
+        assert!(!super::predates_652(None));
+    }
 }

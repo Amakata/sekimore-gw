@@ -261,7 +261,8 @@ fn read_only_repositories_list_no_writes() {
 /// the markup, with its controls bound in its script. The page changed too much for "the record
 /// less these pieces" to say anything, so this holds the rest of each answer to the record and
 /// the page to the one the 0.2 line serves: its tests pin the same hash
-/// (`tests/unit/test_web_ui.py`, `DASHBOARD_SHA256`). The response headers the page gained
+/// (`tests/unit/test_web_ui.py`, `DASHBOARD_SHA256`), but for #652: the page lists
+/// `issue:milestone` and `pr:milestone`, which the 0.2 line does not have. The response headers the page gained
 /// (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`) are not in the record,
 /// which holds no such header; `webui::tests` checks them.
 #[test]
@@ -269,7 +270,7 @@ fn the_dashboard_departs_only_by_its_page() {
     use sha2::{Digest, Sha256};
     const RECORDED: &str = "2594164411186680f070e391b62d7aad0d3a4ccee5f4c3d0aef2ac21081e68a3";
     const DASHBOARD_SHA256: &str =
-        "bd116aee7aaa1b6e1434c44caa2bbaff4ece85986f0dfaa1932de7871a8afcba";
+        "ee3312c3b5182688c0ea4cae452869acd04710b0329ebee55952c8a39b2ce722";
     let now = hex::encode(Sha256::digest(include_str!(
         "../../src/webui/dashboard.html"
     )));

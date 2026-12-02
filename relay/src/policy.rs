@@ -81,6 +81,10 @@ pub enum Action {
     /// Separate from `Update` / `CommentUpdate`: flipping one box is far less than rewriting what
     /// a person wrote, and the relay writes only the one character
     Check,
+    /// #652: set or clear an issue's or a pull request's milestone. Separate from `Update` and
+    /// `Assign`: which release a change goes into is a planning decision a project may keep
+    /// with people
+    Milestone,
 }
 
 impl Resource {
@@ -117,6 +121,7 @@ impl Resource {
                 CommentDelete,
                 Resolve,
                 Check,
+                Milestone,
             ],
             Resource::Issue => &[
                 Create,
@@ -129,6 +134,7 @@ impl Resource {
                 CommentUpdate,
                 CommentDelete,
                 Check,
+                Milestone,
             ],
             Resource::Project => &[Read, AddItem, UpdateItem],
             Resource::Repo => &[Read],
@@ -172,6 +178,7 @@ impl Action {
             Action::CommentDelete => "comment_delete",
             Action::Resolve => "resolve",
             Action::Check => "check",
+            Action::Milestone => "milestone",
             Action::Dismiss => "dismiss",
         }
     }
@@ -223,6 +230,7 @@ pub fn parse_permission(s: &str) -> Result<(Resource, Action), String> {
         "comment_delete" => Action::CommentDelete,
         "resolve" => Action::Resolve,
         "check" => Action::Check,
+        "milestone" => Action::Milestone,
         "dismiss" => Action::Dismiss,
         other => return Err(format!("unknown action {other:?}")),
     };
@@ -2188,7 +2196,8 @@ mod tests {
         //   (#172: posting is not the authority to rewrite or remove)
         // + pr:resolve (0.2.59: settling someone else's review note is not answering it)
         // + pr:check, issue:check (#345: ticking a box is far less than rewriting a body)
-        assert_eq!(all_permission_keys().len(), 36);
+        // + pr:milestone, issue:milestone (#652: planning a release is not editing a body)
+        assert_eq!(all_permission_keys().len(), 38);
         assert!(parse_permission("issue:check").is_ok() && parse_permission("pr:check").is_ok());
         assert!(parse_permission("project:check").is_err());
         // dismissing is not a kind of reading, and reading is not a kind of dismissing

@@ -50,6 +50,10 @@ sekimore pr diff --number N [--path p]                        [pr:read]  one fil
                                                               #   pass these numbers to pr review --comment
                                                               #   --before <previous end> for the rest
 sekimore pr list [--state open]                               [pr:read]  number, state, title, author, branches; assignees when it has any
+                                                              #   then milestone, review requested, approved / changes requested
+                                                              #   --milestone T|none --assignee A|none --author A --labels a,b
+                                                              #   --review-requested A --draft|--no-draft --since YYYY-MM-DD
+                                                              #   --sort updated (newest first; the line ends with the date)
 sekimore pr status --number N                                 [pr:read]  CI checks (--json for machine-readable output)
 sekimore pr merge --number N                                  [pr:merge]  --method squash|merge|rebase if the repository requires one
                                                               #   --delete-branch also deletes the head branch, if the operator allows it
@@ -91,6 +95,8 @@ sekimore issue view --number N                                [issue:read]  titl
 sekimore issue comments --number N                            [issue:read]
 sekimore issue list [--state open] [--labels bug]             [issue:read]  number, state, title, author, comments; assignees when it has any
                                                               #   --assignee alice for one person's; --json carries assignees as logins
+                                                              #   --assignee none --milestone T|none --author A --since YYYY-MM-DD
+                                                              #   --sort updated; the line adds the milestone when it has one
 sekimore issue update --number N [--title "…"] [--body="…"]    [issue:update]  the body is the change instruction; do not rewrite what a person wrote
 sekimore issue tasks --number N [--comment-id C]              [issue:read]  the task-list boxes, each with its id
 sekimore issue check --number N --match "text"                [issue:check]  tick one box instead of rewriting the body
@@ -101,7 +107,11 @@ sekimore issue label --number N --labels bug                  [issue:label]
 sekimore issue unlabel --number N --labels bug                [issue:label]  the inverse of label
 sekimore issue assign --number N --assignees alice            [issue:assign]
 sekimore issue unassign --number N --assignees alice          [issue:assign]  the inverse of assign
-sekimore search "is:open label:bug"                           [search:read]  across every repository in the project
+sekimore milestone list [--state open|closed|all]             [issue:read]  title, state, due date, open / closed counts
+                                                              #   a project with a sidecar named milestone: sekimore github milestone …
+sekimore issue milestone --number N --milestone "0.3.2"       [issue:milestone]  --clear takes it out; an unknown title is refused
+sekimore pr milestone --number N --milestone "0.3.2"          [pr:milestone]  the same for a pull request
+sekimore search "is:open label:bug"                           [search:read]  across every repository in the project; assignees and milestone when set
 sekimore repo vocabulary                                      [repo:read]  the labels and assignable users of this repository
 sekimore release create --tag vX.Y.Z                          [release:create]  after the tag is pushed; GitHub generates the notes
 sekimore release view --tag vX.Y.Z                            [release:read]

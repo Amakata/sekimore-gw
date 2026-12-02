@@ -157,6 +157,28 @@ pub struct ApiRequest {
     /// #344: where `project list` continues — the cursor the previous page ended at
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub after: String,
+    /// #652: a milestone by title — the filter of `issue list` / `pr list` (`none` for items
+    /// without one), and what `issue milestone` sets
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub milestone: String,
+    /// #652: `issue milestone --clear`
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_milestone: bool,
+    /// #652: list filters. `author` is who opened it; `review_requested` whose review a pull
+    /// request waits on; `since` an updated-since date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub review_requested: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub since: String,
+    /// #652: `pr list --draft` / `--no-draft`. Not `draft` (a release's) nor `pr_draft` (which
+    /// way `pr draft` moves one): absent lists both
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_filter: Option<bool>,
+    /// #652: `updated` lists the most recently updated first; empty keeps the upstream's order
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sort: String,
 }
 
 fn is_false(b: &bool) -> bool {

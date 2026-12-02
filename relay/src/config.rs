@@ -940,6 +940,11 @@ pub const AGENT_COMMANDS: &[&str] = &[
     "security", "search", "help",
 ];
 
+/// #652: first words the CLI took after a command sidecar could be named. A configuration with a
+/// sidecar by one of these names loads as it did and the sidecar keeps the word; the CLI's own
+/// command is then reached as `github <word>`.
+pub const AGENT_COMMANDS_SINCE_SIDECARS: &[&str] = &["milestone"];
+
 /// #366: a sidecar's name, a resource it declares, a word of a command or an argument: lower-case
 /// letters, digits, `_` and `-`, starting with a letter. Each ends up as a CLI word and in a
 /// permission key, so nothing that needs quoting.

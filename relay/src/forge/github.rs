@@ -16,7 +16,10 @@ use url::Url;
 use super::{Answer, ForgeRelay, Grant, OpenPrError, OpenedPr, Query, ReleaseRef, Resolved};
 use crate::api::types::{ApiRequest, ApiResponse};
 use crate::api::ApiError;
-use crate::github::{CiLogPage, CommentItem, GhError, GitHub, SecurityAlert};
+use crate::github::{
+    since_timestamp, CiLogPage, CommentItem, GhError, GitHub, ListFilter, MilestoneFilter,
+    SecurityAlert,
+};
 use crate::policy::{Action, Resource};
 
 /// GitHub (github.com or a GHES), one upstream per instance.
@@ -162,6 +165,8 @@ impl ForgeRelay for GitHubRelay {
             "/issue/unlabel" => issue_unlabel(gh, g, req).await,
             "/issue/assign" => issue_assign(gh, g, req).await,
             "/issue/unassign" => issue_unassign(gh, g, req).await,
+            "/issue/milestone" => issue_milestone(gh, g, req).await,
+            "/milestone/list" => milestone_list(gh, g, req).await,
             "/project/add-item" => project_add_item(gh, g, req, resolved).await,
             "/project/update-item" => project_update_item(gh, g, req, resolved).await,
             "/project/list" => project_list(gh, g, req, resolved).await,
@@ -711,7 +716,8 @@ async fn pr_diff(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 
 async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
-    let prs = gh
+    let f = list_filter(gh, g, req).await?;
+    let (prs, capped) = gh
         .list_pull_requests(
             g,
             state,
@@ -720,16 +726,18 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
             } else {
                 Some(&req.base)
             },
+            &f,
             limit_or(req.first, 20),
         )
         .await?;
-    let msg = if prs.is_empty() {
+    let shows_updated = shows_updated(req);
+    let mut msg = if prs.is_empty() {
         format!("no {state} pull requests")
     } else {
         prs.iter()
             .map(|p| {
                 format!(
-                    "#{} [{}{}] {} ({}, {} ← {}{})",
+                    "#{} [{}{}] {} ({}, {} ← {}{}{}{}{}{})",
                     p.number,
                     p.state,
                     if p.draft { ", draft" } else { "" },
@@ -737,17 +745,104 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
                     p.author,
                     p.base,
                     p.head,
-                    assignees_part(&p.assignees)
+                    assignees_part(&p.assignees),
+                    milestone_part(&p.milestone),
+                    list_part("review requested", &p.requested_reviewers),
+                    match p.review_decision.as_deref() {
+                        Some("approved") => ", approved",
+                        Some("changes_requested") => ", changes requested",
+                        _ => "",
+                    },
+                    updated_part(shows_updated, &p.updated_at),
                 )
             })
             .collect::<Vec<_>>()
             .join("\n")
     };
+    if capped {
+        msg.push_str(&format!(
+            "\n(read the newest {} pull requests and stopped; narrow with --state, --base or --since)",
+            crate::github::PR_SCAN_CAP
+        ));
+    }
     Ok(ApiResponse {
         message: Some(msg),
         raw: serde_json::to_value(&prs).ok(),
         ..ApiResponse::ok()
     })
+}
+
+/// #652: the filters of `issue list` / `pr list`, with a milestone title found by its number.
+/// A title the repository does not have is the caller's mistake, not an unfiltered listing.
+async fn list_filter(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ListFilter, ApiError> {
+    let since = if req.since.is_empty() {
+        String::new()
+    } else {
+        since_timestamp(&req.since).ok_or_else(|| ApiError::bad_request(SINCE_FORM))?
+    };
+    Ok(ListFilter {
+        labels: req.labels.clone(),
+        assignee: req.assignee.clone(),
+        author: req.author.clone(),
+        milestone: match req.milestone.as_str() {
+            "" => MilestoneFilter::Any,
+            "none" => MilestoneFilter::None,
+            title => {
+                let m = gh
+                    .find_milestone(g, title)
+                    .await?
+                    .ok_or_else(|| no_such_milestone(title, g))?;
+                MilestoneFilter::Is {
+                    number: m.number,
+                    title: m.title,
+                }
+            }
+        },
+        review_requested: req.review_requested.clone(),
+        draft: req.draft_filter,
+        since,
+        sort_updated: req.sort == "updated",
+    })
+}
+
+/// #652: what `--since` takes, for the message that refuses anything else.
+pub const SINCE_FORM: &str = "since must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ";
+
+fn no_such_milestone(title: &str, g: &Grant) -> ApiError {
+    ApiError::bad_request(format!(
+        "{} has no milestone titled {title:?}; sekimore milestone list --state all shows them",
+        g.repo()
+    ))
+}
+
+/// #652: a listing shows when each item was last updated only when that is what it was asked
+/// about — sorted by it, or narrowed by it — so a 0.3.1 command line prints the lines it did.
+fn shows_updated(req: &ApiRequest) -> bool {
+    req.sort == "updated" || !req.since.is_empty()
+}
+
+fn updated_part(show: bool, updated_at: &str) -> String {
+    if show && !updated_at.is_empty() {
+        format!(", updated {}", updated_at.get(..10).unwrap_or(updated_at))
+    } else {
+        String::new()
+    }
+}
+
+/// #652: `, milestone: 0.3.2`, or nothing for an item in none.
+fn milestone_part(m: &Option<String>) -> String {
+    m.as_deref()
+        .map(|t| format!(", milestone: {t}"))
+        .unwrap_or_default()
+}
+
+/// `, <label>: a, b`, or nothing for an empty list.
+fn list_part(label: &str, v: &[String]) -> String {
+    if v.is_empty() {
+        String::new()
+    } else {
+        format!(", {label}: {}", v.join(", "))
+    }
 }
 
 /// 0.2.7: ask people to review a pull request.
@@ -775,11 +870,7 @@ async fn pr_request_review(
 /// #644: what a listing line says about who an item is assigned to — the label and separator
 /// `issue view` uses — or nothing at all for an unassigned one, which is most of them.
 fn assignees_part(logins: &[String]) -> String {
-    if logins.is_empty() {
-        String::new()
-    } else {
-        format!(", assignees: {}", logins.join(", "))
-    }
+    list_part("assignees", logins)
 }
 
 /// One issue. GitHub serves pull requests from this endpoint too, so the answer says which it got
@@ -832,19 +923,11 @@ async fn issue_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiR
 
 async fn issue_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
+    let f = list_filter(gh, g, req).await?;
     let issues = gh
-        .list_issues(
-            g,
-            state,
-            &req.labels,
-            if req.assignee.is_empty() {
-                None
-            } else {
-                Some(&req.assignee)
-            },
-            limit_or(req.first, 20),
-        )
+        .list_issues(g, state, &f, limit_or(req.first, 20))
         .await?;
+    let shows_updated = shows_updated(req);
     let msg = if issues.is_empty() {
         format!("no {state} issues")
     } else {
@@ -852,13 +935,15 @@ async fn issue_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
             .iter()
             .map(|i| {
                 format!(
-                    "#{} [{}] {} ({}, {} comments{})",
+                    "#{} [{}] {} ({}, {} comments{}{}{})",
                     i.number,
                     i.state,
                     i.title,
                     i.author,
                     i.comments,
-                    assignees_part(&i.assignees)
+                    assignees_part(&i.assignees),
+                    milestone_part(&i.milestone),
+                    updated_part(shows_updated, &i.updated_at),
                 )
             })
             .collect::<Vec<_>>()
@@ -867,6 +952,66 @@ async fn issue_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
     Ok(ApiResponse {
         message: Some(msg),
         raw: serde_json::to_value(&issues).ok(),
+        ..ApiResponse::ok()
+    })
+}
+
+/// #652: put an issue or a pull request in a milestone the repository has, or take it out of
+/// one. A title that names none is refused: GitHub would not create one, and neither does this.
+async fn issue_milestone(
+    gh: &GitHub,
+    g: &Grant,
+    req: &ApiRequest,
+) -> Result<ApiResponse, ApiError> {
+    let (number, msg) = if req.clear_milestone {
+        (None, format!("cleared the milestone of #{}", req.number))
+    } else {
+        let m = gh
+            .find_milestone(g, &req.milestone)
+            .await?
+            .ok_or_else(|| no_such_milestone(&req.milestone, g))?;
+        (
+            Some(m.number),
+            format!("put #{} in milestone {}", req.number, m.title),
+        )
+    };
+    gh.set_milestone(g, req.number, number).await?;
+    Ok(ApiResponse {
+        number: Some(req.number),
+        message: Some(msg),
+        ..ApiResponse::ok()
+    })
+}
+
+/// #652: the repository's milestones, with how far along each is.
+async fn milestone_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
+    let state = state_or_open(&req.state);
+    let ms = gh
+        .list_milestones(g, state, limit_or(req.first, 30), 1)
+        .await?;
+    let msg = if ms.is_empty() {
+        format!("no {state} milestones")
+    } else {
+        ms.iter()
+            .map(|m| {
+                format!(
+                    "{} [{}]{}, {} open / {} closed",
+                    m.title,
+                    m.state,
+                    m.due_on
+                        .as_deref()
+                        .map(|d| format!(" due {}", d.get(..10).unwrap_or(d)))
+                        .unwrap_or_default(),
+                    m.open_issues,
+                    m.closed_issues
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    Ok(ApiResponse {
+        message: Some(msg),
+        raw: serde_json::to_value(&ms).ok(),
         ..ApiResponse::ok()
     })
 }
@@ -1135,11 +1280,20 @@ async fn search_issues(
     let msg = if hits.is_empty() {
         "no match in this project".to_string()
     } else {
+        // #652: the updated time when the query sorts by it, as `issue list --sort updated`
+        let shows_updated = req.query.contains("sort:updated");
         hits.iter()
             .map(|h| {
                 format!(
-                    "{}#{} [{}] {} ({})",
-                    h.repository, h.number, h.state, h.title, h.kind
+                    "{}#{} [{}] {} ({}{}{}{})",
+                    h.repository,
+                    h.number,
+                    h.state,
+                    h.title,
+                    h.kind,
+                    assignees_part(&h.assignees),
+                    milestone_part(&h.milestone),
+                    updated_part(shows_updated, &h.updated_at),
                 )
             })
             .collect::<Vec<_>>()

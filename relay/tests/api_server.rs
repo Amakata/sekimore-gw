@@ -2369,18 +2369,19 @@ async fn pr_list_shows_the_branches_and_honours_base() {
         msg.contains("#41 [open] Older change (alice, main ← sekimore/topic)\n"),
         "{msg}"
     );
-    // #644: an assigned one says so; a requested reviewer is not an assignee and is not shown
+    // #644: an assigned one says so; a requested reviewer is not an assignee. #652 shows the
+    // reviewer too, after the assignees and under its own word
     assert!(
         msg.contains(
-            "#43 [open, draft] Tidy the parser (alice, main ← sekimore/parser, assignees: bob)"
+            "#43 [open, draft] Tidy the parser (alice, main ← sekimore/parser, assignees: bob, \
+             review requested: carol"
         ),
         "{msg}"
     );
-    assert!(!msg.contains("carol"), "{msg}");
     let raw = resp.raw.expect("raw pull requests");
     assert_eq!(raw[0]["assignees"], serde_json::json!([]));
     assert_eq!(raw[1]["assignees"], serde_json::json!(["bob"]));
-    assert!(raw[1].get("requested_reviewers").is_none(), "{raw}");
+    assert_eq!(raw[1]["requested_reviewers"], serde_json::json!(["carol"]));
     assert!(!raw.to_string().contains("avatar"), "{raw}");
     let path = &recorded(&f.recorder)[0].path;
     assert!(
