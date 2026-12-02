@@ -3,11 +3,10 @@
 For people writing a **command sidecar**: a small service that gives the agent commands of its own
 (`sgw-agent notes note add …`), checked and audited by the gateway. sekimore-gw 0.3.0 and later.
 
-> **Experimental in 0.3.0.** The wire format, the queries and the permission names a sidecar
-> declares may change in 0.3.x. A sidecar is updated together with the gateway: `sgw recreate`
-> moves both, so run a sidecar built from the same release as the gateway. A sidecar built outside
-> this repository is not supported yet; version negotiation (Issue #594) and the permission shape
-> (Issue #412) come first.
+> **Experimental in 0.3.** The permission names a sidecar declares may still change in 0.3.x
+> (Issue #412). The wire format is versioned ([Protocol version](#protocol-version)): a gateway
+> refuses a sidecar whose version it does not speak, and says which side to update. A sidecar
+> built outside this repository is not supported until #412 is settled.
 >
 > What 0.3.0 does promise: a 0.2 project's `config.yml` and the `sgw` / `sgw-agent` commands 0.2
 > had keep working ([UPGRADING](../UPGRADING.md#from-02-to-03) lists the exceptions).
@@ -52,7 +51,74 @@ The sidecar decides nothing. What reaches it is already allowed.
 - The sidecar creates the socket: remove a stale one, bind, `chmod 0660`.
 - Answer every request you understand with **HTTP 200**. A non-2xx status means "the sidecar is
   broken": the agent gets 503 and the audit gets `sidecar_unavailable`. Report a failed command
-  in the `error` field instead (below).
+  in the `error` field instead (below), and one you do not have in `unsupported`.
+
+## Protocol version
+
+The gateway and the sidecar agree on a version before the first call.
+
+1. Every request from the gateway carries two headers:
+
+   | Header | Value |
+   |---|---|
+   | `Sekimore-Protocol` | The versions the gateway speaks, comma-separated: `1` |
+   | `Sekimore-Features` | The optional features the gateway offers, comma-separated. Empty in protocol 1 |
+
+2. `GET /describe` answers `protocol`: the one version, of those listed, the sidecar speaks for
+   this gateway (the highest both speak), and `features`: the optional features it has.
+3. The gateway connects a sidecar only when `protocol` is one it speaks. Otherwise every call
+   answers 503, audited as `sidecar_refused`, with both versions and what to update:
+
+   ```
+   the sidecar (notes 0.9.0) speaks protocol 2, and this gateway (sekimore-gw 0.3.x) speaks
+   protocol 1; update the gateway (sgw update, then sgw recreate), or use a notes sidecar that
+   speaks protocol 1
+   ```
+
+   A describe without `protocol` is from before versions were negotiated (0.3.0, 0.3.1). It is
+   connected as that protocol ([below](#compatibility-rule)).
+
+`name`, `version`, `protocol` and `features` keep their meaning in every version: the gateway reads
+them first, so a sidecar of another version is told so rather than "not readable".
+
+| Protocol | Gateway | Changes |
+|---|---|---|
+| 1 | 0.3.2 | This document |
+
+### Compatibility rule
+
+**No `protocol`** — a sidecar of 0.3.0 or 0.3.1. Connected as it was, without optional features
+(its `features` are not read); the gateway logs one line asking to update it. A forge relay sidecar
+of that age refuses a newer query with its own parse error, and the gateway refuses what needed
+the answer (503, never done unchecked). Write `protocol` in a new sidecar.
+
+**No version change** — either side may add, and the other ignores what it does not know:
+
+- an optional field in any request, reply or describe. Unknown fields are ignored, never refused;
+- an optional feature name. Unknown names are ignored;
+- a forge relay query or operation. A sidecar that does not have it answers `unsupported`.
+
+**A version change** — the gateway speaks old and new for a while, and drops the old later:
+
+- removing or renaming a field, or changing its type or meaning;
+- making an optional field required;
+- a new endpoint, or a request field a check depends on, unless a feature announces it. A sidecar
+  that ignores such a field would act unchecked; it is used only when the sidecar lists its
+  feature;
+- anything that changes what the gateway checks before a call.
+
+### Unsupported
+
+A sidecar answers what it does not have with `unsupported`, in place of a result, in a 200 reply:
+
+```json
+{"unsupported": "the query merge_target", "calls": []}
+```
+
+The value says what is missing, in a few words. The gateway takes `unsupported` as a refusal:
+what needed the answer is **not done**, never done unchecked. The agent gets 501 with what to
+update, and the describe is read again on the next call. Use `error` for a failure (the service
+said no); use `unsupported` for what this build cannot do at all.
 
 ## `GET /describe`
 
@@ -62,6 +128,7 @@ Who the sidecar is and what it offers.
 {
   "name": "notes",
   "version": "0.1.0",
+  "protocol": 1,
   "resources": ["notes"],
   "about": "Short notes kept for this project",
   "guide": "## notes\n\n- `sgw-agent notes note add --text <text>` adds a note [notes:write]\n",
@@ -85,6 +152,8 @@ Who the sidecar is and what it offers.
 |---|---|---|
 | `name` | yes | Must equal the key under `relay.sidecars` |
 | `version` | yes | Free text, logged |
+| `protocol` | yes | The protocol version it speaks ([above](#protocol-version)). Without it: [0.3.0](#compatibility-rule) |
+| `features` | no | The optional features it has. None are defined in protocol 1 |
 | `resources` | yes | The resources its permissions use |
 | `about` | no | One line for the sidecar's entry in `sgw-agent --help`. Without it, the entry lists the commands |
 | `guide` | yes | How to use it, for the agent ([below](#writing-the-guide)) |
@@ -115,6 +184,8 @@ A **word** is lower-case letters, digits, `_` and `-`, starting with a letter.
 
 | Rule | Example refused |
 |---|---|
+| `protocol`, when given, is one the gateway speaks | `"protocol": 2` |
+| a feature is a word | `"features": ["Batch V2"]` |
 | `name` equals the key under `relay.sidecars` | `"name": "memo"` under `relay.sidecars.notes` |
 | every resource is listed in `relay.sidecars.<name>.resources` | `"resources": ["notes", "s3"]` |
 | `guide` is not empty | `"guide": " "` |
@@ -192,6 +263,7 @@ The reply. Every field is optional; `calls` defaults to `[]`.
 | `data` | For the agent to parse. `sgw-agent` prints it (as JSON) when there is no `message` |
 | `error.status` | The HTTP status the agent gets (an invalid one becomes 502) |
 | `error.message` | What went wrong and what to do; the agent reads it |
+| `unsupported` | What this sidecar does not have for the call ([Unsupported](#unsupported)). The command is refused |
 | `calls` | Every upstream call made for this command. The gateway writes each to its audit as `api_call` |
 
 Report calls even when the command failed. Leaving one out hides nothing: the connection still
@@ -206,8 +278,9 @@ crossed the gateway's 443 passthrough, which logs it.
 | 400 | An argument is unknown, missing or of the wrong kind (the sidecar is not called) |
 | 403 | The project does not grant the command's permission (the sidecar is not called) |
 | 404 | No such sidecar, or no such command after re-reading the describe |
+| 501 | The reply was `unsupported`: the command is not done |
 | 502 | The reply is not readable JSON |
-| 503 | The sidecar does not answer, answered non-2xx, did not reply in time, its describe was refused, or a credential is missing or the secret store is locked |
+| 503 | The sidecar does not answer, answered non-2xx, did not reply in time, its describe was refused (another protocol version included), or a credential is missing or the secret store is locked |
 
 ### Limits
 
@@ -420,7 +493,7 @@ Write `error.message` the same way: what went wrong and the command that fixes i
 ## Checking a sidecar
 
 ```sh
-curl --unix-socket /run/sekimore-sidecars/notes.sock http://sidecar/describe
+curl --unix-socket /run/sekimore-sidecars/notes.sock -H 'Sekimore-Protocol: 1' http://sidecar/describe
 curl --unix-socket /run/sekimore-sidecars/notes.sock http://sidecar/command \
   -H 'Content-Type: application/json' \
   -d '{"command": "note list", "permission": "notes:read", "project": "p", "args": {}, "credentials": {"api_key": "x"}}'

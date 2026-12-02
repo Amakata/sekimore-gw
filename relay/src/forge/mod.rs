@@ -149,6 +149,20 @@ pub enum Query {
     MergeTarget { number: u64 },
 }
 
+impl Query {
+    /// #594: every query's name on the wire. A sidecar answers one it does not know as
+    /// unsupported, and one it knows but cannot read as a bad request.
+    pub const KINDS: &'static [&'static str] = &[
+        "names_a_pull_request",
+        "release_for_edit",
+        "board_id",
+        "default_branch",
+        "commit_exists",
+        "is_ancestor",
+        "merge_target",
+    ];
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
@@ -332,6 +346,42 @@ mod tests {
             ])
             .is_ok());
         assert!(g.ensure_git().is_err());
+    }
+
+    #[test]
+    fn every_query_is_named_in_kinds() {
+        let s = String::new;
+        let all = [
+            Query::NamesAPullRequest { number: 1 },
+            Query::ReleaseForEdit { tag: s() },
+            Query::BoardId {
+                org: None,
+                user: None,
+                number: 1,
+            },
+            Query::DefaultBranch,
+            Query::CommitExists { sha: s() },
+            Query::IsAncestor {
+                base: s(),
+                head: s(),
+            },
+            Query::MergeTarget { number: 1 },
+        ];
+        for q in &all {
+            // a new variant fails to compile here until it is in the list above
+            match q {
+                Query::NamesAPullRequest { .. }
+                | Query::ReleaseForEdit { .. }
+                | Query::BoardId { .. }
+                | Query::DefaultBranch
+                | Query::CommitExists { .. }
+                | Query::IsAncestor { .. }
+                | Query::MergeTarget { .. } => {}
+            }
+            let v = serde_json::to_value(q).unwrap();
+            assert!(Query::KINDS.contains(&v["query"].as_str().unwrap()), "{v}");
+        }
+        assert_eq!(all.len(), Query::KINDS.len());
     }
 
     #[test]
