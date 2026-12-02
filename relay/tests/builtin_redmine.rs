@@ -1953,8 +1953,20 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
     let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--offset", "2"]].concat()).await;
     assert_eq!(code, 0, "{err}");
+    // #676: each issue on its line
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
     assert!(
-        out.contains("\"id\": 11") && out.contains("\"id\": 10"),
+        lines[0].starts_with("#11 New | Normal | unassigned | updated ")
+            && lines[1].starts_with("#10 New | Normal | user 7 (7) | updated "),
+        "{out}"
+    );
+    // and as JSON with --json
+    let (code, out, err) =
+        sgw_agent(&cli, &[&list[..], &["--offset", "2", "--json"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("\"id\": 11") && out.contains("\"assignee_id\": 7"),
         "{out}"
     );
     assert!(
