@@ -321,9 +321,32 @@ fn answer(
                 json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
             )
         }
-        // #670: the space's top-level pages, paged by `start` on both
-        (Dep::Cloud, "GET", ["wiki", "rest", "api", "space", key, "content", "page"])
-        | (Dep::DataCenter, "GET", ["rest", "api", "space", key, "content", "page"]) => {
+        // #670: the space's top-level pages: Cloud's v2, paged by a cursor, no expansions
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "spaces", sid, "pages"]) => {
+            assert_eq!(q.get("depth").map(String::as_str), Some("root"));
+            let key = if *sid == "100" { "HB" } else { "XX" };
+            let all: Vec<Value> = m
+                .pages
+                .iter()
+                .filter(|(_, p)| p.space == key && p.parent.is_none())
+                .map(|(id, p)| {
+                    json!({"id": id, "status": p.status, "title": p.title,
+                           "spaceId": sid, "parentId": null, "parentType": null})
+                })
+                .collect();
+            let start: usize = q.get("cursor").and_then(|s| s.parse().ok()).unwrap_or(0);
+            let results: Vec<Value> = all.iter().skip(start).take(1).cloned().collect();
+            let mut links = json!({});
+            if start + 1 < all.len() {
+                links["next"] = json!(format!(
+                    "/wiki/api/v2/spaces/{sid}/pages?depth=root&cursor={}",
+                    start + 1
+                ));
+            }
+            (200, json!({"results": results, "_links": links}))
+        }
+        // #670: Data Center's, paged by `start`
+        (Dep::DataCenter, "GET", ["rest", "api", "space", key, "content", "page"]) => {
             assert_eq!(q.get("depth").map(String::as_str), Some("root"));
             let all: Vec<Value> = m
                 .pages
@@ -1981,6 +2004,14 @@ async fn a_tree_shows_the_target_s_pages_and_folds_what_is_deeper() {
             assert_eq!(code, 400, "{dep:?}");
             assert!(resp.error.unwrap().contains(says));
         }
+        // the space's top over more than one page of it (Cloud's mock gives one a page)
+        r.mock
+            .lock()
+            .unwrap()
+            .pages
+            .insert("3".into(), page("HB", None, "Archive", &[]));
+        let (_, resp) = call(&r, "/x/confluence/page/tree", json!({"depth": 1}), "hb").await;
+        assert_eq!(lines(&resp), ["3 Archive", "1 Home … (1 child)"], "{dep:?}");
     }
 }
 
