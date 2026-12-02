@@ -103,7 +103,7 @@ Data Center; the agent's commands are the same for both.
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page children --under <id>` — the direct children, each with how many it has | `read` |
-| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`) | `read` |
+| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`); with `--json` the next-page cursor and any note are in the `message` field | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |

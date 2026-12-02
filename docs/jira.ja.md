@@ -165,7 +165,7 @@
 - スプリントでは絞り込まない（`--version` は修正バージョン）。
 - 各課題は 1 行で出る: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated … | [Task] 要約`。
   担当が無ければ `unassigned`。項目には `key`、`summary`、`type`、`labels`、`status`、`priority`、
-  `assignee`、`assignee_id`、`reporter`、`reporter_id`、`due`、`updated` もある（`--json`）。
+  `assignee`、`assignee_id`、`reporter`、`reporter_id`、`due`、`updated` もある（`--json`。このとき次ページのカーソルとゾーンの注記は `message` フィールドに入る）。
   課題の全体は `issue show`。
 
 ## ターゲットの設定

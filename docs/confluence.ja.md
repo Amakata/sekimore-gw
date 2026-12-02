@@ -102,7 +102,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |
-| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す | `read` |
+| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
 | `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
 | `page comment --page <id> --text <text>` — プレーンテキスト。1 行が 1 段落 | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
