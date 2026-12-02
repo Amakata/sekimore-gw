@@ -65,6 +65,7 @@ Data Center; the agent's commands are the same for both.
        image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
        entrypoint: [sekimore-relay, sidecar, confluence, --name=confluence,
                     --socket=/run/sekimore-sidecars/confluence.sock, --via=sekimore-gw]
+       depends_on: [sekimore-gw]
        networks: { internal-net: {} }
        volumes: [sekimore-sidecars:/run/sekimore-sidecars]
        cap_drop: [ALL]

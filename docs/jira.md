@@ -56,6 +56,7 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
        image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
        entrypoint: [sekimore-relay, sidecar, jira, --name=jira,
                     --socket=/run/sekimore-sidecars/jira.sock, --via=sekimore-gw]
+       depends_on: [sekimore-gw]
        networks: { internal-net: {} }
        volumes: [sekimore-sidecars:/run/sekimore-sidecars]
        cap_drop: [ALL]

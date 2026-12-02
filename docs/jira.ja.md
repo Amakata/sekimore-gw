@@ -53,6 +53,7 @@
        image: ghcr.io/amakata/sekimore-gw:<ゲートウェイの版>
        entrypoint: [sekimore-relay, sidecar, jira, --name=jira,
                     --socket=/run/sekimore-sidecars/jira.sock, --via=sekimore-gw]
+       depends_on: [sekimore-gw]
        networks: { internal-net: {} }
        volumes: [sekimore-sidecars:/run/sekimore-sidecars]
        cap_drop: [ALL]

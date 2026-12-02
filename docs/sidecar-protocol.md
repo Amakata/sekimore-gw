@@ -492,6 +492,7 @@ services:
     image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
     entrypoint: [sekimore-relay, sidecar, redmine, --name=redmine,
                  --socket=/run/sekimore-sidecars/redmine.sock, --via=sekimore-gw]
+    depends_on: [sekimore-gw]
     networks: { internal-net: {} }
     volumes: [sekimore-sidecars:/run/sekimore-sidecars]
     cap_drop: [ALL]
