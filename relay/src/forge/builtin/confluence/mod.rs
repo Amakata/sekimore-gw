@@ -402,13 +402,16 @@ fn summary(p: &Page) -> Value {
 
 /// #692: one page of a list or a search as `sgw-agent` prints it, as Jira's and Redmine's are:
 /// id, space, when and by whom it last changed (the id `--updated-by` takes back), title last.
-/// One line, whatever a title or a name holds.
+/// One line, whatever a title or a name holds; a `|` in a name is a `/`, so the name does not
+/// read as a field of its own (the title is last, and keeps its own).
 fn line_of(p: &Page) -> String {
     let mut line = format!("{} | {}", p.id, p.space.as_deref().unwrap_or("?"));
     match (&p.updated, &p.updated_by) {
-        (Some(when), Some(by)) => {
-            line.push_str(&format!(" | updated {when} by {} ({})", by.name, by.id))
-        }
+        (Some(when), Some(by)) => line.push_str(&format!(
+            " | updated {when} by {} ({})",
+            by.name.replace('|', "/"),
+            by.id
+        )),
         (Some(when), None) => line.push_str(&format!(" | updated {when}")),
         _ => {}
     }
