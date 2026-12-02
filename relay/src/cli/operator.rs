@@ -1234,7 +1234,7 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             println!("{}", tf("op.check.repo_permissions", &[("perms", &perms)]));
         }
     }
-    // #412: the command sidecars' targets. Shown, and said to grant nothing yet
+    // #412: the command sidecars' targets. #595: they grant a built-in's commands on a target
     if !r.project.targets.is_empty() {
         println!("\n{}", t("op.check.targets"));
         for st in &r.project.targets {

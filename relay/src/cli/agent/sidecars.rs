@@ -16,6 +16,7 @@ use super::print::print_response;
 use crate::api::types::ApiRequest;
 use crate::config::{AGENT_COMMANDS, AGENT_COMMANDS_SINCE_SIDECARS};
 use crate::forge::command::{is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList};
+use crate::forge::target::{TARGETS_WORD, TARGET_ARG};
 
 pub const DEFAULT_RELAYS_FILE: &str = "/etc/sekimore-agent/relays.json";
 pub const SHOW_UNAVAILABLE: &str = "show-unavailable";
@@ -86,6 +87,12 @@ pub fn graft(mut cli: Command, list: &RelayList, show_unavailable: bool) -> Comm
             let words: Vec<&str> = c.spec.name.split_whitespace().collect();
             top = add(top, &words, c);
         }
+        // #595: a sidecar with targets lists them, from the saved relays
+        if r.commands.iter().any(|c| c.spec.target) {
+            top = top.subcommand(Command::new(TARGETS_WORD).about(
+                "List the targets this project grants (their logical names) and the commands each allows",
+            ));
+        }
         cli = cli.subcommand(describe_groups(top));
     }
     cli
@@ -150,6 +157,28 @@ fn add(parent: Command, words: &[&str], c: &GrantedCommand) -> Command {
             )
         };
         let mut leaf = Command::new(first.to_string()).about(about);
+        // #595: the target, by logical name; the gateway decides on it
+        if c.spec.target {
+            let help = if c.targets.is_empty() {
+                "The target, by its logical name; none of this project's allows this".to_string()
+            } else {
+                format!(
+                    "The target, by its logical name: {}",
+                    c.targets
+                        .iter()
+                        .map(|s| plain(s))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            leaf = leaf.arg(
+                Arg::new(TARGET_ARG)
+                    .long(TARGET_ARG)
+                    .help(help)
+                    .required(true)
+                    .value_parser(clap::value_parser!(String)),
+            );
+        }
         for a in &c.spec.args {
             let mut arg = Arg::new(a.name.clone())
                 .long(a.name.clone())
@@ -182,6 +211,34 @@ pub struct Call {
     pub sidecar: String,
     pub words: Vec<String>,
     pub args: Map<String, Value>,
+    /// #595: the target the command acts on, by logical name; empty for a command without one
+    pub target: String,
+    /// #595: an answer the CLI has without the gateway (`<sidecar> targets`)
+    pub local: Option<String>,
+}
+
+/// #595: `sgw-agent <sidecar> targets`: each target with the commands it allows, from the saved
+/// relays. The gateway decides each call again.
+fn targets_text(r: &RelayInfo) -> String {
+    let mut by_target: Vec<(String, Vec<String>)> = Vec::new();
+    for c in r.commands.iter().filter(|c| c.spec.target) {
+        for t in &c.targets {
+            match by_target.iter_mut().find(|(n, _)| n == t) {
+                Some((_, cmds)) => cmds.push(c.spec.name.clone()),
+                None => by_target.push((t.clone(), vec![c.spec.name.clone()])),
+            }
+        }
+    }
+    if by_target.is_empty() {
+        return format!(
+            "no target of this project allows a command of the {} sidecar (relay.project.permissions.{})\n",
+            r.name, r.name
+        );
+    }
+    by_target
+        .iter()
+        .map(|(t, cmds)| format!("{}  {}\n", plain(t), cmds.join(", ")))
+        .collect()
 }
 
 /// The call `matches` names, when its first word is a command sidecar.
@@ -197,7 +254,21 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
         m = sub;
     }
     let joined = words.join(" ");
+    if joined == TARGETS_WORD && r.commands.iter().any(|c| c.spec.target) {
+        return Some(Call {
+            sidecar: name.to_string(),
+            words,
+            args: Map::new(),
+            target: String::new(),
+            local: Some(targets_text(r)),
+        });
+    }
     let c = r.commands.iter().find(|c| c.spec.name == joined)?;
+    let target = if c.spec.target {
+        m.get_one::<String>(TARGET_ARG).cloned().unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut args = Map::new();
     for a in &c.spec.args {
         let v = match a.kind {
@@ -216,11 +287,17 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
         sidecar: name.to_string(),
         words,
         args,
+        target,
+        local: None,
     })
 }
 
 /// Post the call to the gateway, which checks it and hands it to the sidecar.
 pub async fn run(call: Call) -> anyhow::Result<i32> {
+    if let Some(text) = call.local {
+        print!("{text}");
+        return Ok(0);
+    }
     let client = AgentClient::from_env()?;
     let path = format!("/x/{}/{}", call.sidecar, call.words.join("/"));
     let resp = client
@@ -228,6 +305,7 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
             &path,
             &ApiRequest {
                 args: call.args,
+                target: call.target,
                 ..Default::default()
             },
         )
@@ -254,7 +332,18 @@ pub fn guides(list: &RelayList) -> String {
             .commands
             .iter()
             .filter(|c| c.granted)
-            .map(|c| format!("`sgw-agent {} {}`", r.name, c.spec.name))
+            .map(|c| {
+                if c.spec.target {
+                    format!(
+                        "`sgw-agent {} {}` on {}",
+                        r.name,
+                        c.spec.name,
+                        c.targets.join(", ")
+                    )
+                } else {
+                    format!("`sgw-agent {} {}`", r.name, c.spec.name)
+                }
+            })
             .collect();
         if !allowed.is_empty() {
             out.push_str(&format!(
@@ -280,9 +369,13 @@ mod tests {
                     about: format!("{name} it"),
                     permission: permission.into(),
                     args,
+                    target: false,
+                    locate: false,
                 },
                 granted,
+                targets: Vec::new(),
             };
+
         let arg = |name: &str, kind: ArgKind, required: bool| ArgSpec {
             name: name.into(),
             help: String::new(),
@@ -373,6 +466,8 @@ mod tests {
                     .as_object()
                     .unwrap()
                     .clone(),
+                target: String::new(),
+                local: None,
             })
         );
         // a required argument is required on the command line too, and an int is an int
@@ -494,5 +589,44 @@ mod tests {
         l.relays[1].name = "pr".into();
         let c = graft(Command::new("sgw-agent"), &l, false);
         assert!(c.find_subcommand("pr").is_none());
+    }
+
+    /// #595: a command with a target takes `--target`, and the sidecar lists its targets.
+    #[test]
+    fn a_command_with_a_target_names_it_and_the_targets_are_listed() {
+        let mut l = list();
+        l.relays[1].commands.push(GrantedCommand {
+            spec: CommandSpec {
+                name: "page show".into(),
+                about: "Show a page".into(),
+                permission: "read".into(),
+                args: vec![],
+                target: true,
+                locate: false,
+            },
+            granted: true,
+            targets: vec!["ops".into(), "docs".into()],
+        });
+        let argv = ["sgw-agent", "notes", "page", "show", "--target", "ops"];
+        let m = graft(Command::new("sgw-agent"), &l, false)
+            .try_get_matches_from(argv)
+            .unwrap();
+        let call = matched(&m, &l).unwrap();
+        assert_eq!(call.target, "ops");
+        assert_eq!(call.words, ["page", "show"]);
+        // without it, clap says so before the gateway is asked
+        assert!(graft(Command::new("sgw-agent"), &l, false)
+            .try_get_matches_from(&argv[..4])
+            .is_err());
+        let m = graft(Command::new("sgw-agent"), &l, false)
+            .try_get_matches_from(["sgw-agent", "notes", "targets"])
+            .unwrap();
+        let listed = matched(&m, &l).unwrap().local.unwrap();
+        assert_eq!(listed, "ops  page show\ndocs  page show\n");
+        assert!(guides(&l).contains("`sgw-agent notes page show` on ops, docs"));
+        // a sidecar without targets has no such word
+        assert!(graft(Command::new("sgw-agent"), &list(), false)
+            .try_get_matches_from(["sgw-agent", "notes", "targets"])
+            .is_err());
     }
 }

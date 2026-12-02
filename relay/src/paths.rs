@@ -142,6 +142,10 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     // upstream calls it made
     (RELAY_SIDECAR, "sidecar_unavailable"),
     (RELAY_SIDECAR, "sidecar_refused"),
+    // #595: a command refused because what it would act on is outside its target, and the items
+    // of a reply left out for the same reason
+    (RELAY_SIDECAR, "target_refused"),
+    (RELAY_SIDECAR, "item_left_out"),
     (SIDECAR_API, "api_call"),
     // what a push made of the API, on the logical edge: the hop is on the api_call entries
     (RELAY_GITHUB_API, "pr_created"),

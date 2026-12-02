@@ -492,34 +492,41 @@ pub async fn handle(
         }
     }
 
+    // #595: a sidecar command's target, by logical name, when the call names one
+    let target: Vec<(&str, &str)> = if apireq.target.is_empty() {
+        Vec::new()
+    } else {
+        vec![("target", apireq.target.as_str())]
+    };
     match handlers::dispatch(&ctx, &path, &apireq, &rec).await {
         Ok(mut resp) => {
             resp.ok = true;
-            ctx.audit.log_edge(
-                paths::DEV_RELAY_API,
-                "api_ok",
-                Actor::Agent,
-                &[
-                    ("path", &path),
-                    ("label", &rec.label),
-                    ("repo", &apireq.repo),
-                    ("peer", &peer_ip),
-                ],
-            );
+            let mut fields: Vec<(&str, &str)> = vec![
+                ("path", &path),
+                ("label", &rec.label),
+                ("repo", &apireq.repo),
+                ("peer", &peer_ip),
+            ];
+            fields.extend(&target);
+            ctx.audit
+                .log_edge(paths::DEV_RELAY_API, "api_ok", Actor::Agent, &fields);
             json_response(StatusCode::OK, &resp)
         }
         Err(e) => {
+            let status = e.status.as_u16().to_string();
+            let mut fields: Vec<(&str, &str)> = vec![
+                ("path", &path),
+                ("label", &rec.label),
+                ("repo", &apireq.repo),
+                ("status", &status),
+            ];
+            fields.extend(&target);
             ctx.audit.deny_edge(
                 paths::DEV_RELAY_API,
                 "api_error",
                 Actor::Agent,
                 &e.message,
-                &[
-                    ("path", &path),
-                    ("label", &rec.label),
-                    ("repo", &apireq.repo),
-                    ("status", &e.status.as_u16().to_string()),
-                ],
+                &fields,
             );
             error_response(e.status, &e.message)
         }

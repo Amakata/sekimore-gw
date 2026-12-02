@@ -1,0 +1,279 @@
+//! #595 / #596 / #651: targets in the command sidecar protocol — the `targets` feature.
+//!
+//! A command may declare that it acts on a target: a Redmine project, a Jira project, a
+//! Confluence space, written under `relay.project.permissions.<sidecar>.<name>`. The agent names
+//! the target by its logical name; the gateway decides on that target alone
+//! (`Project::authorize_target_command`), sends the target's settings as written, and holds what
+//! comes back to it:
+//!
+//! - **before a call**, the items the command will act on, as the sidecar locates them
+//!   (`POST /locate`): one outside the target refuses the call, so nothing is written there;
+//! - **after it**, every item of the reply: one outside the target is left out, and one that does
+//!   not say where it is, too.
+//!
+//! Where an item is — its project and the projects above it, its page and the pages above it — is
+//! the service's data. The sidecar reads it upstream (calls the gateway audits) and reports it as
+//! an [`ItemScope`]; the gateway checks it against the [`ScopeRule`] the sidecar's built-in kind
+//! makes from the target's settings. That report is where a built-in sidecar is trusted.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+/// The protocol feature that carries targets.
+pub const FEATURE: &str = "targets";
+
+/// The first word of `sgw-agent <sidecar> targets`, the CLI's own: no command of a sidecar with
+/// targets may start with it.
+pub const TARGETS_WORD: &str = "targets";
+
+/// The argument the CLI names a target with. A command that declares a target may not declare
+/// an argument of this name.
+pub const TARGET_ARG: &str = "target";
+
+/// A target on the wire, in `POST /command` and `POST /locate`: its logical name and its
+/// settings as written in `config.yml` (everything but `allow` / `deny`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireTarget {
+    pub name: String,
+    #[serde(default)]
+    pub settings: Map<String, Value>,
+}
+
+/// Where an item is, as the sidecar read it from the service.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ItemScope {
+    /// From the top of the service's hierarchy down to the item's own container: a Redmine
+    /// project and the projects above it (`["platform", "platform-api"]`), a Jira project key
+    /// (`["OPS"]`), a Confluence space key then the page ids above the page and the page itself
+    /// (`["HB", "1001", "1002"]`)
+    pub path: Vec<String>,
+    /// The item's labels, where the service has them
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// The item's kind, where the service has one (a Jira issue type)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+}
+
+/// One item of a reply to a command with a target: where it is, and what the agent gets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScopedItem {
+    /// Without it the item is left out: the gateway cannot place it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ItemScope>,
+    #[serde(default)]
+    pub data: Value,
+}
+
+/// What the gateway holds an item to, for one target and one permission. A built-in kind makes
+/// it from the target's settings (`project: ops, subprojects: true, exclude: [ops-secret]`). An
+/// exclusion wins over everything that admits.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScopeRule {
+    /// The target's own element of [`ItemScope::path`]: a project identifier, a space key
+    pub root: String,
+    /// Whether items below `root` (subprojects, pages under the space) are in the target
+    pub subtree: bool,
+    /// Path elements at or below `root` that take an item out: an excluded subproject, a page
+    /// tree
+    pub exclude: Vec<String>,
+    /// When not empty, an item is in only at or below one of these path elements (a page tree
+    /// the target is narrowed to)
+    pub only_under: Vec<String>,
+    pub labels_exclude: Vec<String>,
+    /// When not empty, an item is in only with one of these labels
+    pub labels_only: Vec<String>,
+    pub kinds_exclude: Vec<String>,
+    /// When not empty, an item is in only with one of these kinds
+    pub kinds_only: Vec<String>,
+}
+
+impl ScopeRule {
+    /// Whether the item is in the target; when it is not, why, for the audit and the agent.
+    pub fn admits(&self, s: &ItemScope) -> Result<(), String> {
+        let at: Vec<usize> = s
+            .path
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p == self.root)
+            .map(|(i, _)| i)
+            .collect();
+        let i = match at.as_slice() {
+            [i] => *i,
+            [] => return Err(format!("it is not in {}", self.root)),
+            _ => return Err(format!("its path names {} more than once", self.root)),
+        };
+        let own = &s.path[i..];
+        if !self.subtree && own.len() > 1 {
+            return Err(format!(
+                "it is in {}, under {}, and the target does not take what is under it",
+                own[own.len() - 1],
+                self.root
+            ));
+        }
+        if let Some(x) = own.iter().find(|p| self.exclude.contains(p)) {
+            return Err(format!("{x} is excluded from the target"));
+        }
+        if let Some(l) = s.labels.iter().find(|l| self.labels_exclude.contains(l)) {
+            return Err(format!("its label {l} is excluded from the target"));
+        }
+        if self.kinds_exclude.contains(&s.kind) {
+            return Err(format!("its kind {} is excluded from the target", s.kind));
+        }
+        if !self.only_under.is_empty() && !own.iter().any(|p| self.only_under.contains(p)) {
+            return Err(format!(
+                "it is not under {} in the target",
+                self.only_under.join(" or ")
+            ));
+        }
+        if !self.labels_only.is_empty() && !s.labels.iter().any(|l| self.labels_only.contains(l)) {
+            return Err(format!(
+                "it has none of the labels {}",
+                self.labels_only.join(", ")
+            ));
+        }
+        if !self.kinds_only.is_empty() && !self.kinds_only.contains(&s.kind) {
+            return Err(format!(
+                "its kind {:?} is not one of {}",
+                s.kind,
+                self.kinds_only.join(", ")
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A setting as a list of strings: absent is empty, one string is a list of one.
+pub fn string_list(settings: &Map<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    match settings.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(xs)) => xs
+            .iter()
+            .map(|x| match x {
+                Value::String(s) => Ok(s.clone()),
+                Value::Number(n) => Ok(n.to_string()),
+                _ => Err(format!("{key}: a list of names")),
+            })
+            .collect(),
+        Some(_) => Err(format!("{key}: a list of names")),
+    }
+}
+
+/// A setting that must be a non-empty string (a number is taken as written: a page id).
+pub fn required_string(settings: &Map<String, Value>, key: &str) -> Result<String, String> {
+    match settings.get(key) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(s.clone()),
+        Some(Value::Number(n)) => Ok(n.to_string()),
+        _ => Err(format!(
+            "{key} is required: the name of the target in the service"
+        )),
+    }
+}
+
+/// A setting that is `true` or `false`, `false` when absent.
+pub fn flag(settings: &Map<String, Value>, key: &str) -> Result<bool, String> {
+    match settings.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{key}: true or false")),
+    }
+}
+
+/// Settings keys a kind does not know are refused: a misspelt `exclude` would otherwise
+/// widen the target without a word.
+pub fn known_keys(settings: &Map<String, Value>, known: &[&str]) -> Result<(), String> {
+    match settings.keys().find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err(format!(
+            "{k:?} is not a setting of this target; the settings are {}",
+            known.join(", ")
+        )),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(path: &[&str]) -> ItemScope {
+        ItemScope {
+            path: path.iter().map(|s| s.to_string()).collect(),
+            ..ItemScope::default()
+        }
+    }
+
+    #[test]
+    fn a_target_takes_its_own_items_and_what_is_under_it_only_when_asked() {
+        let only = ScopeRule {
+            root: "ops".into(),
+            ..ScopeRule::default()
+        };
+        assert!(only.admits(&at(&["ops"])).is_ok());
+        assert!(only.admits(&at(&["top", "ops"])).is_ok());
+        assert!(only.admits(&at(&["ops", "ops-api"])).is_err());
+        assert!(only.admits(&at(&["other"])).is_err());
+        assert!(only.admits(&at(&[])).is_err());
+        // a path that names the root twice cannot be placed
+        assert!(only.admits(&at(&["ops", "x", "ops"])).is_err());
+        let tree = ScopeRule {
+            subtree: true,
+            exclude: vec!["ops-secret".into()],
+            ..only.clone()
+        };
+        assert!(tree.admits(&at(&["ops", "ops-api", "deep"])).is_ok());
+        // an exclusion wins, at any depth under it
+        let e = tree
+            .admits(&at(&["ops", "ops-secret", "child"]))
+            .unwrap_err();
+        assert!(e.contains("ops-secret is excluded"), "{e}");
+        // an exclusion above the root does not count: it is not part of the target
+        assert!(ScopeRule {
+            exclude: vec!["top".into()],
+            ..tree.clone()
+        }
+        .admits(&at(&["top", "ops"]))
+        .is_ok());
+    }
+
+    #[test]
+    fn labels_kinds_and_trees_narrow_and_an_exclusion_wins() {
+        let r = ScopeRule {
+            root: "HB".into(),
+            subtree: true,
+            only_under: vec!["777".into()],
+            labels_exclude: vec!["secret".into()],
+            labels_only: vec!["public".into(), "secret".into()],
+            kinds_only: vec!["Bug".into()],
+            ..ScopeRule::default()
+        };
+        let item = |path: &[&str], labels: &[&str], kind: &str| ItemScope {
+            labels: labels.iter().map(|s| s.to_string()).collect(),
+            kind: kind.into(),
+            ..at(path)
+        };
+        assert!(r
+            .admits(&item(&["HB", "777", "8"], &["public"], "Bug"))
+            .is_ok());
+        assert!(r.admits(&item(&["HB", "8"], &["public"], "Bug")).is_err());
+        assert!(r
+            .admits(&item(&["HB", "777"], &["public", "secret"], "Bug"))
+            .is_err());
+        assert!(r.admits(&item(&["HB", "777"], &[], "Bug")).is_err());
+        assert!(r
+            .admits(&item(&["HB", "777"], &["public"], "Task"))
+            .is_err());
+    }
+
+    #[test]
+    fn settings_are_read_strictly() {
+        let m = serde_json::json!({"project": "ops", "exclude": ["a", 7], "subprojects": true});
+        let m = m.as_object().unwrap();
+        assert_eq!(required_string(m, "project").unwrap(), "ops");
+        assert_eq!(string_list(m, "exclude").unwrap(), ["a", "7"]);
+        assert!(flag(m, "subprojects").unwrap());
+        assert!(required_string(m, "space").is_err());
+        assert!(known_keys(m, &["project", "subprojects"]).is_err());
+        assert!(known_keys(m, &["project", "subprojects", "exclude"]).is_ok());
+    }
+}

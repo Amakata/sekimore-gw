@@ -418,7 +418,8 @@ edges:
     resolves: n/a (a path, relay.sidecars.<name>.socket)
     verifies_peer: the socket's path and mode (0660); GET /describe checked against relay.sidecars (name, resources, a guide) before the first call
     presents: upstream_token, for the one call's upstream
-    audit: audit.jsonl sidecar_unavailable / sidecar_refused
+    audit: audit.jsonl sidecar_unavailable / sidecar_refused / target_refused / item_left_out
+
     switches: {relay.sidecars: set}
     impl: [relay/src/forge/sidecar.rs, relay/src/cli/serve.rs]
     tests: [relay/tests/sidecar.rs, relay/tests/api_server.rs, relay/tests/ci_log_redirect.rs]

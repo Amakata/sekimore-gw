@@ -429,9 +429,22 @@ async fn relays(ctx: &ApiContext) -> Result<ApiResponse, ApiError> {
                 commands: d
                     .commands
                     .iter()
-                    .map(|c| GrantedCommand {
-                        spec: c.clone(),
-                        granted: ctx.project.authorize_command(&c.permission).is_ok(),
+                    .map(|c| {
+                        // #595: a command with a target is granted by targets, and lists them
+                        let targets = if c.target {
+                            ctx.project.targets_allowing(name, &c.permission)
+                        } else {
+                            Vec::new()
+                        };
+                        GrantedCommand {
+                            spec: c.clone(),
+                            granted: if c.target {
+                                !targets.is_empty()
+                            } else {
+                                ctx.project.authorize_command(&c.permission).is_ok()
+                            },
+                            targets,
+                        }
                     })
                     .collect(),
             },
@@ -483,7 +496,30 @@ async fn sidecar_command(
         ),
     })?;
     let spec = sidecar.command(&command).await?;
-    let auth = ctx.project.authorize_command(&spec.permission)?;
+    // #595: a command with a target is decided on the one target the agent names, never on the
+    // project-wide keys; one without is decided as before, and takes no target
+    let auth = match (spec.target, req.target.as_str()) {
+        (true, "") => {
+            let known = ctx.project.targets_allowing(name, &spec.permission);
+            return Err(ApiError::bad_request(format!(
+                "{name} {command} acts on a target; name one with --target ({}). `sgw-agent {name} targets` lists them",
+                if known.is_empty() {
+                    "none of this project's targets allows it".to_string()
+                } else {
+                    format!("allowed: {}", known.join(", "))
+                }
+            )));
+        }
+        (true, target) => ctx
+            .project
+            .authorize_target_command(name, target, &spec.permission)?,
+        (false, "") => ctx.project.authorize_command(&spec.permission)?,
+        (false, target) => {
+            return Err(ApiError::bad_request(format!(
+                "{name} {command} does not act on a target, and the call names {target:?}"
+            )))
+        }
+    };
     sidecar.call(&auth, &spec, &req.args).await
 }
 

@@ -554,20 +554,12 @@ async fn relay(
                     s.socket.display(),
                     s.resources.join(" ")
                 );
-                let credentials = s
-                    .credentials
-                    .iter()
-                    .filter_map(|(k, v)| {
-                        crate::proxy_credential::reference(Some(v)).map(|key| (k.clone(), key))
-                    })
-                    .collect();
                 (
                     name.clone(),
-                    Arc::new(crate::forge::command::CommandSidecar::new(
+                    Arc::new(crate::forge::command::CommandSidecar::configured(
                         name,
-                        &s.socket,
-                        s.resources.clone(),
-                        credentials,
+                        s,
+                        &r.project,
                         vars.clone(),
                         audit.clone(),
                     )),

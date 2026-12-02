@@ -62,7 +62,7 @@ The gateway and the sidecar agree on a version before the first call.
    | Header | Value |
    |---|---|
    | `Sekimore-Protocol` | The versions the gateway speaks, comma-separated: `1` |
-   | `Sekimore-Features` | The optional features the gateway offers, comma-separated. Empty in protocol 1 |
+   | `Sekimore-Features` | The optional features the gateway offers, comma-separated: `targets` ([Targets](#targets)) |
 
 2. `GET /describe` answers `protocol`: the one version, of those listed, the sidecar speaks for
    this gateway (the highest both speak), and `features`: the optional features it has.
@@ -153,14 +153,16 @@ Who the sidecar is and what it offers.
 | `name` | yes | Must equal the key under `relay.sidecars` |
 | `version` | yes | Free text, logged |
 | `protocol` | yes | The protocol version it speaks ([above](#protocol-version)). Without it: [0.3.0](#compatibility-rule) |
-| `features` | no | The optional features it has. None are defined in protocol 1 |
+| `features` | no | The optional features it has: `targets` ([Targets](#targets)) |
 | `resources` | yes | The resources its permissions use |
 | `about` | no | One line for the sidecar's entry in `sgw-agent --help`. Without it, the entry lists the commands |
 | `guide` | yes | How to use it, for the agent ([below](#writing-the-guide)) |
 | `commands` | no | The commands |
 | `commands[].name` | yes | 1–3 words, space-separated: `note add` |
 | `commands[].about` | yes | One line for `--help`. A group (`note` of `note add`) has no text of its own: its `--help` line lists the words under it |
-| `commands[].permission` | yes | `<resource>:<action>`, the resource one of its own |
+| `commands[].permission` | yes | `<resource>:<action>`, the resource one of its own. With `target`: the name a target grants it by, a word (`read`) or `<resource>:<action>` |
+| `commands[].target` | no | `true`: the command acts on one target ([Targets](#targets)). Read only with the feature `targets` |
+| `commands[].locate` | no | `true`: before the call the gateway asks where its items are (`POST /locate`). Only with `target` |
 | `commands[].args` | no | The arguments |
 | `args[].name` | yes | `--<name>` on the command line, `"<name>"` on the wire |
 | `args[].help` | no | One line |
@@ -209,6 +211,17 @@ The configuration adds:
 
 A refused describe is audited as `sidecar_refused`, and every call answers 503 with the reason.
 
+With the feature `targets` ([Targets](#targets)):
+
+| Rule | Example refused |
+|---|---|
+| a command with `target` is a built-in's (0.3.x) | a sidecar of one's own that declares one |
+| its permission is a word, or `<one of its resources>:<word>` | `pr:read`, `Read` |
+| it has no argument `target` (the CLI's `--target`) | `{"name": "target"}` |
+| no command starts with `targets` (the CLI's `sgw-agent <name> targets`) | `targets show` |
+| `locate` only with `target` | |
+| every name the project's targets allow or deny is one of its commands' (a built-in) | `deny: [wirte]` |
+
 ### When it is read
 
 - On the first call or the first `GET /relays` (agent setup), then kept.
@@ -239,6 +252,8 @@ The request. Everything in it has been checked.
 | `project` | `relay.project.name` |
 | `args` | Only declared names, every required one, each of its kind. An omitted or `null` argument is absent |
 | `credentials` | `relay.sidecars.<name>.credentials`, values from the secret store. `{}` when none are configured |
+| `target` | For a command with `target` only: `{"name": <logical name>, "settings": {…}}`, the target's keys but `allow` / `deny`, as written ([Targets](#targets)) |
+| `service` | A built-in only: `{"host": …, "deployment": …}` from `relay.sidecars.<name>` |
 
 The reply. Every field is optional; `calls` defaults to `[]`.
 
@@ -264,6 +279,7 @@ The reply. Every field is optional; `calls` defaults to `[]`.
 | `error.status` | The HTTP status the agent gets (an invalid one becomes 502) |
 | `error.message` | What went wrong and what to do; the agent reads it |
 | `unsupported` | What this sidecar does not have for the call ([Unsupported](#unsupported)). The command is refused |
+| `items` | For a command with `target`: everything it returns, `[{"scope": {…}, "data": …}]` ([Targets](#targets)) |
 | `calls` | Every upstream call made for this command. The gateway writes each to its audit as `api_call` |
 
 Report calls even when the command failed. Leaving one out hides nothing: the connection still
@@ -276,7 +292,7 @@ crossed the gateway's 443 passthrough, which logs it.
 | 200 | The reply had no `error` |
 | `error.status` | The reply had an `error` |
 | 400 | An argument is unknown, missing or of the wrong kind (the sidecar is not called) |
-| 403 | The project does not grant the command's permission (the sidecar is not called) |
+| 403 | The project does not grant the command's permission, or the named target does not (the sidecar is not called); or an item the command would act on is outside its target (nothing is done) |
 | 404 | No such sidecar, or no such command after re-reading the describe |
 | 501 | The reply was `unsupported`: the command is not done |
 | 502 | The reply is not readable JSON |
@@ -337,9 +353,8 @@ relay:
             allow: [read, comment, status]
   ```
 
-  **Not enforced yet.** A command does not say which target it is about, so these grant nothing;
-  `sekimore-relay config` lists them as such. The hook-up point is `Project::target_allows`, once
-  the protocol carries the target and a sidecar declares its permission names.
+  A target grants the commands of a **built-in** sidecar that act on a target, and nothing else
+  ([Targets](#targets)). For a sidecar of one's own the targets grant nothing, as in 0.3.1.
 
 The compose service runs next to the gateway, on the internal network, with the socket volume.
 It is named `sekimore-<name>`, `<name>` being the key under `relay.sidecars`. `sgw recreate`
@@ -349,6 +364,153 @@ a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot 
 configured sidecar with no `sekimore-<name>` service is named in one line, and the recreate
 goes on.
 See [the template's README](../examples/sidecar-template/README.md#compose).
+
+## Targets
+
+The optional feature `targets` (0.3.2+, experimental). A command may act on one **target**: a
+Redmine project, a Jira project, a Confluence space. In 0.3.x only a built-in sidecar's commands
+may ([Built-in sidecars](#built-in-sidecars)): the gateway holds what comes back to the target
+with rules the built-in's kind makes.
+
+```yaml
+relay:
+  project:
+    permissions:
+      redmine:                       # the sidecar's key under relay.sidecars
+        ops:                         # logical name: what the agent says
+          project: ops               # the target's settings: the kind's own
+          subprojects: true
+          exclude: [ops-secret]
+          allow: [read, comment]     # the names its commands are granted by
+          deny: [comment]
+```
+
+### The decision
+
+| | Command without `target` | Command with `target` |
+|---|---|---|
+| The agent sends | `{"args": …}` | `{"args": …, "target": "ops"}` (`--target ops`) |
+| Decided on | the project-wide keys (`notes:read`), as before | that one target: its `allow` has the name, its `deny` does not, and the project-wide `deny` does not |
+| The project-wide `allow` | grants it | is never read: a grant there reaches no target |
+| A target given anyway | 400 | — |
+| No target, or one the project does not have | — | 400 / 403 with the logical names that allow it |
+
+A grant on one target never reaches another: the gateway sends the target it decided on, and
+nothing else names one.
+
+### What crosses
+
+1. `POST /command` carries `target: {"name", "settings"}`: the target's keys but `allow` /
+   `deny`, as written.
+2. For a command with `locate`, the gateway first sends the same request to `POST /locate`. The
+   sidecar answers where the items the command would act on are, as `items` with `scope` and no
+   `data`. One outside the target, or without a `scope`, refuses the command (403, audited
+   `target_refused`); nothing is sent to `/command`. A reply without `items` refuses it too (502);
+   `[]` is an answer.
+3. The reply carries what it returns in `items`, each with its `scope`:
+
+   ```json
+   {"items": [{"scope": {"path": ["platform", "platform-api"]}, "data": {"id": 7}}], "calls": [...]}
+   ```
+
+   | `scope` field | Meaning |
+   |---|---|
+   | `path` | From the top of the service down to the item's container: Redmine projects (`["platform", "platform-api"]`), a Jira project key (`["OPS"]`), a Confluence space key then the page ids above the page and the page (`["HB", "1001", "1002"]`) |
+   | `labels` | Its labels, where the service has them |
+   | `kind` | Its kind, where the service has one (a Jira issue type) |
+
+   The gateway keeps an item only when its `scope` is inside the target, and leaves out one
+   outside it or without a `scope` (audited `item_left_out`, with the count and the first reason).
+   The agent gets `{"target": "ops", "items": [<data>…]}`, without a count of what was left out.
+   A refusal at locate tells it the item is not in the target, not why. A reply with `data` is
+   refused (502): it could not be held to the target.
+
+### Who checks what
+
+The kind turns a target's settings into a rule for each permission (`project: ops, subprojects:
+true, exclude: [ops-secret]` → root `ops`, its subtree, minus `ops-secret`). The rule admits an
+item when its `path` names the root once; without the subtree, the root is the last element; no
+element from the root down is excluded; and labels and kind pass the target's narrowing. **An
+exclusion wins.** The gateway applies it, at locate and on every reply item.
+
+| Checked | By |
+|---|---|
+| The target is the project's, and allows the permission; no deny | the gateway |
+| The settings the sidecar acts on are the target's | the gateway (it sends them) |
+| An item's place against the target (root, subtree, exclusions, labels, kind) | the gateway, from `scope` |
+| An item's `scope` itself: which project or page tree it is in, at the time of the call | **the built-in sidecar**, from the service (its upstream calls are audited) |
+| A search or a listing asks the service within the target (no subprojects unless granted) | **the built-in sidecar**; the gateway still drops what comes back outside |
+| `/locate` names every item the command will act on, and the command acts on those; an item moved between the two is checked again by the built-in where the service lets it | **the built-in sidecar** |
+| The sidecar reaches only `relay.sidecars.<name>.host` | **the built-in sidecar**'s client; the 443 passthrough routes by name and cannot tell which container dialed |
+| `message` | not checked: one or a few sentences the built-in writes |
+
+A third party's sidecar is not trusted with these in 0.3.x; that is why only a built-in may
+declare a target.
+
+## Built-in sidecars
+
+Command sidecars in the gateway's image, written in Rust like the forge relay: Redmine (#595),
+Confluence (#596) and Jira (#651) are to come; `echo` is the example (no network; each item is
+where the agent says it is), in test builds only: a release gateway refuses `builtin: echo`.
+Experimental in 0.3.x.
+
+```yaml
+relay:
+  sidecars:
+    redmine:
+      builtin: redmine                      # the kind
+      socket: /run/sekimore-sidecars/redmine.sock
+      resources: [redmine]                  # exactly the kind's
+      host: redmine.example.com             # an https-relay domain
+      deployment: cloud                     # Atlassian kinds: cloud | datacenter
+      credentials:
+        api_key: "{redmine/api_key}"        # exactly the kind's names
+```
+
+`config.yml` is refused when the kind is unknown, the resources or credentials are not the kind's,
+`host` is missing or not under `domain_handlers` with `handler: https-relay`, `deployment` is not
+one of the kind's, or a target names a permission or a setting the kind does not have. `host` and
+`deployment` are refused on a sidecar of one's own.
+
+It runs as its own compose service, only when configured: the operator adds it with the config,
+and `sgw recreate` recreates it like any `sekimore-<name>` service. Put it in
+`docker-compose.relay.yml`, beside `sekimore-github`: `sgw update --apply` moves every
+`sekimore-gw` image pin there with the gateway's, so the sidecar stays on the gateway's version.
+
+**`host` is reachable from dev too.** An `https-relay` domain resolves to the gateway for every
+container, and the 443 passthrough forwards dev's TLS to it as it does the sidecar's (SNI check,
+upload cap, `https_passthrough` in the audit). Without the credential, which never reaches dev,
+dev can do there what anyone without an account can: the login page, and whatever the instance
+shows anonymously (public projects or spaces, an anonymous API). Turn anonymous access off on the
+instance, or accept that. Targets and permissions hold only for what goes through the sidecar.
+
+```yaml
+services:
+  sekimore-redmine:
+    image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
+    entrypoint: [sekimore-relay, sidecar, redmine, --name=redmine,
+                 --socket=/run/sekimore-sidecars/redmine.sock, --via=sekimore-gw]
+    networks: { internal-net: {} }
+    volumes: [sekimore-sidecars:/run/sekimore-sidecars]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    restart: unless-stopped
+```
+
+The framework (`relay/src/forge/builtin`) gives each kind:
+
+- the describe, with the feature `targets` and a guide that ends by saying what the service
+  returns is untrusted text;
+- `/command`, `/locate` and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
+  cheap authenticated call that shows the host and the credential work. It names no command and
+  no target; the gateway calls it with `CommandSidecar::verify` (not wired into `sgw` yet);
+- `Upstream::plain_http` (test builds only), for a kind's tests against a local mock of its service;
+- the credentials of each call, dropped with it;
+- an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
+  reported for the audit with its path (no query string).
+
+A kind writes its commands, how a target's settings become a rule, and the calls.
 
 ## What the agent sees
 
@@ -363,6 +525,8 @@ See [the template's README](../examples/sidecar-template/README.md#compose).
    sgw-agent notes note add --text hi --tag a --tag b --pin
    sgw-agent notes note list --limit 5
    sgw-agent notes --help
+   sgw-agent redmine issue list --target ops    # a command with a target
+   sgw-agent redmine targets                    # the targets, and what each allows
    ```
 
    Each argument is typed as declared: `int` must parse as an integer, `bool` is a flag, `list` is
@@ -389,6 +553,8 @@ long form.
 A sidecar may take these as given:
 
 - A `POST /command` that arrives is allowed. The project grants its permission.
+- For a command with a target: `target` is the one the project decided it on, which allows its
+  permission; for one with `locate`, every item it located is inside that target.
 - `args` match the declaration: no unknown name, every required one, each of its kind.
 - `credentials` hold exactly what `relay.sidecars.<name>.credentials` names, from the secret store.
   No other sidecar's keys are sent.
