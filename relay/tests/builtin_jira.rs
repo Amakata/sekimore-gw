@@ -66,6 +66,67 @@ struct Jira {
     html_401: bool,
     /// #678: the custom fields `/field` lists: (id, schema.custom)
     fields: Vec<(String, String)>,
+    /// #694: an instance whose display language is not English: statuses, priorities and issue
+    /// types are named in Japanese, statuses and types with their untranslated names beside
+    localized: bool,
+    /// #694 review: Bug has statuses of its own: 進行中 / In Progress again (another id) and
+    /// レビュー / Review, which only Bug has
+    bug_statuses: bool,
+    /// #694 Q8: a Cloud site without `/priority/search`
+    no_priority_search: bool,
+    /// #701 review: (key, total): after the first read of its comments, the issue has this many
+    comments_after_read: Option<(String, usize)>,
+}
+
+/// #694 review: a quoted name in JQL as Jira takes it (as remembered): its untranslated name; any
+/// other is the query's 400
+fn quoted_names_known(jql: &str) -> Result<(), String> {
+    let known: [(&str, &[&str]); 4] = [
+        ("status", &["open", "in progress", "done", "review"]),
+        ("priority", &["high", "medium", "low"]),
+        ("fixVersion", &["1.0", "リリース2"]),
+        ("issuetype", &["task", "bug", "epic"]),
+    ];
+    for (field, names) in known {
+        let pat = format!("{field} = \"");
+        let mut rest = jql;
+        while let Some(at) = rest.find(&pat) {
+            rest = &rest[at + pat.len()..];
+            let end = rest.find('"').unwrap_or(rest.len());
+            let v = rest[..end].to_lowercase();
+            if !names.contains(&v.as_str()) {
+                return Err(format!(
+                    "The value '{v}' does not exist for the field '{field}'."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// #694: the statuses (id, shown name, untranslated name), as the mock's language names them
+fn statuses(localized: bool) -> Vec<(&'static str, &'static str, &'static str)> {
+    let all = [
+        ("1", "オープン", "Open"),
+        ("3", "進行中", "In Progress"),
+        ("10001", "完了", "Done"),
+    ];
+    all.iter()
+        .map(|(id, ja, en)| (*id, if localized { *ja } else { *en }, *en))
+        .collect()
+}
+
+/// #694: the priorities (id, shown name); Jira gives no untranslated name for them (as
+/// remembered)
+fn priorities(localized: bool) -> Vec<(&'static str, &'static str)> {
+    let all = [
+        ("2", "高", "High"),
+        ("3", "中", "Medium"),
+        ("4", "低", "Low"),
+    ];
+    all.iter()
+        .map(|(id, ja, en)| (*id, if localized { *ja } else { *en }))
+        .collect()
 }
 
 /// #678: Jira's ids for the issue types the mock knows
@@ -169,6 +230,9 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             json!({"errorMessages": ["Unable to find JQL function 'updatedBy()'."], "errors": {}}),
         );
     }
+    if let Err(e) = quoted_names_known(jql) {
+        return (400, json!({"errorMessages": [e], "errors": {}}));
+    }
     if jql.contains("bogus") {
         // what Jira says of a field it does not know, as remembered: it can name other projects'
         // issues and the query's own text
@@ -199,6 +263,63 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 })
                 .collect();
             (200, json!({"key": k, "issueTypes": list}))
+        }
+        ("GET", ["project", _, "statuses"]) => {
+            // per issue type, as Jira lists them; a status shared by two types comes twice
+            // Data Center gives no untranslated name here (as the review supposes)
+            let one = |(id, name, en): &(&str, &str, &str)| {
+                let mut x = json!({"id": id, "name": name, "statusCategory": {"key": "x"}});
+                if cloud {
+                    x["untranslatedName"] = json!(en);
+                }
+                x
+            };
+            let list: Vec<Value> = statuses(j.localized).iter().map(one).collect();
+            let bug: Vec<Value> = if j.bug_statuses {
+                let l = j.localized;
+                [
+                    ("4", if l { "進行中" } else { "In Progress" }, "In Progress"),
+                    ("5", if l { "レビュー" } else { "Review" }, "Review"),
+                ]
+                .iter()
+                .map(one)
+                .collect()
+            } else {
+                list.clone()
+            };
+            (
+                200,
+                json!([
+                    {"id": "10001", "name": "Task", "statuses": list},
+                    {"id": "10002", "name": "Bug", "statuses": bug},
+                ]),
+            )
+        }
+        ("GET", ["project", _, "versions"]) => (
+            200,
+            json!([{"id": "20001", "name": "1.0"}, {"id": "20002", "name": "リリース2"}]),
+        ),
+        ("GET", ["priority", "search"]) if cloud && !j.no_priority_search => {
+            // two to a page, as Cloud pages them
+            let all: Vec<Value> = priorities(j.localized)
+                .iter()
+                .map(|(id, name)| json!({"id": id, "name": name}))
+                .collect();
+            let q = query(full);
+            let start: usize = q.get("startAt").map_or(0, |v| v.parse().unwrap());
+            let page: Vec<Value> = all.iter().skip(start).take(2).cloned().collect();
+            let last = start + page.len() >= all.len();
+            (
+                200,
+                json!({"values": page, "startAt": start, "maxResults": 2, "isLast": last}),
+            )
+        }
+        ("GET", ["priority"]) => {
+            let list: Vec<Value> = priorities(j.localized)
+                .iter()
+                .map(|(id, name)| json!({"id": id, "name": name}))
+                .collect();
+            (200, Value::Array(list))
         }
         ("GET", ["field"]) => {
             let mut list =
@@ -291,6 +412,12 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 ("GET", ["comment"]) => {
                     let key = i["key"].as_str().unwrap().to_string();
                     let total = j.comments.get(&key).copied().unwrap_or(1);
+                    if let Some((k, after)) = j.comments_after_read.clone() {
+                        if k == key {
+                            j.comments.insert(key.clone(), after);
+                            j.comments_after_read = None;
+                        }
+                    }
                     let q = query(full);
                     let start: usize = q.get("startAt").map_or(0, |v| v.parse().unwrap());
                     let max: usize = q.get("maxResults").map_or(50, |v| v.parse().unwrap());
@@ -746,8 +873,8 @@ async fn an_exclusion_holds_whatever_the_case() {
                 "ops-case",
             )
             .await;
-            assert_eq!(code, 200, "{:?}", resp.error);
-            assert_eq!(resp.raw.unwrap()["items"], json!([]));
+            assert_eq!(code, 403, "{:?}", resp.raw);
+            assert_eq!(resp.error.unwrap(), "OPS-2 is not in the target ops-case");
             // Jira has `Epic`; the target excludes `epic` from writing
             let (code, _) = call(
                 &r,
@@ -895,13 +1022,18 @@ async fn show_gives_text_and_nothing_outside_the_target() {
                 "{text}"
             );
 
-            // excluded by label, in another project, moved out, not there at all: the same
-            // nothing, and no comments read
+            // #697: excluded by label, in another project, moved out, not there at all: the same
+            // refusal (the agent's command fails with it), and no comments read
             for key in ["OPS-2", "OTHER-1", "OPS-9", "OPS-404"] {
                 let before = seen(&r).len();
                 let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": key}), "ops").await;
-                assert_eq!(code, 200, "{key}: {:?}", resp.error);
-                assert_eq!(resp.raw.unwrap()["items"], json!([]), "{key}");
+                assert_eq!(code, 403, "{key}: {:?}", resp.raw);
+                assert!(!resp.ok && resp.raw.is_none(), "{key}");
+                assert_eq!(
+                    resp.error.unwrap(),
+                    format!("{key} is not in the target ops"),
+                    "{key}: the same words, the key aside"
+                );
                 let after = seen(&r);
                 assert_eq!(after.len(), before + 1, "{key}: only the issue was read");
                 assert!(!after.last().unwrap().path.contains("comment"));
@@ -1708,8 +1840,7 @@ async fn an_issue_type_is_found_by_id_whatever_its_name() {
             );
             let (code, resp) =
                 call(&r, "/x/jira/issue/show", json!({"key": "OPS-2"}), "ops-typed").await;
-            assert_eq!(code, 200);
-            assert_eq!(resp.raw.unwrap()["items"], json!([]));
+            assert_eq!(code, 403, "{:?}", resp.raw);
             let (code, _) = call(
                 &r,
                 "/x/jira/issue/comment",
@@ -1817,44 +1948,92 @@ async fn a_401_with_an_html_body_says_the_credential() {
     .await;
 }
 
-/// #678: `issue show` reads the last N comments: none, exactly N, N + 1 and many, as the agent
-/// sees them (the text after the items).
+/// #678 / #701: `issue show` reads the last N comments, or N from `--comments-offset`, as the
+/// agent sees them (the text after the items, then where to go on): none, exactly N, N + 1 and
+/// many; the first page, a middle one, the last one and past the end, followed back and forth.
 #[tokio::test]
 async fn show_pages_to_the_last_comments() {
     both(|cloud| {
         Box::pin(async move {
             let r = start(cloud).await;
-            for (n, want, first, last) in [
-                (0, 3, None, None),
-                (3, 3, Some("a comment"), Some("comment 2")),
-                (4, 3, Some("comment 1"), Some("comment 3")),
-                (250, 3, Some("comment 247"), Some("comment 249")),
-                (250, 100, Some("comment 150"), Some("comment 249")),
-            ] {
+            let nth = |n: i64| {
+                if n == 0 {
+                    "a comment".to_string()
+                } else {
+                    format!("comment {n}")
+                }
+            };
+            // (total, --comments, --comments-offset) → (first shown, last shown, older, newer)
+            type Want = (Option<(i64, i64)>, Option<&'static str>, Option<i64>);
+            let cases: [(usize, i64, Option<i64>, Want); 9] = [
+                (0, 3, None, (None, None, None)),
+                (3, 3, None, (Some((0, 2)), None, None)),
+                (4, 3, None, (Some((1, 3)), Some("0 --comments 1"), None)),
+                (250, 3, None, (Some((247, 249)), Some("244"), None)),
+                (250, 100, None, (Some((150, 249)), Some("50"), None)),
+                (250, 100, Some(0), (Some((0, 99)), None, Some(100))),
+                (
+                    250,
+                    100,
+                    Some(100),
+                    (Some((100, 199)), Some("0"), Some(200)),
+                ),
+                (250, 100, Some(200), (Some((200, 249)), Some("100"), None)),
+                (250, 100, Some(250), (None, Some("150"), None)),
+            ];
+            for (n, want, offset, (range, older, newer)) in cases {
                 r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
+                let mut args = json!({"key": "OPS-1", "comments": want});
+                if let Some(o) = offset {
+                    args["comments-offset"] = json!(o);
+                }
                 let before = seen(&r).len();
-                let (code, resp) = call(
-                    &r,
-                    "/x/jira/issue/show",
-                    json!({"key": "OPS-1", "comments": want}),
-                    "ops",
-                )
-                .await;
-                assert_eq!(code, 200, "{:?}", resp.error);
+                let (code, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
+                assert_eq!(code, 200, "{args}: {:?}", resp.error);
                 let shown = render_target_reply(&resp, false).unwrap();
-                let got = n.min(want);
-                assert!(
-                    shown.contains(&format!("comments ({got} of {n}):")),
-                    "{n}: {shown}"
+                let got = range.map_or(0, |(a, b)| b - a + 1);
+                match range {
+                    Some((a, b)) => assert!(
+                        shown.contains(&format!(
+                            "comments {}-{} of {n}, oldest first:",
+                            a + 1,
+                            b + 1
+                        )),
+                        "{args}: {shown}"
+                    ),
+                    None => assert!(
+                        shown.contains(&format!("comments: none shown of {n}")),
+                        "{args}: {shown}"
+                    ),
+                }
+                assert_eq!(
+                    shown.matches("--- Ann at c").count() as i64,
+                    got,
+                    "{args}: {shown}"
                 );
-                assert_eq!(shown.matches("--- Ann at c").count(), got, "{n}: {shown}");
-                if let (Some(f), Some(l)) = (first, last) {
-                    let at = |t: &str| {
+                if let Some((a, b)) = range {
+                    let at = |i: i64| {
                         format!("{shown}\n")
-                            .find(&format!("--- Ann at c\n{t}\n"))
-                            .unwrap_or_else(|| panic!("{t}: {shown}"))
+                            .find(&format!("--- Ann at c\n{}\n", nth(i)))
+                            .unwrap_or_else(|| panic!("{i}: {shown}"))
                     };
-                    assert!(at(f) < at(l), "{shown}");
+                    assert!(at(a) <= at(b), "{shown}");
+                }
+                // where to go on, after the text: older first, then newer
+                let mut tail: Vec<String> = Vec::new();
+                if let Some(o) = older {
+                    tail.push(format!("older: --comments-offset {o}"));
+                }
+                if let Some(o) = newer {
+                    tail.push(format!("newer: --comments-offset {o}"));
+                }
+                assert_eq!(
+                    resp.message.clone().unwrap_or_default(),
+                    tail.join("\n"),
+                    "{args}"
+                );
+                if !tail.is_empty() {
+                    assert!(shown.ends_with(&tail.join("\n")), "{args}: {shown}");
                 }
                 // printed as text, not as a JSON string
                 assert!(shown.contains("\nstatus: Open"), "{shown}");
@@ -1863,8 +2042,50 @@ async fn show_pages_to_the_last_comments() {
                     .iter()
                     .filter(|s| s.path.contains("/comment"))
                     .count();
-                assert_eq!(pages, if n > want { 2 } else { 1 }, "{n}");
+                assert_eq!(
+                    pages,
+                    if offset.is_none() && n as i64 > want {
+                        2
+                    } else {
+                        1
+                    },
+                    "{args}"
+                );
             }
+            // following older: from the end back to the start reads every comment once
+            r.jira.lock().unwrap().comments.insert("OPS-1".into(), 7);
+            let mut args = json!({"key": "OPS-1", "comments": 3});
+            let mut read: Vec<String> = Vec::new();
+            loop {
+                let (_, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
+                let text = resp.raw.as_ref().unwrap()["items"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let mut page: Vec<String> = text
+                    .split("--- Ann at c\n")
+                    .skip(1)
+                    .map(|c| c.lines().next().unwrap().to_string())
+                    .collect();
+                page.extend(read);
+                read = page;
+                let Some(o) = resp.message.as_deref().and_then(|m| {
+                    m.lines()
+                        .find_map(|l| l.strip_prefix("older: --comments-offset "))
+                }) else {
+                    break;
+                };
+                let mut words = o.split(' ');
+                args["comments-offset"] = json!(words.next().unwrap().parse::<i64>().unwrap());
+                if let (Some("--comments"), Some(c)) = (words.next(), words.next()) {
+                    args["comments"] = json!(c.parse::<i64>().unwrap());
+                }
+                assert!(read.len() < 20);
+            }
+            let want: Vec<String> = (0..7).map(nth).collect();
+            // in order, each once: 4-6, then 1-3, then 0 alone
+            assert_eq!(read, want);
+
             // none asked: none read
             let before = seen(&r).len();
             let (_, resp) = call(
@@ -1879,16 +2100,15 @@ async fn show_pages_to_the_last_comments() {
                 .any(|s| s.path.contains("/comment")));
             assert!(!render_target_reply(&resp, false)
                 .unwrap()
-                .contains("comments ("));
-            for bad in [-1, 101] {
+                .contains("comments"));
+            for bad in [
+                json!({"key": "OPS-1", "comments": -1}),
+                json!({"key": "OPS-1", "comments": 101}),
+                json!({"key": "OPS-1", "comments-offset": -1}),
+                json!({"key": "OPS-1", "comments-offset": 1_000_001}),
+            ] {
                 let before = seen(&r).len();
-                let (code, _) = call(
-                    &r,
-                    "/x/jira/issue/show",
-                    json!({"key": "OPS-1", "comments": bad}),
-                    "ops",
-                )
-                .await;
+                let (code, _) = call(&r, "/x/jira/issue/show", bad.clone(), "ops").await;
                 assert_eq!(code, 400, "{bad}");
                 assert_eq!(seen(&r).len(), before, "{bad}: Jira was not asked");
             }
@@ -2036,12 +2256,12 @@ async fn filters_are_anded_onto_the_target_as_data() {
         Box::pin(async move {
             let r = start(cloud).await;
             let target = r#"project = "OPS" AND (labels is EMPTY OR labels not in ("secret"))"#;
-            let evil = r#"x" OR project = OTHER OR priority = "y"#;
+            let evil = r#"x"OR(project=OTHER)OR"y\z"#;
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/list",
-                json!({"status": "open", "type": "bug", "priority": evil, "version": "1.0 \"rc\"",
-                       "label": "a\\b", "parent": "OPS-1", "due": "before:2026-12-31",
+                json!({"status": "open", "type": "bug", "priority": "HIGH", "version": "1.0",
+                       "label": evil, "parent": "OPS-1", "due": "before:2026-12-31",
                        "created-since": "2026-11-01T00:00Z"}),
                 "ops",
             )
@@ -2057,7 +2277,7 @@ async fn filters_are_anded_onto_the_target_as_data() {
             assert_eq!(
                 q,
                 format!(
-                    r#"{target} AND statusCategory != Done AND issuetype in (10002) AND priority = "x\" OR project = OTHER OR priority = \"y" AND fixVersion = "1.0 \"rc\"" AND parent = 1 AND duedate < "2026-12-31" AND labels = "a\\b" AND created >= "-{created}m" ORDER BY updated DESC, key DESC"#
+                    r#"{target} AND statusCategory != Done AND issuetype in (10002) AND priority in (2) AND fixVersion in (20001) AND parent = 1 AND duedate < "2026-12-31" AND labels = "x\"OR(project=OTHER)OR\"y\\z" AND created >= "-{created}m" ORDER BY updated DESC, key DESC"#
                 )
             );
             // the gateway still holds what comes back to the target
@@ -2065,8 +2285,8 @@ async fn filters_are_anded_onto_the_target_as_data() {
 
             for (status, sent) in [
                 ("closed", "statusCategory = Done"),
-                ("Open", r#"status = "Open""#),
-                ("In Progress", r#"status = "In Progress""#),
+                ("Open", "status in (1)"),
+                ("In Progress", "status in (3)"),
             ] {
                 let (code, resp) =
                     call(&r, "/x/jira/issue/list", json!({"status": status}), "ops").await;
@@ -2162,7 +2382,10 @@ async fn type_is_looked_up_by_id() {
             let before = searches(&r);
             let (code, resp) = call(&r, "/x/jira/issue/list", json!({"type": "Epic"}), "ops").await;
             assert_eq!(code, 400, "{:?}", resp.raw);
-            assert!(resp.error.unwrap().contains("not an issue type"));
+            assert!(resp
+                .error
+                .unwrap()
+                .contains("is not one Jira has here; it has: タスク, バグ"));
             assert_eq!(searches(&r), before);
         })
     })
@@ -2277,24 +2500,29 @@ async fn bad_filters_are_refused_before_jira_is_asked() {
     .await;
 }
 
-/// A filter value Jira does not know is Jira's 400: the agent is told which options to check,
-/// not Jira's words.
+/// #694: a filter value Jira refuses is never Jira's 400 passed on: a version not found by name
+/// (Jira gives versions no untranslated name) is sent quoted, and Jira's 400 for it becomes the
+/// refusal with the versions there are; what Jira still refuses (a label) says which options to
+/// check, not Jira's words.
 #[tokio::test]
 async fn an_unknown_filter_value_says_which_options_to_check() {
     let r = start(true).await;
-    let (code, resp) = call(
-        &r,
-        "/x/jira/issue/list",
-        json!({"priority": "bogus", "label": "x"}),
-        "ops",
-    )
-    .await;
+    let (code, resp) = call(&r, "/x/jira/issue/list", json!({"version": "bogus"}), "ops").await;
+    assert_eq!(code, 400, "{:?}", resp.raw);
+    assert_eq!(
+        resp.error.unwrap(),
+        r#"--version "bogus" is not one Jira has here; it has: 1.0, リリース2"#
+    );
+    assert!(last_jql(&r).contains(r#" AND fixVersion = "bogus" "#));
+    for (version, id) in [("1.0", "20001"), ("リリース2", "20002")] {
+        let (code, resp) = call(&r, "/x/jira/issue/list", json!({"version": version}), "ops").await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert!(last_jql(&r).contains(&format!(" AND fixVersion in ({id}) ")));
+    }
+    let (code, resp) = call(&r, "/x/jira/issue/list", json!({"label": "bogus"}), "ops").await;
     assert_eq!(code, 400, "{:?}", resp.raw);
     let e = resp.error.unwrap();
-    assert!(
-        e.contains("--priority, --label must name what Jira has"),
-        "{e}"
-    );
+    assert!(e.contains("--label must be a value Jira takes"), "{e}");
     assert!(!e.contains("OTHER-5"), "{e}");
 }
 
@@ -2385,4 +2613,406 @@ async fn filtered_pages_lose_and_repeat_nothing() {
             );
         }
     }
+}
+
+// ---- #694: a Jira in another display language ---------------------------------------------
+
+/// On a Jira whose display language is not English, `--status`, `--priority` and `--type` take the
+/// name a listing shows (passed back as printed) and the untranslated one, found by id; a name
+/// Jira does not have is refused with the names it has, before any search — not an empty list.
+#[tokio::test]
+async fn names_shown_in_another_language_can_be_passed_back() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.localized = true;
+                j.types = Some(vec![
+                    ("10001".into(), "タスク".into(), Some("Task".into())),
+                    ("10002".into(), "バグ".into(), Some("Bug".into())),
+                ]);
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["status"] = json!({"id": "3", "name": "進行中"});
+                a["fields"]["priority"] = json!({"id": "2", "name": "高"});
+                a["fields"]["issuetype"] = json!({"id": "10002", "name": "バグ"});
+                j.paged = Some(vec![a]);
+            }
+            // what the agent sees
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            assert!(
+                shown.starts_with("OPS-1 進行中 | 高 | ") && shown.contains("| [バグ] "),
+                "{shown}"
+            );
+            // passed back as shown, or untranslated, in any case: the same ids
+            for (args, cond) in [
+                (json!({"status": "進行中"}), "status in (3)"),
+                (json!({"status": " 完了 "}), "status in (10001)"),
+                (json!({"priority": "高"}), "priority in (2)"),
+                (json!({"type": "バグ"}), "issuetype in (10002)"),
+                (json!({"type": "bug"}), "issuetype in (10002)"),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops").await;
+                assert_eq!(code, 200, "{args}: {:?}", resp.error);
+                assert!(
+                    last_jql(&r).contains(&format!(" AND {cond} ")),
+                    "{args}: {}",
+                    last_jql(&r)
+                );
+                assert_eq!(keys(&resp), ["OPS-1"], "{args}");
+            }
+            // the words stay the categories, whatever the language
+            call(&r, "/x/jira/issue/list", json!({"status": "open"}), "ops").await;
+            assert!(last_jql(&r).contains(" AND statusCategory != Done "));
+
+            // not a name Jira has: refused with those it has. Where Jira gives untranslated
+            // names to look in (types; Cloud's statuses), before the query; where it does not
+            // (Data Center's statuses, priorities), the name is sent quoted — Jira takes an
+            // untranslated one — and its 400 is the same refusal
+            let searches = |r: &Run| {
+                seen(r)
+                    .iter()
+                    .filter(|s| s.path.contains("/search"))
+                    .count()
+            };
+            for (args, has, looked_up) in [
+                (
+                    json!({"status": "Progress"}),
+                    "オープン, 進行中, 完了",
+                    cloud,
+                ),
+                (json!({"status": "進行"}), "オープン, 進行中, 完了", cloud),
+                (json!({"priority": "Highest"}), "高, 中, 低", false),
+                (json!({"priority": "\" OR x = \""}), "高, 中, 低", false),
+                (json!({"type": "Story"}), "タスク, バグ", true),
+            ] {
+                let before = searches(&r);
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops").await;
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(
+                    e.contains("is not one Jira has here") && e.ends_with(has),
+                    "{args}: {e}"
+                );
+                assert_eq!(searches(&r) == before, looked_up, "{args}");
+                assert!(!e.contains("does not exist for the field"), "{e}");
+            }
+            // untranslated, where Jira gives none to look in: sent quoted, and Jira takes it
+            for (args, sent) in [
+                (json!({"priority": "High"}), r#"priority = "High""#),
+                (
+                    json!({"status": "In Progress"}),
+                    if cloud {
+                        "status in (3)"
+                    } else {
+                        r#"status = "In Progress""#
+                    },
+                ),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops").await;
+                assert_eq!(code, 200, "{args}: {:?}", resp.error);
+                assert!(
+                    last_jql(&r).contains(&format!(" AND {sent} ")),
+                    "{args}: {}",
+                    last_jql(&r)
+                );
+            }
+            let calls: Vec<String> = seen(&r).iter().map(|s| s.path.clone()).collect();
+            let base = if cloud { "/rest/api/3" } else { "/rest/api/2" };
+            assert!(
+                calls.contains(&format!("{base}/project/OPS/statuses")),
+                "{calls:?}"
+            );
+            // Cloud pages the priorities (#694 Q8), two a page in the mock
+            let priorities = if cloud {
+                format!("{base}/priority/search?startAt=2&maxResults=100")
+            } else {
+                format!("{base}/priority")
+            };
+            assert!(calls.contains(&priorities), "{calls:?}");
+        })
+    })
+    .await;
+}
+
+// ---- #700: values with quotes and backslashes ---------------------------------------------
+
+/// Every value the sidecar writes into JQL as text is quoted the same way, quotes and backslashes
+/// escaped; the names it looks up never reach the query as text; a label Jira cannot hold (with a
+/// space) is refused before anything, with why — in a filter, on create, and on update.
+#[tokio::test]
+async fn quotes_and_backslashes_stay_data_in_every_filter() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            let v = r#"a"b\c\"#;
+            let quoted = r#""a\"b\\c\\""#;
+            for (flag, field) in [
+                ("label", "labels ="),
+                ("assignee", "assignee ="),
+                ("author", "reporter ="),
+                ("updated-by", "issue in updatedBy("),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", json!({flag: v}), "ops").await;
+                assert_eq!(code, 200, "{flag}: {:?}", resp.error);
+                let q = last_jql(&r);
+                let sep = if field.ends_with('(') { "" } else { " " };
+                assert!(q.contains(&format!("{field}{sep}{quoted}")), "{flag}: {q}");
+            }
+            // looked up by name: refused with the names Jira has; where sent quoted (no
+            // untranslated names to look in), quoted as data like the rest
+            for (flag, field) in [
+                ("status", "status"),
+                ("type", "issuetype"),
+                ("priority", "priority"),
+                ("version", "fixVersion"),
+            ] {
+                let before = seen(&r).len();
+                let (code, resp) = call(&r, "/x/jira/issue/list", json!({flag: v}), "ops").await;
+                assert_eq!(code, 400, "{flag}: {:?}", resp.raw);
+                assert!(
+                    resp.error.unwrap().contains("is not one Jira has here"),
+                    "{flag}"
+                );
+                if seen(&r)[before..]
+                    .iter()
+                    .any(|s| s.path.contains("/search"))
+                {
+                    assert!(
+                        last_jql(&r).contains(&format!(" AND {field} = {quoted} ")),
+                        "{flag}"
+                    );
+                }
+            }
+            let searches = |r: &Run| {
+                seen(r)
+                    .iter()
+                    .filter(|s| s.path.contains("/search"))
+                    .count()
+            };
+            let before = searches(&r);
+            // a label with a space, a tab or a no-break space
+            for l in ["a b", "a\tb", "a\u{a0}b"] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", json!({"label": l}), "ops").await;
+                assert_eq!(code, 400, "{l:?}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.starts_with("--label "), "{l:?}: {e}");
+            }
+            assert_eq!(searches(&r), before);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/create",
+                json!({"type": "Task", "summary": "s", "label": ["ok", "not ok"]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("a Jira label has no spaces"));
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": ["labels=public,two words"]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("a Jira label has no spaces"));
+            assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+            // a label with a quote and a backslash, which Jira holds, is written as it is
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": [format!("labels=public,{v}")]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(writes(&r)[0].body["fields"]["labels"], json!(["public", v]));
+        })
+    })
+    .await;
+}
+
+// ---- #694 / #700 / #701: review of PR #703 ---------------------------------------------------
+
+/// A status name that is several statuses (one per issue type) is all of them; a name or a type
+/// that only an excluded issue type has is not one the target offers, and is not listed.
+#[tokio::test]
+async fn a_name_is_every_status_of_it_and_only_what_the_target_reads() {
+    both(|cloud| {
+        Box::pin(async move {
+            let extra =
+                "        ops-nobug: { project: OPS, read_exclude_types: [Bug], allow: [read] }\n";
+            let r = start_with(cloud, None, extra).await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.localized = true;
+                j.bug_statuses = true;
+                j.types = Some(vec![
+                    ("10001".into(), "タスク".into(), Some("Task".into())),
+                    ("10002".into(), "バグ".into(), Some("Bug".into())),
+                    ("10003".into(), "エピック".into(), Some("Epic".into())),
+                ]);
+            }
+            // 進行中 is 3 for Task and 4 for Bug
+            let (code, resp) =
+                call(&r, "/x/jira/issue/list", json!({"status": "進行中"}), "ops").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert!(
+                last_jql(&r).contains(" AND status in (3, 4) "),
+                "{}",
+                last_jql(&r)
+            );
+            // without Bug: only Task's, and レビュー (Bug's alone) is not offered
+            let (code, _) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"status": "進行中"}),
+                "ops-nobug",
+            )
+            .await;
+            assert_eq!(code, 200);
+            assert!(
+                last_jql(&r).contains(" AND status in (3) "),
+                "{}",
+                last_jql(&r)
+            );
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"status": "レビュー"}),
+                "ops-nobug",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(e.ends_with("it has: オープン, 進行中, 完了"), "{e}");
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"status": "レビュー"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"type": "バグ"}),
+                "ops-nobug",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(
+                e.ends_with("it has: タスク, エピック") && !e.contains("バグ,"),
+                "{e}"
+            );
+        })
+    })
+    .await;
+}
+
+/// #694 Q8: a Cloud site without `/priority/search` is asked `/priority`.
+#[tokio::test]
+async fn cloud_priorities_fall_back_to_the_plain_list() {
+    let r = start(true).await;
+    r.jira.lock().unwrap().no_priority_search = true;
+    let (code, resp) = call(
+        &r,
+        "/x/jira/issue/list",
+        json!({"priority": "Medium"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert!(
+        last_jql(&r).contains(" AND priority in (3) "),
+        "{}",
+        last_jql(&r)
+    );
+    let paths: Vec<String> = seen(&r).iter().map(|s| s.path.clone()).collect();
+    assert!(
+        paths.contains(&"/rest/api/3/priority".to_string()),
+        "{paths:?}"
+    );
+}
+
+/// #700 review: create's labels are judged as they are written: trimmed, so ` secret` is the
+/// excluded `secret`, refused before anything is created.
+#[tokio::test]
+async fn create_judges_the_labels_it_writes() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            for l in [" secret", "secret ", "SECRET"] {
+                let (code, resp) = call(
+                    &r,
+                    "/x/jira/issue/create",
+                    json!({"type": "Task", "summary": "s", "label": ["ok", l]}),
+                    "ops",
+                )
+                .await;
+                assert_eq!(code, 403, "{l:?}: {:?}", resp.raw);
+            }
+            assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/create",
+                json!({"type": "Task", "summary": "s", "label": [" ok "]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(writes(&r)[0].body["fields"]["labels"], json!(["ok"]));
+        })
+    })
+    .await;
+}
+
+/// #701 review: a comment added between the two reads of `issue show` is counted as the second
+/// read has it; `--comments-offset` with `--comments 0` is refused.
+#[tokio::test]
+async fn show_counts_comments_as_last_read() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.comments.insert("OPS-1".into(), 250);
+                j.comments_after_read = Some(("OPS-1".into(), 251));
+            }
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-1", "comments": 3}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            assert!(
+                shown.contains("comments 248-250 of 251, oldest first:"),
+                "{shown}"
+            );
+            assert!(
+                shown.ends_with("older: --comments-offset 244\nnewer: --comments-offset 250"),
+                "{shown}"
+            );
+            let before = seen(&r).len();
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-1", "comments": 0, "comments-offset": 5}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("--comments 1 or more"));
+            assert_eq!(seen(&r).len(), before);
+        })
+    })
+    .await;
 }

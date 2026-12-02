@@ -137,10 +137,10 @@
 
 | オプション | 意味 | 足す JQL |
 |---|---|---|
-| `--status open\|closed\|all\|<名前>` | `open` / `closed` は Jira のステータスカテゴリ。ほかはステータス名 | `statusCategory != Done` / `statusCategory = Done` / `status = "…"` |
+| `--status open\|closed\|all\|<名前>` | `open` / `closed` は Jira のステータスカテゴリ。ほかはステータス名（#694: 一覧の表示どおり、または翻訳前） | `statusCategory != Done` / `statusCategory = Done` / `status in (<id>)` |
 | `--type <名前>` | 課題の種別。プロジェクトの種別から引く（名前か翻訳前の名前） | `issuetype in (<id>)` |
-| `--priority <名前>` | 優先度 | `priority = "…"` |
-| `--version <名前>` | 修正バージョン | `fixVersion = "…"` |
+| `--priority <名前>` | 優先度。一覧の表示どおり | `priority in (<id>)` |
+| `--version <名前>` | プロジェクトの修正バージョン | `fixVersion in (<id>)` |
 | `--parent <KEY-1>` | その子課題（Cloud はエピックの課題も） | `parent = <id>` |
 | `--due overdue\|before:<日付>` | `--tz` で今日より前が期限／その日より前が期限 | `duedate < "<日付>"` |
 | `--label <名前>` | ラベル | `labels = "…"` |
@@ -152,8 +152,16 @@
   何分前か、`--due` は日付で送るので、Jira のアカウントのタイムゾーンに左右されない。
 - `--parent` は先に読んでターゲットに照らす。ターゲット外、除外、存在しない、は同じ答えで拒否し、
   検索はしない。
-- プロジェクトに無い `--type` は検索の前に拒否する。Jira が知らないステータス・優先度・バージョンは
-  Jira の 400 になり、エージェントには確かめるべきオプションを伝える。
+- `--status`、`--type`、`--priority`、`--version` は検索の前に id で引く（#694）。プロジェクトの
+  ステータス（`GET …/project/{key}/statuses`）、種別、優先度（`GET …/priority`）、プロジェクトの
+  バージョン（`GET …/project/{key}/versions`）から、アカウントの言語での表示名か翻訳前の名前で、
+  大文字小文字を区別せずに探す（表示名が先、無ければ翻訳前の名前）。どの言語のインスタンスでも、
+  一覧に出た名前をそのまま渡せる。探すのはターゲットが読むものだけで、読みの絞り込みが除く種別と、
+  その種別にしか無いステータスは含めない。見つからない名前は、ある名前を挙げて拒否する。Jira の 400 は
+  出さない。翻訳前の名前を Jira が返さないもの（Data Center のステータス、優先度、バージョン）は、
+  見つからなければ名前を引用して送り（Jira は翻訳前の名前を受け付ける）、Jira の 400 を同じ拒否に
+  する。Cloud の優先度は `/priority/search` からページごとに読む（無ければ `/priority`）。ラベルはそのまま送り、Jira がクエリを
+  拒んだら `--label` を確かめるよう伝える。
 - スプリントでは絞り込まない（`--version` は修正バージョン）。
 - 各課題は 1 行で出る: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated … | [Task] 要約`。
   担当が無ければ `unassigned`。項目には `key`、`summary`、`type`、`labels`、`status`、`priority`、
@@ -190,6 +198,13 @@
 
 - 検索: エージェントの JQL は `project = "OPS" AND <読みの絞り込み> AND (<エージェントの条件>) ORDER BY <その並び>` として送る。括弧の釣り合わない、または閉じていない文字列のある JQL は拒否する。返ってきた課題は関所がもう一度確かめる。
 - 課題は呼び出しの時点でどこにあるかで確かめる。別のプロジェクトに移された課題は移った先に従う。書き込みの前に関所がサイドカーに課題の場所を聞き（`/locate`）、ターゲットの外なら拒否する。サイドカーは書く直前にもう一度読み、id で書く。ターゲット外の課題、Jira が見せない課題、存在しない課題には同じ答えを返す。コマンド自身のオプション（`--set`）の誤りは、ターゲット内の課題にだけ伝える。
+- `issue show --comments <n>`（0〜100、既定 20）は最後のコメントを出す。`--comments-offset <m>` で、
+  古い方から数えて `m` 番目（0 から）から `n` 件を出す。本文に `comments 81-100 of 250, oldest first`
+  と出し、ほかにもあれば返答の最後に `older: --comments-offset …` / `newer: --comments-offset …` を出す（#701）。
+- ラベル（`--label`、`create --label`、`update --set labels=`）は 1 語ずつ。空白のあるラベルは Jira に
+  聞く前に拒否する（#700）。JQL に文字列として入れる値はすべて引用し、引用符とバックスラッシュを
+  エスケープする。
+- `issue show` は、ターゲット外の課題、Jira が見せない課題、存在しない課題を同じ答えで拒否する（`OPS-9 is not in the target ops`、#697）。`sgw-agent` はエラーで終わる。
 - `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクト（課題リンク、親）は `(not shown)`。ターゲット外の課題を名指しうるため。
 - `sgw check` はサインインのあと各ターゲットを確かめる。プロジェクトがあってサイドカーのアカウントから見えること、挙げた種別がすべてプロジェクトにあること。
 - Jira が返すものは信頼できないテキスト。エージェントのガイドにそう書いてある。
@@ -216,7 +231,10 @@
 | | Cloud | Data Center |
 |---|---|---|
 | サインインの確認、`--updated-by me` | `GET /rest/api/3/myself`（`accountId`） | `GET /rest/api/2/myself`（`name`） |
-| ターゲットのプロジェクトと種別（`sgw check`、種別を挙げたターゲットの呼び出し） | `GET /rest/api/3/project/{key}`（`issueTypes`: `id`、`name`、`untranslatedName`） | `GET /rest/api/2/project/{key}` |
+| ターゲットのプロジェクトと種別（`sgw check`、種別を挙げたターゲットの呼び出し、`--type`） | `GET /rest/api/3/project/{key}`（`issueTypes`: `id`、`name`、`untranslatedName`） | `GET /rest/api/2/project/{key}` |
+| `--status` | `GET /rest/api/3/project/{key}/statuses`（種別ごとの `statuses`: `id`、`name`、`untranslatedName`） | `/2` で同じ |
+| `--priority` | `GET /rest/api/3/priority`（`id`、`name`） | `/2` で同じ |
+| `--version` | `GET /rest/api/3/project/{key}/versions`（`id`、`name`） | `/2` で同じ |
 | リッチテキストのカスタムフィールド（`customfield_…` の `update`） | `GET /rest/api/3/field`（`schema.custom` が `…:textarea` なら ADF で送る） | 使わない |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
