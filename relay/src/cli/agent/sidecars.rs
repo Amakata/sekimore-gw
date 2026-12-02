@@ -387,18 +387,21 @@ pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) ->
                 let Some(o) = it.as_object_mut() else {
                     continue;
                 };
+                // #699: a part of a text (it has an `offset`) is printed as it is, so the parts
+                // printed join up to the whole; its end may be in the middle of a line
+                let part = o.contains_key("offset");
                 if let Some(Value::String(t)) = o.remove("text") {
-                    texts.push(
-                        t.chars()
-                            .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
-                            .collect(),
-                    );
+                    let t: String = t
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                        .collect();
+                    texts.push(if part { t } else { t.trim_end().to_string() });
                 }
             }
             let mut text = serde_json::to_string_pretty(&raw).unwrap_or_default();
             for t in texts {
                 text.push_str("\n\n");
-                text.push_str(t.trim_end());
+                text.push_str(&t);
             }
             text
         }
