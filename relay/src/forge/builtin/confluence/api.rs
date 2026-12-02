@@ -6,6 +6,10 @@
 //! | List, search (CQL) | `GET /wiki/rest/api/content/search` | `GET /rest/api/content/search` |
 //! | Comment | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content` (`type: comment`) |
 //! | Who the credential is | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+//! | A page by title (an include) | `GET /wiki/api/v2/pages?space-id=…&title=…` | `GET /rest/api/content?spaceKey=…&title=…` |
+//! | A space's id | `GET /wiki/api/v2/spaces?keys=…` | — |
+//! | Create | `POST /wiki/api/v2/pages` | `POST /rest/api/content` (`type: page`) |
+//! | Update | `PUT /wiki/api/v2/pages/{id}` | `PUT /rest/api/content/{id}` |
 //!
 //! Where a page is — its space, the pages above it, its labels — is read from the service on
 //! every call, never from what the agent or the target says. What cannot be read whole (a list
@@ -28,6 +32,9 @@ pub enum Deployment {
 
 /// The most pages of labels a Cloud page is read with; a page with more is left without a place.
 const LABEL_PAGES: usize = 5;
+
+/// [`ItemScope::kind`] of a page the credential's account created
+pub const OWN: &str = "own";
 
 pub fn fail(status: StatusCode, message: impl Into<String>) -> WireError {
     WireError {
@@ -52,6 +59,8 @@ pub struct Page {
     pub creator: Option<String>,
     /// Storage format, when asked for
     pub body: Option<String>,
+    /// Whether the credential's account created it, when that was asked
+    pub own: Option<bool>,
 }
 
 impl Page {
@@ -70,7 +79,12 @@ impl Page {
                 .iter()
                 .map(|l| l.to_lowercase())
                 .collect(),
-            kind: String::new(),
+            // #596: whose page it is, for `write.own_pages_only`; unasked is neither
+            kind: match self.own {
+                Some(true) => OWN.to_string(),
+                Some(false) => "other".to_string(),
+                None => String::new(),
+            },
         })
     }
 
@@ -164,6 +178,7 @@ pub fn from_v1(v: &Value) -> Option<Page> {
         version: v["version"]["number"].as_u64(),
         creator,
         body: v["body"]["storage"]["value"].as_str().map(String::from),
+        own: None,
     })
 }
 
@@ -380,6 +395,137 @@ impl<'a> Api<'a> {
             .unwrap_or(account.as_str())
             .to_string();
         Ok((name, account))
+    }
+
+    /// [`Self::page`], with whether the credential's account created it.
+    pub async fn page_with_owner(&self, id: &str) -> Result<Option<Page>, WireError> {
+        let Some(mut p) = self.page(id, false).await? else {
+            return Ok(None);
+        };
+        let (_, me) = self.whoami().await?;
+        p.own = Some(!me.is_empty() && p.creator.as_deref() == Some(me.as_str()));
+        Ok(Some(p))
+    }
+
+    /// A Cloud space's id, from its key.
+    async fn cloud_space_id(&self, key: &str) -> Result<String, WireError> {
+        let v = self
+            .get_ok(
+                &format!("/wiki/api/v2/spaces?keys={}", enc(key)),
+                &format!("the space {key}"),
+            )
+            .await?;
+        v["results"]
+            .as_array()
+            .and_then(|xs| xs.iter().find(|x| x["key"].as_str() == Some(key)))
+            .and_then(|x| id_of(&x["id"]))
+            .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("the space {key}: not found")))
+    }
+
+    /// The id of the current page titled `title` in the space `key`, if there is one.
+    pub async fn page_by_title(&self, key: &str, title: &str) -> Result<Option<String>, WireError> {
+        let (path, results) = match self.deployment {
+            Deployment::Cloud => (
+                format!(
+                    "/wiki/api/v2/pages?space-id={}&title={}&status=current",
+                    self.cloud_space_id(key).await?,
+                    enc(title)
+                ),
+                "results",
+            ),
+            Deployment::DataCenter => (
+                format!(
+                    "/rest/api/content?type=page&spaceKey={}&title={}",
+                    enc(key),
+                    enc(title)
+                ),
+                "results",
+            ),
+        };
+        let v = self.get_ok(&path, "a page by its title").await?;
+        Ok(v[results]
+            .as_array()
+            .and_then(|xs| xs.first())
+            .and_then(|x| id_of(&x["id"])))
+    }
+
+    /// Create a page in the space `key`, under `parent` or at the top. Its id.
+    pub async fn create(
+        &self,
+        key: &str,
+        parent: Option<&str>,
+        title: &str,
+        storage: &str,
+    ) -> Result<String, WireError> {
+        let (path, body) = match self.deployment {
+            Deployment::Cloud => {
+                let mut b = json!({
+                    "spaceId": self.cloud_space_id(key).await?,
+                    "status": "current",
+                    "title": title,
+                    "body": {"representation": "storage", "value": storage}
+                });
+                if let Some(p) = parent {
+                    b["parentId"] = json!(p);
+                }
+                ("/wiki/api/v2/pages".to_string(), b)
+            }
+            Deployment::DataCenter => {
+                let mut b = json!({
+                    "type": "page",
+                    "title": title,
+                    "space": {"key": key},
+                    "body": {"storage": {"value": storage, "representation": "storage"}}
+                });
+                if let Some(p) = parent {
+                    b["ancestors"] = json!([{ "id": p }]);
+                }
+                ("/rest/api/content".to_string(), b)
+            }
+        };
+        let (status, v) = self.send(Method::POST, &path, Some(&body)).await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, "creating the page"));
+        }
+        Ok(id_of(&v["id"]).unwrap_or_default())
+    }
+
+    /// Replace page `id`'s title and body, as version `version`. Its place is not sent: an
+    /// update never moves a page.
+    pub async fn update(
+        &self,
+        id: &str,
+        title: &str,
+        version: u64,
+        storage: &str,
+    ) -> Result<(), WireError> {
+        let (path, body) = match self.deployment {
+            Deployment::Cloud => (
+                format!("/wiki/api/v2/pages/{id}"),
+                json!({
+                    "id": id,
+                    "status": "current",
+                    "title": title,
+                    "body": {"representation": "storage", "value": storage},
+                    "version": {"number": version}
+                }),
+            ),
+            Deployment::DataCenter => (
+                format!("/rest/api/content/{id}"),
+                json!({
+                    "id": id,
+                    "type": "page",
+                    "title": title,
+                    "version": {"number": version},
+                    "body": {"storage": {"value": storage, "representation": "storage"}}
+                }),
+            ),
+        };
+        let (status, _) = self.send(Method::PUT, &path, Some(&body)).await?;
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &format!("updating page {id}")));
+        }
+        Ok(())
     }
 
     /// Add a footer comment, storage format, to page `id`. Its id.
