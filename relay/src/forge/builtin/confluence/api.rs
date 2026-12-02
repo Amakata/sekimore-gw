@@ -332,7 +332,9 @@ impl<'a> Api<'a> {
                 "the pages above it",
             )
             .await?;
-        if a["_links"]["next"].is_null() {
+        // #679: as many as asked for may be cut short without a next link
+        let full = a["results"].as_array().is_some_and(|xs| xs.len() >= 250);
+        if a["_links"]["next"].is_null() && !full {
             page.ancestors = a["results"]
                 .as_array()
                 .map(|xs| {
@@ -515,10 +517,18 @@ impl<'a> Api<'a> {
             }
         };
         let (status, v) = self.send(Method::POST, &path, Some(&body)).await?;
+        // #679: one text for every 400, a title taken by a page the target does not see among
+        // them: Confluence's own would say which
+        if status == 400 {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "creating the page: Confluence refused it (400): the title may be taken in the space, or the page not accepted; nothing was created",
+            ));
+        }
         if !(200..300).contains(&status) {
             return Err(refused(status, "creating the page"));
         }
-        Ok(id_of(&v["id"]).unwrap_or_default())
+        id_or_502(&v, "creating the page")
     }
 
     /// Replace page `id`'s title and body, as version `version`. Its place is not sent: an
@@ -579,8 +589,18 @@ impl<'a> Api<'a> {
         if !(200..300).contains(&status) {
             return Err(refused(status, &format!("a comment on page {id}")));
         }
-        Ok(id_of(&v["id"]).unwrap_or_default())
+        id_or_502(&v, &format!("a comment on page {id}"))
     }
+}
+
+/// #679: the id of what a 2xx says it made; an answer without one is not taken as success.
+fn id_or_502(v: &Value, what: &str) -> Result<String, WireError> {
+    id_of(&v["id"]).ok_or_else(|| {
+        fail(
+            StatusCode::BAD_GATEWAY,
+            format!("{what}: Confluence answered without its id; check whether it was made"),
+        )
+    })
 }
 
 /// A status Confluence answered with, as the agent's error. Never the answer's text: it can

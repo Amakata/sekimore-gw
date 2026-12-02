@@ -97,6 +97,9 @@ pub struct ScopeRule {
     pub kinds_exclude: Vec<String>,
     /// When not empty, an item is in only with one of these kinds
     pub kinds_only: Vec<String>,
+    /// #679: `root` is the path's first element only, and `exclude` / `only_under` name what is
+    /// below it: a Confluence space key, which can be all digits like the page ids under it
+    pub root_first: bool,
 }
 
 impl ScopeRule {
@@ -121,6 +124,9 @@ impl ScopeRule {
             .map(|(i, _)| i)
             .collect();
         let i = match at.as_slice() {
+            // a page id further down that reads like the key is a page, not the space
+            [0, ..] if self.root_first => 0,
+            _ if self.root_first => return Err(format!("it is not in {}", self.root)),
             [i] => *i,
             [] => return Err(format!("it is not in {}", self.root)),
             _ => return Err(format!("its path names {} more than once", self.root)),
@@ -143,7 +149,9 @@ impl ScopeRule {
                 self.root
             ));
         }
-        if let Some(x) = own.iter().find(|p| self.exclude.contains(p)) {
+        // what is below the root, where the root is a key of its own kind (#679)
+        let below = if self.root_first { &own[1..] } else { own };
+        if let Some(x) = below.iter().find(|p| self.exclude.contains(p)) {
             return Err(format!("{x} is excluded from the target"));
         }
         if let Some(l) = s.labels.iter().find(|l| self.labels_exclude.contains(l)) {
@@ -152,7 +160,7 @@ impl ScopeRule {
         if self.kinds_exclude.contains(&s.kind) {
             return Err(format!("its kind {} is excluded from the target", s.kind));
         }
-        if !self.only_under.is_empty() && !own.iter().any(|p| self.only_under.contains(p)) {
+        if !self.only_under.is_empty() && !below.iter().any(|p| self.only_under.contains(p)) {
             return Err(format!(
                 "it is not under {} in the target",
                 self.only_under.join(" or ")
@@ -295,6 +303,42 @@ mod tests {
         assert!(r
             .admits(&item(&["HB", "777"], &["public"], "Task"))
             .is_err());
+    }
+
+    /// #679: a space key that reads like a page id is the space only at the top of a path.
+    #[test]
+    fn a_root_first_rule_takes_its_root_at_the_top_only() {
+        let r = ScopeRule {
+            root: "65538".into(),
+            subtree: true,
+            root_first: true,
+            ..ScopeRule::default()
+        };
+        assert!(r.admits(&at(&["65538", "1", "2"])).is_ok());
+        // another space's page under a page with that id
+        let e = r.admits(&at(&["XX", "65538", "9"])).unwrap_err();
+        assert!(e.contains("not in 65538"), "{e}");
+        // a page with that id in the space itself
+        assert!(r.admits(&at(&["65538", "65538", "9"])).is_ok());
+        // a tree named like the key narrows to that page, not the whole space
+        let tree = ScopeRule {
+            only_under: vec!["65538".into()],
+            ..r.clone()
+        };
+        assert!(tree.admits(&at(&["65538", "1"])).is_err());
+        assert!(tree.admits(&at(&["65538", "65538", "1"])).is_ok());
+        let ex = ScopeRule {
+            exclude: vec!["65538".into()],
+            ..r.clone()
+        };
+        assert!(ex.admits(&at(&["65538", "1"])).is_ok());
+        assert!(ex.admits(&at(&["65538", "65538", "1"])).is_err());
+        // without it, the root may be anywhere (a Redmine project under others)
+        let anywhere = ScopeRule {
+            root_first: false,
+            ..r
+        };
+        assert!(anywhere.admits(&at(&["XX", "65538", "9"])).is_ok());
     }
 
     #[test]

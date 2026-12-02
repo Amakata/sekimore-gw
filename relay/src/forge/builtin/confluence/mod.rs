@@ -33,6 +33,8 @@
 
 pub mod api;
 pub mod body;
+mod cursor;
+mod entities;
 pub mod storage;
 
 use serde_json::{json, Map, Value};
@@ -191,6 +193,7 @@ impl Settings {
         ScopeRule {
             root: self.space.clone(),
             subtree: true,
+            root_first: true,
             exclude: self.read.exclude_trees.clone(),
             only_under: self.read.trees.clone(),
             labels_exclude: self.read.exclude_labels.clone(),
@@ -213,6 +216,7 @@ impl Settings {
         ScopeRule {
             root: self.space.clone(),
             subtree: true,
+            root_first: true,
             exclude: both(&self.read.exclude_trees, &self.write.exclude_trees),
             only_under: or(&self.write.trees, &self.read.trees),
             labels_exclude: both(&self.read.exclude_labels, &self.write.exclude_labels),
@@ -383,12 +387,14 @@ impl Confluence {
             Some(n) if (1..=LIMIT_MAX).contains(&n) => n,
             Some(_) => return Err(bad(format!("--limit: 1 to {LIMIT_MAX}"))),
         };
-        let cursor = call.arg_str("cursor").filter(|c| !c.is_empty());
-        if cursor.is_some_and(|c| c.len() > 2048 || c.chars().any(char::is_control)) {
-            return Err(bad("--cursor: the value a previous list printed"));
-        }
+        // #679: a cursor is the agent's for this target and this query only
+        let key = format!("{}\n{cql}", call.target()?.name);
+        let cursor = match call.arg_str("cursor").filter(|c| !c.is_empty()) {
+            None => None,
+            Some(c) => Some(cursor::take(&key, c).map_err(bad)?),
+        };
         let api = Api::new(call)?;
-        let found = api.search(&cql, limit as u64, cursor).await?;
+        let found = api.search(&cql, limit as u64, cursor.as_deref()).await?;
         let rule = s.read_rule();
         let mut items = Vec::new();
         let mut kept = 0;
@@ -411,19 +417,19 @@ impl Confluence {
             }
             items.push(item(&p, summary(&p)));
         }
-        // the cursor is the service's, and goes into a message the gateway does not check:
-        // only a short one of URL-safe characters
+        // the message goes where the gateway does not check: the service's cursor only as a
+        // number, any other behind an id of the sidecar's (#679)
         let more = found.next.is_some();
-        let next = found.next.filter(|c| {
-            c.len() <= 512
-                && c.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b))
-        });
+        let next = found.next.and_then(|c| cursor::give(&key, c));
         let returned = items.len() + found.skipped;
         let message = if kept == 0 && returned > 0 {
             Some(all_left_out(returned, next.as_deref(), more))
         } else {
-            next.map(|c| format!("There is more: add --cursor {c}"))
+            match next {
+                Some(c) => Some(format!("There is more: add --cursor {c}")),
+                None if more => Some("There is more, and its cursor could not be kept: narrow the list (--under, --label)".into()),
+                None => None,
+            }
         };
         Ok(Outcome {
             message,
@@ -557,6 +563,20 @@ impl Confluence {
         };
         let api = Api::new(call)?;
         let rule = s.write_rule();
+        // #679: a new page has no labels, and a target narrowed by label would not hold it: it
+        // could not be read or written again
+        if !rule.labels_only.is_empty() || !s.read_rule().labels_only.is_empty() {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the target {} is narrowed by label, and a new page has none, so it would fall outside the target; nothing was done",
+                    call.target()?.name
+                ),
+            ));
+        }
+        // #679: the body first, its includes several calls away; where the page goes last, just
+        // before it is written
+        let body = self.checked_body(call, &api, &s).await?;
         // where the page goes: under its parent, held as the parent is, or the space's top
         let at = match &parent {
             Some(p) => self.writable(call, &api, p, &rule, false).await?,
@@ -583,25 +603,28 @@ impl Confluence {
                 top
             }
         };
-        let body = self.checked_body(call, &api, &s).await?;
         let id = api
             .create(&s.space, parent.as_deref(), &title, &body)
             .await?;
-        // under its parent, as far as the parent's place was read (#669)
-        let ancestors = match &parent {
-            Some(_) => at.ancestors.clone().map(|mut a| {
-                a.push(at.id.clone());
-                a
-            }),
-            None => Some(Vec::new()),
-        };
-        let made = Page {
-            id: id.clone(),
-            title,
-            space: Some(s.space.clone()),
-            ancestors,
-            labels: Some(Vec::new()),
-            ..Page::default()
+        // #679: where Confluence put it, read back (Cloud may put a page without a parent
+        // under the space's home page); where it was meant to go when it cannot be read
+        let made = match api.page(&id, false).await {
+            Ok(Some(p)) if p.id == id => p,
+            _ => Page {
+                id: id.clone(),
+                title,
+                space: Some(s.space.clone()),
+                // under its parent, as far as the parent's place was read (#669)
+                ancestors: match &parent {
+                    Some(_) => at.ancestors.clone().map(|mut a| {
+                        a.push(at.id.clone());
+                        a
+                    }),
+                    None => Some(Vec::new()),
+                },
+                labels: Some(Vec::new()),
+                ..Page::default()
+            },
         };
         Ok(Outcome {
             message: Some(format!("created page {id}")),
@@ -615,6 +638,8 @@ impl Confluence {
         let id = page_arg(call)?;
         let title = title_arg(call)?;
         let api = Api::new(call)?;
+        // #679: the body first; the page's place and version last, just before the write
+        let body = self.checked_body(call, &api, &s).await?;
         let p = self
             .writable(call, &api, &id, &s.update_rule(), s.own_pages_only)
             .await?;
@@ -634,7 +659,6 @@ impl Confluence {
                 ));
             }
         }
-        let body = self.checked_body(call, &api, &s).await?;
         let title = title.unwrap_or_else(|| p.title.clone());
         api.update(&id, &title, now + 1, &body).await?;
         Ok(Outcome {

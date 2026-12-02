@@ -145,6 +145,10 @@ fn start_tag(s: &str) -> Result<(Token, usize), String> {
         if !valid_name(key) {
             return Err(format!("the tag <{name}> has an attribute without a name"));
         }
+        // #679: a check reads one value and Confluence may read the other
+        if attrs.iter().any(|(k, _): &(String, String)| k == key) {
+            return Err(format!("the tag <{name}> has the attribute {key} twice"));
+        }
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -207,31 +211,11 @@ fn entity(e: &str) -> Option<char> {
     if let Some(n) = e.strip_prefix('#') {
         return n.parse().ok().and_then(char::from_u32);
     }
-    Some(match e {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => '\u{a0}',
-        "ndash" => '–',
-        "mdash" => '—',
-        "hellip" => '…',
-        "lsquo" => '‘',
-        "rsquo" => '’',
-        "ldquo" => '“',
-        "rdquo" => '”',
-        "bull" => '•',
-        "middot" => '·',
-        "copy" => '©',
-        "reg" => '®',
-        "trade" => '™',
-        "rarr" => '→',
-        "larr" => '←',
-        "times" => '×',
-        "deg" => '°',
-        _ => return None,
-    })
+    // #679: every HTML 4 name, as real pages carry them (`&eacute;`), and XML's `apos`
+    match e {
+        "apos" => Some('\''),
+        _ => super::entities::named(e),
+    }
 }
 
 /// Text for a storage-format body: `<`, `>`, `&` and quotes escaped.

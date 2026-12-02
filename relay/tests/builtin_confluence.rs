@@ -75,6 +75,10 @@ struct Mock {
     bare_search: bool,
     /// #669: reading a page by id does not bring them whole either
     bare_by_id: bool,
+    /// #679: a create answers 200 without an id
+    no_id: bool,
+    /// #679: Cloud puts a page created without a parent under this one
+    home: Option<String>,
 }
 
 fn space_id(key: &str) -> &'static str {
@@ -272,17 +276,31 @@ fn answer(
                 Dep::DataCenter => q.get("start"),
                 Dep::Cloud => q.get("cursor"),
             };
-            let start: usize = from.and_then(|s| s.parse().ok()).unwrap_or(0);
+            // a Cloud cursor: long, and carrying the next result's title (#679); its offset first
+            let start: usize = from
+                .map(|s| {
+                    s.chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                })
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
             let results: Vec<Value> = all.iter().skip(start).take(limit).cloned().collect();
             let mut links = json!({"base": format!("https://{HOST}"), "self": path});
             if start + limit < all.len() {
                 let at = start + limit;
+                let title = all[at]["title"].as_str().unwrap_or_default().to_string();
                 links["next"] = json!(match dep {
                     Dep::DataCenter => format!(
                         "/rest/api/content/search?next=true&cursor=_sa_WyJ4Il0%3D&limit={limit}&start={at}&cql=x"
                     ),
-                    Dep::Cloud =>
-                        format!("/rest/api/content/search?next=true&cursor={at}&limit={limit}&cql=x"),
+                    Dep::Cloud => format!(
+                        "/rest/api/content/search?next=true&cursor={}&limit={limit}&cql=x",
+                        url::form_urlencoded::byte_serialize(
+                            format!("{at}|{title}|{}", "p".repeat(600)).as_bytes()
+                        )
+                        .collect::<String>()
+                    ),
                 });
             }
             (
@@ -376,8 +394,12 @@ fn answer(
                     &body["body"]["storage"]["value"],
                 ),
             };
+            if m.no_id {
+                return (200, json!({"title": title}));
+            }
             let mut p = page("HB", None, title.as_str().unwrap_or_default(), &[]);
-            p.parent = parent;
+            // #679: Cloud may put a page without a parent under the space's home page
+            p.parent = parent.or_else(|| m.home.clone().filter(|_| dep == Dep::Cloud));
             p.body = value.as_str().unwrap_or_default().to_string();
             p.author = "agent";
             m.pages.insert(id.clone(), p);
@@ -993,16 +1015,35 @@ async fn a_listing_pages_on_and_says_where_to_go_on_past_a_page_left_out() {
         }
         got.sort();
         assert_eq!(got, ["1", "10", "11", "40", "41", "42", "70"], "{dep:?}");
+        // Data Center's start goes as it is; Cloud's cursor, long and with a title in it, stays
+        // in the sidecar behind an id (#679)
+        let shown: Vec<String> = messages
+            .iter()
+            .map(|m| match m.rsplit_once("--cursor ") {
+                Some((head, c)) if dep == Dep::Cloud => {
+                    assert!(c.starts_with('c') && c.len() == 25, "{c}");
+                    format!("{head}--cursor N")
+                }
+                _ => m.clone(),
+            })
+            .collect();
+        let n = |s: &str| {
+            if dep == Dep::Cloud {
+                "N".to_string()
+            } else {
+                s.to_string()
+            }
+        };
         // 1 10 | 11 20 | 21 30 | 40 41 | 42 60 | 70
         assert_eq!(
-            messages,
+            shown,
             [
-                "There is more: add --cursor 2",
-                "There is more: add --cursor 4",
-                "2 results on this page were outside the target or could not be placed; continue with --cursor 6",
-                "There is more: add --cursor 8",
-                "There is more: add --cursor 10",
-                "",
+                format!("There is more: add --cursor {}", n("2")),
+                format!("There is more: add --cursor {}", n("4")),
+                format!("2 results on this page were outside the target or could not be placed; continue with --cursor {}", n("6")),
+                format!("There is more: add --cursor {}", n("8")),
+                format!("There is more: add --cursor {}", n("10")),
+                String::new(),
             ],
             "{dep:?}"
         );
@@ -1010,9 +1051,30 @@ async fn a_listing_pages_on_and_says_where_to_go_on_past_a_page_left_out() {
         let key = if dep == Dep::DataCenter {
             "&start=6"
         } else {
-            "&cursor=6"
+            "&cursor=6%7C"
         };
         assert!(full.contains(key), "{full}");
+        // a cursor is the listing's own: not another target's, another query's, or made up
+        if dep == Dep::Cloud {
+            let (_, resp) = call(&r, "/x/confluence/page/list", json!({"limit": 2}), "hb").await;
+            let c = resp
+                .message
+                .unwrap()
+                .rsplit_once("--cursor ")
+                .unwrap()
+                .1
+                .to_string();
+            for (args, target) in [
+                (json!({"limit": 2, "cursor": c}), "guide"),
+                (json!({"limit": 2, "cursor": c, "under": "10"}), "hb"),
+                (json!({"cursor": "c0123456789abcdef01234567"}), "hb"),
+                (json!({"cursor": "2|Guide|ppp"}), "hb"),
+            ] {
+                let (code, resp) = call(&r, "/x/confluence/page/list", args, target).await;
+                assert_eq!(code, 400, "{target}: {:?}", resp.raw);
+                assert!(resp.error.unwrap().contains("not one this list gave"));
+            }
+        }
     }
 }
 
@@ -1554,5 +1616,244 @@ async fn create_and_update_are_each_granted_on_their_own() {
         )
         .await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+    }
+}
+
+const REVIEW_TARGETS: &str = r#"
+      confluence:
+        hb:
+          space: HB
+          read:
+            exclude: { trees: ["20"], labels: [secret] }
+          write:
+            trees: ["40"]
+          body:
+            allow: [info, include]
+          allow: [read, comment, create, update]
+        numeric:
+          space: "65538"
+          allow: [read]
+        labelled:
+          space: HB
+          write: { labels: [public] }
+          allow: [create]
+        top:
+          space: HB
+          write: { exclude: { trees: ["1"] } }
+          allow: [create]
+"#;
+
+/// #679: a space key of digits is the space only at the top of a page's path: another space's
+/// page under a page of that id is not in it.
+#[tokio::test]
+async fn an_all_digit_space_key_does_not_take_a_page_id_s_tree() {
+    for dep in BOTH {
+        let r = start_with(dep, REVIEW_TARGETS, true).await;
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.pages
+                .insert("65538".into(), page("XX", None, "Same id", &[]));
+            let mut deep = page("XX", Some("65538"), "Deep", &[]);
+            deep.body = format!("<p>{SECRET}</p>");
+            m.pages.insert("65539".into(), deep);
+        }
+        for id in ["65538", "65539"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": id}),
+                "numeric",
+            )
+            .await;
+            assert_eq!(code, 403, "{dep:?} {id}: {:?}", resp.raw);
+        }
+    }
+}
+
+/// #679: a page made in a target narrowed by label would have none and fall outside it: refused
+/// before anything is written.
+#[tokio::test]
+async fn a_page_is_not_created_where_it_would_fall_outside_by_label() {
+    for dep in BOTH {
+        let r = start_with(dep, REVIEW_TARGETS, true).await;
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/create",
+            json!({"title": "New", "parent": "40", "body": "<p>x</p>"}),
+            "labelled",
+        )
+        .await;
+        assert_eq!(code, 403, "{dep:?} {:?}", resp.raw);
+        assert!(resp.error.unwrap().contains("narrowed by label"));
+        assert!(writes(&r).is_empty(), "{dep:?} {:?}", writes(&r));
+    }
+}
+
+/// #679: the page's place is checked last, after the body's includes: a move while they are
+/// looked up is caught.
+#[tokio::test]
+async fn a_page_moved_while_the_body_is_checked_is_not_written() {
+    for dep in BOTH {
+        let r = start_with(dep, REVIEW_TARGETS, true).await;
+        // the include's lookup by title; the move lands right after it
+        let at = match dep {
+            Dep::Cloud => "/wiki/api/v2/pages",
+            Dep::DataCenter => "/rest/api/content",
+        };
+        r.mock.lock().unwrap().move_after =
+            Some((at.to_string(), 1, "41".to_string(), "20".to_string()));
+        let inc = r#"<ac:structured-macro ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Guide child"/></ac:link></ac:parameter></ac:structured-macro>"#;
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": inc}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 403, "{dep:?} {:?}", resp.raw);
+        assert!(writes(&r).is_empty(), "{dep:?} {:?}", writes(&r));
+    }
+}
+
+/// #679: a body with an attribute written twice is refused end to end, nothing sent.
+#[tokio::test]
+async fn a_body_with_an_attribute_twice_is_not_sent() {
+    for dep in BOTH {
+        let r = start_with(dep, REVIEW_TARGETS, true).await;
+        for body in [
+            r##"<p><a href="#x" href="javascript:alert(1)">x</a></p>"##,
+            r#"<ac:structured-macro ac:name="info" ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Secret child"/></ac:link></ac:parameter></ac:structured-macro>"#,
+        ] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/update",
+                json!({"page": "41", "body": body}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 400, "{dep:?} {:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("twice"));
+        }
+        assert!(writes(&r).is_empty());
+    }
+}
+
+/// #679: a create Confluence answers without an id is not taken as made; a page Cloud puts
+/// under the home page is reported where it is.
+#[tokio::test]
+async fn a_create_is_reported_as_confluence_has_it() {
+    for dep in BOTH {
+        let r = start_with(dep, REVIEW_TARGETS, true).await;
+        r.mock.lock().unwrap().no_id = true;
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/create",
+            json!({"title": "New", "parent": "40", "body": "<p>x</p>"}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 502, "{dep:?} {:?}", resp.raw);
+        assert!(resp.error.unwrap().contains("without its id"));
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.no_id = false;
+            m.home = Some("1".into());
+        }
+        // `top` may write at the space's top, not under the home page's tree
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/create",
+            json!({"title": "At the top", "body": "<p>x</p>"}),
+            "top",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let kept = ids_or_none(&resp);
+        match dep {
+            // put under the home page: outside, so not shown as made there
+            Dep::Cloud => assert!(kept.is_empty(), "{kept:?}"),
+            Dep::DataCenter => assert_eq!(kept.len(), 1, "{kept:?}"),
+        }
+    }
+}
+
+fn ids_or_none(resp: &ApiResponse) -> Vec<String> {
+    resp.raw.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(String::from))
+        .collect()
+}
+
+/// #679: under a context path, listing, searching, paging, creating, updating and an include's
+/// lookup all go there.
+#[tokio::test]
+async fn every_call_goes_under_the_context_path() {
+    let r = start_at(
+        Dep::DataCenter,
+        REVIEW_TARGETS,
+        true,
+        Some(("/confluence/", "/confluence")),
+    )
+    .await;
+    let (code, resp) = call(&r, "/x/confluence/page/list", json!({"limit": 3}), "hb").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let c = resp
+        .message
+        .unwrap()
+        .rsplit_once("--cursor ")
+        .unwrap()
+        .1
+        .to_string();
+    let (code, resp) = call(
+        &r,
+        "/x/confluence/page/list",
+        json!({"limit": 3, "cursor": c}),
+        "hb",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (_, resp) = call(
+        &r,
+        "/x/confluence/page/search",
+        json!({"text": "Guide"}),
+        "hb",
+    )
+    .await;
+    assert_eq!(ids(&resp), ["10", "11"]);
+    let inc = r#"<ac:structured-macro ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Guide child"/></ac:link></ac:parameter></ac:structured-macro>"#;
+    let (code, resp) = call(
+        &r,
+        "/x/confluence/page/create",
+        json!({"title": "New", "parent": "40", "body": inc}),
+        "hb",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, resp) = call(
+        &r,
+        "/x/confluence/page/update",
+        json!({"page": "41", "body": inc}),
+        "hb",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let log = r.mock.lock().unwrap().log.clone();
+    assert!(
+        log.iter().all(|l| l
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .starts_with("/confluence/rest/api/")),
+        "{log:?}"
+    );
+    for want in [
+        "GET /confluence/rest/api/content/search",
+        "GET /confluence/rest/api/content",
+        "POST /confluence/rest/api/content",
+        "PUT /confluence/rest/api/content/41",
+    ] {
+        assert!(log.iter().any(|l| l == want), "{want}: {log:?}");
     }
 }
