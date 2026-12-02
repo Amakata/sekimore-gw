@@ -5,7 +5,7 @@
 # Builds on sgw-devcontainer-base. Only project-specific extras go here.
 # Base tools (zsh, mise, aws-cli, docker, sekimore agent-setup script, ...)
 # are already baked in.
-FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.0-alpha.11
+FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.1
 
 # Claude Code, Codex and the Anthropic skills: not in the base image, downloaded here when you
 # build this image. `sgw-install-ai claude codex skills` picks; remove the lines for none of them
@@ -16,10 +16,10 @@ USER vscode
 # ---------------------------------------------------------------------------
 # Language build dependencies
 #
-# mise installs Ruby / PHP from source (via ruby-build / php-build), so the
-# required -dev headers are installed here.  The common block covers Ruby and
-# cargo native extensions; the PHP block is commented out and should be
-# uncommented together with the PHP install lines below.
+# mise builds PHP from source (php-build), and Ruby too where it has no
+# precompiled one, so the required -dev headers are installed here. The common
+# block also covers native gem and cargo extensions; the PHP block is commented
+# out and should be uncommented together with the PHP install lines below.
 # ---------------------------------------------------------------------------
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -38,43 +38,78 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # ---------------------------------------------------------------------------
-# The project's languages, in mise's system directory (/opt/mise; 0.3, #377).
+# Language versions, baked into the image root-owned and read-only (#444, docs/languages.md).
 #
-# Installed as root, read-only, and part of the image: a rebuild brings the
-# versions written here, and the agent cannot change them. Write versions as
-# x.y.z. A person adds a version of their own with `mise use -g <lang>@<x.y.z>`
-# in the container; it goes to the mise-store volume and survives a rebuild.
+# Adjust versions to taste (x.y.z, not `latest`), or remove the ones you don't need.
 #
-# PHP and Python 2.7 have prebuilt images, which take seconds instead of a
-# source build (docs/languages.md):
-#   FROM ghcr.io/amakata/sgw-lang-php:8.3.35-1-bookworm AS php   (above FROM base)
-#   COPY --from=php /opt/mise/installs/php/ /opt/mise/installs/php/
-#   COPY --from=php --chown=vscode:vscode /home/ /home/
-#   then apt-get install the packages in
-#   /opt/mise/installs/php/8.3.35/.sgw-runtime-packages
+# mise's system directory, /opt/mise (MISE_SYSTEM_DATA_DIR in the base image): installed as
+# root, shims published with `mise reshim --system`, then closed with `chmod -R a-w`. Why not
+# the user's `mise use -g` into ~/.local/share/mise/installs: docker-compose.yml mounts the
+# mise-store volume there, which hides what the image put there, and the user could overwrite
+# it. The volume keeps only what a person adds in the container, and a version there wins over
+# the same version here.
 #
-# Rust is a person's: `mise use -g rust@<x.y.z>` in the container. mise installs
-# it through rustup, which does not work from the system directory.
+# The base image puts the mise shims, the user's then /opt/mise/shims, first in ENV PATH, so the
+# languages resolve from non-interactive processes too (Claude Code tool calls, `docker exec`,
+# postCreateCommand), and a script in /etc/profile.d adds them back for login shells.
+#
+# Being read-only, the system node and ruby take no global packages: `npm install -g` and
+# `gem install` fail. Install a CLI as a mise tool (docs/languages.md), and gems with bundler
+# or `gem install --user-install`.
 # ---------------------------------------------------------------------------
 ARG PYTHON_VERSION=3.13.0
 ARG NODE_VERSION=22.11.0
 ARG RUBY_VERSION=3.3.6
+# PHP builds from source for minutes; a prebuilt language image is quicker (docs/languages.md).
+# Uncomment to enable it (also uncomment the PHP build deps above):
+# ARG PHP_VERSION=8.3.12
 
-# Disable GitHub attestation verification for pre-built Python binaries.
-# python-build-standalone artifacts for some versions lack attestations,
-# causing `mise install` to fail. This is safe in a Docker build context.
-ENV MISE_PYTHON_GITHUB_ATTESTATIONS=false
-
+# MISE_PYTHON_GITHUB_ATTESTATIONS=false: python-build-standalone artifacts for some versions
+# (3.13.0 included) lack attestations, and mise then refuses them. For this command only, so a
+# version a person installs later is still checked.
 RUN umask 022 \
- && HOME=/root mise install --system \
+ && HOME=/root MISE_PYTHON_GITHUB_ATTESTATIONS=false mise install --system \
       "python@${PYTHON_VERSION}" \
       "node@${NODE_VERSION}" \
       "ruby@${RUBY_VERSION}" \
  && HOME=/root mise reshim --system \
  && chmod -R a-w /opt/mise
+# Uncomment to enable PHP (and add php@${PHP_VERSION} to `mise use -g` below):
+# RUN umask 022 \
+#  && HOME=/root mise install --system "php@${PHP_VERSION}" \
+#  && HOME=/root mise reshim --system \
+#  && chmod -R a-w /opt/mise
+
+# ---------------------------------------------------------------------------
+# Rust: rustup into /opt/rustup and /opt/cargo, root-owned and read-only.
+#
+# Why not mise: its rust goes through rustup and keeps the toolchain in root's ~/.rustup, which
+# the user cannot read, so the user's rustup downloads it again into its own home. The
+# toolchain is fixed in the image: a project's rust-toolchain.toml has to name this version, or
+# rustup tries to install another one into the read-only directory and fails; so do
+# `rustup update`, `rustup component add` and a person's `mise use rust@…`, which runs the same
+# rustup on RUSTUP_HOME. Change it here and rebuild. cargo's registry and build cache stay in
+# the user's ~/.cargo.
+# ---------------------------------------------------------------------------
+ARG RUST_VERSION=1.99.1
+ENV RUSTUP_HOME=/opt/rustup
+RUN umask 022 \
+ && curl --proto '=https' -sSf https://sh.rustup.rs \
+    | env CARGO_HOME=/opt/cargo sh -s -- -y --no-modify-path --profile minimal \
+        --default-toolchain "${RUST_VERSION}" -c rustfmt -c clippy \
+ && chmod -R a-w /opt/rustup /opt/cargo
+ENV CARGO_HOME=/home/vscode/.cargo \
+    PATH="${PATH}:/opt/cargo/bin"
+# Login shells: Debian's /etc/profile assigns PATH and drops the ENV above, as with the base's
+# mise shims (#60)
+RUN printf '%s\n' \
+      'case ":$PATH:" in *":/opt/cargo/bin:"*) ;; *) PATH="$PATH:/opt/cargo/bin" ;; esac' \
+      'export PATH RUSTUP_HOME=/opt/rustup CARGO_HOME="$HOME/.cargo"' \
+    > /etc/profile.d/10-rust.sh \
+ && chmod 0644 /etc/profile.d/10-rust.sh
 
 USER vscode
-# records the versions for the user; nothing is downloaded or copied
+# Records the versions as the user's defaults; nothing is downloaded or copied
 RUN mise use -g "python@${PYTHON_VERSION}" "node@${NODE_VERSION}" "ruby@${RUBY_VERSION}"
 
 WORKDIR /workspace

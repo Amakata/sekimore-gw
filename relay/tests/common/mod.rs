@@ -589,6 +589,14 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 {"number": 47, "title": "Crash on empty input", "state": "open",
                  "user": {"login": "alice"}, "labels": [{"name": "bug"}], "comments": 3,
                  "html_url": "https://github.example/issues/47"},
+                // #644: an assigned issue. GitHub sends the whole user; the relay keeps the login.
+                {"number": 52, "title": "Retry the upload", "state": "open",
+                 "user": {"login": "alice"}, "labels": [], "comments": 0,
+                 "assignees": [
+                     {"login": "bob", "id": 2, "avatar_url": "https://avatars.example/u/2", "type": "User"},
+                     {"login": "carol", "id": 3, "avatar_url": "https://avatars.example/u/3", "type": "User"}
+                 ],
+                 "html_url": "https://github.example/issues/52"},
                 // A pull request served from the issues endpoint. issue list must not show it.
                 {"number": 38, "title": "Add the thing", "state": "open",
                  "user": {"login": "alice"}, "labels": [], "comments": 0,
@@ -603,7 +611,15 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
             serde_json::json!([{"number": 41, "html_url": "https://github.example/pr/41", "node_id": "PR_41",
                                "title": "Older change", "state": "open", "draft": false,
                                "user": {"login": "alice"},
-                               "head": {"ref": "sekimore/topic"}, "base": {"ref": "main"}}]),
+                               "head": {"ref": "sekimore/topic"}, "base": {"ref": "main"}},
+                              // #644: an assigned one, with a reviewer requested that pr list
+                              // does not show
+                              {"number": 43, "html_url": "https://github.example/pr/43", "node_id": "PR_43",
+                               "title": "Tidy the parser", "state": "open", "draft": true,
+                               "user": {"login": "alice"},
+                               "assignees": [{"login": "bob", "id": 2, "avatar_url": "https://avatars.example/u/2"}],
+                               "requested_reviewers": [{"login": "carol", "id": 3}],
+                               "head": {"ref": "sekimore/parser"}, "base": {"ref": "main"}}]),
         );
     }
     // 0.2.6: releases

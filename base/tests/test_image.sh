@@ -158,6 +158,33 @@ case "$out" in
 esac
 echo "== with the mise-store volume mounted, the user owns ~/.local/share/mise and reshim works"
 
+# ---- #629: the PATH the template's Dockerfile builds on ----
+# The template puts its languages in /opt/mise and Rust's /opt/cargo/bin after them (ENV PATH, and
+# /etc/profile.d/10-rust.sh for login shells). It relies on the base for the rest: the user's
+# shims, then /opt/mise/shims, ahead of the system's, both from ENV PATH for a process that reads
+# no profile (a Claude Code tool call, `docker exec`, postCreateCommand), and put back by
+# /etc/profile.d/05-mise-shims.sh in a login shell, whose /etc/profile assigns PATH (#60). A
+# script that appends to PATH, as 10-rust.sh does, keeps both and is kept by them.
+shims_order() {
+  printf '%s\n' "$1" | tr ':' '\n' | awk '
+    $0 == "/home/vscode/.local/share/mise/shims" && !u { u = NR }
+    $0 == "/opt/mise/shims" && !s { s = NR }
+    $0 == "/usr/bin" && !b { b = NR }
+    $0 == "/opt/sgw-test/bin" && !t { t = NR }
+    END { print (u && s && b && u < s && s < b) ? "ordered" : "unordered", (t > s) ? "appended" : "no-append" }'
+}
+in_image /bin/sh -c 'test -r /etc/profile.d/05-mise-shims.sh' ||
+  fail "/etc/profile.d/05-mise-shims.sh is missing: a login shell loses the mise shims"
+got=$(shims_order "$(in_image /usr/bin/printenv PATH)")
+[ "${got%% *}" = ordered ] ||
+  fail "ENV PATH does not put the user's shims, then /opt/mise/shims, before /usr/bin: $(in_image /usr/bin/printenv PATH)"
+path=$(docker run --rm --user root --entrypoint /bin/sh "$IMAGE" -c '
+  printf "%s\n" "PATH=\"\$PATH:/opt/sgw-test/bin\"" "export PATH" > /etc/profile.d/10-sgw-test.sh
+  su - vscode -c "printf %s \"\$PATH\""' 2>&1) || true
+[ "$(shims_order "$path")" = "ordered appended" ] ||
+  fail "a login shell does not keep the shims ahead of the system and an /etc/profile.d entry after them: $path"
+echo "== the user's shims, then /opt/mise/shims, lead PATH with and without a login shell; a profile.d entry appends after them"
+
 # The recipe docs/languages.md gives a project, end to end: root installs into the system directory
 # and reshims, and the user then selects that version without installing anything of its own.
 # Needs the network for node's download; SGW_TEST_OFFLINE=1 skips it.

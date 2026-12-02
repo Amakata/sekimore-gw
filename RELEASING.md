@@ -35,25 +35,46 @@ of the same tag) and, later, the `sgw` binaries. One version number, `relay/Carg
 
 ## Two lines: 0.2 on `main`, 0.3 on `next`
 
-- `main` carries the 0.2 line and releases `vX.Y.Z` as above.
-- `next` carries the 0.3 line. Until 0.3.0, it releases prereleases only: `v0.3.0-alpha.N`.
-  Tag the merge commit on `next` the same way.
-- A prerelease tag publishes its own version tag on GHCR and nothing else (`0.3`, `0`, `latest`
-  stay where they were), and its Release is marked prerelease, so `releases/latest/download/` and
-  `sgw update` keep handing out the newest release.
+- `main` carries the 0.2 line and releases its fixes as `v0.2.N`, the steps above. From 0.3.0 on,
+  a 0.2.N is an older line's release: it takes `0.2` alone ([below](#latest-never-goes-back-325)).
+- `next` carries the 0.3 line and releases `v0.3.N` the same way, from its merge commit. 0.3.0 was
+  its first release, after the prereleases `v0.3.0-alpha.1` to `v0.3.0-beta.2`; it takes `0.3`, `0`
+  and `latest`, and becomes GitHub's latest Release. `main` stays the default branch.
+- A prerelease (`vX.Y.Z-pre`, on either branch) publishes its own version tag on GHCR and nothing
+  else (`X.Y`, `X`, `latest` stay where they were), and its Release is marked prerelease, so
+  `releases/latest/download/` keeps handing out the newest release, and `sgw update` never offers a
+  prerelease to a project on a release. Where the next line (0.4) is developed is decided when it
+  starts.
+- 0.3.0 was published after 0.2.87 (Issue #619) and 0.2.88 had been out. From 0.2.87, `sgw update`
+  stays on the line the project's pins are on and only offers a newer one (`sgw update --to 0.3`).
+  An `sgw` older than that replaces itself with the newest release's `sgw`, whatever its line; the
+  0.3 `sgw` then writes nothing in a 0.2 project (UPGRADING, 0.2.87).
 - Fixes land on `main` first. Merge `main` into `next` from time to time; do not rebase `next`.
+- **Do not resolve a conflict in the template (`relay/templates/`) or the base (`base/`) wholesale
+  as next's.** 0.3.0 is the 0.2-compatible version: a project moved from the newest 0.2 must lose
+  nothing, and taking next's side of a conflict is how 0.2.73's Rust toolchain left the 0.3
+  template (#629). Take main's change into next's file, adapted where 0.3 differs on purpose
+  (pins, the `-trixie` base, no Python).
+- After the merge, move the 0.2 snapshot to the release it brought, in `tools/`:
+  `cargo run -q --bin line-snapshot -- v0.2.N > tests/fixtures/line-0.2.txt`, then `cargo test
+  --test line_compat`. It fails on every line of that release's template, base/Dockerfile or
+  base/scripts/ that next no longer has. Take each one into next, or, when 0.3 drops it on
+  purpose, list it in `DELIBERATE` (`tools/src/checks/line_compat.rs`) with the reason. Until the
+  snapshot is moved, the test fails on the newer `## 0.2.N` heading the merge brought into
+  `CHANGELOG.md`.
 - Pull requests for the 0.3 line use `--base next`.
 - A prerelease is spelled the SemVer way everywhere a person writes it: `0.3.0-alpha.1` in
   `relay/Cargo.toml`, the pins, the CHANGELOG heading, the UPGRADING marker and the tag.
-- `sgw update` on a 0.2 sgw never offers a prerelease; on a prerelease sgw it offers the newest
-  version, alpha or release, and moves the pins as for any version.
+- `sgw update` never offers a prerelease to a project on a release; a project on a prerelease is
+  offered its line's newest version, prerelease or release (a project on 0.3.0-beta.2 moves to
+  0.3.0), and the pins move as for any version.
 
 ## `latest` never goes back (#325)
 
 After 0.3.0, 0.2.x releases are still cut from `main`. None of them may move what means "the
 newest version" back to 0.2: the `latest` and `0` image tags (gateway and base) and GitHub's latest
-Release, which `releases/latest/download/` serves (`install.sh`, and the command `sgw update`
-prints to move sgw on). The workflows decide it by comparing versions, on both lines:
+Release, which `releases/latest/download/` serves (`install.sh` run without a version; the
+install command `sgw update` prints names its version). The workflows decide it by comparing versions, on both lines:
 
 - `scripts/release-tags.sh` takes the version being released and every `v*` tag, and prints the
   floating tags it takes: `X.Y` when no `X.Y.*` release is newer, `X` when no `X.*` is, `latest`

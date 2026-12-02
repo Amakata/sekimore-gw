@@ -12,6 +12,71 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.1 (2026-12-02)
+
+### Enhancement
+
+- `issue list` and `pr list` show the assignees of an item (`assignees: a, b` in the text line, nothing for an unassigned item; `assignees` in `--json`). With a sidecar older than the gateway, the listing works and has no assignees (#647)
+
+## 0.3.0 (2026-12-01)
+
+The first release of the 0.3 line: the 0.2-compatible version, with the gateway rewritten in Rust and no Python in the image. A 0.2 project's `config.yml` and the `sgw` / `sgw-agent` commands keep working, with the exceptions UPGRADING lists. New behind the gateway, experimental in 0.3.0: forge relays (the GitHub API through a sidecar) and command sidecars. The dev base is on Debian 12 (the plain tag, as in 0.2) or Debian 13 (`-trixie`). Before moving, read "From 0.2 to 0.3" in UPGRADING; from 0.2.88 the move is `sgw update --apply --to 0.3`. The bullets are the changes since 0.2 an operator should know; the prerelease sections below have the rest. Since 0.3.0-beta.2, nothing changed but the version and the documentation.
+
+### Security
+
+- The Web UI escapes every value it shows and is sent with a Content-Security-Policy: a DNS query name chosen in dev could put script into the operator's page (#614)
+- Every line Squid logs is a row of `proxy_logs`: a client could keep a request out of the log database with an undecodable byte or a malformed line. Such rows are marked in a new `note` column (#589)
+
+### Fix
+
+- An `allow_ips` / `block_ips` range over 1,024 addresses is refused instead of cut short, which left part of a `block_ips` range open: the gateway does not start with one. Write a CIDR; `sgw config` names it (#584)
+
+### Enhancement
+
+- The gateway's core (DNS, the firewall, Squid's management, start-up, reload, the watchers) runs in Rust, held to the 0.2 Python by an equivalence harness. A save by rename is seen; a stop takes about a second (#565)
+- The gateway image has no Python: `debian:trixie-slim`, no interpreter, `uv` or pip. `SEKIMORE_CORE` set to anything but `rust` stops it. An `sgw` older than 0.3.0-alpha.5 must be updated first (#573)
+- GitHub sits behind a forge relay interface; `relay.sidecars.github` sends the agent's API calls through the `sekimore-github` sidecar. Without it the gateway serves the API as in 0.2 (#333)
+- Command sidecars, experimental in 0.3.0: a sidecar brings its own commands (`sgw-agent <sidecar> …`), which the gateway checks and audits. See `docs/sidecar-protocol.md` (#367)
+- The dev base is also published on Debian 13 (`<version>-trixie`); the plain tag stays Debian 12. `sgw init --debian` chooses one, and `sgw update` keeps a project's Debian (#514)
+- The template installs languages into `/opt/mise`, read-only, and `/usr/local/share` stays root's. A Dockerfile that installs languages the way the template did before 0.2.73 must change (#377)
+- The Web UI is served by `sekimore-relay serve`, without `/docs`, `/redoc`, `/openapi.json` or a per-request access log (#503)
+- `sgw update` stays on the project's line and announces a newer one. From 0.2.87, `--to 0.3` moves a 0.2 project; a project on a 0.3.0 alpha or beta moves to 0.3.0 with plain `sgw update --apply` (#621)
+- `sgw verify` checks that the gateway, each sidecar and dev's base run the versions the project pins, and says which to fix: `sgw recreate` or Rebuild Container (#586)
+
+## 0.3.0-beta.2 (2026-12-01)
+
+### Fix
+
+- The 0.3 template's Dockerfile had fallen behind 0.2's: a project moved from 0.2.87 lost the Rust toolchain (`/opt/rustup`), and the Python attestation switch covered the whole image, not one command. The template is 0.2.87's again (#635)
+- Affected: a project moved to, or created on, a 0.3.0-alpha or beta template. Take the fix with `sgw update --apply`; if you edited the Dockerfile, merge `Dockerfile.sgw-new` (#635)
+- `tools/` now fails when the 0.3 template or base loses a line the 0.2 line has (#635)
+- `sgw update` never moves a project down a line: it refuses before installing anything and prints the way back; after a self-update that stops, it says how to put the previous `sgw` back (#636)
+- `sgw recreate` removes the containers of services the project's compose files no longer define (a 0.3 sidecar left running after going back to 0.2) (#636)
+- Wording: the version table's columns, an older target shown as older, a pins-only template change said so, the help's list of commands that keep their group (#636)
+
+### Enhancement
+
+- Moving to another line, the preview and `--notes` say what an `sgw` of the other line cannot show (its file list and UPGRADING sections) and where to read; `sgw update --notes --since X.Y.Z` (#636)
+- The 0.3 `sgw` lists "From 0.2 to 0.3" among the UPGRADING sections when a move crosses lines (#636)
+- Docs: UPGRADING "From 0.2 to 0.3" corrected after a trial move there and back (#636)
+
+## 0.3.0-beta.1 (2026-12-01)
+
+This is the first beta: 0.3.0 is feature-complete as the 0.2-compatible version. What remains before 0.3.0 is trying the move on real 0.2 projects.
+
+### Security
+
+- russh 0.65.2 -> 0.65.4, for the advisories fixed in 0.65.3 and 0.65.4 (GHSA-xm3f-jwj9-3x8m, GHSA-7qgr-cjxw-6vjf) (#626)
+
+### Fix
+
+- `sgw update` run again after a self-update on a Linux host failed: the replaced binary's path read as "... (deleted)" (#621)
+
+### Enhancement
+
+- `sgw update` stays on the project's own line (0.3.x): a newer line is announced with the command, not taken. `--to X.Y` and `--to X.Y.Z[-pre]` choose one; plain `sgw self-update` stays on its line too (#621)
+- A project on 0.2.87 or later moves to this line with `sgw update --apply --to 0.3.0-beta.1` (#621)
+
 ## 0.3.0-alpha.11 (2026-12-01)
 
 0.3.0-alpha.10 was tagged but never published: its publish failed. This release has what it was to have.
@@ -184,6 +249,46 @@ are in [base/CHANGELOG.md](base/CHANGELOG.md).
 - Command sidecars: a sidecar under any other name brings its own resources, credentials from the secret store and commands; the gateway checks the permission and the arguments before it calls `POST /command` (#367)
 - `GET /relays` lists each relay and its commands. `sgw-agent setup` saves it and adds the sidecars' guides to the skill file; `sgw-agent <sidecar> <words>` runs a command sidecar's commands (#368)
 - `docs/sidecar-protocol.md` describes the command sidecar protocol; `examples/sidecar-template` is a working sidecar in standard-library Python (#369)
+
+## 0.2.89 (2026-12-02)
+
+### Enhancement
+
+- `issue list` and `pr list` show the assignees of an item (`assignees: a, b` in the text line, nothing for an unassigned item; `assignees` in `--json`) (#646)
+- Docs: the README and UPGRADING say that 0.3.0 is out and that this branch is the 0.2 line; RELEASING describes the two lines (#642)
+
+## 0.2.88 (2026-12-01)
+
+### Fix
+
+- `sgw update` never moves a project down a line: it refuses before installing anything and prints the way back (it used to replace `sgw` and then fail) (#637)
+- A 0.2 `sgw` reads the pins of a 0.3 project (it refused them as "not pinned to an X.Y.Z tag") (#637)
+- `sgw recreate` removes the containers of services the project's compose files no longer define, such as a 0.3 sidecar left running after going back to 0.2 (#637)
+- Wording: the version table's columns, an older target shown as older, the help's list of commands that keep their group (#637)
+
+### Enhancement
+
+- Moving to another line, the preview says what this `sgw` cannot show (the other line's file list and UPGRADING sections) and where to read; `sgw update --notes --since X.Y.Z` prints the sections from a version (#637)
+
+## 0.2.87 (2026-12-01)
+
+### Security
+
+- The Web UI put values from data into the page without escaping: a DNS query name (a client in dev chooses it), resolved addresses, configuration values. A client in dev could put markup and script into the operator's page. Update (#613)
+- Every value is now escaped, the page has no inline handlers, and it is sent with a Content-Security-Policy plus `nosniff` and no-referrer headers. The Web UI is read-only: it has no endpoint that changes state (#613)
+- The proxy follower records a URL holding a non-breaking space (U+00A0) whole; the row's `url` was cut there. The dashboard shows control and bidirectional-control characters escaped, so they are visible (#610)
+- russh 0.65.2 -> 0.65.4, for the advisories fixed in 0.65.3 and 0.65.4 (GHSA-xm3f-jwj9-3x8m, GHSA-7qgr-cjxw-6vjf) (#570)
+
+### Fix
+
+- `sgw update` run again after a self-update on a Linux host failed: the replaced binary's path read as "... (deleted)" (#620)
+- A release of an older line never moves `latest` or the `X.Y` tags back; a prerelease takes none of them. `scripts/release-tags.sh` decides, and a `Latest Release` workflow runs when a Release is published (#609)
+- `scripts/release-tags.sh` reads its input to the end for a prerelease, so the writer is not ended by SIGPIPE (#617)
+
+### Enhancement
+
+- `sgw update` stays on the project's own line (0.2.x): a newer line is announced with the command (`sgw update --to 0.3`), not taken. `--to X.Y` and `--to X.Y.Z[-pre]` choose one; plain `sgw self-update` stays on its line too (#620)
+- Take 0.2.87 before 0.3.0 is published: an older `sgw` still moves a project to the newest release, whatever its line (#620)
 
 ## 0.2.86 (2026-11-30)
 

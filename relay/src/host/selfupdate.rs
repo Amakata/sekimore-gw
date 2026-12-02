@@ -34,13 +34,48 @@ pub fn target() -> Option<&'static str> {
     }
 }
 
-/// `…/download/vX.Y.Z/sgw-<target>.tar.gz`, or `…/latest/download/…` with no version.
-pub fn asset_url(base: &str, version: Option<&str>, target: &str) -> String {
-    let asset = format!("sgw-{target}.tar.gz");
-    match version {
-        Some(v) => format!("{base}/download/v{}/{asset}", v.trim_start_matches('v')),
-        None => format!("{base}/latest/download/{asset}"),
+/// `…/download/vX.Y.Z/sgw-<target>.tar.gz`. Always a version: `latest/download/` is the newest
+/// line, which may not be this sgw's (#619).
+pub fn asset_url(base: &str, version: &str, target: &str) -> String {
+    format!(
+        "{base}/download/v{}/sgw-{target}.tar.gz",
+        version.trim_start_matches('v')
+    )
+}
+
+/// #619: the release `sgw self-update` takes without `--version`: the newest of this sgw's own
+/// line, from the gateway's tags on GHCR. A newer line is said, not taken; a list that cannot be
+/// read is an error, never a fall back to `latest`.
+fn newest_of_own_line() -> anyhow::Result<Option<String>> {
+    use super::update::{line_of, line_str, newer_line, newest_in_line, upgrading_url, VERSION};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let tags = rt
+        .block_on(super::update::tags_on_ghcr(super::update::GW_IMAGE))
+        .map_err(|e| {
+            anyhow::anyhow!(tf(
+                "sgw.selfupdate.no_list",
+                &[("error", &format!("{e:#}"))]
+            ))
+        })?;
+    let line = line_of(VERSION).context("this sgw's version is not X.Y.Z")?;
+    if let Some(n) = newer_line(&tags, line) {
+        println!(
+            "{}",
+            tf(
+                "sgw.selfupdate.newer_line",
+                &[
+                    ("line", &line_str(line_of(&n).unwrap_or_default())),
+                    ("version", &n),
+                    ("current", &line_str(line)),
+                    ("upgrading", &upgrading_url(&n, crate::i18n::lang())),
+                ]
+            )
+        );
     }
+    let pre = crate::version::is_prerelease(VERSION);
+    Ok(newest_in_line(&tags, line, pre).filter(|n| crate::version::ver_lt(VERSION, n)))
 }
 
 /// The digest install.sh compares: the first word of the published `.sha256` file.
@@ -97,7 +132,7 @@ pub fn extract_sgw(tar_gz: &[u8]) -> anyhow::Result<Vec<u8>> {
 
 /// Puts `binary` where this sgw runs from: written beside it and renamed over it, so a failure
 /// half-way leaves the old one. A directory this user cannot write names the install script.
-pub fn install(binary: &[u8], exe: &Path) -> anyhow::Result<()> {
+pub fn install(binary: &[u8], exe: &Path, version: &str) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let dir = exe.parent().context("the binary has no parent directory")?;
     let tmp = dir.join(format!(".sgw.new.{}", std::process::id()));
@@ -111,7 +146,7 @@ pub fn install(binary: &[u8], exe: &Path) -> anyhow::Result<()> {
             &[
                 ("path", &exe.display().to_string()),
                 ("error", &e.to_string()),
-                ("install", super::update::INSTALL),
+                ("install", &super::update::install_cmd(version)),
             ]
         ));
     }
@@ -139,7 +174,20 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
         bail!(t("sgw.selfupdate.no_build"));
     };
     let exe = std::env::current_exe().context("where this sgw runs from")?;
-    let url = asset_url(&releases_url(), version, target);
+    let version = match version {
+        Some(v) => v.to_string(),
+        None => match newest_of_own_line()? {
+            Some(v) => v,
+            None => {
+                println!(
+                    "{}",
+                    tf("sgw.selfupdate.newest", &[("sgw", super::update::VERSION)])
+                );
+                return Ok(0);
+            }
+        },
+    };
+    let url = asset_url(&releases_url(), &version, target);
     println!("{}", tf("sgw.selfupdate.fetching", &[("url", &url)]));
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -151,7 +199,7 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
     })?;
     check_sha256(&archive, &published)?;
     let binary = extract_sgw(&archive)?;
-    install(&binary, &exe)?;
+    install(&binary, &exe, &version)?;
     let new_version = std::process::Command::new(&exe)
         .arg("--version")
         .output()
@@ -173,15 +221,51 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
 }
 
 /// Runs this command line again as the binary now at `exe`, in place of this process.
-/// `SGW_SELF_UPDATED` marks the second run, so it never updates again.
-pub fn reexec(exe: &Path) -> anyhow::Error {
+/// `SGW_SELF_UPDATED` marks the second run, so it never updates again. #619: `--to` goes as
+/// `SGW_UPDATE_TO`, not on the command line: an sgw from before `--to` would refuse the flag,
+/// and without it does what was asked anyway — moves the project to its own version. #630: this
+/// sgw's version goes as `SGW_UPDATED_FROM`, so a second run that stops can say how to put it
+/// back.
+pub fn reexec(exe: &Path, to: Option<&str>) -> anyhow::Error {
     use std::os::unix::process::CommandExt;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let e = std::process::Command::new(exe)
-        .args(&args)
+    let args = without_to(std::env::args().skip(1));
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&args)
         .env("SGW_SELF_UPDATED", "1")
-        .exec();
+        .env(super::update::UPDATED_FROM, super::update::VERSION);
+    match to {
+        Some(to) => cmd.env(UPDATE_TO, to),
+        None => cmd.env_remove(UPDATE_TO),
+    };
+    let e = cmd.exec();
     anyhow::anyhow!("could not run the new sgw at {}: {e}", exe.display())
+}
+
+/// The `--to` of an `sgw update` that installed this sgw and ran it again (`reexec`).
+pub const UPDATE_TO: &str = "SGW_UPDATE_TO";
+
+/// The command line without `--to X` / `--to=X`.
+pub fn without_to(args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut skip = false;
+    for a in args {
+        if skip {
+            skip = false;
+        } else if a == "--to" {
+            skip = true;
+        } else if !a.starts_with("--to=") {
+            out.push(a);
+        }
+    }
+    out
+}
+
+/// `--to` handed over by `reexec`: read only in that second run.
+pub fn handed_to() -> Option<String> {
+    if !already_updated() {
+        return None;
+    }
+    std::env::var(UPDATE_TO).ok().filter(|s| !s.is_empty())
 }
 
 /// Whether this process is already the re-run after a self-update.
@@ -222,16 +306,31 @@ mod tests {
     fn the_asset_url_is_the_one_install_sh_takes() {
         let base = "https://github.com/Amakata/sekimore-gw/releases";
         assert_eq!(
-            asset_url(base, None, "aarch64-apple-darwin"),
-            format!("{base}/latest/download/sgw-aarch64-apple-darwin.tar.gz")
-        );
-        assert_eq!(
-            asset_url(base, Some("v0.2.56"), "x86_64-unknown-linux-musl"),
+            asset_url(base, "v0.2.56", "x86_64-unknown-linux-musl"),
             format!("{base}/download/v0.2.56/sgw-x86_64-unknown-linux-musl.tar.gz")
         );
         assert_eq!(
-            asset_url(base, Some("0.2.56"), "x86_64-unknown-linux-musl"),
+            asset_url(base, "0.2.56", "x86_64-unknown-linux-musl"),
             format!("{base}/download/v0.2.56/sgw-x86_64-unknown-linux-musl.tar.gz")
+        );
+    }
+
+    /// #619: the second run gets `--to` from the environment, so an sgw from before the flag
+    /// is not handed one it would refuse.
+    #[test]
+    fn the_rerun_s_command_line_has_no_to() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            without_to(args(&["update", "--apply", "--to", "0.3", "--yes"]).into_iter()),
+            args(&["update", "--apply", "--yes"])
+        );
+        assert_eq!(
+            without_to(args(&["update", "--to=0.3.0", "--apply"]).into_iter()),
+            args(&["update", "--apply"])
+        );
+        assert_eq!(
+            without_to(args(&["update", "--apply"]).into_iter()),
+            args(&["update", "--apply"])
         );
     }
 
@@ -266,7 +365,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("sgw");
         std::fs::write(&exe, b"old").unwrap();
-        install(b"new", &exe).unwrap();
+        install(b"new", &exe, "0.2.56").unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert_eq!(
             std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
@@ -283,9 +382,11 @@ mod tests {
             let target = ro.join("sgw");
             std::fs::write(&target, b"old").unwrap();
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
-            let err = install(b"new", &target).unwrap_err().to_string();
+            let err = install(b"new", &target, "0.2.56").unwrap_err().to_string();
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(err.contains("install.sh"), "{err}");
+            // #619: the release being installed, not the newest, which may be another line
+            assert!(err.contains("--version 0.2.56"), "{err}");
             assert_eq!(std::fs::read(&target).unwrap(), b"old");
         }
     }

@@ -224,6 +224,20 @@ type Seen = Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>;
 type Answering = fn(&serde_json::Value) -> serde_json::Value;
 
 async fn scripted_sidecar(sock: std::path::PathBuf, query: Answering) -> Seen {
+    scripted_sidecar_with(
+        sock,
+        query,
+        |_| serde_json::json!({"response": {"ok": true, "message": "merged"}}),
+    )
+    .await
+}
+
+/// #644: the same, with a `/call` answered by `call`, which is handed the request body.
+async fn scripted_sidecar_with(
+    sock: std::path::PathBuf,
+    query: Answering,
+    call: Answering,
+) -> Seen {
     use http_body_util::BodyExt;
     let seen: Seen = Default::default();
     let listener = sidecar::bind(&sock).unwrap();
@@ -249,9 +263,7 @@ async fn scripted_sidecar(sock: std::path::PathBuf, query: Answering) -> Seen {
                                     "resources": ["pr", "issue", "project", "repo", "ci", "release", "search", "security"]
                                 }),
                                 "/query" => query(&body["query"]),
-                                _ => {
-                                    serde_json::json!({"response": {"ok": true, "message": "merged"}})
-                                }
+                                _ => call(&body),
                             };
                             if path != "/describe" {
                                 kept.lock().unwrap().push((path, body));
@@ -415,5 +427,78 @@ async fn the_gateway_decides_on_the_sidecars_answer_and_merges_what_it_checked()
             serde_json::json!({"number": 42, "base": "main", "head": "sekimore/topic",
                 "head_repo": "LibOrg/awesome-lib", "head_sha": "c0ffee"})
         );
+    }
+}
+
+// ---- #644: a listing field added on one side of the socket only ----
+
+/// `issue list` and `pr list` gained `assignees` in #644. The sidecar renders the listing and the
+/// gateway passes its answer on without reading the items, so a sidecar and a gateway of either
+/// age still list: an older sidecar's items come through without the field and its lines as it
+/// wrote them, and a newer sidecar's come through whole. The gateway's side of this is the code
+/// 0.3.0 shipped, so the second case is also a newer sidecar beside a 0.3.0 gateway.
+#[tokio::test]
+async fn a_listing_passes_through_whichever_side_is_older() {
+    async fn list_through(
+        sock: std::path::PathBuf,
+        op: &str,
+    ) -> (u16, Option<String>, serde_json::Value) {
+        let f = start_api_on(
+            project_case_a(&["issue:read", "pr:read"]),
+            BootstrapMode::Auto,
+            true,
+            vec![board(TEST_BOARD_NUMBER, TEST_BOARD)],
+            None,
+            Forge::SocketAt(sock),
+        )
+        .await;
+        let r = ApiRequest {
+            repo: "LibOrg/awesome-lib".into(),
+            ..Default::default()
+        };
+        let (code, resp) = post(f.addr, op, Some(&f.token), &r).await;
+        (code, resp.message, resp.raw.unwrap_or_default())
+    }
+    // What a sidecar built before #644 answers: no `assignees` on an item.
+    let before: Answering = |call| match call["op"].as_str() {
+        Some("/issue/list") => serde_json::json!({"response": {"ok": true,
+            "message": "#52 [open] Retry the upload (alice, 0 comments)",
+            "raw": [{"number": 52, "title": "Retry the upload", "state": "open", "author": "alice",
+                     "labels": [], "comments": 0, "html_url": "https://github.example/issues/52"}]}}),
+        _ => serde_json::json!({"response": {"ok": true,
+            "message": "#43 [open] Tidy the parser (alice, main ← sekimore/parser)",
+            "raw": [{"number": 43, "title": "Tidy the parser", "state": "open", "draft": false,
+                     "author": "alice", "head": "sekimore/parser", "base": "main",
+                     "html_url": "https://github.example/pr/43"}]}}),
+    };
+    // What one built after it answers.
+    let after: Answering = |call| match call["op"].as_str() {
+        Some("/issue/list") => serde_json::json!({"response": {"ok": true,
+            "message": "#52 [open] Retry the upload (alice, 0 comments, assignees: bob)",
+            "raw": [{"number": 52, "title": "Retry the upload", "state": "open", "author": "alice",
+                     "labels": [], "assignees": ["bob"], "comments": 0,
+                     "html_url": "https://github.example/issues/52"}]}}),
+        _ => serde_json::json!({"response": {"ok": true,
+            "message": "#43 [open] Tidy the parser (alice, main ← sekimore/parser, assignees: bob)",
+            "raw": [{"number": 43, "title": "Tidy the parser", "state": "open", "draft": false,
+                     "author": "alice", "head": "sekimore/parser", "base": "main",
+                     "assignees": ["bob"], "html_url": "https://github.example/pr/43"}]}}),
+    };
+    for (answer, assigned) in [(before, false), (after, true)] {
+        for op in ["/issue/list", "/pr/list"] {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("github.sock");
+            let seen =
+                scripted_sidecar_with(sock.clone(), |_| serde_json::Value::Null, answer).await;
+            let (code, msg, raw) = list_through(sock, op).await;
+            assert_eq!(code, 200, "{op}: {msg:?}");
+            assert_eq!(calls(&seen).len(), 1, "{op}");
+            let msg = msg.unwrap_or_default();
+            assert_eq!(msg.contains("assignees: bob"), assigned, "{op}: {msg}");
+            match raw[0].get("assignees") {
+                Some(a) => assert!(assigned && a == &serde_json::json!(["bob"]), "{op}: {raw}"),
+                None => assert!(!assigned, "{op}: {raw}"),
+            }
+        }
     }
 }

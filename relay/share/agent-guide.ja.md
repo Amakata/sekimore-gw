@@ -49,7 +49,7 @@ sekimore pr files --number N                                  [pr:read]  変更�
 sekimore pr diff --number N [--path p]                        [pr:read]  差分を 1 ファイルずつ、行番号付きで
                                                               #   その行番号を pr review --comment に渡す
                                                               #   続きは --before <前ページの end>
-sekimore pr list [--state open]                               [pr:read]
+sekimore pr list [--state open]                               [pr:read]  番号、状態、タイトル、作成者、ブランチ。担当者がいれば担当者も
 sekimore pr status --number N                                 [pr:read]  CI チェック（--json で機械可読な出力）
 sekimore pr merge --number N                                  [pr:merge]  リポジトリが要求する場合は --method squash|merge|rebase
                                                               #   --delete-branch で head ブランチも削除する（運用者が許可している場合）
@@ -89,7 +89,8 @@ sekimore security reopen --number N                           [security:dismiss]
 sekimore issue create --title "…" --body="…" [--labels a,b]   [issue:create]
 sekimore issue view --number N                                [issue:read]  タイトル、本文、ラベル、担当者
 sekimore issue comments --number N                            [issue:read]
-sekimore issue list [--state open] [--labels bug]             [issue:read]
+sekimore issue list [--state open] [--labels bug]             [issue:read]  番号、状態、タイトル、作成者、コメント数。担当者がいれば担当者も
+                                                              #   --assignee alice でその人の担当だけ。--json の assignees は login の配列
 sekimore issue update --number N [--title "…"] [--body="…"]    [issue:update]  本文は変更指示そのもの。人が書いた本文は書き換えない
 sekimore issue tasks --number N [--comment-id C]              [issue:read]  チェックボックスの一覧。項目ごとの id 付き
 sekimore issue check --number N --match "文言"                [issue:check]  本文を書き換えずにチェックボックスを 1 つ入れる
