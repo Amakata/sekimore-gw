@@ -171,6 +171,7 @@ Issue #412 が決まるまでサポートしません。
 - [docs/paths.ja.md](docs/paths.ja.md) — 通信が通りうる経路の一覧。誰が確かめ、`sgw verify` が何を見るか
 - [docs/localization.ja.md](docs/localization.ja.md) — 英語と日本語
 - [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — コマンドサイドカーの書き方。独自のコマンドを関所が確かめ、監査する（英語。0.3.0 では試験的な機能）
+- [docs/jira.ja.md](docs/jira.ja.md) — Jira サイドカー。`config.yml` が名指しするプロジェクトの課題を扱う（試験的な機能）
 - [CONTRIBUTING.md](CONTRIBUTING.md)、[RELEASING.md](RELEASING.md)
 
 ## トラブルシューティング

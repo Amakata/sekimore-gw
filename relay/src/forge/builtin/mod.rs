@@ -19,6 +19,7 @@
 /// The example, for the tests only: a release build refuses `builtin: echo`
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod echo;
+pub mod jira;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -39,10 +40,10 @@ use super::target::{ItemScope, ScopeRule, ScopedItem, WireTarget, FEATURE};
 
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(any(test, feature = "test-hooks"))]
-pub const KINDS: &[&str] = &[EXAMPLE];
+pub const KINDS: &[&str] = &[EXAMPLE, jira::KIND];
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub const KINDS: &[&str] = &[];
+pub const KINDS: &[&str] = &[jira::KIND];
 
 /// The example kind, which only a test build has.
 pub const EXAMPLE: &str = "echo";
@@ -113,8 +114,10 @@ pub fn kind(name: &str) -> Option<&'static dyn Builtin> {
     if name == EXAMPLE {
         return Some(&echo::Echo);
     }
-    let _ = name;
-    None
+    match name {
+        jira::KIND => Some(&jira::Jira),
+        _ => None,
+    }
 }
 
 /// The permission names a kind's targets may grant: those of its commands that declare a target.
@@ -416,6 +419,9 @@ pub struct Server {
     kind: &'static dyn Builtin,
     /// The gateway, dialed for the service's host (`--via`)
     via: Option<String>,
+    /// Plain HTTP to the service, for a kind's tests against a local mock
+    #[cfg(any(test, feature = "test-hooks"))]
+    plain_http: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -431,7 +437,17 @@ impl Server {
             name: name.to_string(),
             kind,
             via,
+            #[cfg(any(test, feature = "test-hooks"))]
+            plain_http: false,
         }
+    }
+
+    /// Reach the service over plain HTTP at `--via`: for a kind's tests against a local mock of
+    /// its service. Never in a build that ships.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn plain_http(mut self) -> Self {
+        self.plain_http = true;
+        self
     }
 
     async fn answer(&self, at: Endpoint, body: &[u8]) -> CommandReply {
@@ -443,6 +459,12 @@ impl Server {
         let upstream = match Upstream::new(service.host.as_deref(), self.via.as_deref()).await {
             Ok(u) => u,
             Err(e) => return error_reply(StatusCode::BAD_GATEWAY, &format!("{e:#}"), Vec::new()),
+        };
+        #[cfg(any(test, feature = "test-hooks"))]
+        let upstream = if self.plain_http {
+            upstream.plain_http()
+        } else {
+            upstream
         };
         // `/verify` is about the sidecar, not a command: it names none and no target
         let wants_target = if at == Endpoint::Verify {

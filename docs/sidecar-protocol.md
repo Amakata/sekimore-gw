@@ -449,8 +449,8 @@ declare a target.
 
 ## Built-in sidecars
 
-Command sidecars in the gateway's image, written in Rust like the forge relay: Redmine (#595),
-Confluence (#596) and Jira (#651) are to come; `echo` is the example (no network; each item is
+Command sidecars in the gateway's image, written in Rust like the forge relay: Jira (#651,
+[jira.md](jira.md)); Redmine (#595) and Confluence (#596) are to come; `echo` is the example (no network; each item is
 where the agent says it is), in test builds only: a release gateway refuses `builtin: echo`.
 Experimental in 0.3.x.
 
@@ -504,8 +504,10 @@ The framework (`relay/src/forge/builtin`) gives each kind:
   returns is untrusted text;
 - `/command`, `/locate` and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
   cheap authenticated call that shows the host and the credential work. It names no command and
-  no target; the gateway calls it with `CommandSidecar::verify` (not wired into `sgw` yet);
-- `Upstream::plain_http` (test builds only), for a kind's tests against a local mock of its service;
+  no target; `sekimore-relay check` (so `sgw check` and `sgw verify`) calls it for each built-in
+  and prints a `sidecar <name>:` line, red when it fails;
+- `Server::plain_http` / `Upstream::plain_http` (test builds only), for a kind's tests against a
+  local mock of its service;
 - the credentials of each call, dropped with it;
 - an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
   reported for the audit with its path (no query string).
