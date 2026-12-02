@@ -1,0 +1,134 @@
+//! #693: `sgw-agent <sidecar> <command> --target t --json` writes one JSON document to stdout and
+//! nothing else, whatever message the gateway sent with the reply (the cursor, the zone). Without
+//! `--json` the message follows the items as before.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+
+/// A relay API that answers every request with `body`.
+fn relay_answering(body: String) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { return };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut b = vec![0u8; len];
+            let _ = r.read_exact(&mut b);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
+}
+
+/// `sgw-agent hb page list --target docs [--json]` against a relay that answers with `reply`.
+fn run(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String) {
+    let addr = relay_answering(reply.to_string());
+    let env_file = dir.join("env");
+    std::fs::write(
+        &env_file,
+        format!(
+            "SEKIMORE_ENDPOINT=http://{addr}\nSEKIMORE_TOKEN=sk-test\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\nSEKIMORE_REPO=ExampleOrg/app\n"
+        ),
+    )
+    .unwrap();
+    let relays = dir.join("relays.json");
+    std::fs::write(
+        &relays,
+        serde_json::json!({"relays": [{
+            "name": "hb", "kind": "command", "available": true,
+            "commands": [{"name": "page list", "about": "List pages", "permission": "read",
+                          "target": true, "granted": true, "targets": ["docs"]}]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
+    c.env_remove("SEKIMORE_TOKEN")
+        .env_remove("SEKIMORE_TOKEN_EXPIRES")
+        .env_remove("SEKIMORE_ENDPOINT")
+        .env_remove("SEKIMORE_ENV_OVERRIDE")
+        .env_remove("SEKIMORE_REPO")
+        .env("SEKIMORE_RELAYS_FILE", &relays)
+        .env("SEKIMORE_AGENT_ENV_FILE", &env_file)
+        .env("SEKIMORE_LANG", "en")
+        .args(["hb", "page", "list", "--target", "docs"]);
+    if json {
+        c.arg("--json");
+    }
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn json_stdout_is_one_document_whatever_the_message() {
+    let items = serde_json::json!([{"id": "1", "title": "Home", "line": "1 Home"}]);
+    let tree = serde_json::json!([
+        {"id": "1", "title": "Home", "depth": 0, "children": 1, "line": "1 Home"},
+        {"id": "2", "title": "Sub", "depth": 1, "children": 0, "line": "  2 Sub"},
+    ]);
+    let cases = [
+        ("more", items.clone(), Some("more: --next 34")),
+        (
+            "cursor",
+            items.clone(),
+            Some("There is more: add --cursor 34"),
+        ),
+        ("last page", items.clone(), None),
+        ("zone", items.clone(), Some("dates read in Asia/Tokyo")),
+        ("empty", serde_json::json!([]), None),
+        (
+            "empty with more",
+            serde_json::json!([]),
+            Some("more: --next 34"),
+        ),
+        ("tree", tree, Some("dates read in Asia/Tokyo")),
+    ];
+    for (what, items, message) in cases {
+        let raw = serde_json::json!({"target": "docs", "items": items});
+        let mut reply = serde_json::json!({"ok": true, "raw": raw});
+        if let Some(m) = message {
+            reply["message"] = m.into();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (stdout, stderr) = run(dir.path(), reply.clone(), true);
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{what}: {e}\n{stdout}"));
+        assert_eq!(
+            doc.get("message").and_then(|m| m.as_str()),
+            message,
+            "{what}"
+        );
+        doc.as_object_mut().unwrap().remove("message");
+        assert_eq!(doc, raw, "{what}");
+        assert!(stderr.is_empty(), "{what}: {stderr}");
+
+        // without --json, as before: the items, then the message
+        let dir = tempfile::tempdir().unwrap();
+        let (stdout, _) = run(dir.path(), reply, false);
+        if let Some(m) = message {
+            assert!(stdout.trim_end().ends_with(m), "{what}: {stdout}");
+        }
+    }
+}
