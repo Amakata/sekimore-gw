@@ -95,6 +95,32 @@
 | `update` | `issue update` |
 | `create` | `issue create` |
 
+## 最近の変更と人
+
+`issue list` と `issue search` は次を取る。組み合わせてよい（#673）。
+
+| オプション | 意味 | 足す JQL |
+|---|---|---|
+| `--since <when>` | その時刻以降に変わったもの（分単位） | `updated >= "-<分>m"` |
+| `--sort updated` | 新しく変わった順、次にキー順 | `ORDER BY updated DESC, key DESC` |
+| `--assignee <who>` | その人の担当。`none` は担当なし | `assignee = …` / `assignee is EMPTY` |
+| `--author <who>` | その人が報告した | `reporter = …` |
+| `--updated-by <who>` | その人の変更がある（`--since` があればその間に） | `issue in updatedBy(…[, "-<分>m"])` |
+
+- `<when>`: 日付（`2026-12-01`。UTC の 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
+  または今からさかのぼる幅（`12h`、`3d`、`2w`）。それ以外は拒否する。今から何分前かで送るので、
+  アカウントのタイムゾーンに左右されない。
+- `<who>`: `me`、`none`（`--assignee` だけ）、または項目が示す `assignee_id` / `reporter_id`
+  （Cloud は `accountId`、Data Center はユーザー名）。JQL の文字列として引用して送る。`me` は
+  `currentUser()`。`--updated-by` では `/myself` で得たサイドカーのアカウント。
+- `--updated-by` は Jira の `updatedBy()`。最後の変更に限らず、その人の変更があれば当たる。
+  これの無い Jira はクエリを拒み、その理由がそのまま返る。
+- `--sort updated` と `--jql` の `ORDER BY` は同時に使えない。`--sort` が無ければ並びは従来どおり
+  （エージェントの `ORDER BY`、無ければ `updated DESC`）。
+- 各項目に `updated`、`assignee`、`assignee_id`、`reporter`、`reporter_id` がある。最後に変えた人は
+  Jira の検索では分からない。
+- `--next` には同じオプションを付け直す。ページを送る間の変更で、課題がページをまたいで動くことはある。
+
 ## ターゲットの設定
 
 | キー | 意味 | 書かないとき |
@@ -123,7 +149,7 @@
 
 | | Cloud | Data Center |
 |---|---|---|
-| サインインの確認 | `GET /rest/api/3/myself` | `GET /rest/api/2/myself` |
+| サインインの確認、`--updated-by me` | `GET /rest/api/3/myself`（`accountId`） | `GET /rest/api/2/myself`（`name`） |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
 | 検索・一覧 | `POST /rest/api/3/search/jql`（`jql`、`maxResults`、`fields`、`nextPageToken`） | `POST /rest/api/2/search`（`jql`、`startAt`、`maxResults`、`fields`） |

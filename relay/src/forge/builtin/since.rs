@@ -10,6 +10,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::forge::command::{ArgKind, ArgSpec};
+
 /// The forms `--since` takes, for a refusal and for help texts.
 pub const FORMS: &str = "a date (2026-12-01, midnight UTC), a date-time with its zone \
 (2026-12-01T09:00+09:00, 2026-12-01T00:00:00Z), or a span back from now: a whole number and \
@@ -21,6 +23,34 @@ pub const WHO_FORMS: &str =
 
 /// The longest `<who>` id taken.
 const WHO_MAX: usize = 128;
+
+/// `--since` and `--sort`, as a list or search command declares them.
+pub fn args() -> Vec<ArgSpec> {
+    vec![
+        ArgSpec {
+            name: "since".into(),
+            help: "Changed at or after: 2026-12-01 (midnight UTC), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back".into(),
+            kind: ArgKind::String,
+            required: false,
+        },
+        ArgSpec {
+            name: "sort".into(),
+            help: "updated: newest change first".into(),
+            kind: ArgKind::String,
+            required: false,
+        },
+    ]
+}
+
+/// A `<who>` option (`--assignee`, `--author`, `--updated-by`), as a command declares it.
+pub fn who_arg(name: &str, help: &str) -> ArgSpec {
+    ArgSpec {
+        name: name.into(),
+        help: help.into(),
+        kind: ArgKind::String,
+        required: false,
+    }
+}
 
 /// Now, in Unix seconds.
 pub fn now() -> i64 {

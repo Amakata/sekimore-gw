@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Map, Value};
 
+use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
@@ -480,6 +481,71 @@ fn status_filter(call: &Call<'_>) -> Result<String, WireError> {
     }
 }
 
+/// `--sort updated`: newest change first, then the highest id, so that issues changed in the same
+/// second keep one order from page to page.
+const SORT_UPDATED: &str = "updated_on:desc,id:desc";
+
+/// `--since`, `--sort`, `--assignee`, `--author` of a listing: Redmine's own filters, each value
+/// checked to a form Redmine reads as a value and not as an operator (`!*`, `|`, `>=`).
+struct Recent {
+    filters: Vec<(&'static str, String)>,
+    sort: bool,
+}
+
+/// A Redmine user id: digits, not zero.
+fn valid_user_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 10
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s.bytes().any(|b| b != b'0')
+}
+
+fn recent(call: &Call<'_>, mine: bool) -> Result<Recent, WireError> {
+    let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
+    let mut filters = Vec::new();
+    if let Some(w) = call.arg_str("since") {
+        let at = since::parse(w, since::now()).map_err(bad)?;
+        filters.push(("updated_on", format!(">={}", since::rfc3339(at))));
+    }
+    let sort = match call.arg_str("sort") {
+        None => false,
+        Some("updated") => true,
+        Some(o) => return Err(bad(format!("--sort {o:?}: the order taken is updated"))),
+    };
+    if call.arg_str("updated-by").is_some() {
+        return Err(bad(
+            "--updated-by is not supported for Redmine: its API has no filter on who changed an issue that every Redmine takes; use --since and read the issue's notes (issue show)".into(),
+        ));
+    }
+    for (flag, field, none) in [
+        ("assignee", "assigned_to_id", true),
+        ("author", "author_id", false),
+    ] {
+        let Some(s) = call.arg_str(flag) else {
+            continue;
+        };
+        if flag == "assignee" && mine {
+            return Err(bad(
+                "--mine and --assignee both name the assignee; give one".into(),
+            ));
+        }
+        let v = match since::who(flag, s, none).map_err(bad)? {
+            Who::Me => "me".to_string(),
+            Who::Nobody => "!*".to_string(),
+            Who::Id(id) if valid_user_id(&id) => id,
+            Who::Id(id) => {
+                return Err(bad(format!(
+                "--{flag} {id:?}: me{}, or a Redmine user id (digits), as an item's {} shows it",
+                if none { ", none" } else { "" },
+                if none { "assigned_to.id" } else { "author.id" }
+            )))
+            }
+        };
+        filters.push((field, v));
+    }
+    Ok(Recent { filters, sort })
+}
+
 /// A value read back from an issue, as `--set` writes it, for a field of [`FIELDS`] or a
 /// custom field.
 fn current(issue: &Value, field: &str) -> String {
@@ -537,6 +603,7 @@ impl Redmine {
             None
         };
         let mine = r.call.args.get("mine").and_then(Value::as_bool) == Some(true);
+        let recent = recent(r.call, mine)?;
         let project = r.named_project().await?;
         let query = {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
@@ -553,7 +620,17 @@ impl Redmine {
                 // answers the plain listing, still within the project
                 q.append_pair("any_searchable", &format!("~{text}"));
             }
-            q.append_pair("sort", "updated_on:desc");
+            for (k, v) in &recent.filters {
+                q.append_pair(k, v);
+            }
+            q.append_pair(
+                "sort",
+                if recent.sort {
+                    SORT_UPDATED
+                } else {
+                    "updated_on:desc"
+                },
+            );
             q.append_pair("limit", &limit.to_string());
             q.append_pair("offset", &offset.to_string());
             q.finish()
@@ -946,7 +1023,7 @@ impl Builtin for Redmine {
         format!(
             "## {name}\n\n\
              Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
-             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--limit n] [--offset n]` lists issues, newest change first (read)\n\
+             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest change first (read)\n\
              - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes (read)\n\
              - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\
              - `sgw-agent {name} wiki list --target <t> [--project <id>]` lists the wiki pages (read)\n\
@@ -955,6 +1032,7 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue status --target <t> --id <n> --status <name>` changes the status (status)\n\
              - `sgw-agent {name} issue update --target <t> --id <n> --set <field>=<value>...` sets the fields the target names (update)\n\
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
+             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assigned_to.id` / `author.id` shows it; `--updated-by` is refused (Redmine's API has no filter for it). Each item has `updated_on`; Redmine's listing does not say who made the last change.\n\n\
              `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total: ask for the next `--offset` until a page comes back empty. An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
         )
     }
@@ -995,6 +1073,15 @@ impl Builtin for Redmine {
                     false,
                 ),
                 arg("offset", "Skip this many", ArgKind::Int, false),
+            ]);
+            a.extend(since::args());
+            a.extend([
+                since::who_arg(
+                    "assignee",
+                    "me, none, or a Redmine user id (an item's assigned_to.id)",
+                ),
+                since::who_arg("author", "me, or a Redmine user id (an item's author.id)"),
+                since::who_arg("updated-by", "Not supported for Redmine; refused"),
             ]);
             a
         };
@@ -1104,6 +1191,15 @@ impl Builtin for Redmine {
 
     async fn locate(&self, call: &Call<'_>) -> Result<Vec<ItemScope>, WireError> {
         let mut r = Redmine_::new(call)?;
+        if matches!(call.command, "issue list" | "issue search") {
+            // a listing's options are checked before Redmine is asked where it is
+            page(call)?;
+            status_filter(call)?;
+            recent(
+                call,
+                call.args.get("mine").and_then(Value::as_bool) == Some(true),
+            )?;
+        }
         let scope = match call.command {
             "issue show" | "issue comment" | "issue status" | "issue update" => {
                 let id = id_arg(call)?;

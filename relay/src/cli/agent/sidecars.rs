@@ -12,7 +12,6 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Map, Value};
 
 use super::client::AgentClient;
-use super::print::print_response;
 use crate::api::types::ApiRequest;
 use crate::config::{AGENT_COMMANDS, AGENT_COMMANDS_SINCE_SIDECARS};
 use crate::forge::command::{is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList};
@@ -313,8 +312,27 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     if !resp.ok {
         anyhow::bail!("{}", resp.error.unwrap_or_else(|| "failed".into()));
     }
-    print_response(&resp);
+    print!("{}", output(&resp));
     Ok(0)
+}
+
+/// #673: what a sidecar's answer prints: its data (a target's items) and then its message. Both,
+/// since a page with more behind it has items and `more: …`; printing the message alone dropped
+/// the page.
+fn output(resp: &crate::api::types::ApiResponse) -> String {
+    let mut out = String::new();
+    if let Some(raw) = &resp.raw {
+        out.push_str(&serde_json::to_string_pretty(raw).unwrap_or_default());
+        out.push('\n');
+    }
+    if let Some(m) = &resp.message {
+        out.push_str(m);
+        out.push('\n');
+    }
+    if out.is_empty() {
+        out.push_str("ok\n");
+    }
+    out
 }
 
 /// The connected command sidecars' guides, for `sgw-agent guide` and the agent's skill file.
@@ -360,6 +378,36 @@ pub fn guides(list: &RelayList) -> String {
 mod tests {
     use super::*;
     use crate::forge::command::{ArgSpec, CommandSpec};
+
+    /// #673: a page with more behind it prints its items and the token; the last page its items;
+    /// an empty one the empty list; a write its message.
+    #[test]
+    fn a_page_prints_its_items_and_the_token_to_go_on() {
+        use crate::api::types::ApiResponse;
+        let resp = |items: Value, message: Option<&str>| ApiResponse {
+            ok: true,
+            raw: Some(serde_json::json!({"target": "ops", "items": items})),
+            message: message.map(String::from),
+            ..ApiResponse::default()
+        };
+        let more = output(&resp(
+            serde_json::json!([{"key": "OPS-1"}]),
+            Some("more: --next tok-2"),
+        ));
+        assert!(more.contains("\"key\": \"OPS-1\""), "{more}");
+        assert!(more.ends_with("more: --next tok-2\n"), "{more}");
+        let last = output(&resp(serde_json::json!([{"key": "OPS-1"}]), None));
+        assert!(last.contains("OPS-1") && !last.contains("more:"), "{last}");
+        let none = output(&resp(serde_json::json!([]), None));
+        assert!(none.contains("\"items\": []"), "{none}");
+        let write = output(&ApiResponse {
+            ok: true,
+            message: Some("OPS-1: comment added".into()),
+            ..ApiResponse::default()
+        });
+        assert_eq!(write, "OPS-1: comment added\n");
+        assert_eq!(output(&ApiResponse::default()), "ok\n");
+    }
 
     fn list() -> RelayList {
         let cmd =

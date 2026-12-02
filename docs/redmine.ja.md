@@ -118,6 +118,26 @@
 
 `--project` はターゲット内のプロジェクト。無ければターゲット自身。
 
+### 最近の変更と人
+
+`issue list` と `issue search` は次も取る。組み合わせてよい（#673）。
+
+| オプション | 意味 | Redmine のフィルタ |
+|---|---|---|
+| `--since <when>` | その時刻以降に変わったもの | `updated_on=>=<UTC の日時>` |
+| `--sort updated` | 新しく変わった順、次に id の大きい順 | `sort=updated_on:desc,id:desc` |
+| `--assignee <who>` | その人の担当。`none` は担当なし | `assigned_to_id=me\|<id>\|!*` |
+| `--author <who>` | その人が作った | `author_id=me\|<id>` |
+| `--updated-by <who>` | 拒否する。Redmine の API にこのフィルタが無い | — |
+
+- `<when>`: 日付（`2026-12-01`。UTC の 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
+  または今からさかのぼる幅（`12h`、`3d`、`2w`）。それ以外は拒否する。
+- `<who>`: `me`、`none`（`--assignee` だけ）、または Redmine のユーザー id（数字）。項目の
+  `assigned_to.id` / `author.id` に出るもの。それ以外（`!*`、`5|6`、`>=1`）は拒否するので、
+  フィルタの演算子として読まれる値は通らない。`--mine` と `--assignee` の同時指定は拒否する。
+- `--sort` が無ければ並びは従来どおり（`updated_on:desc`）。
+- 各項目に `updated_on`、`author`、`assigned_to` がある。最後に変えた人は Redmine の一覧では分からない。
+
 ## ターゲットに留めるもの
 
 - どのコマンドも、まず対象の場所（プロジェクト、またはチケットのプロジェクト）を求める。
@@ -146,7 +166,7 @@ Redmine 5.x 以降を想定（版は未確認）。実機で確かめること�
 |---|---|
 | `GET /users/current.json` | `sgw check`（正しいキーが無ければ 401） |
 | `GET /projects/<id または識別子>.json` → `project.id`、`identifier`、`parent.id` | プロジェクトの位置 |
-| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=me&sort=&limit=&offset=` | `issue list` |
+| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&sort=&limit=&offset=` | `issue list` |
 | 同じく `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`、場所の確認 |
 | `GET /issues/<id>.json?include=allowed_statuses`、無ければ `GET /issue_statuses.json` | `issue status` |
