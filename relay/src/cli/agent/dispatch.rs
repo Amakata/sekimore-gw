@@ -413,7 +413,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                         (_, true) => Some(false),
                         _ => None,
                     };
-                    return call_and_print(&client, leaf, &req, json).await;
+                    return call_list(&client, leaf, &req, json, true).await;
                 }
                 PrCmd::Milestone { set } => {
                     apply_milestone(&mut req, set);
@@ -625,7 +625,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                             sort,
                         },
                     );
-                    return call_and_print(&client, leaf, &req, json).await;
+                    return call_list(&client, leaf, &req, json, false).await;
                 }
                 IssueCmd::Milestone { set } => {
                     apply_milestone(&mut req, set);
@@ -878,6 +878,50 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
 
 /// 0.2.8: the read commands all share one shape — call, then print either the raw JSON or the
 /// human-readable message the relay already rendered.
+/// #652: `issue list` / `pr list`. A gateway before #652 drops the filters it does not know and
+/// lists everything, which would read as the filtered answer; its items carry no `updated_at`,
+/// so a filtered listing without one is refused rather than printed.
+async fn call_list(
+    client: &AgentClient,
+    path: &str,
+    req: &ApiRequest,
+    json: bool,
+    is_pr: bool,
+) -> anyhow::Result<i32> {
+    let new_filter = !req.milestone.is_empty()
+        || !req.author.is_empty()
+        || !req.since.is_empty()
+        || !req.sort.is_empty()
+        || !req.review_requested.is_empty()
+        || req.draft_filter.is_some()
+        || (is_pr && (!req.labels.is_empty() || !req.assignee.is_empty()));
+    let resp = client.call(path, req).await?;
+    if !resp.ok {
+        eprintln!("{NAME}: {}", resp.error.unwrap_or_default());
+        return Ok(1);
+    }
+    if new_filter && predates_652(resp.raw.as_ref()) {
+        eprintln!(
+            "{NAME}: the gateway predates these filters and listed without them; \
+             it needs sekimore-gw 0.3.2 or later"
+        );
+        return Ok(1);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp.raw)?);
+    } else if let Some(m) = &resp.message {
+        println!("{m}");
+    }
+    Ok(0)
+}
+
+/// Whether a listing's items come from a gateway before #652: they have no `updated_at`.
+fn predates_652(raw: Option<&Value>) -> bool {
+    raw.and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .is_some_and(|i| i.get("updated_at").is_none())
+}
+
 async fn call_and_print(
     client: &AgentClient,
     path: &str,
@@ -895,4 +939,21 @@ async fn call_and_print(
         println!("{m}");
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// #652: what a gateway before #652 lists has no `updated_at` on an item; an empty listing
+    /// cannot tell, and is printed.
+    #[test]
+    fn a_listing_from_an_older_gateway_is_told_apart() {
+        let old = json!([{"number": 1, "title": "t", "assignees": []}]);
+        let new = json!([{"number": 1, "title": "t", "updated_at": "2026-12-01T00:00:00Z"}]);
+        assert!(super::predates_652(Some(&old)));
+        assert!(!super::predates_652(Some(&new)));
+        assert!(!super::predates_652(Some(&json!([]))));
+        assert!(!super::predates_652(None));
+    }
 }
