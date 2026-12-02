@@ -121,7 +121,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `--author <who>` | その人が作った | `creator = …` |
 | `--updated-by <who>` | その人の変更がある。作成または編集したことがあるもの（最後の変更に限らず、`--since` の期間にも限らない）。Jira の `updatedBy()` と同じ意味 | `contributor = …` |
 
-- `<when>`: 日付（`2026-12-01`。UTC の 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
+- `<when>`: 日付（`2026-12-01`。`--tz` のゾーンの 0 時。`Asia/Tokyo`、`+09:00`。既定はサイドカーの `timezone`、なければ UTC。UTC 以外ならメッセージに `dates read in <zone>`）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
   今からさかのぼる期間（`12h`、`3d`、`2w`）。それ以外は拒否する。Confluence の現在時刻からの分で
   送るので、アカウントのタイムゾーンは関係しない
 - `<who>`: `me`（`currentUser()`）、または項目が示す `author.id` / `updated_by.id`（Cloud は

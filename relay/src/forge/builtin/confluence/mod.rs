@@ -398,6 +398,8 @@ struct Recent {
     /// `--since`, as whole minutes back from now
     minutes: Option<i64>,
     sort: bool,
+    /// #698: `dates read in <zone>`, when `--since` was read in a zone other than UTC
+    zone_note: Option<String>,
     author: Option<Who>,
     /// `--updated-by`: has a change by them, as Jira's `updatedBy()`: CQL's `contributor`, who
     /// created or edited it at any time (CQL cannot bound it by `--since`, nor ask for the last
@@ -407,13 +409,22 @@ struct Recent {
 
 impl Recent {
     fn read(call: &Call<'_>) -> Result<Self, WireError> {
+        // #698: `--tz`, else the sidecar's `timezone`, else UTC; checked even without --since
+        let zone =
+            since::Zone::of(call.arg_str("tz"), call.service.timezone.as_deref()).map_err(bad)?;
         let minutes = match call.arg_str("since") {
             Some(w) => {
                 let now = since::now();
-                Some(since::minutes_back(since::parse(w, now).map_err(bad)?, now))
+                Some(since::minutes_back(
+                    since::parse_in(w, now, &zone).map_err(bad)?,
+                    now,
+                ))
             }
             None => None,
         };
+        // what the message says when a date was read in another zone than UTC
+        let zone_note =
+            (minutes.is_some() && !zone.is_utc()).then(|| format!("dates read in {}", zone.name()));
         let sort = match call.arg_str("sort") {
             None => false,
             Some("updated") => true,
@@ -428,6 +439,7 @@ impl Recent {
         let updated_by = person("updated-by")?;
         Ok(Recent {
             minutes,
+            zone_note,
             updated_by,
             sort,
             author,
@@ -581,6 +593,11 @@ impl Confluence {
                 None if more => Some("There is more, and its cursor could not be kept: narrow the list (--under, --label)".into()),
                 None => None,
             }
+        };
+        // #698: the zone first, where to go on last, as Jira's and Redmine's
+        let message = match (recent.zone_note, message) {
+            (Some(z), Some(m)) => Some(format!("{z}\n{m}")),
+            (z, m) => z.or(m),
         };
         Ok(Outcome {
             message,
@@ -905,7 +922,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
-             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
+             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
@@ -938,6 +955,8 @@ impl Builtin for Confluence {
             .into_iter()
             // #673
             .chain(since::args())
+            // #698: the zone a date in --since is read in, as Jira's and Redmine's --tz
+            .chain(since::filter_args().into_iter().filter(|a| a.name == "tz"))
             .chain([
                 since::who_arg("author", "Created by: me, or the author.id a listing shows"),
                 since::who_arg(
