@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.3 -->
+<!-- reviewed-up-to: 0.3.2-beta.4 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*

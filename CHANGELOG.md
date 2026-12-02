@@ -12,6 +12,24 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.4 (2026-12-02)
+
+A prerelease of the 0.3 line: nothing in it asks anything of a project. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.
+
+### Fix
+
+- **Behaviour change**: `sgw-agent --json` prints one JSON document on stdout; the message, where there is one, is in a `message` field (#695)
+- **Behaviour change** (Confluence): search text is sent as one escaped CQL string, so a query is words, "phrases" and a trailing `*`; operators are read as words (#702)
+- Confluence on Data Center: `page tree` and `page children` use the children call; one that shows nothing says nothing of reads spent (#702)
+- **Behaviour change** (Jira): filter names are resolved by id, localized or untranslated. `issue show` refuses an outside issue as it does a missing one. A label with whitespace is refused (#703)
+
+### Enhancement
+
+- **Behaviour change** (Confluence): `page show` returns 30,000 characters at a time, with `--offset`, `--max` and `--outline`; a part says `complete: false` (#706)
+- **Behaviour change** (Confluence): a list and a search print a line a page (#704)
+- Confluence `--tz` for list and search sets the time zone dates are read in (#705)
+- Jira `issue show` pages the comments with `--comments-offset` (#703)
+
 ## 0.3.2-beta.3 (2026-12-02)
 
 A prerelease of the 0.3 line: nothing in it asks anything of a project. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.

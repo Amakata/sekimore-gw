@@ -11,6 +11,24 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.4（2026-12-02）
+
+0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
+
+### Fix
+
+- **挙動の変更**: `sgw-agent --json` は stdout に JSON を 1 つだけ出す。メッセージがあるときは `message` フィールドに入る (#695)
+- **挙動の変更**（Confluence）: 検索の文字列はエスケープした CQL の 1 つの文字列として送る。クエリは単語、"フレーズ"、末尾の `*` で、演算子は単語として読む (#702)
+- Data Center の Confluence: `page tree` と `page children` は children の呼び出しを使う。何も出さない木は、読み取りの消費にも触れない (#702)
+- **挙動の変更**（Jira）: フィルタの名前は ID で解決し、翻訳済みでも未翻訳でも通る。`issue show` は範囲外の課題を、無い課題と同じに断る。空白を含むラベルは断る (#703)
+
+### Enhancement
+
+- **挙動の変更**（Confluence）: `page show` は 30,000 文字ずつ返す。`--offset`、`--max`、`--outline` がある。途中の部分は `complete: false` を持つ (#706)
+- **挙動の変更**（Confluence）: 一覧と検索は 1 ページ 1 行で出す (#704)
+- Confluence の一覧と検索に `--tz`。日時を読むタイムゾーンを決める (#705)
+- Jira の `issue show` は `--comments-offset` でコメントをページ送りする (#703)
+
 ## 0.3.2-beta.3（2026-12-02）
 
 0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
