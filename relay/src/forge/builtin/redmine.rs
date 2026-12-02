@@ -286,6 +286,65 @@ impl<'a> Redmine_<'a> {
         Ok(self.send(Method::GET, path, None, what).await?.1)
     }
 
+    /// #676: the id of `wanted` in one of Redmine's lists (`GET path` → `{key: [{id, name}]}`):
+    /// by name as Redmine has it, the same case first, then any case if that is only one; else
+    /// by an id the list has. Nothing outside the list is taken, so an id of another project's
+    /// version or category is not.
+    async fn pick_id(
+        &self,
+        path: &str,
+        key: &str,
+        flag: &str,
+        what: &str,
+        wanted: &str,
+    ) -> Result<u64, WireError> {
+        let v = self.get(path, what).await?;
+        let list: Vec<(u64, String)> = v[key]
+            .as_array()
+            .map(|xs| {
+                xs.iter()
+                    .filter_map(|x| Some((int(&x["id"])?, x["name"].as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some((id, _)) = list.iter().find(|(_, n)| n == wanted) {
+            return Ok(*id);
+        }
+        let folded: Vec<&(u64, String)> = list
+            .iter()
+            .filter(|(_, n)| n.to_lowercase() == wanted.to_lowercase())
+            .collect();
+        match folded.as_slice() {
+            [(id, _)] => return Ok(*id),
+            [] => {}
+            _ => {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "--{flag} {wanted:?} names more than one of {what} in another case; give it as Redmine writes it"
+                    ),
+                ))
+            }
+        }
+        if let Some((id, _)) = list.iter().find(|(id, _)| id.to_string() == wanted) {
+            return Ok(*id);
+        }
+        Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "--{flag} {wanted:?}: not one of {what}; Redmine has: {}",
+                if list.is_empty() {
+                    "none".to_string()
+                } else {
+                    list.iter()
+                        .map(|(_, n)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                }
+            ),
+        ))
+    }
+
     /// A project by id, read once per call. `None`: Redmine does not show it to the account.
     async fn project(&mut self, id: u64) -> Result<Option<Project>, WireError> {
         if let Some(p) = self.projects.get(&id) {
@@ -474,19 +533,128 @@ fn page(call: &Call<'_>) -> Result<(i64, i64), WireError> {
 }
 
 /// `--status` of a listing: `open` (the default), `closed`, `all`, or a status id.
-fn status_filter(call: &Call<'_>) -> Result<String, WireError> {
-    match call.arg_str("status").unwrap_or("open") {
-        "open" => Ok("open".into()),
-        "closed" => Ok("closed".into()),
-        "all" => Ok("*".into()),
-        s if !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) => {
-            Ok(s.into())
-        }
-        s => Err(fail(
-            StatusCode::BAD_REQUEST,
-            format!("--status {s:?}: open, closed, all, or a status id"),
-        )),
+/// #676: `--status` a keyword wins over a status of the same name; a name (or an id) is looked
+/// up in Redmine's statuses.
+fn status_filter(call: &Call<'_>) -> Result<Pick, WireError> {
+    match call.arg_str("status").unwrap_or("open").trim() {
+        "open" => Ok(Pick::Value("open".into())),
+        "closed" => Ok(Pick::Value("closed".into())),
+        "all" => Ok(Pick::Value("*".into())),
+        s => name_arg("status", s).map(Pick::Name),
     }
+}
+
+/// A filter's value: one Redmine takes as it is, or a name (or id) to look up first.
+#[derive(Debug, Clone, PartialEq)]
+enum Pick {
+    Value(String),
+    Name(String),
+}
+
+/// A name a filter looks up (#676): not empty, at most 255 characters, no control character.
+/// It is compared with Redmine's list, never sent.
+fn name_arg(flag: &str, s: &str) -> Result<String, WireError> {
+    let t = s.trim();
+    if t.is_empty() || t.chars().count() > 255 || t.chars().any(char::is_control) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("--{flag} {s:?}: a name (or an id) as Redmine shows it"),
+        ));
+    }
+    Ok(t.to_string())
+}
+
+/// The ticket filters of a listing (#676), read without asking Redmine anything.
+#[derive(Debug, Default)]
+struct Filters {
+    tracker: Option<String>,
+    priority: Option<String>,
+    version: Option<String>,
+    category: Option<String>,
+    parent: Option<u64>,
+    due: Option<since::Due>,
+    created: Option<i64>,
+}
+
+fn filters(call: &Call<'_>) -> Result<Filters, WireError> {
+    let bad = |e: String| fail(StatusCode::BAD_REQUEST, e);
+    let name = |flag: &str| call.arg_str(flag).map(|s| name_arg(flag, s)).transpose();
+    let parent = match call.arg_str("parent") {
+        None => None,
+        Some(p) => {
+            let p = p.trim().trim_start_matches('#');
+            Some(
+                p.parse::<u64>()
+                    .ok()
+                    .filter(|n| *n > 0 && p.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| bad(format!("--parent {p:?}: an issue number")))?,
+            )
+        }
+    };
+    Ok(Filters {
+        tracker: name("type")?,
+        priority: name("priority")?,
+        version: name("version")?,
+        category: name("label")?,
+        parent,
+        due: call
+            .arg_str("due")
+            .map(since::due)
+            .transpose()
+            .map_err(bad)?,
+        created: call
+            .arg_str("created-since")
+            .map(|w| {
+                since::parse(w, since::now())
+                    .map_err(|e| e.replacen("--since", "--created-since", 1))
+            })
+            .transpose()
+            .map_err(bad)?,
+    })
+}
+
+/// One issue of a listing (#676): short, the same keys as Jira's where they mean the same, and
+/// a line to read. The whole issue is `issue show`'s.
+fn listed(issue: &Value) -> Value {
+    let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let who = |v: &Value| (s(&v["name"]), int(&v["id"]));
+    let (assignee, assignee_id) = who(&issue["assigned_to"]);
+    let (author, author_id) = who(&issue["author"]);
+    let (status, priority, due, updated) = (
+        s(&issue["status"]["name"]),
+        s(&issue["priority"]["name"]),
+        s(&issue["due_date"]),
+        s(&issue["updated_on"]),
+    );
+    let mut line = format!("#{} {status} | {priority}", issue["id"]);
+    line.push_str(&match assignee_id {
+        Some(i) => format!(" | {assignee} ({i})"),
+        None => " | unassigned".into(),
+    });
+    if !due.is_empty() {
+        line.push_str(&format!(" | due {due}"));
+    }
+    line.push_str(&format!(
+        " | updated {updated} | [{}] {}",
+        s(&issue["tracker"]["name"]),
+        s(&issue["subject"])
+    ));
+    // one line, whatever a subject or a name holds
+    let line = line.replace(|c: char| c.is_control(), " ");
+    json!({
+        "id": issue["id"],
+        "subject": issue["subject"],
+        "type": issue["tracker"]["name"],
+        "status": status,
+        "priority": priority,
+        "assignee": assignee,
+        "assignee_id": assignee_id,
+        "author": author,
+        "author_id": author_id,
+        "due": due,
+        "updated": updated,
+        "line": line,
+    })
 }
 
 /// `--query` of `issue search`, trimmed. Not empty, and without `|`: Redmine splits a filter's
@@ -740,7 +908,96 @@ impl Redmine {
         };
         let mine = r.call.args.get("mine").and_then(Value::as_bool) == Some(true);
         let recent = recent(r.call, mine)?;
+        let f = filters(r.call)?;
         let project = r.named_project().await?;
+        // #676: names to ids, in Redmine's own lists; versions and categories of the project
+        // listed (a subproject's own are not among them)
+        let status = match status {
+            Pick::Value(v) => v,
+            Pick::Name(n) => r
+                .pick_id(
+                    "/issue_statuses.json",
+                    "issue_statuses",
+                    "status",
+                    "the statuses",
+                    &n,
+                )
+                .await?
+                .to_string(),
+        };
+        let mut picked: Vec<(&str, String)> = Vec::new();
+        for (flag, wanted, path, key, field, what) in [
+            (
+                "type",
+                &f.tracker,
+                "/trackers.json".to_string(),
+                "trackers",
+                "tracker_id",
+                "the trackers",
+            ),
+            (
+                "priority",
+                &f.priority,
+                "/enumerations/issue_priorities.json".to_string(),
+                "issue_priorities",
+                "priority_id",
+                "the priorities",
+            ),
+            (
+                "version",
+                &f.version,
+                format!("/projects/{}/versions.json", project.id),
+                "versions",
+                "fixed_version_id",
+                "the project's versions",
+            ),
+            (
+                "label",
+                &f.category,
+                format!("/projects/{}/issue_categories.json", project.id),
+                "issue_categories",
+                "category_id",
+                "the project's issue categories",
+            ),
+        ] {
+            if let Some(w) = wanted {
+                let id = r.pick_id(&path, key, flag, what, w).await?;
+                picked.push((field, id.to_string()));
+            }
+        }
+        if let Some(p) = f.parent {
+            // the parent is held to the target like any issue read: a filter on one outside it
+            // would tell which of the target's issues are its children
+            let outside = || {
+                fail(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "--parent {p}: not an issue in the target {}",
+                        r.call.target().map(|t| t.name.clone()).unwrap_or_default()
+                    ),
+                )
+            };
+            let parent = match r.issue(p, "").await {
+                Ok(i) => i,
+                Err(e) if e.status == StatusCode::NOT_FOUND.as_u16() => return Err(outside()),
+                Err(e) => return Err(e),
+            };
+            let scope = r.scope_of_issue(&parent).await?;
+            if r.admit(&scope, "").is_err() {
+                return Err(outside());
+            }
+            picked.push(("parent_id", p.to_string()));
+        }
+        if let Some(d) = f.due {
+            // before that day: on or before the day before, as Redmine's <= takes a date
+            picked.push((
+                "due_date",
+                format!("<={}", since::ymd(d.until(since::now()) - 86_400)),
+            ));
+        }
+        if let Some(at) = f.created {
+            picked.push(("created_on", format!(">={}", since::rfc3339(at))));
+        }
         let query = {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("project_id", &project.id.to_string());
@@ -756,7 +1013,7 @@ impl Redmine {
                 // answers the plain listing, still within the project
                 q.append_pair("any_searchable", &format!("~{text}"));
             }
-            for (k, v) in &recent.filters {
+            for (k, v) in recent.filters.iter().chain(&picked) {
                 q.append_pair(k, v);
             }
             q.append_pair(
@@ -787,7 +1044,7 @@ impl Redmine {
         let mut items = Vec::new();
         for issue in issues {
             let scope = r.scope_of_issue(&issue).await?;
-            items.push(item(scope, scrub(issue)));
+            items.push(item(scope, listed(&issue)));
         }
         // no count, only where to go on: Redmine's total_count counts what the target leaves out
         Ok(Outcome {
@@ -1236,7 +1493,7 @@ impl Builtin for Redmine {
         format!(
             "## {name}\n\n\
              Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
-             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first (read)\n\
+             - `sgw-agent {name} issue list --target <t> [--project <id>] [<filters>] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first, one short item each (read)\n\
              - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes; a Redmine without the any_searchable filter answers the plain listing instead, so check what comes back (read)\n\
              - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\
              - `sgw-agent {name} wiki list --target <t> [--project <id>]` lists the wiki pages (read)\n\
@@ -1245,7 +1502,8 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue status --target <t> --id <n> --status <name>` changes the status (status)\n\
              - `sgw-agent {name} issue update --target <t> --id <n> --set <field>=<value>...` sets the fields the target names (update)\n\
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
-             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assigned_to.id` / `author.id` shows it; `--updated-by` is refused (Redmine's API has no filter for it). Each item has `updated_on`; Redmine's listing does not say who made the last change.\n\n\
+             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assignee_id` / `author_id` shows it; `--updated-by` is refused (Redmine's API has no filter for it).\n\n\
+             `<filters>`, any of: `--status open|closed|all|<name>` (default open), `--type <tracker>`, `--priority <name>`, `--version <target version>`, `--label <issue category>`, `--parent <issue number>` (its children), `--due overdue` (due before today, UTC) or `--due before:<date>` (before that day), `--created-since <when>`. Names are Redmine's, as it writes them (another case is taken when it names only one); a version or category is the listed project's own. Each item is short: `id`, `subject`, `type`, `status`, `priority`, `assignee` and `assignee_id`, `author` and `author_id`, `due`, `updated`, and `line`, all of it on one line; `issue show` has the rest. Redmine's listing does not say who made the last change.\n\n\
              `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target). An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
         )
     }
@@ -1265,14 +1523,10 @@ impl Builtin for Redmine {
             if search {
                 a.push(arg("query", "The text to find", ArgKind::String, true));
             }
+            a.push(project());
+            // #676: --status and the other ticket filters, spelt as Jira's
+            a.extend(since::filter_args());
             a.extend([
-                project(),
-                arg(
-                    "status",
-                    "open (default), closed, all, or a status id",
-                    ArgKind::String,
-                    false,
-                ),
                 arg(
                     "mine",
                     "Only the issues assigned to the Redmine account",
@@ -1291,9 +1545,9 @@ impl Builtin for Redmine {
             a.extend([
                 since::who_arg(
                     "assignee",
-                    "me, none, or a Redmine user id (an item's assigned_to.id)",
+                    "me, none, or a Redmine user id (an item's assignee_id)",
                 ),
-                since::who_arg("author", "me, or a Redmine user id (an item's author.id)"),
+                since::who_arg("author", "me, or a Redmine user id (an item's author_id)"),
                 since::who_arg("updated-by", "Not supported for Redmine; refused"),
             ]);
             a
@@ -1408,6 +1662,7 @@ impl Builtin for Redmine {
             // a listing's options are checked before Redmine is asked where it is
             page(call)?;
             status_filter(call)?;
+            filters(call)?;
             if call.command == "issue search" {
                 query_arg(call)?;
             }
