@@ -11,6 +11,27 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.3（2026-12-02）
+
+0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
+
+### Fix
+
+- **挙動の変更**（Confluence）: `body.allow: ["*"]` は安全と分かっているマクロだけを許す。ほかは名前で書く。ユーザーのメンションには `body.allow` の `mention` が要る。ラベルで絞ったターゲットでは `page create` を断る (#679)
+- Data Center の Confluence: 一覧と検索が項目を出す。祖先やラベルのない結果は、規則が要るときだけ ID で読み直し、それでも分からなければ外す (#674)
+- **挙動の変更**（Redmine）: 一覧は ID の新しい順。更新順は `--sort updated`。`transitions` のあるターゲットでは `tracker_id` を断る。すでにあるステータスへの変更はエラーにしない (#675)
+- **挙動の変更**（Jira）: 書き込みは、書き込みの除外に加えて読み取りの除外にも従う。課題タイプは ID で引き、Cloud のページトークンはクエリごと封をし、検索は `updated`、次いでキーの順 (#688)
+- `sgw-agent` が、ターゲットの一覧の項目を次ページのメッセージと一緒に出す。以前はメッセージだけだった (#672)
+
+### Enhancement
+
+- **挙動の変更**: `sgw-agent` は項目の `text` を、JSON のあとに文字として出す（`page show`、`issue show` も同じ）。`--json` では JSON に残る (#688)
+- **挙動の変更**: Jira と Redmine の一覧・検索の項目は短い固定の形で、`line` を持つ。`sgw-agent` は `line` を出す。`show` は課題の全体を出す。`--json` は全項目 (#689)
+- Confluence の `page children` と `page tree` で配下のページを一覧する。`sgw-agent` は木をインデントした木として出す (#686)
+- Jira・Confluence・Redmine の一覧と検索に `--since`、`--sort updated`、`--assignee`、`--author`、`--updated-by`。Redmine に `--updated-by` はない (#683)
+- Jira と Redmine に絞り込み `--status`、`--type`、`--priority`、`--version`、`--parent`、`--due`、`--label`、`--created-since` (#689)
+- `--tz` と `relay.sidecars.<name>.timezone` で、組み込みが日時を読むタイムゾーンを決める。既定は UTC (#687)
+
 ## 0.3.2-beta.2（2026-12-02）
 
 0.3 系列のプレリリース。プロジェクトに求めることはない。`docker-compose.relay.yml` の `sekimore-github` に `depends_on` を手で足したプロジェクトは、`sgw update` で `.sgw-new` が出ることがある。その場合は取り込む。
