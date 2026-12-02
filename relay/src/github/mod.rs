@@ -336,6 +336,8 @@ pub struct IssueBrief {
     pub state: String,
     pub author: String,
     pub labels: Vec<String>,
+    /// #644: the logins only, as `issue view` shows them; no other field of the user
+    pub assignees: Vec<String>,
     pub comments: u64,
     pub html_url: String,
 }
@@ -350,6 +352,9 @@ pub struct PrBrief {
     pub author: String,
     pub head: String,
     pub base: String,
+    /// #644: the logins only, as on `IssueBrief`. Requested reviewers are not here: they are a
+    /// different question from who has taken the change
+    pub assignees: Vec<String>,
     pub html_url: String,
 }
 
@@ -3029,6 +3034,7 @@ impl GitHub {
                 state: str_at(i, "state"),
                 author: pointer_str(i, "/user/login"),
                 labels: label_names(i),
+                assignees: logins(i.get("assignees")),
                 comments: u64_at(i, "comments"),
                 html_url: str_at(i, "html_url"),
             })
@@ -3066,6 +3072,7 @@ impl GitHub {
                 author: pointer_str(p, "/user/login"),
                 head: pointer_str(p, "/head/ref"),
                 base: pointer_str(p, "/base/ref"),
+                assignees: logins(p.get("assignees")),
                 html_url: str_at(p, "html_url"),
             })
             .collect())
