@@ -184,7 +184,7 @@ fn add(parent: Command, words: &[&str], c: &GrantedCommand) -> Command {
                 leaf = leaf.arg(
                     Arg::new(JSON_ARG)
                         .long(JSON_ARG)
-                        .help("Print the reply as JSON (a tree's items with their line each)")
+                        .help("Print the reply as one JSON document: the items as the gateway sent them, with its message (the next-page cursor, the zone dates were read in) as `message`")
                         .action(ArgAction::SetTrue),
                 );
             }
@@ -362,7 +362,8 @@ fn lines_of(items: &[Value]) -> Option<String> {
 /// the message alone, which left a listing with a next page empty. `None`: not such a reply —
 /// the gateway's `{target, items}` shape only, so what a sidecar of one's own returns as `data`
 /// (which may hold an `items` of its own) prints as it did. #670: items that each carry a `line`
-/// print as those lines, unless `json`.
+/// print as those lines, unless `json`. #693: with `json` the reply is one JSON document, the
+/// message in it (`json_reply`).
 ///
 /// #678: otherwise, unless `json`, an item's `text` (an issue or a page as text) is printed as
 /// text after the JSON, not as a JSON string with `\n` in it; control characters other than line
@@ -372,9 +373,13 @@ pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) ->
     let raw = resp.raw.as_ref()?;
     raw.get("target")?.as_str()?;
     let items = raw.get("items")?.as_array()?;
-    let mut text = match lines_of(items).filter(|_| !json) {
+    // #693: `--json` is one JSON document and nothing after it: the gateway's message (the
+    // cursor, the zone the dates were read in) goes in it as `message`
+    if json {
+        return Some(json_reply(raw, resp.message.as_deref()));
+    }
+    let mut text = match lines_of(items) {
         Some(lines) => lines,
-        None if json => serde_json::to_string_pretty(raw).unwrap_or_default(),
         None => {
             let mut raw = raw.clone();
             let mut texts: Vec<String> = Vec::new();
@@ -406,6 +411,17 @@ pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) ->
         text.push_str(m);
     }
     Some(text)
+}
+
+/// #693: the reply as the one JSON document `--json` prints: the gateway's `{target, items}` as
+/// it is, with the gateway's message (if any) added as `message`. A target command's reply
+/// always has that shape (`forge/command.rs`), and only target commands take `--json`.
+fn json_reply(raw: &Value, message: Option<&str>) -> String {
+    let mut doc = raw.clone();
+    if let (Some(o), Some(m)) = (doc.as_object_mut(), message) {
+        o.insert("message".into(), Value::from(m));
+    }
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
 /// The connected command sidecars' guides, for `sgw-agent guide` and the agent's skill file.
@@ -497,6 +513,29 @@ mod tests {
             ..resp.clone()
         };
         assert!(render_target_reply(&own, false).is_none());
+    }
+
+    /// #693: `--json` is one JSON document: the message is a field of it, `raw` is as it was.
+    #[test]
+    fn json_is_one_document_with_the_message_inside() {
+        let raw = serde_json::json!({"target": "ops", "items": [{"key": "OPS-1", "text": "a\nb"}]});
+        for message in [
+            None,
+            Some("more: --next 34"),
+            Some("dates read in Asia/Tokyo"),
+        ] {
+            let resp = crate::api::types::ApiResponse {
+                ok: true,
+                message: message.map(Into::into),
+                raw: Some(raw.clone()),
+                ..Default::default()
+            };
+            let text = render_target_reply(&resp, true).unwrap();
+            let mut doc: Value = serde_json::from_str(&text).expect(&text);
+            assert_eq!(doc.get("message").and_then(Value::as_str), message);
+            doc.as_object_mut().unwrap().remove("message");
+            assert_eq!(doc, raw);
+        }
     }
 
     /// #670: a tree prints as the tree, then its message; --json, or an item without a line, as

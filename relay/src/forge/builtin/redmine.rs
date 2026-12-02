@@ -1524,7 +1524,7 @@ impl Builtin for Redmine {
         format!(
             "## {name}\n\n\
              Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
-             - `sgw-agent {name} issue list --target <t> [--project <id>] [<filters>] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first, one short item each (read)\n\
+             - `sgw-agent {name} issue list --target <t> [--project <id>] [<filters>] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first, one short item each; with `--json` the next-page cursor and any note are in the `message` field (read)\n\
              - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes; a Redmine without the any_searchable filter answers the plain listing instead, so check what comes back (read)\n\
              - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\
              - `sgw-agent {name} wiki list --target <t> [--project <id>]` lists the wiki pages (read)\n\
