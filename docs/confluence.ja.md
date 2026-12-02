@@ -179,7 +179,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 |---|---|---|
 | ページ | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`、`GET /wiki/api/v2/pages/{id}/ancestors`、`GET /wiki/api/v2/pages/{id}/labels`、`GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
 | 一覧、検索 | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version,history` | `GET /rest/api/content/search?…`（同じ） |
-| 子、ツリー | 検索に `parent in (…)` を付けて 1 階層ずつ。スペースの最上位は `GET /wiki/rest/api/space/{key}/content/page?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
+| 子、ツリー | 検索に `parent in (…)` を付けて 1 階層ずつ。スペースの最上位は `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
 | コメント | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content`（`type: comment`） |
 | 作成 | `GET /wiki/api/v2/spaces?keys=…`、`POST /wiki/api/v2/pages` | `POST /rest/api/content`（`type: page`） |
 | 更新 | `PUT /wiki/api/v2/pages/{id}`（親とスペースは送らない） | `PUT /rest/api/content/{id}`（同じ） |
