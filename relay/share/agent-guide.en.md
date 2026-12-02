@@ -122,6 +122,14 @@ sekimore project list --board 2                               [project:read]  th
                                                               #   it prints the cursor for --after, or --all reads every page
                                                               #   --all reads 100 a page (GitHub's most) and takes no --first;
                                                               #   --all --after <cursor> reads every page from that cursor on
+                                                              #   assignees and milestone after the title when it has them
+                                                              #   --status S --field "Name=v" --iteration current|next|previous
+                                                              #   --assignee A|none --milestone T|none --labels a,b
+                                                              #   --repository Org/Repo --state open|closed|all --type issue|pr|draft
+                                                              #   --since YYYY-MM-DD --sort updated: any of these reads the whole board
+                                                              #   --json: every field by name, with state, labels, assignees, milestone
+sekimore project summary --board 2 [--milestone T]            [project:read]  counts by Status (--by <field>) and by assignee
+                                                              #   takes the same filters, e.g. --iteration current
 sekimore project fields --board 2                             [project:read]  the field and option ids that update-item takes
 sekimore project add-item / update-item --board 2             [project:add_item] / [project:update_item]
                                                               #   an item add-item just added can be missing from project list

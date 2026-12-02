@@ -6,13 +6,15 @@
 use anyhow::{anyhow, Context};
 use serde_json::Value;
 
+use super::board;
 use super::client::AgentClient;
 use super::cmd::{
-    AgentCmd, CiCmd, IssueCmd, ListFilters, MilestoneCmd, MilestoneSet, PrCmd, ProjectCmd,
-    ReleaseCmd, RepoCmd, SecurityCmd,
+    AgentCmd, BoardFlags, CiCmd, IssueCmd, ListFilters, MilestoneCmd, MilestoneSet, PrCmd,
+    ProjectCmd, ReleaseCmd, RepoCmd, SecurityCmd,
 };
 use super::print::{
-    print_ci_log, print_pr_diff, print_pr_status, print_project_items, print_response,
+    more_items, print_ci_log, print_pr_diff, print_pr_status, print_project_items, print_response,
+    project_lines,
 };
 use super::NAME;
 use crate::api::types::ApiRequest;
@@ -25,6 +27,85 @@ fn apply_filters(req: &mut ApiRequest, f: ListFilters) {
     req.author = f.author.unwrap_or_default();
     req.since = f.since.unwrap_or_default();
     req.sort = f.sort.unwrap_or_default();
+}
+
+/// #652: the board flags as a filter, refusing what cannot be one before anything is read.
+fn board_filter(b: BoardFlags) -> anyhow::Result<board::BoardFilter> {
+    let since = match b.since {
+        None => None,
+        Some(s) => Some(
+            crate::github::since_timestamp(&s)
+                .ok_or_else(|| anyhow!(crate::forge::github::SINCE_FORM))?,
+        ),
+    };
+    let f = board::BoardFilter {
+        status: b.status,
+        fields: b
+            .field
+            .iter()
+            .map(|s| board::parse_field(s))
+            .collect::<Result<_, _>>()
+            .map_err(|e| anyhow!(e))?,
+        iteration: b
+            .iteration
+            .as_deref()
+            .map(board::Which::parse)
+            .transpose()
+            .map_err(|e| anyhow!(e))?,
+        assignee: b.assignee,
+        milestone: b.milestone,
+        labels: b.labels.map(|l| split_csv(&l)).unwrap_or_default(),
+        repository: b.repository,
+        state: b.state,
+        kind: b.kind,
+        since,
+    };
+    f.check().map_err(|e| anyhow!(e))?;
+    Ok(f)
+}
+
+/// #652: `project list` narrowed, ordered or as JSON. A line is what 0.3.1 printed for the item,
+/// with its tail appended; `--json` is the items by name.
+fn print_board(
+    resp: &crate::api::types::ApiResponse,
+    f: &board::BoardFilter,
+    sorted: bool,
+    json: bool,
+    one_page: bool,
+) -> anyhow::Result<()> {
+    let raw = resp.raw.clone().unwrap_or_default();
+    let nodes: Vec<Value> = raw
+        .pointer("/data/node/items/nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut items = board::filter(board::items(&raw), f, &board::today());
+    if sorted {
+        board::sort_updated(&mut items);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&items)?);
+    } else {
+        let show_updated = sorted || f.since.is_some();
+        let rows: Vec<(&Value, String)> = items
+            .iter()
+            .filter_map(|i| {
+                let node = nodes
+                    .iter()
+                    .find(|n| n.get("id").and_then(Value::as_str) == Some(i.id.as_str()))?;
+                Some((node, board::line_tail(i, show_updated)))
+            })
+            .collect();
+        for line in project_lines(&rows) {
+            println!("{line}");
+        }
+    }
+    if one_page {
+        if let Some(more) = more_items(resp) {
+            eprintln!("{more}");
+        }
+    }
+    Ok(())
 }
 
 fn apply_milestone(req: &mut ApiRequest, m: MilestoneSet) {
@@ -588,13 +669,53 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     first,
                     after,
                     all,
+                    filters,
+                    sort,
+                    json,
                 } => {
                     req.board = board;
                     req.project_id = project_id.unwrap_or_default();
                     req.first = first;
                     req.after = after.unwrap_or_default();
                     req.all = all;
-                    leaf
+                    let f = board_filter(*filters)?;
+                    let sorted = sort.is_some();
+                    if f.is_empty() && !sorted && !json {
+                        // What 0.3.1 did, with the tail #652 appends to a line
+                        leaf
+                    } else {
+                        // Narrowing or ordering a page would say something false about the
+                        // board, so either reads all of it
+                        let whole = !f.is_empty() || sorted;
+                        req.all |= whole;
+                        let resp = client.call(leaf, &req).await?;
+                        if !resp.ok {
+                            eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
+                            return Ok(1);
+                        }
+                        print_board(&resp, &f, sorted, json, !whole)?;
+                        return Ok(0);
+                    }
+                }
+                ProjectCmd::Summary {
+                    board,
+                    project_id,
+                    by,
+                    filters,
+                } => {
+                    req.board = board;
+                    req.project_id = project_id.unwrap_or_default();
+                    req.all = true;
+                    let f = board_filter(*filters)?;
+                    let resp = client.call(leaf, &req).await?;
+                    if !resp.ok {
+                        eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
+                        return Ok(1);
+                    }
+                    let raw = resp.raw.unwrap_or_default();
+                    let items = board::filter(board::items(&raw), &f, &board::today());
+                    println!("{}", board::summary(&items, &by));
+                    return Ok(0);
                 }
                 ProjectCmd::Fields {
                     board,

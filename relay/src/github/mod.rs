@@ -2291,6 +2291,9 @@ impl GitHub {
     /// (`items.pageInfo`). #344: `after` continues from a previous page's `endCursor`.
     /// #427: each issue and pull request comes with its repository, since a board spans several
     /// and `#12` alone does not say which one.
+    /// #652: and its state, assignees, milestone, labels and update time, and each iteration
+    /// value, for the board filters. A draft's title comes as `draftTitle`: under `title` it
+    /// would change the line 0.3.1 printed for a draft, which has none.
     pub async fn list_project_items(
         &self,
         auth: &Grant,
@@ -2306,10 +2309,13 @@ impl GitHub {
 query($project:ID!,$first:Int!,$after:String,$fields:Int!){
   node(id:$project){ ... on ProjectV2 { title
     items(first:$first,after:$after){ totalCount pageInfo{ hasNextPage endCursor } nodes{
-      id type
+      id type updatedAt
       content{
-        ... on Issue       { number title repository{ nameWithOwner } }
-        ... on PullRequest { number title repository{ nameWithOwner } }
+        ... on Issue       { number title repository{ nameWithOwner } state updatedAt
+                             assignees(first:10){ nodes{ login } } milestone{ title } labels(first:20){ nodes{ name } } }
+        ... on PullRequest { number title repository{ nameWithOwner } state updatedAt
+                             assignees(first:10){ nodes{ login } } milestone{ title } labels(first:20){ nodes{ name } } }
+        ... on DraftIssue  { draftTitle: title updatedAt assignees(first:10){ nodes{ login } } }
       }
       fieldValues(first:$fields){ nodes{
         __typename
@@ -2317,6 +2323,7 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         ... on ProjectV2ItemFieldTextValue         { text   field{ ... on ProjectV2FieldCommon { name } } }
         ... on ProjectV2ItemFieldNumberValue       { number field{ ... on ProjectV2FieldCommon { name } } }
         ... on ProjectV2ItemFieldDateValue         { date   field{ ... on ProjectV2FieldCommon { name } } }
+        ... on ProjectV2ItemFieldIterationValue    { title startDate duration field{ ... on ProjectV2FieldCommon { name } } }
       } }
     } }
   } }

@@ -8,6 +8,7 @@
 //! maps a parsed subcommand onto an endpoint, and `print` renders an answer. `client` is the one
 //! piece that touches the network.
 
+pub mod board;
 pub mod client;
 pub mod cmd;
 pub mod dispatch;
