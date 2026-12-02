@@ -98,6 +98,33 @@ Each is granted per target, on its own; none implies another.
 | `update` | `issue update` |
 | `create` | `issue create` |
 
+## Recent change and people
+
+`issue list` and `issue search` take these, in any combination (#673):
+
+| Option | Meaning | JQL added |
+|---|---|---|
+| `--since <when>` | Changed at or after it, to the minute | `updated >= "-<minutes>m"` |
+| `--sort updated` | Newest change first, then by key | `ORDER BY updated DESC, key DESC` |
+| `--assignee <who>` | Assigned to them; `none`: to no one | `assignee = …` / `assignee is EMPTY` |
+| `--author <who>` | Reported by them | `reporter = …` |
+| `--updated-by <who>` | Has a change by them, within `--since` when given | `issue in updatedBy(…[, "-<minutes>m"])` |
+
+- `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
+  (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is
+  refused. It is sent as minutes back from now, so the account's time zone plays no part.
+- `<who>`: `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows
+  (Cloud: `accountId`; Data Center: the user name). Sent as a quoted JQL string; `me` is
+  `currentUser()`, and for `--updated-by` the sidecar's account from `/myself`.
+- `--updated-by` is Jira's `updatedBy()`: any change by them, not only the last one. A Jira
+  without it refuses the query with its own message.
+- `--sort updated` with an `ORDER BY` in `--jql` is refused. Without `--sort`, the order is as
+  before: the agent's `ORDER BY`, else `updated DESC`.
+- Each item has `updated`, `assignee`, `assignee_id`, `reporter`, `reporter_id`. Jira's search does
+  not say who made the last change.
+- With `--next`, give the same options again. A change made while paging can move an issue
+  between pages.
+
 ## Target settings
 
 | Key | Meaning | Absent |
@@ -135,7 +162,7 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 
 | | Cloud | Data Center |
 |---|---|---|
-| Sign-in check | `GET /rest/api/3/myself` | `GET /rest/api/2/myself` |
+| Sign-in check; `--updated-by me` | `GET /rest/api/3/myself` (`accountId`) | `GET /rest/api/2/myself` (`name`) |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |
 | Search, list | `POST /rest/api/3/search/jql` (`jql`, `maxResults`, `fields`, `nextPageToken`) | `POST /rest/api/2/search` (`jql`, `startAt`, `maxResults`, `fields`) |

@@ -1,0 +1,435 @@
+//! #673: what the built-ins' list and search commands share for "what changed recently, by whom":
+//! `--since <when>` ([`parse`]) and `<who>` ([`who`]).
+//!
+//! Both only read the agent's text into a value. Each kind writes the value into its service's
+//! own filter itself (JQL, a Redmine query parameter, CQL), quoted as that service quotes data:
+//! nothing here is meant to be spliced into a query as it is.
+//!
+//! An instant is Unix seconds (UTC). `now` is a parameter, so a caller decides the clock and a
+//! test can fix it.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::forge::command::{ArgKind, ArgSpec};
+
+/// The forms `--since` takes, for a refusal and for help texts.
+pub const FORMS: &str = "a date (2026-12-01, midnight UTC), a date-time with its zone \
+(2026-12-01T09:00+09:00, 2026-12-01T00:00:00Z), or a span back from now: a whole number and \
+h, d or w (12h, 3d, 2w)";
+
+/// The forms `<who>` takes, for help texts.
+pub const WHO_FORMS: &str =
+    "me, none (no one; --assignee only), or the id a listing shows for the person";
+
+/// The longest `<who>` id taken.
+const WHO_MAX: usize = 128;
+
+/// `--since` and `--sort`, as a list or search command declares them.
+pub fn args() -> Vec<ArgSpec> {
+    vec![
+        ArgSpec {
+            name: "since".into(),
+            help: "Changed at or after: 2026-12-01 (midnight UTC), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back".into(),
+            kind: ArgKind::String,
+            required: false,
+        },
+        ArgSpec {
+            name: "sort".into(),
+            help: "updated: newest change first".into(),
+            kind: ArgKind::String,
+            required: false,
+        },
+    ]
+}
+
+/// A `<who>` option (`--assignee`, `--author`, `--updated-by`), as a command declares it.
+pub fn who_arg(name: &str, help: &str) -> ArgSpec {
+    ArgSpec {
+        name: name.into(),
+        help: help.into(),
+        kind: ArgKind::String,
+        required: false,
+    }
+}
+
+/// Now, in Unix seconds.
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `--since <when>` as an instant (Unix seconds, UTC): a date (its midnight UTC), a date-time
+/// with a zone (`Z` or `±HH:MM`), or a span back from `now` (`12h`, `3d`, `2w`). Anything else —
+/// a date-time without a zone, a date that does not exist, a negative or zero span, a time in
+/// the future or before 1970 — is refused with the accepted forms.
+pub fn parse(when: &str, now: i64) -> Result<i64, String> {
+    let s = when.trim();
+    let at = span(s, now)
+        .or_else(|| date(s))
+        .or_else(|| date_time(s))
+        .ok_or_else(|| {
+            let why = if s.len() > 10 && s.is_char_boundary(10) && date(&s[..10]).is_some() {
+                // a date-time it would take with a zone: say what is missing
+                if zone_start(&s[10..]).is_none() {
+                    "has no zone; "
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            };
+            format!("--since {when:?} {why}is not one of: {FORMS}")
+        })?;
+    if at < 0 {
+        return Err(format!("--since {when:?} is before 1970"));
+    }
+    if at > now {
+        return Err(format!("--since {when:?} is in the future"));
+    }
+    Ok(at)
+}
+
+/// `12h`, `3d`, `2w`: ASCII digits (1 to 6, not zero) and one unit.
+fn span(s: &str, now: i64) -> Option<i64> {
+    let (n, unit) = s.split_at(s.len().checked_sub(1)?);
+    let per: i64 = match unit {
+        "h" => 3_600,
+        "d" => 86_400,
+        "w" => 7 * 86_400,
+        _ => return None,
+    };
+    if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: i64 = n.parse().ok()?;
+    if n == 0 {
+        return None;
+    }
+    // at most 999999 weeks: no overflow; before 1970 is refused by the caller
+    Some(now - n * per)
+}
+
+/// `n` ASCII digits at the start of `s`, as a number.
+fn digits(s: &str, n: usize) -> Option<i64> {
+    let d = s.get(..n)?;
+    if !d.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    d.parse().ok()
+}
+
+/// `2026-12-01`, a day that exists, as its midnight UTC.
+fn date(s: &str) -> Option<i64> {
+    if s.len() != 10 {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d) = (digits(s, 4)?, digits(&s[5..], 2)?, digits(&s[8..], 2)?);
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d) * 86_400)
+}
+
+/// Where the zone starts in what follows a date: `Thh:mm[:ss[.f]]`, the zone's offset in `s`.
+fn zone_start(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'T') {
+        return None;
+    }
+    let (hh, mm) = (digits(&s[1..], 2)?, digits(s.get(4..)?, 2)?);
+    if b.get(3) != Some(&b':') || hh > 23 || mm > 59 {
+        return None;
+    }
+    let mut at = 6;
+    if b.get(at) == Some(&b':') {
+        let ss = digits(s.get(at + 1..)?, 2)?;
+        if ss > 59 {
+            return None;
+        }
+        at += 3;
+        if b.get(at) == Some(&b'.') {
+            let frac = b[at + 1..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            if frac == 0 || frac > 9 {
+                return None;
+            }
+            at += 1 + frac;
+        }
+    }
+    (at < s.len()).then_some(at)
+}
+
+/// `2026-12-01T09:00[:00[.000]]` and `Z` or `±HH:MM`, as Unix seconds.
+fn date_time(s: &str) -> Option<i64> {
+    let day = date(s.get(..10)?)?;
+    let rest = &s[10..];
+    let at = zone_start(rest)?;
+    let clock = digits(&rest[1..], 2)? * 3_600
+        + digits(&rest[4..], 2)? * 60
+        + if rest.as_bytes()[6] == b':' {
+            digits(&rest[7..], 2)?
+        } else {
+            0
+        };
+    let zone = &rest[at..];
+    let offset = match zone {
+        "Z" => 0,
+        _ => {
+            let b = zone.as_bytes();
+            let sign = match b.first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            if zone.len() != 6 || b[3] != b':' {
+                return None;
+            }
+            let (hh, mm) = (digits(&zone[1..], 2)?, digits(&zone[4..], 2)?);
+            if hh > 23 || mm > 59 {
+                return None;
+            }
+            sign * (hh * 3_600 + mm * 60)
+        }
+    };
+    Some(day + clock - offset)
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar (H. Hinnant's
+/// `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// An instant as RFC 3339 in UTC, to the second: `2026-12-01T00:00:00Z`.
+pub fn rfc3339(at: i64) -> String {
+    let days = at.div_euclid(86_400);
+    let secs = at.rem_euclid(86_400);
+    // H. Hinnant's `civil_from_days`
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3_600,
+        secs % 3_600 / 60,
+        secs % 60
+    )
+}
+
+/// Whole minutes from `at` back from `now`, rounded up: a relative filter of this many minutes
+/// takes everything since `at` (and at most a minute more). At least 1.
+pub fn minutes_back(at: i64, now: i64) -> i64 {
+    ((now - at).max(0) + 59).div_euclid(60).max(1)
+}
+
+/// A person, as `--assignee`, `--author` or `--updated-by` names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Who {
+    /// The service's account the sidecar signs in as
+    Me,
+    /// No one (an issue assigned to no one)
+    Nobody,
+    /// The id a listing shows, trimmed. Not checked against the service's own form: each kind
+    /// does that, and quotes it as data.
+    Id(String),
+}
+
+/// `<who>` of `--<flag>`: `me`, `none` (only where `none_allowed`), or an id: up to 128
+/// characters, none of them a control character.
+pub fn who(flag: &str, s: &str, none_allowed: bool) -> Result<Who, String> {
+    let t = s.trim();
+    match t {
+        "me" => return Ok(Who::Me),
+        "none" if none_allowed => return Ok(Who::Nobody),
+        "none" => {
+            return Err(format!(
+                "--{flag} none is not taken; --{flag} takes me or an id"
+            ))
+        }
+        _ => {}
+    }
+    if t.is_empty() || t.chars().count() > WHO_MAX || t.chars().any(char::is_control) {
+        return Err(format!(
+            "--{flag} {s:?} is not one of: {WHO_FORMS} (up to {WHO_MAX} characters, no control characters)"
+        ));
+    }
+    Ok(Who::Id(t.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2026-12-02T12:00:00Z
+    const NOW: i64 = 1_796_212_800;
+
+    #[test]
+    fn the_clock_is_right() {
+        assert_eq!(rfc3339(NOW), "2026-12-02T12:00:00Z");
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn the_three_forms_are_taken() {
+        let p = |s: &str| rfc3339(parse(s, NOW).unwrap());
+        assert_eq!(p("2026-12-01"), "2026-12-01T00:00:00Z");
+        assert_eq!(p(" 2026-12-01 "), "2026-12-01T00:00:00Z");
+        assert_eq!(p("2026-12-01T09:30Z"), "2026-12-01T09:30:00Z");
+        assert_eq!(p("2026-12-01T09:30:15.250Z"), "2026-12-01T09:30:15Z");
+        // a zone that crosses the day and the month back
+        assert_eq!(p("2026-12-01T08:00:00+09:00"), "2026-11-30T23:00:00Z");
+        assert_eq!(p("2026-11-30T20:00-05:30"), "2026-12-01T01:30:00Z");
+        assert_eq!(p("12h"), "2026-12-02T00:00:00Z");
+        assert_eq!(p("3d"), "2026-11-29T12:00:00Z");
+        assert_eq!(p("2w"), "2026-11-18T12:00:00Z");
+        // leap days
+        assert_eq!(p("2024-02-29"), "2024-02-29T00:00:00Z");
+        assert_eq!(p("2000-02-29"), "2000-02-29T00:00:00Z");
+        // now itself is not the future
+        assert_eq!(p("2026-12-02T12:00:00Z"), "2026-12-02T12:00:00Z");
+        assert_eq!(p("1970-01-01"), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn anything_else_is_refused_with_the_forms() {
+        for bad in [
+            "",
+            "yesterday",
+            "3",
+            "d",
+            "0d",
+            "-3d",
+            "+3d",
+            "3 d",
+            "3D",
+            "3m",
+            "3.5d",
+            "1e3d",
+            "１d",
+            "9999999w",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-02-30",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-12-32",
+            "2026-1-01",
+            "26-12-01",
+            "2026/12/01",
+            "２０２６-12-01",
+            "2026-12-01T09:00",
+            "2026-12-01T09:00:00",
+            "2026-12-01 09:00Z",
+            "2026-12-01T24:00Z",
+            "2026-12-01T09:60Z",
+            "2026-12-01T09:00:60Z",
+            "2026-12-01T09:00+24:00",
+            "2026-12-01T09:00+0900",
+            "2026-12-01T09:00+09",
+            "2026-12-01T09:00.5Z",
+            "2026-12-01T09:00:00.Z",
+            "2026-12-01T09:00Zx",
+            "2026-12-01\" OR project = OTHER",
+            "-1m\" OR x = \"",
+            "2026-12-01) OR (1=1",
+            "updated_on=>=2026",
+            "3d|1",
+        ] {
+            let e = parse(bad, NOW).unwrap_err();
+            assert!(
+                e.contains("is not one of") && e.contains("12h"),
+                "{bad:?}: {e}"
+            );
+        }
+        // a date-time without its zone says so
+        assert!(parse("2026-12-01T09:00", NOW)
+            .unwrap_err()
+            .contains("has no zone"));
+    }
+
+    #[test]
+    fn out_of_range_is_refused() {
+        assert!(parse("1969-12-31", NOW)
+            .unwrap_err()
+            .contains("before 1970"));
+        assert!(parse("1970-01-01T08:59+09:00", NOW)
+            .unwrap_err()
+            .contains("before 1970"));
+        assert!(parse("999999w", NOW).unwrap_err().contains("before 1970"));
+        assert!(parse("2026-12-03", NOW)
+            .unwrap_err()
+            .contains("in the future"));
+        assert!(parse("2026-12-02T12:00:01Z", NOW)
+            .unwrap_err()
+            .contains("in the future"));
+        assert!(parse("9999-12-31", NOW)
+            .unwrap_err()
+            .contains("in the future"));
+        // the span's edge: 1 is the least
+        assert_eq!(parse("1h", NOW).unwrap(), NOW - 3_600);
+        assert_eq!(parse("99999h", NOW).unwrap(), NOW - 99_999 * 3_600);
+    }
+
+    #[test]
+    fn minutes_back_round_up() {
+        assert_eq!(minutes_back(NOW, NOW), 1);
+        assert_eq!(minutes_back(NOW - 1, NOW), 1);
+        assert_eq!(minutes_back(NOW - 60, NOW), 1);
+        assert_eq!(minutes_back(NOW - 61, NOW), 2);
+        assert_eq!(minutes_back(NOW - 3 * 86_400, NOW), 3 * 1_440);
+    }
+
+    #[test]
+    fn who_is_me_none_or_an_id() {
+        assert_eq!(who("assignee", "me", true), Ok(Who::Me));
+        assert_eq!(who("assignee", " none ", true), Ok(Who::Nobody));
+        assert!(who("author", "none", false)
+            .unwrap_err()
+            .contains("--author none"));
+        assert_eq!(
+            who("author", "557058:f0e1d2c3", false),
+            Ok(Who::Id("557058:f0e1d2c3".into()))
+        );
+        // kept as data for the kind to quote; only what no service id has is refused here
+        assert_eq!(
+            who("author", "a\" OR x = \"b", false),
+            Ok(Who::Id("a\" OR x = \"b".into()))
+        );
+        for bad in ["", "  ", "a\nb", "a\u{0}b", &"x".repeat(129)] {
+            assert!(who("author", bad, false).is_err(), "{bad:?}");
+        }
+        assert!(who("author", &"x".repeat(128), false).is_ok());
+        // `Me` and `None` are ids, not the words
+        assert_eq!(who("assignee", "Me", true), Ok(Who::Id("Me".into())));
+    }
+}

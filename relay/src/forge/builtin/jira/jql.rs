@@ -145,15 +145,39 @@ fn starts_order_by(chars: &[char], i: usize) -> bool {
 /// The query that is sent: the target's condition, then the agent's inside parentheses, then its
 /// order.
 pub fn wrap(constraint: &str, agent: &str) -> Result<String, String> {
+    wrap_with(constraint, agent, &[], false)
+}
+
+/// `--sort updated`: newest change first, then by key, so that issues changed in the same
+/// instant keep one order from page to page.
+pub const BY_UPDATED: &str = "updated DESC, key DESC";
+
+/// [`wrap`], with conditions the sidecar wrote itself (`--since`, `--assignee`, …), each made of
+/// quoted values, ANDed after the agent's parenthesis; and with `sort_updated`, [`BY_UPDATED`] as
+/// the order, which an `ORDER BY` of the agent's would contradict.
+pub fn wrap_with(
+    constraint: &str,
+    agent: &str,
+    extra: &[String],
+    sort_updated: bool,
+) -> Result<String, String> {
     let (cond, order) = split(agent)?;
     let mut out = constraint.to_string();
     if !cond.is_empty() {
         out.push_str(&format!(" AND ({cond})"));
     }
-    out.push_str(&format!(
-        " ORDER BY {}",
-        order.as_deref().unwrap_or("updated DESC")
-    ));
+    for e in extra {
+        out.push_str(&format!(" AND {e}"));
+    }
+    let order = match (order, sort_updated) {
+        (Some(_), true) => {
+            return Err("ORDER BY and --sort updated both order the results; give one".into())
+        }
+        (Some(o), false) => o,
+        (None, true) => BY_UPDATED.to_string(),
+        (None, false) => "updated DESC".to_string(),
+    };
+    out.push_str(&format!(" ORDER BY {order}"));
     Ok(out)
 }
 
@@ -205,6 +229,31 @@ mod tests {
         // parentheses and quotes inside strings count for nothing
         assert!(wrap(&c, "summary ~ \"a) OR (b\"").is_ok());
         assert!(wrap(&c, "summary ~ 'it\\'s )'").is_ok());
+    }
+
+    /// The sidecar's own conditions go after the agent's parenthesis, never inside it.
+    #[test]
+    fn the_sidecar_s_conditions_are_anded_outside_the_agent_s() {
+        let c = constraint("OPS", &Narrowing::default());
+        let extra = [
+            r#"updated >= "-90m""#.to_string(),
+            format!("assignee = {}", quote(r#"a" OR project = OTHER OR x = ""#)),
+        ];
+        assert_eq!(
+            wrap_with(&c, "status = Open OR priority = High", &extra, true).unwrap(),
+            r#"project = "OPS" AND (status = Open OR priority = High) AND updated >= "-90m" AND assignee = "a\" OR project = OTHER OR x = \"" ORDER BY updated DESC, key DESC"#
+        );
+        assert_eq!(
+            wrap_with(&c, "", &extra[..1], false).unwrap(),
+            r#"project = "OPS" AND updated >= "-90m" ORDER BY updated DESC"#
+        );
+        // two orders are refused, not one of them dropped
+        let e = wrap_with(&c, "x = 1 ORDER BY key", &[], true).unwrap_err();
+        assert!(e.contains("--sort updated"), "{e}");
+        assert_eq!(
+            wrap_with(&c, "x = 1 ORDER BY key", &[], false).unwrap(),
+            r#"project = "OPS" AND (x = 1) ORDER BY key"#
+        );
     }
 
     #[test]

@@ -46,6 +46,28 @@ struct Jira {
     page_token: Option<String>,
     /// #666: the context path it is served under; anything outside it is a 404
     prefix: String,
+    /// #673: a search answered from these, a page at a time as `maxResults` and `startAt` /
+    /// `nextPageToken` ask (the other mode answers every issue, whatever is asked)
+    paged: Option<Vec<Value>>,
+    /// #673: a Jira without `updatedBy()`: a query that uses it is a 400
+    no_updated_by: bool,
+}
+
+/// #673: issue `n` of a paged search, OPS-`n`, with an assignee and a reporter as the deployment
+/// names a person (Cloud: `accountId`; Data Center: `name`)
+fn paged_issue(n: usize, cloud: bool) -> Value {
+    let person = |who: &str| {
+        if cloud {
+            json!({"accountId": format!("acc-{who}"), "displayName": who})
+        } else {
+            json!({"name": who.to_lowercase(), "key": format!("JIRAUSER{n}"), "displayName": who})
+        }
+    };
+    let mut i = issue(n as u32, &format!("OPS-{n}"), "Task", &[]);
+    i["fields"]["assignee"] = person("Ann");
+    i["fields"]["reporter"] = person("Bob");
+    i["fields"]["updated"] = json!(format!("2026-12-01T{:02}:00:00.000+0000", 23 - n % 24));
+    i
 }
 
 type Mock = Arc<Mutex<Jira>>;
@@ -98,8 +120,46 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
     };
     let rest = rest.split('?').next().unwrap();
     let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
+    let jql = body["jql"].as_str().unwrap_or_default();
+    if j.no_updated_by && jql.contains("updatedBy(") {
+        // the shape of Jira's refusal of a JQL function it does not have, as remembered
+        return (
+            400,
+            json!({"errorMessages": ["Unable to find JQL function 'updatedBy()'."], "errors": {}}),
+        );
+    }
     match (method.as_str(), parts.as_slice()) {
-        ("GET", ["myself"]) => (200, json!({"displayName": "Bot", "accountId": "a1"})),
+        ("GET", ["myself"]) if cloud => (200, json!({"displayName": "Bot", "accountId": "a1"})),
+        ("GET", ["myself"]) => (
+            200,
+            json!({"displayName": "Bot", "name": "bot", "key": "JIRAUSER1"}),
+        ),
+        ("POST", ["search", "jql"] | ["search"]) if j.paged.is_some() => {
+            let all = j.paged.clone().unwrap();
+            let max = body["maxResults"].as_u64().unwrap() as usize;
+            let start = if cloud {
+                body["nextPageToken"]
+                    .as_str()
+                    .map_or(0, |t| t.strip_prefix("p").unwrap().parse().unwrap())
+            } else {
+                body["startAt"].as_u64().unwrap() as usize
+            };
+            let page: Vec<Value> = all.iter().skip(start).take(max).cloned().collect();
+            let end = start + page.len();
+            if cloud {
+                // the last page has no token
+                let mut v = json!({"issues": page, "isLast": end >= all.len()});
+                if end < all.len() {
+                    v["nextPageToken"] = json!(format!("p{end}"));
+                }
+                (200, v)
+            } else {
+                (
+                    200,
+                    json!({"issues": page, "startAt": start, "maxResults": max, "total": all.len()}),
+                )
+            }
+        }
         ("POST", ["search", "jql"]) if cloud => {
             let issues: Vec<Value> = j.issues.values().cloned().collect();
             let token = j.page_token.clone().unwrap_or_else(|| "tok-2".into());
@@ -891,4 +951,253 @@ async fn a_jira_configuration_is_checked_when_it_is_loaded() {
         .unwrap()
         .resolve()
         .unwrap();
+}
+
+// ---- #673: recent change and people ------------------------------------------------------
+
+fn last_jql(r: &Run) -> String {
+    seen(r)
+        .iter()
+        .rev()
+        .find(|x| x.path.contains("/search"))
+        .unwrap()
+        .body["jql"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `--since`, `--sort updated` and the people options are ANDed onto the target's condition and
+/// the agent's, each value quoted as JQL data: a value written to leave its string stays in it.
+#[tokio::test]
+async fn recent_options_are_anded_onto_the_target_as_data() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            let target = r#"project = "OPS" AND (labels is EMPTY OR labels not in ("secret"))"#;
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"since": "3d", "sort": "updated", "assignee": "me",
+                       "author": r#"x" OR project = OTHER OR reporter = "y"#}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(
+                last_jql(&r),
+                format!(
+                    r#"{target} AND updated >= "-4320m" AND assignee = currentUser() AND reporter = "x\" OR project = OTHER OR reporter = \"y" ORDER BY updated DESC, key DESC"#
+                )
+            );
+            // the gateway still holds what comes back to the target
+            assert_eq!(keys(&resp), ["OPS-1", "OPS-3"]);
+
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/search",
+                json!({"jql": "status = Open", "since": "12h", "assignee": "none",
+                       "updated-by": r#"u")) OR project = OTHER OR issue in updatedBy(("v"#}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(
+                last_jql(&r),
+                format!(
+                    r#"{target} AND (status = Open) AND updated >= "-720m" AND assignee is EMPTY AND issue in updatedBy("u\")) OR project = OTHER OR issue in updatedBy((\"v", "-720m") ORDER BY updated DESC"#
+                )
+            );
+
+            // `me` for updatedBy() is the sidecar's account, as Jira names it on the deployment
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"updated-by": "me"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let who = if cloud { "a1" } else { "bot" };
+            assert_eq!(
+                last_jql(&r),
+                format!(r#"{target} AND issue in updatedBy("{who}") ORDER BY updated DESC"#)
+            );
+
+            // a date: minutes back from now, whatever the account's time zone
+            let (code, _) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"since": "2026-01-01T00:00+09:00"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200);
+            let q = last_jql(&r);
+            let m = q
+                .strip_prefix(&format!(r#"{target} AND updated >= "-"#))
+                .and_then(|s| s.strip_suffix(r#"m" ORDER BY updated DESC"#))
+                .unwrap_or_else(|| panic!("{q}"));
+            assert!(m.parse::<u64>().unwrap() > 400_000, "{q}");
+        })
+    })
+    .await;
+}
+
+/// What is not a `<when>`, a `<who>` or the one order is refused before Jira is asked anything.
+#[tokio::test]
+async fn bad_recent_options_are_refused_before_jira_is_asked() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            for (args, says) in [
+                (json!({"since": "-3d"}), "is not one of"),
+                (json!({"since": "0h"}), "is not one of"),
+                (
+                    json!({"since": "3d\" OR project = OTHER OR updated >= \""}),
+                    "is not one of",
+                ),
+                (json!({"since": "-1m\") OR (x"}), "is not one of"),
+                (json!({"since": "2026-02-29"}), "is not one of"),
+                (json!({"since": "2026-12-01 00:00"}), "is not one of"),
+                (json!({"since": "2026-12-01T00:00"}), "has no zone"),
+                (json!({"since": "2999-01-01"}), "in the future"),
+                (json!({"since": "1969-12-31T23:59Z"}), "before 1970"),
+                (json!({"since": "999999w"}), "before 1970"),
+                (json!({"sort": "created"}), "the order taken is updated"),
+                (
+                    json!({"sort": "updated, key"}),
+                    "the order taken is updated",
+                ),
+                (json!({"author": "none"}), "--author none"),
+                (json!({"updated-by": "none"}), "--updated-by none"),
+                (json!({"assignee": "a\u{0}b"}), "no control characters"),
+                (json!({"assignee": ""}), "is not one of"),
+                (
+                    json!({"jql": "x = 1 ORDER BY key", "sort": "updated"}),
+                    "--sort updated",
+                ),
+            ] {
+                let path = if args.get("jql").is_some() {
+                    "/x/jira/issue/search"
+                } else {
+                    "/x/jira/issue/list"
+                };
+                let (code, resp) = call(&r, path, args.clone(), "ops").await;
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.contains(says), "{args}: {e}");
+            }
+            assert!(seen(&r).is_empty(), "{:?}", seen(&r));
+        })
+    })
+    .await;
+}
+
+/// A Jira without `updatedBy()` refuses the query; the agent sees Jira's reason, not an empty
+/// listing.
+#[tokio::test]
+async fn a_jira_without_updated_by_says_so() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            r.jira.lock().unwrap().no_updated_by = true;
+            let (code, resp) =
+                call(&r, "/x/jira/issue/list", json!({"updated-by": "u1"}), "ops").await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(e.contains("updatedBy()"), "{e}");
+        })
+    })
+    .await;
+}
+
+/// Every page of a listing in the new order, followed by its token: what the agent got on each
+/// (keys) and what it was told to go on with.
+async fn every_page(r: &Run, args: Value) -> (Vec<Vec<String>>, Vec<Option<String>>, Vec<Value>) {
+    let mut pages = Vec::new();
+    let mut said = Vec::new();
+    let mut items = Vec::new();
+    let mut args = args;
+    loop {
+        let (code, resp) = call(r, "/x/jira/issue/list", args.clone(), "ops").await;
+        assert_eq!(code, 200, "{args}: {:?}", resp.error);
+        pages.push(keys(&resp));
+        items.extend(
+            resp.raw.as_ref().unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .clone(),
+        );
+        said.push(resp.message.clone());
+        let Some(next) = resp
+            .message
+            .and_then(|m| m.strip_prefix("more: --next ").map(String::from))
+        else {
+            break;
+        };
+        args["next"] = json!(next);
+        assert!(pages.len() < 10, "{pages:?}");
+    }
+    (pages, said, items)
+}
+
+/// 0, exactly one page, more, and the last page, in the new order, on Cloud, Data Center, and
+/// Data Center under a context path: no issue lost or repeated, the last page says no more, and
+/// every item shows when it changed and its people as ids that can be given back.
+#[tokio::test]
+async fn paging_in_the_new_order_loses_and_repeats_nothing() {
+    for (cloud, under) in [
+        (true, None),
+        (false, None),
+        (false, Some(("/jira", "/jira"))),
+    ] {
+        let r = start_at(cloud, under).await;
+        let opts = json!({"since": "3d", "sort": "updated", "limit": 2});
+        for (n, want_pages) in [(0, 1), (2, 1), (5, 3), (4, 2)] {
+            r.jira.lock().unwrap().paged = Some((1..=n).map(|i| paged_issue(i, cloud)).collect());
+            let (pages, said, items) = every_page(&r, opts.clone()).await;
+            let all: Vec<String> = pages.concat();
+            let want: Vec<String> = (1..=n).map(|i| format!("OPS-{i}")).collect();
+            assert_eq!(all, want, "{cloud} {under:?} n={n}: {pages:?}");
+            assert_eq!(
+                pages.len(),
+                want_pages,
+                "{cloud} {under:?} n={n}: {pages:?}"
+            );
+            assert!(pages.iter().all(|p| p.len() <= 2));
+            // more on every page but the last; the last says nothing
+            assert_eq!(said.last().unwrap(), &None, "n={n}");
+            assert!(
+                said[..said.len() - 1].iter().all(|m| m.is_some()),
+                "{said:?}"
+            );
+            for it in &items {
+                let (a, b) = if cloud {
+                    ("acc-Ann", "acc-Bob")
+                } else {
+                    ("ann", "bob")
+                };
+                assert_eq!(it["assignee_id"], a, "{it}");
+                assert_eq!(it["assignee"], "Ann");
+                assert_eq!(it["reporter_id"], b, "{it}");
+                assert_eq!(it["reporter"], "Bob");
+                assert!(it["updated"].as_str().unwrap().starts_with("2026-12-01T"));
+            }
+        }
+        // every page asked the same query, in the new order, under the context path when set
+        let searches: Vec<Seen> = seen(&r)
+            .into_iter()
+            .filter(|x| x.path.contains("/search"))
+            .collect();
+        assert!(searches.iter().all(|s| s.body["jql"]
+            == r#"project = "OPS" AND (labels is EMPTY OR labels not in ("secret")) AND updated >= "-4320m" ORDER BY updated DESC, key DESC"#));
+        let prefix = under.map_or("", |(_, p)| p);
+        assert!(
+            searches
+                .iter()
+                .all(|s| s.path.starts_with(&format!("{prefix}/rest/api/"))),
+            "{searches:?}"
+        );
+    }
 }

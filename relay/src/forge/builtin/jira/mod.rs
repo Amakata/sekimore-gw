@@ -19,6 +19,7 @@ use base64::Engine;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Map, Value};
 
+use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
@@ -71,6 +72,7 @@ const BASE_FIELDS: &[&str] = &[
     "status",
     "updated",
     "assignee",
+    "reporter",
 ];
 
 const DEFAULT_LIMIT: i64 = 20;
@@ -425,8 +427,81 @@ fn summary_of(issue: &Value) -> Value {
         "type": s(issue, &["fields", "issuetype", "name"]),
         "labels": labels_of(issue),
         "assignee": s(issue, &["fields", "assignee", "displayName"]),
+        "assignee_id": user_id(&issue["fields"]["assignee"]),
+        "reporter": s(issue, &["fields", "reporter", "displayName"]),
+        "reporter_id": user_id(&issue["fields"]["reporter"]),
         "updated": s(issue, &["fields", "updated"]),
     })
+}
+
+/// A person as `--assignee` / `--author` / `--updated-by` take one back: Cloud's `accountId`,
+/// Data Center's user name. Empty for no one.
+fn user_id(user: &Value) -> &str {
+    [&user["accountId"], &user["name"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+}
+
+/// The person filters of a listing, read before anything is asked of Jira.
+struct People {
+    assignee: Option<Who>,
+    author: Option<Who>,
+    updated_by: Option<Who>,
+}
+
+/// `--since`, `--sort`, `--assignee`, `--author`, `--updated-by`: read and checked, nothing
+/// asked of Jira yet. The instant comes back as minutes back from now.
+fn recent(call: &Call<'_>) -> Result<(Option<i64>, bool, People), WireError> {
+    let bad = |e: String| err(StatusCode::BAD_REQUEST, e);
+    let minutes = match call.arg_str("since") {
+        Some(w) => {
+            let now = since::now();
+            Some(since::minutes_back(since::parse(w, now).map_err(bad)?, now))
+        }
+        None => None,
+    };
+    let sort = match call.arg_str("sort") {
+        None => false,
+        Some("updated") => true,
+        Some(o) => return Err(bad(format!("--sort {o:?}: the order taken is updated"))),
+    };
+    let person = |flag: &str, none: bool| -> Result<Option<Who>, WireError> {
+        call.arg_str(flag)
+            .map(|w| since::who(flag, w, none).map_err(bad))
+            .transpose()
+    };
+    Ok((
+        minutes,
+        sort,
+        People {
+            assignee: person("assignee", true)?,
+            author: person("author", false)?,
+            updated_by: person("updated-by", false)?,
+        },
+    ))
+}
+
+/// The options of [`recent`], as the list and search commands declare them.
+fn recent_args() -> Vec<ArgSpec> {
+    let mut a = since::args();
+    a.extend([
+        since::who_arg("assignee", "me, none, or an assignee_id a listing shows"),
+        since::who_arg(
+            "author",
+            "The reporter: me, or a reporter_id a listing shows",
+        ),
+        since::who_arg(
+            "updated-by",
+            "Has a change by them (within --since): me, or an id a listing shows",
+        ),
+    ]);
+    a
+}
+
+/// `-90m`, as JQL takes a time relative to now: the account's time zone plays no part.
+fn relative(minutes: i64) -> String {
+    jql::quote(&format!("-{minutes}m"))
 }
 
 /// A field's value as a line of text.
@@ -499,8 +574,30 @@ impl Jira {
     async fn search(&self, call: &Call<'_>, agent_jql: &str) -> Result<Outcome, WireError> {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
-        let jql = jql::wrap(&jql::constraint(&t.project, &t.read), agent_jql)
-            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("--jql: {e}")))?;
+        let (minutes, sort, people) = recent(call)?;
+        let user = |w: &Who| match w {
+            Who::Id(id) => jql::quote(id),
+            _ => "currentUser()".to_string(),
+        };
+        let mut extra: Vec<String> = Vec::new();
+        if let Some(m) = minutes {
+            extra.push(format!("updated >= {}", relative(m)));
+        }
+        match &people.assignee {
+            Some(Who::Nobody) => extra.push("assignee is EMPTY".into()),
+            Some(w) => extra.push(format!("assignee = {}", user(w))),
+            None => {}
+        }
+        if let Some(w) = &people.author {
+            extra.push(format!("reporter = {}", user(w)));
+        }
+        let constraint = jql::constraint(&t.project, &t.read);
+        let wrap = |extra: &[String]| {
+            jql::wrap_with(&constraint, agent_jql, extra, sort)
+                .map_err(|e| err(StatusCode::BAD_REQUEST, format!("--jql: {e}")))
+        };
+        // the agent's query is checked before anything is asked of Jira, `/myself` included
+        let mut jql = wrap(&extra)?;
         let max = limit(call)?;
         let next = call.arg_str("next").unwrap_or_default();
         if !next.is_empty() && !usable_token(next) {
@@ -508,6 +605,31 @@ impl Jira {
                 StatusCode::BAD_REQUEST,
                 "--next is the token a previous page gave",
             ));
+        }
+        if let Some(w) = &people.updated_by {
+            // `updatedBy()` takes a user, not `currentUser()`: `me` is the sidecar's account
+            let id = match w {
+                Who::Id(id) => id.clone(),
+                _ => {
+                    let v = api
+                        .ok(Method::GET, "/myself", None, "the sidecar's account")
+                        .await?;
+                    let id = user_id(&v);
+                    if id.is_empty() {
+                        return Err(err(
+                            StatusCode::BAD_GATEWAY,
+                            "Jira did not say who the sidecar's account is, so --updated-by me cannot be asked",
+                        ));
+                    }
+                    id.to_string()
+                }
+            };
+            // has a change by them: in the --since window when one is given
+            extra.push(match minutes {
+                Some(m) => format!("issue in updatedBy({}, {})", jql::quote(&id), relative(m)),
+                None => format!("issue in updatedBy({})", jql::quote(&id)),
+            });
+            jql = wrap(&extra)?;
         }
         let fields: Vec<&str> = BASE_FIELDS.to_vec();
         let (v, more) = if api.cloud {
@@ -922,14 +1044,15 @@ impl Builtin for Jira {
             "## {name}\n\n\
              Jira issues, in the Jira projects this project's configuration names as targets. Each command acts on one target (`--target <name>`); each needs its own permission on that target.\n\n\
              - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>]` shows an issue: fields, description and the last comments, as text (target, read)\n\
-             - `sgw-agent {name} issue list --target <t> [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
-             - `sgw-agent {name} issue search --target <t> --jql <jql> [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
+             - `sgw-agent {name} issue list --target <t> [<recent>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
+             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\
              - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels (target, update)\n\
              - `sgw-agent {name} issue create --target <t> --type <type> --summary <text> [--description <text>] [--label <l>]...` creates an issue of a type the target allows (target, create)\n\n\
-             `--next` takes the token the previous page printed (`more: --next <token>`). An issue that is not in the target is refused or left out, wherever it was before: an issue moved to another project follows its new project. Text is plain; Jira Cloud's rich text is shown as plain text.\n"
+             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Each item shows `updated`; Jira's listing does not say who made the last change.\n\n\
+             `--next` takes the token the previous page printed (`more: --next <token>`); give the same options again with it. An issue that is not in the target is refused or left out, wherever it was before: an issue moved to another project follows its new project. Text is plain; Jira Cloud's rich text is shown as plain text.\n"
         )
     }
 
@@ -943,6 +1066,11 @@ impl Builtin for Jira {
                 ArgKind::String,
                 false,
             )
+        };
+        let listing = |mut a: Vec<ArgSpec>| {
+            a.extend(recent_args());
+            a.extend([lim(), next()]);
+            a
         };
         vec![
             command(
@@ -965,23 +1093,19 @@ impl Builtin for Jira {
                 "List the target's issues, most recently updated first",
                 READ,
                 false,
-                vec![lim(), next()],
+                listing(vec![]),
             ),
             command(
                 "issue search",
                 "Search the target's issues with JQL",
                 READ,
                 false,
-                vec![
-                    arg(
-                        "jql",
-                        "A JQL condition, with ORDER BY if wanted",
-                        ArgKind::String,
-                        true,
-                    ),
-                    lim(),
-                    next(),
-                ],
+                listing(vec![arg(
+                    "jql",
+                    "A JQL condition, with ORDER BY if wanted",
+                    ArgKind::String,
+                    true,
+                )]),
             ),
             command(
                 "issue comment",

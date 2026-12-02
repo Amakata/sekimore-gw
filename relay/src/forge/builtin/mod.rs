@@ -25,6 +25,8 @@ pub mod jira;
 pub mod confluence;
 /// #595: Redmine
 pub mod redmine;
+/// #673: `--since` and `<who>` of the list and search commands
+pub mod since;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
