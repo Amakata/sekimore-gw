@@ -546,16 +546,19 @@ pub struct BoardPolicy {
 /// #412: a command sidecar's target, written under `relay.project.permissions.<sidecar>.<name>`:
 /// a Redmine project, a Confluence space. Its `allow` is the whole set and a deny wins.
 ///
-/// **Grants nothing yet.** A command reaches a sidecar without saying which target it is about,
-/// so these cannot be folded into the project-wide keys `authorize_command` decides on: a grant
-/// on one Redmine project would then reach every project the credential can see. When the
-/// sidecar protocol carries the target, [`Project::target_allows`] is the decision to call.
+/// Never folded into the project-wide keys `authorize_command` decides on: a grant on one Redmine
+/// project would then reach every project the credential can see. A command that declares a
+/// target (the `targets` feature of the sidecar protocol) is decided by
+/// [`Project::authorize_target_command`] on the one target it names, and on nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceTarget {
     pub service: String,
     pub name: String,
     pub allow: BTreeSet<String>,
     pub deny: BTreeSet<String>,
+    /// #595: the target's other keys (`project`, `subprojects`, `exclude`, …) as written: the
+    /// sidecar's own, sent with each call on this target
+    pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The unit of isolation: a project.
@@ -622,6 +625,14 @@ pub enum Denied {
     /// #366: a command sidecar's permission the project does not grant
     CommandNotPermitted {
         permission: String,
+    },
+    /// #595: a command on a sidecar's target that the target does not grant, or a target the
+    /// project does not have. `allowed` are the logical names that would grant it
+    TargetNotPermitted {
+        service: String,
+        target: String,
+        permission: String,
+        allowed: Vec<String>,
     },
     /// Anything other than git-upload-pack / git-receive-pack
     UnsupportedCommand {
@@ -717,6 +728,22 @@ impl fmt::Display for Denied {
             Denied::CommandNotPermitted { permission } => {
                 write!(f, "{permission} is not allowed by policy")
             }
+            Denied::TargetNotPermitted {
+                service,
+                target,
+                permission,
+                allowed,
+            } => {
+                let known = if allowed.is_empty() {
+                    "no target of this project grants it".to_string()
+                } else {
+                    format!("the targets that grant it: {}", allowed.join(", "))
+                };
+                write!(
+                    f,
+                    "{permission} is not allowed on the {service} target {target:?} (relay.project.permissions.{service}); {known}. `sgw-agent {service} targets` lists them"
+                )
+            }
             Denied::BoardNotPermitted {
                 board,
                 resource,
@@ -780,6 +807,7 @@ impl Denied {
             Denied::MergeBaseNotAllowed { .. } => "merge_base_not_allowed",
             Denied::MergeHeadNotAllowed { .. } => "merge_head_not_allowed",
             Denied::NotPermitted { .. } | Denied::CommandNotPermitted { .. } => "not_permitted",
+            Denied::TargetNotPermitted { .. } => "target_not_permitted",
             Denied::BoardNotPermitted { .. } => "board_not_permitted",
             Denied::UnsupportedCommand { .. } => "unsupported_command",
             Denied::RefNotAllowed { .. } => "ref_not_allowed",
@@ -800,6 +828,9 @@ impl Denied {
 pub struct CommandAuthorized<'p> {
     permission: &'p str,
     project: &'p str,
+    /// #595: the target the command was decided on; `None` for a command without one, decided
+    /// on the project-wide keys
+    target: Option<&'p ServiceTarget>,
 }
 
 impl<'p> CommandAuthorized<'p> {
@@ -808,6 +839,9 @@ impl<'p> CommandAuthorized<'p> {
     }
     pub fn project(&self) -> &'p str {
         self.project
+    }
+    pub fn target(&self) -> Option<&'p ServiceTarget> {
+        self.target
     }
 }
 
@@ -1508,6 +1542,7 @@ impl Project {
             Some(p) if !self.ext_deny.contains(permission) => Ok(CommandAuthorized {
                 permission: p,
                 project: &self.name,
+                target: None,
             }),
             _ => Err(Denied::CommandNotPermitted {
                 permission: permission.to_string(),
@@ -1516,13 +1551,59 @@ impl Project {
     }
 
     /// #412: whether a command sidecar's target allows `permission` — named, listed in its allow,
-    /// and not in its deny. Not called yet: the hook for when a command carries its target.
+    /// and not in its deny.
     pub fn target_allows(&self, service: &str, name: &str, permission: &str) -> bool {
         self.targets.iter().any(|t| {
             t.service == service
                 && t.name == name
                 && t.allow.contains(permission)
                 && !t.deny.contains(permission)
+        })
+    }
+
+    /// #595: the logical names of `service`'s targets on which a command needing `permission`
+    /// is allowed ([`Self::authorize_target_command`]), in the order written.
+    pub fn targets_allowing(&self, service: &str, permission: &str) -> Vec<String> {
+        if self.ext_deny.contains(permission) {
+            return Vec::new();
+        }
+        self.targets
+            .iter()
+            .filter(|t| t.service == service && self.target_allows(service, &t.name, permission))
+            .map(|t| t.name.clone())
+            .collect()
+    }
+
+    /// #595: the only way to a [`CommandAuthorized`] for a command that declares a target.
+    /// Decided on that one target: it allows the permission, does not deny it, and the
+    /// project-wide keys do not deny it either. The project-wide allow is never consulted, so a
+    /// grant there reaches no target, and a grant on one target reaches no other.
+    pub fn authorize_target_command(
+        &self,
+        service: &str,
+        target: &str,
+        permission: &str,
+    ) -> Result<CommandAuthorized<'_>, Denied> {
+        let found = self
+            .targets
+            .iter()
+            .find(|t| t.service == service && t.name == target);
+        if let Some(t) = found {
+            if let Some(p) = t.allow.get(permission) {
+                if !t.deny.contains(permission) && !self.ext_deny.contains(permission) {
+                    return Ok(CommandAuthorized {
+                        permission: p,
+                        project: &self.name,
+                        target: Some(t),
+                    });
+                }
+            }
+        }
+        Err(Denied::TargetNotPermitted {
+            service: service.to_string(),
+            target: target.to_string(),
+            permission: permission.to_string(),
+            allowed: self.targets_allowing(service, permission),
         })
     }
 }

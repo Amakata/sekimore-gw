@@ -23,13 +23,15 @@ use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::builtin::{Builtin, ServiceSettings};
 use super::sidecar::{exchange, protocol_of, read_describe, CallRecord, Describe, WireError};
+use super::target::{ScopeRule, ScopedItem, WireTarget, FEATURE, TARGETS_WORD, TARGET_ARG};
 use crate::api::types::ApiResponse;
 use crate::api::ApiError;
 use crate::audit::{Actor, Audit};
 use crate::config::valid_word;
 use crate::paths;
-use crate::policy::CommandAuthorized;
+use crate::policy::{CommandAuthorized, ServiceTarget};
 use crate::vars::{State, VarError, Vars};
 
 /// The most words a command name may have (`note tag add`).
@@ -78,6 +80,15 @@ pub struct CommandSpec {
     pub permission: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<ArgSpec>,
+    /// #595: the command acts on one target (`--target <name>`), and `permission` is the name a
+    /// target's `allow` grants it by (`read`, or `resource:action`). Read only from a built-in
+    /// sidecar that lists the `targets` feature
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target: bool,
+    /// #595: before the call, the gateway asks where the items it will act on are
+    /// (`POST /locate`), and refuses it when one is outside the target. For a command with a target
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locate: bool,
 }
 
 /// One argument: `--<name> <value>` on the command line, `"<name>": value` on the wire.
@@ -117,6 +128,13 @@ pub struct CommandRequest {
     pub args: Map<String, Value>,
     /// `relay.sidecars.<name>.credentials`, filled in from the secret store
     pub credentials: BTreeMap<String, String>,
+    /// #595: the target the gateway decided the command on, with its settings as written. Only
+    /// for a command that declares one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<WireTarget>,
+    /// #595: a built-in's `relay.sidecars.<name>` settings: the host it reaches, the deployment
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceSettings>,
 }
 
 /// #330: what `/relays` says about one relay — for agent setup to save, and for the CLI to build
@@ -149,8 +167,12 @@ pub struct RelayInfo {
 pub struct GrantedCommand {
     #[serde(flatten)]
     pub spec: CommandSpec,
+    /// For a command with a target: whether some target allows it
     #[serde(default)]
     pub granted: bool,
+    /// #595: for a command with a target, the logical names of the targets that allow it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
 }
 
 /// The body of `/relays` and of the file agent setup saves it to.
@@ -173,6 +195,10 @@ pub struct CommandReply {
     /// #594: in place of a result, what the sidecar does not have for this call
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported: Option<String>,
+    /// #595: for a command with a target, everything it returns, each item with where it is. The
+    /// gateway leaves out what is outside the target. The answer of `POST /locate` too
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<ScopedItem>>,
     #[serde(default)]
     pub calls: Vec<CallRecord>,
 }
@@ -180,6 +206,74 @@ pub struct CommandReply {
 /// Holds a sidecar's `/describe` to the configuration. A failure says what is wrong, for the
 /// operator: the sidecar is then not connected.
 pub fn check_describe(d: &Describe, name: &str, declared: &[String]) -> Result<(), String> {
+    check_describe_for(d, name, declared, None)
+}
+
+/// [`check_describe`], for a sidecar that may be a built-in of the kind `builtin`. Only a
+/// built-in's commands may declare a target in 0.3.x: the gateway holds a reply's items to a
+/// target with rules its kind makes.
+pub fn check_describe_for(
+    d: &Describe,
+    name: &str,
+    declared: &[String],
+    builtin: Option<&str>,
+) -> Result<(), String> {
+    check_plain(d, name, declared)?;
+    let targeted: Vec<&CommandSpec> = d.commands.iter().filter(|c| c.target).collect();
+    if let Some(c) = d.commands.iter().find(|c| c.locate && !c.target) {
+        return Err(format!(
+            "command {:?} locates its items and declares no target",
+            c.name
+        ));
+    }
+    let Some(first) = targeted.first() else {
+        return Ok(());
+    };
+    if !d.features.iter().any(|f| f == FEATURE) {
+        return Err(format!(
+            "command {:?} declares a target, and the describe does not list the feature {FEATURE}",
+            first.name
+        ));
+    }
+    if builtin.is_none() {
+        return Err(format!(
+            "command {:?} declares a target; in 0.3.x only a built-in sidecar's commands may (relay.sidecars.{name}.builtin)",
+            first.name
+        ));
+    }
+    if let Some(c) = d
+        .commands
+        .iter()
+        .find(|c| c.name.split_whitespace().next() == Some(TARGETS_WORD))
+    {
+        return Err(format!(
+            "command {:?}: `{TARGETS_WORD}` is the CLI's own word for a sidecar with targets",
+            c.name
+        ));
+    }
+    for c in targeted {
+        let ok = match c.permission.split_once(':') {
+            Some((r, a)) => d.resources.iter().any(|x| x == r) && valid_word(a),
+            None => valid_word(&c.permission),
+        };
+        if !ok {
+            return Err(format!(
+                "command {:?}: permission {:?} must be a word (read) or resource:action with one of its resources",
+                c.name, c.permission
+            ));
+        }
+        if c.args.iter().any(|a| a.name == TARGET_ARG) {
+            return Err(format!(
+                "command {:?} declares a target and an argument --{TARGET_ARG}; the CLI names the target with it",
+                c.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The checks every describe passes, whatever its features.
+fn check_plain(d: &Describe, name: &str, declared: &[String]) -> Result<(), String> {
     if d.name != name {
         return Err(format!(
             "it names itself {:?}, and relay.sidecars names it {name:?}",
@@ -243,6 +337,12 @@ pub fn check_describe(d: &Describe, name: &str, declared: &[String]) -> Result<(
         }
         seen.push(words);
         check_line(&format!("command {:?}: its about", c.name), &c.about)?;
+        // #595: a command with a target is granted by a target's name for it, checked with the
+        // targets
+        if c.target {
+            check_args_declared(c)?;
+            continue;
+        }
         let (r, a) = c.permission.split_once(':').ok_or_else(|| {
             format!(
                 "command {:?}: permission {:?} must be resource:action",
@@ -257,32 +357,38 @@ pub fn check_describe(d: &Describe, name: &str, declared: &[String]) -> Result<(
                 d.resources.join(", ")
             ));
         }
-        let mut names: Vec<&str> = Vec::new();
-        for arg in &c.args {
-            if !valid_word(&arg.name) || arg.name == "help" {
-                return Err(format!(
-                    "command {:?}: argument {:?} must be lower-case letters, digits, _ and -, starting with a letter, and not help",
-                    c.name, arg.name
-                ));
-            }
-            if names.contains(&arg.name.as_str()) {
-                return Err(format!(
-                    "command {:?}: argument {:?} is declared twice",
-                    c.name, arg.name
-                ));
-            }
-            if arg.kind == ArgKind::Bool && arg.required {
-                return Err(format!(
-                    "command {:?}: argument {:?} is a flag and cannot be required",
-                    c.name, arg.name
-                ));
-            }
-            check_line(
-                &format!("command {:?}: the help of argument {:?}", c.name, arg.name),
-                &arg.help,
-            )?;
-            names.push(&arg.name);
+        check_args_declared(c)?;
+    }
+    Ok(())
+}
+
+/// A command's declared arguments: words, not `help`, each once, no required flag, one-line help.
+fn check_args_declared(c: &CommandSpec) -> Result<(), String> {
+    let mut names: Vec<&str> = Vec::new();
+    for arg in &c.args {
+        if !valid_word(&arg.name) || arg.name == "help" {
+            return Err(format!(
+                "command {:?}: argument {:?} must be lower-case letters, digits, _ and -, starting with a letter, and not help",
+                c.name, arg.name
+            ));
         }
+        if names.contains(&arg.name.as_str()) {
+            return Err(format!(
+                "command {:?}: argument {:?} is declared twice",
+                c.name, arg.name
+            ));
+        }
+        if arg.kind == ArgKind::Bool && arg.required {
+            return Err(format!(
+                "command {:?}: argument {:?} is a flag and cannot be required",
+                c.name, arg.name
+            ));
+        }
+        check_line(
+            &format!("command {:?}: the help of argument {:?}", c.name, arg.name),
+            &arg.help,
+        )?;
+        names.push(&arg.name);
     }
     Ok(())
 }
@@ -368,6 +474,14 @@ pub struct CommandSidecar {
     /// The checked `/describe`. Not kept when reading or checking it fails: the sidecar may simply
     /// not be up yet, and the next call looks again
     describe: tokio::sync::Mutex<Option<Arc<Describe>>>,
+    /// #595: a built-in's kind, `relay.sidecars.<name>.builtin`. Only a built-in's commands may
+    /// declare a target: its kind makes the rule items are held to
+    builtin: Option<&'static dyn Builtin>,
+    /// #595: a built-in's host and deployment, sent with each call
+    service: Option<ServiceSettings>,
+    /// #595: every permission name this sidecar's targets allow or deny. Each must be one a
+    /// command of the describe declares a target with: a misspelt deny would deny nothing
+    target_names: Vec<String>,
 }
 
 impl CommandSidecar {
@@ -387,7 +501,61 @@ impl CommandSidecar {
             vars,
             audit,
             describe: tokio::sync::Mutex::new(None),
+            builtin: None,
+            service: None,
+            target_names: Vec::new(),
         }
+    }
+
+    /// The sidecar `relay.sidecars.<name>` configures, for `project`: its credentials as
+    /// secret-store keys and, for a built-in (#595), its kind, host and the names its targets use.
+    /// The configuration was checked when it was resolved.
+    pub fn configured(
+        name: &str,
+        s: &crate::config::SidecarConfig,
+        project: &crate::policy::Project,
+        vars: Vars,
+        audit: Arc<Audit>,
+    ) -> Self {
+        let credentials = s
+            .credentials
+            .iter()
+            .filter_map(|(k, v)| {
+                crate::proxy_credential::reference(Some(v)).map(|key| (k.clone(), key))
+            })
+            .collect();
+        let sidecar = CommandSidecar::new(
+            name,
+            &s.socket,
+            s.resources.clone(),
+            credentials,
+            vars,
+            audit,
+        );
+        let Some(kind) = s.builtin.as_deref().and_then(super::builtin::kind) else {
+            return sidecar;
+        };
+        let names: std::collections::BTreeSet<String> = project
+            .targets
+            .iter()
+            .filter(|t| t.service == name)
+            .flat_map(|t| t.allow.iter().chain(&t.deny).cloned())
+            .collect();
+        sidecar.builtin(kind, s.service_settings(), names.into_iter().collect())
+    }
+
+    /// #595: the sidecar is the built-in `kind`, configured with `service`; its targets (from
+    /// the project) name `target_names` in their allow and deny.
+    pub fn builtin(
+        mut self,
+        kind: &'static dyn Builtin,
+        service: ServiceSettings,
+        target_names: Vec<String>,
+    ) -> Self {
+        self.builtin = Some(kind);
+        self.service = Some(service);
+        self.target_names = target_names;
+        self
     }
 
     pub fn name(&self) -> &str {
@@ -439,8 +607,23 @@ impl CommandSidecar {
         let raw = exchange(&self.socket, Method::GET, "/describe", Bytes::new())
             .await
             .map_err(|e| self.unavailable(&e))?;
-        let d = read_describe(&raw, &self.name).map_err(|e| self.refused(e))?;
-        check_describe(&d, &self.name, &self.declared).map_err(|e| self.refused(e))?;
+        let mut d = read_describe(&raw, &self.name).map_err(|e| self.refused(e))?;
+        // #595: a target is a field a check depends on, read only from a sidecar that announces
+        // the feature; without it every command is decided as before
+        if !d.features.iter().any(|f| f == FEATURE) {
+            for c in &mut d.commands {
+                c.target = false;
+                c.locate = false;
+            }
+        }
+        check_describe_for(
+            &d,
+            &self.name,
+            &self.declared,
+            self.builtin.map(|b| b.kind()),
+        )
+        .map_err(|e| self.refused(e))?;
+        self.check_target_names(&d).map_err(|e| self.refused(e))?;
         log::info!(
             "{} sidecar {} at {} ({}{}): {} command(s) on {}",
             self.name,
@@ -510,39 +693,67 @@ impl CommandSidecar {
         Ok(out)
     }
 
-    /// Run a command the project allows. The proof is for this command's permission; the arguments
-    /// are checked here, so what the sidecar gets is a call it can take as given.
-    pub async fn call(
-        &self,
-        auth: &CommandAuthorized<'_>,
-        spec: &CommandSpec,
-        args: &Map<String, Value>,
-    ) -> Result<ApiResponse, ApiError> {
-        if auth.permission() != spec.permission {
+    /// #595: every name a target of this sidecar allows or denies is one a command of the
+    /// describe declares a target with. A built-in only: a third party's targets grant nothing.
+    fn check_target_names(&self, d: &Describe) -> Result<(), String> {
+        if self.builtin.is_none() {
+            return Ok(());
+        }
+        let known: Vec<&str> = d
+            .commands
+            .iter()
+            .filter(|c| c.target)
+            .map(|c| c.permission.as_str())
+            .collect();
+        match self
+            .target_names
+            .iter()
+            .find(|n| !known.contains(&n.as_str()))
+        {
+            Some(n) => Err(format!(
+                "relay.project.permissions.{} names {n:?}, which no command of this sidecar ({} {}) is granted by; its names are {}",
+                self.name,
+                self.name,
+                d.version.escape_debug(),
+                known.join(", ")
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// #595: the rule a target's items are held to for `permission`, from the built-in's kind.
+    fn rule(&self, t: &ServiceTarget, permission: &str) -> Result<ScopeRule, ApiError> {
+        let Some(b) = self.builtin else {
             return Err(ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: format!(
-                    "authorized {} for a command that needs {}",
-                    auth.permission(),
-                    spec.permission
+                    "the {} sidecar is not a built-in, and a command on a target needs one",
+                    self.name
                 ),
             });
-        }
-        let args = check_args(spec, args).map_err(ApiError::bad_request)?;
-        let body = CommandRequest {
-            command: spec.name.clone(),
-            permission: spec.permission.clone(),
-            project: auth.project().to_string(),
-            args,
-            credentials: self.credentials()?,
         };
-        let bytes = serde_json::to_vec(&body).map_err(|e| ApiError {
+        b.scope_rule(&t.settings, permission).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: format!("encode a request for the {} sidecar: {e}", self.name),
-        })?;
-        let raw = exchange(&self.socket, Method::POST, "/command", Bytes::from(bytes))
-            .await
-            .map_err(|e| self.unavailable(&e))?;
+            message: format!("relay.project.permissions.{}.{}: {e}", self.name, t.name),
+        })
+    }
+
+    /// One `POST` to the sidecar, its upstream calls written to the audit. `unsupported` and
+    /// `error` come back as the agent's error.
+    async fn post(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        command: &str,
+    ) -> Result<CommandReply, ApiError> {
+        let raw = exchange(
+            &self.socket,
+            Method::POST,
+            path,
+            Bytes::from(bytes.to_vec()),
+        )
+        .await
+        .map_err(|e| self.unavailable(&e))?;
         let reply: CommandReply = serde_json::from_slice(&raw).map_err(|e| ApiError {
             status: StatusCode::BAD_GATEWAY,
             message: format!("the {} sidecar's reply is not readable: {e}", self.name),
@@ -560,31 +771,173 @@ impl CommandSidecar {
                 ],
             );
         }
-        if let Some(what) = reply.unsupported {
+        if let Some(what) = &reply.unsupported {
             // read the describe again next time, in case the sidecar is replaced
             *self.describe.lock().await = None;
             return Err(ApiError {
                 status: StatusCode::NOT_IMPLEMENTED,
                 message: format!(
-                    "the {name} sidecar does not support {}, so {} is not done; ask a human to update the {name} sidecar and run `sgw recreate`",
+                    "the {name} sidecar does not support {}, so {command} is not done; ask a human to update the {name} sidecar and run `sgw recreate`",
                     what.escape_debug(),
-                    spec.name,
                     name = self.name,
                 ),
             });
         }
-        if let Some(e) = reply.error {
+        if let Some(e) = &reply.error {
             return Err(ApiError {
                 status: StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY),
-                message: e.message,
+                message: e.message.clone(),
             });
+        }
+        Ok(reply)
+    }
+
+    /// Run a command the project allows. The proof is for this command's permission — and, for
+    /// a command with a target, for that target; the arguments are checked here, so what the
+    /// sidecar gets is a call it can take as given.
+    pub async fn call(
+        &self,
+        auth: &CommandAuthorized<'_>,
+        spec: &CommandSpec,
+        args: &Map<String, Value>,
+    ) -> Result<ApiResponse, ApiError> {
+        if auth.permission() != spec.permission {
+            return Err(ApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!(
+                    "authorized {} for a command that needs {}",
+                    auth.permission(),
+                    spec.permission
+                ),
+            });
+        }
+        // #595: a command with a target is decided on one target, and one without on the
+        // project-wide keys; a proof of the one kind never runs a command of the other
+        if spec.target != auth.target().is_some() {
+            return Err(ApiError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                message: format!(
+                    "{} {} a target, and was authorized {} one",
+                    spec.name,
+                    if spec.target { "acts on" } else { "has no" },
+                    if auth.target().is_some() {
+                        "on"
+                    } else {
+                        "without"
+                    }
+                ),
+            });
+        }
+        let rule = auth
+            .target()
+            .map(|t| self.rule(t, &spec.permission).map(|r| (t, r)))
+            .transpose()?;
+        let args = check_args(spec, args).map_err(ApiError::bad_request)?;
+        let body = CommandRequest {
+            command: spec.name.clone(),
+            permission: spec.permission.clone(),
+            project: auth.project().to_string(),
+            args,
+            credentials: self.credentials()?,
+            target: auth.target().map(|t| WireTarget {
+                name: t.name.clone(),
+                settings: t.settings.clone(),
+            }),
+            service: self.service.clone(),
+        };
+        let bytes = serde_json::to_vec(&body).map_err(|e| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("encode a request for the {} sidecar: {e}", self.name),
+        })?;
+        if let (Some((t, rule)), true) = (&rule, spec.locate) {
+            let located = self.post("/locate", &bytes, &spec.name).await?;
+            for it in located.items.unwrap_or_default() {
+                let why = match &it.scope {
+                    Some(s) => rule.admits(s).err(),
+                    None => Some("the sidecar did not say where it is".to_string()),
+                };
+                if let Some(why) = why {
+                    return Err(self.refuse_on_target(t, spec, &why));
+                }
+            }
+        }
+        let reply = self.post("/command", &bytes, &spec.name).await?;
+        let Some((t, rule)) = rule else {
+            return Ok(ApiResponse {
+                ok: true,
+                message: reply.message,
+                raw: reply.data,
+                ..ApiResponse::default()
+            });
+        };
+        // #595: what comes back from a target is its items, each held to the target
+        if reply.data.is_some() {
+            return Err(ApiError {
+                status: StatusCode::BAD_GATEWAY,
+                message: format!(
+                    "the {} sidecar answered {} with data outside its items, which cannot be held to the target",
+                    self.name, spec.name
+                ),
+            });
+        }
+        let mut kept: Vec<Value> = Vec::new();
+        let mut left_out: Vec<String> = Vec::new();
+        for it in reply.items.unwrap_or_default() {
+            match it.scope.as_ref().map(|s| rule.admits(s)) {
+                Some(Ok(())) => kept.push(it.data),
+                Some(Err(why)) => left_out.push(why),
+                None => left_out.push("the sidecar did not say where it is".into()),
+            }
+        }
+        if let Some(first) = left_out.first() {
+            self.audit.log_edge(
+                paths::RELAY_SIDECAR,
+                "item_left_out",
+                Actor::System,
+                &[
+                    ("sidecar", &self.name),
+                    ("command", &spec.name),
+                    ("target", &t.name),
+                    ("count", &left_out.len().to_string()),
+                    ("first", first),
+                ],
+            );
+        }
+        let mut raw = Map::new();
+        raw.insert("target".into(), Value::from(t.name.clone()));
+        raw.insert("items".into(), Value::Array(kept));
+        if !left_out.is_empty() {
+            raw.insert("left_out".into(), Value::from(left_out.len()));
         }
         Ok(ApiResponse {
             ok: true,
             message: reply.message,
-            raw: reply.data,
+            raw: Some(Value::Object(raw)),
             ..ApiResponse::default()
         })
+    }
+
+    /// #595: a command refused because what it would act on is outside its target. Nothing was
+    /// done; the agent is told why, in the words the rule gave.
+    fn refuse_on_target(&self, t: &ServiceTarget, spec: &CommandSpec, why: &str) -> ApiError {
+        self.audit.deny_edge(
+            paths::RELAY_SIDECAR,
+            "target_refused",
+            Actor::System,
+            why,
+            &[
+                ("sidecar", &self.name),
+                ("command", &spec.name),
+                ("target", &t.name),
+            ],
+        );
+        ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: format!(
+                "{} {} is refused on the target {}: {why}; nothing was done",
+                self.name, spec.name, t.name
+            ),
+        }
     }
 }
 
@@ -617,6 +970,8 @@ mod tests {
                     required: false,
                 },
             ],
+            target: false,
+            locate: false,
         }
     }
 

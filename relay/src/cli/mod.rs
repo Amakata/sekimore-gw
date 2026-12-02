@@ -51,6 +51,9 @@ pub enum Command {
     Sidecar {
         #[arg(help = t("cli.sidecar.name"))]
         name: String,
+        /// #595: a built-in's key under `relay.sidecars`
+        #[arg(long = "name", id = "as_name", help = t("cli.sidecar.as"))]
+        as_name: Option<String>,
         #[arg(long, help = t("cli.sidecar.socket"))]
         socket: PathBuf,
         #[arg(long, help = t("cli.sidecar.via"))]
@@ -230,7 +233,12 @@ pub async fn run(cli: Cli) -> i32 {
             ))
         }
         Command::Ready => crate::gateway::ready::run().await,
-        Command::Sidecar { name, socket, via } => sidecar(&name, &socket, via).await,
+        Command::Sidecar {
+            name,
+            as_name,
+            socket,
+            via,
+        } => sidecar(&name, as_name, &socket, via).await,
         Command::Login { upstream } => operator::login(&cli.config, upstream.as_deref())
             .await
             .map(|_| 0),
@@ -307,13 +315,37 @@ pub async fn run(cli: Cli) -> i32 {
 
 /// #329: run a forge relay as a sidecar. Only the gateway connects; the relay holds no
 /// configuration and no credential of its own.
-async fn sidecar(name: &str, socket: &std::path::Path, via: Option<String>) -> anyhow::Result<i32> {
-    if name != "github" {
+async fn sidecar(
+    name: &str,
+    as_name: Option<String>,
+    socket: &std::path::Path,
+    via: Option<String>,
+) -> anyhow::Result<i32> {
+    // #595: a built-in command sidecar, under the key relay.sidecars gives it
+    if let Some(kind) = crate::forge::builtin::kind(name) {
+        let as_name = as_name.unwrap_or_else(|| name.to_string());
+        if !crate::config::valid_word(&as_name) {
+            anyhow::bail!(
+                "--name {as_name:?}: lower-case letters, digits, _ and -, starting with a letter"
+            );
+        }
+        log::info!(
+            "built-in {name} sidecar {} as {as_name} on {} (service via {})",
+            env!("CARGO_PKG_VERSION"),
+            socket.display(),
+            via.as_deref().unwrap_or("its own address")
+        );
+        let s = std::sync::Arc::new(crate::forge::builtin::Server::new(&as_name, kind, via));
+        return crate::forge::builtin::serve(socket, s).await.map(|_| 0);
+    }
+    if name != "github" || as_name.is_some() {
         anyhow::bail!(
-            "there is no forge relay named {name:?}; the known ones are {}",
-            crate::config::FORGE_RELAYS.join(", ")
+            "there is no forge relay or built-in sidecar named {name:?}; the forge relays are {}, the built-in ones {}",
+            crate::config::FORGE_RELAYS.join(", "),
+            crate::forge::builtin::KINDS.join(", ")
         );
     }
+
     log::info!(
         "{name} relay sidecar {} on {} (upstream API via {})",
         env!("CARGO_PKG_VERSION"),

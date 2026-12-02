@@ -927,6 +927,17 @@ pub struct SidecarConfig {
     /// in the secret store (`"{notes/api_key}"`). A forge relay gets the upstream token instead
     #[serde(default)]
     pub credentials: BTreeMap<String, String>,
+    /// #595: a command sidecar built into the gateway's image (`echo`; later `redmine`,
+    /// `confluence`, `jira`), run as `sekimore-relay sidecar <kind> --name <name>`. Only a
+    /// built-in's commands may act on a target
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin: Option<String>,
+    /// #595: the host a built-in reaches (an `https-relay` domain), sent with each call
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// #596 / #651: which deployment of the service a built-in reaches (`cloud`, `datacenter`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<String>,
 }
 
 /// The forge relays that exist. A sidecar named one of these is that forge relay; any other name
@@ -1032,6 +1043,12 @@ impl SidecarConfig {
                     .to_string(),
             ));
         }
+        if self.builtin.is_none() && (self.host.is_some() || self.deployment.is_some()) {
+            return Err(bad(
+                "host and deployment are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
+                    .to_string(),
+            ));
+        }
         for (k, v) in &self.credentials {
             if !valid_word(k) {
                 return Err(bad(format!(
@@ -1065,15 +1082,111 @@ impl SidecarConfig {
     }
 }
 
+impl SidecarConfig {
+    /// #595: the built-in kind it names, held to what the kind needs: its resources, a host
+    /// among the `https-relay` domains when it reaches a service, a deployment it knows, and
+    /// exactly the credentials it takes. `None` for a sidecar of one's own.
+    pub fn builtin_kind(
+        &self,
+        name: &str,
+        https_domains: &[String],
+    ) -> Result<Option<&'static dyn crate::forge::builtin::Builtin>, ConfigError> {
+        let Some(kind) = &self.builtin else {
+            return Ok(None);
+        };
+        let bad = |m: String| ConfigError::Invalid(format!("relay.sidecars.{name}: {m}"));
+        let b = crate::forge::builtin::kind(kind).ok_or_else(|| {
+            bad(format!(
+                "builtin {kind:?} is not a built-in sidecar of this gateway; the built-in ones are {}",
+                crate::forge::builtin::KINDS.join(", ")
+            ))
+        })?;
+        let mut want: Vec<&str> = b.resources().to_vec();
+        want.sort_unstable();
+        let mut have: Vec<&str> = self.resources.iter().map(String::as_str).collect();
+        have.sort_unstable();
+        if want != have {
+            return Err(bad(format!(
+                "builtin {kind} serves the resources [{}]; write resources: [{}]",
+                want.join(", "),
+                want.join(", ")
+            )));
+        }
+        match (&self.host, b.needs_host()) {
+            (None, true) => {
+                return Err(bad(format!(
+                    "builtin {kind} needs host: the service's host name, listed under domain_handlers with handler: https-relay"
+                )))
+            }
+            (Some(h), true) if !https_domains.iter().any(|d| d.eq_ignore_ascii_case(h)) => {
+                return Err(bad(format!(
+                    "host {h} is not an https-relay domain; list it under domain_handlers with handler: https-relay (and under allow_domains), so the sidecar can reach it through the gateway"
+                )))
+            }
+            (Some(_), false) => {
+                return Err(bad(format!(
+                    "builtin {kind} reaches no service; remove host"
+                )))
+            }
+            _ => {}
+        }
+        let deployments = b.deployments();
+        match &self.deployment {
+            None if !deployments.is_empty() => {
+                return Err(bad(format!(
+                    "builtin {kind} needs deployment: one of {}",
+                    deployments.join(", ")
+                )))
+            }
+            Some(d) if !deployments.contains(&d.as_str()) => {
+                return Err(bad(if deployments.is_empty() {
+                    format!("builtin {kind} has no deployments; remove deployment")
+                } else {
+                    format!("deployment {d:?} is not one of {}", deployments.join(", "))
+                }))
+            }
+            _ => {}
+        }
+        let mut want: Vec<&str> = b.credentials(self.deployment.as_deref());
+        want.sort_unstable();
+        let have: Vec<&str> = self.credentials.keys().map(String::as_str).collect();
+        if want != have {
+            return Err(bad(format!(
+                "builtin {kind}{} takes the credentials [{}]; credentials lists [{}]",
+                self.deployment
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default(),
+                want.join(", "),
+                have.join(", ")
+            )));
+        }
+        Ok(Some(b))
+    }
+
+    /// #595: a built-in's host and deployment, as each call carries them.
+    pub fn service_settings(&self) -> crate::forge::builtin::ServiceSettings {
+        crate::forge::builtin::ServiceSettings {
+            host: self.host.clone(),
+            deployment: self.deployment.clone(),
+        }
+    }
+}
+
 /// Every sidecar on its own, and across them: two command sidecars may not claim one resource,
 /// or a permission key would not say which of them it lets act (#366).
-fn validate_sidecars(relay: &RelayConfig, domains: &[String]) -> Result<(), ConfigError> {
+fn validate_sidecars(
+    relay: &RelayConfig,
+    domains: &[String],
+    https_domains: &[String],
+) -> Result<(), ConfigError> {
     let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
     for (name, s) in &relay.sidecars {
         s.validate(name, domains)?;
         if !SidecarConfig::is_command(name) {
             continue;
         }
+        s.builtin_kind(name, https_domains)?;
         for r in &s.resources {
             if let Some(other) = owner.insert(r, name) {
                 return Err(ConfigError::Invalid(format!(
@@ -1155,7 +1268,49 @@ pub fn sidecar_targets(
                     )));
                 }
             }
+            // #595: a built-in's targets are what it acts on: their names and settings are its
+            // kind's, checked now — a misspelt deny or exclude would otherwise widen the target
+            if let Some(kind) = sidecar
+                .builtin
+                .as_deref()
+                .and_then(crate::forge::builtin::kind)
+            {
+                let names = crate::forge::builtin::target_permissions(kind);
+                if let Some(k) = t.allow.iter().chain(&t.deny).find(|k| !names.contains(k)) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{at}: {k:?} is not a permission of the built-in {}; its permissions are {}",
+                        kind.kind(),
+                        names.join(", ")
+                    )));
+                }
+                let settings = target_settings(&t, true)
+                    .map_err(|e| ConfigError::Invalid(format!("{at}: {e}")))?;
+                for p in &names {
+                    kind.scope_rule(&settings, p)
+                        .map_err(|e| ConfigError::Invalid(format!("{at}: {e}")))?;
+                }
+            }
             out.push((service.clone(), name.clone(), t));
+        }
+    }
+    Ok(out)
+}
+
+/// #595: a target's settings (its keys but `allow` / `deny`) as the JSON a call carries. For a
+/// built-in, a value JSON cannot hold refuses the configuration; for a sidecar of one's own,
+/// whose targets grant nothing, such a key is left out.
+pub fn target_settings(
+    t: &SidecarTarget,
+    strict: bool,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let mut out = serde_json::Map::new();
+    for (k, v) in &t.scope {
+        match serde_json::to_value(v) {
+            Ok(j) => {
+                out.insert(k.clone(), j);
+            }
+            Err(e) if strict => return Err(format!("{k}: {e}")),
+            Err(_) => {}
         }
     }
     Ok(out)
@@ -1507,7 +1662,11 @@ impl Loaded {
         if let Some(sk) = &relay.signing_key {
             sk.validate()?;
         }
-        validate_sidecars(relay, &self.git_relay_domains())?;
+        validate_sidecars(
+            relay,
+            &self.git_relay_domains(),
+            &self.https_relay_domains(),
+        )?;
         Ok(true)
     }
 
@@ -1680,7 +1839,12 @@ impl Loaded {
         if let Some(sk) = &relay.signing_key {
             sk.validate()?;
         }
-        validate_sidecars(&relay, &self.git_relay_domains())?;
+        validate_sidecars(
+            &relay,
+            &self.git_relay_domains(),
+            &self.https_relay_domains(),
+        )?;
+
         let upstreams = self.resolve_upstreams(&relay)?;
         let default_up = upstreams[0].clone();
         let domain = default_up.domain.clone();
@@ -1916,6 +2080,7 @@ impl Loaded {
         project.targets = sidecar_targets(&relay)?
             .into_iter()
             .map(|(service, name, t)| ServiceTarget {
+                settings: target_settings(&t, false).unwrap_or_default(),
                 service,
                 name,
                 allow: t.allow.into_iter().collect(),

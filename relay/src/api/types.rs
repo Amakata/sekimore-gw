@@ -15,6 +15,11 @@ pub struct ApiRequest {
     /// #366: a command sidecar's arguments, by name, as its `/describe` declares them
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub args: serde_json::Map<String, serde_json::Value>,
+    /// #595: a command sidecar's target, by its logical name under
+    /// `relay.project.permissions.<sidecar>`, for a command that declares one
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target: String,
+
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo: String,
     #[serde(default, skip_serializing_if = "is_zero")]
