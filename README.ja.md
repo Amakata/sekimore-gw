@@ -16,8 +16,8 @@
 >
 > - このページのインストールコマンドは最新のリリース、つまり今は 0.3.0 を入れ、`sgw init` は 0.3 のプロジェクトを作ります。
 >   0.2 をあえて入れるときは版を名指しします:
->   `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.2.88`
-> - 0.2 のプロジェクトは、0.2.87 以降（0.2.88 を推奨）から `sgw update --apply --to 0.3` で 0.3 に移ります。
+>   `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.2.89`
+> - 0.2 のプロジェクトは、0.2.87 以降（0.2.89 を推奨）から `sgw update --apply --to 0.3` で 0.3 に移ります。
 >   先に [`next` の UPGRADING](https://github.com/Amakata/sekimore-gw/blob/next/UPGRADING.ja.md#02-から-03-へ) の
 >   「0.2 から 0.3 へ」を読んでください。
 

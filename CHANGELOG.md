@@ -12,6 +12,13 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.2.89 (2026-12-02)
+
+### Enhancement
+
+- `issue list` and `pr list` show the assignees of an item (`assignees: a, b` in the text line, nothing for an unassigned item; `assignees` in `--json`) (#646)
+- Docs: the README and UPGRADING say that 0.3.0 is out and that this branch is the 0.2 line; RELEASING describes the two lines (#642)
+
 ## 0.2.88 (2026-12-01)
 
 ### Fix
