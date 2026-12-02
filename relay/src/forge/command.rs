@@ -851,7 +851,18 @@ impl CommandSidecar {
         })?;
         if let (Some((t, rule)), true) = (&rule, spec.locate) {
             let located = self.post("/locate", &bytes, &spec.name).await?;
-            for it in located.items.unwrap_or_default() {
+            // a locate that does not answer `items` has not located anything: refused, rather
+            // than taken as "nothing to check". An empty list is an answer
+            let Some(items) = located.items else {
+                return Err(ApiError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!(
+                        "the {} sidecar answered /locate for {} without items, so nothing was done",
+                        self.name, spec.name
+                    ),
+                });
+            };
+            for it in items {
                 let why = match &it.scope {
                     Some(s) => rule.admits(s).err(),
                     None => Some("the sidecar did not say where it is".to_string()),
@@ -913,6 +924,34 @@ impl CommandSidecar {
             raw: Some(Value::Object(raw)),
             ..ApiResponse::default()
         })
+    }
+
+    /// #595: the hook for `sgw verify` / `sgw check`: a built-in's `POST /verify`, with its
+    /// credentials and host, answers whether the service takes them. What it says is for the
+    /// operator. A sidecar of one's own has no such hook.
+    pub async fn verify(&self, project: &str) -> Result<String, ApiError> {
+        if self.builtin.is_none() {
+            return Err(ApiError {
+                status: StatusCode::NOT_IMPLEMENTED,
+                message: format!("the {} sidecar is not a built-in", self.name),
+            });
+        }
+        self.describe().await?;
+        let body = CommandRequest {
+            command: String::new(),
+            permission: String::new(),
+            project: project.to_string(),
+            args: Map::new(),
+            credentials: self.credentials()?,
+            target: None,
+            service: self.service.clone(),
+        };
+        let bytes = serde_json::to_vec(&body).map_err(|e| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: format!("encode a request for the {} sidecar: {e}", self.name),
+        })?;
+        let reply = self.post("/verify", &bytes, "verify").await?;
+        Ok(reply.message.unwrap_or_default())
     }
 
     /// #595: a command refused because what it would act on is outside its target. Nothing was

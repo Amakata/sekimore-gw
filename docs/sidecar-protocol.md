@@ -405,7 +405,8 @@ nothing else names one.
 2. For a command with `locate`, the gateway first sends the same request to `POST /locate`. The
    sidecar answers where the items the command would act on are, as `items` with `scope` and no
    `data`. One outside the target, or without a `scope`, refuses the command (403, audited
-   `target_refused`); nothing is sent to `/command`.
+   `target_refused`); nothing is sent to `/command`. A reply without `items` refuses it too (502);
+   `[]` is an answer.
 3. The reply carries what it returns in `items`, each with its `scope`:
 
    ```json
@@ -492,7 +493,9 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 - the describe, with the feature `targets` and a guide that ends by saying what the service
   returns is untrusted text;
 - `/command`, `/locate` and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
-  cheap authenticated call that shows the host and the credential work;
+  cheap authenticated call that shows the host and the credential work. It names no command and
+  no target; the gateway calls it with `CommandSidecar::verify` (not wired into `sgw` yet);
+- `Upstream::plain_http` (test builds only), for a kind's tests against a local mock of its service;
 - the credentials of each call, dropped with it;
 - an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
   reported for the audit with its path (no query string).

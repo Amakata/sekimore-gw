@@ -52,27 +52,76 @@ relay:
 
 struct Run {
     f: ApiFixture,
+    sidecar: Arc<CommandSidecar>,
 }
 
-/// The gateway's API from `config.yml`, and the echo built-in on its socket.
+/// A sidecar that describes itself as the echo built-in and answers every POST with nothing:
+/// no items, no error. Stands for a kind that forgets to locate.
+fn silent_echo(sock: &Path) {
+    use http_body_util::Full;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                    let body = if req.method() == hyper::Method::GET {
+                        serde_json::to_string(&builtin::describe(
+                            builtin::kind("echo").unwrap(),
+                            "echo",
+                        ))
+                        .unwrap()
+                    } else {
+                        r#"{"calls": []}"#.to_string()
+                    };
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                        bytes::Bytes::from(body),
+                    )))
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+}
+
+/// The gateway's API from `config.yml`, and the echo built-in on its socket. `widen` is a
+/// project-wide allow over the config's.
 async fn start(targets: &str, widen: Option<&[&str]>) -> Run {
+    start_with(targets, widen.unwrap_or_default(), &[], false).await
+}
+
+/// [`start`], with project-wide allow / deny keys set over the config's, and the silent sidecar
+/// when `silent`.
+async fn start_with(targets: &str, allow: &[&str], deny: &[&str], silent: bool) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("echo.sock");
-    let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
-    let server = Arc::new(Server::new("echo", builtin::kind("echo").unwrap(), None));
-    tokio::spawn(builtin::run(listener, server));
+    if silent {
+        silent_echo(&sock);
+    } else {
+        let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
+        let server = Arc::new(Server::new("echo", builtin::kind("echo").unwrap(), None));
+        tokio::spawn(builtin::run(listener, server));
+    }
     let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock, targets))
         .unwrap()
         .resolve()
         .unwrap();
     let mut project = r.project.clone();
-    // a project-wide grant of every name the targets use: it must reach no target
-    if let Some(w) = widen {
-        let w: Vec<String> = w.iter().map(|s| s.to_string()).collect();
-        project.set_extensions(&w, &[]);
+    if !allow.is_empty() || !deny.is_empty() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        project.set_extensions(&v(allow), &v(deny));
     }
     let s = r.relay.sidecars["echo"].clone();
     let for_sidecar = project.clone();
+    let held: Arc<std::sync::Mutex<Option<Arc<CommandSidecar>>>> = Arc::default();
+    let keep = held.clone();
     let f = start_api_with_commands(
         project,
         BootstrapMode::Auto,
@@ -81,21 +130,21 @@ async fn start(targets: &str, widen: Option<&[&str]>) -> Run {
         None,
         Forge::BuiltIn,
         move |audit| {
-            BTreeMap::from([(
-                "echo".to_string(),
-                Arc::new(CommandSidecar::configured(
-                    "echo",
-                    &s,
-                    &for_sidecar,
-                    Vars::new(),
-                    audit,
-                )),
-            )])
+            let c = Arc::new(CommandSidecar::configured(
+                "echo",
+                &s,
+                &for_sidecar,
+                Vars::new(),
+                audit,
+            ));
+            *keep.lock().unwrap() = Some(c.clone());
+            BTreeMap::from([("echo".to_string(), c)])
         },
     )
     .await;
     std::mem::forget(tmp);
-    Run { f }
+    let sidecar = held.lock().unwrap().take().unwrap();
+    Run { f, sidecar }
 }
 
 fn req(args: Value, target: &str) -> ApiRequest {
@@ -356,4 +405,52 @@ async fn a_built_in_s_configuration_is_checked_when_it_is_loaded() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("a forge relay is built in already"), "{e}");
+}
+
+/// A project-wide deny of a name wins over every target that allows it.
+#[tokio::test]
+async fn a_project_wide_deny_wins_over_a_target() {
+    let r = start_with(TARGETS, &[], &["read"], false).await;
+    let (code, resp) = call(&r, "/x/echo/item/list", json!({"path": ["ops"]}), "ops").await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert!(resp
+        .error
+        .unwrap()
+        .contains("no target of this project grants it"));
+    // and the command is listed as granted nowhere
+    let (_, resp) = post(
+        r.f.addr,
+        "/relays",
+        Some(&r.f.token),
+        &ApiRequest::default(),
+    )
+    .await;
+    let list: RelayList = serde_json::from_value(resp.raw.unwrap()).unwrap();
+    let echo = list.relays.iter().find(|x| x.name == "echo").unwrap();
+    let list_cmd = echo
+        .commands
+        .iter()
+        .find(|c| c.spec.name == "item list")
+        .unwrap();
+    assert!(!list_cmd.granted && list_cmd.targets.is_empty());
+}
+
+/// A locate that answers no items has located nothing: the command is refused, not run
+/// unchecked.
+#[tokio::test]
+async fn a_locate_without_items_refuses_the_command() {
+    let r = start_with(TARGETS, &[], &[], true).await;
+    let (code, resp) = call(&r, "/x/echo/item/show", json!({"path": "ops"}), "ops").await;
+    assert_eq!(code, 502, "{:?}", resp.raw);
+    assert!(resp.error.unwrap().contains("without items"));
+}
+
+/// `/verify`, the hook for `sgw verify` / `sgw check`, needs no command and no target.
+#[tokio::test]
+async fn a_built_in_answers_verify() {
+    let r = start(TARGETS, None).await;
+    assert_eq!(
+        r.sidecar.verify("case-echo").await.unwrap(),
+        "nothing to check"
+    );
 }

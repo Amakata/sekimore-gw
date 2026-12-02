@@ -179,6 +179,8 @@ pub struct Upstream {
     host: Option<String>,
     client: Option<reqwest::Client>,
     calls: Mutex<Vec<CallRecord>>,
+    /// `https`, always, but in a test against a local server
+    scheme: &'static str,
 }
 
 impl Upstream {
@@ -191,6 +193,7 @@ impl Upstream {
                 host: None,
                 client: None,
                 calls: Mutex::default(),
+                scheme: "https",
             });
         };
         let mut connect_to: Vec<(String, SocketAddr)> = Vec::new();
@@ -217,6 +220,7 @@ impl Upstream {
             host: Some(host.to_string()),
             client: Some(client),
             calls: Mutex::default(),
+            scheme: "https",
         })
     }
 
@@ -246,7 +250,7 @@ impl Upstream {
                 format!("{path:?} is not a path on {host}"),
             ));
         }
-        let url = url::Url::parse(&format!("https://{host}{path}")).map_err(|e| {
+        let url = url::Url::parse(&format!("{}://{host}{path}", self.scheme)).map_err(|e| {
             fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("{path:?} on {host}: {e}"),
@@ -319,6 +323,19 @@ impl Upstream {
             )
         })?;
         Ok((status, v))
+    }
+
+    /// Plain HTTP, for a kind's tests against a local mock of its service. Never in a build
+    /// that ships.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn plain_http(mut self) -> Self {
+        self.scheme = "http";
+        self
+    }
+
+    /// The calls made so far, as the reply will carry them.
+    pub fn calls(&self) -> Vec<CallRecord> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn record(&self, method: &str, path: &str, status: u16) {
@@ -406,26 +423,32 @@ impl Server {
             Ok(u) => u,
             Err(e) => return error_reply(StatusCode::BAD_GATEWAY, &format!("{e:#}"), Vec::new()),
         };
-        let declared = self
-            .kind
-            .commands()
-            .into_iter()
-            .find(|c| c.name == r.command);
-        let Some(spec) = declared else {
-            return CommandReply {
-                unsupported: Some(format!("the command {}", r.command)),
-                ..CommandReply::default()
+        // `/verify` is about the sidecar, not a command: it names none and no target
+        let wants_target = if at == Endpoint::Verify {
+            false
+        } else {
+            let declared = self
+                .kind
+                .commands()
+                .into_iter()
+                .find(|c| c.name == r.command);
+            let Some(spec) = declared else {
+                return CommandReply {
+                    unsupported: Some(format!("the command {}", r.command)),
+                    ..CommandReply::default()
+                };
             };
+            spec.target
         };
         // the gateway sends a target exactly when the command declares one; anything else is a
         // gateway of another build, and the call is not made
-        if spec.target != r.target.is_some() {
+        if wants_target != r.target.is_some() {
             return error_reply(
                 StatusCode::BAD_REQUEST,
                 &format!(
                     "{} {} a target, and the call {} one",
                     r.command,
-                    if spec.target { "acts on" } else { "has no" },
+                    if wants_target { "acts on" } else { "has no" },
                     if r.target.is_some() {
                         "names"
                     } else {
@@ -477,7 +500,7 @@ impl Server {
                 Ok(o) => CommandReply {
                     message: o.message,
                     data: o.data,
-                    items: (spec.target || !o.items.is_empty()).then_some(o.items),
+                    items: (wants_target || !o.items.is_empty()).then_some(o.items),
                     ..CommandReply::default()
                 },
                 Err(e) => CommandReply {
@@ -597,5 +620,74 @@ mod tests {
         assert!(u.take_calls().is_empty(), "nothing was sent");
         let none = Upstream::new(None, None).await.unwrap();
         assert!(none.send(Method::GET, "/x", &[], None).await.is_err());
+    }
+
+    /// A kind's call reaches its host at the address `--via` names, its status comes back as it
+    /// is, and the record keeps the path without the query string.
+    #[tokio::test]
+    async fn the_upstream_client_dials_via_and_records_each_call() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        |req: Request<hyper::body::Incoming>| async move {
+                            let host = req
+                                .headers()
+                                .get(hyper::header::HOST)
+                                .and_then(|h| h.to_str().ok())
+                                .unwrap_or_default()
+                                .to_string();
+                            let (status, body) = if req.uri().path() == "/issues.json" {
+                                (
+                                    StatusCode::OK,
+                                    serde_json::json!({ "host": host }).to_string(),
+                                )
+                            } else {
+                                (StatusCode::NOT_FOUND, String::new())
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from(body)))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let u = Upstream::new(Some("svc.example"), Some(&addr.to_string()))
+            .await
+            .unwrap()
+            .plain_http();
+        let (status, v) = u
+            .send(
+                Method::GET,
+                "/issues.json?query=secret",
+                &[("x-key", "k")],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            v["host"], "svc.example",
+            "the name is kept, the address is via's"
+        );
+        let (status, v) = u.send(Method::GET, "/missing", &[], None).await.unwrap();
+        assert_eq!((status, v), (404, Value::Null));
+        let calls = u.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].path, "/issues.json");
+        assert_eq!(calls[0].status, 200);
+        assert_eq!(calls[1].status, 404);
     }
 }

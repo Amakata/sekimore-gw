@@ -743,3 +743,72 @@ async fn a_sidecar_of_ones_own_with_targets_is_not_connected() {
         .unwrap()
         .contains("sidecar_refused"));
 }
+
+/// #595: a config of 0.3.1's shape — list permissions, a sidecar of one's own — goes through
+/// `CommandSidecar::configured` and decides as before: no target, no service in the request.
+#[tokio::test]
+async fn a_0_3_1_config_runs_its_sidecar_as_before() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock: PathBuf = tmp.path().join("notes.sock");
+    let seen = fake_sidecar(&sock, describe(), None);
+    let text = format!(
+        "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  sidecars:\n    notes:\n      socket: {}\n      resources: [notes]\n      credentials: {{ api_key: \"{{{KEY}}}\" }}\n  project:\n    name: case-a\n    repos:\n      - {{ name: LibOrg/awesome-lib, mode: read-write }}\n    permissions: [pr:create, notes:write]\n",
+        sock.display()
+    );
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert!(r.project.targets.is_empty());
+    let vars = Vars::new();
+    vars.replace_all(HashMap::from([(
+        KEY.to_string(),
+        State::Set(SECRET.into()),
+    )]));
+    let s = r.relay.sidecars["notes"].clone();
+    let project = r.project.clone();
+    let f = start_api_with_commands(
+        r.project.clone(),
+        BootstrapMode::Auto,
+        true,
+        vec![],
+        None,
+        Forge::BuiltIn,
+        move |audit| {
+            BTreeMap::from([(
+                "notes".to_string(),
+                Arc::new(CommandSidecar::configured(
+                    "notes", &s, &project, vars, audit,
+                )),
+            )])
+        },
+    )
+    .await;
+    let (code, resp) = post(
+        f.addr,
+        "/x/notes/note/add",
+        Some(&f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let sent = commands_sent(&seen);
+    assert_eq!(sent.len(), 1);
+    let keys: Vec<&String> = sent[0].as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["args", "command", "credentials", "permission", "project"],
+        "{}",
+        sent[0]
+    );
+    assert_eq!(sent[0]["credentials"], json!({"api_key": SECRET}));
+    let (code, _) = post(
+        f.addr,
+        "/x/notes/note/list",
+        Some(&f.token),
+        &ApiRequest::default(),
+    )
+    .await;
+    assert_eq!(code, 403, "notes:read is not granted");
+    drop(tmp);
+}
