@@ -100,8 +100,8 @@ Data Center; the agent's commands are the same for both.
 | Command | Permission |
 |---|---|
 | `page show --page <id>` — a page as text | `read` |
-| `page list [--under <id>] [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page children --under <id>` — the direct children, each with how many it has | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
@@ -110,6 +110,29 @@ Data Center; the agent's commands are the same for both.
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` refuses it if the page changed | `update` |
 
 Each permission is granted on its own, per target (`allow`).
+
+## Recent change and people
+
+`page list` and `page search` take these, in any combination (#673):
+
+| Option | Meaning | CQL added |
+|---|---|---|
+| `--since <when>` | Changed at or after it, to the minute | `lastmodified >= now("-<minutes>m")` |
+| `--sort updated` | Newest change first | `order by lastmodified desc` |
+| `--author <who>` | Created by them | `creator = …` |
+| `--updated-by <who>` | Has a change by them: created or edited it, at any time (not only the last change, and not bounded by `--since`), as Jira's `updatedBy()` | `contributor = …` |
+
+- `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
+  (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is
+  refused. It is sent as minutes back from Confluence's now, so the account's time zone plays no
+  part.
+- `<who>`: `me` (`currentUser()`) or the `author.id` / `updated_by.id` an item shows (Cloud: the
+  `accountId`; Data Center: the user name), sent as a quoted CQL string.
+- Without `--sort`, a list is by title and a search by relevance, as before.
+- Each item has `updated`, `updated_by` and `author` (`{id, name}`).
+- The target's narrowing is always in the query; these only narrow further.
+- With `--cursor`, give the same options again. A page changed while paging can move in the
+  order.
 
 ## Targets
 
@@ -175,7 +198,7 @@ exactly what was checked.
 | | Cloud | Data Center |
 |---|---|---|
 | A page | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`, `GET /wiki/api/v2/pages/{id}/ancestors`, `GET /wiki/api/v2/pages/{id}/labels`, `GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
-| List, search | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version` | `GET /rest/api/content/search?…` (the same) |
+| List, search | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version,history` | `GET /rest/api/content/search?…` (the same) |
 | Children, tree | the search with `parent in (…)`, a level at a time; the space's top: `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
 | Comment | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content` (`type: comment`) |
 | Create | `GET /wiki/api/v2/spaces?keys=…`, `POST /wiki/api/v2/pages` | `POST /rest/api/content` (`type: page`) |

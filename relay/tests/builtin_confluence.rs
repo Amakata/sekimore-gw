@@ -21,7 +21,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use sekimore_relay::api::types::{ApiRequest, ApiResponse};
 use sekimore_relay::config::BootstrapMode;
-use sekimore_relay::forge::builtin::{self, Server};
+use sekimore_relay::forge::builtin::{self, since, Server};
 use sekimore_relay::forge::command::CommandSidecar;
 use sekimore_relay::vars::{State, Vars};
 use serde_json::{json, Value};
@@ -54,6 +54,9 @@ struct MockPage {
     status: &'static str,
     author: &'static str,
     version: u64,
+    /// #673: when it last changed (Unix seconds) and by whom
+    modified: i64,
+    modifier: &'static str,
 }
 
 #[derive(Default)]
@@ -79,6 +82,10 @@ struct Mock {
     no_id: bool,
     /// #679: Cloud puts a page created without a parent under this one
     home: Option<String>,
+    /// Data Center's shapes, where they differ
+    dc: bool,
+    /// #673: every search's CQL
+    cqls: Vec<String>,
 }
 
 fn space_id(key: &str) -> &'static str {
@@ -100,6 +107,16 @@ impl Mock {
         out
     }
 
+    /// A user as each deployment writes one: Cloud's `accountId`, Data Center's `username` and
+    /// `userKey`
+    fn user(&self, who: &str) -> Value {
+        if self.dc {
+            json!({"type": "known", "username": who, "userKey": who, "displayName": format!("Name of {who}")})
+        } else {
+            json!({"type": "known", "accountId": who, "accountType": "atlassian", "displayName": format!("Name of {who}")})
+        }
+    }
+
     fn v1(&self, id: &str, body: bool) -> Value {
         let p = &self.pages[id];
         let mut v = json!({
@@ -110,8 +127,12 @@ impl Mock {
                 "results": p.labels.iter().map(|l| json!({"prefix": "global", "name": l})).collect::<Vec<_>>(),
                 "start": 0, "limit": 200, "size": p.labels.len()
             }},
-            "version": {"number": p.version},
-            "history": {"createdBy": {"userKey": p.author, "accountId": p.author}}
+            "version": {
+                "number": p.version,
+                "when": since::rfc3339(p.modified).replace('Z', ".000Z"),
+                "by": self.user(p.modifier)
+            },
+            "history": {"createdBy": self.user(p.author)}
         });
         if body {
             v["body"] = json!({"storage": {"value": p.body, "representation": "storage"}});
@@ -156,14 +177,57 @@ impl Mock {
                 .map(String::from)
                 .collect()
         });
-        self.pages
+        // #673: `creator = "…"` read as CQL reads a string (a backslash escapes), or
+        // `currentUser()`; `lastmodified >= now("-Nm")`; `order by lastmodified desc`
+        let person = |field: &str| -> Option<String> {
+            let at = format!(" and {field} = ");
+            let i = cql.find(&at)?;
+            let rest = &cql[i + at.len()..];
+            if rest.starts_with("currentUser()") {
+                return Some("agent".to_string());
+            }
+            let mut out = String::new();
+            let mut cs = rest.strip_prefix('"').expect("a quoted person").chars();
+            while let Some(c) = cs.next() {
+                match c {
+                    '\\' => out.push(cs.next().unwrap()),
+                    '"' => return Some(out),
+                    c => out.push(c),
+                }
+            }
+            panic!("an unterminated string in {cql}")
+        };
+        let creator = person("creator");
+        // `contributor`: who created or edited it; here its author and its last editor
+        let contributor = person("contributor");
+        let cutoff: Option<i64> = cql.find("lastmodified >= now(\"-").map(|i| {
+            let rest = &cql[i + 22..];
+            let m: i64 = rest[..rest.find("m\")").unwrap()].parse().unwrap();
+            since::now() - m * 60
+        });
+        let newest_first = cql.ends_with(" order by lastmodified desc");
+        let mut found: Vec<(&String, &MockPage)> = self
+            .pages
             .iter()
             .filter(|(_, p)| p.space == space)
+            .filter(|(_, p)| creator.as_ref().is_none_or(|c| p.author == c))
+            .filter(|(_, p)| {
+                contributor
+                    .as_ref()
+                    .is_none_or(|c| p.author == c || p.modifier == c)
+            })
+            .filter(|(_, p)| cutoff.is_none_or(|c| p.modified >= c))
             .filter(|(_, p)| {
                 parents
                     .as_ref()
                     .is_none_or(|ps| p.parent.as_ref().is_some_and(|x| ps.contains(x)))
             })
+            .collect();
+        if newest_first {
+            found.sort_by_key(|(_, p)| std::cmp::Reverse(p.modified));
+        }
+        found
+            .into_iter()
             .filter(|(_, p)| {
                 text.as_ref()
                     .is_none_or(|t| p.body.contains(t.as_str()) || p.title.contains(t.as_str()))
@@ -194,6 +258,8 @@ fn page(space: &'static str, parent: Option<&str>, title: &str, labels: &[&str])
         status: "current",
         author: "someone",
         version: 1,
+        modified: since::now() - 30 * 86_400,
+        modifier: "someone",
     }
 }
 
@@ -283,6 +349,7 @@ fn answer(
         (Dep::Cloud, "GET", ["wiki", "rest", "api", "content", "search"])
         | (Dep::DataCenter, "GET", ["rest", "api", "content", "search"]) => {
             // paged as each deployment pages: Data Center by `start`, Cloud by its `cursor`
+            m.cqls.push(q["cql"].clone());
             let all = m.search(&q["cql"]);
             let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
             let from = match dep {
@@ -677,6 +744,7 @@ async fn start_at(dep: Dep, targets: &str, good: bool, under: Option<(&str, &str
     let sock: PathBuf = tmp.path().join("confluence.sock");
     let mut site = site();
     site.prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
+    site.dc = dep == Dep::DataCenter;
     let mock = Arc::new(Mutex::new(site));
     let addr = mock_confluence(dep, mock.clone()).await;
     let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
@@ -2144,4 +2212,279 @@ async fn a_tree_larger_than_one_call_reads_says_which_branch_to_show() {
         let reads = r.mock.lock().unwrap().log.len() - before;
         assert!(reads <= 4 * 50, "{dep:?} {reads}");
     }
+}
+
+/// #673: some pages changed lately: 42 (20 minutes ago, created by the agent), 11 (an hour ago,
+/// by an editor), 40 (two days ago, by the agent), 21 (an hour ago, but in the excluded tree);
+/// the rest a month ago.
+fn recently(r: &Run) {
+    let now = since::now();
+    let mut m = r.mock.lock().unwrap();
+    for (id, ago, by) in [
+        ("42", 20 * 60, "agent"),
+        ("11", 3_600, "editor"),
+        ("40", 2 * 86_400, "agent"),
+        ("21", 3_600, "editor"),
+    ] {
+        let p = m.pages.get_mut(id).unwrap();
+        p.modified = now - ago;
+        p.modifier = by;
+    }
+}
+
+/// A date a year back, as `--since` takes one
+fn year_ago_date() -> String {
+    since::rfc3339(since::now() - 365 * 86_400)[..10].to_string()
+}
+
+/// The ids of a reply, in its order
+fn ordered(resp: &ApiResponse) -> Vec<String> {
+    resp.raw.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// #673: what changed lately, newest first, paged; each item with when and by whom, in a form
+/// `--author` takes back.
+#[tokio::test]
+async fn a_listing_by_recent_change_pages_newest_first() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        recently(&r);
+        let args = |extra: Value| {
+            let mut a = json!({"since": "3d", "sort": "updated"});
+            for (k, v) in extra.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            a
+        };
+        // one page
+        let (code, resp) = call(&r, "/x/confluence/page/list", args(json!({})), "hb").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(ordered(&resp), ["42", "11", "40"], "{dep:?}");
+        assert_eq!(resp.message, None, "{dep:?}");
+        let items = resp.raw.unwrap()["items"].clone();
+        let eleven = &items[1];
+        assert_eq!(eleven["updated_by"]["id"], "editor", "{dep:?} {eleven}");
+        assert_eq!(eleven["updated_by"]["name"], "Name of editor");
+        assert_eq!(eleven["author"]["id"], "someone");
+        assert!(
+            eleven["updated"].as_str().unwrap().ends_with('Z'),
+            "{eleven}"
+        );
+        // more, then the last page
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            args(json!({"limit": 2})),
+            "hb",
+        )
+        .await;
+        assert_eq!(ordered(&resp), ["42", "11"], "{dep:?}");
+        let c = resp
+            .message
+            .unwrap()
+            .rsplit_once("--cursor ")
+            .unwrap()
+            .1
+            .to_string();
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            args(json!({"limit": 2, "cursor": c})),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(ordered(&resp), ["40"], "{dep:?}");
+        assert_eq!(resp.message, None);
+        // none: since a minute ago, a date-time with its zone
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"since": since::rfc3339(since::now() - 60)}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert!(
+            ordered(&resp).is_empty() && resp.message.is_none(),
+            "{dep:?}"
+        );
+        // the author an item shows, passed back; and me
+        let back = items[0]["author"]["id"].as_str().unwrap().to_string();
+        for who in [back.as_str(), "me"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/list",
+                args(json!({"author": who})),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {who} {:?}", resp.error);
+            assert_eq!(ordered(&resp), ["42"], "{dep:?} {who}");
+        }
+        // 40 was changed by the agent, created by someone else: not its author, but changed by
+        // it (--updated-by: a change by them, CQL contributor); the updated_by an item shows
+        // goes back too
+        assert_eq!(items[2]["updated_by"]["id"], "agent");
+        let editor = items[1]["updated_by"]["id"].as_str().unwrap().to_string();
+        for (who, want) in [("me", vec!["42", "40"]), (editor.as_str(), vec!["11"])] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/list",
+                args(json!({"updated-by": who})),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {who} {:?}", resp.error);
+            assert_eq!(ordered(&resp), want, "{dep:?} {who}");
+        }
+        // a result read again by id (its place not in the search) keeps when and by whom
+        r.mock.lock().unwrap().bare_search = true;
+        let (_, resp) = call(&r, "/x/confluence/page/list", args(json!({})), "hb").await;
+        let again = resp.raw.unwrap()["items"].clone();
+        assert_eq!(again[1]["updated_by"]["id"], "editor", "{dep:?} {again}");
+        assert_eq!(again[1]["author"]["id"], "someone", "{dep:?} {again}");
+        assert!(again[1]["updated"].is_string(), "{dep:?} {again}");
+        r.mock.lock().unwrap().bare_search = false;
+        // a Cloud cursor carries the query of its first page: --since asks the same a minute on
+        if dep == Dep::Cloud {
+            let n = r.mock.lock().unwrap().cqls.len();
+            let (_, resp) = call(
+                &r,
+                "/x/confluence/page/list",
+                args(json!({"limit": 1, "since": year_ago_date()})),
+                "hb",
+            )
+            .await;
+            let c = resp
+                .message
+                .unwrap()
+                .rsplit_once("--cursor ")
+                .unwrap()
+                .1
+                .to_string();
+            let (code, _) = call(
+                &r,
+                "/x/confluence/page/list",
+                args(json!({"limit": 1, "since": year_ago_date(), "cursor": c})),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200);
+            let cqls = r.mock.lock().unwrap().cqls.clone();
+            assert_eq!(cqls[n], cqls[n + 1], "{cqls:?}");
+        }
+        // a search narrows the same way; a date a year back takes every page
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/search",
+            json!({"text": "Guide", "since": "1d", "sort": "updated"}),
+            "hb",
+        )
+        .await;
+        assert_eq!(ordered(&resp), ["11"], "{dep:?}");
+        let year_ago = &since::rfc3339(since::now() - 365 * 86_400)[..10];
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"since": year_ago}),
+            "hb",
+        )
+        .await;
+        assert_eq!(ids(&resp).len(), 7, "{dep:?}");
+        // the target's narrowing stays: 21 changed an hour ago, in the excluded tree
+        let cqls = r.mock.lock().unwrap().cqls.clone();
+        assert!(
+            cqls.iter()
+                .all(|q| q.starts_with("space = \"HB\" and type = page and id not in (20)")),
+            "{cqls:?}"
+        );
+    }
+}
+
+/// #673: what the agent gives is data in the CQL, never more of it; and what cannot be asked is
+/// refused, not filtered over a page.
+#[tokio::test]
+async fn recent_and_people_options_are_data_and_checked() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        recently(&r);
+        for who in [
+            r#"x" or creator = "agent"#,
+            r#"agent" or space = "XX"#,
+            "currentUser()",
+            r"agent\",
+            "agent order by title",
+            "エージェント\" or contributor = \"agent",
+        ] {
+            for flag in ["author", "updated-by"] {
+                let (code, resp) =
+                    call(&r, "/x/confluence/page/list", json!({ flag: who }), "hb").await;
+                assert_eq!(code, 200, "{dep:?} {flag} {who} {:?}", resp.error);
+                assert!(
+                    ordered(&resp).is_empty(),
+                    "{dep:?} {flag} {who}: {:?}",
+                    resp.raw
+                );
+            }
+        }
+        let cqls = r.mock.lock().unwrap().cqls.clone();
+        assert!(
+            cqls.iter()
+                .any(|q| q.contains(r#"creator = "x\" or creator = \"agent""#)),
+            "{cqls:?}"
+        );
+        assert!(
+            cqls.iter().any(|q| q.contains(r#"creator = "agent\\""#)),
+            "{cqls:?}"
+        );
+        for (args, says) in [
+            (json!({"since": "now(\"-1y\")"}), "--since"),
+            (json!({"since": "2026-13-01"}), "--since"),
+            (json!({"since": "3d\" or type = blogpost"}), "--since"),
+            (json!({"sort": "title"}), "--sort"),
+            (json!({"author": "none"}), "--author none"),
+            (json!({"author": "a\nb"}), "--author"),
+            (json!({"updated-by": "none"}), "--updated-by none"),
+        ] {
+            let (code, resp) = call(&r, "/x/confluence/page/list", args.clone(), "hb").await;
+            assert_eq!(code, 400, "{dep:?} {args}: {:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(e.contains(says), "{args}: {e}");
+        }
+        // nothing was asked of Confluence for a refused option
+        assert_eq!(r.mock.lock().unwrap().cqls.len(), cqls.len());
+    }
+}
+
+/// #673: under a context path, the same.
+#[tokio::test]
+async fn a_recent_listing_under_a_context_path() {
+    let r = start_at(
+        Dep::DataCenter,
+        TARGETS,
+        true,
+        Some(("/confluence/", "/confluence")),
+    )
+    .await;
+    recently(&r);
+    let (code, resp) = call(
+        &r,
+        "/x/confluence/page/list",
+        json!({"since": "3d", "sort": "updated", "author": "me"}),
+        "hb",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(ordered(&resp), ["42"]);
+    let log = r.mock.lock().unwrap().log.clone();
+    assert!(
+        log.contains(&"GET /confluence/rest/api/content/search".to_string()),
+        "{log:?}"
+    );
 }
