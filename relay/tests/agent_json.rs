@@ -40,6 +40,12 @@ fn relay_answering(body: String) -> std::net::SocketAddr {
 
 /// `sgw-agent hb page list --target docs [--json]` against a relay that answers with `reply`.
 fn run(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String) {
+    let (stdout, stderr, code) = run_raw(dir, reply, json);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    (stdout, stderr)
+}
+
+fn run_raw(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String, Option<i32>) {
     let addr = relay_answering(reply.to_string());
     let env_file = dir.join("env");
     std::fs::write(
@@ -74,10 +80,10 @@ fn run(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String) {
         c.arg("--json");
     }
     let out = c.output().unwrap();
-    assert!(out.status.success(), "{out:?}");
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
     )
 }
 
@@ -127,8 +133,21 @@ fn json_stdout_is_one_document_whatever_the_message() {
         // without --json, as before: the items, then the message
         let dir = tempfile::tempdir().unwrap();
         let (stdout, _) = run(dir.path(), reply, false);
-        if let Some(m) = message {
-            assert!(stdout.trim_end().ends_with(m), "{what}: {stdout}");
+        // scripts read this: the whole text is pinned for the two shapes
+        match what {
+            "more" => assert_eq!(stdout, "1 Home\nmore: --next 34\n"),
+            "tree" => assert_eq!(stdout, "1 Home\n  2 Sub\ndates read in Asia/Tokyo\n"),
+            _ => {}
         }
     }
+}
+
+#[test]
+fn json_failure_is_stderr_and_exit_1_with_empty_stdout() {
+    let reply = serde_json::json!({"ok": false, "error": "the target is refused by the operator"});
+    let dir = tempfile::tempdir().unwrap();
+    let (stdout, stderr, code) = run_raw(dir.path(), reply, true);
+    assert_eq!(stdout, "");
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("refused"), "{stderr}");
 }

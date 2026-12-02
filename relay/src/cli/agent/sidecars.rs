@@ -335,7 +335,6 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     }
     match render_target_reply(&resp, call.json) {
         Some(text) => println!("{text}"),
-        None if call.json => println!("{}", json_reply(&resp)),
         None => print_response(&resp),
     }
     Ok(0)
@@ -364,7 +363,7 @@ fn lines_of(items: &[Value]) -> Option<String> {
 /// the gateway's `{target, items}` shape only, so what a sidecar of one's own returns as `data`
 /// (which may hold an `items` of its own) prints as it did. #670: items that each carry a `line`
 /// print as those lines, unless `json`. #693: with `json` the reply is one JSON document, the
-/// message included (`json_reply`).
+/// message in it (`json_reply`).
 ///
 /// #678: otherwise, unless `json`, an item's `text` (an issue or a page as text) is printed as
 /// text after the JSON, not as a JSON string with `\n` in it; control characters other than line
@@ -377,7 +376,7 @@ pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) ->
     // #693: `--json` is one JSON document and nothing after it: the gateway's message (the
     // cursor, the zone the dates were read in) goes in it as `message`
     if json {
-        return Some(json_reply(resp));
+        return Some(json_reply(raw, resp.message.as_deref()));
     }
     let mut text = match lines_of(items) {
         Some(lines) => lines,
@@ -411,26 +410,14 @@ pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) ->
     Some(text)
 }
 
-/// #693: the reply as the one JSON document `--json` prints: `raw` as it is, with the gateway's
-/// message as `message`. A `raw` that is not an object, or already has a `message` of its own
-/// (a sidecar of one's own may return one), is wrapped as `{"data": raw, "message": ...}` so
-/// neither is lost; a reply without `raw` is `{"message": ...}` alone.
-fn json_reply(resp: &crate::api::types::ApiResponse) -> String {
-    let doc = match (&resp.raw, &resp.message) {
-        (Some(Value::Object(o)), Some(m)) if !o.contains_key("message") => {
-            let mut o = o.clone();
-            o.insert("message".into(), Value::from(m.clone()));
-            Value::Object(o)
-        }
-        (Some(raw), Some(m)) if !raw.is_object() || raw.get("message").is_some() => {
-            serde_json::json!({"data": raw, "message": m})
-        }
-        (Some(raw), _) if raw.is_object() => raw.clone(),
-        (Some(raw), None) => serde_json::json!({"data": raw}),
-        (None, Some(m)) => serde_json::json!({"message": m}),
-        (None, None) => serde_json::json!({}),
-        (Some(raw), Some(m)) => serde_json::json!({"data": raw, "message": m}),
-    };
+/// #693: the reply as the one JSON document `--json` prints: the gateway's `{target, items}` as
+/// it is, with the gateway's message (if any) added as `message`. A target command's reply
+/// always has that shape (`forge/command.rs`), and only target commands take `--json`.
+fn json_reply(raw: &Value, message: Option<&str>) -> String {
+    let mut doc = raw.clone();
+    if let (Some(o), Some(m)) = (doc.as_object_mut(), message) {
+        o.insert("message".into(), Value::from(m));
+    }
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
@@ -546,25 +533,6 @@ mod tests {
             doc.as_object_mut().unwrap().remove("message");
             assert_eq!(doc, raw);
         }
-        // a `message` of the sidecar's own is kept: the reply is wrapped, not overwritten
-        let mine = serde_json::json!({"target": "ops", "items": [], "message": "mine"});
-        let resp = crate::api::types::ApiResponse {
-            message: Some("more: --next 34".into()),
-            raw: Some(mine.clone()),
-            ..Default::default()
-        };
-        let doc: Value = serde_json::from_str(&render_target_reply(&resp, true).unwrap()).unwrap();
-        assert_eq!(
-            doc,
-            serde_json::json!({"data": mine, "message": "more: --next 34"})
-        );
-        // not the target shape: still one document
-        let own = crate::api::types::ApiResponse {
-            message: Some("noted".into()),
-            ..Default::default()
-        };
-        let doc: Value = serde_json::from_str(&json_reply(&own)).unwrap();
-        assert_eq!(doc, serde_json::json!({"message": "noted"}));
     }
 
     /// #670: a tree prints as the tree, then its message; --json, or an item without a line, as
