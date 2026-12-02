@@ -57,6 +57,92 @@ pub const REQUEST_CAP: usize = 8 * 1024 * 1024;
 /// (30 s each); a call can make several, so this is a ceiling, not a per-hop budget.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// #594: the protocol versions this gateway speaks, oldest first. A sidecar says in `/describe`
+/// which one it speaks; one outside this list is not connected.
+pub const PROTOCOLS: &[u32] = &[1];
+/// #594: the optional features this gateway offers a sidecar. None yet in protocol 1.
+pub const FEATURES: &[&str] = &[];
+/// #594: the header every request to a sidecar carries: [`PROTOCOLS`], comma-separated.
+pub const PROTOCOL_HEADER: &str = "sekimore-protocol";
+/// #594: the header every request to a sidecar carries: [`FEATURES`], comma-separated.
+pub const FEATURES_HEADER: &str = "sekimore-features";
+
+fn joined<T: ToString>(xs: &[T]) -> String {
+    xs.iter().map(T::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// #594: the part of `/describe` that keeps its shape in every protocol version, read before the
+/// rest so that a sidecar of another version is told so rather than "not readable".
+#[derive(Deserialize)]
+struct Handshake {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    protocol: Option<u32>,
+    #[serde(default)]
+    features: Vec<String>,
+}
+
+/// #594: a sidecar's `/describe`, read when the gateway can work with its protocol. The error is
+/// for the operator: what is wrong and what to update.
+///
+/// A describe without `protocol` is from before versions were negotiated (0.3.0, 0.3.1). It is
+/// accepted as that protocol, without optional features, and one line asks to update it.
+pub fn read_describe(raw: &[u8], name: &str) -> Result<Describe, String> {
+    let h: Handshake =
+        serde_json::from_slice(raw).map_err(|e| format!("its /describe is not readable: {e}"))?;
+    check_protocol(&h, name)?;
+    let mut d: Describe =
+        serde_json::from_slice(raw).map_err(|e| format!("its /describe is not readable: {e}"))?;
+    if d.protocol.is_none() {
+        d.features.clear();
+        log::warn!(
+            "the {name} sidecar ({name} {}) speaks no protocol version, so it is used as a sidecar of 0.3.0; update it to the gateway's release (sekimore-gw {}), then run `sgw recreate`",
+            d.version.escape_debug(),
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
+    Ok(d)
+}
+
+/// How a describe's protocol is logged.
+pub(crate) fn protocol_of(d: &Describe) -> String {
+    match d.protocol {
+        Some(p) => format!("protocol {p}"),
+        None => "no protocol (0.3.0)".into(),
+    }
+}
+
+/// #594: whether the gateway can work with the protocol a sidecar names and, when it cannot, what
+/// to update. A feature is a word; one the gateway does not know is ignored.
+fn check_protocol(d: &Handshake, name: &str) -> Result<(), String> {
+    // before versions were negotiated: no features, and nothing more to check
+    let Some(p) = d.protocol else {
+        return Ok(());
+    };
+    if let Some(f) = d.features.iter().find(|f| !crate::config::valid_word(f)) {
+        return Err(format!(
+            "feature {f:?} must be lower-case letters, digits, _ and -, starting with a letter"
+        ));
+    }
+    if PROTOCOLS.contains(&p) {
+        return Ok(());
+    }
+    let newest = PROTOCOLS[PROTOCOLS.len() - 1];
+    let theirs = format!("protocol {p}");
+    let update = if p > newest {
+        format!("update the gateway (sgw update, then sgw recreate), or use a {name} sidecar that speaks protocol {newest}")
+    } else {
+        format!("update the {name} sidecar to one that speaks protocol {newest}, then ask a human to run `sgw recreate`")
+    };
+    Err(format!(
+        "the sidecar ({name} {}) speaks {theirs}, and this gateway (sekimore-gw {}) speaks protocol {}; {update}",
+        d.version.escape_debug(),
+        env!("CARGO_PKG_VERSION"),
+        joined(PROTOCOLS).replace(',', ", ")
+    ))
+}
+
 /// The upstream a call is about.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UpstreamApi {
@@ -196,6 +282,10 @@ pub struct Reply {
     /// host, and the gateway is to fetch it and finish the answer
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fetch: Option<Fetch>,
+    /// #594: in place of a result, what the sidecar does not have (a query or an operation added
+    /// after it was built). The gateway refuses what needed it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
     #[serde(default)]
     pub calls: Vec<CallRecord>,
 }
@@ -205,6 +295,13 @@ pub struct Reply {
 pub struct Describe {
     pub name: String,
     pub version: String,
+    /// #594: the protocol version the sidecar speaks with this gateway, one of those the request's
+    /// [`PROTOCOL_HEADER`] lists. Absent from a sidecar built before versions were negotiated
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
+    /// #594: the optional features the sidecar has
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
     pub resources: Vec<String>,
     /// #480: one line for the sidecar's entry in `sgw-agent --help`. Optional; without it the CLI
     /// lists the sidecar's commands there
@@ -241,6 +338,8 @@ pub(crate) async fn exchange(
             .uri(path)
             .header(hyper::header::HOST, "sidecar")
             .header(hyper::header::CONTENT_TYPE, "application/json")
+            .header(PROTOCOL_HEADER, joined(PROTOCOLS))
+            .header(FEATURES_HEADER, joined(FEATURES))
             .body(Full::new(body))
             .map_err(|e| format!("request: {e}"))?;
         let resp = send
@@ -279,9 +378,9 @@ pub struct SocketRelay {
     declared: Vec<String>,
     /// #485: follows a `fetch` the sidecar hands back, from the gateway
     fetcher: Arc<Fetcher>,
-    /// Whether `/describe` has been read and matched. Not cached when it fails: the sidecar may
-    /// simply not be up yet, and the next call should look again
-    checked: tokio::sync::Mutex<bool>,
+    /// `/describe`, once read and matched. Not cached when it fails: the sidecar may simply not
+    /// be up yet, and the next call should look again
+    checked: tokio::sync::Mutex<Option<Arc<Describe>>>,
 }
 
 impl SocketRelay {
@@ -302,7 +401,7 @@ impl SocketRelay {
             audit,
             declared,
             fetcher,
-            checked: tokio::sync::Mutex::new(false),
+            checked: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -354,17 +453,16 @@ impl SocketRelay {
     }
 
     /// Read `/describe` once and hold the sidecar to the configuration.
-    async fn check(&self) -> Result<(), ApiError> {
-        let mut ok = self.checked.lock().await;
-        if *ok {
-            return Ok(());
+    async fn check(&self) -> Result<Arc<Describe>, ApiError> {
+        let mut held = self.checked.lock().await;
+        if let Some(d) = held.as_ref() {
+            return Ok(d.clone());
         }
         let raw = self
             .exchange(Method::GET, "/describe", Bytes::new())
             .await
             .map_err(|e| self.unavailable(&e))?;
-        let d: Describe = serde_json::from_slice(&raw)
-            .map_err(|e| self.refused(format!("its /describe is not readable: {e}")))?;
+        let d = read_describe(&raw, &self.name).map_err(|e| self.refused(e))?;
         if d.name != self.name {
             return Err(self.refused(format!(
                 "it names itself {:?}, and relay.sidecars names it {:?}",
@@ -389,18 +487,40 @@ impl SocketRelay {
             ));
         }
         log::info!(
-            "{} relay sidecar {} at {} serves {}",
+            "{} relay sidecar {} at {} speaks {} and serves {}",
             self.name,
             d.version,
             self.socket.display(),
+            protocol_of(&d),
             d.resources.join(" ")
         );
-        *ok = true;
-        Ok(())
+        let d = Arc::new(d);
+        *held = Some(d.clone());
+        Ok(d)
     }
 
-    async fn post<T: Serialize>(&self, path: &str, body: &T) -> Result<Reply, ApiError> {
-        self.check().await?;
+    /// #594: the sidecar answered that it does not have what was asked. What needed it is not
+    /// done; the describe is read again on the next call, in case the sidecar is replaced.
+    async fn unsupported(&self, d: &Describe, what: &str) -> ApiError {
+        *self.checked.lock().await = None;
+        ApiError {
+            status: StatusCode::NOT_IMPLEMENTED,
+            message: format!(
+                "the {name} relay sidecar ({name} {}) does not support {}, so the operation is not done; update it to the gateway's release (sekimore-gw {}), then ask a human to run `sgw recreate`",
+                d.version.escape_debug(),
+                what.escape_debug(),
+                env!("CARGO_PKG_VERSION"),
+                name = self.name,
+            ),
+        }
+    }
+
+    async fn post<T: Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<(Arc<Describe>, Reply), ApiError> {
+        let d = self.check().await?;
         let bytes = serde_json::to_vec(body).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("encode a request for the {} sidecar: {e}", self.name),
@@ -426,7 +546,10 @@ impl SocketRelay {
                 ],
             );
         }
-        Ok(reply)
+        if let Some(what) = &reply.unsupported {
+            return Err(self.unsupported(&d, what).await);
+        }
+        Ok((d, reply))
     }
 
     /// #485: fetch what the sidecar could not reach, and finish the operation with it. Only for
@@ -449,9 +572,9 @@ impl SocketRelay {
         Ok(f.then.finish(&body))
     }
 
-    /// A sidecar from before a query was added refuses it as a request it cannot read. Said
-    /// plainly, since the decision that needed the answer is not made (#553: `pr merge`). Only in
-    /// the window between updating one and the other: `sgw recreate` moves both.
+    /// A sidecar without a protocol version (0.3.0, 0.3.1) refuses a query added after it as a
+    /// request it cannot read. Said plainly, since the decision that needed the answer is not made
+    /// (#553: `pr merge`).
     fn older_than_the_gateway(&self, query: &Query, e: &WireError) -> Option<ApiError> {
         let kind = serde_json::to_value(query).ok()?;
         let kind = kind.get("query")?.as_str()?;
@@ -491,7 +614,7 @@ impl ForgeRelay for SocketRelay {
             req: req.clone(),
             resolved: resolved.clone(),
         };
-        let reply = self.post("/call", &body).await?;
+        let (_, reply) = self.post("/call", &body).await?;
         if let Some(e) = reply.error {
             return Err(e.into_api());
         }
@@ -508,11 +631,15 @@ impl ForgeRelay for SocketRelay {
             token: self.token().await?,
             grant: grant.map(WireGrant::of),
         };
-        let reply = self.post("/query", &body).await?;
+        let (d, reply) = self.post("/query", &body).await?;
         if let Some(e) = reply.error {
-            return Err(self
-                .older_than_the_gateway(query, &e)
-                .unwrap_or_else(|| e.into_api()));
+            // a sidecar without a protocol version answers a query it does not know with its own
+            // parse error, not `unsupported`
+            let older = d
+                .protocol
+                .is_none()
+                .then(|| self.older_than_the_gateway(query, &e));
+            return Err(older.flatten().unwrap_or_else(|| e.into_api()));
         }
         reply.answer.ok_or_else(|| self.missing("answer"))
     }
@@ -535,7 +662,7 @@ impl ForgeRelay for SocketRelay {
             title: title.to_string(),
             body: body.to_string(),
         };
-        let reply = self
+        let (_, reply) = self
             .post("/open-pr", &req)
             .await
             .map_err(OpenPrError::CreateFailed)?;
@@ -610,6 +737,9 @@ impl Sidecar {
         Describe {
             name: "github".into(),
             version: env!("CARGO_PKG_VERSION").into(),
+            // built with the gateway: it speaks the newest protocol the gateway does
+            protocol: PROTOCOLS.last().copied(),
+            features: Vec::new(),
             resources: [
                 "pr", "issue", "project", "repo", "ci", "release", "search", "security",
             ]
@@ -701,6 +831,11 @@ impl Sidecar {
         let mut reply = match (out, deferred.take()) {
             (_, Some(f)) => Reply {
                 fetch: Some(f),
+                ..Reply::default()
+            },
+            // #594: an operation this build does not have
+            (Err(e), None) if e.status == StatusCode::NOT_IMPLEMENTED => Reply {
+                unsupported: Some(format!("the operation {}", r.op)),
                 ..Reply::default()
             },
             (Ok(resp), None) => Reply {
@@ -805,7 +940,13 @@ impl Sidecar {
                     },
                     "/query" => match serde_json::from_slice(&body) {
                         Ok(r) => self.handle_query(r).await,
-                        Err(e) => error_reply(StatusCode::BAD_REQUEST, &e.to_string()),
+                        Err(e) => match unknown_query(&body) {
+                            Some(kind) => Reply {
+                                unsupported: Some(format!("the query {kind}")),
+                                ..Reply::default()
+                            },
+                            None => error_reply(StatusCode::BAD_REQUEST, &e.to_string()),
+                        },
                     },
                     _ => match serde_json::from_slice(&body) {
                         Ok(r) => self.handle_open_pr(r).await,
@@ -823,6 +964,13 @@ impl Sidecar {
 fn token_key(token: &str) -> String {
     use sha2::Digest;
     hex::encode(sha2::Sha256::digest(token.as_bytes()))
+}
+
+/// #594: the name of a query this build does not know, from a request it could not read.
+fn unknown_query(body: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let kind = v.get("query")?.get("query")?.as_str()?;
+    (!Query::KINDS.contains(&kind)).then(|| kind.to_string())
 }
 
 fn error_reply(status: StatusCode, message: &str) -> Reply {

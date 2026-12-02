@@ -411,6 +411,7 @@
   "sgw.no_port": "service '{service}' publishes no host port for {port}",
   "sgw.waiting": "waiting for the gateway",
   "sgw.sgw_older": "sgw {sgw} is older than the project's pin, {pin} ({file}): run sgw update",
+  "sgw.sidecar_pin_off": "docker-compose.relay.yml pins the sidecars at {pins}, docker-compose.yml the gateway at {gw}: run sgw update --apply",
   "sgw.recreated": "done. reload the Web UI's Relay tab (or run: sgw check)",
   "sgw.recreate.dev_setup": "== dev: pointing the running dev container at the new gateway (sgw-agent setup)",
   "sgw.recreate.dev_setup_failed": "the setup in dev did not finish; dev may still name the old gateway. Run: sgw refresh (or restart the dev container)",
