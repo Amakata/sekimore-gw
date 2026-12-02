@@ -99,8 +99,8 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | コマンド | 権限 |
 |---|---|
 | `page show --page <id>` — ページをテキストで表示 | `read` |
-| `page list [--under <id>] [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |
 | `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから） | `read` |
 | `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
@@ -109,6 +109,27 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` を渡すと、その間に変わったページは拒否する | `update` |
 
 権限は対象ごとに 1 つずつ与える（`allow`）。
+
+## 最近の変更と人
+
+`page list` と `page search` は次を取る。組み合わせてよい（#673）。
+
+| オプション | 意味 | 足す CQL |
+|---|---|---|
+| `--since <when>` | その時刻以降に変わったもの（分単位） | `lastmodified >= now("-<分>m")` |
+| `--sort updated` | 新しく変わった順 | `order by lastmodified desc` |
+| `--author <who>` | その人が作った | `creator = …` |
+| `--updated-by <who>` | 拒否する。CQL で絞れるのは一度でも編集した人（`contributor`）で、最後に変えた人ではない | — |
+
+- `<when>`: 日付（`2026-12-01`。UTC の 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
+  今からさかのぼる期間（`12h`、`3d`、`2w`）。それ以外は拒否する。Confluence の現在時刻からの分で
+  送るので、アカウントのタイムゾーンは関係しない
+- `<who>`: `me`（`currentUser()`）、または項目が示す `author.id` / `updated_by.id`（Cloud は
+  `accountId`、Data Center はユーザー名）。CQL の文字列として引用して送る
+- `--sort` なしは従来どおり、一覧はタイトル順、検索は関連度順
+- 各項目に `updated`、`updated_by`、`author`（`{id, name}`）を付ける
+- 対象の絞り込みは常にクエリに入る。これらはさらに絞るだけ
+- `--cursor` で続きを読むときは同じオプションを付ける。読んでいる間に変わったページは順番が動くことがある
 
 ## 対象
 
@@ -157,7 +178,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | | Cloud | Data Center |
 |---|---|---|
 | ページ | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`、`GET /wiki/api/v2/pages/{id}/ancestors`、`GET /wiki/api/v2/pages/{id}/labels`、`GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
-| 一覧、検索 | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version` | `GET /rest/api/content/search?…`（同じ） |
+| 一覧、検索 | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version,history` | `GET /rest/api/content/search?…`（同じ） |
 | 子、ツリー | 検索に `parent in (…)` を付けて 1 階層ずつ。スペースの最上位は `GET /wiki/rest/api/space/{key}/content/page?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
 | コメント | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content`（`type: comment`） |
 | 作成 | `GET /wiki/api/v2/spaces?keys=…`、`POST /wiki/api/v2/pages` | `POST /rest/api/content`（`type: page`） |

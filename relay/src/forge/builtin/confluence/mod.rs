@@ -41,6 +41,7 @@ pub mod tree;
 
 use serde_json::{json, Map, Value};
 
+use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
@@ -325,9 +326,72 @@ fn place(p: &Page, mut v: Value) -> Value {
     v
 }
 
-/// A page in a listing: no text of its own.
+/// A page in a listing: no text of its own. #673: when it last changed and by whom, and who
+/// created it, each person with the id `--author` takes back.
 fn summary(p: &Page) -> Value {
-    place(p, json!({"id": p.id, "title": p.title}))
+    let mut v = place(p, json!({"id": p.id, "title": p.title}));
+    let who = |x: &api::Person| json!({"id": x.id, "name": x.name});
+    if let Some(u) = &p.updated {
+        v["updated"] = json!(u);
+    }
+    if let Some(x) = &p.updated_by {
+        v["updated_by"] = who(x);
+    }
+    if let Some(x) = &p.author {
+        v["author"] = who(x);
+    }
+    v
+}
+
+/// #673: `--since`, `--sort`, `--author`, `--updated-by` of a listing, read and checked.
+struct Recent {
+    /// `--since`, as whole minutes back from now
+    minutes: Option<i64>,
+    sort: bool,
+    author: Option<Who>,
+}
+
+impl Recent {
+    fn read(call: &Call<'_>) -> Result<Self, WireError> {
+        let minutes = match call.arg_str("since") {
+            Some(w) => {
+                let now = since::now();
+                Some(since::minutes_back(since::parse(w, now).map_err(bad)?, now))
+            }
+            None => None,
+        };
+        let sort = match call.arg_str("sort") {
+            None => false,
+            Some("updated") => true,
+            Some(o) => return Err(bad(format!("--sort {o:?}: the order taken is updated"))),
+        };
+        // CQL has `contributor` (anyone who edited it, ever) and nothing for the last change:
+        // refused rather than answered with what was not asked
+        if call.arg_str("updated-by").is_some() {
+            return Err(bad(
+                "--updated-by is not supported for Confluence: CQL cannot filter on who changed a page last; use --since with --sort updated and read each item's updated_by",
+            ));
+        }
+        let author = call
+            .arg_str("author")
+            .map(|w| since::who("author", w, false).map_err(bad))
+            .transpose()?;
+        Ok(Recent {
+            minutes,
+            sort,
+            author,
+        })
+    }
+}
+
+/// A person in CQL: the account the sidecar signs in as, or an id as data.
+fn who_cql(w: &Who) -> String {
+    match w {
+        Who::Me => "currentUser()".into(),
+        Who::Id(id) => quote(id),
+        // `none` is refused for --author when it is read
+        Who::Nobody => quote(""),
+    }
 }
 
 /// #669: how many results of a page of them are left out, for the agent, when none is kept: a
@@ -381,7 +445,26 @@ impl Confluence {
                 )));
             }
             cql.push_str(&format!(" and text ~ {}", quote(t)));
-        } else {
+        }
+        let recent = Recent::read(call)?;
+        if let Some(a) = &recent.author {
+            cql.push_str(&format!(" and creator = {}", who_cql(a)));
+        }
+        // #679: a cursor is the agent's for this target and this query only — the query as the
+        // agent asked it: `--since 3d` is the same listing a minute later
+        let key = format!(
+            "{}\n{cql}\n{}\n{}",
+            call.target()?.name,
+            call.arg_str("since").unwrap_or_default(),
+            recent.sort
+        );
+        if let Some(m) = recent.minutes {
+            // relative to Confluence's clock: a date in CQL is the account's time zone's
+            cql.push_str(&format!(" and lastmodified >= now(\"-{m}m\")"));
+        }
+        if recent.sort {
+            cql.push_str(" order by lastmodified desc");
+        } else if text.is_none() {
             cql.push_str(" order by title");
         }
         let limit = match call.args.get("limit").and_then(Value::as_i64) {
@@ -389,8 +472,6 @@ impl Confluence {
             Some(n) if (1..=LIMIT_MAX).contains(&n) => n,
             Some(_) => return Err(bad(format!("--limit: 1 to {LIMIT_MAX}"))),
         };
-        // #679: a cursor is the agent's for this target and this query only
-        let key = format!("{}\n{cql}", call.target()?.name);
         let cursor = match call.arg_str("cursor").filter(|c| !c.is_empty()) {
             None => None,
             Some(c) => Some(cursor::take(&key, c).map_err(bad)?),
@@ -748,14 +829,15 @@ impl Builtin for Confluence {
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
              - `sgw-agent {name} page show --target <t> --page <id>` shows a page as text (target, read)\n\
-             - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
+             - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` shows the target's pages as a tree, each item one `line` of it; a deeper branch is folded as `… (N children)` (target, read)\n\
-             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [--limit <n>] [--cursor <c>]` searches the target's pages (target, read)\n\
+             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
+             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by` is refused: Confluence cannot filter on who changed a page last. Each item shows `updated`, `updated_by` and `author`.\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
@@ -785,6 +867,14 @@ impl Builtin for Confluence {
                     false,
                 ),
             ]
+            .into_iter()
+            // #673
+            .chain(since::args())
+            .chain([
+                since::who_arg("author", "Created by: me, or the author.id a listing shows"),
+                since::who_arg("updated-by", "Not supported for Confluence; refused"),
+            ])
+            .collect::<Vec<_>>()
         };
         let target =
             |name: &str, about: &str, permission: &str, args: Vec<ArgSpec>, locate| CommandSpec {

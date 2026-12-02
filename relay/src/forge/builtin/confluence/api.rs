@@ -62,6 +62,29 @@ pub struct Page {
     pub body: Option<String>,
     /// Whether the credential's account created it, when that was asked
     pub own: Option<bool>,
+    /// #673: when it last changed, as Confluence writes it
+    pub updated: Option<String>,
+    /// #673: who changed it last, and who created it, each as `--author` takes one back
+    pub updated_by: Option<Person>,
+    pub author: Option<Person>,
+}
+
+/// #673: a person as a listing shows one: the id `--author` takes back (Cloud's `accountId`,
+/// Data Center's user name) and the name shown.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+}
+
+fn person(u: &Value) -> Option<Person> {
+    let id = [&u["accountId"], &u["username"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))?;
+    Some(Person {
+        id: id.to_string(),
+        name: u["displayName"].as_str().unwrap_or(id).to_string(),
+    })
 }
 
 impl Page {
@@ -212,6 +235,9 @@ pub fn from_v1(v: &Value) -> Option<Page> {
         creator,
         body: v["body"]["storage"]["value"].as_str().map(String::from),
         own: None,
+        updated: v["version"]["when"].as_str().map(String::from),
+        updated_by: person(&v["version"]["by"]),
+        author: person(&v["history"]["createdBy"]),
     })
 }
 
@@ -386,7 +412,7 @@ impl<'a> Api<'a> {
         cursor: Option<&str>,
     ) -> Result<Found, WireError> {
         let mut path = format!(
-            "{}/content/search?cql={}&limit={limit}&expand=space,ancestors,metadata.labels,version",
+            "{}/content/search?cql={}&limit={limit}&expand=space,ancestors,metadata.labels,version,history",
             self.v1(),
             enc(cql)
         );
