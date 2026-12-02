@@ -12,9 +12,10 @@
 //! | Update | `PUT /wiki/api/v2/pages/{id}` | `PUT /rest/api/content/{id}` |
 //!
 //! Where a page is — its space, the pages above it, its labels — is read from the service on
-//! every call, never from what the agent or the target says. What cannot be read whole (a list
-//! that has a next page the client did not follow) leaves the page without a place, and the
-//! gateway leaves out a page it cannot place.
+//! every call, never from what the agent or the target says. A page without its space has no
+//! place, and the gateway leaves it out. #669: pages above it or labels that were not read whole
+//! (absent, or a list with a next page the client did not follow) are reported as unread, and
+//! the gateway refuses the page where the target's rule looks at them.
 
 use base64::Engine;
 use hyper::{Method, StatusCode};
@@ -22,7 +23,7 @@ use serde_json::{json, Value};
 
 use super::super::{Call, Upstream};
 use crate::forge::sidecar::WireError;
-use crate::forge::target::ItemScope;
+use crate::forge::target::{ItemScope, ScopeRule};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deployment {
@@ -61,22 +62,46 @@ pub struct Page {
     pub body: Option<String>,
     /// Whether the credential's account created it, when that was asked
     pub own: Option<bool>,
+    /// #673: when it last changed, as Confluence writes it
+    pub updated: Option<String>,
+    /// #673: who changed it last, and who created it, each as `--author` takes one back
+    pub updated_by: Option<Person>,
+    pub author: Option<Person>,
+}
+
+/// #673: a person as a listing shows one: the id `--author` takes back (Cloud's `accountId`,
+/// Data Center's user name) and the name shown.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Person {
+    pub id: String,
+    pub name: String,
+}
+
+fn person(u: &Value) -> Option<Person> {
+    let id = [&u["accountId"], &u["username"]]
+        .into_iter()
+        .find_map(|v| v.as_str().filter(|s| !s.is_empty()))?;
+    Some(Person {
+        id: id.to_string(),
+        name: u["displayName"].as_str().unwrap_or(id).to_string(),
+    })
 }
 
 impl Page {
-    /// Where it is: its space, the pages above it, itself. `None` when any of it is not known:
-    /// such a page is placed nowhere, and the gateway leaves it out.
+    /// Where it is: its space, the pages above it, itself. `None` when its space is not known:
+    /// such a page is placed nowhere, and the gateway leaves it out. #669: pages above it or
+    /// labels not read whole are said to be unread, and a rule that looks at them refuses it.
     pub fn scope(&self) -> Option<ItemScope> {
         let mut path = vec![self.space.clone()?];
-        path.extend(self.ancestors.clone()?);
+        path.extend(self.ancestors.clone().unwrap_or_default());
         path.push(self.id.clone());
         Some(ItemScope {
             path,
             // lower case, as the target's labels are read
             labels: self
                 .labels
-                .as_ref()?
                 .iter()
+                .flatten()
                 .map(|l| l.to_lowercase())
                 .collect(),
             // #596: whose page it is, for `write.own_pages_only`; unasked is neither
@@ -85,7 +110,16 @@ impl Page {
                 Some(false) => "other".to_string(),
                 None => String::new(),
             },
+            path_unread: self.ancestors.is_none(),
+            labels_unread: self.labels.is_none(),
         })
+    }
+
+    /// #669: whether it was read whole as far as `rule` looks: else it is worth reading by id
+    pub fn read_for(&self, rule: &ScopeRule) -> bool {
+        self.space.is_some()
+            && (self.ancestors.is_some() || !rule.needs_path())
+            && (self.labels.is_some() || !rule.needs_labels())
     }
 
     pub fn parent(&self) -> Option<&str> {
@@ -96,6 +130,8 @@ impl Page {
 /// One page of a listing or a search, and the cursor of the next.
 pub struct Found {
     pub pages: Vec<Page>,
+    /// #669: results that were not a current page
+    pub skipped: usize,
     pub next: Option<String>,
 }
 
@@ -128,6 +164,26 @@ fn query_param(link: &str, key: &str) -> Option<String> {
     url::form_urlencoded::parse(q.as_bytes())
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
+}
+
+/// The cursor of a search's next page: Cloud's `cursor`, Data Center's `start`, from
+/// `_links.next`. #669: a Data Center next link without `start` (one that pages by a cursor of
+/// its own) goes on from where this page ended, `start + size`.
+fn next_cursor(v: &Value, deployment: Deployment) -> Option<String> {
+    let link = v["_links"]["next"].as_str()?;
+    match deployment {
+        Deployment::Cloud => query_param(link, "cursor"),
+        Deployment::DataCenter => next_start(v),
+    }
+}
+
+/// The `start` of a v1 listing's next page: from `_links.next`, else where this page ended.
+fn next_start(v: &Value) -> Option<String> {
+    let link = v["_links"]["next"].as_str()?;
+    query_param(link, "start").or_else(|| match (v["start"].as_u64(), v["size"].as_u64()) {
+        (Some(start), Some(size)) if size > 0 => Some((start + size).to_string()),
+        _ => None,
+    })
 }
 
 /// A page as the v1 API gives it (Data Center's content, and search results on both): `None`
@@ -179,6 +235,9 @@ pub fn from_v1(v: &Value) -> Option<Page> {
         creator,
         body: v["body"]["storage"]["value"].as_str().map(String::from),
         own: None,
+        updated: v["version"]["when"].as_str().map(String::from),
+        updated_by: person(&v["version"]["by"]),
+        author: person(&v["history"]["createdBy"]),
     })
 }
 
@@ -303,7 +362,9 @@ impl<'a> Api<'a> {
                 "the pages above it",
             )
             .await?;
-        if a["_links"]["next"].is_null() {
+        // #679: as many as asked for may be cut short without a next link
+        let full = a["results"].as_array().is_some_and(|xs| xs.len() >= 250);
+        if a["_links"]["next"].is_null() && !full {
             page.ancestors = a["results"]
                 .as_array()
                 .map(|xs| {
@@ -351,7 +412,7 @@ impl<'a> Api<'a> {
         cursor: Option<&str>,
     ) -> Result<Found, WireError> {
         let mut path = format!(
-            "{}/content/search?cql={}&limit={limit}&expand=space,ancestors,metadata.labels,version",
+            "{}/content/search?cql={}&limit={limit}&expand=space,ancestors,metadata.labels,version,history",
             self.v1(),
             enc(cql)
         );
@@ -363,14 +424,83 @@ impl<'a> Api<'a> {
             path.push_str(&format!("&{key}={}", enc(c)));
         }
         let v = self.get_ok(&path, "the search").await?;
-        let pages = v["results"]
+        let results = v["results"]
             .as_array()
-            .map(|xs| xs.iter().filter_map(from_v1).collect())
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        let next = v["_links"]["next"]
-            .as_str()
-            .and_then(|l| query_param(l, key));
-        Ok(Found { pages, next })
+        let pages: Vec<Page> = results.iter().filter_map(from_v1).collect();
+        Ok(Found {
+            skipped: results.len() - pages.len(),
+            pages,
+            next: next_cursor(&v, self.deployment),
+        })
+    }
+
+    /// #670: one page of the space's top-level pages (`depth=root`), each with where it is as
+    /// far as the call says: Data Center's v1 content of the space (paged by `start`), Cloud's v2
+    /// pages of the space (paged by its cursor; no labels, and a page above it only as
+    /// `parentId`).
+    pub async fn space_top(&self, key: &str, next: Option<&str>) -> Result<Found, WireError> {
+        if self.deployment == Deployment::Cloud {
+            return self.cloud_space_top(key, next).await;
+        }
+        let start = next;
+        let mut path = format!(
+            "{}/space/{}/content/page?depth=root&limit=100&expand=space,ancestors,metadata.labels,version",
+            self.v1(),
+            enc(key)
+        );
+        if let Some(s) = start {
+            path.push_str(&format!("&start={}", enc(s)));
+        }
+        let v = self.get_ok(&path, "the space's top pages").await?;
+        let results = v["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pages: Vec<Page> = results.iter().filter_map(from_v1).collect();
+        Ok(Found {
+            skipped: results.len() - pages.len(),
+            pages,
+            next: next_start(&v),
+        })
+    }
+
+    async fn cloud_space_top(&self, key: &str, cursor: Option<&str>) -> Result<Found, WireError> {
+        let space = self.cloud_space_id(key).await?;
+        let mut path =
+            format!("/wiki/api/v2/spaces/{space}/pages?depth=root&status=current&limit=250");
+        if let Some(c) = cursor {
+            path.push_str(&format!("&cursor={}", enc(c)));
+        }
+        let v = self.get_ok(&path, "the space's top pages").await?;
+        let results = v["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let pages: Vec<Page> = results
+            .iter()
+            .filter(|x| x["status"].as_str() == Some("current"))
+            .filter_map(|x| {
+                Some(Page {
+                    id: id_of(&x["id"])?,
+                    title: x["title"].as_str().unwrap_or_default().to_string(),
+                    // the space asked for, where the page says it is in it
+                    space: (id_of(&x["spaceId"]).as_deref() == Some(space.as_str()))
+                        .then(|| key.to_string()),
+                    // at the top only where it has no parent; else read by id
+                    ancestors: x["parentId"].is_null().then(Vec::new),
+                    ..Page::default()
+                })
+            })
+            .collect();
+        Ok(Found {
+            skipped: results.len() - pages.len(),
+            pages,
+            next: v["_links"]["next"]
+                .as_str()
+                .and_then(|l| query_param(l, "cursor")),
+        })
     }
 
     /// Who the credential is: its display name and its account (`accountId`, `userKey`).
@@ -484,10 +614,18 @@ impl<'a> Api<'a> {
             }
         };
         let (status, v) = self.send(Method::POST, &path, Some(&body)).await?;
+        // #679: one text for every 400, a title taken by a page the target does not see among
+        // them: Confluence's own would say which
+        if status == 400 {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "creating the page: Confluence refused it (400): the title may be taken in the space, or the page not accepted; nothing was created",
+            ));
+        }
         if !(200..300).contains(&status) {
             return Err(refused(status, "creating the page"));
         }
-        Ok(id_of(&v["id"]).unwrap_or_default())
+        id_or_502(&v, "creating the page")
     }
 
     /// Replace page `id`'s title and body, as version `version`. Its place is not sent: an
@@ -548,8 +686,18 @@ impl<'a> Api<'a> {
         if !(200..300).contains(&status) {
             return Err(refused(status, &format!("a comment on page {id}")));
         }
-        Ok(id_of(&v["id"]).unwrap_or_default())
+        id_or_502(&v, &format!("a comment on page {id}"))
     }
+}
+
+/// #679: the id of what a 2xx says it made; an answer without one is not taken as success.
+fn id_or_502(v: &Value, what: &str) -> Result<String, WireError> {
+    id_of(&v["id"]).ok_or_else(|| {
+        fail(
+            StatusCode::BAD_GATEWAY,
+            format!("{what}: Confluence answered without its id; check whether it was made"),
+        )
+    })
 }
 
 /// A status Confluence answered with, as the agent's error. Never the answer's text: it can
@@ -589,7 +737,12 @@ mod tests {
             "id": "12", "type": "page", "status": "current", "title": "T",
             "space": {"key": "HB"},
             "ancestors": [{"id": "1"}, {"id": "5"}],
-            "metadata": {"labels": {"results": [{"name": "a"}], "size": 1, "limit": 200}},
+            // as Data Center gives labels: a page of them, with a link to itself
+            "metadata": {"labels": {
+                "results": [{"prefix": "global", "name": "a", "id": "98", "label": "a"}],
+                "start": 0, "limit": 200, "size": 1,
+                "_links": {"self": "https://wiki.example.com/rest/api/content/12/label"}
+            }},
             "version": {"number": 3},
             "history": {"createdBy": {"userKey": "u1"}}
         });
@@ -599,19 +752,57 @@ mod tests {
         assert_eq!(s.labels, ["a"]);
         assert_eq!(p.parent(), Some("5"));
         assert_eq!(p.creator.as_deref(), Some("u1"));
-        // labels with a next page: not whole, placed nowhere
+        assert!(!s.path_unread && !s.labels_unread);
+        let plain = ScopeRule {
+            root: "HB".into(),
+            subtree: true,
+            ..ScopeRule::default()
+        };
+        let trees = ScopeRule {
+            exclude: vec!["7".into()],
+            ..plain.clone()
+        };
+        let labelled = ScopeRule {
+            labels_exclude: vec!["secret".into()],
+            ..plain.clone()
+        };
+        // labels with a next page, or as many as the limit: not whole, said to be unread
         let mut more = v.clone();
         more["metadata"]["labels"]["_links"] = json!({"next": "/x"});
-        assert!(from_v1(&more).unwrap().scope().is_none());
         let mut full = v.clone();
         full["metadata"]["labels"]["size"] = json!(200);
-        assert!(from_v1(&full).unwrap().scope().is_none());
-        // no ancestors, no labels, no space: nowhere
-        for k in ["ancestors", "metadata", "space"] {
-            let mut x = v.clone();
-            x.as_object_mut().unwrap().remove(k);
-            assert!(from_v1(&x).unwrap().scope().is_none(), "{k}");
+        // #669: a search result without the expansions, as `_expandable` names them
+        let mut bare = v.clone();
+        bare.as_object_mut().unwrap().remove("metadata");
+        bare["_expandable"] = json!({"metadata": "", "ancestors": ""});
+        for x in [&more, &full, &bare] {
+            let p = from_v1(x).unwrap();
+            let s = p.scope().unwrap();
+            assert!(
+                s.labels_unread && s.labels.is_empty() && !s.path_unread,
+                "{x}"
+            );
+            assert!(p.read_for(&plain) && p.read_for(&trees) && !p.read_for(&labelled));
+            assert!(plain.admits(&s).is_ok() && labelled.admits(&s).is_err());
         }
+        let mut no_ancestors = v.clone();
+        no_ancestors.as_object_mut().unwrap().remove("ancestors");
+        let p = from_v1(&no_ancestors).unwrap();
+        let s = p.scope().unwrap();
+        assert_eq!(s.path, ["HB", "12"]);
+        assert!(s.path_unread && !s.labels_unread);
+        assert_eq!(p.parent(), None);
+        assert!(p.read_for(&plain) && !p.read_for(&trees) && p.read_for(&labelled));
+        assert!(plain.admits(&s).is_ok() && trees.admits(&s).is_err());
+        // an ancestor without an id is not read either
+        let mut odd = v.clone();
+        odd["ancestors"] = json!([{"id": "1"}, {"title": "x"}]);
+        assert!(from_v1(&odd).unwrap().scope().unwrap().path_unread);
+        // no space: nowhere, whatever the rule
+        let mut x = v.clone();
+        x.as_object_mut().unwrap().remove("space");
+        let p = from_v1(&x).unwrap();
+        assert!(p.scope().is_none() && !p.read_for(&plain));
         // what is not a current page is not a page
         let mut c = v.clone();
         c["type"] = json!("comment");
@@ -635,5 +826,28 @@ mod tests {
             Some("ab+c".into())
         );
         assert_eq!(query_param("/x?start=25", "start"), Some("25".into()));
+    }
+
+    #[test]
+    fn a_search_s_next_page_is_read_as_each_deployment_pages() {
+        let dc = json!({
+            "results": [], "start": 25, "limit": 25, "size": 25,
+            "_links": {"next": "/rest/api/content/search?next=true&cursor=raw&limit=25&start=50&cql=x"}
+        });
+        assert_eq!(next_cursor(&dc, Deployment::DataCenter), Some("50".into()));
+        assert_eq!(next_cursor(&dc, Deployment::Cloud), Some("raw".into()));
+        // a Data Center next link that pages by its cursor only: on from where this page ended
+        let mut cursor_only = dc.clone();
+        cursor_only["_links"]["next"] = json!("/rest/api/content/search?next=true&cursor=raw");
+        assert_eq!(
+            next_cursor(&cursor_only, Deployment::DataCenter),
+            Some("50".into())
+        );
+        cursor_only["size"] = json!(0);
+        assert_eq!(next_cursor(&cursor_only, Deployment::DataCenter), None);
+        // no next link: the last page
+        let mut last = dc.clone();
+        last["_links"] = json!({"self": "/rest/api/content/search"});
+        assert_eq!(next_cursor(&last, Deployment::DataCenter), None);
     }
 }

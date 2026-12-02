@@ -100,14 +100,39 @@ Data Center; the agent's commands are the same for both.
 | Command | Permission |
 |---|---|
 | `page show --page <id>` — a page as text | `read` |
-| `page list [--under <id>] [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page children --under <id>` — the direct children, each with how many it has | `read` |
+| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`) | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` refuses it if the page changed | `update` |
 
 Each permission is granted on its own, per target (`allow`).
+
+## Recent change and people
+
+`page list` and `page search` take these, in any combination (#673):
+
+| Option | Meaning | CQL added |
+|---|---|---|
+| `--since <when>` | Changed at or after it, to the minute | `lastmodified >= now("-<minutes>m")` |
+| `--sort updated` | Newest change first | `order by lastmodified desc` |
+| `--author <who>` | Created by them | `creator = …` |
+| `--updated-by <who>` | Has a change by them: created or edited it, at any time (not only the last change, and not bounded by `--since`), as Jira's `updatedBy()` | `contributor = …` |
+
+- `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
+  (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is
+  refused. It is sent as minutes back from Confluence's now, so the account's time zone plays no
+  part.
+- `<who>`: `me` (`currentUser()`) or the `author.id` / `updated_by.id` an item shows (Cloud: the
+  `accountId`; Data Center: the user name), sent as a quoted CQL string.
+- Without `--sort`, a list is by title and a search by relevance, as before.
+- Each item has `updated`, `updated_by` and `author` (`{id, name}`).
+- The target's narrowing is always in the query; these only narrow further.
+- With `--cursor`, give the same options again. A page changed while paging can move in the
+  order.
 
 ## Targets
 
@@ -144,27 +169,37 @@ exactly what was checked.
 | In `body.allow` | Lets a body hold |
 |---|---|
 | a macro name (`info`, `code`, `expand`, …) | that macro |
-| `*` | every macro, but those below that have to be named |
+| `*` | the instance's own macros that show only what the body holds: `anchor`, `code`, `column`, `details`, `excerpt`, `expand`, `info`, `noformat`, `note`, `panel`, `section`, `status`, `tip`, `toc`, `toc-zone`, `warning`. Any other, an app's included, has to be named |
+| `mention` | `ri:user`, a mention: Confluence mails whoever it names |
 | `mermaid` | a Mermaid diagram: the agent writes `<ac:structured-macro ac:name="mermaid">` with the source in `ac:plain-text-body`; the sidecar writes `body.mermaid.macro` |
 | `include` | `include` / `excerpt-include` of a page in the same space that the target may read. Anything else is refused |
 | `image`, `attachment` | `ac:image`; the page's own attachments (another page's never) |
 | `link-out` | links to other spaces and to URLs (`https://`, `http://`, `mailto:`) |
 
 - Always allowed: plain formatting (paragraphs, headings, lists, tables, emphasis, code), links to
-  pages in the same space, `#anchor` links, mentions, task lists, layouts.
-- Never by `*`: HTML and script macros (`html`, `html-include`, `iframe`, `widget`, …), and macros
-  that show other pages (`children`, `pagetree`, `content-by-label`, `recently-updated`, …) or
-  attachments (`viewfile`, `attachments`, …). Naming one allows it; the target does not follow
-  what it shows.
+  pages in the same space, `#anchor` links, task lists, layouts, and what the editor writes on
+  them: `local-id`, `ac:local-id`, `data-table-width`, `data-layout`, `data-highlight-colour`,
+  and `style` with alignment, size, colour and emphasis properties (no `url()` or other function
+  but `rgb()`), and every HTML 4 named entity (`&eacute;`).
+- Not by `*`, among others: HTML and script macros (`html`, `html-include`, `iframe`, `widget`,
+  …), `unmigrated-wiki-markup` (wiki markup, which can hold any of them), macros that show other
+  pages, their properties, tasks, people or labels (`children`, `pagetree`, `content-by-label`,
+  `detailssummary`, `tasks-report-macro`, `contributors`, `listlabels`, `index`, …) or
+  attachments (`viewfile`, `attachments`, …), and macros the server fetches for (`rss`, `jira`).
+  Naming one allows it; the target does not follow what it shows.
 - Refused whatever the settings: `<script>` and any element not listed, event attributes
-  (`onclick`), `style`, `javascript:` links, comments, unknown entities, unbalanced tags.
+  (`onclick`), an attribute written twice, `javascript:` links, comments, unknown entities,
+  unbalanced tags.
+- A target narrowed by label (`read.labels`, `write.labels`) creates no page: a new page has no
+  labels and would fall outside the target.
 
 ## What it calls
 
 | | Cloud | Data Center |
 |---|---|---|
 | A page | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`, `GET /wiki/api/v2/pages/{id}/ancestors`, `GET /wiki/api/v2/pages/{id}/labels`, `GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
-| List, search | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version` | `GET /rest/api/content/search?…` (the same) |
+| List, search | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version,history` | `GET /rest/api/content/search?…` (the same) |
+| Children, tree | the search with `parent in (…)`, a level at a time; the space's top: `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
 | Comment | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content` (`type: comment`) |
 | Create | `GET /wiki/api/v2/spaces?keys=…`, `POST /wiki/api/v2/pages` | `POST /rest/api/content` (`type: page`) |
 | Update | `PUT /wiki/api/v2/pages/{id}` (no parent or space sent) | `PUT /rest/api/content/{id}` (the same) |
@@ -177,5 +212,15 @@ it is set (`path: /confluence`: `https://<host>/confluence/rest/api/…`, `sgw c
 `path` narrows where on `host` the calls go; the gateway still lets the sidecar reach `host` only.
 Cloud has no `path`.
 
-A page whose ancestors or labels do not come back whole (a next page of them) is placed nowhere,
-and left out.
+A page's ancestors and labels count only where the target looks at them: trees (`trees`,
+`exclude.trees`) need the ancestors, labels (`labels`, `exclude.labels`) the labels. A search
+result without what its target needs (absent, or with a next page of it) is read by id, as
+`page show` reads it. A page still not read whole is left out. A target with neither, only
+`space`, needs neither.
+
+A page of results that were all left out says how many, and the `--cursor` to go on with.
+
+`page children` and `page tree` show and count only pages in the target, and do not follow a page
+that is outside it; a page found only under one (a label its parent lacks) is in `page list`. One
+call makes at most 50 reads; a larger tree shows `… (not read)` where it stopped and says which
+branch to show with `--under`.

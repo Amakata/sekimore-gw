@@ -99,14 +99,37 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | コマンド | 権限 |
 |---|---|
 | `page show --page <id>` — ページをテキストで表示 | `read` |
-| `page list [--under <id>] [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
+| `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |
+| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す | `read` |
 | `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
 | `page comment --page <id> --text <text>` — プレーンテキスト。1 行が 1 段落 | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` を渡すと、その間に変わったページは拒否する | `update` |
 
 権限は対象ごとに 1 つずつ与える（`allow`）。
+
+## 最近の変更と人
+
+`page list` と `page search` は次を取る。組み合わせてよい（#673）。
+
+| オプション | 意味 | 足す CQL |
+|---|---|---|
+| `--since <when>` | その時刻以降に変わったもの（分単位） | `lastmodified >= now("-<分>m")` |
+| `--sort updated` | 新しく変わった順 | `order by lastmodified desc` |
+| `--author <who>` | その人が作った | `creator = …` |
+| `--updated-by <who>` | その人の変更がある。作成または編集したことがあるもの（最後の変更に限らず、`--since` の期間にも限らない）。Jira の `updatedBy()` と同じ意味 | `contributor = …` |
+
+- `<when>`: 日付（`2026-12-01`。UTC の 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
+  今からさかのぼる期間（`12h`、`3d`、`2w`）。それ以外は拒否する。Confluence の現在時刻からの分で
+  送るので、アカウントのタイムゾーンは関係しない
+- `<who>`: `me`（`currentUser()`）、または項目が示す `author.id` / `updated_by.id`（Cloud は
+  `accountId`、Data Center はユーザー名）。CQL の文字列として引用して送る
+- `--sort` なしは従来どおり、一覧はタイトル順、検索は関連度順
+- 各項目に `updated`、`updated_by`、`author`（`{id, name}`）を付ける
+- 対象の絞り込みは常にクエリに入る。これらはさらに絞るだけ
+- `--cursor` で続きを読むときは同じオプションを付ける。読んでいる間に変わったページは順番が動くことがある
 
 ## 対象
 
@@ -138,22 +161,25 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `body.allow` に書くもの | 本文に入れてよいもの |
 |---|---|
 | マクロ名（`info`、`code`、`expand` など） | そのマクロ |
-| `*` | すべてのマクロ。ただし下の、名前を書く必要があるものを除く |
+| `*` | インスタンス自身のマクロのうち、本文にあるものだけを表示するもの: `anchor`、`code`、`column`、`details`、`excerpt`、`expand`、`info`、`noformat`、`note`、`panel`、`section`、`status`、`tip`、`toc`、`toc-zone`、`warning`。それ以外（アプリのマクロも）は名前を書く |
+| `mention` | `ri:user`（メンション）。Confluence が名指しした人にメールを送る |
 | `mermaid` | Mermaid の図。AI は `<ac:structured-macro ac:name="mermaid">` の `ac:plain-text-body` に図のソースを書き、サイドカーが `body.mermaid.macro` のマクロにして送る |
 | `include` | 同じスペースで、この対象が読めるページの `include` / `excerpt-include`。それ以外は拒否 |
 | `image`, `attachment` | `ac:image`。添付はそのページ自身のものだけ（ほかのページのものは常に拒否） |
 | `link-out` | ほかのスペースへのリンクと URL（`https://`、`http://`、`mailto:`） |
 
-- いつでもよいもの: 段落、見出し、リスト、表、強調、コードなどの書式、同じスペースのページへのリンク、`#anchor` へのリンク、メンション、タスクリスト、レイアウト
-- `*` では許さないもの: HTML やスクリプトのマクロ（`html`、`html-include`、`iframe`、`widget` など）、ほかのページを表示するマクロ（`children`、`pagetree`、`content-by-label`、`recently-updated` など）、添付を表示するマクロ（`viewfile`、`attachments` など）。名前を書けば許す。そのマクロが表示するものは対象で絞れない
-- 設定に関係なく拒否するもの: `<script>` などの一覧に無い要素、イベント属性（`onclick`）、`style`、`javascript:` のリンク、コメント、知らない実体参照、閉じていないタグ
+- いつでもよいもの: 段落、見出し、リスト、表、強調、コードなどの書式、同じスペースのページへのリンク、`#anchor` へのリンク、タスクリスト、レイアウト。エディタが付ける `local-id`、`ac:local-id`、`data-table-width`、`data-layout`、`data-highlight-colour`、配置・大きさ・色・強調の `style`（`rgb()` 以外の関数や `url()` は不可）、HTML 4 のすべての名前付き実体参照（`&eacute;` など）
+- `*` では許さないもの（一部）: HTML やスクリプトのマクロ（`html`、`html-include`、`iframe`、`widget` など）、それらを含みうる `unmigrated-wiki-markup`、ほかのページやそのプロパティ・タスク・人・ラベルを表示するマクロ（`children`、`pagetree`、`content-by-label`、`detailssummary`、`tasks-report-macro`、`contributors`、`listlabels`、`index` など）、添付を表示するマクロ（`viewfile`、`attachments` など）、サーバーが取りに行くマクロ（`rss`、`jira`）。名前を書けば許す。そのマクロが表示するものは対象で絞れない
+- 設定に関係なく拒否するもの: `<script>` などの一覧に無い要素、イベント属性（`onclick`）、二度書いた属性、`javascript:` のリンク、コメント、知らない実体参照、閉じていないタグ
+- ラベルで絞った対象（`read.labels`、`write.labels`）ではページを作らない。新しいページにはラベルが無く、対象の外になるため
 
 ## 呼び出す API
 
 | | Cloud | Data Center |
 |---|---|---|
 | ページ | `GET /wiki/api/v2/pages/{id}[?body-format=storage]`、`GET /wiki/api/v2/pages/{id}/ancestors`、`GET /wiki/api/v2/pages/{id}/labels`、`GET /wiki/api/v2/spaces/{id}` | `GET /rest/api/content/{id}?expand=space,ancestors,metadata.labels,version,history[,body.storage]` |
-| 一覧、検索 | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version` | `GET /rest/api/content/search?…`（同じ） |
+| 一覧、検索 | `GET /wiki/rest/api/content/search?cql=…&expand=space,ancestors,metadata.labels,version,history` | `GET /rest/api/content/search?…`（同じ） |
+| 子、ツリー | 検索に `parent in (…)` を付けて 1 階層ずつ。スペースの最上位は `GET /wiki/api/v2/spaces/{id}/pages?depth=root` | `GET /rest/api/space/{key}/content/page?depth=root` |
 | コメント | `POST /wiki/api/v2/footer-comments` | `POST /rest/api/content`（`type: comment`） |
 | 作成 | `GET /wiki/api/v2/spaces?keys=…`、`POST /wiki/api/v2/pages` | `POST /rest/api/content`（`type: page`） |
 | 更新 | `PUT /wiki/api/v2/pages/{id}`（親とスペースは送らない） | `PUT /rest/api/content/{id}`（同じ） |
@@ -166,4 +192,13 @@ Data Center は `host` のルートにあるものとして呼ぶ（`https://<ho
 `path` は `host` のどこを呼ぶかを絞るだけで、サイドカーが届くのは引き続き `host` だけ。Cloud には
 `path` を書けない。
 
-祖先やラベルが一度に返らない（続きのページがある）ページは場所が決まらないので、除く。
+祖先とラベルは、対象がそれを見るときだけ要る。ツリー（`trees`、`exclude.trees`）には祖先、
+ラベル（`labels`、`exclude.labels`）にはラベルが要る。対象に要るものが検索結果にない（返らない、
+または続きのページがある）ときは、`page show` と同じく ID でページを読む。それでも揃わないページは
+除く。`space` だけの対象には、どちらも要らない。
+
+結果が 1 ページ分すべて除かれたときは、その件数と続きの `--cursor` を返す。
+
+`page children` と `page tree` は対象の中のページだけを表示し、数える。対象の外のページの下はたどらない
+（親にないラベルで対象に入るページは `page list` で見る）。1 回の呼び出しで読むのは 50 回まで。
+それより大きいツリーは止まった所に `… (not read)` を出し、`--under` で見る枝を示す。
