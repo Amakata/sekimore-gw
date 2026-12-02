@@ -100,7 +100,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 |---|---|
 | `page show --page <id>` — ページをテキストで表示 | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語で探す。引用符・ワイルドカード・演算子は空白として扱う | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |
 | `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す | `read` |
 | `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
@@ -200,5 +200,5 @@ Data Center は `host` のルートにあるものとして呼ぶ（`https://<ho
 結果が 1 ページ分すべて除かれたときは、その件数と続きの `--cursor` を返す。
 
 `page children` と `page tree` は対象の中のページだけを表示し、数える。対象の外のページの下はたどらない
-（親にないラベルで対象に入るページは `page list` で見る）。1 回の呼び出しで読むのは 50 回まで。
+（親にないラベルで対象に入るページは `page list` で見る）。1 回の呼び出しで読むのは Cloud で 50 回、Data Center で 150 回まで。Data Center は子を 1 ページずつ読むので、広いツリーは早く止まる。
 それより大きいツリーは止まった所に `… (not read)` を出し、`--under` で見る枝を示す。
