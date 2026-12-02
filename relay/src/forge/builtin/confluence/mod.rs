@@ -370,7 +370,27 @@ fn summary(p: &Page) -> Value {
     if let Some(x) = &p.author {
         v["author"] = who(x);
     }
+    if let Some(s) = &p.space {
+        v["space"] = json!(s);
+    }
+    v["line"] = json!(line_of(p));
     v
+}
+
+/// #692: one page of a list or a search as `sgw-agent` prints it, as Jira's and Redmine's are:
+/// id, space, when and by whom it last changed (the id `--updated-by` takes back), title last.
+/// One line, whatever a title or a name holds.
+fn line_of(p: &Page) -> String {
+    let mut line = format!("{} | {}", p.id, p.space.as_deref().unwrap_or("?"));
+    match (&p.updated, &p.updated_by) {
+        (Some(when), Some(by)) => {
+            line.push_str(&format!(" | updated {when} by {} ({})", by.name, by.id))
+        }
+        (Some(when), None) => line.push_str(&format!(" | updated {when}")),
+        _ => {}
+    }
+    line.push_str(&format!(" | {}", p.title));
+    line.replace(|c: char| c.is_control(), " ")
 }
 
 /// #673: `--since`, `--sort`, `--author`, `--updated-by` of a listing, read and checked.
@@ -885,7 +905,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
-             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). Each item shows `updated`, `updated_by` and `author`.\n\n\
+             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }

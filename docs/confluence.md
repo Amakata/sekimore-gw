@@ -129,7 +129,7 @@ Each permission is granted on its own, per target (`allow`).
 - `<who>`: `me` (`currentUser()`) or the `author.id` / `updated_by.id` an item shows (Cloud: the
   `accountId`; Data Center: the user name), sent as a quoted CQL string.
 - Without `--sort`, a list is by title and a search by relevance, as before.
-- Each item has `updated`, `updated_by` and `author` (`{id, name}`).
+- Each page prints as one line: `id | space | updated <when> by <name> (<id>) | title`. `--json` prints every field: `updated`, `updated_by` and `author` (`{id, name}`), `space`, `parent`, `labels`, `line`.
 - The target's narrowing is always in the query; these only narrow further.
 - With `--cursor`, give the same options again. A page changed while paging can move in the
   order.
