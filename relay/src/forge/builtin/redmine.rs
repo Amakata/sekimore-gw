@@ -27,7 +27,7 @@ use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
 use crate::forge::target::{
-    flag, known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem,
+    flag, known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem, WireTarget,
 };
 
 /// `relay.sidecars.<name>.builtin`
@@ -266,6 +266,14 @@ impl<'a> Redmine_<'a> {
             422 => fail(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 format!("Redmine did not take it: {}", errors_of(v)),
+            ),
+            // a wiki page renamed, or a page sent on to another project's wiki (#675)
+            s @ 300..=399 => fail(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{what} has moved: {} answered {s}, a redirect, which is not followed; it may now be outside the target. Look for it by its new name with wiki list",
+                    self.host()
+                ),
             ),
             s => fail(
                 StatusCode::BAD_GATEWAY,
@@ -525,6 +533,26 @@ struct Recent {
     sort: bool,
 }
 
+/// An issue as the agent gets it (#675), without what names other issues and projects, which may
+/// be outside the target: its `parent`, and the journal entries that record a move between
+/// projects, a parent or a relation. Only the issue's own place is checked by the gateway.
+fn scrub(mut issue: Value) -> Value {
+    if let Some(o) = issue.as_object_mut() {
+        o.remove("parent");
+    }
+    if let Some(js) = issue["journals"].as_array_mut() {
+        for j in js {
+            if let Some(ds) = j["details"].as_array_mut() {
+                ds.retain(|d| {
+                    let attr = |n: &str| d["property"] == "attr" && d["name"] == n;
+                    !(attr("project_id") || attr("parent_id") || d["property"] == "relation")
+                });
+            }
+        }
+    }
+    issue
+}
+
 /// A Redmine user id: digits, not zero.
 fn valid_user_id(s: &str) -> bool {
     !s.is_empty()
@@ -581,8 +609,8 @@ fn recent(call: &Call<'_>, mine: bool) -> Result<Recent, WireError> {
 
 /// A value read back from an issue, as `--set` writes it, for a field of [`FIELDS`] or a
 /// custom field.
-fn current(issue: &Value, field: &str) -> String {
-    let v = if let Some(cf) = custom_field_id(field) {
+fn current(issue: &Value, field: &str) -> Value {
+    if let Some(cf) = custom_field_id(field) {
         issue["custom_fields"]
             .as_array()
             .and_then(|xs| xs.iter().find(|x| int(&x["id"]) == Some(cf)))
@@ -592,24 +620,100 @@ fn current(issue: &Value, field: &str) -> String {
         issue[obj]["id"].clone()
     } else {
         issue[field].clone()
-    };
+    }
+}
+
+/// A write Redmine took whose read-back failed (#675): said as done, so that it is not repeated
+/// (a second note, a second issue), with what could not be checked.
+fn written_unread(scope: ItemScope, id: u64, what: &str, e: &WireError) -> Outcome {
+    Outcome {
+        message: Some(format!(
+            "issue #{id}: {what} was sent and Redmine took it, but reading the issue back failed ({}); check it with issue show before doing it again",
+            e.message
+        )),
+        items: vec![item(scope, json!({"id": id}))],
+        ..Outcome::default()
+    }
+}
+
+/// The status id the latest journal that set `to` changed it from, as Redmine records it
+/// (`details: [{property: attr, name: status_id, old_value, new_value}]`). `None` when the issue
+/// has no such journal (Redmine read without them, or the change not recorded).
+fn changed_from(issue: &Value, to: u64) -> Option<u64> {
+    issue["journals"].as_array()?.iter().rev().find_map(|j| {
+        j["details"].as_array()?.iter().find_map(|d| {
+            let is_status = d["property"] == "attr" && d["name"] == "status_id";
+            let new = text_of(&d["new_value"]).parse::<u64>().ok();
+            if is_status && new == Some(to) {
+                text_of(&d["old_value"]).parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+    })
+}
+
+/// One value as text, as `--set` writes it.
+fn text_of(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
-        Value::String(s) => s,
+        Value::String(s) => s.clone(),
         other => other.to_string(),
     }
 }
 
-/// Whether what was set is what Redmine now has. Numbers compare as numbers (`2` and `2.0`).
-fn same(set: &str, now: &str) -> bool {
+/// `1.5`, or `1:30` as Redmine also takes hours, as hours.
+fn hours(s: &str) -> Option<f64> {
+    match s.split_once(':') {
+        Some((h, m)) => {
+            let (h, m): (f64, f64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
+            (0.0..60.0).contains(&m).then_some(h + m / 60.0)
+        }
+        None => s.parse().ok(),
+    }
+}
+
+/// `true` / `1`, `false` / `0`, as Redmine takes a boolean field.
+fn boolean(s: &str) -> Option<bool> {
+    match s.trim() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether what was set is what Redmine now has (#675): numbers as numbers (`2` and `2.0`),
+/// hours in either form (`1:30` and `1.5`), a boolean as Redmine answers it, and a multi-value
+/// custom field's list (`a,b`) as a set.
+fn same(set: &str, now: &Value) -> bool {
+    match now {
+        Value::Bool(b) => return boolean(set) == Some(*b),
+        Value::Array(xs) => {
+            let mut want: Vec<String> = set
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let mut have: Vec<String> = xs.iter().map(|x| text_of(x).trim().to_string()).collect();
+            want.sort();
+            want.dedup();
+            have.sort();
+            have.dedup();
+            return want == have;
+        }
+        _ => {}
+    }
     // Redmine may keep a text field's line ends as \r\n
-    let (a, b) = (set.replace("\r\n", "\n"), now.replace("\r\n", "\n"));
+    let (a, b) = (
+        set.replace("\r\n", "\n"),
+        text_of(now).replace("\r\n", "\n"),
+    );
     let (a, b) = (a.trim(), b.trim());
     if a == b {
         return true;
     }
-    match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => (x - y).abs() < 1e-9,
+    match (hours(a), hours(b)) {
+        (Some(x), Some(y)) => (x - y).abs() < 1e-6,
         _ => false,
     }
 }
@@ -675,7 +779,7 @@ impl Redmine {
         let mut items = Vec::new();
         for issue in issues {
             let scope = r.scope_of_issue(&issue).await?;
-            items.push(item(scope, issue));
+            items.push(item(scope, scrub(issue)));
         }
         // no count, only where to go on: Redmine's total_count counts what the target leaves out
         Ok(Outcome {
@@ -744,7 +848,7 @@ impl Redmine {
         let issue = r.issue(id, "journals").await?;
         let scope = r.scope_of_issue(&issue).await?;
         Ok(Outcome {
-            items: vec![item(scope, issue)],
+            items: vec![item(scope, scrub(issue))],
             ..Outcome::default()
         })
     }
@@ -848,6 +952,7 @@ impl Redmine {
                 ));
             }
         }
+        let from_id = int(&issue["status"]["id"]);
         let body = json!({"issue": {"status_id": to_id}});
         r.send(
             Method::PUT,
@@ -857,7 +962,10 @@ impl Redmine {
         )
         .await?;
         // Redmine drops a status its workflow does not allow, and still answers 204
-        let after = r.issue(id, "").await?;
+        let after = match r.issue(id, "journals").await {
+            Ok(a) => a,
+            Err(e) => return Ok(written_unread(scope, id, "the status change", &e)),
+        };
         if int(&after["status"]["id"]) != Some(to_id) {
             return Err(fail(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -866,6 +974,18 @@ impl Redmine {
                     after["status"]["name"].as_str().unwrap_or("unchanged")
                 ),
             ));
+        }
+        // the status checked against the target was read before the PUT; someone may have
+        // changed it in between. The journal of this change says what it was changed from.
+        if let (Some(was), Some(from_id)) = (changed_from(&after, to_id), from_id) {
+            if was != from_id {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "issue #{id} is now {to_name}, but its status changed while this ran: it was status {was} just before, not {from}, and the target's transitions were checked for {from}; tell a human"
+                    ),
+                ));
+            }
         }
         Ok(Outcome {
             message: Some(format!("issue #{id}: {from} -> {to_name}")),
@@ -924,11 +1044,30 @@ impl Redmine {
                 "--set: at least one field=value",
             ));
         }
-        let (_, scope) = r.admitted_issue(id, "").await?;
+        // a new tracker can bring another status with it, past the target's transitions
+        if sets.iter().any(|(k, _)| k == "tracker_id")
+            && transitions(&t.settings)
+                .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                .is_some()
+        {
+            return Err(fail(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "the target {} lists transitions, and a new tracker can change an issue's status past them; tracker_id is not set here",
+                    t.name
+                ),
+            ));
+        }
+        let (before, scope) = r.admitted_issue(id, "").await?;
         let mut fields_out = Map::new();
         let mut custom = Vec::new();
         for (k, v) in &sets {
             match custom_field_id(k) {
+                // a field that holds several values takes a list: `a,b`
+                Some(cf) if current(&before, k).is_array() => custom.push(json!({
+                    "id": cf,
+                    "value": v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>(),
+                })),
                 Some(cf) => custom.push(json!({"id": cf, "value": v})),
                 None => {
                     fields_out.insert(k.clone(), Value::from(v.clone()));
@@ -947,7 +1086,10 @@ impl Redmine {
         )
         .await?;
         // Redmine drops a field the account may not set, and still answers 204
-        let after = r.issue(id, "").await?;
+        let after = match r.issue(id, "").await {
+            Ok(a) => a,
+            Err(e) => return Ok(written_unread(scope, id, "the update", &e)),
+        };
         let not_taken: Vec<&str> = sets
             .iter()
             .filter(|(k, v)| !same(v, &current(&after, k)))
@@ -958,17 +1100,21 @@ impl Redmine {
             .map(|(k, _)| k.as_str())
             .filter(|k| !not_taken.contains(k))
             .collect();
-        let mut message = format!(
-            "issue #{id}: set {}",
-            if taken.is_empty() {
-                "nothing".into()
-            } else {
-                taken.join(", ")
-            }
-        );
+        let why = "the account may not set it, or the value is not one Redmine has";
+        if taken.is_empty() {
+            // nothing done is a failure the agent must see, not a message after exit 0
+            return Err(fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "issue #{id}: Redmine answered, and took none of {} ({why}); nothing changed",
+                    not_taken.join(", ")
+                ),
+            ));
+        }
+        let mut message = format!("issue #{id}: set {}", taken.join(", "));
         if !not_taken.is_empty() {
             message.push_str(&format!(
-                "; Redmine did not take {} (the account may not set it, or the value is not one Redmine has)",
+                "; Redmine did not take {} ({why})",
                 not_taken.join(", ")
             ));
         }
@@ -1018,14 +1164,31 @@ impl Redmine {
                 &format!("project {}", project.identifier),
             )
             .await?;
-        let created = int(&v["issue"]["id"]).ok_or_else(|| {
-            fail(
-                StatusCode::BAD_GATEWAY,
-                "Redmine answered the new issue without its id",
-            )
-        })?;
+        // from here the issue exists: a failure is said as such, so that it is not created twice
+        let Some(created) = int(&v["issue"]["id"]) else {
+            return Ok(Outcome {
+                message: Some(format!(
+                    "Redmine took the new issue in {}, but answered without its id; find it with issue list before creating it again",
+                    project.identifier
+                )),
+                items: vec![item(scope, json!({}))],
+                ..Outcome::default()
+            });
+        };
         // where Redmine put it, not where it was asked to
-        let scope = r.scope_of_issue(&v["issue"]).await?;
+        let scope = match r.scope_of_issue(&v["issue"]).await {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(Outcome {
+                    message: Some(format!(
+                        "created issue #{created} in {}, but where Redmine put it could not be read ({}); check it with issue show before creating it again",
+                        project.identifier, e.message
+                    )),
+                    items: vec![item(scope, json!({"id": created}))],
+                    ..Outcome::default()
+                })
+            }
+        };
         Ok(Outcome {
             message: Some(format!(
                 "created issue #{created} in {}",
@@ -1282,6 +1445,57 @@ impl Builtin for Redmine {
             )
         })?;
         Ok(format!("{}: the API key signs in as {login}", r.host()))
+    }
+
+    /// #675: each target's project, and each `exclude` under it, is a project the API key can
+    /// see: a misspelt `exclude` would exclude nothing, without a word.
+    async fn check_targets(
+        &self,
+        call: &Call<'_>,
+        targets: &[WireTarget],
+    ) -> Result<(), WireError> {
+        let mut r = Redmine_::new(call)?;
+        let bad = |t: &str, why: String| {
+            fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("target {t}: {why}; fix it in config.yml"),
+            )
+        };
+        for t in targets {
+            let root = required_string(&t.settings, "project").map_err(|e| bad(&t.name, e))?;
+            let not_seen = |what: &str, e: WireError| -> WireError {
+                if e.status == StatusCode::NOT_FOUND.as_u16() {
+                    bad(
+                        &t.name,
+                        format!("{what} is not a Redmine project the API key can see"),
+                    )
+                } else {
+                    e
+                }
+            };
+            let top = r
+                .project_by_ref(&root)
+                .await
+                .map_err(|e| not_seen(&format!("project {root}"), e))?;
+            for x in string_list(&t.settings, "exclude").map_err(|e| bad(&t.name, e))? {
+                let p = r
+                    .project_by_ref(&x)
+                    .await
+                    .map_err(|e| not_seen(&format!("exclude {x}"), e))?;
+                let path = r.path(p.id).await?;
+                // under the root, not the root itself: the identifiers on the way down from it
+                let under = path.iter().position(|i| *i == top.identifier);
+                if under.is_none_or(|at| at + 1 >= path.len()) {
+                    return Err(bad(
+                        &t.name,
+                        format!(
+                            "exclude {x} is not a project under {root}, so it excludes nothing"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

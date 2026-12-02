@@ -148,7 +148,19 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
   gateway still drops each issue outside the target. No total is passed on: a page with more behind it says `more: --offset <n>`, judged from what Redmine answered before anything was dropped, so a page can be empty and still have more. `--query` may not hold `|` (Redmine splits a value there).
 - A write reads the issue again and holds it to the target itself just before it writes.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
-- A status or field Redmine silently drops is read back and said, not reported as done.
+- A status or field Redmine silently drops is read back and said, not reported as done. An update
+  Redmine took none of is an error. The read-back compares in Redmine's forms (`1:30` and `1.5`
+  hours, `1` and `true`, a list field's `a,b` as a set; a list field is sent as a list).
+- A write Redmine took whose read-back fails is said as done, so it is not repeated.
+- A status change checks, in the issue's journal, that the status it was checked from is the one
+  it changed from; a change by someone else in between is an error (409).
+- `tracker_id` is not set on a target with `transitions`: a new tracker can bring a status the
+  transitions do not allow.
+- An issue is shown without `parent` and without journal entries of a move between projects, a
+  parent or a relation: they name issues and projects that may be outside the target.
+- A redirect (a renamed wiki page) is said as moved, not followed.
+- `sgw check` looks up each target's `project` and each `exclude`, and fails on one the key cannot
+  see or one not under the target's project: a misspelt `exclude` would exclude nothing.
 - The API key is sent as `X-Redmine-API-Key`, only to `host`. It is not logged; the audit has
   each call's method, path (no query) and status.
 - What the agent reads from Redmine is untrusted text; its guide says so.
