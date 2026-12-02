@@ -1179,14 +1179,15 @@ async fn pr_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiE
         prs.iter()
             .map(|p| {
                 format!(
-                    "#{} [{}{}] {} ({}, {} ← {})",
+                    "#{} [{}{}] {} ({}, {} ← {}{})",
                     p.number,
                     p.state,
                     if p.draft { ", draft" } else { "" },
                     p.title,
                     p.author,
                     p.base,
-                    p.head
+                    p.head,
+                    assignees_part(&p.assignees)
                 )
             })
             .collect::<Vec<_>>()
@@ -1197,6 +1198,16 @@ async fn pr_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiE
         raw: serde_json::to_value(&prs).ok(),
         ..ApiResponse::ok()
     })
+}
+
+/// #644: what a listing line says about who an item is assigned to — the label and separator
+/// `issue view` uses — or nothing at all for an unassigned one, which is most of them.
+fn assignees_part(logins: &[String]) -> String {
+    if logins.is_empty() {
+        String::new()
+    } else {
+        format!(", assignees: {}", logins.join(", "))
+    }
 }
 
 /// One issue. GitHub serves pull requests from this endpoint too, so the answer says which it got
@@ -1273,8 +1284,13 @@ async fn issue_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, A
             .iter()
             .map(|i| {
                 format!(
-                    "#{} [{}] {} ({}, {} comments)",
-                    i.number, i.state, i.title, i.author, i.comments
+                    "#{} [{}] {} ({}, {} comments{})",
+                    i.number,
+                    i.state,
+                    i.title,
+                    i.author,
+                    i.comments,
+                    assignees_part(&i.assignees)
                 )
             })
             .collect::<Vec<_>>()

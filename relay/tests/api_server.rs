@@ -2193,16 +2193,52 @@ async fn issue_list_drops_the_pull_requests_github_mixes_in() {
     let items = raw.as_array().expect("a list");
     assert_eq!(
         items.len(),
-        1,
+        2,
         "the pull request must be dropped: {items:?}"
     );
     assert_eq!(items[0]["number"], 47);
+    assert_eq!(items[1]["number"], 52);
     let msg = resp.message.unwrap_or_default();
     assert!(
         msg.contains("#47 [open] Crash on empty input (alice, 3 comments)"),
         "{msg}"
     );
     assert!(!msg.contains("#38"), "a PR belongs to pr list: {msg}");
+}
+
+/// #644: the listing says who has taken an issue, in the words `issue view` uses, and says
+/// nothing for one nobody has. `--json` carries the logins and none of the rest of the user.
+#[tokio::test]
+async fn issue_list_shows_the_assignees() {
+    let f = start_api(project_case_a(&["issue:read"]), BootstrapMode::Auto, true).await;
+    let (code, resp) = post(
+        f.addr,
+        "/issue/list",
+        Some(&f.token),
+        &req("LibOrg/awesome-lib"),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let msg = resp.message.unwrap_or_default();
+    let lines: Vec<&str> = msg.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "#47 [open] Crash on empty input (alice, 3 comments)",
+            "#52 [open] Retry the upload (alice, 0 comments, assignees: bob, carol)",
+        ],
+        "an unassigned issue's line stays as it was"
+    );
+    let raw = resp.raw.expect("raw issues");
+    assert_eq!(raw[0]["assignees"], serde_json::json!([]));
+    assert_eq!(raw[1]["assignees"], serde_json::json!(["bob", "carol"]));
+    assert!(
+        !raw.to_string().contains("avatar"),
+        "only the login is kept: {raw}"
+    );
+    // Without --assignee the listing is not filtered.
+    let path = &recorded(&f.recorder)[0].path;
+    assert!(!path.contains("assignee"), "{path}");
 }
 
 #[tokio::test]
@@ -2265,9 +2301,22 @@ async fn pr_list_shows_the_branches_and_honours_base() {
     assert_eq!(code, 200, "{:?}", resp.error);
     let msg = resp.message.unwrap_or_default();
     assert!(
-        msg.contains("#41 [open] Older change (alice, main ← sekimore/topic)"),
+        msg.contains("#41 [open] Older change (alice, main ← sekimore/topic)\n"),
         "{msg}"
     );
+    // #644: an assigned one says so; a requested reviewer is not an assignee and is not shown
+    assert!(
+        msg.contains(
+            "#43 [open, draft] Tidy the parser (alice, main ← sekimore/parser, assignees: bob)"
+        ),
+        "{msg}"
+    );
+    assert!(!msg.contains("carol"), "{msg}");
+    let raw = resp.raw.expect("raw pull requests");
+    assert_eq!(raw[0]["assignees"], serde_json::json!([]));
+    assert_eq!(raw[1]["assignees"], serde_json::json!(["bob"]));
+    assert!(raw[1].get("requested_reviewers").is_none(), "{raw}");
+    assert!(!raw.to_string().contains("avatar"), "{raw}");
     let path = &recorded(&f.recorder)[0].path;
     assert!(
         path.contains("state=open") && path.contains("base=main"),
