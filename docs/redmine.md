@@ -1,0 +1,152 @@
+# The Redmine sidecar
+
+[日本語](redmine.ja.md)
+
+A [built-in command sidecar](sidecar-protocol.md#built-in-sidecars) (#595): the agent reads and
+writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` names.
+**Experimental in 0.3.x.** Off unless configured.
+
+## Try it
+
+1. `config.yml`: the sidecar, its host, and the targets.
+
+   ```yaml
+   allow_domains:
+     - redmine.example.com
+   domain_handlers:
+     redmine.example.com:
+       handler: https-relay
+   relay:
+     sidecars:
+       redmine:
+         builtin: redmine
+         socket: /run/sekimore-sidecars/redmine.sock
+         resources: [redmine]
+         host: redmine.example.com
+         credentials:
+           api_key: "{redmine/api_key}"
+     project:
+       permissions:
+         redmine:
+           ops:                                  # what the agent calls it: --target ops
+             project: ops                        # the Redmine project's identifier
+             allow: [read, comment, status]
+             transitions: { New: [In Progress], In Progress: [Resolved] }
+           platform:
+             project: platform
+             subprojects: true
+             exclude: [platform-secret]
+             allow: [read]
+   ```
+
+2. The API key (Redmine: My account → API access key), on the host:
+
+   ```sh
+   sgw var set redmine/api_key --secret
+   ```
+
+3. `docker-compose.relay.yml`, beside `sekimore-github`, on the gateway's version:
+
+   ```yaml
+   services:
+     sekimore-redmine:
+       image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
+       entrypoint: [sekimore-relay, sidecar, redmine, --name=redmine,
+                    --socket=/run/sekimore-sidecars/redmine.sock, --via=sekimore-gw]
+       networks: { internal-net: {} }
+       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
+       cap_drop: [ALL]
+       security_opt: ["no-new-privileges:true"]
+       read_only: true
+       restart: unless-stopped
+   ```
+
+4. Recreate, and check the key and the host:
+
+   ```sh
+   sgw recreate
+   sgw check        # sidecar redmine: ok — redmine.example.com: the API key signs in as <login>
+   ```
+
+5. In dev:
+
+   ```sh
+   sgw-agent redmine targets
+   sgw-agent redmine issue list --target ops
+   sgw-agent redmine issue search --target platform --query timeout
+   sgw-agent redmine issue show --target ops --id 123
+   sgw-agent redmine wiki show --target ops --page Runbook
+   sgw-agent redmine issue comment --target ops --id 123 --text "Looked at it"
+   sgw-agent redmine issue status --target ops --id 123 --status "In Progress"
+   ```
+
+## Targets
+
+| Key | Meaning |
+|---|---|
+| `project` | Required. The Redmine project's **identifier** (`ops`), not its id or name |
+| `subprojects` | `true`: the project and every project under it. Default: the project alone |
+| `exclude` | Subprojects taken out, each with everything under it. Needs `subprojects: true`. An exclusion wins |
+| `transitions` | For `status`: `{from: [to, …]}`, status names, `*` for any from. Without it: whatever Redmine's workflow allows |
+| `fields` | For `update`: the fields it may set (below). Without it: none |
+| `allow` / `deny` | `read`, `comment`, `status`, `update`, `create`. None implies another |
+
+Where a project is (its parent chain) is read from Redmine on every call, so a project moved under
+another follows its new parent.
+
+`fields` takes `subject`, `description`, `tracker_id`, `priority_id`, `assigned_to_id`,
+`category_id`, `fixed_version_id`, `start_date`, `due_date`, `done_ratio`, `estimated_hours`,
+`is_private`, and `cf_<id>` for a custom field. Never the project, the status, notes or the parent.
+
+## Commands
+
+Each acts on one target (`--target <name>`), and is granted by the target's `allow`.
+
+| Command | Permission |
+|---|---|
+| `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` | `read` |
+| `issue search --query <text> [same options]` | `read` |
+| `issue show --id <n>` (with its notes) | `read` |
+| `wiki list [--project <id>]` | `read` |
+| `wiki show --page <title> [--project <id>] [--version n]` | `read` |
+| `issue comment --id <n> --text <text> [--private]` | `comment` |
+| `issue status --id <n> --status <name>` | `status` |
+| `issue update --id <n> --set <field>=<value>...` | `update` |
+| `issue create --subject <text> [--description …] [--tracker <id>] [--priority <id>] [--project <id>]` | `create` |
+
+`--project` names a project inside the target; without it, the target's own.
+
+## What holds it to the target
+
+- Every command first locates what it acts on (the project, or the issue's project); the gateway
+  refuses one outside the target before anything is done.
+- A listing asks Redmine with `subproject_id=!*` unless the target has `subprojects: true`; the
+  gateway still drops each issue outside the target. No total is passed on.
+- A write reads the issue again and holds it to the target itself just before it writes.
+- `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
+- A status or field Redmine silently drops is read back and said, not reported as done.
+- The API key is sent as `X-Redmine-API-Key`, only to `host`. It is not logged; the audit has
+  each call's method, path (no query) and status.
+- What the agent reads from Redmine is untrusted text; its guide says so.
+- `host` is reachable from dev without the key ([Built-in sidecars](sidecar-protocol.md#built-in-sidecars)):
+  turn anonymous access off on the instance.
+
+## Redmine API it relies on
+
+Written for Redmine 5.x and later; the versions are not confirmed. To be confirmed on a real
+instance. A Redmine without `any_searchable` ignores it, and `issue search` then answers the plain
+listing (still within the target). No redirect is followed: a 3xx is an error.
+
+| Call | For |
+|---|---|
+| `GET /users/current.json` | `sgw check` (401 without a valid key) |
+| `GET /projects/<id or identifier>.json` → `project.id`, `identifier`, `parent.id` | where a project is |
+| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=me&sort=&limit=&offset=` | `issue list` |
+| the same with `any_searchable=~<text>` | `issue search` |
+| `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`, locate |
+| `GET /issues/<id>.json?include=allowed_statuses`, else `GET /issue_statuses.json` | `issue status` |
+| `PUT /issues/<id>.json` `{"issue": {"notes", "private_notes"}}` | `issue comment` |
+| `PUT /issues/<id>.json` `{"issue": {"status_id"}}`, read back | `issue status` |
+| `PUT /issues/<id>.json` `{"issue": {<fields>, "custom_fields": [{"id", "value"}]}}`, read back | `issue update` |
+| `POST /issues.json` `{"issue": {"project_id", "subject", "description", "tracker_id", "priority_id"}}` | `issue create` |
+| `GET /projects/<id>/wiki/index.json`, `GET /projects/<id>/wiki/<title>[/<version>].json` | `wiki list`, `wiki show` |

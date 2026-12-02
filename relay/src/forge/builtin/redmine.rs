@@ -1,0 +1,1232 @@
+//! `builtin: redmine` (#595): Redmine issues and wiki pages, per Redmine project.
+//!
+//! A target is one Redmine project, by its identifier: `project: ops`. It covers that project
+//! only; `subprojects: true` widens it to every project under it, and `exclude: [x]` takes a
+//! subproject (and what is under it) back out. Where an item is — its project and the projects
+//! above it — is read from Redmine at the time of the call, so a project moved under another
+//! follows its new parent.
+//!
+//! The permissions a target grants, none implying another: `read` (issues, wiki pages),
+//! `comment` (add a note), `status` (change an issue's status, within the transitions the target
+//! lists), `update` (the fields the target names), `create` (new issues).
+//!
+//! Every command locates first: the project it lists or creates in, the issue it shows or
+//! writes. A write reads the issue's place again, and holds it to the target itself, just before
+//! it writes. Listings ask Redmine without subprojects unless the target takes them; the gateway
+//! drops what comes back outside anyway.
+//!
+//! The API key travels in `X-Redmine-API-Key`, only on the calls of the request it came with.
+
+use std::collections::HashMap;
+
+use hyper::{Method, StatusCode};
+use serde_json::{json, Map, Value};
+
+use super::{Builtin, Call, Outcome};
+use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
+use crate::forge::sidecar::WireError;
+use crate::forge::target::{
+    flag, known_keys, required_string, string_list, ItemScope, ScopeRule, ScopedItem,
+};
+
+/// `relay.sidecars.<name>.builtin`
+pub const KIND: &str = "redmine";
+
+/// The credential's name under `relay.sidecars.<name>.credentials`
+const API_KEY: &str = "api_key";
+const KEY_HEADER: &str = "X-Redmine-API-Key";
+
+/// The settings of a target
+const SETTINGS: &[&str] = &["project", "subprojects", "exclude", "transitions", "fields"];
+
+/// The issue fields `issue update` may set when the target's `fields` names them. Never the
+/// project (that would move the issue out of the target), the status (`status`), notes
+/// (`comment`), or the parent (another project's issue). Custom fields are `cf_<id>`.
+const FIELDS: &[&str] = &[
+    "subject",
+    "description",
+    "tracker_id",
+    "priority_id",
+    "assigned_to_id",
+    "category_id",
+    "fixed_version_id",
+    "start_date",
+    "due_date",
+    "done_ratio",
+    "estimated_hours",
+    "is_private",
+];
+
+/// The most items one page asks for (Redmine's own cap)
+const PAGE_MAX: i64 = 100;
+/// How far up the project tree a path is read before it is taken as broken
+const DEPTH_MAX: usize = 32;
+
+pub struct Redmine;
+
+fn fail(status: StatusCode, message: impl Into<String>) -> WireError {
+    WireError {
+        status: status.as_u16(),
+        message: message.into(),
+    }
+}
+
+fn arg(name: &str, help: &str, kind: ArgKind, required: bool) -> ArgSpec {
+    ArgSpec {
+        name: name.into(),
+        help: help.into(),
+        kind,
+        required,
+    }
+}
+
+fn command(name: &str, about: &str, permission: &str, args: Vec<ArgSpec>) -> CommandSpec {
+    CommandSpec {
+        name: name.into(),
+        about: about.into(),
+        permission: permission.into(),
+        args,
+        target: true,
+        locate: true,
+    }
+}
+
+/// A Redmine project identifier: lower-case letters, digits, `-` and `_`, not digits only
+/// (Redmine refuses an identifier of digits only, which is what tells it from an id).
+fn valid_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+        && !s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// What `--project` may be: an identifier, or a numeric id.
+fn valid_project_ref(s: &str) -> bool {
+    valid_identifier(s) || (!s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A field `issue update` knows: one of [`FIELDS`], or `cf_<id>`.
+fn known_field(f: &str) -> bool {
+    FIELDS.contains(&f) || custom_field_id(f).is_some()
+}
+
+fn custom_field_id(f: &str) -> Option<u64> {
+    f.strip_prefix("cf_")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse().ok())
+}
+
+/// A path segment: everything but the unreserved characters percent-encoded.
+fn segment(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// A wiki page title Redmine can have: none of `, . / ? ; | :` (Redmine's own rule), no
+/// control character.
+fn valid_title(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= 255
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ',' | '.' | '/' | '?' | ';' | '|' | ':' | '\\'))
+}
+
+/// A target's transitions: each from-status (`*` for any) with the statuses it may go to, all
+/// lower-case.
+type Transitions = Vec<(String, Vec<String>)>;
+
+/// `transitions` of a target: `{from status: [to status, …]}`, `*` for any from. Names compare
+/// without case.
+fn transitions(settings: &Map<String, Value>) -> Result<Option<Transitions>, String> {
+    let Some(v) = settings.get("transitions") else {
+        return Ok(None);
+    };
+    let Value::Object(m) = v else {
+        return Err(
+            "transitions: a map from a status to the statuses it may go to ({New: [In Progress]})"
+                .into(),
+        );
+    };
+    let mut out = Vec::new();
+    for from in m.keys() {
+        let to = string_list(m, from)
+            .map_err(|_| format!("transitions.{from}: a list of the statuses {from} may go to"))?;
+        out.push((
+            from.trim().to_lowercase(),
+            to.iter().map(|s| s.trim().to_lowercase()).collect(),
+        ));
+    }
+    Ok(Some(out))
+}
+
+/// The target's `fields`, each one `issue update` knows.
+fn fields(settings: &Map<String, Value>) -> Result<Vec<String>, String> {
+    let fs = string_list(settings, "fields")?;
+    if let Some(f) = fs.iter().find(|f| !known_field(f)) {
+        return Err(format!(
+            "fields: {f:?} is not a field issue update can set; the fields are {}, and cf_<id> for a custom field",
+            FIELDS.join(", ")
+        ));
+    }
+    Ok(fs)
+}
+
+/// One project, as the call read it.
+#[derive(Clone)]
+struct Project {
+    id: u64,
+    identifier: String,
+    parent: Option<u64>,
+}
+
+/// The calls of one command: the key, and the projects read so far. Nothing outlives the call,
+/// so a project moved since the last call is read where it is now.
+struct Redmine_<'a> {
+    call: &'a Call<'a>,
+    key: &'a str,
+    projects: HashMap<u64, Option<Project>>,
+}
+
+fn int(v: &Value) -> Option<u64> {
+    v.as_u64()
+}
+
+fn project_of(v: &Value) -> Option<Project> {
+    Some(Project {
+        id: int(&v["id"])?,
+        identifier: v["identifier"].as_str()?.to_string(),
+        parent: v.get("parent").and_then(|p| int(&p["id"])),
+    })
+}
+
+impl<'a> Redmine_<'a> {
+    fn new(call: &'a Call<'a>) -> Result<Self, WireError> {
+        Ok(Redmine_ {
+            call,
+            key: call.credential(API_KEY)?,
+            projects: HashMap::new(),
+        })
+    }
+
+    fn host(&self) -> &str {
+        self.call.service.host.as_deref().unwrap_or("Redmine")
+    }
+
+    /// One call; its status said as the agent can act on it. `what` names the thing asked for.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        what: &str,
+    ) -> Result<(u16, Value), WireError> {
+        let (status, v) = self
+            .call
+            .upstream
+            .send(method, path, &[(KEY_HEADER, self.key)], body)
+            .await?;
+        match status {
+            200..=299 => Ok((status, v)),
+            s => Err(self.refusal(s, &v, what)),
+        }
+    }
+
+    /// A status of 400 and above, said as the agent can act on it.
+    fn refusal(&self, status: u16, v: &Value, what: &str) -> WireError {
+        match status {
+            401 => fail(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{} refused the API key (401); ask a human to check it (sgw check) and set it again with sgw var set",
+                    self.host()
+                ),
+            ),
+            403 => fail(
+                StatusCode::FORBIDDEN,
+                format!("the Redmine account may not do this on {what} (403)"),
+            ),
+            404 => fail(
+                StatusCode::NOT_FOUND,
+                format!("{what} is not on Redmine, or the Redmine account cannot see it (404)"),
+            ),
+            422 => fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Redmine did not take it: {}", errors_of(v)),
+            ),
+            s => fail(
+                StatusCode::BAD_GATEWAY,
+                format!("{} answered {s} for {what}", self.host()),
+            ),
+        }
+    }
+
+    async fn get(&self, path: &str, what: &str) -> Result<Value, WireError> {
+        Ok(self.send(Method::GET, path, None, what).await?.1)
+    }
+
+    /// A project by id, read once per call. `None`: Redmine does not show it to the account.
+    async fn project(&mut self, id: u64) -> Result<Option<Project>, WireError> {
+        if let Some(p) = self.projects.get(&id) {
+            return Ok(p.clone());
+        }
+        let (status, v) = self
+            .call
+            .upstream
+            .send(
+                Method::GET,
+                &format!("/projects/{id}.json"),
+                &[(KEY_HEADER, self.key)],
+                None,
+            )
+            .await?;
+        let p = match status {
+            200..=299 => project_of(&v["project"]).filter(|p| p.id == id),
+            // a project the account cannot see: its items cannot be placed
+            403 | 404 => None,
+            // the key, the host: a fault of the call, not a place
+            s => return Err(self.refusal(s, &v, "a project")),
+        };
+        self.projects.insert(id, p.clone());
+        Ok(p)
+    }
+
+    /// A project as the agent or the configuration names it (an identifier or an id).
+    async fn project_by_ref(&mut self, r: &str) -> Result<Project, WireError> {
+        if !valid_project_ref(r) {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                format!("{r:?} is not a Redmine project identifier"),
+            ));
+        }
+        let v = self
+            .get(
+                &format!("/projects/{}.json", segment(r)),
+                &format!("project {r}"),
+            )
+            .await?;
+        let p = project_of(&v["project"]).ok_or_else(|| {
+            fail(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{} answered project {r} without its id and identifier",
+                    self.host()
+                ),
+            )
+        })?;
+        self.projects.insert(p.id, Some(p.clone()));
+        Ok(p)
+    }
+
+    /// Where a project is: its identifier and those above it, top first. Empty when a project on
+    /// the way up cannot be read: such an item is placed nowhere, so it is left out.
+    async fn path(&mut self, id: u64) -> Result<Vec<String>, WireError> {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: Vec<u64> = Vec::new();
+        let mut at = Some(id);
+        while let Some(i) = at {
+            if seen.contains(&i) || seen.len() >= DEPTH_MAX {
+                return Ok(Vec::new());
+            }
+            seen.push(i);
+            let Some(p) = self.project(i).await? else {
+                return Ok(Vec::new());
+            };
+            out.push(p.identifier);
+            at = p.parent;
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    async fn scope_of_project(&mut self, id: u64) -> Result<ItemScope, WireError> {
+        Ok(ItemScope {
+            path: self.path(id).await?,
+            ..ItemScope::default()
+        })
+    }
+
+    /// Where an issue is, from its `project`.
+    async fn scope_of_issue(&mut self, issue: &Value) -> Result<ItemScope, WireError> {
+        match int(&issue["project"]["id"]) {
+            Some(p) => self.scope_of_project(p).await,
+            None => Ok(ItemScope::default()),
+        }
+    }
+
+    /// The project a command lists or creates in: `--project`, or the target's own.
+    async fn named_project(&mut self) -> Result<Project, WireError> {
+        let r = match self.call.arg_str("project") {
+            Some(p) => p.to_string(),
+            None => required_string(&self.call.target()?.settings, "project")
+                .map_err(|e| fail(StatusCode::BAD_REQUEST, e))?,
+        };
+        self.project_by_ref(&r).await
+    }
+
+    async fn issue(&self, id: u64, include: &str) -> Result<Value, WireError> {
+        let q = if include.is_empty() {
+            String::new()
+        } else {
+            format!("?include={include}")
+        };
+        let v = self
+            .get(&format!("/issues/{id}.json{q}"), &format!("issue #{id}"))
+            .await?;
+        match v.get("issue") {
+            Some(i) if int(&i["id"]) == Some(id) => Ok(i.clone()),
+            _ => Err(fail(
+                StatusCode::BAD_GATEWAY,
+                format!("{} answered issue #{id} with something else", self.host()),
+            )),
+        }
+    }
+
+    /// The issue a write acts on, read again now and held to the target by this sidecar too:
+    /// it may have moved since the gateway located it.
+    async fn admitted_issue(
+        &mut self,
+        id: u64,
+        include: &str,
+    ) -> Result<(Value, ItemScope), WireError> {
+        let issue = self.issue(id, include).await?;
+        let scope = self.scope_of_issue(&issue).await?;
+        self.admit(&scope, &format!("issue #{id}"))?;
+        Ok((issue, scope))
+    }
+
+    fn admit(&self, scope: &ItemScope, what: &str) -> Result<(), WireError> {
+        let t = self.call.target()?;
+        let rule = Redmine
+            .scope_rule(&t.settings, self.call.permission)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        rule.admits(scope).map_err(|_| {
+            fail(
+                StatusCode::FORBIDDEN,
+                format!("{what} is not in the target {}; nothing was done", t.name),
+            )
+        })
+    }
+}
+
+fn errors_of(v: &Value) -> String {
+    let said: Vec<&str> = v["errors"]
+        .as_array()
+        .map(|xs| xs.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if said.is_empty() {
+        "no reason given".into()
+    } else {
+        said.join("; ")
+    }
+}
+
+fn item(scope: ItemScope, data: Value) -> ScopedItem {
+    ScopedItem {
+        scope: Some(scope),
+        data,
+    }
+}
+
+fn arg_int(call: &Call<'_>, name: &str) -> Option<i64> {
+    call.args.get(name).and_then(Value::as_i64)
+}
+
+fn id_arg(call: &Call<'_>) -> Result<u64, WireError> {
+    arg_int(call, "id")
+        .filter(|i| *i > 0)
+        .map(|i| i as u64)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "--id: an issue number, 1 or more"))
+}
+
+/// `--limit` and `--offset` of a listing.
+fn page(call: &Call<'_>) -> Result<(i64, i64), WireError> {
+    let limit = arg_int(call, "limit").unwrap_or(25);
+    let offset = arg_int(call, "offset").unwrap_or(0);
+    if !(1..=PAGE_MAX).contains(&limit) || offset < 0 {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("--limit is 1 to {PAGE_MAX}, --offset 0 or more"),
+        ));
+    }
+    Ok((limit, offset))
+}
+
+/// `--status` of a listing: `open` (the default), `closed`, `all`, or a status id.
+fn status_filter(call: &Call<'_>) -> Result<String, WireError> {
+    match call.arg_str("status").unwrap_or("open") {
+        "open" => Ok("open".into()),
+        "closed" => Ok("closed".into()),
+        "all" => Ok("*".into()),
+        s if !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Ok(s.into())
+        }
+        s => Err(fail(
+            StatusCode::BAD_REQUEST,
+            format!("--status {s:?}: open, closed, all, or a status id"),
+        )),
+    }
+}
+
+/// A value read back from an issue, as `--set` writes it, for a field of [`FIELDS`] or a
+/// custom field.
+fn current(issue: &Value, field: &str) -> String {
+    let v = if let Some(cf) = custom_field_id(field) {
+        issue["custom_fields"]
+            .as_array()
+            .and_then(|xs| xs.iter().find(|x| int(&x["id"]) == Some(cf)))
+            .map(|x| x["value"].clone())
+            .unwrap_or(Value::Null)
+    } else if let Some(obj) = field.strip_suffix("_id") {
+        issue[obj]["id"].clone()
+    } else {
+        issue[field].clone()
+    };
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s,
+        other => other.to_string(),
+    }
+}
+
+/// Whether what was set is what Redmine now has. Numbers compare as numbers (`2` and `2.0`).
+fn same(set: &str, now: &str) -> bool {
+    // Redmine may keep a text field's line ends as \r\n
+    let (a, b) = (set.replace("\r\n", "\n"), now.replace("\r\n", "\n"));
+    let (a, b) = (a.trim(), b.trim());
+    if a == b {
+        return true;
+    }
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => (x - y).abs() < 1e-9,
+        _ => false,
+    }
+}
+
+impl Redmine {
+    async fn issue_list(&self, r: &mut Redmine_<'_>, search: bool) -> Result<Outcome, WireError> {
+        let t = r.call.target()?;
+        let subprojects = flag(&t.settings, "subprojects").unwrap_or(false);
+        // the arguments first: nothing is asked of Redmine for a call that is refused
+        let (limit, offset) = page(r.call)?;
+        let status = status_filter(r.call)?;
+        let text = if search {
+            let text = r
+                .call
+                .arg_str("query")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                return Err(fail(StatusCode::BAD_REQUEST, "--query is empty"));
+            }
+            Some(text)
+        } else {
+            None
+        };
+        let mine = r.call.args.get("mine").and_then(Value::as_bool) == Some(true);
+        let project = r.named_project().await?;
+        let query = {
+            let mut q = url::form_urlencoded::Serializer::new(String::new());
+            q.append_pair("project_id", &project.id.to_string());
+            // without subprojects unless the target takes them: Redmine's listing of a parent
+            // includes them by default
+            q.append_pair("subproject_id", if subprojects { "*" } else { "!*" });
+            q.append_pair("status_id", &status);
+            if mine {
+                q.append_pair("assigned_to_id", "me");
+            }
+            if let Some(text) = &text {
+                // subject, description and notes; a Redmine without this filter ignores it and
+                // answers the plain listing, still within the project
+                q.append_pair("any_searchable", &format!("~{text}"));
+            }
+            q.append_pair("sort", "updated_on:desc");
+            q.append_pair("limit", &limit.to_string());
+            q.append_pair("offset", &offset.to_string());
+            q.finish()
+        };
+        let v = r
+            .get(
+                &format!("/issues.json?{query}"),
+                &format!("the issues of {}", project.identifier),
+            )
+            .await?;
+        let mut items = Vec::new();
+        for issue in v["issues"].as_array().cloned().unwrap_or_default() {
+            let scope = r.scope_of_issue(&issue).await?;
+            items.push(item(scope, issue));
+        }
+        // no count: Redmine's total_count would count what the target leaves out
+        Ok(Outcome {
+            items,
+            ..Outcome::default()
+        })
+    }
+
+    async fn wiki_list(&self, r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+        let project = r.named_project().await?;
+        let scope = r.scope_of_project(project.id).await?;
+        let v = r
+            .get(
+                &format!("/projects/{}/wiki/index.json", project.id),
+                &format!("the wiki of {}", project.identifier),
+            )
+            .await?;
+        let items = v["wiki_pages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| item(scope.clone(), p))
+            .collect();
+        Ok(Outcome {
+            items,
+            ..Outcome::default()
+        })
+    }
+
+    async fn wiki_show(&self, r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+        let title = r.call.arg_str("page").unwrap_or_default().to_string();
+        if !valid_title(&title) {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "--page: a wiki page title, without , . / ? ; | :",
+            ));
+        }
+        let project = r.named_project().await?;
+        let scope = r.scope_of_project(project.id).await?;
+        let version = match arg_int(r.call, "version") {
+            Some(n) if n > 0 => format!("/{n}"),
+            Some(_) => return Err(fail(StatusCode::BAD_REQUEST, "--version: 1 or more")),
+            None => String::new(),
+        };
+        let v = r
+            .get(
+                &format!(
+                    "/projects/{}/wiki/{}{version}.json",
+                    project.id,
+                    segment(&title)
+                ),
+                &format!("wiki page {title}"),
+            )
+            .await?;
+        Ok(Outcome {
+            items: vec![item(scope, v["wiki_page"].clone())],
+            ..Outcome::default()
+        })
+    }
+
+    async fn issue_show(&self, r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+        let id = id_arg(r.call)?;
+        // journals only: children and relations can name other projects' issues
+        let issue = r.issue(id, "journals").await?;
+        let scope = r.scope_of_issue(&issue).await?;
+        Ok(Outcome {
+            items: vec![item(scope, issue)],
+            ..Outcome::default()
+        })
+    }
+
+    async fn issue_comment(&self, r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+        let id = id_arg(r.call)?;
+        let text = r.call.arg_str("text").unwrap_or_default();
+        if text.trim().is_empty() {
+            return Err(fail(StatusCode::BAD_REQUEST, "--text is empty"));
+        }
+        let private = r.call.args.get("private").and_then(Value::as_bool) == Some(true);
+        let (_, scope) = r.admitted_issue(id, "").await?;
+        let body = json!({"issue": {"notes": text, "private_notes": private}});
+        r.send(
+            Method::PUT,
+            &format!("/issues/{id}.json"),
+            Some(&body),
+            &format!("issue #{id}"),
+        )
+        .await?;
+        Ok(Outcome {
+            message: Some(format!("added a note to issue #{id}")),
+            items: vec![item(scope, json!({"id": id}))],
+            ..Outcome::default()
+        })
+    }
+
+    async fn issue_status(&self, r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+        let id = id_arg(r.call)?;
+        let wanted = r
+            .call
+            .arg_str("status")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if wanted.is_empty() {
+            return Err(fail(StatusCode::BAD_REQUEST, "--status is empty"));
+        }
+        let allowed_by_target = transitions(&r.call.target()?.settings)
+            .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        // allowed_statuses: what Redmine's workflow lets this account set now (a newer Redmine; else the status list)
+        let (issue, scope) = r.admitted_issue(id, "allowed_statuses").await?;
+        let from = issue["status"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let choices: Vec<Value> = match issue.get("allowed_statuses").and_then(Value::as_array) {
+            Some(xs) => xs.clone(),
+            None => r.get("/issue_statuses.json", "the issue statuses").await?["issue_statuses"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let names = |xs: &[Value]| {
+            xs.iter()
+                .filter_map(|x| x["name"].as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let to = choices
+            .iter()
+            .find(|x| {
+                x["name"].as_str().map(|n| n.eq_ignore_ascii_case(&wanted)) == Some(true)
+                    || int(&x["id"]).is_some_and(|i| i.to_string() == wanted)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                fail(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "Redmine does not let issue #{id} go from {from} to {wanted}; it may go to: {}",
+                        names(&choices)
+                    ),
+                )
+            })?;
+        let to_name = to["name"].as_str().unwrap_or_default().to_string();
+        let to_id = int(&to["id"]).ok_or_else(|| {
+            fail(
+                StatusCode::BAD_GATEWAY,
+                "Redmine named a status without its id",
+            )
+        })?;
+        if let Some(ts) = allowed_by_target {
+            let (f, t) = (from.trim().to_lowercase(), to_name.trim().to_lowercase());
+            let ok = ts
+                .iter()
+                .any(|(k, vs)| (k == &f || k == "*") && vs.contains(&t));
+            if !ok {
+                let may: Vec<&str> = ts
+                    .iter()
+                    .filter(|(k, _)| k == &f || k == "*")
+                    .flat_map(|(_, vs)| vs.iter().map(String::as_str))
+                    .collect();
+                return Err(fail(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the target {} does not let an issue go from {from} to {to_name}; from {from} it may go to: {}",
+                        r.call.target()?.name,
+                        if may.is_empty() { "nothing".into() } else { may.join(", ") }
+                    ),
+                ));
+            }
+        }
+        let body = json!({"issue": {"status_id": to_id}});
+        r.send(
+            Method::PUT,
+            &format!("/issues/{id}.json"),
+            Some(&body),
+            &format!("issue #{id}"),
+        )
+        .await?;
+        // Redmine drops a status its workflow does not allow, and still answers 204
+        let after = r.issue(id, "").await?;
+        if int(&after["status"]["id"]) != Some(to_id) {
+            return Err(fail(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!(
+                    "Redmine answered, and issue #{id} is still {}; its workflow did not take {to_name}",
+                    after["status"]["name"].as_str().unwrap_or("unchanged")
+                ),
+            ));
+        }
+        Ok(Outcome {
+            message: Some(format!("issue #{id}: {from} -> {to_name}")),
+            items: vec![item(scope, json!({"id": id, "status": to_name}))],
+            ..Outcome::default()
+        })
+    }
+
+    async fn issue_update(&self, r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+        let id = id_arg(r.call)?;
+        let t = r.call.target()?;
+        let may = fields(&t.settings).map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let mut sets: Vec<(String, String)> = Vec::new();
+        for s in r.call.arg_list("set") {
+            let Some((k, v)) = s.split_once('=') else {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("--set {s:?}: field=value"),
+                ));
+            };
+            let k = k.trim().to_string();
+            if !known_field(&k) {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "--set {k}: not a field issue update sets; the fields are {}, and cf_<id>",
+                        FIELDS.join(", ")
+                    ),
+                ));
+            }
+            if !may.contains(&k) {
+                return Err(fail(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the target {} does not let issue update set {k}; it lets it set: {}",
+                        t.name,
+                        if may.is_empty() {
+                            "nothing".into()
+                        } else {
+                            may.join(", ")
+                        }
+                    ),
+                ));
+            }
+            if sets.iter().any(|(x, _)| *x == k) {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    format!("--set {k} is given twice"),
+                ));
+            }
+            sets.push((k, v.to_string()));
+        }
+        if sets.is_empty() {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "--set: at least one field=value",
+            ));
+        }
+        let (_, scope) = r.admitted_issue(id, "").await?;
+        let mut fields_out = Map::new();
+        let mut custom = Vec::new();
+        for (k, v) in &sets {
+            match custom_field_id(k) {
+                Some(cf) => custom.push(json!({"id": cf, "value": v})),
+                None => {
+                    fields_out.insert(k.clone(), Value::from(v.clone()));
+                }
+            }
+        }
+        if !custom.is_empty() {
+            fields_out.insert("custom_fields".into(), Value::Array(custom));
+        }
+        let body = json!({ "issue": fields_out });
+        r.send(
+            Method::PUT,
+            &format!("/issues/{id}.json"),
+            Some(&body),
+            &format!("issue #{id}"),
+        )
+        .await?;
+        // Redmine drops a field the account may not set, and still answers 204
+        let after = r.issue(id, "").await?;
+        let not_taken: Vec<&str> = sets
+            .iter()
+            .filter(|(k, v)| !same(v, &current(&after, k)))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let taken: Vec<&str> = sets
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .filter(|k| !not_taken.contains(k))
+            .collect();
+        let mut message = format!(
+            "issue #{id}: set {}",
+            if taken.is_empty() {
+                "nothing".into()
+            } else {
+                taken.join(", ")
+            }
+        );
+        if !not_taken.is_empty() {
+            message.push_str(&format!(
+                "; Redmine did not take {} (the account may not set it, or the value is not one Redmine has)",
+                not_taken.join(", ")
+            ));
+        }
+        Ok(Outcome {
+            message: Some(message),
+            items: vec![item(scope, json!({"id": id}))],
+            ..Outcome::default()
+        })
+    }
+
+    async fn issue_create(&self, r: &mut Redmine_<'_>) -> Result<Outcome, WireError> {
+        let subject = r
+            .call
+            .arg_str("subject")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if subject.is_empty() {
+            return Err(fail(StatusCode::BAD_REQUEST, "--subject is empty"));
+        }
+        let project = r.named_project().await?;
+        let scope = r.scope_of_project(project.id).await?;
+        r.admit(&scope, &format!("project {}", project.identifier))?;
+        let mut issue = Map::new();
+        issue.insert("project_id".into(), Value::from(project.id));
+        issue.insert("subject".into(), Value::from(subject));
+        if let Some(d) = r.call.arg_str("description") {
+            issue.insert("description".into(), Value::from(d));
+        }
+        for (arg, field) in [("tracker", "tracker_id"), ("priority", "priority_id")] {
+            if let Some(n) = arg_int(r.call, arg) {
+                if n <= 0 {
+                    return Err(fail(
+                        StatusCode::BAD_REQUEST,
+                        format!("--{arg}: an id, 1 or more"),
+                    ));
+                }
+                issue.insert(field.into(), Value::from(n));
+            }
+        }
+        let body = json!({ "issue": issue });
+        let (_, v) = r
+            .send(
+                Method::POST,
+                "/issues.json",
+                Some(&body),
+                &format!("project {}", project.identifier),
+            )
+            .await?;
+        let created = int(&v["issue"]["id"]).ok_or_else(|| {
+            fail(
+                StatusCode::BAD_GATEWAY,
+                "Redmine answered the new issue without its id",
+            )
+        })?;
+        // where Redmine put it, not where it was asked to
+        let scope = r.scope_of_issue(&v["issue"]).await?;
+        Ok(Outcome {
+            message: Some(format!(
+                "created issue #{created} in {}",
+                project.identifier
+            )),
+            items: vec![item(scope, json!({"id": created}))],
+            ..Outcome::default()
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Builtin for Redmine {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    fn resources(&self) -> &'static [&'static str] {
+        &["redmine"]
+    }
+
+    fn about(&self) -> &'static str {
+        "Redmine issues and wiki pages, in the Redmine projects this project names"
+    }
+
+    fn guide(&self, name: &str) -> String {
+        format!(
+            "## {name}\n\n\
+             Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
+             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--limit n] [--offset n]` lists issues, newest change first (read)\n\
+             - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes (read)\n\
+             - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\
+             - `sgw-agent {name} wiki list --target <t> [--project <id>]` lists the wiki pages (read)\n\
+             - `sgw-agent {name} wiki show --target <t> --page <title> [--project <id>] [--version n]` shows a wiki page (read)\n\
+             - `sgw-agent {name} issue comment --target <t> --id <n> --text <text> [--private]` adds a note (comment)\n\
+             - `sgw-agent {name} issue status --target <t> --id <n> --status <name>` changes the status (status)\n\
+             - `sgw-agent {name} issue update --target <t> --id <n> --set <field>=<value>...` sets the fields the target names (update)\n\
+             - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
+             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total: ask for the next `--offset` until a page comes back empty. An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
+        )
+    }
+
+    fn commands(&self) -> Vec<CommandSpec> {
+        let project = || {
+            arg(
+                "project",
+                "A Redmine project identifier inside the target",
+                ArgKind::String,
+                false,
+            )
+        };
+        let id = || arg("id", "The issue number", ArgKind::Int, true);
+        let listing = |search: bool| {
+            let mut a = Vec::new();
+            if search {
+                a.push(arg("query", "The text to find", ArgKind::String, true));
+            }
+            a.extend([
+                project(),
+                arg(
+                    "status",
+                    "open (default), closed, all, or a status id",
+                    ArgKind::String,
+                    false,
+                ),
+                arg(
+                    "mine",
+                    "Only the issues assigned to the Redmine account",
+                    ArgKind::Bool,
+                    false,
+                ),
+                arg(
+                    "limit",
+                    "At most this many, 1 to 100 (default 25)",
+                    ArgKind::Int,
+                    false,
+                ),
+                arg("offset", "Skip this many", ArgKind::Int, false),
+            ]);
+            a
+        };
+        vec![
+            command("issue list", "List issues", "read", listing(false)),
+            command("issue search", "Find issues by text", "read", listing(true)),
+            command(
+                "issue show",
+                "Show an issue and its notes",
+                "read",
+                vec![id()],
+            ),
+            command("wiki list", "List wiki pages", "read", vec![project()]),
+            command(
+                "wiki show",
+                "Show a wiki page",
+                "read",
+                vec![
+                    arg("page", "The page title", ArgKind::String, true),
+                    project(),
+                    arg(
+                        "version",
+                        "An older version of the page",
+                        ArgKind::Int,
+                        false,
+                    ),
+                ],
+            ),
+            command(
+                "issue comment",
+                "Add a note to an issue",
+                "comment",
+                vec![
+                    id(),
+                    arg("text", "The note", ArgKind::String, true),
+                    arg("private", "A private note", ArgKind::Bool, false),
+                ],
+            ),
+            command(
+                "issue status",
+                "Change an issue's status",
+                "status",
+                vec![
+                    id(),
+                    arg("status", "The new status, by name", ArgKind::String, true),
+                ],
+            ),
+            command(
+                "issue update",
+                "Set fields of an issue",
+                "update",
+                vec![
+                    id(),
+                    arg("set", "field=value; repeat for more", ArgKind::List, true),
+                ],
+            ),
+            command(
+                "issue create",
+                "Create an issue",
+                "create",
+                vec![
+                    arg("subject", "The subject", ArgKind::String, true),
+                    arg("description", "The description", ArgKind::String, false),
+                    arg("tracker", "The tracker id", ArgKind::Int, false),
+                    arg("priority", "The priority id", ArgKind::Int, false),
+                    project(),
+                ],
+            ),
+        ]
+    }
+
+    fn credentials(&self, _deployment: Option<&str>) -> Vec<&'static str> {
+        vec![API_KEY]
+    }
+
+    fn scope_rule(
+        &self,
+        settings: &Map<String, Value>,
+        _permission: &str,
+    ) -> Result<ScopeRule, String> {
+        known_keys(settings, SETTINGS)?;
+        let root = required_string(settings, "project")?;
+        if !valid_identifier(&root) {
+            return Err(format!(
+                "project {root:?}: the Redmine project's identifier (lower-case letters, digits, - and _), not its id or name"
+            ));
+        }
+        let subtree = flag(settings, "subprojects")?;
+        let exclude = string_list(settings, "exclude")?;
+        if let Some(x) = exclude.iter().find(|x| !valid_identifier(x)) {
+            return Err(format!(
+                "exclude: {x:?} is not a Redmine project identifier"
+            ));
+        }
+        if !exclude.is_empty() && !subtree {
+            return Err("exclude takes a subproject out of subprojects: true; without it the target is the project alone".into());
+        }
+        transitions(settings)?;
+        fields(settings)?;
+        Ok(ScopeRule {
+            root,
+            subtree,
+            exclude,
+            ..ScopeRule::default()
+        })
+    }
+
+    async fn locate(&self, call: &Call<'_>) -> Result<Vec<ItemScope>, WireError> {
+        let mut r = Redmine_::new(call)?;
+        let scope = match call.command {
+            "issue show" | "issue comment" | "issue status" | "issue update" => {
+                let id = id_arg(call)?;
+                let issue = r.issue(id, "").await?;
+                r.scope_of_issue(&issue).await?
+            }
+            _ => {
+                let p = r.named_project().await?;
+                r.scope_of_project(p.id).await?
+            }
+        };
+        Ok(vec![scope])
+    }
+
+    async fn run(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let mut r = Redmine_::new(call)?;
+        match call.command {
+            "issue list" => self.issue_list(&mut r, false).await,
+            "issue search" => self.issue_list(&mut r, true).await,
+            "issue show" => self.issue_show(&mut r).await,
+            "wiki list" => self.wiki_list(&mut r).await,
+            "wiki show" => self.wiki_show(&mut r).await,
+            "issue comment" => self.issue_comment(&mut r).await,
+            "issue status" => self.issue_status(&mut r).await,
+            "issue update" => self.issue_update(&mut r).await,
+            "issue create" => self.issue_create(&mut r).await,
+            other => Err(fail(StatusCode::NOT_FOUND, format!("no command {other}"))),
+        }
+    }
+
+    /// The account the API key signs in as: an anonymous call cannot answer it, so a wrong key
+    /// or a wrong host shows.
+    async fn verify(&self, call: &Call<'_>) -> Result<String, WireError> {
+        let r = Redmine_::new(call)?;
+        let v = r
+            .get("/users/current.json", "the API key's account")
+            .await?;
+        let login = v["user"]["login"].as_str().ok_or_else(|| {
+            fail(
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "{} answered /users/current.json without a login: is it Redmine?",
+                    r.host()
+                ),
+            )
+        })?;
+        Ok(format!("{}: the API key signs in as {login}", r.host()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_target_is_read_strictly() {
+        let ok = Redmine
+            .scope_rule(
+                &s(json!({"project": "platform", "subprojects": true, "exclude": ["platform-secret"],
+                    "transitions": {"New": ["In Progress"], "*": ["Closed"]}, "fields": ["subject", "cf_3"]})),
+                "read",
+            )
+            .unwrap();
+        assert_eq!(ok.root, "platform");
+        assert!(ok.subtree);
+        assert_eq!(ok.exclude, ["platform-secret"]);
+        for (bad, says) in [
+            (json!({"project": "12"}), "identifier"),
+            (json!({"project": "Ops"}), "identifier"),
+            (
+                json!({"project": "ops", "exclude": ["x"]}),
+                "subprojects: true",
+            ),
+            (
+                json!({"project": "ops", "fields": ["project_id"]}),
+                "not a field",
+            ),
+            (
+                json!({"project": "ops", "fields": ["status_id"]}),
+                "not a field",
+            ),
+            (
+                json!({"project": "ops", "transitions": ["New"]}),
+                "transitions",
+            ),
+            (
+                json!({"project": "ops", "transitions": {"New": [{"x": 1}]}}),
+                "transitions.New",
+            ),
+            (
+                json!({"project": "ops", "subproject": true}),
+                "not a setting",
+            ),
+            (json!({}), "project is required"),
+        ] {
+            let e = Redmine.scope_rule(&s(bad.clone()), "read").unwrap_err();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn values_that_reach_a_path_are_held() {
+        assert!(valid_project_ref("ops-api") && valid_project_ref("12"));
+        for bad in ["../x", "a/b", "x?y", "", "A"] {
+            assert!(!valid_project_ref(bad), "{bad}");
+        }
+        assert_eq!(segment("Start Page"), "Start%20Page");
+        assert_eq!(segment("%2e"), "%252e");
+        assert!(valid_title("Start Page"));
+        for bad in ["..", "a/b", "a?b", "x.json", "a\nb", " "] {
+            assert!(!valid_title(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_field_is_read_back_as_it_was_set() {
+        let issue = json!({"subject": "s", "priority": {"id": 4}, "estimated_hours": 2.0,
+            "custom_fields": [{"id": 3, "value": "x"}], "assigned_to": null});
+        assert!(same("s", &current(&issue, "subject")));
+        assert!(same("4", &current(&issue, "priority_id")));
+        assert!(same("2", &current(&issue, "estimated_hours")));
+        assert!(same("x", &current(&issue, "cf_3")));
+        assert!(same("", &current(&issue, "assigned_to_id")));
+        assert!(!same("5", &current(&issue, "priority_id")));
+    }
+}

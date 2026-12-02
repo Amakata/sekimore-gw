@@ -442,6 +442,7 @@ exclusion wins.** The gateway applies it, at locate and on every reply item.
 | A search or a listing asks the service within the target (no subprojects unless granted) | **the built-in sidecar**; the gateway still drops what comes back outside |
 | `/locate` names every item the command will act on, and the command acts on those; an item moved between the two is checked again by the built-in where the service lets it | **the built-in sidecar** |
 | The sidecar reaches only `relay.sidecars.<name>.host` | **the built-in sidecar**'s client; the 443 passthrough routes by name and cannot tell which container dialed |
+| A setting that narrows a write beyond place (Redmine's `transitions`, `fields`) | **the built-in sidecar**, from the settings the gateway sends; the gateway checks their shape when `config.yml` is loaded |
 | `message` | not checked: one or a few sentences the built-in writes |
 
 A third party's sidecar is not trusted with these in 0.3.x; that is why only a built-in may
@@ -450,8 +451,8 @@ declare a target.
 ## Built-in sidecars
 
 Command sidecars in the gateway's image, written in Rust like the forge relay: Confluence
-([docs/confluence.md](confluence.md), #596) and Jira ([docs/jira.md](jira.md), #651); Redmine
-(#595) is to come; `echo` is the example (no network; each item is
+([docs/confluence.md](confluence.md), #596), Redmine ([docs/redmine.md](redmine.md), #595)
+and Jira ([docs/jira.md](jira.md), #651); `echo` is the example (no network; each item is
 where the agent says it is), in test builds only: a release gateway refuses `builtin: echo`.
 Experimental in 0.3.x.
 
@@ -506,12 +507,14 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 - `/command`, `/locate` and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
   cheap authenticated call that shows the host and the credential work. It names no command and
   no target. `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
-  each built-in and prints a line per sidecar; a failure makes it exit 1;
+  each built-in and prints a line per sidecar; a failure makes it exit 1. `sgw verify`'s item
+  `builtin_sidecars` reads those lines and fails on one that is not `ok`;
 - `Upstream::plain_http` and `Server::plain_http` (test builds only), for a kind's tests against a
   local mock of its service, through the gateway;
 - the credentials of each call, dropped with it;
 - an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
-  reported for the audit with its path (no query string).
+  reported for the audit with its path (no query string). It follows no redirect, not even on the
+  host: an item moved elsewhere would come back under the place asked for. A 3xx is returned.
 
 A kind writes its commands, how a target's settings become a rule, and the calls.
 

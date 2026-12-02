@@ -1722,13 +1722,16 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             vars.clone(),
             Arc::new(crate::audit::Audit::disabled()),
         );
+        // #595: what the sidecar says may carry the service's text (a login): no control
+        // character reaches the terminal
+        let clean = |m: &str| m.chars().filter(|c| !c.is_control()).collect::<String>();
         let line = match sidecar.verify(&r.project.name).await {
             Ok(m) => tf(
                 "op.check.sidecar_ok",
                 &[
                     ("name", name),
                     ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
-                    ("message", &m),
+                    ("message", &clean(&m)),
                 ],
             ),
             Err(e) => tf(
@@ -1736,7 +1739,7 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
                 &[
                     ("name", name),
                     ("state", &bad_word(&t("op.check.word.error"))),
-                    ("error", &e.message),
+                    ("error", &clean(&e.message)),
                 ],
             ),
         };
