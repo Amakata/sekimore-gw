@@ -401,6 +401,7 @@ fn scope_of(issue: &Value) -> Option<ItemScope> {
         path: vec![project.to_string()],
         labels: labels_of(issue).iter().map(|l| fold(l)).collect(),
         kind: fold(s(issue, &["fields", "issuetype", "name"])),
+        ..ItemScope::default()
     })
 }
 
@@ -883,6 +884,7 @@ impl Jira {
                 path: vec![t.project.clone()],
                 labels: call.arg_list("label").iter().map(|l| fold(l)).collect(),
                 kind: fold(&kind),
+                ..ItemScope::default()
             },
             kind,
         ))
@@ -1350,6 +1352,7 @@ mod tests {
             path: vec!["OPS".into()],
             labels: vec!["secret".into(), "a".into()],
             kind: "task".into(),
+            ..ItemScope::default()
         };
         let strip = ItemScope {
             labels: vec!["a".into()],

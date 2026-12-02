@@ -308,14 +308,37 @@ fn item(page: &Page, data: Value) -> ScopedItem {
     }
 }
 
+/// Its parent and labels, where they were read: what was not is left out, not shown as none.
+fn place(p: &Page, mut v: Value) -> Value {
+    if p.ancestors.is_some() {
+        v["parent"] = json!(p.parent());
+    }
+    if let Some(l) = &p.labels {
+        v["labels"] = json!(l);
+    }
+    v
+}
+
 /// A page in a listing: no text of its own.
 fn summary(p: &Page) -> Value {
-    json!({
-        "id": p.id,
-        "title": p.title,
-        "parent": p.parent(),
-        "labels": p.labels.clone().unwrap_or_default(),
-    })
+    place(p, json!({"id": p.id, "title": p.title}))
+}
+
+/// #669: how many results of a page of them are left out, for the agent, when none is kept: a
+/// count and the cursor, nothing of the pages themselves. `more`: there is a next page, whether
+/// or not its cursor could be passed on.
+fn all_left_out(n: usize, next: Option<&str>, more: bool) -> String {
+    let what = if n == 1 {
+        "1 result on this page was".to_string()
+    } else {
+        format!("{n} results on this page were")
+    };
+    let left = format!("{what} outside the target or could not be placed");
+    match next {
+        Some(c) => format!("{left}; continue with --cursor {c}"),
+        None if more => left,
+        None => format!("{left}, and there are no more"),
+    }
 }
 
 impl Confluence {
@@ -366,18 +389,45 @@ impl Confluence {
         }
         let api = Api::new(call)?;
         let found = api.search(&cql, limit as u64, cursor).await?;
+        let rule = s.read_rule();
+        let mut items = Vec::new();
+        let mut kept = 0;
+        for p in found.pages {
+            // #669: a result without what the rule looks at (a search need not expand it as
+            // reading the page does) is read by id; one still not whole stays as it is, and the
+            // gateway leaves it out. A failed read is not the whole listing's error: that page
+            // only is left out, and the call is in the audit
+            let p = if p.read_for(&rule) {
+                p
+            } else {
+                match api.page(&p.id, false).await {
+                    Ok(Some(q)) if q.id == p.id => q,
+                    _ => p,
+                }
+            };
+            // what the gateway decides, counted here only for the message
+            if p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()) {
+                kept += 1;
+            }
+            items.push(item(&p, summary(&p)));
+        }
+        // the cursor is the service's, and goes into a message the gateway does not check:
+        // only a short one of URL-safe characters
+        let more = found.next.is_some();
+        let next = found.next.filter(|c| {
+            c.len() <= 512
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b))
+        });
+        let returned = items.len() + found.skipped;
+        let message = if kept == 0 && returned > 0 {
+            Some(all_left_out(returned, next.as_deref(), more))
+        } else {
+            next.map(|c| format!("There is more: add --cursor {c}"))
+        };
         Ok(Outcome {
-            // the cursor is the service's, and goes into a message the gateway does not check:
-            // only a short one of URL-safe characters
-            message: found
-                .next
-                .filter(|c| {
-                    c.len() <= 512
-                        && c.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.=+/".contains(&b))
-                })
-                .map(|c| format!("There is more: add --cursor {c}")),
-            items: found.pages.iter().map(|p| item(p, summary(p))).collect(),
+            message,
+            items,
             data: None,
         })
     }
@@ -389,14 +439,15 @@ impl Confluence {
             return Err(fail(StatusCode::NOT_FOUND, format!("page {id}: not found")));
         };
         let raw = p.body.as_deref().unwrap_or_default();
-        let mut data = json!({
-            "id": p.id,
-            "title": p.title,
-            "space": p.space,
-            "parent": p.parent(),
-            "labels": p.labels.clone().unwrap_or_default(),
-            "version": p.version,
-        });
+        let mut data = place(
+            &p,
+            json!({
+                "id": p.id,
+                "title": p.title,
+                "space": p.space,
+                "version": p.version,
+            }),
+        );
         // the storage form, for an update; an include in it is a title, not the other page
         if call.args.get("storage").and_then(Value::as_bool) == Some(true) {
             data["storage"] = json!(raw);
@@ -536,15 +587,19 @@ impl Confluence {
         let id = api
             .create(&s.space, parent.as_deref(), &title, &body)
             .await?;
-        let mut ancestors = at.ancestors.clone().unwrap_or_default();
-        if parent.is_some() {
-            ancestors.push(at.id.clone());
-        }
+        // under its parent, as far as the parent's place was read (#669)
+        let ancestors = match &parent {
+            Some(_) => at.ancestors.clone().map(|mut a| {
+                a.push(at.id.clone());
+                a
+            }),
+            None => Some(Vec::new()),
+        };
         let made = Page {
             id: id.clone(),
             title,
             space: Some(s.space.clone()),
-            ancestors: Some(ancestors),
+            ancestors,
             labels: Some(Vec::new()),
             ..Page::default()
         };
@@ -614,7 +669,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
-             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page.\n\n\
+             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
@@ -847,7 +902,7 @@ mod tests {
         ItemScope {
             path: path.iter().map(|s| s.to_string()).collect(),
             labels: labels.iter().map(|s| s.to_string()).collect(),
-            kind: String::new(),
+            ..ItemScope::default()
         }
     }
 
@@ -951,6 +1006,20 @@ mod tests {
             "space = \"HB\" and type = page and (id in (1, 4) or ancestor in (1, 4)) and id not in (2) and ancestor not in (2) and label in (\"a\") and label not in (\"b\")"
         );
         assert_eq!(quote(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    }
+
+    #[test]
+    fn a_page_of_results_all_left_out_says_how_many_and_where_to_go_on() {
+        assert_eq!(
+            all_left_out(3, Some("25"), true),
+            "3 results on this page were outside the target or could not be placed; continue with --cursor 25"
+        );
+        assert_eq!(
+            all_left_out(1, None, false),
+            "1 result on this page was outside the target or could not be placed, and there are no more"
+        );
+        // a next page whose cursor cannot be passed on is not said to be the last
+        assert!(!all_left_out(2, None, true).contains("no more"));
     }
 
     #[test]

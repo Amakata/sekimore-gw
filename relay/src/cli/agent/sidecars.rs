@@ -13,7 +13,7 @@ use serde_json::{Map, Value};
 
 use super::client::AgentClient;
 use super::print::print_response;
-use crate::api::types::ApiRequest;
+use crate::api::types::{ApiRequest, ApiResponse};
 use crate::config::{AGENT_COMMANDS, AGENT_COMMANDS_SINCE_SIDECARS};
 use crate::forge::command::{is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList};
 use crate::forge::target::{TARGETS_WORD, TARGET_ARG};
@@ -313,8 +313,28 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     if !resp.ok {
         anyhow::bail!("{}", resp.error.unwrap_or_else(|| "failed".into()));
     }
-    print_response(&resp);
+    match output(&resp) {
+        Some((data, note)) => {
+            println!("{data}");
+            if let Some(n) = note {
+                eprintln!("{n}");
+            }
+        }
+        None => print_response(&resp),
+    }
     Ok(0)
+}
+
+/// #669: a sidecar's answer with data: the data for stdout, its message (the next page's cursor,
+/// what was left out) for stderr, as `--after` is beside a board's items. `print_response` prints
+/// a message instead of the data, which hid every page of a listing that had a next one. `None`:
+/// no data, for `print_response`.
+fn output(resp: &ApiResponse) -> Option<(String, Option<String>)> {
+    let raw = resp.raw.as_ref()?;
+    Some((
+        serde_json::to_string_pretty(raw).unwrap_or_default(),
+        resp.message.clone(),
+    ))
 }
 
 /// The connected command sidecars' guides, for `sgw-agent guide` and the agent's skill file.
@@ -359,6 +379,37 @@ pub fn guides(list: &RelayList) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #669: a listing with a next page prints its items, and the cursor beside them.
+    #[test]
+    fn an_answer_s_items_are_printed_with_its_message_beside_them() {
+        let resp = |message: Option<&str>, raw: Option<Value>| ApiResponse {
+            ok: true,
+            message: message.map(String::from),
+            raw,
+            ..ApiResponse::default()
+        };
+        let items = serde_json::json!({"target": "hb", "items": [{"id": "10", "title": "Guide"}]});
+        let (data, note) = output(&resp(
+            Some("There is more: add --cursor 25"),
+            Some(items.clone()),
+        ))
+        .unwrap();
+        assert!(data.contains("\"Guide\""), "{data}");
+        assert_eq!(note.as_deref(), Some("There is more: add --cursor 25"));
+        let (data, note) = output(&resp(None, Some(items))).unwrap();
+        assert!(data.contains("\"10\"") && note.is_none(), "{data}");
+        // every result left out: the empty list, and why
+        let (data, note) = output(&resp(
+            Some("3 results on this page were outside the target or could not be placed; continue with --cursor 6"),
+            Some(serde_json::json!({"target": "hb", "items": []})),
+        ))
+        .unwrap();
+        assert!(data.contains("\"items\": []"), "{data}");
+        assert!(note.unwrap().contains("--cursor 6"));
+        // a message alone is print_response's
+        assert!(output(&resp(Some("done"), None)).is_none());
+    }
     use crate::forge::command::{ArgSpec, CommandSpec};
 
     fn list() -> RelayList {
