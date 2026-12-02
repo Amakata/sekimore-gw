@@ -102,6 +102,10 @@ struct Mock {
     drops_status: bool,
     /// #666: the sub-URI it is served under; anything outside it is a 404
     prefix: String,
+    /// #675: a Redmine whose page holds at most this many, whatever `limit` asks
+    page_cap: Option<usize>,
+    /// #675: a Redmine that answers a listing without `total_count`
+    no_total: bool,
 }
 
 const STATUSES: &[(u64, &str)] = &[
@@ -286,10 +290,42 @@ impl Mock {
                         Self::user_matches(q.get("assigned_to_id"), &i["assigned_to_id"])
                             && Self::user_matches(q.get("author_id"), &i["author_id"])
                     })
+                    // #675: open is any status but Closed (5); `*` all; else the id
+                    .filter(|(_, i)| {
+                        let s = i["status_id"].as_u64().unwrap();
+                        match q.get("status_id").map(String::as_str) {
+                            None | Some("*") => true,
+                            Some("open") => s != 5,
+                            Some("closed") => s == 5,
+                            Some(id) => id.parse::<u64>().ok() == Some(s),
+                        }
+                    })
                     .map(|(id, _)| self.issue_json(*id, ""))
                     .collect();
+                // #675: the order asked for, then the page; the count is of every match, as
+                // Redmine's is (before the gateway drops anything)
+                let mut issues = issues;
+                match q.get("sort").map(String::as_str) {
+                    Some("id:desc") => issues.sort_by_key(|i| std::cmp::Reverse(i["id"].as_u64())),
+                    Some("updated_on:desc,id:desc") => issues.sort_by(|a, b| {
+                        (b["updated_on"].as_str(), b["id"].as_u64())
+                            .cmp(&(a["updated_on"].as_str(), a["id"].as_u64()))
+                    }),
+                    other => {
+                        panic!("the sidecar asked for an order the mock does not know: {other:?}")
+                    }
+                }
                 let n = issues.len();
-                (200, json!({"issues": issues, "total_count": n}))
+                let limit: usize = q.get("limit").map_or(25, |l| l.parse().unwrap());
+                let limit = limit.min(self.page_cap.unwrap_or(100));
+                let offset: usize = q.get("offset").map_or(0, |o| o.parse().unwrap());
+                let page: Vec<Value> = issues.into_iter().skip(offset).take(limit).collect();
+                let mut v =
+                    json!({"issues": page, "total_count": n, "offset": offset, "limit": limit});
+                if self.no_total {
+                    v.as_object_mut().unwrap().remove("total_count");
+                }
+                (200, v)
             }
             ("POST", ["issues.json"]) => {
                 let pid = body["issue"]["project_id"].as_u64().unwrap();
@@ -577,7 +613,7 @@ async fn a_listing_is_asked_and_held_within_the_target() {
 
     let (code, resp) = call(&r, "/x/redmine/issue/list", json!({}), "platform").await;
     assert_eq!(code, 200, "{:?}", resp.error);
-    assert_eq!(ids(&resp), [10, 11], "the excluded subtree is left out");
+    assert_eq!(ids(&resp), [11, 10], "the excluded subtree is left out");
     assert!(listing_queries(&r)[1].contains("subproject_id=*"));
     // no count of what was left out reaches the agent
     let raw = resp.raw.unwrap().to_string();
@@ -631,7 +667,7 @@ async fn search_results_outside_the_target_are_left_out() {
     )
     .await;
     assert_eq!(code, 200, "{:?}", resp.error);
-    assert_eq!(ids(&resp), [10, 11]);
+    assert_eq!(ids(&resp), [11, 10]);
 }
 
 /// An issue asked for by id is refused when it is outside the target.
@@ -1000,7 +1036,7 @@ async fn recent_changes_are_asked_with_redmine_s_filters_inside_the_target() {
     let (got, resp, q) = list_on(&r, json!({"since": "2026-12-01"})).await;
     assert_eq!(got, [10]);
     assert!(
-        q.contains("project_id=1&subproject_id=*&status_id=open&updated_on=%3E%3D2026-12-01T00%3A00%3A00Z&sort=updated_on%3Adesc&"),
+        q.contains("project_id=1&subproject_id=*&status_id=open&updated_on=%3E%3D2026-12-01T00%3A00%3A00Z&sort=id%3Adesc&"),
         "{q}"
     );
     let item = &resp.raw.unwrap()["items"][0];
@@ -1125,4 +1161,141 @@ async fn recent_changes_under_a_sub_uri() {
             && q.contains("author_id=me"),
         "{q}"
     );
+}
+
+// ---- #675: paging -------------------------------------------------------------------------
+
+/// `n` more open issues in ops (5), ids from 100, changed in the order of their ids.
+fn add_to_ops(r: &Run, n: u64) {
+    let mut m = r.mock.lock().unwrap();
+    let first = m
+        .issues
+        .keys()
+        .filter(|k| **k >= 100)
+        .max()
+        .map_or(100, |k| k + 1);
+    for id in first..first + n {
+        m.issues.insert(
+            id,
+            json!({"project_id": 5, "subject": format!("issue {id}"), "status_id": 1,
+                   "priority_id": 2, "notes": [], "author_id": 1, "assigned_to_id": null,
+                   "updated_on": format!("2026-11-{:02}T00:00:00Z", id - 99)}),
+        );
+    }
+}
+
+/// Every page of a listing as the agent gets it, going on by the `--offset` each page's message
+/// gives: the ids of each page and each page's message.
+async fn every_page(r: &Run, target: &str, args: Value) -> (Vec<Vec<u64>>, Vec<Option<String>>) {
+    let mut pages = Vec::new();
+    let mut said = Vec::new();
+    let mut args = args;
+    loop {
+        let (code, resp) = call(r, "/x/redmine/issue/list", args.clone(), target).await;
+        assert_eq!(code, 200, "{args}: {:?}", resp.error);
+        pages.push(ids(&resp));
+        said.push(resp.message.clone());
+        let Some(next) = resp
+            .message
+            .as_deref()
+            .and_then(|m| m.strip_prefix("more: --offset "))
+            .map(|n| n.parse::<i64>().unwrap())
+        else {
+            break;
+        };
+        args["offset"] = json!(next);
+        assert!(pages.len() < 10, "{pages:?}");
+    }
+    (pages, said)
+}
+
+/// 0, exactly one page, more, and the last page, at what the agent gets: the issues of each page
+/// and `more: --offset <n>` on every page but the last. Nothing lost or repeated, newest first.
+#[tokio::test]
+async fn a_listing_says_where_to_go_on_until_its_end() {
+    let r = start().await;
+    // 0: nothing closed
+    let (pages, said) = every_page(&r, "ops", json!({"status": "closed", "limit": 2})).await;
+    assert_eq!(pages, [Vec::<u64>::new()]);
+    assert_eq!(said, [None]);
+    // exactly one page
+    add_to_ops(&r, 1);
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 2})).await;
+    assert_eq!(pages, [vec![100, 14]]);
+    assert_eq!(said, [None]);
+    // more, then the last page
+    add_to_ops(&r, 4);
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 4})).await;
+    assert_eq!(pages, [vec![104, 103, 102, 101], vec![100, 14]]);
+    assert_eq!(said, [Some("more: --offset 4".to_string()), None]);
+    // and in the order of the last change, the same issues once each
+    let (pages, _) = every_page(&r, "ops", json!({"limit": 4, "sort": "updated"})).await;
+    let mut all = pages.concat();
+    assert_eq!(all.len(), 6, "{pages:?}");
+    all.sort();
+    all.dedup();
+    assert_eq!(all, [14, 100, 101, 102, 103, 104]);
+    // no count reaches the agent
+    let (_, resp) = call(&r, "/x/redmine/issue/list", json!({"limit": 2}), "ops").await;
+    let raw = resp.raw.unwrap().to_string();
+    assert!(!raw.contains("total_count"), "{raw}");
+    assert_eq!(resp.message.as_deref(), Some("more: --offset 2"));
+}
+
+/// A page whose issues are all outside the target comes back empty and still says there is more:
+/// an empty page is not the end. Under a sub-URI too.
+#[tokio::test]
+async fn a_page_of_only_excluded_issues_is_not_the_end() {
+    for under in [None, Some(("/redmine/", "/redmine"))] {
+        let r = start_at(SECRET, under).await;
+        // newest first: 13 and 12 (the excluded subtree), then 11 and 10
+        let (pages, said) = every_page(&r, "platform", json!({"limit": 2})).await;
+        assert_eq!(pages, [vec![], vec![11, 10]], "{under:?}");
+        assert_eq!(said, [Some("more: --offset 2".to_string()), None]);
+        // search pages the same way
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/search",
+            json!({"query": "issue", "limit": 2}),
+            "platform",
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert!(ids(&resp).is_empty());
+        assert_eq!(resp.message.as_deref(), Some("more: --offset 2"));
+    }
+}
+
+/// A Redmine that answers fewer than `limit` per page goes on past what it answered, so nothing
+/// is skipped; one that gives no count goes on while a page is full.
+#[tokio::test]
+async fn paging_follows_what_redmine_answered() {
+    let r = start().await;
+    add_to_ops(&r, 1);
+    r.mock.lock().unwrap().page_cap = Some(1);
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 3})).await;
+    assert_eq!(pages, [vec![100], vec![14]]);
+    assert_eq!(said, [Some("more: --offset 1".to_string()), None]);
+
+    {
+        let mut m = r.mock.lock().unwrap();
+        m.page_cap = None;
+        m.no_total = true;
+    }
+    let (pages, said) = every_page(&r, "ops", json!({"limit": 2})).await;
+    assert_eq!(pages, [vec![100, 14], vec![]]);
+    assert_eq!(said, [Some("more: --offset 2".to_string()), None]);
+}
+
+/// `|` in `--query` would split Redmine's filter value; it is refused before Redmine is asked.
+#[tokio::test]
+async fn a_query_with_a_bar_is_refused() {
+    let r = start().await;
+    let before = seen_count(&r);
+    for q in ["a|b", "|", "x |*"] {
+        let (code, resp) = call(&r, "/x/redmine/issue/search", json!({"query": q}), "ops").await;
+        assert_eq!(code, 400, "{q}: {:?}", resp.raw);
+        assert!(resp.error.unwrap().contains("cannot hold |"));
+    }
+    assert_eq!(seen_count(&r), before);
 }

@@ -136,7 +136,7 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 - `<who>`: `me`, `none` (`--assignee` only), or a Redmine user id (digits), as an item's
   `assigned_to.id` / `author.id` shows it. Anything else (`!*`, `5|6`, `>=1`) is refused, so no
   value reads as a filter operator. `--mine` and `--assignee` together are refused.
-- Without `--sort`, the order is as before (`updated_on:desc`).
+- Without `--sort`, the newest issue first (`id:desc`), which does not move while the agent pages (#675). With `--sort updated`, a change made while paging can move an issue to another page.
 - Each item has `updated_on`, `author` and `assigned_to`. Redmine's listing does not say who made
   the last change.
 
@@ -145,7 +145,7 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 - Every command first locates what it acts on (the project, or the issue's project); the gateway
   refuses one outside the target before anything is done.
 - A listing asks Redmine with `subproject_id=!*` unless the target has `subprojects: true`; the
-  gateway still drops each issue outside the target. No total is passed on.
+  gateway still drops each issue outside the target. No total is passed on: a page with more behind it says `more: --offset <n>`, judged from what Redmine answered before anything was dropped, so a page can be empty and still have more. `--query` may not hold `|` (Redmine splits a value there).
 - A write reads the issue again and holds it to the target itself just before it writes.
 - `transitions` and `fields` are checked by the sidecar (the gateway sends the target's settings).
 - A status or field Redmine silently drops is read back and said, not reported as done.

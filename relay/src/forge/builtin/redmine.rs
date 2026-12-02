@@ -481,6 +481,39 @@ fn status_filter(call: &Call<'_>) -> Result<String, WireError> {
     }
 }
 
+/// `--query` of `issue search`, trimmed. Not empty, and without `|`: Redmine splits a filter's
+/// value at `|` into values of their own (#675).
+fn query_arg(call: &Call<'_>) -> Result<String, WireError> {
+    let text = call.arg_str("query").unwrap_or_default().trim().to_string();
+    if text.is_empty() {
+        return Err(fail(StatusCode::BAD_REQUEST, "--query is empty"));
+    }
+    if text.contains('|') {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "--query cannot hold |: Redmine reads it as between two texts; search for each part on its own",
+        ));
+    }
+    Ok(text)
+}
+
+/// A listing's order without `--sort` (#675): the newest issue first. An id does not change while
+/// the agent pages, so an issue does not move between pages as it would by its last change.
+const SORT_DEFAULT: &str = "id:desc";
+
+/// The `--offset` of the next page, when Redmine has more: judged from what Redmine answered,
+/// before the gateway drops the issues outside the target, so a page whose issues were all left
+/// out (an excluded subproject's) is not taken for the end. Past what this page answered, not
+/// past `limit`: a Redmine that caps a page lower skips nothing. Without `total_count`, a full
+/// page is taken to have more.
+fn next_offset(offset: i64, limit: i64, got: i64, total: Option<i64>) -> Option<i64> {
+    let more = match total {
+        Some(total) => got > 0 && offset + got < total,
+        None => got >= limit,
+    };
+    more.then_some(offset + got)
+}
+
 /// `--sort updated`: newest change first, then the highest id, so that issues changed in the same
 /// second keep one order from page to page.
 const SORT_UPDATED: &str = "updated_on:desc,id:desc";
@@ -589,16 +622,7 @@ impl Redmine {
         let (limit, offset) = page(r.call)?;
         let status = status_filter(r.call)?;
         let text = if search {
-            let text = r
-                .call
-                .arg_str("query")
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if text.is_empty() {
-                return Err(fail(StatusCode::BAD_REQUEST, "--query is empty"));
-            }
-            Some(text)
+            Some(query_arg(r.call)?)
         } else {
             None
         };
@@ -628,7 +652,7 @@ impl Redmine {
                 if recent.sort {
                     SORT_UPDATED
                 } else {
-                    "updated_on:desc"
+                    SORT_DEFAULT
                 },
             );
             q.append_pair("limit", &limit.to_string());
@@ -641,14 +665,22 @@ impl Redmine {
                 &format!("the issues of {}", project.identifier),
             )
             .await?;
+        let issues = v["issues"].as_array().cloned().unwrap_or_default();
+        let next = next_offset(
+            offset,
+            limit,
+            issues.len() as i64,
+            v["total_count"].as_i64(),
+        );
         let mut items = Vec::new();
-        for issue in v["issues"].as_array().cloned().unwrap_or_default() {
+        for issue in issues {
             let scope = r.scope_of_issue(&issue).await?;
             items.push(item(scope, issue));
         }
-        // no count: Redmine's total_count would count what the target leaves out
+        // no count, only where to go on: Redmine's total_count counts what the target leaves out
         Ok(Outcome {
             items,
+            message: next.map(|n| format!("more: --offset {n}")),
             ..Outcome::default()
         })
     }
@@ -1023,8 +1055,8 @@ impl Builtin for Redmine {
         format!(
             "## {name}\n\n\
              Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
-             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest change first (read)\n\
-             - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes (read)\n\
+             - `sgw-agent {name} issue list --target <t> [--project <id>] [--status open|closed|all] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first (read)\n\
+             - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes; a Redmine without the any_searchable filter answers the plain listing instead, so check what comes back (read)\n\
              - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\
              - `sgw-agent {name} wiki list --target <t> [--project <id>]` lists the wiki pages (read)\n\
              - `sgw-agent {name} wiki show --target <t> --page <title> [--project <id>] [--version n]` shows a wiki page (read)\n\
@@ -1032,8 +1064,8 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue status --target <t> --id <n> --status <name>` changes the status (status)\n\
              - `sgw-agent {name} issue update --target <t> --id <n> --set <field>=<value>...` sets the fields the target names (update)\n\
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
-             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assigned_to.id` / `author.id` shows it; `--updated-by` is refused (Redmine's API has no filter for it). Each item has `updated_on`; Redmine's listing does not say who made the last change.\n\n\
-             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total: ask for the next `--offset` until a page comes back empty. An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
+             `--since <when>`: changed at or after it: a date, midnight UTC (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assigned_to.id` / `author.id` shows it; `--updated-by` is refused (Redmine's API has no filter for it). Each item has `updated_on`; Redmine's listing does not say who made the last change.\n\n\
+             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target). An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
         )
     }
 
@@ -1195,6 +1227,9 @@ impl Builtin for Redmine {
             // a listing's options are checked before Redmine is asked where it is
             page(call)?;
             status_filter(call)?;
+            if call.command == "issue search" {
+                query_arg(call)?;
+            }
             recent(
                 call,
                 call.args.get("mine").and_then(Value::as_bool) == Some(true),
@@ -1256,6 +1291,25 @@ mod tests {
 
     fn s(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    /// #675: more is judged from Redmine's count and what it answered, at the edges of the count.
+    #[test]
+    fn the_next_offset_is_past_what_redmine_answered() {
+        // with a count: the last item answered is the last there is, or not
+        assert_eq!(next_offset(0, 25, 25, Some(26)), Some(25));
+        assert_eq!(next_offset(0, 25, 25, Some(25)), None);
+        assert_eq!(next_offset(0, 25, 24, Some(24)), None);
+        assert_eq!(next_offset(50, 25, 25, Some(76)), Some(75));
+        assert_eq!(next_offset(50, 25, 25, Some(75)), None);
+        // a page capped lower than asked
+        assert_eq!(next_offset(0, 25, 10, Some(30)), Some(10));
+        // nothing answered: the end, whatever the count says
+        assert_eq!(next_offset(100, 25, 0, Some(300)), None);
+        // without a count: a full page may have more, a short one does not
+        assert_eq!(next_offset(0, 25, 25, None), Some(25));
+        assert_eq!(next_offset(0, 25, 24, None), None);
+        assert_eq!(next_offset(0, 25, 0, None), None);
     }
 
     #[test]
