@@ -1709,6 +1709,43 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             ]
         )
     );
+    // #595: each built-in command sidecar, asked whether its service takes its credential: one
+    // authenticated call, so a wrong key or host is named here
+    let quiet = Arc::new(crate::audit::Audit::disabled());
+    for (name, s) in &r.relay.sidecars {
+        if s.builtin.is_none() || !crate::config::SidecarConfig::is_command(name) {
+            continue;
+        }
+        let c = crate::forge::command::CommandSidecar::configured(
+            name,
+            s,
+            &r.project,
+            vars.clone(),
+            quiet.clone(),
+        );
+        // what the sidecar says may carry the service's text: no control character reaches the
+        // terminal
+        let clean = |m: &str| m.chars().filter(|c| !c.is_control()).collect::<String>();
+        let line = match c.verify(&r.project.name).await {
+            Ok(m) => tf(
+                "op.check.sidecar_ok",
+                &[
+                    ("name", name),
+                    ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
+                    ("message", &clean(&m)),
+                ],
+            ),
+            Err(e) => tf(
+                "op.check.sidecar_bad",
+                &[
+                    ("name", name),
+                    ("state", &bad_word(&t("op.check.word.error"))),
+                    ("error", &clean(&e.message)),
+                ],
+            ),
+        };
+        println!("{line}");
+    }
     // #355: a state that needs a human is exit 1, so `sgw verify` can say so without printing
     // every line of a check that passed
     Ok(i32::from(CHECK_BAD.load(Ordering::Relaxed)))

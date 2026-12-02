@@ -328,6 +328,8 @@
   "op.check.word.signing_key_missing": "NOT IN THE HOST AGENT",
   "op.check.keys": "  authorized_keys: {n} key(s) ({path})",
   "op.check.tokens": "  project tokens:  {active} active / {total} total",
+  "op.check.sidecar_ok": "  sidecar {name}: {state} — {message}",
+  "op.check.sidecar_bad": "  sidecar {name}: {state} — {error}",
   "op.check.signing": "signing key:",
   "op.check.signing_on": "{fingerprint} (namespace {namespace}, socket {socket}, uid {uid})",
   "op.check.signing_off": "none — the dev container generates its own (relay.signing_key)",

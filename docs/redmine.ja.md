@@ -1,0 +1,150 @@
+# Redmine サイドカー
+
+[English](redmine.md)
+
+[組み込みのコマンドサイドカー](sidecar-protocol.md#built-in-sidecars)（#595）。エージェントは
+`config.yml` が名指す Redmine プロジェクトの中でだけ、チケットと Wiki ページを読み書きする。
+**0.3.x では試験的。** 設定しなければ動かない。
+
+## 試す
+
+1. `config.yml`: サイドカー、ホスト、ターゲット。
+
+   ```yaml
+   allow_domains:
+     - redmine.example.com
+   domain_handlers:
+     redmine.example.com:
+       handler: https-relay
+   relay:
+     sidecars:
+       redmine:
+         builtin: redmine
+         socket: /run/sekimore-sidecars/redmine.sock
+         resources: [redmine]
+         host: redmine.example.com
+         credentials:
+           api_key: "{redmine/api_key}"
+     project:
+       permissions:
+         redmine:
+           ops:                                  # エージェントが呼ぶ名前: --target ops
+             project: ops                        # Redmine プロジェクトの識別子
+             allow: [read, comment, status]
+             transitions: { New: [In Progress], In Progress: [Resolved] }
+           platform:
+             project: platform
+             subprojects: true
+             exclude: [platform-secret]
+             allow: [read]
+   ```
+
+2. API キー（Redmine の「個人設定 → API アクセスキー」）をホストで:
+
+   ```sh
+   sgw var set redmine/api_key --secret
+   ```
+
+3. `docker-compose.relay.yml` の `sekimore-github` の隣に、ゲートウェイと同じ版で:
+
+   ```yaml
+   services:
+     sekimore-redmine:
+       image: ghcr.io/amakata/sekimore-gw:<ゲートウェイの版>
+       entrypoint: [sekimore-relay, sidecar, redmine, --name=redmine,
+                    --socket=/run/sekimore-sidecars/redmine.sock, --via=sekimore-gw]
+       networks: { internal-net: {} }
+       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
+       cap_drop: [ALL]
+       security_opt: ["no-new-privileges:true"]
+       read_only: true
+       restart: unless-stopped
+   ```
+
+4. 作り直して、キーとホストを確かめる:
+
+   ```sh
+   sgw recreate
+   sgw check        # sidecar redmine: ok — redmine.example.com: the API key signs in as <login>
+   ```
+
+5. dev で:
+
+   ```sh
+   sgw-agent redmine targets
+   sgw-agent redmine issue list --target ops
+   sgw-agent redmine issue search --target platform --query timeout
+   sgw-agent redmine issue show --target ops --id 123
+   sgw-agent redmine wiki show --target ops --page Runbook
+   sgw-agent redmine issue comment --target ops --id 123 --text "Looked at it"
+   sgw-agent redmine issue status --target ops --id 123 --status "In Progress"
+   ```
+
+## ターゲット
+
+| キー | 意味 |
+|---|---|
+| `project` | 必須。Redmine プロジェクトの**識別子**（`ops`）。id や名前ではない |
+| `subprojects` | `true`: そのプロジェクトと配下すべて。既定はそのプロジェクトだけ |
+| `exclude` | 外す子プロジェクト（配下ごと）。`subprojects: true` が要る。除外が勝つ |
+| `transitions` | `status` 用: `{元: [先, …]}`、ステータス名、`*` は任意の元。無ければ Redmine のワークフローどおり |
+| `fields` | `update` 用: 変えてよい項目（下記）。無ければ何も変えられない |
+| `allow` / `deny` | `read`、`comment`、`status`、`update`、`create`。どれも他を含まない |
+
+プロジェクトの位置（親の連なり）は呼び出しのたびに Redmine から読む。別の親の下へ移した
+プロジェクトは、新しい親に従う。
+
+`fields` に書けるのは `subject`、`description`、`tracker_id`、`priority_id`、`assigned_to_id`、
+`category_id`、`fixed_version_id`、`start_date`、`due_date`、`done_ratio`、`estimated_hours`、
+`is_private`、カスタムフィールドの `cf_<id>`。プロジェクト、ステータス、注記、親は書けない。
+
+## コマンド
+
+どれも1つのターゲットに働き（`--target <名前>`）、そのターゲットの `allow` で許される。
+
+| コマンド | 権限 |
+|---|---|
+| `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` | `read` |
+| `issue search --query <text> [同じオプション]` | `read` |
+| `issue show --id <n>`（注記つき） | `read` |
+| `wiki list [--project <id>]` | `read` |
+| `wiki show --page <title> [--project <id>] [--version n]` | `read` |
+| `issue comment --id <n> --text <text> [--private]` | `comment` |
+| `issue status --id <n> --status <name>` | `status` |
+| `issue update --id <n> --set <field>=<value>...` | `update` |
+| `issue create --subject <text> [--description …] [--tracker <id>] [--priority <id>] [--project <id>]` | `create` |
+
+`--project` はターゲット内のプロジェクト。無ければターゲット自身。
+
+## ターゲットに留めるもの
+
+- どのコマンドも、まず対象の場所（プロジェクト、またはチケットのプロジェクト）を求める。
+  ターゲットの外なら、ゲートウェイが何もせずに拒む。
+- 一覧は `subprojects: true` でない限り `subproject_id=!*` で Redmine に問う。返ってきた
+  チケットもゲートウェイがターゲット外を落とす。総数は渡さない。
+- 書き込みは、書く直前にチケットを読み直し、サイドカー自身もターゲットに照らす。
+- `transitions` と `fields` はサイドカーが確かめる（ターゲットの設定はゲートウェイが送る）。
+- Redmine が黙って捨てたステータスや項目は読み直して伝え、済んだとは言わない。
+- API キーは `X-Redmine-API-Key` で `host` にだけ送る。ログには出さない。監査に残るのは各呼び出しの
+  メソッド、パス（クエリなし）、ステータス。
+- Redmine から読んだものは信頼できない文字列。エージェントのガイドにそう書いてある。
+- `host` はキー無しなら dev からも届く（[Built-in sidecars](sidecar-protocol.md#built-in-sidecars)）。
+  インスタンスの匿名アクセスは切っておく。
+
+## 頼っている Redmine API
+
+Redmine 5.0 以降。実機で確かめること:
+
+| 呼び出し | 用途 |
+|---|---|
+| `GET /users/current.json` | `sgw check`（正しいキーが無ければ 401） |
+| `GET /projects/<id または識別子>.json` → `project.id`、`identifier`、`parent.id` | プロジェクトの位置 |
+| `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=me&sort=&limit=&offset=` | `issue list` |
+| 同じく `any_searchable=~<text>`（5.0+） | `issue search` |
+| `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`、場所の確認 |
+| `GET /issues/<id>.json?include=allowed_statuses`（5.0+）、無ければ `GET /issue_statuses.json` | `issue status` |
+| `PUT /issues/<id>.json` `{"issue": {"notes", "private_notes"}}` | `issue comment` |
+| `PUT /issues/<id>.json` `{"issue": {"status_id"}}`、読み直し | `issue status` |
+| `PUT /issues/<id>.json` `{"issue": {<項目>, "custom_fields": [{"id", "value"}]}}`、読み直し | `issue update` |
+| `POST /issues.json` `{"issue": {"project_id", "subject", "description", "tracker_id", "priority_id"}}` | `issue create` |
+| `GET /projects/<id>/wiki/index.json`、`GET /projects/<id>/wiki/<title>[/<version>].json` | `wiki list`、`wiki show` |
