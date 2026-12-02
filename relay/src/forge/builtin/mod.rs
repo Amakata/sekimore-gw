@@ -19,6 +19,7 @@
 /// The example, for the tests only: a release build refuses `builtin: echo`
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod echo;
+pub mod jira;
 
 /// #596: Confluence Cloud and Data Center
 pub mod confluence;
@@ -44,10 +45,10 @@ use super::target::{ItemScope, ScopeRule, ScopedItem, WireTarget, FEATURE};
 
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(any(test, feature = "test-hooks"))]
-pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND, EXAMPLE];
+pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND, EXAMPLE, jira::KIND];
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND];
+pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND, jira::KIND];
 
 /// The example kind, which only a test build has.
 pub const EXAMPLE: &str = "echo";
@@ -120,6 +121,7 @@ pub fn kind(name: &str) -> Option<&'static dyn Builtin> {
     }
     match name {
         confluence::KIND => Some(&confluence::Confluence),
+        jira::KIND => Some(&jira::Jira),
         redmine::KIND => Some(&redmine::Redmine),
         _ => None,
     }

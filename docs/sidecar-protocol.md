@@ -451,8 +451,8 @@ declare a target.
 ## Built-in sidecars
 
 Command sidecars in the gateway's image, written in Rust like the forge relay: Confluence
-([docs/confluence.md](confluence.md), #596), Redmine ([docs/redmine.md](redmine.md), #595);
-Jira (#651) is to come; `echo` is the example (no network; each item is
+([docs/confluence.md](confluence.md), #596), Redmine ([docs/redmine.md](redmine.md), #595)
+and Jira ([docs/jira.md](jira.md), #651); `echo` is the example (no network; each item is
 where the agent says it is), in test builds only: a release gateway refuses `builtin: echo`.
 Experimental in 0.3.x.
 
