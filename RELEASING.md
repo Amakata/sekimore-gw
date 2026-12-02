@@ -32,19 +32,34 @@ of the same tag) and, later, the `sgw` binaries. One version number, `pyproject.
 
 ## Two lines: 0.2 on `main`, 0.3 on `next`
 
-- `main` carries the 0.2 line and releases `vX.Y.Z` as above.
-- `next` carries the 0.3 line. Until 0.3.0, it releases prereleases only: `v0.3.0-alpha.N`.
-  Tag the merge commit on `next` the same way.
-- A prerelease tag publishes its own version tag on GHCR and nothing else (`0.3`, `0`, `latest`
-  stay where they were), and its Release is marked prerelease, so `releases/latest/download/` keeps
-  handing out the newest release, and `sgw update` never offers a prerelease to a project on a
-  release.
-- **0.3.0 is published only after a 0.2.x with Issue #619 (0.2.87) has been out.** From that
-  release, `sgw update` stays on the line the project's pins are on and only offers a newer one
-  (`sgw update --to 0.3`). An `sgw` older than that still moves a project to the newest release,
-  whatever its line: projects need a release's time to take 0.2.87 before there is a 0.3.0 to jump to.
+- `main` carries the 0.2 line and releases its fixes as `v0.2.N`, the steps above. From 0.3.0 on,
+  a 0.2.N is an older line's release: it takes `0.2` alone ([below](#latest-never-goes-back-325)).
+- `next` carries the 0.3 line and releases `v0.3.N` the same way, from its merge commit. 0.3.0 was
+  its first release, after the prereleases `v0.3.0-alpha.1` to `v0.3.0-beta.2`; it takes `0.3`, `0`
+  and `latest`, and becomes GitHub's latest Release. `main` stays the default branch.
+- A prerelease (`vX.Y.Z-pre`, on either branch) publishes its own version tag on GHCR and nothing
+  else (`X.Y`, `X`, `latest` stay where they were), and its Release is marked prerelease, so
+  `releases/latest/download/` keeps handing out the newest release, and `sgw update` never offers a
+  prerelease to a project on a release. Where the next line (0.4) is developed is decided when it
+  starts.
+- 0.3.0 was published after 0.2.87 (Issue #619) and 0.2.88 had been out. From 0.2.87, `sgw update`
+  stays on the line the project's pins are on and only offers a newer one (`sgw update --to 0.3`).
+  An `sgw` older than that replaces itself with the newest release's `sgw`, whatever its line; the
+  0.3 `sgw` then writes nothing in a 0.2 project (UPGRADING, 0.2.87).
 - Fixes land on `main` first. Merge `main` into `next` from time to time; do not rebase `next`.
+- **Do not resolve a conflict in the template (`relay/templates/`) or the base (`base/`) wholesale
+  as next's.** 0.3.0 is the 0.2-compatible version: a project moved from the newest 0.2 must lose
+  nothing, and taking next's side of a conflict is how 0.2.73's Rust toolchain left the 0.3
+  template (#629). Take main's change into next's file, adapted where 0.3 differs on purpose
+  (pins, the `-trixie` base, no Python).
+- After such a merge, `next` moves its 0.2 snapshot to the release it brought (see `next`'s
+  RELEASING); nothing to do on `main`.
 - Pull requests for the 0.3 line use `--base next`.
+- A prerelease is spelled the SemVer way everywhere a person writes it: `0.3.0-alpha.1` in
+  `relay/Cargo.toml`, the pins, the CHANGELOG heading, the UPGRADING marker and the tag.
+- `sgw update` never offers a prerelease to a project on a release; a project on a prerelease is
+  offered its line's newest version, prerelease or release (a project on 0.3.0-beta.2 moves to
+  0.3.0), and the pins move as for any version.
 
 ## `latest` never goes back (#325)
 

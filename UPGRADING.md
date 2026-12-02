@@ -8,6 +8,15 @@ For any release that is not listed, running `mise run upgrade:apply` is the whol
 (before base 0.2.20, raise the image tag and run `mise run gw:recreate` instead). For what
 changed in each release, see the [changelog](CHANGELOG.md).
 
+**0.3.0 is out.** This branch (`main`) is the 0.2 line; the 0.3 guide is on the
+[`next` branch](https://github.com/Amakata/sekimore-gw/blob/next/UPGRADING.md).
+**Moving from 0.2 to 0.3:** read "From 0.2 to 0.3" there first.
+
+**Staying on 0.2 with an `sgw` older than 0.2.87:** take 0.2.88 by name first,
+`sgw self-update --version 0.2.88`, then `sgw update --apply`. Since 0.3.0 is out, a plain
+`sgw update --apply` on such an `sgw` replaces it with the 0.3.0 `sgw`, which writes nothing in a
+0.2 project and says so ([0.2.87](#0287-sgw-update-stays-on-the-projects-line)).
+
 "A file you own" is a file that you copied from the sample:
 
 | File | Owner |
@@ -45,7 +54,7 @@ changed in each release, see the [changelog](CHANGELOG.md).
 | 0.2.69 – 0.2.70 | [0.2.71](#0271-claude-code-codex-and-the-skills-come-from-your-image), **everyone: check the Dockerfile has `sgw-install-ai`, then Rebuild Container** |
 | 0.2.71 – 0.2.83 | [0.2.84](#0284-the-squid-template-is-read-from-where-the-template-mounts-it), **only if you have your own Squid template** |
 | 0.2.84 | [0.2.85](#0285-pr-merge-checks-the-pull-requests-base-and-head), **only if the agent merges pull requests** |
-| 0.2.85 – 0.2.86 | [0.2.87](#0287-sgw-update-stays-on-the-projects-line), **everyone, before 0.3.0 is out: take 0.2.87, so that `sgw update` keeps the project on 0.2** |
+| 0.2.85 – 0.2.86 | [0.2.87](#0287-sgw-update-stays-on-the-projects-line), **everyone: take 0.2.88 by name (`sgw self-update --version 0.2.88`), so that `sgw update` keeps the project on 0.2** |
 | 0.2.87 | [0.2.88](#0288-sgw-moves-between-lines-safely), **only if you will move to 0.3: take 0.2.88 first** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
@@ -1029,14 +1038,19 @@ Nothing in your files changes. From this release, `sgw update` — with `--apply
 self-update it starts with — stays on the line the project's pins are on: a 0.2 project moves to
 the newest 0.2.x, never to 0.3. When a newer line is out, it says so in one line, with the command
 that moves there (`sgw update --to 0.3`) and the UPGRADING to read first. Moving down a line takes
-the version in full (`sgw update --to 0.2.87`). A prerelease is taken only when named in full:
-`sgw update --apply --to 0.3.0-alpha.11` installs that `sgw` and moves the project to it, and
-`--to 0.3` while 0.3 has only prereleases names the newest one and stops. `sgw self-update` without
+the version in full (`sgw update --to 0.2.87`). A prerelease is taken only when named in full
+(`sgw update --apply --to <the full version>` installs that `sgw` and moves the project to it), and
+`--to 0.3` while a line has only prereleases names the newest one and stops. `sgw self-update` without
 `--version` stays on its own line as well.
 
-**An `sgw` older than 0.2.87 still moves to the newest release, whatever its line.** Once 0.3.0 is
-published, `sgw update --apply` with such an `sgw` takes a 0.2 project to 0.3.0. Take 0.2.87 before
-that: `sgw update --apply`, or `sgw self-update --version 0.2.87` after 0.3.0 is out.
+**An `sgw` older than 0.2.87 still moves to the newest release, whatever its line.** Now that
+0.3.0 is published, `sgw update --apply` with such an `sgw` installs the 0.3.0 `sgw` in its place
+and runs again as it. The 0.3.0 `sgw` writes nothing in a 0.2 project: it says that the project is
+on 0.2, names the install command of the 0.2 `sgw`, and exits 1. The project is unchanged, but the
+`sgw` binary is now 0.3. Take 0.2.88 by name instead: `sgw self-update --version 0.2.88` (or
+install.sh with `--version 0.2.88`), then `sgw update --apply`. If it already happened, the same
+command brings the 0.2 `sgw` back. To move to 0.3, read "From 0.2 to 0.3" in the
+[0.3 guide](https://github.com/Amakata/sekimore-gw/blob/next/UPGRADING.md#from-02-to-03).
 
 ## 0.2.88 `sgw` moves between lines safely
 

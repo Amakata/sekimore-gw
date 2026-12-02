@@ -7,6 +7,21 @@
 [![Docker Publish](https://github.com/Amakata/sekimore-gw/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/Amakata/sekimore-gw/actions/workflows/docker-publish.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
+> **0.3.0 is out.** 0.3.0 is the current release: the 0.2-compatible version, with the gateway
+> rewritten in Rust. This branch (`main`) is the 0.2 line, which keeps receiving fixes. The 0.3
+> documentation is on the [`next` branch](https://github.com/Amakata/sekimore-gw/tree/next)
+> ([README](https://github.com/Amakata/sekimore-gw/blob/next/README.md),
+> [UPGRADING](https://github.com/Amakata/sekimore-gw/blob/next/UPGRADING.md),
+> [the v0.3.0 release](https://github.com/Amakata/sekimore-gw/releases/tag/v0.3.0)).
+>
+> - The install command below installs the newest release, which is now 0.3.0, and `sgw init` then
+>   creates a 0.3 project. To install 0.2 on purpose, name the version:
+>   `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.2.88`
+> - A 0.2 project moves to 0.3 with `sgw update --apply --to 0.3`, from 0.2.87 or later (0.2.88
+>   recommended). Read "From 0.2 to 0.3" in
+>   [`next`'s UPGRADING](https://github.com/Amakata/sekimore-gw/blob/next/UPGRADING.md#from-02-to-03)
+>   first.
+
 **Let an AI agent work on GitHub without handing over your account.**
 
 sekimore-gw (sgw) is a network gateway for AI agents in Docker. On the host you run `sgw`;
