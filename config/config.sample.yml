@@ -244,7 +244,8 @@ database_path: "/data/security_gateway.db"
 #     #     repos:
 #     #       - { name: Corp/Internal, mode: read-write, bases: [main] }
 #     permissions: [pr:create, issue:create, release:create]   # resource:action. Anything not listed is denied. {allow: [...], deny: [...]} also works
-#     # permissions:              # 0.3.x+ (#412) beside allow / deny: service › logical name › target
+#     # permissions:              # 0.3.2+ (#412) beside allow / deny: service › logical name › target.
+#     #                           #   Any other key is ignored, with a warning in the gateway log
 #     #   allow: [pr:read]        #   the project defaults, for repos[] as above
 #     #   github:
 #     #     app:                  #   logical name: lower-case letters, digits, _ and -

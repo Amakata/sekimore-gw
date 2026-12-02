@@ -249,9 +249,10 @@ relay:
   that was still starting.
 - A sidecar's permissions (`notes:read`) go in `relay.project.permissions` **only**. Repository,
   upstream and board layers refuse them: the resource is not about a repository.
-- Per target (a Redmine project, a Confluence space), the same key holds the sidecar's name, then a
-  logical name, then the target. `allow` / `deny` are the sidecar's permission names (`read`, or
-  `resource:action`); the other keys are the sidecar's own, kept as written:
+- 0.3.2+: per target (a Redmine project, a Confluence space), the same key holds the sidecar's
+  name, then a logical name, then the target. `allow` / `deny` are the sidecar's permission names
+  (`read`, or `resource:action`); the other keys are the sidecar's own, kept as written. A key
+  that is neither `github` nor a command sidecar is ignored, with a warning, as before 0.3.2:
 
   ```yaml
   relay:

@@ -9,7 +9,7 @@
 //! - Only one domain may use the `git-relay` handler, because an SSH exec request carries only the
 //!   repository path
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -299,73 +299,147 @@ impl Default for PermissionSpec {
 ///
 /// What a target may hold is the service's to say; `resolve` checks it. `allow` and `deny` are
 /// therefore not service names.
+///
+/// 0.3.1 read only `allow` / `deny` and ignored every other key. So a key here is kept as
+/// written, whatever it holds; which keys are services is known only with `relay.sidecars`, and
+/// one that is not is ignored with a warning ([`ignored_permission_keys`]), as 0.3.1 ignored it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectPermissions {
     pub spec: PermissionSpec,
-    /// Service › logical name › the target as written, checked by `Loaded::resolve`. In the
-    /// order written: the first GitHub target is a Projects call's anchor when `repos[]` is empty
-    pub services: BTreeMap<String, Vec<(String, serde_yaml_ng::Value)>>,
+    /// Each key beside `allow` / `deny`, with what it holds as written (the first, when written
+    /// twice). For a service, logical name › target, checked by `Loaded::resolve`; a Mapping
+    /// keeps the order written: the first GitHub target is a Projects call's anchor when
+    /// `repos[]` is empty
+    pub services: BTreeMap<String, serde_yaml_ng::Value>,
+    /// Keys of `services` written more than once: refused for a service, ignored otherwise
+    pub duplicates: BTreeSet<String>,
+    /// Keys that are not strings (`3: x`), as written: never a service, so only ignored
+    pub unnamed: Vec<String>,
 }
 
 impl<'de> Deserialize<'de> for ProjectPermissions {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        // A Value, not an untagged enum: an untagged one buffers the input first, so a key
-        // written twice came back as "did not match any variant" instead of saying so
-        let map = match serde_yaml_ng::Value::deserialize(d)? {
-            v @ serde_yaml_ng::Value::Sequence(_) => {
-                return Ok(ProjectPermissions {
-                    spec: PermissionSpec::List(
-                        serde_yaml_ng::from_value(v)
-                            .map_err(|e| D::Error::custom(format!("permissions: {e}")))?,
-                    ),
-                    services: BTreeMap::new(),
-                });
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProjectPermissions;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list [pr:create, …], or a map {allow, deny, <service>: …}")
             }
-            serde_yaml_ng::Value::Mapping(m) => m,
-            _ => {
-                return Err(D::Error::custom(
-                    "permissions: a list [pr:create, …], or a map {allow, deny, <service>: …}",
-                ))
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let list =
+                    Vec::<String>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(ProjectPermissions {
+                    spec: PermissionSpec::List(list),
+                    ..Default::default()
+                })
             }
-        };
-        let mut allow = Vec::new();
-        let mut deny = Vec::new();
-        let mut services = BTreeMap::new();
-        for (k, v) in map {
-            let serde_yaml_ng::Value::String(k) = k else {
-                return Err(D::Error::custom(format!(
-                    "permissions: {k:?} is not a key: allow, deny or a service"
-                )));
-            };
-            let at = |e: serde_yaml_ng::Error| D::Error::custom(format!("permissions.{k}: {e}"));
-            match k.as_str() {
-                "allow" => allow = serde_yaml_ng::from_value(v).map_err(at)?,
-                "deny" => deny = serde_yaml_ng::from_value(v).map_err(at)?,
-                _ => {
-                    let not_targets = |why: String| {
-                        D::Error::custom(format!(
-                            "permissions.{k}: {why}; a key beside allow and deny is a service, holding its targets by logical name"
-                        ))
+            // A visitor, not a Value: Value refuses a key written twice anywhere, and 0.3.1
+            // let a stray key beside allow / deny be written twice
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut allow: Option<Vec<String>> = None;
+                let mut deny: Option<Vec<String>> = None;
+                let mut p = ProjectPermissions::default();
+                while let Some(k) = map.next_key::<serde_yaml_ng::Value>()? {
+                    let serde_yaml_ng::Value::String(k) = k else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        let written = serde_yaml_ng::to_string(&k).unwrap_or_default();
+                        p.unnamed.push(written.trim().to_string());
+                        continue;
                     };
-                    let m: serde_yaml_ng::Mapping =
-                        serde_yaml_ng::from_value(v).map_err(|e| not_targets(e.to_string()))?;
-                    let mut targets = Vec::new();
-                    for (name, t) in m {
-                        let serde_yaml_ng::Value::String(name) = name else {
-                            return Err(not_targets(format!("{name:?} is not a name")));
-                        };
-                        targets.push((name, t));
+                    let slot = match k.as_str() {
+                        "allow" => &mut allow,
+                        "deny" => &mut deny,
+                        _ => {
+                            let v = map.next_value::<serde_yaml_ng::Value>()?;
+                            match p.services.entry(k) {
+                                std::collections::btree_map::Entry::Occupied(e) => {
+                                    p.duplicates.insert(e.key().clone());
+                                }
+                                std::collections::btree_map::Entry::Vacant(e) => {
+                                    e.insert(v);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if slot.is_some() {
+                        return Err(A::Error::custom(format!(
+                            "permissions: duplicate entry with key {k:?}"
+                        )));
                     }
-                    services.insert(k, targets);
+                    let v = map.next_value::<serde_yaml_ng::Value>()?;
+                    *slot = Some(
+                        serde_yaml_ng::from_value(v)
+                            .map_err(|e| A::Error::custom(format!("permissions.{k}: {e}")))?,
+                    );
                 }
+                p.spec = PermissionSpec::Rules {
+                    allow: allow.unwrap_or_default(),
+                    deny: deny.unwrap_or_default(),
+                };
+                Ok(p)
             }
         }
-        Ok(ProjectPermissions {
-            spec: PermissionSpec::Rules { allow, deny },
-            services,
-        })
+        d.deserialize_any(V)
     }
+}
+
+/// #412: a service's targets as written, `relay.project.permissions.<service>`: logical name ›
+/// target, in the order written.
+fn service_targets(
+    p: &ProjectPermissions,
+    service: &str,
+) -> Result<Vec<(String, serde_yaml_ng::Value)>, ConfigError> {
+    let Some(v) = p.services.get(service) else {
+        return Ok(Vec::new());
+    };
+    let not_targets = |why: String| {
+        ConfigError::Invalid(format!(
+            "relay.project.permissions.{service}: {why}; a service holds its targets by logical name"
+        ))
+    };
+    if p.duplicates.contains(service) {
+        return Err(not_targets("written more than once (duplicate)".into()));
+    }
+    // `github:` with its targets commented out: none, as 0.3.1 read it
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let m: serde_yaml_ng::Mapping =
+        serde_yaml_ng::from_value(v.clone()).map_err(|e| not_targets(e.to_string()))?;
+    let mut out = Vec::new();
+    for (name, t) in m {
+        let serde_yaml_ng::Value::String(name) = name else {
+            return Err(not_targets(format!("{name:?} is not a name")));
+        };
+        out.push((name, t));
+    }
+    Ok(out)
+}
+
+/// #412: whether `key` under `relay.project.permissions` is a service: `github`, or a command
+/// sidecar under `relay.sidecars`.
+fn is_service(relay: &RelayConfig, key: &str) -> bool {
+    key == GITHUB_SERVICE || (relay.sidecars.contains_key(key) && SidecarConfig::is_command(key))
+}
+
+/// #412: the keys beside `allow` / `deny` that are not a service. 0.3.1 ignored every such key,
+/// and a config that started on it still starts: they are ignored, and `resolve` warns.
+pub fn ignored_permission_keys(relay: &RelayConfig) -> Vec<String> {
+    let p = &relay.project.permissions;
+    p.services
+        .keys()
+        .filter(|k| !is_service(relay, k))
+        .cloned()
+        .chain(p.unnamed.iter().cloned())
+        .collect()
 }
 
 /// #412: a GitHub target, `relay.project.permissions.github.<name>`. A `repos[]` entry's keys,
@@ -1026,11 +1100,8 @@ fn check_logical_name(service: &str, name: &str) -> Result<(), ConfigError> {
 /// by logical name. Two names for one repository are refused here; the same repository in
 /// `repos[]` too is refused where the project is built, as any repository listed twice is.
 pub fn github_targets(p: &ProjectPermissions) -> Result<Vec<(String, RepoConfig)>, ConfigError> {
-    let Some(targets) = p.services.get(GITHUB_SERVICE) else {
-        return Ok(Vec::new());
-    };
     let mut out: Vec<(String, RepoConfig)> = Vec::new();
-    for (name, v) in targets {
+    for (name, v) in &service_targets(p, GITHUB_SERVICE)? {
         check_logical_name(GITHUB_SERVICE, name)?;
         let at = format!("relay.project.permissions.{GITHUB_SERVICE}.{name}");
         let t: GithubTarget = serde_yaml_ng::from_value(v.clone())
@@ -1051,38 +1122,23 @@ pub fn github_targets(p: &ProjectPermissions) -> Result<Vec<(String, RepoConfig)
 }
 
 /// #412: the command sidecars' targets, `relay.project.permissions.<sidecar>.<name>`, as
-/// (service, logical name, target). The service has to be a command sidecar under
-/// `relay.sidecars`; a permission name is a word, or `resource:action` with one of the
-/// sidecar's resources. Which words a sidecar has is its own to declare: that check belongs
-/// with the sidecar's describe, and is not made here.
+/// (service, logical name, target). A permission name is a word, or `resource:action` with one
+/// of the sidecar's resources. Which words a sidecar has is its own to declare: that check
+/// belongs with the sidecar's describe, and is not made here. A key that is not a command
+/// sidecar under `relay.sidecars` is not a service: skipped, see [`ignored_permission_keys`].
 pub fn sidecar_targets(
     relay: &RelayConfig,
 ) -> Result<Vec<(String, String, SidecarTarget)>, ConfigError> {
     let mut out = Vec::new();
-    for (service, targets) in &relay.project.permissions.services {
-        if service == GITHUB_SERVICE {
+    for service in relay.project.permissions.services.keys() {
+        if service == GITHUB_SERVICE || !is_service(relay, service) {
             continue;
         }
+        let Some(sidecar) = relay.sidecars.get(service) else {
+            continue;
+        };
         let at = format!("relay.project.permissions.{service}");
-        let sidecar = relay
-            .sidecars
-            .get(service)
-            .filter(|_| SidecarConfig::is_command(service))
-            .ok_or_else(|| {
-                let mut known: Vec<&str> = vec![GITHUB_SERVICE];
-                known.extend(
-                    relay
-                        .sidecars
-                        .keys()
-                        .filter(|n| SidecarConfig::is_command(n))
-                        .map(String::as_str),
-                );
-                ConfigError::Invalid(format!(
-                    "{at}: no such service; a key beside allow and deny is a service: {} (a command sidecar is one under relay.sidecars)",
-                    known.join(", ")
-                ))
-            })?;
-        for (name, v) in targets {
+        for (name, v) in &service_targets(&relay.project.permissions, service)? {
             check_logical_name(service, name)?;
             let at = format!("{at}.{name}");
             let t: SidecarTarget = serde_yaml_ng::from_value(v.clone())
@@ -1842,6 +1898,21 @@ impl Loaded {
         let mut project = Project::try_new_rules(pc.name.clone(), repos, &allow, &deny)
             .map_err(ConfigError::Invalid)?;
         project.set_extensions(&ext_allow, &ext_deny);
+        // #412: a key 0.3.1 ignored is still ignored; said, since a misspelt service is one
+        for k in ignored_permission_keys(&relay) {
+            let mut known = vec![GITHUB_SERVICE];
+            known.extend(
+                relay
+                    .sidecars
+                    .keys()
+                    .filter(|n| *n != GITHUB_SERVICE && is_service(&relay, n))
+                    .map(String::as_str),
+            );
+            eprintln!(
+                "[relay] WARNING: relay.project.permissions.{k} is ignored: beside allow and deny a key is a service ({})",
+                known.join(", ")
+            );
+        }
         project.targets = sidecar_targets(&relay)?
             .into_iter()
             .map(|(service, name, t)| ServiceTarget {
@@ -3895,6 +3966,37 @@ relay:
         assert!(a.iter().any(|d| d.contains("Err(\"repo_not_in_project\")")));
     }
 
+    /// 0.3.1 ignored a key beside allow / deny. A config that started on it starts on this one
+    /// and decides the same: a key that is not a service is ignored (and warned about), whatever
+    /// it holds, written twice, or not a string.
+    #[test]
+    fn a_031_config_with_a_stray_key_loads_and_decides_the_same() {
+        let rules =
+            "    permissions: { allow: [pr:read, ci:read, project:read], deny: [issue:read] }\n";
+        let stray = concat!(
+            "    permissions:\n",
+            "      allow: [pr:read, ci:read, project:read]\n",
+            "      note: hi\n",
+            "      deny: [issue:read]\n",
+            "      jira: { a: { allow: [read] } }\n",
+            "      note: again\n",
+            "      3: x\n",
+            "      Github: [pr:merge]\n",
+            "      github:\n",
+        );
+        let at = "    permissions: [pr:read, ci:read, project:read]\n";
+        assert!(OLD.contains(at));
+        let old = resolved(&format!("{HANDLERS}{}", OLD.replace(at, rules))).unwrap();
+        let new = resolved(&format!("{HANDLERS}{}", OLD.replace(at, stray))).unwrap();
+        assert_eq!(decisions(&old), decisions(&new));
+        assert!(new.project.targets.is_empty());
+        assert_eq!(
+            ignored_permission_keys(&new.relay),
+            ["Github", "jira", "note", "3"]
+        );
+        assert!(ignored_permission_keys(&old.relay).is_empty());
+    }
+
     /// The two can be mixed in one file: repos[] keeps its delta, a target gets only its own.
     #[test]
     fn a_target_gets_only_these_beside_repos_that_inherit() {
@@ -4025,16 +4127,16 @@ relay:
         };
         let none = "";
         for (permissions, repos, says) in [
-            // a service that does not exist; a stray key beside allow is one too
+            // a service's targets that are not a map, or a service written twice
             (
-                "      jira:\n        a: { allow: [read] }\n",
+                "      github: [Org/App]\n",
                 none,
-                "no such service",
+                "permissions.github",
             ),
             (
-                "      allow: [pr:read]\n      note: hi\n",
+                "      redmine: { t: { allow: [read] } }\n      redmine: { u: { allow: [read] } }\n",
                 none,
-                "permissions.note",
+                "duplicate",
             ),
             // a logical name that is not a lower-case word
             (
