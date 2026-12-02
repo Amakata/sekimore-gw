@@ -122,7 +122,7 @@ Each permission is granted on its own, per target (`allow`).
 | `--author <who>` | Created by them | `creator = …` |
 | `--updated-by <who>` | Has a change by them: created or edited it, at any time (not only the last change, and not bounded by `--since`), as Jira's `updatedBy()` | `contributor = …` |
 
-- `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
+- `<when>`: a date (`2026-12-01`, midnight in `--tz`: `Asia/Tokyo`, `+09:00`; default the sidecar's `timezone`, else UTC; the message then says `dates read in <zone>`), a date-time with its zone
   (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is
   refused. It is sent as minutes back from Confluence's now, so the account's time zone plays no
   part.

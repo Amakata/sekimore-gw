@@ -792,11 +792,15 @@ const TARGETS: &str = r#"
 "#;
 
 fn config(sock: &Path, dep: Dep, targets: &str) -> String {
-    config_at(sock, dep, targets, None)
+    config_at(sock, dep, targets, None, None)
 }
 
-fn config_at(sock: &Path, dep: Dep, targets: &str, path: Option<&str>) -> String {
-    let path = path.map(|p| format!("path: {p}")).unwrap_or_default();
+/// `path` and #698 `timezone` of the sidecar, where given
+fn config_at(sock: &Path, dep: Dep, targets: &str, path: Option<&str>, tz: Option<&str>) -> String {
+    let mut path = path.map(|p| format!("path: {p}")).unwrap_or_default();
+    if let Some(z) = tz {
+        path.push_str(&format!("\n      timezone: {z}"));
+    }
     let credentials = match dep {
         Dep::Cloud => r#"{ email: "{confluence/email}", api_token: "{confluence/api_token}" }"#,
         Dep::DataCenter => r#"{ token: "{confluence/token}" }"#,
@@ -868,6 +872,17 @@ async fn start_with(dep: Dep, targets: &str, good: bool) -> Run {
 
 /// #666: `path` set, the mock served under `prefix`
 async fn start_at(dep: Dep, targets: &str, good: bool, under: Option<(&str, &str)>) -> Run {
+    start_full(dep, targets, good, under, None).await
+}
+
+/// #698: the sidecar's `timezone` set too
+async fn start_full(
+    dep: Dep,
+    targets: &str,
+    good: bool,
+    under: Option<(&str, &str)>,
+    tz: Option<&str>,
+) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("confluence.sock");
     let mut site = site();
@@ -887,7 +902,7 @@ async fn start_at(dep: Dep, targets: &str, good: bool, under: Option<(&str, &str
     tokio::spawn(builtin::run(listener, server));
     let r = sekimore_relay::config::parse(
         Path::new("t.yml"),
-        &config_at(&sock, dep, targets, under.map(|(c, _)| c)),
+        &config_at(&sock, dep, targets, under.map(|(c, _)| c), tz),
     )
     .unwrap()
     .resolve()
@@ -2984,5 +2999,87 @@ async fn a_listing_prints_a_line_a_page() {
         assert!(render_target_reply(&resp, false)
             .unwrap()
             .contains("\"items\": []"));
+    }
+}
+
+/// #698: the minutes back a CQL query asks for
+fn minutes_asked(r: &Run) -> i64 {
+    let q = r.mock.lock().unwrap().cqls.last().unwrap().clone();
+    let i = q.find("now(\"-").unwrap() + 6;
+    q[i..i + q[i..].find('m').unwrap()].parse().unwrap()
+}
+
+/// #698: a date in --since is midnight in --tz, else the sidecar's timezone, else UTC; the
+/// message says the zone when it is not UTC.
+#[tokio::test]
+async fn a_date_is_read_in_the_zone_asked() {
+    for dep in BOTH {
+        let r = start_full(dep, TARGETS, true, None, Some("Asia/Tokyo")).await;
+        recently(&r);
+        let day = &since::rfc3339(since::now() - 3 * 86_400)[..10];
+        // the sidecar's timezone
+        let (code, resp) = call(&r, "/x/confluence/page/list", json!({"since": day}), "hb").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let tokyo = minutes_asked(&r);
+        let shown = render_target_reply(&resp, false).unwrap();
+        assert!(
+            shown.ends_with("\ndates read in Asia/Tokyo"),
+            "{dep:?} {shown}"
+        );
+        // --tz over it
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"since": day, "tz": "UTC", "limit": 1}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let utc = minutes_asked(&r);
+        // midnight in Tokyo is 9 hours before midnight UTC: 540 more minutes back
+        assert!((tokyo - utc - 540).abs() <= 1, "{dep:?} {tokyo} {utc}");
+        // UTC: no zone line, the cursor last
+        let m = resp.message.unwrap();
+        assert!(
+            m.starts_with("There is more") && !m.contains("dates read in"),
+            "{m}"
+        );
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"since": day, "tz": "+05:30", "limit": 1}),
+            "hb",
+        )
+        .await;
+        let m = resp.message.unwrap();
+        assert!(
+            m.starts_with("dates read in +05:30\nThere is more"),
+            "{dep:?} {m}"
+        );
+        // without --since, nothing was read in a zone: no zone line (as Jira's and Redmine's)
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/list",
+            json!({"sort": "updated"}),
+            "hb",
+        )
+        .await;
+        assert!(
+            !resp.message.unwrap_or_default().contains("dates read in"),
+            "{dep:?}"
+        );
+        // a zone that is not one is refused, before Confluence is asked
+        let n = r.mock.lock().unwrap().cqls.len();
+        for tz in ["Mars/Olympus", "+25:00", "UTC\" or x"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/search",
+                json!({"text": "Guide", "since": day, "tz": tz}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 400, "{dep:?} {tz}: {:?}", resp.raw);
+        }
+        assert_eq!(r.mock.lock().unwrap().cqls.len(), n);
     }
 }
