@@ -299,7 +299,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.cmd {
         Config { args } => ops::relay(&docker, &relay_sub("config", &args), no_tty),
         Check { args } => {
-            super::update::warn_if_sgw_older(&proj);
+            super::update::warn_on_pins(&proj);
             ops::relay(&docker, &relay_sub("check", &args), no_tty)
         }
         Whoami { args } => store_cmd("whoami", &args),
@@ -322,7 +322,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         UnlockAuto => passphrase::unlock_auto(&docker, &proj.name()),
         KeychainSet => passphrase::keychain_set(&proj.name()),
         Recreate { no_unlock } => {
-            super::update::warn_if_sgw_older(&proj);
+            super::update::warn_on_pins(&proj);
             ops::recreate(&docker, &proj.name(), no_unlock, no_tty)
         }
         Restart => ops::restart(&docker, &proj.name(), no_tty),

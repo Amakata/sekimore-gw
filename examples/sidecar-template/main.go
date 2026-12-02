@@ -31,14 +31,20 @@ import (
 const (
 	name       = "notes" // must equal the key under relay.sidecars in config.yml
 	version    = "0.1.0"
+	protocol   = 1       // the sidecar protocol version this file speaks (docs/sidecar-protocol.md)
 	requestCap = 8 << 20 // the largest request this sidecar reads (8 MiB)
 )
 
 // What GET /describe answers. The gateway holds it to config.yml and to the rules in
 // docs/sidecar-protocol.md ("What the gateway checks").
 type describe struct {
-	Name      string    `json:"name"`
-	Version   string    `json:"version"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	// The protocol version it speaks: one of those the gateway lists in the Sekimore-Protocol
+	// header. The gateway refuses a sidecar of a version it does not speak.
+	Protocol int `json:"protocol"`
+	// Optional features it has, by name. None in protocol 1.
+	Features  []string  `json:"features,omitempty"`
 	Resources []string  `json:"resources"`
 	About     string    `json:"about,omitempty"`
 	Guide     string    `json:"guide"`
@@ -62,6 +68,7 @@ type arg struct {
 var description = describe{
 	Name:      name,
 	Version:   version,
+	Protocol:  protocol,
 	Resources: []string{"notes"},
 	// optional: the sidecar's line in `sgw-agent --help`; one line, no [ ], 120 characters at most
 	About: "Short notes kept for this project",
@@ -104,6 +111,9 @@ type reply struct {
 	Message string     `json:"message,omitempty"`
 	Data    any        `json:"data,omitempty"`
 	Error   *wireError `json:"error,omitempty"`
+	// In place of a result: what this sidecar does not have for the call, such as an option its
+	// service lacks. The gateway refuses the command; it is not an error to retry.
+	Unsupported string `json:"unsupported,omitempty"`
 	// Every upstream call made for this command, for the gateway's audit:
 	// {"method": "POST", "path": "/v1/notes", "status": 201}. This example makes none.
 	Calls []call `json:"calls"`

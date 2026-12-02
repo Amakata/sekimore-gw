@@ -30,6 +30,7 @@ fn describe() -> Value {
     json!({
         "name": "notes",
         "version": "1.0.0",
+        "protocol": 1,
         "resources": ["notes"],
         "about": "Short notes for this project",
         "guide": "## Notes\n\nsgw-agent notes note add --text …   [notes:write]\n",
@@ -48,8 +49,9 @@ fn describe() -> Value {
     })
 }
 
-/// A sidecar that answers `describe` with what it is given and every command with what it got.
-fn fake_sidecar(sock: &Path, describe: Value) -> Seen {
+/// A sidecar that answers `describe` with what it is given and every command with `reply`, or by
+/// default with what it got. For `describe` it keeps the protocol headers the gateway sent.
+fn fake_sidecar(sock: &Path, describe: Value, reply: Option<Value>) -> Seen {
     let seen: Seen = Arc::default();
     let listener = tokio::net::UnixListener::bind(sock).unwrap();
     let s = seen.clone();
@@ -58,18 +60,30 @@ fn fake_sidecar(sock: &Path, describe: Value) -> Seen {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
-            let (s, d) = (s.clone(), describe.clone());
+            let (s, d, r) = (s.clone(), describe.clone(), reply.clone());
             tokio::spawn(async move {
                 let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    let (s, d) = (s.clone(), d.clone());
+                    let (s, d, r) = (s.clone(), d.clone(), r.clone());
                     async move {
                         let path = req.uri().path().to_string();
                         let get = req.method() == Method::GET;
+                        let header = |n: &str| {
+                            req.headers()
+                                .get(n)
+                                .and_then(|v| v.to_str().ok())
+                                .map(String::from)
+                        };
+                        let headers = json!({
+                            "sekimore-protocol": header("sekimore-protocol"),
+                            "sekimore-features": header("sekimore-features"),
+                        });
                         let body = req.into_body().collect().await.unwrap().to_bytes();
-                        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let v: Value = serde_json::from_slice(&body).unwrap_or(headers);
                         s.lock().unwrap().push((path.clone(), v.clone()));
                         let out = if get && path == "/describe" {
                             d
+                        } else if let Some(r) = r {
+                            r
                         } else {
                             json!({
                                 "message": format!("added {}", v["args"]["text"].as_str().unwrap_or("")),
@@ -96,9 +110,18 @@ struct Run {
 }
 
 async fn run(grants: &[&str], describe: Value, credential: State) -> Run {
+    run_replying(grants, describe, credential, None).await
+}
+
+async fn run_replying(
+    grants: &[&str],
+    describe: Value,
+    credential: State,
+    reply: Option<Value>,
+) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("notes.sock");
-    let seen = fake_sidecar(&sock, describe);
+    let seen = fake_sidecar(&sock, describe, reply);
     let f = start(sock, grants, credential).await;
     // the socket's directory lives as long as the fixture
     std::mem::forget(tmp);
@@ -248,6 +271,137 @@ async fn a_sidecar_that_claims_more_than_it_was_given_is_not_connected() {
     assert_eq!(code, 503);
     assert!(resp.error.unwrap().contains("does not list"));
     assert!(commands_sent(&r.seen).is_empty());
+}
+
+/// #594: the gateway says which protocol versions it speaks, and a sidecar of another version is
+/// not connected, with both versions and what to update named.
+#[tokio::test]
+async fn a_sidecar_of_another_protocol_is_not_connected_and_says_what_to_update() {
+    for (protocol, says) in [
+        (json!(0), "update the notes sidecar"),
+        (json!(2), "update the gateway"),
+    ] {
+        let mut d = describe();
+        d["protocol"] = protocol.clone();
+        let r = run(&["notes:write"], d, State::Set(SECRET.into())).await;
+        let (code, resp) = post(
+            r.f.addr,
+            "/x/notes/note/add",
+            Some(&r.f.token),
+            &add(json!("hi")),
+        )
+        .await;
+        assert_eq!(code, 503, "{protocol}");
+        let msg = resp.error.unwrap();
+        assert!(msg.contains(says), "{msg}");
+        assert!(msg.contains("speaks protocol 1"), "the gateway's: {msg}");
+        assert!(msg.contains("notes 1.0.0"), "the sidecar's: {msg}");
+        assert!(
+            msg.contains(&format!("speaks protocol {protocol},")),
+            "{msg}"
+        );
+        assert!(commands_sent(&r.seen).is_empty());
+        let (path, headers) = r.seen.lock().unwrap()[0].clone();
+        assert_eq!(path, "/describe");
+        assert_eq!(headers["sekimore-protocol"], "1");
+    }
+}
+
+/// #594: a sidecar of 0.3.0 or 0.3.1 sends no `protocol`. It is used as it was by a 0.3.1
+/// gateway, without optional features: what it sends as features is not read.
+#[tokio::test]
+async fn a_sidecar_without_a_protocol_version_is_used_as_before() {
+    for protocol in [None, Some(Value::Null)] {
+        let mut d = describe();
+        match protocol {
+            None => {
+                d.as_object_mut().unwrap().remove("protocol");
+            }
+            Some(p) => d["protocol"] = p,
+        }
+        d["features"] = json!(["Not A Word"]);
+        let r = run(&["notes:write"], d, State::Set(SECRET.into())).await;
+        let (code, resp) = post(
+            r.f.addr,
+            "/x/notes/note/add",
+            Some(&r.f.token),
+            &add(json!("hi")),
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert_eq!(resp.message.as_deref(), Some("added hi"));
+        assert_eq!(commands_sent(&r.seen).len(), 1);
+    }
+}
+
+/// #594: a sidecar newer than the gateway that also speaks its protocol is connected. What it
+/// adds that the gateway does not know — features, fields — is ignored.
+#[tokio::test]
+async fn a_newer_sidecar_speaking_the_gateways_protocol_is_connected() {
+    let mut d = describe();
+    d["features"] = json!(["streaming", "batch-v2"]);
+    d["schema"] = json!({"from": "a later release"});
+    d["commands"][0]["examples"] = json!(["note add --text hi"]);
+    let reply = json!({"message": "added", "data": {}, "calls": [], "trace": "abc"});
+    let r = run_replying(&["notes:write"], d, State::Set(SECRET.into()), Some(reply)).await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.message.as_deref(), Some("added"));
+
+    // a feature that is not a word is refused, like the describe's other names
+    let mut d = describe();
+    d["features"] = json!(["Bad Feature"]);
+    let r = run(&["notes:write"], d, State::Set(SECRET.into())).await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 503);
+    assert!(resp.error.unwrap().contains("Bad Feature"));
+}
+
+/// #594: "unsupported" is an answer of its own. The agent is told the command was not done and
+/// what fixes it; the sidecar's calls are audited all the same.
+#[tokio::test]
+async fn an_unsupported_answer_is_a_refusal_that_names_the_fix() {
+    let reply = json!({"unsupported": "--tag on this server\n\u{1b}[2J", "calls": [
+        {"method": "GET", "path": "/v1/version", "status": 200}
+    ]});
+    let r = run_replying(
+        &["notes:write"],
+        describe(),
+        State::Set(SECRET.into()),
+        Some(reply),
+    )
+    .await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 501);
+    let msg = resp.error.unwrap();
+    assert!(
+        msg.contains("does not support --tag on this server"),
+        "{msg}"
+    );
+    assert!(msg.contains("note add is not done"), "{msg}");
+    // the sidecar's text reaches the agent's terminal escaped
+    assert!(!msg.contains(['\n', '\u{1b}']), "{msg}");
+    assert!(msg.contains("sgw recreate"), "{msg}");
+    let audit = std::fs::read_to_string(&r.f.audit_path).unwrap();
+    assert!(audit.contains("/v1/version"), "{audit}");
 }
 
 #[tokio::test]

@@ -80,12 +80,11 @@ project's `config.yml` keeps working, and so do the `sgw` and `sgw-agent` (`seki
 0.2 had. The exceptions are [listed below](#what-does-not-carry-over-from-02); each is detailed in
 its 0.3.0-alpha section.
 
-**Command sidecars are experimental in 0.3.0.** A command sidecar (`relay.sidecars.<name>` other
-than `github`) is new in 0.3. Its wire format, its queries and the permission names it declares may
-change in 0.3.x. A sidecar is updated together with the gateway: `sgw recreate` moves both. A
-sidecar built outside this repository is not supported yet; version negotiation (Issue #594) and
-the permission shape (Issue #412) come first. See
-[docs/sidecar-protocol.md](docs/sidecar-protocol.md).
+**Command sidecars are experimental in 0.3.x.** A command sidecar (`relay.sidecars.<name>` other
+than `github`) is new in 0.3. The permission names it declares may change (Issue #412). Since 0.3.2
+the wire format is versioned: a sidecar of a version the gateway does not speak is refused, and one
+from before versions (0.3.0, 0.3.1) still works. A sidecar built outside this repository is not
+supported until Issue #412 is settled. See [docs/sidecar-protocol.md](docs/sidecar-protocol.md).
 
 ### Before you start
 

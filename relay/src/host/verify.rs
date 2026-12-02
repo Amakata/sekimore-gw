@@ -415,13 +415,25 @@ pub fn sgw_finding(sgw: &str, above: Option<(String, &str)>) -> Finding {
     }
 }
 
+/// #645: the sidecars' pins against the gateway's, in the files: `sgw recreate` cannot fix this.
+pub fn sidecar_pin_finding(off: &[String], gw_pin: &str) -> Option<Finding> {
+    (!off.is_empty()).then(|| {
+        Finding::Differs(format!(
+            "docker-compose.relay.yml pins the sidecars at {}, docker-compose.yml the gateway at {gw_pin}: run sgw update --apply on the host",
+            off.join(", ")
+        ))
+    })
+}
+
 /// #521: Rebuild Container moves dev only, so a project whose pins moved can run an old gateway
 /// beside a new dev, and nothing else says so. Each part is asked for its own version
 /// (`sekimore-relay --version`, which every gateway, sidecar and base has), not its image tag.
 /// #598: and `sgw` itself, which moves only with `sgw update`.
 fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     use super::docker::SIDECARS;
-    use super::update::{pinned_base, pinned_gateway, project_pin_above_sgw, VERSION};
+    use super::update::{
+        pinned_base, pinned_gateway, project_pin_above_sgw, sidecar_pins_off, VERSION,
+    };
     let compose = std::fs::read_to_string(ctx.project.compose_dir.join("docker-compose.yml"))
         .unwrap_or_default();
     let dockerfile =
@@ -430,6 +442,13 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     let ask = |c: Captured| (c.code == 0).then(|| relay_version(&c.stdout)).flatten();
     let recreate = "run sgw recreate on the host";
     let mut found = vec![sgw_finding(VERSION, project_pin_above_sgw(ctx.project))];
+    // #645: a sidecar pinned off the gateway runs off it after every recreate
+    if let (Some(gw), Ok(relay)) = (
+        gw_pin.as_deref(),
+        std::fs::read_to_string(ctx.project.compose_dir.join("docker-compose.relay.yml")),
+    ) {
+        found.extend(sidecar_pin_finding(&sidecar_pins_off(&relay, gw), gw));
+    }
 
     let gw = ctx.gw(&["sekimore-relay", "--version"]).ok().and_then(ask);
     found.push(version_finding(
@@ -1588,6 +1607,20 @@ mod tests {
             sgw_finding("0.3.0", None),
             Finding::Agrees("sgw 0.3.0".into())
         );
+    }
+
+    #[test]
+    fn a_sidecar_pinned_off_the_gateway_is_a_failed_item() {
+        use crate::host::update::sidecar_pins_off;
+        let relay = "  sekimore-github:\n    image: ghcr.io/amakata/sekimore-gw:0.3.0-alpha.11\n";
+        let off = sidecar_pins_off(relay, "0.3.0");
+        assert_eq!(off, vec!["0.3.0-alpha.11".to_string()]);
+        assert_eq!(
+            sidecar_pin_finding(&off, "0.3.0"),
+            Some(Finding::Differs("docker-compose.relay.yml pins the sidecars at 0.3.0-alpha.11, docker-compose.yml the gateway at 0.3.0: run sgw update --apply on the host".into()))
+        );
+        assert!(sidecar_pins_off(relay, "0.3.0-alpha.11").is_empty());
+        assert_eq!(sidecar_pin_finding(&[], "0.3.0"), None);
     }
 
     #[test]

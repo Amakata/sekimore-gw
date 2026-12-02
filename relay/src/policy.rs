@@ -385,6 +385,13 @@ pub struct RepoPolicy {
     /// Delta on top of the project defaults: permissions to add, and permissions to remove (a deny wins at any layer)
     pub allow: Vec<String>,
     pub deny: Vec<String>,
+    /// #412: the logical name of a target written under `relay.project.permissions.github`.
+    /// `None` for a repository written in `repos[]`
+    pub target: Option<String>,
+    /// #412: whether the project's (and the upstream layer's) allow is added to `allow`. True for
+    /// `repos[]`, whose permissions are a delta; false for a target, whose `allow` is the whole
+    /// set. A deny above still subtracts either way
+    pub inherit: bool,
 }
 
 impl RepoPolicy {
@@ -404,6 +411,8 @@ impl RepoPolicy {
             signing: SigningMode::default(),
             allow: Vec::new(),
             deny: Vec::new(),
+            target: None,
+            inherit: true,
         }
     }
     /// Whether pushing `refs/tags/<tag>` is allowed.
@@ -542,6 +551,21 @@ pub struct BoardPolicy {
     pub deny: Vec<String>,
 }
 
+/// #412: a command sidecar's target, written under `relay.project.permissions.<sidecar>.<name>`:
+/// a Redmine project, a Confluence space. Its `allow` is the whole set and a deny wins.
+///
+/// **Grants nothing yet.** A command reaches a sidecar without saying which target it is about,
+/// so these cannot be folded into the project-wide keys `authorize_command` decides on: a grant
+/// on one Redmine project would then reach every project the credential can see. When the
+/// sidecar protocol carries the target, [`Project::target_allows`] is the decision to call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceTarget {
+    pub service: String,
+    pub name: String,
+    pub allow: BTreeSet<String>,
+    pub deny: BTreeSet<String>,
+}
+
 /// The unit of isolation: a project.
 #[derive(Debug, Clone)]
 pub struct Project {
@@ -563,6 +587,8 @@ pub struct Project {
     /// Strings, not `(Resource, Action)`: the resources are whatever the sidecars declare
     ext_allow: BTreeSet<String>,
     ext_deny: BTreeSet<String>,
+    /// #412: the command sidecars' targets. See [`ServiceTarget`]: nothing grants through them yet
+    pub targets: Vec<ServiceTarget>,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]
@@ -895,6 +921,7 @@ impl Project {
             branch: crate::config::BranchConfig::default(),
             ext_allow: BTreeSet::new(),
             ext_deny: BTreeSet::new(),
+            targets: Vec::new(),
         }
     }
 
@@ -929,7 +956,10 @@ impl Project {
     ) -> Result<Self, String> {
         for r in &repos {
             for spec in r.allow.iter().chain(r.deny.iter()) {
-                parse_permission(spec).map_err(|e| format!("repo {}: {e}", r.full_name))?;
+                parse_permission(spec).map_err(|e| match &r.target {
+                    Some(t) => format!("relay.project.permissions.github.{t}: {e}"),
+                    None => format!("repo {}: {e}", r.full_name),
+                })?;
             }
         }
         let mut p = Self::try_new_allow(name, repos, allow)?;
@@ -950,22 +980,32 @@ impl Project {
             if r.full_name.split('/').filter(|s| !s.is_empty()).count() != 2 {
                 return Err(format!("repo {:?} must be Org/Repo", r.full_name));
             }
-            if repos
+            let same: Vec<&RepoPolicy> = repos
                 .iter()
                 .filter(|o| {
                     o.full_name.eq_ignore_ascii_case(&r.full_name)
                         && o.host.eq_ignore_ascii_case(&r.host)
                 })
-                .count()
-                > 1
-            {
+                .collect();
+            if same.len() > 1 {
+                // #412: say where, when one of them is a target rather than a repos[] entry
+                let targets: Vec<String> = same
+                    .iter()
+                    .filter_map(|o| o.target.as_deref())
+                    .map(|t| format!("relay.project.permissions.github.{t}"))
+                    .collect();
                 return Err(format!(
-                    "repo {:?} is listed more than once{}",
+                    "repo {:?} is listed more than once{}{}",
                     r.full_name,
                     if r.host.is_empty() {
                         String::new()
                     } else {
                         format!(" on {}", r.host)
+                    },
+                    if targets.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (also as {})", targets.join(", "))
                     }
                 ));
             }
@@ -997,8 +1037,13 @@ impl Project {
     }
 
     /// Effective permissions for a repo: (project allow ∪ repo allow) − (project deny ∪ repo deny). A deny wins.
+    /// #412: a target (`inherit: false`) starts from its own allow alone.
     pub fn effective(&self, repo: &RepoPolicy) -> HashSet<(Resource, Action)> {
-        let mut set = self.perms.clone();
+        let mut set = if repo.inherit {
+            self.perms.clone()
+        } else {
+            HashSet::new()
+        };
         for s in &repo.allow {
             if let Ok(k) = parse_permission(s) {
                 set.insert(k);
@@ -1038,7 +1083,11 @@ impl Project {
     /// Whether the permission is allowed anywhere, in the project defaults or on any repo. A coarse check that
     /// keeps the response uniform for repositories outside the project.
     fn granted_anywhere(&self, resource: Resource, action: Action) -> bool {
-        if self.is_granted(resource, action) {
+        // #412: the defaults reach only repos[] entries; with targets alone they reach nothing,
+        // and a repository outside the project must still be refused as "not allowed"
+        if self.is_granted(resource, action)
+            && (self.repos.is_empty() || self.repos.iter().any(|r| r.inherit))
+        {
             return true;
         }
         self.repos
@@ -1472,6 +1521,17 @@ impl Project {
                 permission: permission.to_string(),
             }),
         }
+    }
+
+    /// #412: whether a command sidecar's target allows `permission` — named, listed in its allow,
+    /// and not in its deny. Not called yet: the hook for when a command carries its target.
+    pub fn target_allows(&self, service: &str, name: &str, permission: &str) -> bool {
+        self.targets.iter().any(|t| {
+            t.service == service
+                && t.name == name
+                && t.allow.contains(permission)
+                && !t.deny.contains(permission)
+        })
     }
 }
 

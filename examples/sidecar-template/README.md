@@ -3,10 +3,10 @@
 A minimal command sidecar: in-memory notes with `note add` and `note list`. Go, standard library
 only, in one file (`main.go`). Copy the directory and replace the commands.
 
-**The protocol is experimental in 0.3.0.** Its wire format, queries and permission names may change
-in 0.3.x. Keep your copy beside the gateway of the same release and update the two together
-(`sgw recreate` moves both); a sidecar built outside this repository is not supported yet (Issue
-#594 version negotiation, Issue #412 permission shape).
+**The protocol is experimental in 0.3.** Permission names may change in 0.3.x (Issue #412). The
+wire format is versioned: `protocol` in `main.go` is the version this copy speaks, and a gateway
+that does not speak it refuses the sidecar and says which side to update
+([Protocol version](../../docs/sidecar-protocol.md#protocol-version)).
 
 The protocol: [docs/sidecar-protocol.md](../../docs/sidecar-protocol.md). It is HTTP over a Unix
 socket with JSON bodies, so a sidecar can be written in any language; this one is in Go.

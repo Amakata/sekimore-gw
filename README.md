@@ -103,7 +103,7 @@ The settings are in `.devcontainer/config/config.yml`; [config.sample.yml](confi
 | `relay.project.name` | The project's name: what the agent's token is issued for, and the label on the audit |
 | `domain_handlers` | The domains that go through the relay: git, the GitHub API, HTTPS |
 | `relay.project.repos` | The repositories the agent may touch |
-| `relay.project.permissions` | The actions it may take |
+| `relay.project.permissions` | The actions it may take. Also per target: `github: {app: {repo: Org/App, mode: read-write, allow: [...]}}` gives that repository only what it lists |
 | `network.allowed_ports` | The ports it may reach |
 
 ## Commands
@@ -157,10 +157,10 @@ Does not fit when the agent should:
 had keep working. The exceptions, the steps and the way back are in
 [UPGRADING](UPGRADING.md#from-02-to-03).
 
-Command sidecars are new in 0.3 and **experimental in 0.3.0**: the wire format, the queries and the
-permission names a sidecar declares may change in 0.3.x. A sidecar is updated together with the
-gateway (`sgw recreate` moves both). A sidecar built outside this repository is not supported yet
-(Issue #594 version negotiation and Issue #412 permission shape come first).
+Command sidecars are new in 0.3 and **experimental in 0.3.x**: the permission names a sidecar
+declares may change (Issue #412). Since 0.3.2 the wire format is versioned: a sidecar of a version
+the gateway does not speak is refused, and one from before versions (0.3.0, 0.3.1) still works. A
+sidecar built outside this repository is not supported until Issue #412 is settled.
 
 ## Documentation
 

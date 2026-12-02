@@ -9,7 +9,7 @@
 //! - Only one domain may use the `git-relay` handler, because an SSH exec request carries only the
 //!   repository path
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use url::Url;
 
-use crate::policy::{Mode, Project, RepoPolicy, SigningMode, DEFAULT_PUSH_GLOBS};
+use crate::policy::{Mode, Project, RepoPolicy, ServiceTarget, SigningMode, DEFAULT_PUSH_GLOBS};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/sekimore/config.yml";
 /// The GitHub CLI's public client id. The device flow needs no client secret.
@@ -282,6 +282,231 @@ impl Default for PermissionSpec {
     }
 }
 
+/// #412: `relay.project.permissions`. The two forms a repo's permissions take, and beside
+/// `allow` / `deny` a map per service: service › logical name › target.
+///
+/// ```yaml
+/// permissions:
+///   allow: [pr:read]            # the project's defaults, for repos[] (as before)
+///   github:
+///     app:                      # logical name: lower-case, unique within the service
+///       repo: example-org/app
+///       mode: read-write
+///       bases: [main]
+///       allow: [pr:create, issue:read]   # the whole set: the defaults above are not added
+///       deny: [pr:merge]
+/// ```
+///
+/// What a target may hold is the service's to say; `resolve` checks it. `allow` and `deny` are
+/// therefore not service names.
+///
+/// 0.3.1 read only `allow` / `deny` and ignored every other key. So a key here is kept as
+/// written, whatever it holds; which keys are services is known only with `relay.sidecars`, and
+/// one that is not is ignored with a warning ([`ignored_permission_keys`]), as 0.3.1 ignored it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProjectPermissions {
+    pub spec: PermissionSpec,
+    /// Each key beside `allow` / `deny`, with what it holds as written (the first, when written
+    /// twice). For a service, logical name › target, checked by `Loaded::resolve`; a Mapping
+    /// keeps the order written: the first GitHub target is a Projects call's anchor when
+    /// `repos[]` is empty
+    pub services: BTreeMap<String, serde_yaml_ng::Value>,
+    /// Keys of `services` written more than once: refused for a service, ignored otherwise
+    pub duplicates: BTreeSet<String>,
+    /// Keys that are not strings (`3: x`), as written: never a service, so only ignored
+    pub unnamed: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for ProjectPermissions {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ProjectPermissions;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list [pr:create, …], or a map {allow, deny, <service>: …}")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let list =
+                    Vec::<String>::deserialize(serde::de::value::SeqAccessDeserializer::new(seq))?;
+                Ok(ProjectPermissions {
+                    spec: PermissionSpec::List(list),
+                    ..Default::default()
+                })
+            }
+            // A visitor, not a Value: Value refuses a key written twice anywhere, and 0.3.1
+            // let a stray key beside allow / deny be written twice
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                use serde::de::Error;
+                let mut allow: Option<Vec<String>> = None;
+                let mut deny: Option<Vec<String>> = None;
+                let mut p = ProjectPermissions::default();
+                while let Some(k) = map.next_key::<serde_yaml_ng::Value>()? {
+                    let serde_yaml_ng::Value::String(k) = k else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                        let written = serde_yaml_ng::to_string(&k).unwrap_or_default();
+                        p.unnamed.push(written.trim().to_string());
+                        continue;
+                    };
+                    let slot = match k.as_str() {
+                        "allow" => &mut allow,
+                        "deny" => &mut deny,
+                        _ => {
+                            let v = map.next_value::<serde_yaml_ng::Value>()?;
+                            match p.services.entry(k) {
+                                std::collections::btree_map::Entry::Occupied(e) => {
+                                    p.duplicates.insert(e.key().clone());
+                                }
+                                std::collections::btree_map::Entry::Vacant(e) => {
+                                    e.insert(v);
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if slot.is_some() {
+                        return Err(A::Error::custom(format!(
+                            "permissions: duplicate entry with key {k:?}"
+                        )));
+                    }
+                    let v = map.next_value::<serde_yaml_ng::Value>()?;
+                    *slot = Some(
+                        serde_yaml_ng::from_value(v)
+                            .map_err(|e| A::Error::custom(format!("permissions.{k}: {e}")))?,
+                    );
+                }
+                p.spec = PermissionSpec::Rules {
+                    allow: allow.unwrap_or_default(),
+                    deny: deny.unwrap_or_default(),
+                };
+                Ok(p)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// #412: a service's targets as written, `relay.project.permissions.<service>`: logical name ›
+/// target, in the order written.
+fn service_targets(
+    p: &ProjectPermissions,
+    service: &str,
+) -> Result<Vec<(String, serde_yaml_ng::Value)>, ConfigError> {
+    let Some(v) = p.services.get(service) else {
+        return Ok(Vec::new());
+    };
+    let not_targets = |why: String| {
+        ConfigError::Invalid(format!(
+            "relay.project.permissions.{service}: {why}; a service holds its targets by logical name"
+        ))
+    };
+    if p.duplicates.contains(service) {
+        return Err(not_targets("written more than once (duplicate)".into()));
+    }
+    // `github:` with its targets commented out: none, as 0.3.1 read it
+    if v.is_null() {
+        return Ok(Vec::new());
+    }
+    let m: serde_yaml_ng::Mapping =
+        serde_yaml_ng::from_value(v.clone()).map_err(|e| not_targets(e.to_string()))?;
+    let mut out = Vec::new();
+    for (name, t) in m {
+        let serde_yaml_ng::Value::String(name) = name else {
+            return Err(not_targets(format!("{name:?} is not a name")));
+        };
+        out.push((name, t));
+    }
+    Ok(out)
+}
+
+/// #412: whether `key` under `relay.project.permissions` is a service: `github`, or a command
+/// sidecar under `relay.sidecars`.
+fn is_service(relay: &RelayConfig, key: &str) -> bool {
+    key == GITHUB_SERVICE || (relay.sidecars.contains_key(key) && SidecarConfig::is_command(key))
+}
+
+/// #412: the keys beside `allow` / `deny` that are not a service. 0.3.1 ignored every such key,
+/// and a config that started on it still starts: they are ignored, and `resolve` warns.
+pub fn ignored_permission_keys(relay: &RelayConfig) -> Vec<String> {
+    let p = &relay.project.permissions;
+    p.services
+        .keys()
+        .filter(|k| !is_service(relay, k))
+        .cloned()
+        .chain(p.unnamed.iter().cloned())
+        .collect()
+}
+
+/// #412: a GitHub target, `relay.project.permissions.github.<name>`. A `repos[]` entry's keys,
+/// with `repo` for `name` and `allow` / `deny` for `permissions`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubTarget {
+    /// `Org/Repo`, or `host/Org/Repo` for another upstream
+    pub repo: String,
+    pub mode: String,
+    #[serde(default)]
+    pub bases: Vec<String>,
+    pub push: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub delete: Option<bool>,
+    pub force_push: Option<bool>,
+    pub delete_merged_branch: Option<bool>,
+    pub merge_any_head: Option<bool>,
+    pub signed_tags: Option<bool>,
+    pub signing: Option<SigningMode>,
+    /// The whole set: the project's and the upstream layer's allow are not added
+    #[serde(default)]
+    pub allow: Vec<String>,
+    /// Taken away, as is every deny above
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+impl GithubTarget {
+    /// The `repos[]` entry it reads as, so both spellings go through one resolution.
+    fn as_repo(&self) -> RepoConfig {
+        RepoConfig {
+            name: self.repo.clone(),
+            mode: self.mode.clone(),
+            bases: self.bases.clone(),
+            push: self.push.clone(),
+            tags: self.tags.clone(),
+            delete: self.delete,
+            force_push: self.force_push,
+            delete_merged_branch: self.delete_merged_branch,
+            merge_any_head: self.merge_any_head,
+            signed_tags: self.signed_tags,
+            signing: self.signing,
+            permissions: Some(PermissionSpec::Rules {
+                allow: self.allow.clone(),
+                deny: self.deny.clone(),
+            }),
+        }
+    }
+}
+
+/// #412: a command sidecar's target, `relay.project.permissions.<sidecar>.<name>`: a Redmine
+/// project, a Confluence space. `allow` / `deny` hold the sidecar's permission names; the other
+/// keys (`project`, `space`, `include`, `exclude`, …) are the sidecar's, kept as written.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SidecarTarget {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+    #[serde(flatten)]
+    pub scope: BTreeMap<String, serde_yaml_ng::Value>,
+}
+
+/// The service a GitHub target is written under.
+pub const GITHUB_SERVICE: &str = "github";
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
@@ -342,9 +567,10 @@ pub struct ProjectConfig {
     /// and `repos` are the repos on it
     #[serde(default)]
     pub upstreams: BTreeMap<String, UpstreamPolicyConfig>,
-    /// The project's default permissions, written as `[…]` or `{allow, deny}`
+    /// The project's default permissions, written as `[…]` or `{allow, deny}`; #412: and the
+    /// targets per service beside them
     #[serde(default)]
-    pub permissions: PermissionSpec,
+    pub permissions: ProjectPermissions,
     /// Default branch globs that direct pushes are allowed to; `sekimore/*` when unset
     pub push: Option<Vec<String>>,
     /// Default tag globs that pushes are allowed to; denied when unset
@@ -862,6 +1088,82 @@ fn validate_sidecars(relay: &RelayConfig, domains: &[String]) -> Result<(), Conf
         }
     }
     Ok(())
+}
+
+/// #412: a logical name: what an agent and the config call a target by. Lower-case, as a CLI
+/// word is, so the same rule as a sidecar's name.
+fn check_logical_name(service: &str, name: &str) -> Result<(), ConfigError> {
+    if valid_word(name) {
+        return Ok(());
+    }
+    Err(ConfigError::Invalid(format!(
+        "relay.project.permissions.{service}: {name:?} is not a usable logical name: lower-case letters, digits, _ and -, starting with a letter"
+    )))
+}
+
+/// #412: `relay.project.permissions.github`, each target as the `repos[]` entry it reads as,
+/// by logical name. Two names for one repository are refused here; the same repository in
+/// `repos[]` too is refused where the project is built, as any repository listed twice is.
+pub fn github_targets(p: &ProjectPermissions) -> Result<Vec<(String, RepoConfig)>, ConfigError> {
+    let mut out: Vec<(String, RepoConfig)> = Vec::new();
+    for (name, v) in &service_targets(p, GITHUB_SERVICE)? {
+        check_logical_name(GITHUB_SERVICE, name)?;
+        let at = format!("relay.project.permissions.{GITHUB_SERVICE}.{name}");
+        let t: GithubTarget = serde_yaml_ng::from_value(v.clone())
+            .map_err(|e| ConfigError::Invalid(format!("{at}: {e}")))?;
+        let r = t.as_repo();
+        if let Some((other, _)) = out
+            .iter()
+            .find(|(_, o)| o.name.trim().eq_ignore_ascii_case(r.name.trim()))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "{at}: repo {:?} is also relay.project.permissions.{GITHUB_SERVICE}.{other}; a repository is one target",
+                r.name
+            )));
+        }
+        out.push((name.clone(), r));
+    }
+    Ok(out)
+}
+
+/// #412: the command sidecars' targets, `relay.project.permissions.<sidecar>.<name>`, as
+/// (service, logical name, target). A permission name is a word, or `resource:action` with one
+/// of the sidecar's resources. Which words a sidecar has is its own to declare: that check
+/// belongs with the sidecar's describe, and is not made here. A key that is not a command
+/// sidecar under `relay.sidecars` is not a service: skipped, see [`ignored_permission_keys`].
+pub fn sidecar_targets(
+    relay: &RelayConfig,
+) -> Result<Vec<(String, String, SidecarTarget)>, ConfigError> {
+    let mut out = Vec::new();
+    for service in relay.project.permissions.services.keys() {
+        if service == GITHUB_SERVICE || !is_service(relay, service) {
+            continue;
+        }
+        let Some(sidecar) = relay.sidecars.get(service) else {
+            continue;
+        };
+        let at = format!("relay.project.permissions.{service}");
+        for (name, v) in &service_targets(&relay.project.permissions, service)? {
+            check_logical_name(service, name)?;
+            let at = format!("{at}.{name}");
+            let t: SidecarTarget = serde_yaml_ng::from_value(v.clone())
+                .map_err(|e| ConfigError::Invalid(format!("{at}: {e}")))?;
+            for k in t.allow.iter().chain(&t.deny) {
+                let ok = match k.split_once(':') {
+                    Some((r, a)) => sidecar.resources.iter().any(|x| x == r) && valid_word(a),
+                    None => valid_word(k),
+                };
+                if !ok {
+                    return Err(ConfigError::Invalid(format!(
+                        "{at}: {k:?} is not a permission of {service}: a word (read), or resource:action with one of its resources ({})",
+                        sidecar.resources.join(", ")
+                    )));
+                }
+            }
+            out.push((service.clone(), name.clone(), t));
+        }
+    }
+    Ok(out)
 }
 
 /// #366: the resources command sidecars declare, each with the sidecar that serves it.
@@ -1464,8 +1766,25 @@ impl Loaded {
                 entries.push((r, d.clone()));
             }
         }
+        // #412: the GitHub targets, after repos[] so the first repo (a Projects call's anchor)
+        // stays what it was. Each reads as a repos[] entry whose allow is the whole set
+        let targets = github_targets(&pc.permissions)?;
+        let mut entries: Vec<(&RepoConfig, String, Option<&str>)> =
+            entries.into_iter().map(|(r, d)| (r, d, None)).collect();
+        for (name, r) in &targets {
+            let (host, _) = split_repo_host(r.name.trim());
+            let d = match host {
+                Some(h) => resolve_host(h).map_err(|e| {
+                    ConfigError::Invalid(format!(
+                        "relay.project.permissions.{GITHUB_SERVICE}.{name}: {e}"
+                    ))
+                })?,
+                None => domain.clone(),
+            };
+            entries.push((r, d, Some(name.as_str())));
+        }
         let mut repos = Vec::new();
-        for (r, host) in entries {
+        for (r, host, target) in entries {
             let mode = Mode::parse(&r.mode).map_err(ConfigError::Invalid)?;
             let (_, full_name) = split_repo_host(r.name.trim());
             let layer = layers.get(&host).copied();
@@ -1499,9 +1818,14 @@ impl Loaded {
             rp.merge_any_head = r.merge_any_head.or(l_any_head).unwrap_or(pc.merge_any_head);
             rp.signed_tags = r.signed_tags.or(l_signed).unwrap_or(pc.signed_tags);
             rp.signing = r.signing.or(l_signing).unwrap_or(pc.signing);
-            // permissions: the upstream layer's delta, then the repo's; in both, allow adds and deny wins
+            // permissions: the upstream layer's delta, then the repo's; in both, allow adds and deny wins.
+            // #412: a target's allow is the whole set, so only the layer's deny reaches it
+            rp.target = target.map(str::to_string);
+            rp.inherit = target.is_none();
             if let Some(p) = layer.and_then(|l| l.permissions.as_ref()) {
-                rp.allow.extend(p.allow().iter().cloned());
+                if rp.inherit {
+                    rp.allow.extend(p.allow().iter().cloned());
+                }
                 rp.deny.extend(p.deny().iter().cloned());
             }
             if let Some(p) = &r.permissions {
@@ -1531,6 +1855,14 @@ impl Loaded {
         for r in &pc.repos {
             if let Some(p) = &r.permissions {
                 layered.push((format!("relay.project.repos[{}].permissions", r.name), p));
+            }
+        }
+        for (name, r) in &targets {
+            if let Some(p) = &r.permissions {
+                layered.push((
+                    format!("relay.project.permissions.{GITHUB_SERVICE}.{name}"),
+                    p,
+                ));
             }
         }
         for b in &pc.boards {
@@ -1566,11 +1898,35 @@ impl Loaded {
             }
             Ok((own, theirs))
         };
-        let (allow, ext_allow) = split(pc.permissions.allow())?;
-        let (deny, ext_deny) = split(pc.permissions.deny())?;
+        let (allow, ext_allow) = split(pc.permissions.spec.allow())?;
+        let (deny, ext_deny) = split(pc.permissions.spec.deny())?;
         let mut project = Project::try_new_rules(pc.name.clone(), repos, &allow, &deny)
             .map_err(ConfigError::Invalid)?;
         project.set_extensions(&ext_allow, &ext_deny);
+        // #412: a key 0.3.1 ignored is still ignored; said, since a misspelt service is one
+        for k in ignored_permission_keys(&relay) {
+            let mut known = vec![GITHUB_SERVICE];
+            known.extend(
+                relay
+                    .sidecars
+                    .keys()
+                    .filter(|n| *n != GITHUB_SERVICE && is_service(&relay, n))
+                    .map(String::as_str),
+            );
+            eprintln!(
+                "[relay] WARNING: relay.project.permissions.{k} is ignored: beside allow and deny a key is a service ({})",
+                known.join(", ")
+            );
+        }
+        project.targets = sidecar_targets(&relay)?
+            .into_iter()
+            .map(|(service, name, t)| ServiceTarget {
+                service,
+                name,
+                allow: t.allow.into_iter().collect(),
+                deny: t.deny.into_iter().collect(),
+            })
+            .collect();
         // #277: the boards' own deltas, validated to project:* keys
         project
             .set_boards(
@@ -3466,5 +3822,407 @@ mod domain_handler_strictness {
     fn a_template_with_no_placeholder_is_refused() {
         let e = tmpl("sekimore/work").unwrap_err();
         assert!(e.contains("no placeholder"), "{e}");
+    }
+}
+
+/// #412: the service-neutral shape. The two spellings are compared where a request is decided,
+/// not where the file is parsed.
+#[cfg(test)]
+mod service_shape_tests {
+    use super::*;
+    use crate::policy::{all_permission_keys, parse_permission, Action, GitVerb, Resource};
+
+    fn resolved(text: &str) -> Result<Resolved, ConfigError> {
+        parse(Path::new("test.yml"), text)?.resolve()
+    }
+
+    const HANDLERS: &str = "domain_handlers:\n  github.com: { handler: github }\n  ghe.example.com: { handler: github, ssh_port: 2222 }\n";
+
+    /// The old spelling: project defaults, an upstream layer, repos[] with deltas, a board.
+    const OLD: &str = r#"
+relay:
+  project:
+    name: case-m
+    permissions: [pr:read, ci:read, project:read]
+    boards:
+      - { org: acme, number: 3, permissions: [project:update_item] }
+    upstreams:
+      github.com:
+        permissions: { allow: [pr:create, pr:merge] }
+        tags: ["v*"]
+        repos:
+          - { name: Org/App, mode: read-write, bases: [main] }
+          - { name: Org/Tool, mode: read-write, bases: [main], tags: [], permissions: { deny: [pr:merge] } }
+      ghe.example.com:
+        permissions: { allow: [pr:create], deny: [pr:merge] }
+        delete: true
+        repos:
+          - { name: Corp/Internal, mode: read-write, bases: [main] }
+    repos:
+      - { name: ghe.example.com/Corp/Legacy, mode: read-only }
+"#;
+
+    /// The same project in the new spelling. Each target lists its whole set. The project's
+    /// `security:read` and the ghe layer's `issue:create` must not reach a target; the layer's
+    /// deny must (`internal` allows pr:merge and is refused it all the same).
+    const NEW: &str = r#"
+relay:
+  project:
+    name: case-m
+    boards:
+      - { org: acme, number: 3, permissions: [project:update_item] }
+    upstreams:
+      ghe.example.com:
+        permissions: { allow: [pr:create, issue:create], deny: [pr:merge] }
+        delete: true
+    permissions:
+      allow: [security:read]
+      github:
+        legacy:
+          repo: ghe.example.com/Corp/Legacy
+          mode: read-only
+          allow: [ci:read, pr:create, pr:read, project:read]
+        app:
+          repo: Org/App
+          mode: read-write
+          bases: [main]
+          tags: ["v*"]
+          allow: [ci:read, pr:create, pr:merge, pr:read, project:read]
+        tool:
+          repo: github.com/Org/Tool
+          mode: read-write
+          bases: [main]
+          tags: []
+          allow: [ci:read, pr:create, pr:read, project:read]
+        internal:
+          repo: ghe.example.com/Corp/Internal
+          mode: read-write
+          bases: [main]
+          allow: [ci:read, pr:create, pr:merge, pr:read, project:read]
+"#;
+
+    /// Every decision the project makes, as text: each API key on each repository (and on
+    /// two outside it), git both ways, a pull request's base, the board, and the settings the
+    /// git path reads.
+    fn decisions(r: &Resolved) -> Vec<String> {
+        let pr = &r.project;
+        let names = [
+            "Org/App",
+            "github.com/Org/Tool",
+            "ghe.example.com/Corp/Internal",
+            "Corp/Legacy",
+            "Org/Out",
+            "ghe.example.com/Org/App",
+        ];
+        let mut out = Vec::new();
+        for name in names {
+            for key in all_permission_keys() {
+                let (res, act) = parse_permission(&key).unwrap();
+                let got = pr
+                    .authorize(name, res, act)
+                    .map(|_| ())
+                    .map_err(|d| d.kind());
+                out.push(format!("{name} {key} {got:?}"));
+            }
+            for verb in [GitVerb::UploadPack, GitVerb::ReceivePack] {
+                let got = pr
+                    .authorize_git(verb, name)
+                    .map(|_| ())
+                    .map_err(|d| d.kind());
+                out.push(format!("{name} git {} {got:?}", verb.as_str()));
+            }
+            for base in ["main", "dev"] {
+                let got = pr
+                    .authorize_pr(name, base)
+                    .map(|_| ())
+                    .map_err(|d| d.kind());
+                out.push(format!("{name} pr base {base} {got:?}"));
+            }
+            if let Ok(rp) = pr.find_repo(name) {
+                out.push(format!(
+                    "{name} allowed={:?} board={:?} tags={:?} delete={} push={:?}",
+                    pr.allowed_keys(rp),
+                    pr.allowed_board_keys(rp, "orgs/acme/projects/3"),
+                    rp.tags,
+                    rp.delete,
+                    rp.push
+                ));
+            }
+        }
+        let anchor = pr.anchor_name("").unwrap().to_string();
+        out.push(format!("anchor {anchor}"));
+        out
+    }
+
+    #[test]
+    fn both_spellings_decide_the_same() {
+        let old = resolved(&format!("{HANDLERS}{OLD}")).unwrap();
+        let new = resolved(&format!("{HANDLERS}{NEW}")).unwrap();
+        let (a, b) = (decisions(&old), decisions(&new));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x, y);
+        }
+        // and the pair is not trivially equal: something is allowed, something refused
+        assert!(a.iter().any(|d| d.ends_with("Ok(())")));
+        assert!(a.iter().any(|d| d.contains("Err(\"repo_read_only\")")));
+        assert!(a.iter().any(|d| d.contains("Err(\"not_permitted\")")));
+        assert!(a.iter().any(|d| d.contains("Err(\"base_not_allowed\")")));
+        assert!(a.iter().any(|d| d.contains("Err(\"repo_not_in_project\")")));
+    }
+
+    /// 0.3.1 ignored a key beside allow / deny. A config that started on it starts on this one
+    /// and decides the same: a key that is not a service is ignored (and warned about), whatever
+    /// it holds, written twice, or not a string.
+    #[test]
+    fn a_031_config_with_a_stray_key_loads_and_decides_the_same() {
+        let rules =
+            "    permissions: { allow: [pr:read, ci:read, project:read], deny: [issue:read] }\n";
+        let stray = concat!(
+            "    permissions:\n",
+            "      allow: [pr:read, ci:read, project:read]\n",
+            "      note: hi\n",
+            "      deny: [issue:read]\n",
+            "      jira: { a: { allow: [read] } }\n",
+            "      note: again\n",
+            "      3: x\n",
+            "      Github: [pr:merge]\n",
+            "      github:\n",
+        );
+        let at = "    permissions: [pr:read, ci:read, project:read]\n";
+        assert!(OLD.contains(at));
+        let old = resolved(&format!("{HANDLERS}{}", OLD.replace(at, rules))).unwrap();
+        let new = resolved(&format!("{HANDLERS}{}", OLD.replace(at, stray))).unwrap();
+        assert_eq!(decisions(&old), decisions(&new));
+        assert!(new.project.targets.is_empty());
+        assert_eq!(
+            ignored_permission_keys(&new.relay),
+            ["Github", "jira", "note", "3"]
+        );
+        assert!(ignored_permission_keys(&old.relay).is_empty());
+    }
+
+    /// The two can be mixed in one file: repos[] keeps its delta, a target gets only its own.
+    #[test]
+    fn a_target_gets_only_these_beside_repos_that_inherit() {
+        let text = format!(
+            "{HANDLERS}{}",
+            r#"
+relay:
+  project:
+    name: mixed
+    repos:
+      - { name: Org/App, mode: read-write }
+    permissions:
+      allow: [pr:read, issue:read, ci:read, release:read, security:read, pr:create]
+      deny: [issue:read]
+      github:
+        upstream-lib:
+          repo: Third/Lib
+          mode: read-only
+          allow: [pr:read, issue:read]
+"#
+        );
+        let r = resolved(&text).unwrap();
+        let pr = &r.project;
+        // the repos[] entry inherits the project's allow, less its deny
+        let app = pr.find_repo("Org/App").unwrap();
+        assert_eq!(
+            pr.allowed_keys(app),
+            vec![
+                "ci:read",
+                "pr:create",
+                "pr:read",
+                "release:read",
+                "security:read"
+            ]
+        );
+        // the target: its own list, and the project's deny still wins over it (#497's case)
+        let lib = pr.find_repo("Third/Lib").unwrap();
+        assert_eq!(lib.target.as_deref(), Some("upstream-lib"));
+        assert_eq!(pr.allowed_keys(lib), vec!["pr:read"]);
+        for (res, act) in [
+            (Resource::Ci, Action::Read),
+            (Resource::Release, Action::Read),
+            (Resource::Security, Action::Read),
+            (Resource::Issue, Action::Read),
+        ] {
+            assert_eq!(
+                pr.authorize("Third/Lib", res, act).unwrap_err().kind(),
+                "not_permitted",
+                "{res:?}:{act:?}"
+            );
+        }
+        assert!(pr
+            .authorize("Third/Lib", Resource::Pr, Action::Read)
+            .is_ok());
+        // the project's defaults read as before
+        assert_eq!(
+            pr.granted(),
+            vec![
+                "ci:read",
+                "pr:create",
+                "pr:read",
+                "release:read",
+                "security:read"
+            ]
+        );
+    }
+
+    /// #595 / #596: a sidecar's targets are written in the same shape: a Redmine project, a
+    /// Confluence space narrowed by page tree and label. They grant nothing through the
+    /// project-wide keys.
+    #[test]
+    fn redmine_and_confluence_targets_load_and_grant_nothing_project_wide() {
+        let text = format!(
+            "{HANDLERS}{}",
+            r#"
+relay:
+  sidecars:
+    redmine:
+      socket: /run/sekimore-sidecars/redmine.sock
+      resources: [ticket, wiki]
+    confluence:
+      socket: /run/sekimore-sidecars/confluence.sock
+      resources: [page]
+  project:
+    name: docs
+    permissions:
+      allow: [pr:read]
+      redmine:
+        tracker:
+          project: ops-tracker
+          allow: [read, comment, status, wiki:write]
+          status: { transitions: ["New>In Progress", "In Progress>Resolved"] }
+        archive:
+          project: old-tracker
+          allow: [read]
+      confluence:
+        handbook:
+          space: HB
+          allow: [read, comment, update]
+          deny: [update]
+          read: { exclude: { trees: ["123456"], labels: [secret] } }
+          write: { trees: ["777"], own_pages_only: true }
+"#
+        );
+        let r = resolved(&text).unwrap();
+        let pr = &r.project;
+        assert!(pr.granted_commands().is_empty());
+        assert!(pr.authorize_command("read").is_err());
+        assert!(pr.target_allows("redmine", "tracker", "status"));
+        assert!(pr.target_allows("redmine", "tracker", "wiki:write"));
+        assert!(!pr.target_allows("redmine", "archive", "comment"));
+        assert!(!pr.target_allows("redmine", "nowhere", "read"));
+        assert!(pr.target_allows("confluence", "handbook", "comment"));
+        // a deny wins inside the target
+        assert!(!pr.target_allows("confluence", "handbook", "update"));
+        let targets = sidecar_targets(&r.relay).unwrap();
+        let (_, _, hb) = targets.iter().find(|(_, n, _)| n == "handbook").unwrap();
+        let keys: Vec<&String> = hb.scope.keys().collect();
+        assert_eq!(keys, ["read", "space", "write"]);
+    }
+
+    #[test]
+    fn mistakes_in_the_new_shape_stop_the_config_from_loading() {
+        let base = |permissions: &str, repos: &str| {
+            format!(
+                "{HANDLERS}relay:\n  sidecars:\n    redmine: {{ socket: /run/s/redmine.sock, resources: [ticket] }}\n  project:\n    name: x\n{repos}    permissions:\n{permissions}"
+            )
+        };
+        let none = "";
+        for (permissions, repos, says) in [
+            // a service's targets that are not a map, or a service written twice
+            (
+                "      github: [Org/App]\n",
+                none,
+                "permissions.github",
+            ),
+            (
+                "      redmine: { t: { allow: [read] } }\n      redmine: { u: { allow: [read] } }\n",
+                none,
+                "duplicate",
+            ),
+            // a logical name that is not a lower-case word
+            (
+                "      github:\n        App: { repo: Org/App, mode: read-only }\n",
+                none,
+                "logical name",
+            ),
+            // a key GitHub targets do not have, and mode left out
+            (
+                "      github:\n        app: { repo: Org/App, mode: read-only, permissions: [pr:read] }\n",
+                none,
+                "unknown field",
+            ),
+            (
+                "      github:\n        app: { repo: Org/App }\n",
+                none,
+                "mode",
+            ),
+            // a typo in a GitHub permission, and the dotted spelling
+            (
+                "      github:\n        app: { repo: Org/App, mode: read-only, allow: [pr:delete] }\n",
+                none,
+                "github.app: unknown action",
+            ),
+            (
+                "      github:\n        app: { repo: Org/App, mode: read-only, allow: [pr.read] }\n",
+                none,
+                "pr.read",
+            ),
+            // a sidecar's permission on a GitHub target
+            (
+                "      github:\n        app: { repo: Org/App, mode: read-only, allow: [issue:read, ticket:read] }\n",
+                none,
+                "is a sidecar's permission",
+            ),
+            // one repository, two names; or a target and a repos[] entry
+            (
+                "      github:\n        a: { repo: Org/App, mode: read-only }\n        b: { repo: org/app, mode: read-only }\n",
+                none,
+                "is also",
+            ),
+            (
+                "      github:\n        a: { repo: Org/App, mode: read-only }\n",
+                "    repos: [{ name: Org/App, mode: read-only }]\n",
+                "relay.project.permissions.github.a",
+            ),
+            // a sidecar permission naming a resource it does not have, or not a word
+            (
+                "      redmine:\n        t: { allow: [wiki:read] }\n",
+                none,
+                "not a permission of redmine",
+            ),
+            (
+                "      redmine:\n        t: { allow: [\"wiki write\"] }\n",
+                none,
+                "not a permission of redmine",
+            ),
+            // a logical name twice, or allow twice: not the last one silently
+            (
+                "      github:\n        a: { repo: Org/App, mode: read-only }\n        a: { repo: Org/Lib, mode: read-only }\n",
+                none,
+                "duplicate",
+            ),
+            (
+                "      allow: [pr:read]\n      allow: [pr:merge]\n",
+                none,
+                "duplicate",
+            ),
+            // an upstream that is not a git-relay domain
+            (
+                "      github:\n        a: { repo: other.example.com/Org/App, mode: read-only }\n",
+                none,
+                "not a git-relay domain",
+            ),
+        ] {
+            let text = base(permissions, repos);
+            let e = match parse(Path::new("t.yml"), &text).and_then(|l| l.resolve()) {
+                Ok(_) => panic!("should be refused: {permissions}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains(says), "{permissions}: {e}");
+        }
     }
 }

@@ -188,8 +188,9 @@ impl ForgeRelay for GitHubRelay {
             "/security/reopen" => security_reopen(gh, g, req).await,
             "/issue/tasks" | "/pr/tasks" => task_list(gh, g, req).await,
             "/issue/check" | "/pr/check" => task_check(gh, g, req).await,
+            // #594: 501 is what a sidecar built on this relay answers as unsupported
             _ => Err(ApiError {
-                status: StatusCode::NOT_FOUND,
+                status: StatusCode::NOT_IMPLEMENTED,
                 message: format!("unknown endpoint {op}"),
             }),
         }

@@ -244,6 +244,17 @@ database_path: "/data/security_gateway.db"
 #     #     repos:
 #     #       - { name: Corp/Internal, mode: read-write, bases: [main] }
 #     permissions: [pr:create, issue:create, release:create]   # resource:action. Anything not listed is denied. {allow: [...], deny: [...]} also works
+#     # permissions:              # 0.3.2+ (#412) beside allow / deny: service › logical name › target.
+#     #                           #   Any other key is ignored, with a warning in the gateway log
+#     #   allow: [pr:read]        #   the project defaults, for repos[] as above
+#     #   github:
+#     #     app:                  #   logical name: lower-case letters, digits, _ and -
+#     #       repo: Org/App       #   or host/Org/Repo; one repository is one target, not also in repos[]
+#     #       mode: read-write    #   required, as in repos[]. bases / push / tags / delete / … as in repos[]
+#     #       allow: [pr:create, pr:read]   # the whole set: the project's and the upstream layer's allow are
+#     #       deny: [pr:merge]              # not added. Every deny above still applies
+#     #   redmine:                #   a command sidecar under relay.sidecars: its own keys and permission
+#     #     tracker: { project: ops, allow: [read, comment] }   # names. Not enforced yet: grants nothing
 #                             # 0.2.34+ pr:comment_update / pr:comment_delete (and the issue: pair) correct or
 #                             # withdraw a comment the agent posted. Both off by default, and separate from
 #                             # pr:comment: saying something is not the authority to rewrite or erase it.
