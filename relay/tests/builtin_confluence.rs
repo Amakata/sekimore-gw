@@ -53,6 +53,7 @@ struct MockPage {
     labels: Vec<String>,
     status: &'static str,
     author: &'static str,
+    version: u64,
 }
 
 #[derive(Default)]
@@ -65,6 +66,8 @@ struct Mock {
     /// After this many requests to this path, move the page under the parent
     move_after: Option<(String, usize, String, String)>,
     comments: Vec<(String, String)>,
+    /// Every create and update: method, path, the request's body
+    sent: Vec<(String, String, Value)>,
 }
 
 fn space_id(key: &str) -> &'static str {
@@ -96,7 +99,7 @@ impl Mock {
                 "results": p.labels.iter().map(|l| json!({"prefix": "global", "name": l})).collect::<Vec<_>>(),
                 "start": 0, "limit": 200, "size": p.labels.len()
             }},
-            "version": {"number": 1},
+            "version": {"number": p.version},
             "history": {"createdBy": {"userKey": p.author, "accountId": p.author}}
         });
         if body {
@@ -148,6 +151,7 @@ fn page(space: &'static str, parent: Option<&str>, title: &str, labels: &[&str])
         labels: labels.iter().map(|s| s.to_string()).collect(),
         status: "current",
         author: "someone",
+        version: 1,
     }
 }
 
@@ -177,6 +181,9 @@ fn site() -> Mock {
     draft.status = "draft";
     add("60", draft);
     add("70", page("HB", Some("10"), "Moving", &["public"]));
+    let mut mine = page("HB", Some("40"), "Agent's own", &["public"]);
+    mine.author = "agent";
+    add("42", mine);
     m
 }
 
@@ -207,7 +214,7 @@ fn answer(
                 let mut v = json!({
                     "id": id, "status": p.status, "title": p.title,
                     "spaceId": space_id(p.space), "parentId": p.parent,
-                    "authorId": p.author, "version": {"number": 1}
+                    "authorId": p.author, "version": {"number": p.version}
                 });
                 if q.get("body-format").map(String::as_str) == Some("storage") {
                     v["body"] = json!({"storage": {"representation": "storage", "value": p.body}});
@@ -238,11 +245,11 @@ fn answer(
         }
         (Dep::Cloud, "GET", ["wiki", "rest", "api", "user", "current"]) => (
             200,
-            json!({"type": "known", "accountId": "agent-account", "displayName": "AI agent"}),
+            json!({"type": "known", "accountId": "agent", "displayName": "AI agent"}),
         ),
         (Dep::DataCenter, "GET", ["rest", "api", "user", "current"]) => (
             200,
-            json!({"type": "known", "userKey": "agent-key", "username": "ai", "displayName": "AI agent"}),
+            json!({"type": "known", "userKey": "agent", "username": "ai", "displayName": "AI agent"}),
         ),
         (Dep::DataCenter, "GET", ["rest", "api", "content", id]) => match page_of(m, id) {
             Some(p) if p.status == "current" => {
@@ -260,8 +267,7 @@ fn answer(
             m.comments.push((page, text));
             (200, json!({"id": "9001"}))
         }
-        (Dep::DataCenter, "POST", ["rest", "api", "content"]) => {
-            assert_eq!(body["type"], "comment");
+        (Dep::DataCenter, "POST", ["rest", "api", "content"]) if body["type"] == "comment" => {
             let page = body["container"]["id"]
                 .as_str()
                 .unwrap_or_default()
@@ -272,6 +278,78 @@ fn answer(
                 .to_string();
             m.comments.push((page, text));
             (200, json!({"id": "9002", "type": "comment"}))
+        }
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "spaces"]) => {
+            let key = q.get("keys").cloned().unwrap_or_default();
+            (
+                200,
+                json!({"results": [{"id": space_id(&key), "key": key}]}),
+            )
+        }
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages"])
+        | (Dep::DataCenter, "GET", ["rest", "api", "content"]) => {
+            let space = match dep {
+                Dep::Cloud => {
+                    if q["space-id"] == "100" {
+                        "HB"
+                    } else {
+                        "XX"
+                    }
+                }
+                Dep::DataCenter => {
+                    if q["spaceKey"] == "HB" {
+                        "HB"
+                    } else {
+                        "XX"
+                    }
+                }
+            };
+            let found: Vec<Value> = m
+                .pages
+                .iter()
+                .filter(|(_, p)| p.space == space && p.title == q["title"] && p.status == "current")
+                .map(|(id, _)| json!({"id": id}))
+                .collect();
+            (200, json!({"results": found}))
+        }
+        (Dep::Cloud, "POST", ["wiki", "api", "v2", "pages"])
+        | (Dep::DataCenter, "POST", ["rest", "api", "content"]) => {
+            m.sent.push((method.into(), path.into(), body.clone()));
+            let id = (1000 + m.sent.len()).to_string();
+            let (title, parent, value) = match dep {
+                Dep::Cloud => (
+                    &body["title"],
+                    body["parentId"].as_str().map(String::from),
+                    &body["body"]["value"],
+                ),
+                Dep::DataCenter => (
+                    &body["title"],
+                    body["ancestors"][0]["id"].as_str().map(String::from),
+                    &body["body"]["storage"]["value"],
+                ),
+            };
+            let mut p = page("HB", None, title.as_str().unwrap_or_default(), &[]);
+            p.parent = parent;
+            p.body = value.as_str().unwrap_or_default().to_string();
+            p.author = "agent";
+            m.pages.insert(id.clone(), p);
+            (200, json!({"id": id}))
+        }
+        (Dep::Cloud, "PUT", ["wiki", "api", "v2", "pages", id])
+        | (Dep::DataCenter, "PUT", ["rest", "api", "content", id]) => {
+            m.sent.push((method.into(), path.into(), body.clone()));
+            let value = match dep {
+                Dep::Cloud => &body["body"]["value"],
+                Dep::DataCenter => &body["body"]["storage"]["value"],
+            };
+            let want = m.pages[*id].version + 1;
+            if body["version"]["number"].as_u64() != Some(want) {
+                return (409, json!({"message": "version"}));
+            }
+            let p = m.pages.get_mut(*id).unwrap();
+            p.version = want;
+            p.body = value.as_str().unwrap_or_default().to_string();
+            (200, json!({"id": id}))
         }
         _ => (404, json!({"message": format!("mock: no {method} {path}")})),
     }
@@ -348,7 +426,18 @@ const TARGETS: &str = r#"
             exclude: { trees: ["20"], labels: [secret] }
           write:
             trees: ["40"]
-          allow: [read, comment]
+          body:
+            allow: [info, include, mermaid]
+            mermaid: { macro: mermaid-cloud }
+          allow: [read, comment, create, update]
+        mine:
+          space: HB
+          write: { trees: ["40"], own_pages_only: true }
+          allow: [update]
+        creator:
+          space: HB
+          write: { trees: ["40"] }
+          allow: [create]
         guide:
           space: HB
           read: { trees: ["10"] }
@@ -570,12 +659,16 @@ async fn a_listing_and_a_search_leave_out_what_the_target_excludes() {
         let (code, resp) = call(&r, "/x/confluence/page/list", json!({}), "hb").await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
         // the mock answers with the whole space, 20/21 (tree), 30 (label) and the draft among it
-        assert_eq!(ids(&resp), ["1", "10", "11", "40", "41", "70"], "{dep:?}");
+        assert_eq!(
+            ids(&resp),
+            ["1", "10", "11", "40", "41", "42", "70"],
+            "{dep:?}"
+        );
         let a = audit(&r);
         assert!(a.contains("item_left_out"), "{a}");
         // the agent's --under narrows further
         let (_, resp) = call(&r, "/x/confluence/page/list", json!({"under": "40"}), "hb").await;
-        assert_eq!(ids(&resp), ["40", "41"]);
+        assert_eq!(ids(&resp), ["40", "41", "42"]);
         // a search that matches only excluded pages, and another space's, returns nothing
         let (code, resp) = call(
             &r,
@@ -604,7 +697,11 @@ async fn a_target_narrowed_by_tree_or_label_holds_to_it() {
     for dep in BOTH {
         let r = start(dep).await;
         let (_, resp) = call(&r, "/x/confluence/page/list", json!({}), "guide").await;
-        assert_eq!(ids(&resp), ["10", "11", "30", "40", "41", "70"], "{dep:?}");
+        assert_eq!(
+            ids(&resp),
+            ["10", "11", "30", "40", "41", "42", "70"],
+            "{dep:?}"
+        );
         let (code, _) = call(&r, "/x/confluence/page/show", json!({"page": "1"}), "guide").await;
         assert_eq!(code, 403, "{dep:?}: above the tree");
         let (code, _) = call(
@@ -800,8 +897,8 @@ async fn the_configuration_is_held_to_the_deployment() {
         ),
         (
             "allow: [comment]",
-            "allow: [comment, update]",
-            "\"update\" is not a permission of the built-in confluence",
+            "allow: [comment, delete]",
+            "\"delete\" is not a permission of the built-in confluence",
         ),
     ] {
         let text = config(sock, Dep::Cloud, TARGETS).replace(from, to);
@@ -811,5 +908,280 @@ async fn the_configuration_is_held_to_the_deployment() {
             .unwrap_err()
             .to_string();
         assert!(e.contains(says), "{says}: {e}");
+    }
+}
+
+fn sent(r: &Run) -> Vec<(String, String, Value)> {
+    r.mock.lock().unwrap().sent.clone()
+}
+
+const MERMAID_SRC: &str = r#"<p>Flow</p><ac:structured-macro ac:name="mermaid"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>"#;
+
+#[tokio::test]
+async fn a_page_is_created_under_a_parent_writing_allows_with_the_body_checked() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/create",
+            json!({"title": "Notes", "parent": "40", "body": MERMAID_SRC}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert!(resp.message.unwrap().starts_with("created page 1001"));
+        let s = sent(&r);
+        assert_eq!(s.len(), 1);
+        let b = &s[0].2;
+        let (value, parent) = match dep {
+            Dep::Cloud => {
+                assert_eq!(b["spaceId"], "100");
+                (&b["body"]["value"], &b["parentId"])
+            }
+            Dep::DataCenter => {
+                assert_eq!(b["space"]["key"], "HB");
+                (&b["body"]["storage"]["value"], &b["ancestors"][0]["id"])
+            }
+        };
+        assert_eq!(parent, "40");
+        // the agent's logical mermaid macro went out as the instance's
+        assert_eq!(
+            value,
+            r#"<p>Flow</p><ac:structured-macro ac:name="mermaid-cloud"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>"#
+        );
+        // the created page comes back, placed under its parent
+        assert_eq!(resp.raw.unwrap()["items"][0]["id"], "1001");
+    }
+}
+
+#[tokio::test]
+async fn a_page_is_not_created_outside_where_writing_is_allowed() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        // readable but not writable, excluded, another space, missing: refused before a write
+        for parent in ["11", "10", "21", "50", "999"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/create",
+                json!({"title": "x", "parent": parent, "body": "<p>x</p>"}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 403, "{dep:?} {parent}: {:?}", resp.raw);
+        }
+        // the space's top, when writing is narrowed to a tree
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/create",
+            json!({"title": "x", "body": "<p>x</p>"}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 403, "{:?}", resp.raw);
+        assert!(writes(&r).is_empty(), "{dep:?}: {:?}", writes(&r));
+    }
+}
+
+#[tokio::test]
+async fn a_body_with_what_the_target_does_not_allow_is_refused_before_any_write() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let mac = |n: &str| format!(r#"<ac:structured-macro ac:name="{n}"/>"#);
+        for (body, says) in [
+            (mac("html"), "macro html"),
+            (mac("note"), "macro note"),
+            (mac("children"), "macro children"),
+            ("<script>x</script>".to_string(), "<script>"),
+            ("<p onmouseover=\"x\">a</p>".to_string(), "onmouseover"),
+            (
+                "<p><a href=\"https://evil.example\">x</a></p>".to_string(),
+                "link-out",
+            ),
+            ("<p>unclosed".to_string(), "not closed"),
+        ] {
+            for (path, args) in [
+                (
+                    "/x/confluence/page/create",
+                    json!({"title": "x", "parent": "40", "body": body}),
+                ),
+                (
+                    "/x/confluence/page/update",
+                    json!({"page": "41", "body": body}),
+                ),
+            ] {
+                let (code, resp) = call(&r, path, args, "hb").await;
+                assert_eq!(code, 400, "{dep:?} {body}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.contains(says) && e.contains("nothing was done"), "{e}");
+            }
+        }
+        assert!(writes(&r).is_empty(), "{dep:?}: {:?}", writes(&r));
+    }
+}
+
+#[tokio::test]
+async fn an_include_goes_in_only_when_its_page_may_be_read() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let inc = |t: &str| {
+            format!(
+                r#"<ac:structured-macro ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="{t}"/></ac:link></ac:parameter></ac:structured-macro>"#
+            )
+        };
+        // excluded tree, excluded label, missing: one refusal, and no write
+        for t in ["Secret child", "Labelled secret", "No such page"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/update",
+                json!({"page": "41", "body": inc(t)}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 403, "{dep:?} {t}: {:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("not in the target"));
+        }
+        // another space's, named by key
+        let other = r#"<ac:structured-macro ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Other space" ri:space-key="XX"/></ac:link></ac:parameter></ac:structured-macro>"#;
+        let (code, _) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": other}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(writes(&r).is_empty(), "{dep:?}: {:?}", writes(&r));
+        // a page that may be read is included
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": inc("Guide child")}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+    }
+}
+
+#[tokio::test]
+async fn an_update_replaces_the_body_and_never_moves_the_page() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        // the storage form, to edit
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/show",
+            json!({"page": "41", "storage": true}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let item = &resp.raw.unwrap()["items"][0];
+        assert_eq!(item["storage"], "<p>Writable child text</p>");
+        assert_eq!(item["version"], 1);
+        // a version that is not the page's: nothing is written
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": "<p>new</p>", "version": 7}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 409, "{:?}", resp.raw);
+        assert!(writes(&r).is_empty());
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": "<p>new</p>", "version": 1}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(
+            resp.message.as_deref(),
+            Some("updated page 41 to version 2")
+        );
+        let s = sent(&r);
+        assert_eq!(s[0].0, "PUT");
+        let b = s[0].2.as_object().unwrap();
+        for k in ["parentId", "spaceId", "ancestors", "space"] {
+            assert!(!b.contains_key(k), "{dep:?}: an update sent {k}");
+        }
+        assert_eq!(b["title"], "Writable child", "the title is kept");
+        assert_eq!(r.mock.lock().unwrap().pages["41"].body, "<p>new</p>");
+        // outside where writing is allowed
+        for id in ["11", "21", "50"] {
+            let (code, _) = call(
+                &r,
+                "/x/confluence/page/update",
+                json!({"page": id, "body": "<p>x</p>"}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 403, "{dep:?} {id}");
+        }
+        assert_eq!(writes(&r).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn own_pages_only_updates_the_credential_s_own_pages() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": "<p>x</p>"}),
+            "mine",
+        )
+        .await;
+        assert_eq!(code, 403, "{dep:?}: someone else's page {:?}", resp.raw);
+        assert!(writes(&r).is_empty());
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "42", "body": "<p>x</p>"}),
+            "mine",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+    }
+}
+
+#[tokio::test]
+async fn create_and_update_are_each_granted_on_their_own() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        for (path, args) in [
+            (
+                "/x/confluence/page/update",
+                json!({"page": "41", "body": "<p>x</p>"}),
+            ),
+            (
+                "/x/confluence/page/comment",
+                json!({"page": "41", "text": "x"}),
+            ),
+            ("/x/confluence/page/show", json!({"page": "41"})),
+        ] {
+            let (code, _) = call(&r, path, args, "creator").await;
+            assert_eq!(code, 403, "{dep:?} {path}");
+        }
+        let (code, _) = call(
+            &r,
+            "/x/confluence/page/create",
+            json!({"title": "x", "parent": "40", "body": "<p>x</p>"}),
+            "mine",
+        )
+        .await;
+        assert_eq!(code, 403, "{dep:?}: mine allows update only");
+        assert!(writes(&r).is_empty());
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/create",
+            json!({"title": "x", "parent": "40", "body": "<p>x</p>"}),
+            "creator",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
     }
 }

@@ -19,14 +19,20 @@
 //!             trees: [1003]               # write only here (default: read.trees)
 //!             labels: [ai-ok]             # (default: read.labels)
 //!             exclude: { trees: [1004] }  # never written; read.exclude counts too
-//!           allow: [read, comment]
+//!             own_pages_only: true        # update only pages the credential's account created
+//!           body:                         # what a created or updated page may contain (body.rs)
+//!             allow: [info, code, mermaid]
+//!             mermaid: { macro: mermaid-cloud }
+//!           allow: [read, comment, create, update]
 //! ```
 //!
 //! Reading is held to the read rule. Writing is held to the write rule — the read exclusions and
 //! its own, and its narrowing in place of the read's — and, by this sidecar just before the
-//! write, to the read rule as well: a page is written only where it may also be read.
+//! write, to the read rule as well: a page is written only where it may also be read. A created
+//! page is held there by its parent (or the space's top, for one without).
 
 pub mod api;
+pub mod body;
 pub mod storage;
 
 use serde_json::{json, Map, Value};
@@ -46,6 +52,8 @@ pub const KIND: &str = "confluence";
 /// The permission names a target grants
 pub const READ: &str = "read";
 pub const COMMENT: &str = "comment";
+pub const CREATE: &str = "create";
+pub const UPDATE: &str = "update";
 
 /// A listing's or a search's page size, by default and at most
 const LIMIT: i64 = 25;
@@ -53,6 +61,8 @@ const LIMIT_MAX: i64 = 100;
 /// The longest search text and comment the agent may send
 const SEARCH_MAX: usize = 500;
 const COMMENT_MAX: usize = 32 * 1024;
+/// The longest title
+const TITLE_MAX: usize = 255;
 
 pub struct Confluence;
 
@@ -73,6 +83,9 @@ pub struct Settings {
     pub space: String,
     pub read: Narrowing,
     pub write: Narrowing,
+    /// `write.own_pages_only`: update only pages the credential's account created
+    pub own_pages_only: bool,
+    pub body: body::Policy,
 }
 
 /// A page id: digits only, without a leading zero. `0123` would name page 123 upstream and
@@ -151,17 +164,25 @@ impl Narrowing {
 
 impl Settings {
     pub fn parse(m: &Map<String, Value>) -> Result<Self, String> {
-        known_keys(m, &["space", "read", "write"])?;
+        known_keys(m, &["space", "read", "write", "body"])?;
         let space = required_string(m, "space")?;
         if !valid_space(&space) {
             return Err(format!("space: {space:?} is not a space key"));
         }
         let read = section(m, "read", "", &["trees", "labels", "exclude"])?;
-        let write = section(m, "write", "", &["trees", "labels", "exclude"])?;
+        let write = section(
+            m,
+            "write",
+            "",
+            &["trees", "labels", "exclude", "own_pages_only"],
+        )?;
         Ok(Settings {
             space,
             read: Narrowing::parse(&read, "read.")?,
             write: Narrowing::parse(&write, "write.")?,
+            own_pages_only: crate::forge::target::flag(&write, "own_pages_only")
+                .map_err(|e| format!("write.{e}"))?,
+            body: body::Policy::parse(m)?,
         })
     }
 
@@ -198,6 +219,16 @@ impl Settings {
             labels_only: or(&self.write.labels, &self.read.labels),
             ..ScopeRule::default()
         }
+    }
+
+    /// What an update is held to: the write rule and, with `own_pages_only`, the credential's
+    /// own pages (the sidecar reports whose a page is as its kind).
+    pub fn update_rule(&self) -> ScopeRule {
+        let mut r = self.write_rule();
+        if self.own_pages_only {
+            r.kinds_only = vec![api::OWN.to_string()];
+        }
+        r
     }
 
     /// The CQL that asks for the pages that may be read, as far as CQL can say it. The gateway
@@ -243,6 +274,21 @@ fn arg(name: &str, help: &str, kind: ArgKind, required: bool) -> ArgSpec {
 
 fn bad(m: impl Into<String>) -> WireError {
     fail(StatusCode::BAD_REQUEST, m)
+}
+
+fn title_arg(call: &Call<'_>) -> Result<Option<String>, WireError> {
+    match call.arg_str("title") {
+        None => Ok(None),
+        Some(t) => {
+            let t = t.trim();
+            if t.is_empty() || t.chars().count() > TITLE_MAX || t.chars().any(char::is_control) {
+                return Err(bad(format!(
+                    "--title: one line of 1 to {TITLE_MAX} characters"
+                )));
+            }
+            Ok(Some(t.to_string()))
+        }
+    }
 }
 
 fn page_arg(call: &Call<'_>) -> Result<String, WireError> {
@@ -342,20 +388,23 @@ impl Confluence {
         let Some(p) = api.page(&id, true).await? else {
             return Err(fail(StatusCode::NOT_FOUND, format!("page {id}: not found")));
         };
-        let text = storage::to_text(p.body.as_deref().unwrap_or_default());
+        let raw = p.body.as_deref().unwrap_or_default();
+        let mut data = json!({
+            "id": p.id,
+            "title": p.title,
+            "space": p.space,
+            "parent": p.parent(),
+            "labels": p.labels.clone().unwrap_or_default(),
+            "version": p.version,
+        });
+        // the storage form, for an update; an include in it is a title, not the other page
+        if call.args.get("storage").and_then(Value::as_bool) == Some(true) {
+            data["storage"] = json!(raw);
+        } else {
+            data["text"] = json!(storage::to_text(raw));
+        }
         Ok(Outcome {
-            items: vec![item(
-                &p,
-                json!({
-                    "id": p.id,
-                    "title": p.title,
-                    "space": p.space,
-                    "parent": p.parent(),
-                    "labels": p.labels.clone().unwrap_or_default(),
-                    "version": p.version,
-                    "text": text,
-                }),
-            )],
+            items: vec![item(&p, data)],
             ..Outcome::default()
         })
     }
@@ -368,6 +417,7 @@ impl Confluence {
         api: &Api<'_>,
         id: &str,
         write: &ScopeRule,
+        owner: bool,
     ) -> Result<Page, WireError> {
         let s = Self::settings(call)?;
         let refused = || {
@@ -379,7 +429,12 @@ impl Confluence {
                 ),
             )
         };
-        let p = api.page(id, false).await?.ok_or_else(refused)?;
+        let p = if owner {
+            api.page_with_owner(id).await?
+        } else {
+            api.page(id, false).await?
+        }
+        .ok_or_else(refused)?;
         let scope = p.scope().ok_or_else(refused)?;
         if s.read_rule().admits(&scope).is_err() || write.admits(&scope).is_err() {
             return Err(refused());
@@ -396,11 +451,140 @@ impl Confluence {
         let body = storage::paragraphs(text);
         let api = Api::new(call)?;
         let rule = Self::settings(call)?.write_rule();
-        let p = self.writable(call, &api, &id, &rule).await?;
+        let p = self.writable(call, &api, &id, &rule, false).await?;
         let comment = api.comment(&id, &body).await?;
         Ok(Outcome {
             message: Some(format!("commented on page {id}")),
             items: vec![item(&p, json!({"page": id, "comment": comment}))],
+            data: None,
+        })
+    }
+
+    /// The agent's `--body`, checked against the target's `body` settings, its includes against
+    /// the read rule: what goes to Confluence, or why nothing does.
+    async fn checked_body(
+        &self,
+        call: &Call<'_>,
+        api: &Api<'_>,
+        s: &Settings,
+    ) -> Result<String, WireError> {
+        let src = call.arg_str("body").unwrap_or_default();
+        let checked = body::check(src, &s.body, &s.space)
+            .map_err(|e| bad(format!("the body is refused: {e}; nothing was done")))?;
+        let read = s.read_rule();
+        for inc in &checked.includes {
+            // a page that is not there, or is outside what may be read: the same refusal
+            let id = api.page_by_title(&s.space, &inc.title).await?;
+            let inside = match id {
+                Some(id) => api
+                    .page(&id, false)
+                    .await?
+                    .and_then(|p| p.scope())
+                    .is_some_and(|sc| read.admits(&sc).is_ok()),
+                None => false,
+            };
+            if !inside {
+                return Err(fail(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "the body is refused: it includes {:?}, which is not in the target; nothing was done",
+                        inc.title
+                    ),
+                ));
+            }
+        }
+        Ok(checked.body)
+    }
+
+    async fn create(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let s = Self::settings(call)?;
+        let title = title_arg(call)?.ok_or_else(|| bad("--title is required"))?;
+        let parent = match call.arg_str("parent") {
+            None => None,
+            Some(p) if valid_id(p) => Some(p.to_string()),
+            Some(p) => return Err(bad(format!("--parent {p:?} is not a page id"))),
+        };
+        let api = Api::new(call)?;
+        let rule = s.write_rule();
+        // where the page goes: under its parent, held as the parent is, or the space's top
+        let at = match &parent {
+            Some(p) => self.writable(call, &api, p, &rule, false).await?,
+            None => {
+                let top = Page {
+                    space: Some(s.space.clone()),
+                    ancestors: Some(Vec::new()),
+                    labels: Some(Vec::new()),
+                    ..Page::default()
+                };
+                let scope = ItemScope {
+                    path: vec![s.space.clone()],
+                    ..ItemScope::default()
+                };
+                if s.read_rule().admits(&scope).is_err() || rule.admits(&scope).is_err() {
+                    return Err(fail(
+                        StatusCode::FORBIDDEN,
+                        format!(
+                            "a page at the top of the space is not in the target {}; give --parent; nothing was done",
+                            call.target()?.name
+                        ),
+                    ));
+                }
+                top
+            }
+        };
+        let body = self.checked_body(call, &api, &s).await?;
+        let id = api
+            .create(&s.space, parent.as_deref(), &title, &body)
+            .await?;
+        let mut ancestors = at.ancestors.clone().unwrap_or_default();
+        if parent.is_some() {
+            ancestors.push(at.id.clone());
+        }
+        let made = Page {
+            id: id.clone(),
+            title,
+            space: Some(s.space.clone()),
+            ancestors: Some(ancestors),
+            labels: Some(Vec::new()),
+            ..Page::default()
+        };
+        Ok(Outcome {
+            message: Some(format!("created page {id}")),
+            items: vec![item(&made, json!({"id": id, "parent": parent}))],
+            data: None,
+        })
+    }
+
+    async fn update(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let s = Self::settings(call)?;
+        let id = page_arg(call)?;
+        let title = title_arg(call)?;
+        let api = Api::new(call)?;
+        let p = self
+            .writable(call, &api, &id, &s.update_rule(), s.own_pages_only)
+            .await?;
+        let Some(now) = p.version else {
+            return Err(fail(
+                StatusCode::BAD_GATEWAY,
+                format!("page {id}: Confluence did not say its version"),
+            ));
+        };
+        if let Some(seen) = call.args.get("version").and_then(Value::as_i64) {
+            if u64::try_from(seen).ok() != Some(now) {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    format!(
+                        "page {id} is at version {now}, not {seen}: read it again (page show --storage); nothing was done"
+                    ),
+                ));
+            }
+        }
+        let body = self.checked_body(call, &api, &s).await?;
+        let title = title.unwrap_or_else(|| p.title.clone());
+        api.update(&id, &title, now + 1, &body).await?;
+        Ok(Outcome {
+            message: Some(format!("updated page {id} to version {}", now + 1)),
+            items: vec![item(&p, json!({"id": id, "version": now + 1}))],
             data: None,
         })
     }
@@ -427,8 +611,11 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page show --target <t> --page <id>` shows a page as text (target, read)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [--limit <n>] [--cursor <c>]` searches the target's pages (target, read)\n\
-             - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\n\
-             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page.\n"
+             - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
+             - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
+             - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
+             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page.\n\n\
+             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
 
@@ -468,7 +655,21 @@ impl Builtin for Confluence {
                 locate,
             };
         vec![
-            target("page show", "Show a page as text", READ, vec![page()], true),
+            target(
+                "page show",
+                "Show a page as text",
+                READ,
+                vec![
+                    page(),
+                    arg(
+                        "storage",
+                        "Its storage format instead of text, to edit",
+                        ArgKind::Bool,
+                        false,
+                    ),
+                ],
+                true,
+            ),
             target(
                 "page list",
                 "List the target's pages",
@@ -511,6 +712,44 @@ impl Builtin for Confluence {
                 ],
                 true,
             ),
+            target(
+                "page create",
+                "Create a page",
+                CREATE,
+                vec![
+                    arg("title", "Its title", ArgKind::String, true),
+                    arg("body", "Its body, storage format", ArgKind::String, true),
+                    arg(
+                        "parent",
+                        "The page to put it under; without, the space's top",
+                        ArgKind::String,
+                        false,
+                    ),
+                ],
+                true,
+            ),
+            target(
+                "page update",
+                "Replace a page's body",
+                UPDATE,
+                vec![
+                    page(),
+                    arg(
+                        "body",
+                        "Its new body, storage format",
+                        ArgKind::String,
+                        true,
+                    ),
+                    arg("title", "A new title", ArgKind::String, false),
+                    arg(
+                        "version",
+                        "The version it was read at; refused if it changed",
+                        ArgKind::Int,
+                        false,
+                    ),
+                ],
+                true,
+            ),
         ]
     }
 
@@ -533,22 +772,40 @@ impl Builtin for Confluence {
         let s = Settings::parse(settings)?;
         match permission {
             READ => Ok(s.read_rule()),
-            COMMENT => Ok(s.write_rule()),
+            COMMENT | CREATE => Ok(s.write_rule()),
+            UPDATE => Ok(s.update_rule()),
             other => Err(format!("{other:?} is not a permission of {KIND}")),
         }
     }
 
     async fn locate(&self, call: &Call<'_>) -> Result<Vec<ItemScope>, WireError> {
-        let id = page_arg(call)?;
         let api = Api::new(call)?;
+        // create: the parent, or the space's top
+        let id = if call.command == "page create" {
+            match call.arg_str("parent") {
+                None => {
+                    let s = Self::settings(call)?;
+                    return Ok(vec![ItemScope {
+                        path: vec![s.space],
+                        ..ItemScope::default()
+                    }]);
+                }
+                Some(p) if valid_id(p) => p.to_string(),
+                Some(p) => return Err(bad(format!("--parent {p:?} is not a page id"))),
+            }
+        } else {
+            page_arg(call)?
+        };
+        // whose page it is, only where a rule can ask
+        let owner = call.command == "page update" && Self::settings(call)?.own_pages_only;
+        let found = if owner {
+            api.page_with_owner(&id).await?
+        } else {
+            api.page(&id, false).await?
+        };
         // a page that is not there, or cannot be placed, is placed nowhere: refused as outside
         // the target, the same as an excluded one, so a refusal does not tell the two apart
-        let scope = api
-            .page(&id, false)
-            .await?
-            .and_then(|p| p.scope())
-            .unwrap_or_default();
-        Ok(vec![scope])
+        Ok(vec![found.and_then(|p| p.scope()).unwrap_or_default()])
     }
 
     async fn run(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
@@ -560,6 +817,8 @@ impl Builtin for Confluence {
                 self.find(call, Some(&text)).await
             }
             "page comment" => self.comment(call).await,
+            "page create" => self.create(call).await,
+            "page update" => self.update(call).await,
             other => Err(fail(StatusCode::NOT_FOUND, format!("no command {other}"))),
         }
     }
@@ -632,7 +891,7 @@ mod tests {
             let e = Settings::parse(&settings(bad)).unwrap_err();
             assert!(e.contains(says), "{says}: {e}");
         }
-        assert!(Confluence.scope_rule(&ok, "update").is_err());
+        assert!(Confluence.scope_rule(&ok, "delete").is_err());
         // an id with a leading zero is another spelling of one: refused, not left unmatched
         assert!(!valid_id("0123") && valid_id("123") && !valid_id("") && !valid_id("1a"));
         let e = Settings::parse(&settings(
@@ -702,7 +961,7 @@ mod tests {
         assert!(d.guide.contains("untrusted"));
         assert_eq!(
             super::super::target_permissions(&Confluence),
-            [COMMENT, READ]
+            [COMMENT, CREATE, READ, UPDATE]
         );
     }
 }
