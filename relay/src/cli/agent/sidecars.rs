@@ -12,6 +12,7 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Map, Value};
 
 use super::client::AgentClient;
+use super::print::print_response;
 use crate::api::types::ApiRequest;
 use crate::config::{AGENT_COMMANDS, AGENT_COMMANDS_SINCE_SIDECARS};
 use crate::forge::command::{is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList};
@@ -312,27 +313,28 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     if !resp.ok {
         anyhow::bail!("{}", resp.error.unwrap_or_else(|| "failed".into()));
     }
-    print!("{}", output(&resp));
+    match render_target_reply(&resp) {
+        Some(text) => println!("{text}"),
+        None => print_response(&resp),
+    }
     Ok(0)
 }
 
-/// #673: what a sidecar's answer prints: its data (a target's items) and then its message. Both,
-/// since a page with more behind it has items and `more: …`; printing the message alone dropped
-/// the page.
-fn output(resp: &crate::api::types::ApiResponse) -> String {
-    let mut out = String::new();
-    if let Some(raw) = &resp.raw {
-        out.push_str(&serde_json::to_string_pretty(raw).unwrap_or_default());
-        out.push('\n');
-    }
+/// #671: a reply held to a target carries its items in `raw` and, when there is more, a message
+/// with the cursor. Both are printed: the items first, then the message. `print_response` shows
+/// the message alone, which left a listing with a next page empty. `None`: not such a reply —
+/// the gateway's `{target, items}` shape only, so what a sidecar of one's own returns as `data`
+/// (which may hold an `items` of its own) prints as it did.
+fn render_target_reply(resp: &crate::api::types::ApiResponse) -> Option<String> {
+    let raw = resp.raw.as_ref()?;
+    raw.get("target")?.as_str()?;
+    raw.get("items")?.as_array()?;
+    let mut text = serde_json::to_string_pretty(raw).unwrap_or_default();
     if let Some(m) = &resp.message {
-        out.push_str(m);
-        out.push('\n');
+        text.push('\n');
+        text.push_str(m);
     }
-    if out.is_empty() {
-        out.push_str("ok\n");
-    }
-    out
+    Some(text)
 }
 
 /// The connected command sidecars' guides, for `sgw-agent guide` and the agent's skill file.
@@ -379,34 +381,51 @@ mod tests {
     use super::*;
     use crate::forge::command::{ArgSpec, CommandSpec};
 
-    /// #673: a page with more behind it prints its items and the token; the last page its items;
-    /// an empty one the empty list; a write its message.
+    /// #671: a target's listing with a next page shows its items and then the cursor; one
+    /// without items is left to `print_response`.
     #[test]
-    fn a_page_prints_its_items_and_the_token_to_go_on() {
-        use crate::api::types::ApiResponse;
-        let resp = |items: Value, message: Option<&str>| ApiResponse {
+    fn a_listing_with_more_shows_its_items_and_the_cursor() {
+        let resp = crate::api::types::ApiResponse {
             ok: true,
-            raw: Some(serde_json::json!({"target": "ops", "items": items})),
-            message: message.map(String::from),
-            ..ApiResponse::default()
+            message: Some("more: --next 34".into()),
+            raw: Some(serde_json::json!({"target": "ops", "items": [{"key": "OPS-1"}]})),
+            ..Default::default()
         };
-        let more = output(&resp(
-            serde_json::json!([{"key": "OPS-1"}]),
-            Some("more: --next tok-2"),
-        ));
-        assert!(more.contains("\"key\": \"OPS-1\""), "{more}");
-        assert!(more.ends_with("more: --next tok-2\n"), "{more}");
-        let last = output(&resp(serde_json::json!([{"key": "OPS-1"}]), None));
-        assert!(last.contains("OPS-1") && !last.contains("more:"), "{last}");
-        let none = output(&resp(serde_json::json!([]), None));
-        assert!(none.contains("\"items\": []"), "{none}");
-        let write = output(&ApiResponse {
+        let text = render_target_reply(&resp).unwrap();
+        assert!(text.contains("OPS-1"), "{text}");
+        assert!(text.ends_with("more: --next 34"), "{text}");
+
+        let last = crate::api::types::ApiResponse {
+            message: None,
+            ..resp.clone()
+        };
+        let text = render_target_reply(&last).unwrap();
+        assert!(text.contains("OPS-1") && !text.contains("more"), "{text}");
+
+        let plain = crate::api::types::ApiResponse {
             ok: true,
-            message: Some("OPS-1: comment added".into()),
-            ..ApiResponse::default()
-        });
-        assert_eq!(write, "OPS-1: comment added\n");
-        assert_eq!(output(&ApiResponse::default()), "ok\n");
+            message: Some("noted".into()),
+            ..Default::default()
+        };
+        assert!(render_target_reply(&plain).is_none());
+
+        // every item of the page held back: the cursor still shows, with the empty list
+        let none_kept = crate::api::types::ApiResponse {
+            raw: Some(serde_json::json!({"target": "ops", "items": []})),
+            ..resp.clone()
+        };
+        let text = render_target_reply(&none_kept).unwrap();
+        assert!(
+            text.contains("\"items\": []") && text.ends_with("more: --next 34"),
+            "{text}"
+        );
+
+        // a sidecar of one's own whose data has an `items` of its own prints as before
+        let own = crate::api::types::ApiResponse {
+            raw: Some(serde_json::json!({"items": [1, 2]})),
+            ..resp.clone()
+        };
+        assert!(render_target_reply(&own).is_none());
     }
 
     fn list() -> RelayList {
