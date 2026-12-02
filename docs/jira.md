@@ -141,10 +141,10 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 
 | Option | Meaning | JQL added |
 |---|---|---|
-| `--status open\|closed\|all\|<name>` | `open` / `closed`: Jira's status categories; another value: a status by name | `statusCategory != Done` / `statusCategory = Done` / `status = "…"` |
+| `--status open\|closed\|all\|<name>` | `open` / `closed`: Jira's status categories; another value: a status by name (#694: as a listing shows it, or untranslated) | `statusCategory != Done` / `statusCategory = Done` / `status in (<id>)` |
 | `--type <name>` | An issue type, looked up in the project (name or untranslated name) | `issuetype in (<id>)` |
-| `--priority <name>` | A priority | `priority = "…"` |
-| `--version <name>` | A fix version | `fixVersion = "…"` |
+| `--priority <name>` | A priority, as a listing shows it | `priority in (<id>)` |
+| `--version <name>` | A fix version of the project | `fixVersion in (<id>)` |
 | `--parent <KEY-1>` | Its children (Cloud: also an epic's issues) | `parent = <id>` |
 | `--due overdue\|before:<date>` | Due before today in `--tz` / before that day | `duedate < "<date>"` |
 | `--label <name>` | A label | `labels = "…"` |
@@ -157,8 +157,13 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
   account's own time zone plays no part.
 - `--parent` is read first and held to the target: one outside it, excluded, or missing is refused
   alike, and nothing is searched.
-- `--type` not in the project is refused before the search. A status, priority or version Jira does
-  not know is Jira's 400; the agent is told which options to check.
+- `--status`, `--type`, `--priority` and `--version` are looked up by id before the search (#694):
+  in the project's statuses (`GET …/project/{key}/statuses`), its issue types, the priorities
+  (`GET …/priority`) and the project's versions (`GET …/project/{key}/versions`), by the name Jira
+  shows in the account's language or the untranslated one, without case. So a name printed by a
+  listing can be passed back on an instance in any language. A name Jira does not have is refused
+  with the names it has, never Jira's 400. A label is sent as it is; if Jira refuses the query, the
+  agent is told to check `--label`.
 - Sprints are not filtered (`--version` is the fix version).
 - Each issue prints as one line: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated
   … | [Task] summary`; `unassigned` when no one is. The item also has `key`, `summary`, `type`,
@@ -204,6 +209,8 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   (`/locate`) and refuses one outside the target; the sidecar reads it once more and writes by its
   id. An issue outside the target, one Jira does not show, and a missing one get the same answer;
   what is wrong with the command's own options (`--set`) is said only for an issue in the target.
+- `issue show` refuses an issue outside the target, one Jira does not show, and a missing one with
+  the same answer (`OPS-9 is not in the target ops`, #697); `sgw-agent` exits with an error.
 - `issue show` prints a field the target names by its name or value; an object without one
   (issue links, a parent) is `(not shown)`, since it can name issues outside the target.
 - `sgw check` signs in, then checks each target: its project exists and the sidecar's account sees
@@ -234,7 +241,10 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | | Cloud | Data Center |
 |---|---|---|
 | Sign-in check; `--updated-by me` | `GET /rest/api/3/myself` (`accountId`) | `GET /rest/api/2/myself` (`name`) |
-| A target's project and issue types (`sgw check`; a call whose target names types) | `GET /rest/api/3/project/{key}` (`issueTypes`: `id`, `name`, `untranslatedName`) | `GET /rest/api/2/project/{key}` |
+| A target's project and issue types (`sgw check`; a call whose target names types; `--type`) | `GET /rest/api/3/project/{key}` (`issueTypes`: `id`, `name`, `untranslatedName`) | `GET /rest/api/2/project/{key}` |
+| `--status` | `GET /rest/api/3/project/{key}/statuses` (per issue type: `statuses`: `id`, `name`, `untranslatedName`) | the same on `/2` |
+| `--priority` | `GET /rest/api/3/priority` (`id`, `name`) | the same on `/2` |
+| `--version` | `GET /rest/api/3/project/{key}/versions` (`id`, `name`) | the same on `/2` |
 | Rich-text custom fields (`update` of a `customfield_…`) | `GET /rest/api/3/field` (`schema.custom` `…:textarea`: sent in ADF) | not used |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |

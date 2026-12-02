@@ -582,20 +582,96 @@ impl<'a> Api<'a> {
 
     /// #676: the ids of the issue type `--type` names, looked up in the target's project as the
     /// target's own types are; none: it names no type of the project.
-    async fn type_ids(&self, t: &Target, name: &str) -> Result<Vec<String>, WireError> {
-        let v = self
-            .ok(
-                Method::GET,
-                &format!("/project/{}", t.project),
-                None,
-                "the project",
-            )
-            .await?;
-        let list = v["issueTypes"].as_array().cloned().unwrap_or_default();
-        Ok(Types::resolve(&[fold(name)], &list)
-            .map(|ty| ty.ids(&[name.to_string()]))
-            .unwrap_or_default())
+    /// #676 / #694: `--type`, `--status`, `--priority` or `--version` as the ids Jira has for the name: the
+    /// name as Jira shows it (in the account's language) or the untranslated one, without case.
+    /// A name Jira does not have is refused with those it has, not answered with nothing.
+    async fn named_ids(
+        &self,
+        t: &Target,
+        flag: &str,
+        name: &str,
+    ) -> Result<Vec<String>, WireError> {
+        let (path, what) = match flag {
+            "type" => (
+                format!("/project/{}", t.project),
+                "the project's issue types",
+            ),
+            "status" => (
+                format!("/project/{}/statuses", t.project),
+                "the project's statuses",
+            ),
+            "version" => (
+                format!("/project/{}/versions", t.project),
+                "the project's versions",
+            ),
+            _ => ("/priority".to_string(), "the priorities"),
+        };
+        let v = self.ok(Method::GET, &path, None, what).await?;
+        let list: Vec<Value> = match flag {
+            "type" => v["issueTypes"].as_array().cloned().unwrap_or_default(),
+            // per issue type, each with its statuses
+            "status" => v
+                .as_array()
+                .map(|xs| {
+                    xs.iter()
+                        .flat_map(|x| x["statuses"].as_array().cloned().unwrap_or_default())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => v.as_array().cloned().unwrap_or_default(),
+        };
+        let ids = ids_named(&list, name);
+        if ids.is_empty() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "--{flag} {name:?} is not one Jira has here; it has: {}",
+                    names_of(&list)
+                ),
+            ));
+        }
+        Ok(ids)
     }
+}
+
+/// The ids of the entries (issue types, statuses, priorities) whose name or untranslated name is
+/// `name`, without case.
+fn ids_named(list: &[Value], name: &str) -> Vec<String> {
+    let want = fold(name.trim());
+    let mut ids: Vec<String> = list
+        .iter()
+        .filter(|x| {
+            [s(x, &["name"]), s(x, &["untranslatedName"])]
+                .iter()
+                .any(|n| !n.is_empty() && fold(n) == want)
+        })
+        .map(|x| s(x, &["id"]).to_string())
+        .filter(|id| valid_id(id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// The names of the entries as Jira shows them, once each, for a refusal: at most 50, one line.
+fn names_of(list: &[Value]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for x in list {
+        let n: String = s(x, &["name"])
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if !n.is_empty() && !names.contains(&n) {
+            names.push(n);
+        }
+    }
+    let more = names.len() > 50;
+    names.truncate(50);
+    let mut out = names.join(", ");
+    if more {
+        out.push_str(", …");
+    }
+    out
 }
 
 /// What Jira's refusal means for the agent. Jira's own messages are kept short; they are about the
@@ -1157,14 +1233,14 @@ impl Jira {
             if people.updated_by.is_some() {
                 hint.push_str(" --updated-by uses JQL's updatedBy(), which not every Jira has.");
             }
-            let named: Vec<String> = ["status", "priority", "version", "label"]
+            let named: Vec<String> = ["label"]
                 .iter()
                 .filter(|n| call.arg_str(n).is_some())
                 .map(|n| format!("--{n}"))
                 .collect();
             if !named.is_empty() {
                 hint.push_str(&format!(
-                    " {} must name what Jira has (a status, priority or version Jira does not know is refused).",
+                    " {} must be a value Jira takes.",
                     named.join(", ")
                 ));
             }
@@ -1233,24 +1309,24 @@ impl Jira {
             // Jira's status categories, whatever the workflow calls its statuses
             Some(Status::Open) => out.push("statusCategory != Done".into()),
             Some(Status::Closed) => out.push("statusCategory = Done".into()),
-            Some(Status::Named(n)) => out.push(format!("status = {}", q(n))),
+            // by id: a name in the account's language and the untranslated one are both found
+            Some(Status::Named(n)) => {
+                let ids = api.named_ids(t, "status", n).await?;
+                out.push(format!("status in ({})", ids.join(", ")));
+            }
             Some(Status::All) | None => {}
         }
         if let Some(k) = &f.kind {
-            let ids = api.type_ids(t, k).await?;
-            if ids.is_empty() {
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    format!("--type {k:?} is not an issue type of the target's project"),
-                ));
-            }
+            let ids = api.named_ids(t, "type", k).await?;
             out.push(format!("issuetype in ({})", ids.join(", ")));
         }
         if let Some(p) = &f.priority {
-            out.push(format!("priority = {}", q(p)));
+            let ids = api.named_ids(t, "priority", p).await?;
+            out.push(format!("priority in ({})", ids.join(", ")));
         }
         if let Some(v) = &f.version {
-            out.push(format!("fixVersion = {}", q(v)));
+            let ids = api.named_ids(t, "version", v).await?;
+            out.push(format!("fixVersion in ({})", ids.join(", ")));
         }
         if let Some(key) = &f.parent {
             let outside = || {
@@ -1311,24 +1387,26 @@ impl Jira {
             ));
         }
         let types = api.types(&t, READ).await?;
-        // answered like an issue outside the target: a 404 here would tell the two apart
-        let Some(issue) = api.issue_if_shown(&key, &fields).await? else {
-            return Ok(Outcome::default());
+        // #697: outside the target, not shown to the sidecar's account, or missing: one refusal,
+        // as a write's, so that neither an empty answer nor a 404 tells them apart. No comments
+        // are read
+        let refused = || {
+            err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{key} is not in the target {}",
+                    call.target().map(|t| t.name.as_str()).unwrap_or_default()
+                ),
+            )
         };
-        let scope = scope_of(&issue, types.as_ref());
-        // outside the target: no comments are read, and the gateway leaves the item out
-        if scope
-            .as_ref()
-            .is_none_or(|sc| t.rule(READ).admits(sc).is_err())
-        {
-            return Ok(Outcome {
-                items: vec![ScopedItem {
-                    scope,
-                    data: Value::Null,
-                }],
-                ..Outcome::default()
-            });
-        }
+        let issue = api
+            .issue_if_shown(&key, &fields)
+            .await?
+            .ok_or_else(refused)?;
+        let scope = scope_of(&issue, types.as_ref())
+            .filter(|sc| t.rule(READ).admits(sc).is_ok())
+            .ok_or_else(refused)?;
+        let scope = Some(scope);
         let id = s(&issue, &["id"]).to_string();
         let id = if valid_issue_key(&id) {
             id
@@ -1643,7 +1721,7 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels (target, update)\n\
              - `sgw-agent {name} issue create --target <t> --type <type> --summary <text> [--description <text>] [--label <l>]...` creates an issue of a type the target allows (target, create)\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Jira's listing does not say who made the last change.\n\n\
-             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name), `--type <name>`, `--priority <name>`, `--version <name>` (fix version), `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field.\n\n\
+             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name, as a listing shows it or untranslated), `--type <name>`, `--priority <name>`, `--version <name>` (fix version), `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field.\n\n\
              `--next` takes the token the previous page printed (`more: --next <token>`); give the same options again with it. An issue that is not in the target is refused or left out, wherever it was before: an issue moved to another project follows its new project. Text is plain; Jira Cloud's rich text is shown as plain text.\n"
         )
     }
