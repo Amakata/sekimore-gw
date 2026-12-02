@@ -1425,6 +1425,227 @@ fn a_template_that_changed_only_in_its_pin_leaves_an_edited_file_alone() {
     );
 }
 
+/// #645: every pin of the gateway's image and the base's in the project's files, as `(file, tag)`.
+fn every_pin(dir: &Path) -> Vec<(String, String)> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files);
+    let mut pins = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for image in [
+            "ghcr.io/amakata/sekimore-gw:",
+            "ghcr.io/amakata/sgw-devcontainer-base:",
+        ] {
+            for (i, _) in text.match_indices(image) {
+                let tag: String = text[i + image.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                    .collect();
+                pins.push((file.display().to_string(), tag));
+            }
+        }
+    }
+    pins
+}
+
+/// The sha sgw.toml records for `path`.
+fn recorded(dir: &Path, path: &str) -> String {
+    let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    let line = toml
+        .lines()
+        .find(|l| l.starts_with(&format!("\"{path}\" = ")))
+        .unwrap_or_else(|| panic!("{path} not in {toml}"));
+    line.rsplit('"').nth(1).unwrap().to_string()
+}
+
+/// #645: a project an older sgw wrote, unedited, whose template changed only in its pins: every
+/// file is overwritten — the forge sidecar's docker-compose.relay.yml too — every pin is this
+/// version, and sgw.toml records what is on disk.
+#[test]
+fn an_unedited_project_moves_every_pin_and_records_what_is_on_disk() {
+    let f = fixture();
+    let version = env!("CARGO_PKG_VERSION");
+    let (a, b, _, _) = own_version();
+    let old = format!("{a}.{b}.0-alpha.1");
+    let dir = project_at(&f, "unedited", &old);
+    let files = [
+        ".devcontainer/docker-compose.yml",
+        ".devcontainer/docker-compose.relay.yml",
+        ".devcontainer/Dockerfile",
+    ];
+    let relay = dir.join(".devcontainer/docker-compose.relay.yml");
+    let text = std::fs::read_to_string(&relay).unwrap();
+    assert!(text.contains(&format!("sekimore-gw:{version}")), "{text}");
+    std::fs::write(
+        &relay,
+        text.replace(
+            &format!("sekimore-gw:{version}"),
+            &format!("sekimore-gw:{old}"),
+        ),
+    )
+    .unwrap();
+    // as the older sgw wrote them: recorded == current
+    for file in files {
+        record(
+            &dir,
+            file,
+            &sha(&std::fs::read_to_string(dir.join(file)).unwrap()),
+        );
+    }
+
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for file in files {
+        let line = stdout
+            .lines()
+            .find(|l| l.contains(&format!("{file} ")))
+            .unwrap_or_else(|| panic!("no {file} line in {stdout}"));
+        assert!(line.contains("changes"), "{line}");
+    }
+
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let pins = every_pin(&dir);
+    assert!(pins.len() >= 3, "{pins:?}");
+    for (file, tag) in &pins {
+        assert_eq!(tag, version, "{file}");
+    }
+    for file in files {
+        assert_eq!(
+            recorded(&dir, file),
+            sha(&std::fs::read_to_string(dir.join(file)).unwrap()),
+            "{file}"
+        );
+    }
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+}
+
+/// #645: what an sgw before the fix left: the gateway moved, the sidecar's pin not, and sgw.toml
+/// recording this version's template for it. The next `--apply` moves the sidecar.
+#[test]
+fn a_sidecar_left_behind_is_moved_by_the_next_apply() {
+    let f = fixture();
+    let version = env!("CARGO_PKG_VERSION");
+    let dir = f._tmp.path().join("behind");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let relay = dir.join(".devcontainer/docker-compose.relay.yml");
+    let text = std::fs::read_to_string(&relay).unwrap();
+    std::fs::write(
+        &relay,
+        text.replace(
+            &format!("sekimore-gw:{version}"),
+            "sekimore-gw:0.3.0-alpha.11",
+        ),
+    )
+    .unwrap();
+
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("Everything is up to date."), "{stdout}");
+    let line = stdout
+        .lines()
+        .find(|l| l.contains(".devcontainer/docker-compose.relay.yml"))
+        .unwrap_or_else(|| panic!("no relay line in {stdout}"));
+    assert!(line.contains("only its pins"), "{line}");
+
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(&format!(
+            "sidecars: 0.3.0-alpha.11 → {version} (.devcontainer/docker-compose.relay.yml)"
+        )),
+        "{stdout}"
+    );
+    for (file, tag) in every_pin(&dir) {
+        assert_eq!(tag, version, "{file}");
+    }
+    assert_eq!(
+        recorded(&dir, ".devcontainer/docker-compose.relay.yml"),
+        sha(&std::fs::read_to_string(&relay).unwrap())
+    );
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+}
+
+/// #645: `sgw check` and `sgw verify` say when the sidecars are pinned off the gateway, and that
+/// `sgw update --apply` is what moves them (a recreate starts what the files pin).
+#[test]
+fn a_sidecar_pinned_off_the_gateway_says_so() {
+    let version = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(
+        dc.join("docker-compose.yml"),
+        format!("services:\n  sekimore-gw:\n    image: ghcr.io/amakata/sekimore-gw:{version}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dc.join("docker-compose.relay.yml"),
+        "services:\n  sekimore-github:\n    image: ghcr.io/amakata/sekimore-gw:0.0.1\n",
+    )
+    .unwrap();
+    let said = format!(
+        "docker-compose.relay.yml pins the sidecars at 0.0.1, docker-compose.yml the gateway at {version}: run sgw update --apply"
+    );
+    let out = sgw(&f, &["check"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.lines().any(|l| l == said), "{stderr}");
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    let line = format!("❌ FAIL: {said} on the host");
+    assert!(
+        stdout.lines().any(|l| l == line),
+        "missing {line} in {stdout}"
+    );
+}
+
 /// #507: `init --debian trixie` writes the template with the base on `<version>-trixie` and
 /// nothing else different — the same files, the same sgw.toml — and the project is then current.
 /// Without the option the template is written as it always was; an unknown Debian is refused.
