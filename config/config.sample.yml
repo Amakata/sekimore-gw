@@ -254,7 +254,9 @@ database_path: "/data/security_gateway.db"
 #     #       allow: [pr:create, pr:read]   # the whole set: the project's and the upstream layer's allow are
 #     #       deny: [pr:merge]              # not added. Every deny above still applies
 #     #   redmine:                #   a command sidecar under relay.sidecars: its own keys and permission
-#     #     tracker: { project: ops, allow: [read, comment] }   # names. Not enforced yet: grants nothing
+#     #     tracker: { project: ops, allow: [read, comment] }   # names. 0.3.2+ grants a built-in's commands
+#     #                                                         #   (builtin: redmine, docs/redmine.md); a sidecar
+#     #                                                         #   of your own: grants nothing
 #                             # 0.2.34+ pr:comment_update / pr:comment_delete (and the issue: pair) correct or
 #                             # withdraw a comment the agent posted. Both off by default, and separate from
 #                             # pr:comment: saying something is not the authority to rewrite or erase it.

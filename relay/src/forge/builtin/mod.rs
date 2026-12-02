@@ -22,6 +22,8 @@ pub mod echo;
 
 /// #596: Confluence Cloud and Data Center
 pub mod confluence;
+/// #595: Redmine
+pub mod redmine;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -42,10 +44,10 @@ use super::target::{ItemScope, ScopeRule, ScopedItem, WireTarget, FEATURE};
 
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(any(test, feature = "test-hooks"))]
-pub const KINDS: &[&str] = &[confluence::KIND, EXAMPLE];
+pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND, EXAMPLE];
 /// The kinds this build has. `relay.sidecars.<name>.builtin` names one.
 #[cfg(not(any(test, feature = "test-hooks")))]
-pub const KINDS: &[&str] = &[confluence::KIND];
+pub const KINDS: &[&str] = &[confluence::KIND, redmine::KIND];
 
 /// The example kind, which only a test build has.
 pub const EXAMPLE: &str = "echo";
@@ -118,6 +120,7 @@ pub fn kind(name: &str) -> Option<&'static dyn Builtin> {
     }
     match name {
         confluence::KIND => Some(&confluence::Confluence),
+        redmine::KIND => Some(&redmine::Redmine),
         _ => None,
     }
 }
@@ -237,11 +240,17 @@ impl Upstream {
             let name = host.split(':').next().unwrap_or(host).to_string();
             connect_to.push((name, addr));
         }
-        let client = crate::github::http::build_client(&crate::github::http::HttpOptions {
+        // no redirect is followed, not even on the host: a service may send a renamed or moved
+        // item on to where it is now (a wiki page moved to another project), and the answer
+        // would then come back under the place that was asked for. A 3xx is returned as it is
+        let client = crate::github::http::builder(&crate::github::http::HttpOptions {
             connect_to: &connect_to,
             no_env_proxy: true,
             ..Default::default()
-        })?;
+        })?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("build http client")?;
         Ok(Upstream {
             host: Some(host.to_string()),
             client: Some(client),
