@@ -143,18 +143,27 @@ impl Target {
         }
     }
 
+    /// The rule, its type and label names folded to lower case as an item's scope is
+    /// ([`scope_of`]): a name written in another case than Jira's still excludes.
     fn rule(&self, permission: &str) -> ScopeRule {
         let n = self.narrowing(permission);
+        let folded = |xs: &[String]| xs.iter().map(|x| fold(x)).collect();
         ScopeRule {
             root: self.project.clone(),
             subtree: false,
-            labels_only: n.labels.clone(),
-            labels_exclude: n.exclude_labels.clone(),
-            kinds_only: n.types.clone(),
-            kinds_exclude: n.exclude_types.clone(),
+            labels_only: folded(&n.labels),
+            labels_exclude: folded(&n.exclude_labels),
+            kinds_only: folded(&n.types),
+            kinds_exclude: folded(&n.exclude_types),
             ..ScopeRule::default()
         }
     }
+}
+
+/// A type or label name as it is compared: Jira's case and the configuration's may differ, and a
+/// mismatch must not let an excluded issue through.
+fn fold(s: &str) -> String {
+    s.to_lowercase()
 }
 
 fn valid_project_key(k: &str) -> bool {
@@ -381,7 +390,8 @@ fn s<'v>(v: &'v Value, path: &[&str]) -> &'v str {
     at.as_str().unwrap_or_default()
 }
 
-/// Where an issue is, from what Jira says of it. Without a project it cannot be placed: no scope.
+/// Where an issue is, from what Jira says of it, its labels and type folded ([`fold`]). Without a
+/// project it cannot be placed: no scope.
 fn scope_of(issue: &Value) -> Option<ItemScope> {
     let project = s(issue, &["fields", "project", "key"]);
     if project.is_empty() {
@@ -389,8 +399,8 @@ fn scope_of(issue: &Value) -> Option<ItemScope> {
     }
     Some(ItemScope {
         path: vec![project.to_string()],
-        labels: labels_of(issue),
-        kind: s(issue, &["fields", "issuetype", "name"]).to_string(),
+        labels: labels_of(issue).iter().map(|l| fold(l)).collect(),
+        kind: fold(s(issue, &["fields", "issuetype", "name"])),
     })
 }
 
@@ -509,7 +519,15 @@ impl Jira {
                 .await?;
             let token = v["nextPageToken"].as_str().unwrap_or_default().to_string();
             let last = v["isLast"].as_bool().unwrap_or(token.is_empty());
-            let more = (!last && usable_token(&token)).then_some(token);
+            // a token the agent could not pass back is said, not dropped: a missing page would
+            // read as the end of the results
+            if !last && !usable_token(&token) {
+                return Err(err(
+                    StatusCode::BAD_GATEWAY,
+                    "Jira gave a next-page token the sidecar does not pass on, so the results are not complete; narrow the search, and report it to a human",
+                ));
+            }
+            let more = (!last).then_some(token);
             (v, more)
         } else {
             let start: i64 = if next.is_empty() {
@@ -799,10 +817,7 @@ impl Jira {
     fn after_update(scope: &ItemScope, fields: &Map<String, Value>) -> ItemScope {
         let mut after = scope.clone();
         if let Some(Value::Array(ls)) = fields.get("labels") {
-            after.labels = ls
-                .iter()
-                .filter_map(|l| l.as_str().map(String::from))
-                .collect();
+            after.labels = ls.iter().filter_map(|l| l.as_str().map(fold)).collect();
         }
         after
     }
@@ -822,24 +837,26 @@ impl Jira {
                 "the update would make an issue the target does not let you read readable; nothing was done",
             ));
         }
+        // the scopes are folded; so are the names they are compared with
         for n in [&t.read, &t.write] {
+            let excluded = |xs: &[String], name: &str| xs.iter().any(|x| fold(x) == name);
             if let Some(l) = before
                 .labels
                 .iter()
-                .find(|l| n.exclude_labels.contains(l) && !after.labels.contains(l))
+                .find(|l| excluded(&n.exclude_labels, l) && !after.labels.contains(l))
             {
                 return Err(err(StatusCode::FORBIDDEN, format!("the label {l} is excluded by the target and cannot be removed; nothing was done")));
             }
-            if n.exclude_types.contains(&before.kind) && after.kind != before.kind {
+            if excluded(&n.exclude_types, &before.kind) && after.kind != before.kind {
                 return Err(err(StatusCode::FORBIDDEN, "the issue type is excluded by the target and cannot be changed; nothing was done"));
             }
         }
         Ok(())
     }
 
-    /// What `create` would make, and where: refused before anything when its type is not one the
-    /// target creates.
-    fn to_create(call: &Call<'_>, t: &Target) -> Result<ItemScope, WireError> {
+    /// What `create` would make, and where (folded, as [`scope_of`]), with the type's name as the
+    /// target writes it: refused before anything when its type is not one the target creates.
+    fn to_create(call: &Call<'_>, t: &Target) -> Result<(ItemScope, String), WireError> {
         let kind = call.arg_str("type").unwrap_or_default().to_string();
         if !t.create_types.iter().any(|c| c.eq_ignore_ascii_case(&kind)) {
             return Err(err(
@@ -861,11 +878,14 @@ impl Jira {
             .find(|c| c.eq_ignore_ascii_case(&kind))
             .cloned()
             .unwrap_or(kind);
-        Ok(ItemScope {
-            path: vec![t.project.clone()],
-            labels: call.arg_list("label"),
+        Ok((
+            ItemScope {
+                path: vec![t.project.clone()],
+                labels: call.arg_list("label").iter().map(|l| fold(l)).collect(),
+                kind: fold(&kind),
+            },
             kind,
-        })
+        ))
     }
 
     /// The item a write answers with: the key and what was done, nothing of the issue's text.
@@ -1047,7 +1067,7 @@ impl Builtin for Jira {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
         if call.command == "issue create" {
-            return Ok(vec![Self::to_create(call, &t)?]);
+            return Ok(vec![Self::to_create(call, &t)?.0]);
         }
         let key = Self::key(call)?;
         let issue = match api.issue(&key, &[]).await {
@@ -1092,7 +1112,7 @@ impl Builtin for Jira {
         let t = Self::target(call)?;
         let permission = call.permission;
         if call.command == "issue create" {
-            let scope = Self::to_create(call, &t)?;
+            let (scope, kind) = Self::to_create(call, &t)?;
             if t.rule(CREATE).admits(&scope).is_err() {
                 return Err(err(
                     StatusCode::FORBIDDEN,
@@ -1101,14 +1121,15 @@ impl Builtin for Jira {
             }
             let mut fields = json!({
                 "project": {"key": t.project},
-                "issuetype": {"name": scope.kind},
+                "issuetype": {"name": kind},
                 "summary": call.arg_str("summary").unwrap_or_default(),
             });
             if let Some(d) = call.arg_str("description") {
                 fields["description"] = api.body_text(d);
             }
-            if !scope.labels.is_empty() {
-                fields["labels"] = json!(scope.labels);
+            let labels = call.arg_list("label");
+            if !labels.is_empty() {
+                fields["labels"] = json!(labels);
             }
             let v = api
                 .ok(
@@ -1298,13 +1319,37 @@ mod tests {
         assert_eq!(Jira.credentials(Some("datacenter")), ["token"]);
     }
 
+    /// A name written in another case than Jira's still excludes, and still narrows: a mismatch
+    /// can only refuse more.
+    #[test]
+    fn names_are_compared_without_case() {
+        let t = Target::read(&settings(json!({
+            "project": "OPS",
+            "read_exclude_labels": ["SECRET"],
+            "read_types": ["task"],
+            "write_exclude_types": ["BUG"],
+        })))
+        .unwrap();
+        let issue = |labels: &[&str], kind: &str| {
+            scope_of(&json!({"fields": {"project": {"key": "OPS"}, "labels": labels, "issuetype": {"name": kind}}})).unwrap()
+        };
+        assert!(t.rule(READ).admits(&issue(&["Secret"], "Task")).is_err());
+        assert!(t.rule(READ).admits(&issue(&["secret"], "Task")).is_err());
+        assert!(t.rule(READ).admits(&issue(&["public"], "TASK")).is_ok());
+        assert!(t.rule(READ).admits(&issue(&[], "Story")).is_err());
+        assert!(t.rule(COMMENT).admits(&issue(&[], "Bug")).is_err());
+        assert!(t.rule(COMMENT).admits(&issue(&[], "bug")).is_err());
+        assert!(t.rule(COMMENT).admits(&issue(&[], "Task")).is_ok());
+    }
+
     #[test]
     fn an_update_keeps_the_exclusions() {
-        let t = Target::read(&settings(json!({"project": "OPS", "read_exclude_labels": ["secret"], "write_exclude_types": ["Epic"]}))).unwrap();
+        // scopes are folded, as scope_of makes them; the configuration's case does not matter
+        let t = Target::read(&settings(json!({"project": "OPS", "read_exclude_labels": ["Secret"], "write_exclude_types": ["Epic"]}))).unwrap();
         let before = ItemScope {
             path: vec!["OPS".into()],
             labels: vec!["secret".into(), "a".into()],
-            kind: "Task".into(),
+            kind: "task".into(),
         };
         let strip = ItemScope {
             labels: vec!["a".into()],
@@ -1313,7 +1358,7 @@ mod tests {
         assert!(Jira::keeps_exclusions(&t, &before, &strip).is_err());
         assert!(Jira::keeps_exclusions(&t, &before, &before).is_ok());
         let epic = ItemScope {
-            kind: "Epic".into(),
+            kind: "epic".into(),
             ..before.clone()
         };
         assert!(Jira::keeps_exclusions(&t, &epic, &before).is_err());

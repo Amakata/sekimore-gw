@@ -105,7 +105,7 @@
 | `fields` | `update` が変えてよいフィールド（`summary`、`description`、`labels`、`priority`、`assignee`、`customfield_…`） | `update` は拒否 |
 | `create_types` | `create` が作れる課題の種別 | `create` は拒否 |
 
-除外は許可に勝つ。update で除外されたラベルを外すこと、読めない課題を読めるようにすることはできない。`project`、`status`、`issuetype` は update できない。種別とラベルの名前は書いたとおりに比べるので、Jira と同じ大文字小文字で書く。
+除外は許可に勝つ。update で除外されたラベルを外すこと、読めない課題を読めるようにすることはできない。`project`、`status`、`issuetype` は update できない。種別とラベルの名前は大文字小文字を区別せずに比べる。Jira と違う書き方でも絞り込みと除外は効く。
 
 ## ターゲットに閉じ込めるしくみ
 

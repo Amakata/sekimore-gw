@@ -110,7 +110,7 @@ Each is granted per target, on its own; none implies another.
 
 An exclusion wins over an allow. An update may not remove an excluded label, nor make an issue the
 target does not let the agent read readable. `project`, `status` and `issuetype` are never updatable.
-Type and label names are compared as written: write them in Jira's case.
+Type and label names are compared without case, so a name in another case than Jira's still narrows and excludes.
 
 ## How it is held to the target
 

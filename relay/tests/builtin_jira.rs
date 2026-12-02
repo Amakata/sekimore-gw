@@ -42,6 +42,8 @@ struct Jira {
     seen: Vec<Seen>,
     /// answer every call 401, as Jira does a wrong or expired credential
     refuse_auth: bool,
+    /// Cloud's next-page token, when not the default
+    page_token: Option<String>,
 }
 
 type Mock = Arc<Mutex<Jira>>;
@@ -98,9 +100,10 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
         ("GET", ["myself"]) => (200, json!({"displayName": "Bot", "accountId": "a1"})),
         ("POST", ["search", "jql"]) if cloud => {
             let issues: Vec<Value> = j.issues.values().cloned().collect();
+            let token = j.page_token.clone().unwrap_or_else(|| "tok-2".into());
             (
                 200,
-                json!({"issues": issues, "nextPageToken": "tok-2", "isLast": false}),
+                json!({"issues": issues, "nextPageToken": token, "isLast": false}),
             )
         }
         ("POST", ["search"]) if !cloud => {
@@ -220,6 +223,7 @@ const TARGETS: &str = r#"
         ops-transition: { project: OPS, allow: [transition] }
         ops-update: { project: OPS, fields: [summary], allow: [update] }
         ops-create: { project: OPS, create_types: [Task], allow: [create] }
+        ops-case: { project: OPS, read_exclude_labels: [SECRET], write_exclude_types: [epic], allow: [read, comment] }
 "#;
 
 fn config(sock: &Path, cloud: bool) -> String {
@@ -464,6 +468,64 @@ async fn a_search_is_held_to_the_target_in_the_query_and_in_what_comes_back() {
         })
     })
     .await;
+}
+
+/// A type or label written in another case than Jira's still excludes: a mismatch can only
+/// refuse more, never less.
+#[tokio::test]
+async fn an_exclusion_holds_whatever_the_case() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            // Jira has `secret`; the target excludes `SECRET`
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops-case").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(keys(&resp), ["OPS-1", "OPS-3"]);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-2"}),
+                "ops-case",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(resp.raw.unwrap()["items"], json!([]));
+            // Jira has `Epic`; the target excludes `epic` from writing
+            let (code, _) = call(
+                &r,
+                "/x/jira/issue/comment",
+                json!({"key": "OPS-3", "body": "hi"}),
+                "ops-case",
+            )
+            .await;
+            assert_eq!(code, 403);
+            assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+            // what the agent reads keeps Jira's own case
+            let (_, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-3"}),
+                "ops-case",
+            )
+            .await;
+            assert_eq!(resp.raw.unwrap()["items"][0]["type"], "Epic");
+        })
+    })
+    .await;
+}
+
+/// A Cloud page token the sidecar would not pass back is an error the agent sees, not a search
+/// that looks complete.
+#[tokio::test]
+async fn an_unusable_page_token_is_an_error() {
+    let r = start(true).await;
+    for bad in ["tok 2", "tok\n2", ""] {
+        r.jira.lock().unwrap().page_token = Some(bad.into());
+        let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops").await;
+        assert_eq!(code, 502, "{bad:?}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(e.contains("results are not complete"), "{e}");
+    }
 }
 
 #[tokio::test]
