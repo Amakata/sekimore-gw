@@ -12,6 +12,27 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.3 (2026-12-02)
+
+A prerelease of the 0.3 line: nothing in it asks anything of a project. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.
+
+### Fix
+
+- **Behaviour change** (Confluence): `body.allow: ["*"]` now allows only the known-safe macros; any other must be named. A user mention needs `mention` in `body.allow`. `page create` is refused in a label-narrowed target (#679)
+- Confluence on Data Center: list and search show their items; a result missing its ancestors or labels is read by id where the rule needs them, and left out if still unknown (#674)
+- **Behaviour change** (Redmine): a listing is ordered by id, newest first; `--sort updated` gives the change order. `tracker_id` is refused where the target sets `transitions`. A status an issue already has is not an error (#675)
+- **Behaviour change** (Jira): a write follows the read exclusions as well as the write ones. Issue types are looked up by id, a Cloud page token is sealed with its query, and a search is ordered by `updated`, then key (#688)
+- `sgw-agent` shows a target listing's items together with the next-page message, where it showed the message alone (#672)
+
+### Enhancement
+
+- **Behaviour change**: `sgw-agent` prints an item's `text` as text after the JSON, as `page show` and `issue show` do. `--json` keeps it in the JSON (#688)
+- **Behaviour change**: list and search items of Jira and Redmine are a short fixed shape with a `line`, and `sgw-agent` prints the lines; `show` keeps the whole issue. `--json` gives every field (#689)
+- Confluence `page children` and `page tree` list the pages below one, and `sgw-agent` prints a tree as the indented tree (#686)
+- `--since`, `--sort updated`, `--assignee`, `--author` and `--updated-by` on Jira, Confluence and Redmine lists and searches; Redmine has no `--updated-by` (#683)
+- Jira and Redmine filters `--status`, `--type`, `--priority`, `--version`, `--parent`, `--due`, `--label` and `--created-since` (#689)
+- `--tz` and `relay.sidecars.<name>.timezone` set the time zone a built-in reads dates in; the default is UTC (#687)
+
 ## 0.3.2-beta.2 (2026-12-02)
 
 A prerelease of the 0.3 line: nothing in it asks anything of a project. A project that added `depends_on` to `sekimore-github` in `docker-compose.relay.yml` by hand may get a `.sgw-new` for that file at `sgw update`; take it.
