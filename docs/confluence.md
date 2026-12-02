@@ -144,20 +144,29 @@ exactly what was checked.
 | In `body.allow` | Lets a body hold |
 |---|---|
 | a macro name (`info`, `code`, `expand`, …) | that macro |
-| `*` | every macro, but those below that have to be named |
+| `*` | the instance's own macros that show only what the body holds: `anchor`, `code`, `column`, `details`, `excerpt`, `expand`, `info`, `noformat`, `note`, `panel`, `section`, `status`, `tip`, `toc`, `toc-zone`, `warning`. Any other, an app's included, has to be named |
+| `mention` | `ri:user`, a mention: Confluence mails whoever it names |
 | `mermaid` | a Mermaid diagram: the agent writes `<ac:structured-macro ac:name="mermaid">` with the source in `ac:plain-text-body`; the sidecar writes `body.mermaid.macro` |
 | `include` | `include` / `excerpt-include` of a page in the same space that the target may read. Anything else is refused |
 | `image`, `attachment` | `ac:image`; the page's own attachments (another page's never) |
 | `link-out` | links to other spaces and to URLs (`https://`, `http://`, `mailto:`) |
 
 - Always allowed: plain formatting (paragraphs, headings, lists, tables, emphasis, code), links to
-  pages in the same space, `#anchor` links, mentions, task lists, layouts.
-- Never by `*`: HTML and script macros (`html`, `html-include`, `iframe`, `widget`, …), and macros
-  that show other pages (`children`, `pagetree`, `content-by-label`, `recently-updated`, …) or
-  attachments (`viewfile`, `attachments`, …). Naming one allows it; the target does not follow
-  what it shows.
+  pages in the same space, `#anchor` links, task lists, layouts, and what the editor writes on
+  them: `local-id`, `ac:local-id`, `data-table-width`, `data-layout`, `data-highlight-colour`,
+  and `style` with alignment, size, colour and emphasis properties (no `url()` or other function
+  but `rgb()`), and every HTML 4 named entity (`&eacute;`).
+- Not by `*`, among others: HTML and script macros (`html`, `html-include`, `iframe`, `widget`,
+  …), `unmigrated-wiki-markup` (wiki markup, which can hold any of them), macros that show other
+  pages, their properties, tasks, people or labels (`children`, `pagetree`, `content-by-label`,
+  `detailssummary`, `tasks-report-macro`, `contributors`, `listlabels`, `index`, …) or
+  attachments (`viewfile`, `attachments`, …), and macros the server fetches for (`rss`, `jira`).
+  Naming one allows it; the target does not follow what it shows.
 - Refused whatever the settings: `<script>` and any element not listed, event attributes
-  (`onclick`), `style`, `javascript:` links, comments, unknown entities, unbalanced tags.
+  (`onclick`), an attribute written twice, `javascript:` links, comments, unknown entities,
+  unbalanced tags.
+- A target narrowed by label (`read.labels`, `write.labels`) creates no page: a new page has no
+  labels and would fall outside the target.
 
 ## What it calls
 

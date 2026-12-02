@@ -138,15 +138,17 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `body.allow` に書くもの | 本文に入れてよいもの |
 |---|---|
 | マクロ名（`info`、`code`、`expand` など） | そのマクロ |
-| `*` | すべてのマクロ。ただし下の、名前を書く必要があるものを除く |
+| `*` | インスタンス自身のマクロのうち、本文にあるものだけを表示するもの: `anchor`、`code`、`column`、`details`、`excerpt`、`expand`、`info`、`noformat`、`note`、`panel`、`section`、`status`、`tip`、`toc`、`toc-zone`、`warning`。それ以外（アプリのマクロも）は名前を書く |
+| `mention` | `ri:user`（メンション）。Confluence が名指しした人にメールを送る |
 | `mermaid` | Mermaid の図。AI は `<ac:structured-macro ac:name="mermaid">` の `ac:plain-text-body` に図のソースを書き、サイドカーが `body.mermaid.macro` のマクロにして送る |
 | `include` | 同じスペースで、この対象が読めるページの `include` / `excerpt-include`。それ以外は拒否 |
 | `image`, `attachment` | `ac:image`。添付はそのページ自身のものだけ（ほかのページのものは常に拒否） |
 | `link-out` | ほかのスペースへのリンクと URL（`https://`、`http://`、`mailto:`） |
 
-- いつでもよいもの: 段落、見出し、リスト、表、強調、コードなどの書式、同じスペースのページへのリンク、`#anchor` へのリンク、メンション、タスクリスト、レイアウト
-- `*` では許さないもの: HTML やスクリプトのマクロ（`html`、`html-include`、`iframe`、`widget` など）、ほかのページを表示するマクロ（`children`、`pagetree`、`content-by-label`、`recently-updated` など）、添付を表示するマクロ（`viewfile`、`attachments` など）。名前を書けば許す。そのマクロが表示するものは対象で絞れない
-- 設定に関係なく拒否するもの: `<script>` などの一覧に無い要素、イベント属性（`onclick`）、`style`、`javascript:` のリンク、コメント、知らない実体参照、閉じていないタグ
+- いつでもよいもの: 段落、見出し、リスト、表、強調、コードなどの書式、同じスペースのページへのリンク、`#anchor` へのリンク、タスクリスト、レイアウト。エディタが付ける `local-id`、`ac:local-id`、`data-table-width`、`data-layout`、`data-highlight-colour`、配置・大きさ・色・強調の `style`（`rgb()` 以外の関数や `url()` は不可）、HTML 4 のすべての名前付き実体参照（`&eacute;` など）
+- `*` では許さないもの（一部）: HTML やスクリプトのマクロ（`html`、`html-include`、`iframe`、`widget` など）、それらを含みうる `unmigrated-wiki-markup`、ほかのページやそのプロパティ・タスク・人・ラベルを表示するマクロ（`children`、`pagetree`、`content-by-label`、`detailssummary`、`tasks-report-macro`、`contributors`、`listlabels`、`index` など）、添付を表示するマクロ（`viewfile`、`attachments` など）、サーバーが取りに行くマクロ（`rss`、`jira`）。名前を書けば許す。そのマクロが表示するものは対象で絞れない
+- 設定に関係なく拒否するもの: `<script>` などの一覧に無い要素、イベント属性（`onclick`）、二度書いた属性、`javascript:` のリンク、コメント、知らない実体参照、閉じていないタグ
+- ラベルで絞った対象（`read.labels`、`write.labels`）ではページを作らない。新しいページにはラベルが無く、対象の外になるため
 
 ## 呼び出す API
 
