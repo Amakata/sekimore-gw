@@ -4,6 +4,29 @@
 //!
 //! Runs over both transports (`SEKIMORE_TEST_FORGE=socket` for the sidecar).
 
+/// #652 took `milestone` as a first word of the CLI. A 0.3.1 configuration with a command
+/// sidecar of that name loads as it did, and the sidecar keeps the name and its permissions.
+#[test]
+fn a_031_config_with_a_sidecar_named_milestone_still_loads() {
+    let text = r#"
+domain_handlers:
+  github.com: { handler: github }
+relay:
+  project:
+    name: case-cmd
+    permissions: [pr:read, milestone:read]
+    repos:
+      - { name: Org/App, mode: read-write }
+  sidecars:
+    milestone: { socket: /run/sekimore/milestone.sock, resources: [milestone] }
+"#;
+    let r = sekimore_relay::config::parse(Path::new("test.yml"), text)
+        .expect("a 0.3.1 configuration loads")
+        .resolve()
+        .expect("and resolves");
+    assert_eq!(r.project.granted_commands(), ["milestone:read"]);
+}
+
 mod common;
 
 use std::collections::BTreeSet;

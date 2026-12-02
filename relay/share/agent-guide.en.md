@@ -108,6 +108,7 @@ sekimore issue unlabel --number N --labels bug                [issue:label]  the
 sekimore issue assign --number N --assignees alice            [issue:assign]
 sekimore issue unassign --number N --assignees alice          [issue:assign]  the inverse of assign
 sekimore milestone list [--state open|closed|all]             [issue:read]  title, state, due date, open / closed counts
+                                                              #   a project with a sidecar named milestone: sekimore github milestone …
 sekimore issue milestone --number N --milestone "0.3.2"       [issue:milestone]  --clear takes it out; an unknown title is refused
 sekimore pr milestone --number N --milestone "0.3.2"          [pr:milestone]  the same for a pull request
 sekimore search "is:open label:bug"                           [search:read]  across every repository in the project; assignees and milestone when set
