@@ -11,6 +11,12 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.1（2026-12-02）
+
+### Enhancement
+
+- `issue list` と `pr list` が担当者を示す（テキストの行に `assignees: a, b`、担当者のいない項目には何も足さない。`--json` では `assignees`）。gateway より古いサイドカーでは、一覧は動き、担当者が出ないだけ (#647)
+
 ## 0.3.0（2026-12-01）
 
 0.3 系列の最初のリリース。0.2 と互換の版で、gateway を Rust で書き直し、イメージから Python をなくした。0.2 のプロジェクトの `config.yml` と `sgw` / `sgw-agent` のコマンドは、UPGRADING に挙げた例外を除きそのまま動く。gateway の後ろに新しく入ったもの（0.3.0 では試験的）: forge リレー（GitHub API をサイドカー経由で）とコマンドサイドカー。dev の base は Debian 12（0.2 と同じ素のタグ）か Debian 13（`-trixie`）。移る前に UPGRADING の「0.2 から 0.3 へ」を読むこと。0.2.88 からは `sgw update --apply --to 0.3` で移る。以下は 0.2 からの変更のうち運用者が知っておくべきもの。残りは下のプレリリースの節にある。0.3.0-beta.2 からは、版番号とドキュメントのほかは何も変わっていない。

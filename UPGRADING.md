@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0 -->
+<!-- reviewed-up-to: 0.3.1 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -91,7 +91,7 @@ the permission shape (Issue #412) come first. See
 
 - Bring the project to the newest 0.2 first (`sgw update --apply` on the 0.2 `sgw`), and do what
   the 0.2 sections above ask. From 0.2.87, `sgw update` stays on 0.2 and only offers 0.3
-  (`A newer line is out: 0.3 (newest 0.3.0) …`). An `sgw` older than 0.2.87 would replace itself
+  (`A newer line is out: 0.3 (newest 0.3.1) …`). An `sgw` older than 0.2.87 would replace itself
   with the 0.3.0 `sgw` instead: take 0.2.88 by name first, `sgw self-update --version 0.2.88`
   (an `sgw` older than 0.2.56 has no `self-update`: run install.sh with `--version 0.2.88`).
 - Commit, and work on a branch: going back is then `git switch` (below).
@@ -111,11 +111,11 @@ the permission shape (Issue #412) come first. See
    - **An older 0.2 `sgw`** does not know `--to`: install the 0.3 `sgw` by name first, then go on
      with step 2.
      ```sh
-     sgw self-update --version 0.3.0
+     sgw self-update --version 0.3.1
      sgw --version
      ```
      `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` does the same
-     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0`.
+     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.1`.
 2. **`sgw update --to 0.3`**: the preview. Nothing is written. A 0.3 `sgw` shows what moves:
    the gateway and base pins, the template's files, and the UPGRADING sections crossed, this one
    first. A 0.2 `sgw` shows the pins only, since the 0.3 template comes with the 0.3 `sgw` (from
