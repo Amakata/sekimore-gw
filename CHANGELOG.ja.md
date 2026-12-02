@@ -11,6 +11,24 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.1（2026-12-02）
+
+0.3 系列のプレリリース。プロジェクトに求めることはない。新しい権限は既定で無効で、組み込みサイドカー（Jira、Confluence、Redmine）は試験的で、`config.yml` に書かなければ何もしない。
+
+### Enhancement
+
+- サイドカーのプロトコルに版がつく。gateway が話せる版を送り、サイドカーが `protocol` で答え、合わなければ両方の版を示して断る。`protocol` のないサイドカーはこれまでどおり受け付ける。サイドカーは `unsupported` と答えられる (#623)
+- 権限の書き方がサービスに依らない形になる。`relay.project.permissions` はサービス、論理名、`allow` / `deny` の順の map を取る。サービスでないキーは 0.3.1 と同じく警告して無視する (#625)
+- `sgw update --apply` が forge サイドカーも含め、すべての pin を動かす。`sgw check` と `sgw verify` は、サイドカーの pin が gateway と違うと警告する (#653)
+- `issue list` と `pr list` がマイルストーン、担当者、作成者、日付、並び順で絞れ、`pr list` はラベル、レビュー依頼先、draft でも絞れる。マイルストーンを示し、PR にはレビュー依頼先とレビューの状態も示す。0.3.1 の行は変わらない (#654)
+- `issue milestone` と `pr milestone` がマイルストーンを設定・解除し、`milestone list` が読む。新しい権限 `issue:milestone` と `pr:milestone` は既定で無効。権限は 38 個になる (#654)
+- `project list` が絞り込み（`--status`、`--field`、`--iteration`、`--assignee`、`--milestone`、`--labels` など）と `--json` に対応し、`project summary` が項目を Status または担当者ごとに数える (#655)
+- コマンドサイドカーにターゲットが入り、gateway の中で動く組み込みコマンドサイドカーの枠組みができる。`sgw check` と `sgw verify` は組み込みごとの `/verify` を呼ぶ (#656)
+- 組み込みの Jira サイドカー（試験的）。Cloud と Data Center。`config.yml` に書いた Jira プロジェクトの issue だけを読み書きする。設定しなければ無効 (#657)
+- 組み込みの Confluence サイドカー（試験的）。`config.yml` に書いたスペースのページを読み、コメントを付ける。Cloud と Data Center。設定しなければ無効 (#658)
+- Confluence サイドカー（試験的）。ページの作成と更新を、それぞれ別の権限で。本文はターゲットが許すものだけを検査して通す (#660)
+- 組み込みの Redmine サイドカー（試験的）。`config.yml` に書いた Redmine プロジェクトの issue と wiki ページだけを扱う。設定しなければ無効 (#659)
+
 ## 0.3.1（2026-12-02）
 
 ### Enhancement

@@ -12,6 +12,24 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.1 (2026-12-02)
+
+A prerelease of the 0.3 line: nothing in it asks anything of a project. The new permissions are off by default, and the built-in sidecars (Jira, Confluence, Redmine) are experimental and do nothing unless `config.yml` configures them.
+
+### Enhancement
+
+- Sidecar protocol versions: the gateway sends the versions it speaks, a sidecar answers `protocol`, and a mismatch is refused with both versions. A sidecar without `protocol` is still accepted. A sidecar can answer `unsupported` (#623)
+- Permissions have a service-neutral shape: `relay.project.permissions` takes a map per service, then per logical name, then `allow` / `deny`. A key that is not a service is ignored with a warning, as in 0.3.1 (#625)
+- `sgw update --apply` moves every pin, the forge sidecar's included; `sgw check` and `sgw verify` warn when a sidecar's pin is not the gateway's (#653)
+- `issue list` and `pr list` filter by milestone, assignee, author, date and sort, and `pr list` by label, requested reviewer and draft; lines show the milestone, and on pull requests the requested reviewers and review state (#654)
+- `issue milestone` and `pr milestone` set or clear a milestone, and `milestone list` reads them. New permissions `issue:milestone` and `pr:milestone`, off by default: 38 permissions (#654)
+- `project list` filters (`--status`, `--field`, `--iteration`, `--assignee`, `--milestone`, `--labels` and more) and prints `--json`; `project summary` counts items by Status or assignee (#655)
+- Command sidecars have targets, and the gateway has a framework for built-in command sidecars that run inside it; `sgw check` and `sgw verify` call each built-in's `/verify` (#656)
+- Built-in Jira sidecar, experimental: Cloud and Data Center, issues read and written only in the Jira projects `config.yml` names. Off unless configured (#657)
+- Built-in Confluence sidecar, experimental: read and comment on pages in the spaces `config.yml` names, Cloud and Data Center. Off unless configured (#658)
+- Confluence sidecar, experimental: create and update pages, each its own permission, with the body checked against what the target allows (#660)
+- Built-in Redmine sidecar, experimental: issues and wiki pages held to the Redmine projects `config.yml` names. Off unless configured (#659)
+
 ## 0.3.1 (2026-12-02)
 
 ### Enhancement
