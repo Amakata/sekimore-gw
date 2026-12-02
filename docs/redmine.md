@@ -119,6 +119,8 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 
 `--project` names a project inside the target; without it, the target's own.
 
+With `--json` a reply is one JSON document; the next-page cursor and any note are in its `message` field.
+
 ### Recent change and people
 
 `issue list` and `issue search` also take these, in any combination (#673):

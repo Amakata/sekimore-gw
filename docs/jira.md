@@ -163,7 +163,7 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 - Each issue prints as one line: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated
   … | [Task] summary`; `unassigned` when no one is. The item also has `key`, `summary`, `type`,
   `labels`, `status`, `priority`, `assignee`, `assignee_id`, `reporter`, `reporter_id`, `due`,
-  `updated` (`--json`). `issue show` gives the whole issue.
+  `updated` (`--json`; with it the next-page cursor and the zone note are in the `message` field). `issue show` gives the whole issue.
 
 ## Target settings
 
