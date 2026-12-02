@@ -325,6 +325,15 @@ async fn start_mock() -> (Shared, String) {
                             m.seen.push((method.to_string(), full, key.clone()));
                             if key != SECRET {
                                 (401, Value::Null)
+                            } else if path == "/projects/5/wiki/Moved.json" {
+                                // a page moved to another project's wiki, sent on there
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(302)
+                                        .header("location", "/projects/6/wiki/Moved.json")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
                             } else {
                                 m.answer(&method, &path, &query, &body)
                             }
@@ -825,6 +834,22 @@ async fn a_redmine_target_is_checked_when_loaded() {
             .to_string();
         assert!(e.contains(says), "{says}: {e}");
     }
+}
+
+/// A redirect is not followed, even on the host: a page sent on to another project's wiki would
+/// come back under the project that was asked for.
+#[tokio::test]
+async fn a_redirect_to_another_project_is_not_followed() {
+    let r = start().await;
+    let (code, resp) = call(&r, "/x/redmine/wiki/show", json!({"page": "Moved"}), "ops").await;
+    assert_eq!(code, 502, "{:?}", resp.raw);
+    assert!(resp.error.unwrap().contains("answered 302"));
+    let seen = r.mock.lock().unwrap().seen.clone();
+    assert!(
+        seen.iter()
+            .all(|(_, p, _)| !p.starts_with("/projects/6/wiki")),
+        "{seen:?}"
+    );
 }
 
 /// The built-in holds a write to the target itself, just before it writes: an issue that moved

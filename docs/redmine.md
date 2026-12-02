@@ -133,16 +133,18 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 
 ## Redmine API it relies on
 
-Redmine 5.0 or later. To be confirmed on a real instance:
+Written for Redmine 5.x and later; the versions are not confirmed. To be confirmed on a real
+instance. A Redmine without `any_searchable` ignores it, and `issue search` then answers the plain
+listing (still within the target). No redirect is followed: a 3xx is an error.
 
 | Call | For |
 |---|---|
 | `GET /users/current.json` | `sgw check` (401 without a valid key) |
 | `GET /projects/<id or identifier>.json` → `project.id`, `identifier`, `parent.id` | where a project is |
 | `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=me&sort=&limit=&offset=` | `issue list` |
-| the same with `any_searchable=~<text>` (5.0+) | `issue search` |
+| the same with `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`, locate |
-| `GET /issues/<id>.json?include=allowed_statuses` (5.0+), else `GET /issue_statuses.json` | `issue status` |
+| `GET /issues/<id>.json?include=allowed_statuses`, else `GET /issue_statuses.json` | `issue status` |
 | `PUT /issues/<id>.json` `{"issue": {"notes", "private_notes"}}` | `issue comment` |
 | `PUT /issues/<id>.json` `{"issue": {"status_id"}}`, read back | `issue status` |
 | `PUT /issues/<id>.json` `{"issue": {<fields>, "custom_fields": [{"id", "value"}]}}`, read back | `issue update` |

@@ -511,7 +511,8 @@ The framework (`relay/src/forge/builtin`) gives each kind:
   local mock of its service;
 - the credentials of each call, dropped with it;
 - an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
-  reported for the audit with its path (no query string).
+  reported for the audit with its path (no query string). It follows no redirect, not even on the
+  host: an item moved elsewhere would come back under the place asked for. A 3xx is returned.
 
 A kind writes its commands, how a target's settings become a rule, and the calls.
 

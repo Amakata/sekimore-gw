@@ -499,7 +499,9 @@ fn current(issue: &Value, field: &str) -> String {
 
 /// Whether what was set is what Redmine now has. Numbers compare as numbers (`2` and `2.0`).
 fn same(set: &str, now: &str) -> bool {
-    let (a, b) = (set.trim(), now.trim());
+    // Redmine may keep a text field's line ends as \r\n
+    let (a, b) = (set.replace("\r\n", "\n"), now.replace("\r\n", "\n"));
+    let (a, b) = (a.trim(), b.trim());
     if a == b {
         return true;
     }
@@ -543,7 +545,8 @@ impl Redmine {
                 q.append_pair("assigned_to_id", "me");
             }
             if let Some(text) = &text {
-                // subject, description and notes (Redmine 5.0 and later)
+                // subject, description and notes; a Redmine without this filter ignores it and
+                // answers the plain listing, still within the project
                 q.append_pair("any_searchable", &format!("~{text}"));
             }
             q.append_pair("sort", "updated_on:desc");
@@ -669,7 +672,7 @@ impl Redmine {
         }
         let allowed_by_target = transitions(&r.call.target()?.settings)
             .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        // allowed_statuses: what Redmine's workflow lets this account set now (Redmine 5.0+)
+        // allowed_statuses: what Redmine's workflow lets this account set now (a newer Redmine; else the status list)
         let (issue, scope) = r.admitted_issue(id, "allowed_statuses").await?;
         let from = issue["status"]["name"]
             .as_str()

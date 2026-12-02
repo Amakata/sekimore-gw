@@ -133,16 +133,18 @@
 
 ## 頼っている Redmine API
 
-Redmine 5.0 以降。実機で確かめること:
+Redmine 5.x 以降を想定（版は未確認）。実機で確かめること。`any_searchable` の無い Redmine は
+これを無視し、`issue search` は普通の一覧を返す（ターゲットの中のまま）。リダイレクトは追わない
+（3xx はエラー）。
 
 | 呼び出し | 用途 |
 |---|---|
 | `GET /users/current.json` | `sgw check`（正しいキーが無ければ 401） |
 | `GET /projects/<id または識別子>.json` → `project.id`、`identifier`、`parent.id` | プロジェクトの位置 |
 | `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=me&sort=&limit=&offset=` | `issue list` |
-| 同じく `any_searchable=~<text>`（5.0+） | `issue search` |
+| 同じく `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`、場所の確認 |
-| `GET /issues/<id>.json?include=allowed_statuses`（5.0+）、無ければ `GET /issue_statuses.json` | `issue status` |
+| `GET /issues/<id>.json?include=allowed_statuses`、無ければ `GET /issue_statuses.json` | `issue status` |
 | `PUT /issues/<id>.json` `{"issue": {"notes", "private_notes"}}` | `issue comment` |
 | `PUT /issues/<id>.json` `{"issue": {"status_id"}}`、読み直し | `issue status` |
 | `PUT /issues/<id>.json` `{"issue": {<項目>, "custom_fields": [{"id", "value"}]}}`、読み直し | `issue update` |
