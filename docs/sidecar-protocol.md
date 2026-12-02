@@ -280,7 +280,7 @@ The reply. Every field is optional; `calls` defaults to `[]`.
 | `error.message` | What went wrong and what to do; the agent reads it |
 | `unsupported` | What this sidecar does not have for the call ([Unsupported](#unsupported)). The command is refused |
 | `items` | For a command with `target`: everything it returns, `[{"scope": {…}, "data": …}]` ([Targets](#targets)) |
-| `calls` | Every upstream call made for this command. The gateway writes each to its audit as `api_call` |
+| `calls` | Every upstream call made for this command. The gateway writes each to its audit as `api_call`. A call may carry `detail`, what the service said where the agent got a fixed text (#678): it goes to the audit only |
 
 Report calls even when the command failed. Leaving one out hides nothing: the connection still
 crossed the gateway's 443 passthrough, which logs it.
@@ -518,7 +518,7 @@ The framework (`relay/src/forge/builtin`) gives each kind:
   cheap authenticated call that shows the host and the credential work. It names no command and
   no target; it carries the project's targets of that sidecar as `targets: [{name, settings}]`
   (#675), and a kind may check what they name against the service (`Builtin::check_targets`;
-  Redmine: each `project` and `exclude`). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
+  Redmine: each `project` and `exclude`; Jira: each `project` and the issue types it names). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
   each built-in and prints a line per sidecar; a failure makes it exit 1. `sgw verify`'s item
   `builtin_sidecars` reads those lines and fails on one that is not `ok`;
 - `Upstream::plain_http` and `Server::plain_http` (test builds only), for a kind's tests against a

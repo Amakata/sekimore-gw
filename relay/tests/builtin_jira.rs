@@ -16,6 +16,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use sekimore_relay::api::types::{ApiRequest, ApiResponse};
+use sekimore_relay::cli::agent::sidecars::render_target_reply;
 use sekimore_relay::config::BootstrapMode;
 use sekimore_relay::forge::builtin::{self, Server};
 use sekimore_relay::forge::command::CommandSidecar;
@@ -51,6 +52,30 @@ struct Jira {
     paged: Option<Vec<Value>>,
     /// #673: a Jira without `updatedBy()`: a query that uses it is a 400
     no_updated_by: bool,
+    /// #678: the project's issue types as `/project/{key}` lists them (id, name, untranslated
+    /// name); the default is Task 10001, Bug 10002, Epic 10003
+    types: Option<Vec<(String, String, Option<String>)>>,
+    /// #678: comments per issue key (1 when not named), oldest first
+    comments: HashMap<String, usize>,
+    /// #678: (key, n, new key): the n-th GET of the issue finds it moved to `new key`
+    move_on_read: Option<(String, usize, String)>,
+    reads: HashMap<String, usize>,
+    /// #678: Cloud's next-page token carries the query, in base64, longer than 1024 characters
+    long_token: bool,
+    /// #678: answer 401 with an HTML page, as Data Center's XSRF check or a proxy does
+    html_401: bool,
+    /// #678: the custom fields `/field` lists: (id, schema.custom)
+    fields: Vec<(String, String)>,
+}
+
+/// #678: Jira's ids for the issue types the mock knows
+fn type_id(kind: &str) -> &'static str {
+    match kind {
+        "Task" => "10001",
+        "Bug" => "10002",
+        "Epic" => "10003",
+        _ => "10099",
+    }
 }
 
 /// #673: issue `n` of a paged search, OPS-`n`, with an assignee and a reporter as the deployment
@@ -79,7 +104,7 @@ fn issue(id: u32, key: &str, kind: &str, labels: &[&str]) -> Value {
         "key": key,
         "fields": {
             "project": {"key": project},
-            "issuetype": {"name": kind},
+            "issuetype": {"id": type_id(kind), "name": kind},
             "labels": labels,
             "summary": format!("summary of {key}"),
             "status": {"name": "Open"},
@@ -106,6 +131,18 @@ fn mock_jira() -> Mock {
     Arc::new(Mutex::new(j))
 }
 
+/// A request's query string, as plain `k=v` pairs.
+fn query(path: &str) -> HashMap<String, String> {
+    path.split_once('?')
+        .map(|(_, q)| {
+            q.split('&')
+                .filter_map(|kv| kv.split_once('='))
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn find<'a>(j: &'a Jira, k: &str) -> Option<&'a Value> {
     let k = j.moved.get(k).map(String::as_str).unwrap_or(k);
     j.issues
@@ -118,6 +155,7 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
     let Some(rest) = path.strip_prefix(base) else {
         return (404, json!({"errorMessages": ["wrong API version"]}));
     };
+    let full = rest;
     let rest = rest.split('?').next().unwrap();
     let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
     let jql = body["jql"].as_str().unwrap_or_default();
@@ -128,7 +166,45 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             json!({"errorMessages": ["Unable to find JQL function 'updatedBy()'."], "errors": {}}),
         );
     }
+    if jql.contains("bogus") {
+        // what Jira says of a field it does not know, as remembered: it can name other projects'
+        // issues and the query's own text
+        return (
+            400,
+            json!({"errorMessages": ["Field 'bogus' does not exist or you do not have permission to view it.", "An issue with key 'OTHER-5' exists"], "errors": {}}),
+        );
+    }
     match (method.as_str(), parts.as_slice()) {
+        ("GET", ["project", k]) => {
+            if !j.issues.keys().any(|i| i.starts_with(&format!("{k}-"))) {
+                return (404, json!({"errorMessages": ["No project could be found"]}));
+            }
+            let types = j.types.clone().unwrap_or_else(|| {
+                ["Task", "Bug", "Epic"]
+                    .iter()
+                    .map(|n| (type_id(n).to_string(), n.to_string(), None))
+                    .collect()
+            });
+            let list: Vec<Value> = types
+                .iter()
+                .map(|(id, name, un)| {
+                    let mut t = json!({"id": id, "name": name, "subtask": false});
+                    if let Some(u) = un {
+                        t["untranslatedName"] = json!(u);
+                    }
+                    t
+                })
+                .collect();
+            (200, json!({"key": k, "issueTypes": list}))
+        }
+        ("GET", ["field"]) => {
+            let mut list =
+                vec![json!({"id": "summary", "schema": {"type": "string", "system": "summary"}})];
+            for (id, custom) in &j.fields {
+                list.push(json!({"id": id, "custom": true, "schema": {"type": "string", "custom": custom}}));
+            }
+            (200, Value::Array(list))
+        }
         ("GET", ["myself"]) if cloud => (200, json!({"displayName": "Bot", "accountId": "a1"})),
         ("GET", ["myself"]) => (
             200,
@@ -138,9 +214,10 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             let all = j.paged.clone().unwrap();
             let max = body["maxResults"].as_u64().unwrap() as usize;
             let start = if cloud {
-                body["nextPageToken"]
-                    .as_str()
-                    .map_or(0, |t| t.strip_prefix("p").unwrap().parse().unwrap())
+                body["nextPageToken"].as_str().map_or(0, |t| {
+                    // a long token ends with the page's start, after the query it carries
+                    t.rsplit('p').next().unwrap().parse().unwrap()
+                })
             } else {
                 body["startAt"].as_u64().unwrap() as usize
             };
@@ -150,7 +227,13 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 // the last page has no token
                 let mut v = json!({"issues": page, "isLast": end >= all.len()});
                 if end < all.len() {
-                    v["nextPageToken"] = json!(format!("p{end}"));
+                    v["nextPageToken"] = json!(if j.long_token {
+                        use base64::Engine;
+                        let q = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(jql);
+                        format!("{}p{end}", q.repeat(1 + 1100 / q.len().max(1)))
+                    } else {
+                        format!("p{end}")
+                    });
                 }
                 (200, v)
             } else {
@@ -180,6 +263,22 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             (201, json!({"id": "100", "key": key}))
         }
         (m, ["issue", k, more @ ..]) => {
+            if m == "GET" && more.is_empty() {
+                let n = {
+                    let c = j.reads.entry(k.to_string()).or_default();
+                    *c += 1;
+                    *c
+                };
+                if let Some((key, at, to)) = j.move_on_read.clone() {
+                    if key == *k && n == at {
+                        let mut i = j.issues.remove(&key).unwrap();
+                        i["key"] = json!(to);
+                        i["fields"]["project"]["key"] = json!(to.split('-').next().unwrap());
+                        j.issues.insert(to.clone(), i);
+                        j.moved.insert(key, to);
+                    }
+                }
+            }
             let Some(i) = find(j, k).cloned() else {
                 return (404, json!({"errorMessages": ["Issue does not exist"]}));
             };
@@ -187,14 +286,30 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 ("GET", []) => (200, i),
                 ("PUT", []) => (204, Value::Null),
                 ("GET", ["comment"]) => {
-                    let body = if cloud {
-                        json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": "a comment"}]}]})
-                    } else {
-                        json!("a comment")
-                    };
+                    let key = i["key"].as_str().unwrap().to_string();
+                    let total = j.comments.get(&key).copied().unwrap_or(1);
+                    let q = query(full);
+                    let start: usize = q.get("startAt").map_or(0, |v| v.parse().unwrap());
+                    let max: usize = q.get("maxResults").map_or(50, |v| v.parse().unwrap());
+                    let page: Vec<Value> = (start..total.min(start + max))
+                        .map(|n| {
+                            // the first is "a comment", as before; the others are numbered
+                            let text = if n == 0 {
+                                "a comment".to_string()
+                            } else {
+                                format!("comment {n}")
+                            };
+                            let body = if cloud {
+                                json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]})
+                            } else {
+                                json!(text)
+                            };
+                            json!({"author": {"displayName": "Ann"}, "created": "c", "body": body})
+                        })
+                        .collect();
                     (
                         200,
-                        json!({"total": 1, "startAt": 0, "comments": [{"author": {"displayName": "Ann"}, "created": "c", "body": body}]}),
+                        json!({"total": total, "startAt": start, "maxResults": max, "comments": page}),
                     )
                 }
                 ("POST", ["comment"]) => (201, json!({"id": "7"})),
@@ -249,6 +364,17 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             .map(String::from);
                         let (status, out) = match under {
                             None => (404, Value::Null),
+                            Some(_) if j.refuse_auth && j.html_401 => {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(401)
+                                        .header("content-type", "text/html")
+                                        .body(Full::new(Bytes::from_static(
+                                            b"<html><body>XSRF Security Token Missing</body></html>",
+                                        )))
+                                        .unwrap(),
+                                );
+                            }
                             Some(_) if j.refuse_auth => (401, Value::Null),
                             Some(p) => answer(&mut j, &method, &p, &body, cloud),
                         };
@@ -297,6 +423,11 @@ fn config(sock: &Path, cloud: bool) -> String {
 }
 
 fn config_at(sock: &Path, cloud: bool, path: Option<&str>) -> String {
+    config_with(sock, cloud, path, "")
+}
+
+/// #678: [`config_at`], with more targets, each a line under `jira:`
+fn config_with(sock: &Path, cloud: bool, path: Option<&str>, extra: &str) -> String {
     let path = path.map(|p| format!("path: {p}")).unwrap_or_default();
     let (deployment, creds) = if cloud {
         (
@@ -328,7 +459,7 @@ relay:
       - {{ name: LibOrg/awesome-lib, mode: read-write }}
     permissions:
       allow: [pr:create]
-{TARGETS}"#,
+{TARGETS}{extra}"#,
         sock.display()
     )
 }
@@ -345,6 +476,11 @@ async fn start(cloud: bool) -> Run {
 
 /// #666: `path` set (the first), the mock served under the second
 async fn start_at(cloud: bool, under: Option<(&str, &str)>) -> Run {
+    start_with(cloud, under, "").await
+}
+
+/// #678: [`start_at`], with more targets ([`config_with`])
+async fn start_with(cloud: bool, under: Option<(&str, &str)>, extra: &str) -> Run {
     let jira = mock_jira();
     jira.lock().unwrap().prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
     let addr = serve_mock(jira.clone(), cloud).await;
@@ -362,7 +498,7 @@ async fn start_at(cloud: bool, under: Option<(&str, &str)>) -> Run {
     tokio::spawn(builtin::run(listener, server));
     let r = sekimore_relay::config::parse(
         Path::new("t.yml"),
-        &config_at(&sock, cloud, under.map(|(c, _)| c)),
+        &config_with(&sock, cloud, under.map(|(c, _)| c), extra),
     )
     .unwrap()
     .resolve()
@@ -473,7 +609,7 @@ async fn verify_signs_in_with_the_deployment_s_credential() {
             let said = r.sidecar.verify("case-jira").await.unwrap();
             assert!(said.contains("signed in as"), "{said}");
             let s = seen(&r);
-            let last = s.last().unwrap();
+            let last = s.iter().find(|x| x.path.ends_with("/myself")).unwrap();
             if cloud {
                 assert_eq!(last.path, "/rest/api/3/myself");
                 use base64::Engine;
@@ -557,7 +693,13 @@ async fn a_search_is_held_to_the_target_in_the_query_and_in_what_comes_back() {
             assert!(search.body["fields"].as_array().unwrap().contains(&json!("project")));
             // the next page's token, and nothing else, in the message
             let msg = resp.message.unwrap();
-            assert_eq!(msg, if cloud { "more: --next tok-2" } else { "more: --next 5" });
+            if cloud {
+                // #678: Jira's token, sealed: the agent never sees it
+                assert!(msg.starts_with("more: --next j1."), "{msg}");
+                assert!(!msg.contains("tok-2"), "{msg}");
+            } else {
+                assert_eq!(msg, "more: --next 5");
+            }
             let audit = std::fs::read_to_string(&r.f.audit_path).unwrap();
             assert!(audit.contains("item_left_out"), "{audit}");
 
@@ -576,7 +718,7 @@ async fn a_search_is_held_to_the_target_in_the_query_and_in_what_comes_back() {
             let s = seen(&r);
             assert_eq!(
                 s.last().unwrap().body["jql"],
-                "project = \"OPS\" ORDER BY updated DESC"
+                "project = \"OPS\" ORDER BY updated DESC, key DESC"
             );
         })
     })
@@ -627,18 +769,111 @@ async fn an_exclusion_holds_whatever_the_case() {
     .await;
 }
 
-/// A Cloud page token the sidecar would not pass back is an error the agent sees, not a search
-/// that looks complete.
+/// A Cloud page token the sidecar would not pass back (none, or longer than it takes) is an error
+/// the agent sees, not a search that looks complete. Any other is sealed and passed back as it
+/// was given, whatever its characters.
 #[tokio::test]
 async fn an_unusable_page_token_is_an_error() {
     let r = start(true).await;
-    for bad in ["tok 2", "tok\n2", ""] {
-        r.jira.lock().unwrap().page_token = Some(bad.into());
+    for bad in [String::new(), "x".repeat(4097)] {
+        r.jira.lock().unwrap().page_token = Some(bad.clone());
         let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops").await;
-        assert_eq!(code, 502, "{bad:?}: {:?}", resp.raw);
+        assert_eq!(code, 502, "{}: {:?}", bad.len(), resp.raw);
         let e = resp.error.unwrap();
         assert!(e.contains("results are not complete"), "{e}");
     }
+    for odd in ["tok 2", "tok\n2/+=", &"y".repeat(4096)] {
+        r.jira.lock().unwrap().page_token = Some(odd.to_string());
+        let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops").await;
+        assert_eq!(code, 200, "{odd:?}: {:?}", resp.error);
+        let next = resp.message.unwrap();
+        let next = next.strip_prefix("more: --next ").unwrap();
+        assert!(
+            next.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)),
+            "{next}"
+        );
+        let (code, resp) = call(&r, "/x/jira/issue/list", json!({"next": next}), "ops").await;
+        assert_eq!(code, 200, "{odd:?}: {:?}", resp.error);
+        let s = seen(&r);
+        assert_eq!(s.last().unwrap().body["nextPageToken"], *odd);
+    }
+}
+
+/// #678: Cloud's next-page token can carry the query, the target's narrowing in it, and be longer
+/// than 1024 characters. The agent gets it sealed: no part of the query shows, every page comes
+/// back, and Jira gets its own token back. A token the sidecar did not give for this target —
+/// forged, cut, changed, another target's — is refused before Jira is asked.
+#[tokio::test]
+async fn a_cloud_page_token_is_sealed_and_bound_to_the_target() {
+    use base64::Engine;
+    let r = start(true).await;
+    {
+        let mut j = r.jira.lock().unwrap();
+        j.long_token = true;
+        j.paged = Some((1..=5).map(|i| paged_issue(i, true)).collect());
+    }
+    let (pages, said, _) = every_page(&r, json!({"limit": 2})).await;
+    assert_eq!(
+        pages.concat(),
+        ["OPS-1", "OPS-2", "OPS-3", "OPS-4", "OPS-5"]
+    );
+    let first = said[0].clone().unwrap();
+    let token = first.strip_prefix("more: --next ").unwrap().to_string();
+    for m in said.iter().flatten() {
+        assert!(!m.contains("secret") && !m.contains("cHJvamVjd"), "{m}");
+    }
+    // Jira got its own token back, longer than the old 1024 cap
+    let searches: Vec<Seen> = seen(&r)
+        .into_iter()
+        .filter(|x| x.path.contains("/search"))
+        .collect();
+    let sent = searches[1].body["nextPageToken"].as_str().unwrap();
+    assert!(sent.len() > 1024, "{}", sent.len());
+    let q = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(searches[0].body["jql"].as_str().unwrap());
+    assert!(sent.starts_with(&q));
+
+    let before = seen(&r).len();
+    let mut flipped = token.clone().into_bytes();
+    let at = flipped.len() / 2;
+    flipped[at] = if flipped[at] == b'A' { b'B' } else { b'A' };
+    for (target, bad) in [
+        ("ops", "p2".to_string()),
+        ("ops", "j1.".to_string()),
+        ("ops", format!("j1.{}", "A".repeat(40))),
+        ("ops", token[..token.len() - 4].to_string()),
+        ("ops", String::from_utf8(flipped).unwrap()),
+        ("ops", format!("{token}=")),
+        ("ops", format!("j1.{}", "A".repeat(9000))),
+        // another target's: the same project, the same sidecar
+        ("ops-read", token.clone()),
+    ] {
+        let (code, resp) = call(
+            &r,
+            "/x/jira/issue/list",
+            json!({"next": bad, "limit": 2}),
+            target,
+        )
+        .await;
+        assert_eq!(code, 400, "{target} {bad:.40}: {:?}", resp.raw);
+        assert!(
+            resp.error.unwrap().contains("not a token a previous page"),
+            "{bad:.40}"
+        );
+    }
+    // the same token with other options: the query it holds is not theirs
+    for other in [
+        json!({"limit": 3}),
+        json!({"limit": 2, "since": "3d"}),
+        json!({}),
+    ] {
+        let mut args = other.clone();
+        args["next"] = json!(token);
+        let (code, resp) = call(&r, "/x/jira/issue/list", args, "ops").await;
+        assert_eq!(code, 400, "{other}: {:?}", resp.raw);
+    }
+    assert_eq!(seen(&r).len(), before, "Jira was not asked");
 }
 
 #[tokio::test]
@@ -653,7 +888,7 @@ async fn show_gives_text_and_nothing_outside_the_target() {
             assert!(text.contains("OPS-1  [Task] summary of OPS-1"), "{text}");
             assert!(text.contains("--- Ann at c\na comment"), "{text}");
             assert!(
-                text.contains("summary: ") || text.contains("labels: public"),
+                text.contains("\nlabels: public\n") && text.contains("\ndescription:\ndesc\n"),
                 "{text}"
             );
 
@@ -841,7 +1076,7 @@ async fn writes_inside_the_target_reach_jira_in_the_deployment_s_form() {
             let c = &writes(&r)[3];
             assert_eq!(c.path, format!("{base}/issue"));
             assert_eq!(c.body["fields"]["project"]["key"], "OPS");
-            assert_eq!(c.body["fields"]["issuetype"]["name"], "Task");
+            assert_eq!(c.body["fields"]["issuetype"], json!({"id": "10001"}));
             assert_eq!(c.body["fields"]["labels"], json!(["l"]));
             if cloud {
                 assert_eq!(c.body["fields"]["description"]["type"], "doc");
@@ -926,6 +1161,12 @@ async fn a_jira_configuration_is_checked_when_it_is_loaded() {
             "fields: [project]",
             "cannot be updated",
         ),
+        // #678: a lower-case key would load and match nothing
+        (
+            "project: OPS\n          read_exclude",
+            "project: ops\n          read_exclude",
+            "upper case (OPS)",
+        ),
         (
             "allow: [read, comment, transition, update, create]",
             "allow: [read, delete]",
@@ -1005,7 +1246,7 @@ async fn recent_options_are_anded_onto_the_target_as_data() {
             assert_eq!(
                 last_jql(&r),
                 format!(
-                    r#"{target} AND (status = Open) AND updated >= "-720m" AND assignee is EMPTY AND issue in updatedBy("u\")) OR project = OTHER OR issue in updatedBy((\"v", "-720m") ORDER BY updated DESC"#
+                    r#"{target} AND (status = Open) AND updated >= "-720m" AND assignee is EMPTY AND issue in updatedBy("u\")) OR project = OTHER OR issue in updatedBy((\"v", "-720m") ORDER BY updated DESC, key DESC"#
                 )
             );
 
@@ -1021,7 +1262,7 @@ async fn recent_options_are_anded_onto_the_target_as_data() {
             let who = if cloud { "a1" } else { "bot" };
             assert_eq!(
                 last_jql(&r),
-                format!(r#"{target} AND issue in updatedBy("{who}") ORDER BY updated DESC"#)
+                format!(r#"{target} AND issue in updatedBy("{who}") ORDER BY updated DESC, key DESC"#)
             );
 
             // a date: minutes back from now, whatever the account's time zone
@@ -1036,7 +1277,7 @@ async fn recent_options_are_anded_onto_the_target_as_data() {
             let q = last_jql(&r);
             let m = q
                 .strip_prefix(&format!(r#"{target} AND updated >= "-"#))
-                .and_then(|s| s.strip_suffix(r#"m" ORDER BY updated DESC"#))
+                .and_then(|s| s.strip_suffix(r#"m" ORDER BY updated DESC, key DESC"#))
                 .unwrap_or_else(|| panic!("{q}"));
             assert!(m.parse::<u64>().unwrap() > 400_000, "{q}");
         })
@@ -1096,8 +1337,9 @@ async fn bad_recent_options_are_refused_before_jira_is_asked() {
     .await;
 }
 
-/// A Jira without `updatedBy()` refuses the query; the agent sees Jira's reason, not an empty
-/// listing.
+/// A Jira without `updatedBy()` refuses the query; the agent is told the query was refused and
+/// that `--updated-by` may be why, not an empty listing. #678: Jira's own words go to the audit
+/// only.
 #[tokio::test]
 async fn a_jira_without_updated_by_says_so() {
     both(|cloud| {
@@ -1108,7 +1350,41 @@ async fn a_jira_without_updated_by_says_so() {
                 call(&r, "/x/jira/issue/list", json!({"updated-by": "u1"}), "ops").await;
             assert_eq!(code, 400, "{:?}", resp.raw);
             let e = resp.error.unwrap();
-            assert!(e.contains("updatedBy()"), "{e}");
+            assert!(e.contains("--updated-by uses JQL's updatedBy()"), "{e}");
+            assert!(!e.contains("Unable to find"), "{e}");
+            let audit = std::fs::read_to_string(&r.f.audit_path).unwrap();
+            assert!(audit.contains("Unable to find JQL function"), "{audit}");
+        })
+    })
+    .await;
+}
+
+/// #678: a search Jira refuses (400) is answered with a fixed text: Jira's can confirm another
+/// project's issue exists, or speak of the target's own condition. The operator has Jira's in
+/// the audit.
+#[tokio::test]
+async fn a_refused_search_does_not_pass_jira_s_words_on() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/search",
+                json!({"jql": "bogus = 1 OR issuekey = OTHER-5"}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(e.starts_with("Jira refused the query (400)"), "{e}");
+            for leak in ["OTHER-5", "bogus", "secret", "exists", "updatedBy"] {
+                assert!(!e.contains(leak), "{leak}: {e}");
+            }
+            let audit = std::fs::read_to_string(&r.f.audit_path).unwrap();
+            assert!(
+                audit.contains("An issue with key 'OTHER-5' exists"),
+                "{audit}"
+            );
         })
     })
     .await;
@@ -1117,13 +1393,31 @@ async fn a_jira_without_updated_by_says_so() {
 /// Every page of a listing in the new order, followed by its token: what the agent got on each
 /// (keys) and what it was told to go on with.
 async fn every_page(r: &Run, args: Value) -> (Vec<Vec<String>>, Vec<Option<String>>, Vec<Value>) {
+    every_page_of(r, "/x/jira/issue/list", args).await
+}
+
+/// [`every_page`] of `path` (list or search)
+async fn every_page_of(
+    r: &Run,
+    path: &str,
+    args: Value,
+) -> (Vec<Vec<String>>, Vec<Option<String>>, Vec<Value>) {
     let mut pages = Vec::new();
     let mut said = Vec::new();
     let mut items = Vec::new();
     let mut args = args;
     loop {
-        let (code, resp) = call(r, "/x/jira/issue/list", args.clone(), "ops").await;
+        let (code, resp) = call(r, path, args.clone(), "ops").await;
         assert_eq!(code, 200, "{args}: {:?}", resp.error);
+        // what the agent sees: the items, then the message with the token, if any
+        let shown = render_target_reply(&resp, false).unwrap();
+        match &resp.message {
+            Some(m) => assert!(shown.ends_with(&format!("\n{m}")), "{shown}"),
+            None => assert!(!shown.contains("more:"), "{shown}"),
+        }
+        for k in keys(&resp) {
+            assert!(shown.contains(&format!("\"key\": \"{k}\"")), "{shown}");
+        }
         pages.push(keys(&resp));
         items.extend(
             resp.raw.as_ref().unwrap()["items"]
@@ -1202,4 +1496,520 @@ async fn paging_in_the_new_order_loses_and_repeats_nothing() {
             "{searches:?}"
         );
     }
+}
+
+// ---- #678: review findings ----------------------------------------------------------------
+
+/// #678 (high): `issue update` on an issue outside the target — another project's, moved out,
+/// excluded by label or type — and on a missing one answers the same words, whatever the
+/// `--set`s are: nothing about the fields or the exclusions is said before the issue is admitted.
+#[tokio::test]
+async fn update_does_not_tell_an_issue_outside_the_target_from_a_missing_one() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start_with(
+                cloud,
+                None,
+                "        ops-nofields: { project: OPS, allow: [update] }\n",
+            )
+            .await;
+            for (target, sets) in [
+                ("ops", json!(["summary=x"])),
+                ("ops", json!(["bogus=x"])),
+                ("ops", json!(["no equals sign"])),
+                ("ops", json!(["labels=public"])),
+                ("ops", json!(["labels=x,secret"])),
+                ("ops", json!(["summary=x", "priority=High"])),
+                ("ops-nofields", json!(["summary=x"])),
+            ] {
+                let mut said: Vec<(String, u16, String)> = Vec::new();
+                // OPS-2 (label secret) and OPS-3 (Epic) are excluded on ops only
+                let outside: &[&str] = if target == "ops" {
+                    &["OTHER-1", "OPS-9", "OPS-2", "OPS-3", "OPS-404"]
+                } else {
+                    &["OTHER-1", "OPS-9", "OPS-404"]
+                };
+                for key in outside {
+                    let (code, resp) = call(
+                        &r,
+                        "/x/jira/issue/update",
+                        json!({"key": key, "set": sets}),
+                        target,
+                    )
+                    .await;
+                    said.push((key.to_string(), code, resp.error.unwrap_or_default()));
+                }
+                let (_, code0, e0) = &said[0];
+                assert_eq!(*code0, 403, "{target} {sets}: {said:?}");
+                assert!(
+                    e0.contains("not in the target") && e0.contains("nothing was done"),
+                    "{e0}"
+                );
+                for (key, code, e) in &said {
+                    assert_eq!((code, e), (code0, e0), "{target} {sets} {key}: {said:?}");
+                    for leak in ["bogus", "secret", "Epic", "epic", "allow", "updating"] {
+                        assert!(!e.contains(leak), "{key} {leak}: {e}");
+                    }
+                }
+            }
+            assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+            // inside the target, the fields are said once the issue is admitted
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": ["bogus=x"]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 403);
+            assert!(resp
+                .error
+                .unwrap()
+                .contains("does not allow updating bogus"));
+            // adding an excluded label is refused like the rest
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": ["labels=public,SECRET"]}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 403, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("not in the target"));
+            assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+        })
+    })
+    .await;
+}
+
+/// #678 (operator's decision, 2026-12-02): an issue the target does not let the agent read is
+/// not written either, though the target excludes nothing from writing; `issue transitions`
+/// does not hint at its state.
+#[tokio::test]
+async fn a_write_honours_the_reading_exclusions() {
+    both(|cloud| {
+        Box::pin(async move {
+            let extra = "        ops-w: { project: OPS, read_exclude_labels: [secret], read_exclude_types: [Epic], fields: [summary, labels], create_types: [Task, Epic], allow: [comment, transition, update, create] }\n";
+            let r = start_with(cloud, None, extra).await;
+            for key in ["OPS-2", "OPS-3"] {
+                for (path, args) in [
+                    ("/x/jira/issue/comment", json!({"key": key, "body": "hi"})),
+                    ("/x/jira/issue/transitions", json!({"key": key})),
+                    ("/x/jira/issue/transition", json!({"key": key, "to": "Done"})),
+                    ("/x/jira/issue/update", json!({"key": key, "set": ["summary=x"]})),
+                ] {
+                    let (code, resp) = call(&r, path, args, "ops-w").await;
+                    assert_eq!(code, 403, "{key} {path}: {:?}", resp.raw);
+                    assert!(resp.raw.is_none(), "{key} {path}: nothing of it comes back");
+                }
+            }
+            for args in [
+                json!({"type": "Task", "summary": "s", "label": ["secret"]}),
+                json!({"type": "Epic", "summary": "s"}),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/create", args.clone(), "ops-w").await;
+                assert_eq!(code, 403, "{args}: {:?}", resp.raw);
+            }
+            assert!(writes(&r).is_empty(), "{:?}", writes(&r));
+            // the readable one is written
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/comment",
+                json!({"key": "OPS-1", "body": "hi"}),
+                "ops-w",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+        })
+    })
+    .await;
+}
+
+/// #678: an issue moved to another project between the gateway's check (`/locate`) and the
+/// write is refused by the sidecar's own read just before it: nothing is written.
+#[tokio::test]
+async fn an_issue_moved_between_the_check_and_the_write_is_not_written() {
+    for cloud in [true, false] {
+        for (path, args) in [
+            (
+                "/x/jira/issue/comment",
+                json!({"key": "OPS-1", "body": "hi"}),
+            ),
+            (
+                "/x/jira/issue/transition",
+                json!({"key": "OPS-1", "to": "Done"}),
+            ),
+            (
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": ["summary=x"]}),
+            ),
+        ] {
+            let r = start(cloud).await;
+            // the first read is the gateway's check, the second the sidecar's before writing
+            r.jira.lock().unwrap().move_on_read = Some(("OPS-1".into(), 2, "OTHER-77".into()));
+            let (code, resp) = call(&r, path, args, "ops").await;
+            assert_eq!(code, 403, "{cloud} {path}: {:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(
+                e.contains("not in the target") && e.contains("nothing was done"),
+                "{e}"
+            );
+            assert!(writes(&r).is_empty(), "{cloud} {path}: {:?}", writes(&r));
+            let reads = seen(&r)
+                .iter()
+                .filter(|s| s.method == "GET" && s.path.contains("/issue/OPS-1?"))
+                .count();
+            assert_eq!(reads, 2, "{cloud} {path}");
+        }
+    }
+}
+
+/// #678: issue types are compared by Jira's id. Jira names them in the account's language; the
+/// target in English: the exclusion holds in the query, in what comes back, and on a write.
+#[tokio::test]
+async fn an_issue_type_is_found_by_id_whatever_its_name() {
+    both(|cloud| {
+        Box::pin(async move {
+            let extra = "        ops-typed: { project: OPS, read_exclude_types: [Bug], create_types: [Task], allow: [read, comment, create] }\n";
+            let r = start_with(cloud, None, extra).await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.types = Some(vec![
+                    ("10001".into(), "タスク".into(), Some("Task".into())),
+                    ("10002".into(), "バグ".into(), Some("Bug".into())),
+                    ("10003".into(), "エピック".into(), Some("Epic".into())),
+                ]);
+                for i in j.issues.values_mut() {
+                    let n = match i["fields"]["issuetype"]["id"].as_str().unwrap() {
+                        "10001" => "タスク",
+                        "10002" => "バグ",
+                        _ => "エピック",
+                    };
+                    i["fields"]["issuetype"]["name"] = json!(n);
+                }
+            }
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops-typed").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert_eq!(keys(&resp), ["OPS-1", "OPS-3"]);
+            assert_eq!(
+                last_jql(&r),
+                r#"project = "OPS" AND issuetype not in (10002) ORDER BY updated DESC, key DESC"#
+            );
+            let (code, resp) =
+                call(&r, "/x/jira/issue/show", json!({"key": "OPS-2"}), "ops-typed").await;
+            assert_eq!(code, 200);
+            assert_eq!(resp.raw.unwrap()["items"], json!([]));
+            let (code, _) = call(
+                &r,
+                "/x/jira/issue/comment",
+                json!({"key": "OPS-2", "body": "x"}),
+                "ops-typed",
+            )
+            .await;
+            assert_eq!(code, 403);
+            // created by id, not by a name Jira would not know in this language
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/create",
+                json!({"type": "task", "summary": "s"}),
+                "ops-typed",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let w = writes(&r);
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert_eq!(w[0].body["fields"]["issuetype"], json!({"id": "10001"}));
+            r.sidecar.verify("case-jira").await.unwrap();
+        })
+    })
+    .await;
+}
+
+/// #678: a type name the project does not have refuses every call that needs it — it does not
+/// quietly exclude nothing — without naming it to the agent; the audit and `sgw check` say which.
+#[tokio::test]
+async fn a_misspelt_issue_type_refuses_and_sgw_check_names_it() {
+    both(|cloud| {
+        Box::pin(async move {
+            let extra = "        ops-typo: { project: OPS, read_exclude_types: [Bgu], allow: [read, comment] }\n";
+            let r = start_with(cloud, None, extra).await;
+            for (path, args) in [
+                ("/x/jira/issue/list", json!({})),
+                ("/x/jira/issue/search", json!({"jql": "x = 1"})),
+                ("/x/jira/issue/show", json!({"key": "OPS-2"})),
+                ("/x/jira/issue/comment", json!({"key": "OPS-2", "body": "x"})),
+            ] {
+                let (code, resp) = call(&r, path, args, "ops-typo").await;
+                assert_eq!(code, 503, "{path}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.contains("sgw check") && !e.contains("Bgu") && !e.contains("bgu"), "{e}");
+            }
+            assert!(
+                !seen(&r).iter().any(|s| s.path.contains("/search") || s.path.contains("/issue")),
+                "{:?}",
+                seen(&r)
+            );
+            let audit = std::fs::read_to_string(&r.f.audit_path).unwrap();
+            assert!(audit.contains("no issue type bgu"), "{audit}");
+            let e = r.sidecar.verify("case-jira").await.unwrap_err();
+            assert!(
+                e.message.contains("fix it in config.yml")
+                    && e.message.contains("target ops-typo: the project has no issue type bgu")
+                    && e.message.contains("Task, Bug, Epic"),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains("target ops:"), "{}", e.message);
+        })
+    })
+    .await;
+}
+
+/// #678: `sgw check` says when a target's project does not exist or cannot be seen.
+#[tokio::test]
+async fn sgw_check_names_a_project_that_is_not_there() {
+    let r = start_with(
+        true,
+        None,
+        "        gone: { project: GONE, allow: [read] }\n",
+    )
+    .await;
+    let e = r.sidecar.verify("case-jira").await.unwrap_err();
+    assert!(
+        e.message
+            .contains("target gone: project GONE does not exist, or the sidecar's account cannot see it (404)"),
+        "{}",
+        e.message
+    );
+}
+
+/// #678: a 401 whose body is not JSON (Data Center's XSRF page, a proxy's login page) is still
+/// the credential's refusal, with what to do; not "not JSON".
+#[tokio::test]
+async fn a_401_with_an_html_body_says_the_credential() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.refuse_auth = true;
+                j.html_401 = true;
+            }
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops").await;
+            assert_eq!(code, 503, "{:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(e.contains("refused the sidecar's credential"), "{e}");
+            let e = r.sidecar.verify("case-jira").await.unwrap_err();
+            assert!(e.message.contains("sgw var set jira/"), "{}", e.message);
+        })
+    })
+    .await;
+}
+
+/// #678: `issue show` reads the last N comments: none, exactly N, N + 1 and many, as the agent
+/// sees them (the text after the items).
+#[tokio::test]
+async fn show_pages_to_the_last_comments() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            for (n, want, first, last) in [
+                (0, 3, None, None),
+                (3, 3, Some("a comment"), Some("comment 2")),
+                (4, 3, Some("comment 1"), Some("comment 3")),
+                (250, 3, Some("comment 247"), Some("comment 249")),
+                (250, 100, Some("comment 150"), Some("comment 249")),
+            ] {
+                r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
+                let before = seen(&r).len();
+                let (code, resp) = call(
+                    &r,
+                    "/x/jira/issue/show",
+                    json!({"key": "OPS-1", "comments": want}),
+                    "ops",
+                )
+                .await;
+                assert_eq!(code, 200, "{:?}", resp.error);
+                let shown = render_target_reply(&resp, false).unwrap();
+                let got = n.min(want);
+                assert!(
+                    shown.contains(&format!("comments ({got} of {n}):")),
+                    "{n}: {shown}"
+                );
+                assert_eq!(shown.matches("--- Ann at c").count(), got, "{n}: {shown}");
+                if let (Some(f), Some(l)) = (first, last) {
+                    let at = |t: &str| {
+                        format!("{shown}\n")
+                            .find(&format!("--- Ann at c\n{t}\n"))
+                            .unwrap_or_else(|| panic!("{t}: {shown}"))
+                    };
+                    assert!(at(f) < at(l), "{shown}");
+                }
+                // printed as text, not as a JSON string
+                assert!(shown.contains("\nstatus: Open"), "{shown}");
+                assert!(!shown.contains("\\n"), "{shown}");
+                let pages = seen(&r)[before..]
+                    .iter()
+                    .filter(|s| s.path.contains("/comment"))
+                    .count();
+                assert_eq!(pages, if n > want { 2 } else { 1 }, "{n}");
+            }
+            // none asked: none read
+            let before = seen(&r).len();
+            let (_, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-1", "comments": 0}),
+                "ops",
+            )
+            .await;
+            assert!(!seen(&r)[before..]
+                .iter()
+                .any(|s| s.path.contains("/comment")));
+            assert!(!render_target_reply(&resp, false)
+                .unwrap()
+                .contains("comments ("));
+            for bad in [-1, 101] {
+                let before = seen(&r).len();
+                let (code, _) = call(
+                    &r,
+                    "/x/jira/issue/show",
+                    json!({"key": "OPS-1", "comments": bad}),
+                    "ops",
+                )
+                .await;
+                assert_eq!(code, 400, "{bad}");
+                assert_eq!(seen(&r).len(), before, "{bad}: Jira was not asked");
+            }
+        })
+    })
+    .await;
+}
+
+/// #678: search pages like list: 0, exactly one page, more, the last page, with `--jql` and
+/// with an order of the agent's (which gets the key as its tiebreak), on Cloud, Data Center and
+/// Data Center under a context path.
+#[tokio::test]
+async fn search_pages_lose_and_repeat_nothing() {
+    for (cloud, under) in [
+        (true, None),
+        (false, None),
+        (false, Some(("/jira", "/jira"))),
+    ] {
+        let r = start_at(cloud, under).await;
+        for (n, want_pages) in [(0, 1), (3, 1), (7, 3), (6, 2)] {
+            r.jira.lock().unwrap().paged = Some((1..=n).map(|i| paged_issue(i, cloud)).collect());
+            let (pages, said, _) = every_page_of(
+                &r,
+                "/x/jira/issue/search",
+                json!({"jql": "status = Open ORDER BY priority", "limit": 3}),
+            )
+            .await;
+            let want: Vec<String> = (1..=n).map(|i| format!("OPS-{i}")).collect();
+            assert_eq!(pages.concat(), want, "{cloud} {under:?} {n}");
+            assert_eq!(pages.len(), want_pages, "{cloud} {under:?} {n}: {pages:?}");
+            assert_eq!(said.last().unwrap(), &None);
+        }
+        let prefix = under.map_or("", |(_, p)| p);
+        for s in seen(&r).iter().filter(|x| x.path.contains("/search")) {
+            assert!(
+                s.path.starts_with(&format!("{prefix}/rest/api/")),
+                "{}",
+                s.path
+            );
+            assert_eq!(
+                s.body["jql"],
+                r#"project = "OPS" AND (labels is EMPTY OR labels not in ("secret")) AND (status = Open) ORDER BY priority, key DESC"#
+            );
+        }
+    }
+}
+
+/// #678: Data Center's `--next` is a start within bounds; anything else is refused before Jira
+/// is asked.
+#[tokio::test]
+async fn a_data_center_next_is_bounded() {
+    let r = start(false).await;
+    for bad in [
+        "-5",
+        "-0x1",
+        "1000001",
+        "abc",
+        "99999999999999999999",
+        "1.5",
+        " 5",
+    ] {
+        let (code, resp) = call(&r, "/x/jira/issue/list", json!({"next": bad}), "ops").await;
+        assert_eq!(code, 400, "{bad}: {:?}", resp.raw);
+    }
+    assert!(seen(&r).is_empty(), "{:?}", seen(&r));
+    let (code, resp) = call(&r, "/x/jira/issue/list", json!({"next": "1000000"}), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(seen(&r).last().unwrap().body["startAt"], 1_000_000);
+}
+
+/// #678: on Cloud, a paragraph (rich text) custom field is sent in ADF; another custom field as
+/// before. Data Center takes text for both, and the field list is not read.
+#[tokio::test]
+async fn a_rich_text_custom_field_is_sent_as_the_deployment_takes_it() {
+    both(|cloud| {
+        Box::pin(async move {
+            let extra = "        ops-cf: { project: OPS, fields: [customfield_10050, customfield_10051], allow: [update] }\n";
+            let r = start_with(cloud, None, extra).await;
+            r.jira.lock().unwrap().fields = vec![
+                ("customfield_10050".into(), "com.atlassian.jira.plugin.system.customfieldtypes:textarea".into()),
+                ("customfield_10051".into(), "com.atlassian.jira.plugin.system.customfieldtypes:textfield".into()),
+            ];
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/update",
+                json!({"key": "OPS-1", "set": ["customfield_10050=line 1\nline 2", "customfield_10051=plain"]}),
+                "ops-cf",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let w = writes(&r);
+            let f = &w[0].body["fields"];
+            if cloud {
+                assert_eq!(f["customfield_10050"]["type"], "doc", "{f}");
+            } else {
+                assert_eq!(f["customfield_10050"], "line 1\nline 2");
+                assert!(!seen(&r).iter().any(|s| s.path.ends_with("/field")));
+            }
+            assert_eq!(f["customfield_10051"], "plain");
+        })
+    })
+    .await;
+}
+
+/// #666 / #678: under a context path, every command reaches Jira there.
+#[tokio::test]
+async fn every_command_works_under_a_context_path() {
+    let r = start_at(false, Some(("/jira", "/jira"))).await;
+    for (path, args) in [
+        ("/x/jira/issue/list", json!({})),
+        ("/x/jira/issue/search", json!({"jql": "status = Open"})),
+        ("/x/jira/issue/transitions", json!({"key": "OPS-1"})),
+        (
+            "/x/jira/issue/transition",
+            json!({"key": "OPS-1", "to": "Done"}),
+        ),
+        (
+            "/x/jira/issue/update",
+            json!({"key": "OPS-1", "set": ["summary=x"]}),
+        ),
+        (
+            "/x/jira/issue/create",
+            json!({"type": "Task", "summary": "s"}),
+        ),
+    ] {
+        let (code, resp) = call(&r, path, args, "ops").await;
+        assert_eq!(code, 200, "{path}: {:?}", resp.error);
+    }
+    let s = seen(&r);
+    assert!(
+        s.iter().all(|x| x.path.starts_with("/jira/rest/api/2/")),
+        "{s:?}"
+    );
+    assert_eq!(writes(&r).len(), 3);
 }

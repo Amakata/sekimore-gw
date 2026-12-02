@@ -114,12 +114,21 @@
   （Cloud は `accountId`、Data Center はユーザー名）。JQL の文字列として引用して送る。`me` は
   `currentUser()`。`--updated-by` では `/myself` で得たサイドカーのアカウント。
 - `--updated-by` は Jira の `updatedBy()`。最後の変更に限らず、その人の変更があれば当たる。
-  これの無い Jira はクエリを拒み、その理由がそのまま返る。
-- `--sort updated` と `--jql` の `ORDER BY` は同時に使えない。`--sort` が無ければ並びは従来どおり
-  （エージェントの `ORDER BY`、無ければ `updated DESC`）。
+  これの無い Jira はクエリを拒む。
+- `--sort updated` と `--jql` の `ORDER BY` は同時に使えない。`--sort` が無ければ並びは
+  エージェントの `ORDER BY`、無ければ `updated DESC, key DESC`。エージェントの `ORDER BY` には、
+  `key`・`issuekey`・`id` で並べていなければ `, key DESC` を足す。並びの同じ課題がページ間で
+  入れ替わらないようにするため（#678）。
 - 各項目に `updated`、`assignee`、`assignee_id`、`reporter`、`reporter_id` がある。最後に変えた人は
   Jira の検索では分からない。
 - `--next` には同じオプションを付け直す。ページを送る間の変更で、課題がページをまたいで動くことはある。
+- Cloud のトークンは封をしてエージェントに渡す（AES-256-GCM。鍵はサイドカーの資格情報から作り、
+  ターゲットとオプションに結び付ける）。Jira のトークンにはクエリ、つまりターゲットの絞り込みが入りうるため。
+  最初のページのクエリも封の中に持ち、次のページはそれで聞く。このターゲット・このオプションで
+  サイドカーが出したものでないトークンは拒否する。Data Center は次の `startAt`
+  （0〜1000000）。
+- Jira が拒んだクエリ（400）には決まった文で答える。Jira の文はターゲット外の課題があることを
+  明かしうる。Jira の文は関所の監査ログ（`api_call` の `detail`）に残る。
 
 ## ターゲットの設定
 
@@ -133,12 +142,26 @@
 | `fields` | `update` が変えてよいフィールド（`summary`、`description`、`labels`、`priority`、`assignee`、`customfield_…`） | `update` は拒否 |
 | `create_types` | `create` が作れる課題の種別 | `create` は拒否 |
 
-除外は許可に勝つ。update で除外されたラベルを外すこと、読めない課題を読めるようにすることはできない。`project`、`status`、`issuetype` は update できない。種別とラベルの名前は大文字小文字を区別せずに比べる。Jira と違う書き方でも絞り込みと除外は効く。
+除外は許可に勝つ。`project`、`status`、`issuetype` は update できない。
+
+- **書き込みは読みの絞り込みにも従う**（#678、2026-12-02 決定）。読めない課題にはコメント・
+  トランジション・更新をせず、トランジションの一覧も出さない。`create` は読める課題だけ作る。
+  `read_labels` と `write_labels`（または両方の `…_types`）があるとき、書き込みには両方にある
+  ラベル（種別）が要る。共通するものが無ければ設定の読み込みで拒否する。update で課題を
+  ターゲットの外に出すこと（除外ラベルを付ける、絞り込みのラベルを外す）はできない。
+- **種別は Jira の id で比べる。** 名前は呼び出しのたびにプロジェクトの種別から引く（名前、または
+  Cloud の翻訳前の名前。大文字小文字は区別しない）。プロジェクトに無い名前（綴り違い、改名、
+  サイドカーのアカウントと違う言語）があると、それを使う呼び出しは何も除外せずに通るのではなく
+  拒否される。どれかは `sgw check` が示す。クエリと `create` は id を使う。
+- ラベルの名前は大文字小文字を区別せずに比べる。Jira と違う書き方でも絞り込みと除外は効く。
+- `project` は Jira のキーと同じく大文字。
 
 ## ターゲットに閉じ込めるしくみ
 
 - 検索: エージェントの JQL は `project = "OPS" AND <読みの絞り込み> AND (<エージェントの条件>) ORDER BY <その並び>` として送る。括弧の釣り合わない、または閉じていない文字列のある JQL は拒否する。返ってきた課題は関所がもう一度確かめる。
-- 課題は呼び出しの時点でどこにあるかで確かめる。別のプロジェクトに移された課題は移った先に従う。書き込みの前に関所がサイドカーに課題の場所を聞き（`/locate`）、ターゲットの外なら拒否する。サイドカーは書く直前にもう一度読み、id で書く。
+- 課題は呼び出しの時点でどこにあるかで確かめる。別のプロジェクトに移された課題は移った先に従う。書き込みの前に関所がサイドカーに課題の場所を聞き（`/locate`）、ターゲットの外なら拒否する。サイドカーは書く直前にもう一度読み、id で書く。ターゲット外の課題、Jira が見せない課題、存在しない課題には同じ答えを返す。コマンド自身のオプション（`--set`）の誤りは、ターゲット内の課題にだけ伝える。
+- `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクト（課題リンク、親）は `(not shown)`。ターゲット外の課題を名指しうるため。
+- `sgw check` はサインインのあと各ターゲットを確かめる。プロジェクトがあってサイドカーのアカウントから見えること、挙げた種別がすべてプロジェクトにあること。
 - Jira が返すものは信頼できないテキスト。エージェントのガイドにそう書いてある。
 - 資格情報は秘密ストアにあり、呼び出しごとに送られ、dev には届かない。サイドカーは関所の 443 パススルーを通って `host` にだけ届く。`host` には資格情報なしで dev からも届く（[sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)）。
 
@@ -150,11 +173,13 @@
 | | Cloud | Data Center |
 |---|---|---|
 | サインインの確認、`--updated-by me` | `GET /rest/api/3/myself`（`accountId`） | `GET /rest/api/2/myself`（`name`） |
+| ターゲットのプロジェクトと種別（`sgw check`、種別を挙げたターゲットの呼び出し） | `GET /rest/api/3/project/{key}`（`issueTypes`: `id`、`name`、`untranslatedName`） | `GET /rest/api/2/project/{key}` |
+| リッチテキストのカスタムフィールド（`customfield_…` の `update`） | `GET /rest/api/3/field`（`schema.custom` が `…:textarea` なら ADF で送る） | 使わない |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
 | 検索・一覧 | `POST /rest/api/3/search/jql`（`jql`、`maxResults`、`fields`、`nextPageToken`） | `POST /rest/api/2/search`（`jql`、`startAt`、`maxResults`、`fields`） |
 | コメント追加 | `POST /rest/api/3/issue/{id}/comment`（本文は ADF） | `POST /rest/api/2/issue/{id}/comment`（テキスト） |
 | トランジション | `GET`・`POST /rest/api/3/issue/{id}/transitions` | `/2` で同じ |
 | 更新 | `PUT /rest/api/3/issue/{id}`（`fields`） | `/2` で同じ |
-| 作成 | `POST /rest/api/3/issue`（`fields.project.key`、`issuetype.name` など） | `/2` で同じ |
+| 作成 | `POST /rest/api/3/issue`（`fields.project.key`、`issuetype.id` など） | `/2` で同じ |
 | 認証 | `Basic base64(email:api_token)` | `Bearer <個人用アクセストークン>` |

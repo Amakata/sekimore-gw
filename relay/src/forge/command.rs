@@ -776,17 +776,24 @@ impl CommandSidecar {
             message: format!("the {} sidecar's reply is not readable: {e}", self.name),
         })?;
         for c in &reply.calls {
-            self.audit.log_edge(
-                paths::SIDECAR_API,
-                "api_call",
-                Actor::System,
-                &[
-                    ("sidecar", &self.name),
-                    ("method", &c.method),
-                    ("path", &c.path),
-                    ("status", &c.status.to_string()),
-                ],
-            );
+            let status = c.status.to_string();
+            let mut fields: Vec<(&str, &str)> = vec![
+                ("sidecar", &self.name),
+                ("method", &c.method),
+                ("path", &c.path),
+                ("status", &status),
+            ];
+            // #678: what the service said where the agent got a fixed text; a sidecar of one's own
+            // may send any, so it is held to what a built-in sends
+            let detail: Option<String> = c
+                .detail
+                .as_ref()
+                .map(|d| d.chars().filter(|ch| !ch.is_control()).take(500).collect());
+            if let Some(d) = &detail {
+                fields.push(("detail", d));
+            }
+            self.audit
+                .log_edge(paths::SIDECAR_API, "api_call", Actor::System, &fields);
         }
         if let Some(what) = &reply.unsupported {
             // read the describe again next time, in case the sidecar is replaced

@@ -447,6 +447,11 @@ impl Upstream {
         if buf.iter().all(u8::is_ascii_whitespace) {
             return Ok((status, Value::Null));
         }
+        // #678: a refusal is the status's to say, whatever its body: a login page, a proxy's HTML
+        // or Data Center's XSRF page on a 401 or a 429 is still a 401 or a 429
+        if status >= 400 {
+            return Ok((status, serde_json::from_slice(&buf).unwrap_or(Value::Null)));
+        }
         let v = serde_json::from_slice(&buf).map_err(|e| {
             fail(
                 StatusCode::BAD_GATEWAY,
@@ -469,6 +474,24 @@ impl Upstream {
         self.calls.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// #678: what the service said of the last call, for the audit only: kept to 500 characters,
+    /// without control characters. For a refusal the agent is answered with a fixed text.
+    pub fn note(&self, detail: &str) {
+        let d: String = detail
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(500)
+            .collect();
+        if let Some(last) = self
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_mut()
+        {
+            last.detail = Some(d);
+        }
+    }
+
     fn record(&self, method: &str, path: &str, status: u16) {
         self.calls
             .lock()
@@ -477,6 +500,7 @@ impl Upstream {
                 method: method.to_string(),
                 path: path.to_string(),
                 status,
+                detail: None,
             });
     }
 
@@ -921,5 +945,61 @@ mod tests {
         assert_eq!(calls[0].path, "/issues.json");
         assert_eq!(calls[0].status, 200);
         assert_eq!(calls[1].status, 404);
+        assert_eq!(calls[1].detail, None);
+        u.note("Jira said: x\u{1b}[31m");
+        assert_eq!(
+            u.calls()[1].detail.as_deref(),
+            Some("Jira said: x[31m"),
+            "control characters are dropped"
+        );
+    }
+
+    /// #678: a refusal whose body is not JSON (a login page, a proxy's HTML, Data Center's XSRF
+    /// page) is still its status, for the kind to say what it means; a success that is not JSON
+    /// is not taken.
+    #[tokio::test]
+    async fn a_refusal_is_its_status_whatever_its_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let svc = hyper::service::service_fn(
+                        |req: Request<hyper::body::Incoming>| async move {
+                            let status = match req.uri().path() {
+                                "/401" => StatusCode::UNAUTHORIZED,
+                                "/429" => StatusCode::TOO_MANY_REQUESTS,
+                                _ => StatusCode::OK,
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Full::new(Bytes::from_static(
+                                        b"<html><body>XSRF check failed</body></html>",
+                                    )))
+                                    .unwrap(),
+                            )
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let u = Upstream::new(Some("svc.example"), None, Some(&addr.to_string()))
+            .await
+            .unwrap()
+            .plain_http();
+        for (path, want) in [("/401", 401), ("/429", 429)] {
+            let (status, v) = u.send(Method::GET, path, &[], None).await.unwrap();
+            assert_eq!((status, v), (want, Value::Null), "{path}");
+        }
+        let e = u.send(Method::GET, "/200", &[], None).await.unwrap_err();
+        assert_eq!(e.status, 502, "{}", e.message);
+        assert!(e.message.contains("not JSON"), "{}", e.message);
     }
 }
