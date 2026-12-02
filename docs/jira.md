@@ -108,8 +108,9 @@ Each is granted per target, on its own; none implies another.
 | `fields` | The fields `update` may change (`summary`, `description`, `labels`, `priority`, `assignee`, `customfield_…`) | `update` refused |
 | `create_types` | The issue types `create` may make | `create` refused |
 
-An exclusion wins over an allow. An update may not remove an excluded label or change an excluded
-type. `project` and `status` are never updatable.
+An exclusion wins over an allow. An update may not remove an excluded label, nor make an issue the
+target does not let the agent read readable. `project`, `status` and `issuetype` are never updatable.
+Type and label names are compared as written: write them in Jira's case.
 
 ## How it is held to the target
 

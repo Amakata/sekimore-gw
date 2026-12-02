@@ -40,6 +40,8 @@ struct Jira {
     /// an old key → the key it has now (an issue moved to another project)
     moved: HashMap<String, String>,
     seen: Vec<Seen>,
+    /// answer every call 401, as Jira does a wrong or expired credential
+    refuse_auth: bool,
 }
 
 type Mock = Arc<Mutex<Jira>>;
@@ -176,7 +178,11 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             auth,
                             body: body.clone(),
                         });
-                        let (status, out) = answer(&mut j, &method, &path, &body, cloud);
+                        let (status, out) = if j.refuse_auth {
+                            (401, Value::Null)
+                        } else {
+                            answer(&mut j, &method, &path, &body, cloud)
+                        };
                         let text = if out.is_null() {
                             String::new()
                         } else {
@@ -352,6 +358,28 @@ async fn both(f: impl Fn(bool) -> std::pin::Pin<Box<dyn std::future::Future<Outp
     f(false).await;
 }
 
+/// A credential Jira refuses fails verify (what `sgw check` prints red) with what to do, and
+/// without the value.
+#[tokio::test]
+async fn verify_names_a_refused_credential() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            r.jira.lock().unwrap().refuse_auth = true;
+            let e = r.sidecar.verify("case-jira").await.unwrap_err();
+            assert_eq!(e.status.as_u16(), 503);
+            assert!(
+                e.message.contains("refused the sidecar's credential")
+                    && e.message.contains("sgw var set jira/"),
+                "{}",
+                e.message
+            );
+            assert!(!e.message.contains("cloud-secret") && !e.message.contains("dc-secret"));
+        })
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn verify_signs_in_with_the_deployment_s_credential() {
     both(|cloud| {
@@ -485,7 +513,8 @@ async fn a_write_outside_the_target_is_refused_before_anything_is_written() {
         Box::pin(async move {
             let r = start(cloud).await;
             // OTHER-1 is another project's; OPS-9 has moved to OTHER; OPS-3 is an Epic, excluded for writing
-            for key in ["OTHER-1", "OPS-9", "OPS-3"] {
+            // OPS-404 does not exist: refused alike, so a write does not tell it apart
+            for key in ["OTHER-1", "OPS-9", "OPS-3", "OPS-404"] {
                 for (path, args) in [
                     ("/x/jira/issue/comment", json!({"key": key, "body": "hi"})),
                     (

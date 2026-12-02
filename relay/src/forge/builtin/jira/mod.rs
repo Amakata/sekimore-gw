@@ -49,9 +49,18 @@ const SETTINGS: &[&str] = &[
     "create_types",
 ];
 
-/// Fields `update` never changes, whatever `fields` says: where the issue is, and what has a
-/// command of its own.
-const NEVER_UPDATED: &[&str] = &["project", "status", "comment", "issuekey", "key", "id"];
+/// Fields `update` never changes, whatever `fields` says: where the issue is, what has a command
+/// of its own, and its type (Jira may match a type name in another case than the target's
+/// narrowing does, so the type an update leads to cannot be checked before it)
+const NEVER_UPDATED: &[&str] = &[
+    "project",
+    "status",
+    "comment",
+    "issuekey",
+    "key",
+    "id",
+    "issuetype",
+];
 
 /// The fields every read asks for: what an item's scope is made from, and what a listing shows.
 const BASE_FIELDS: &[&str] = &[
@@ -772,7 +781,7 @@ impl Jira {
                         .map(Value::from)
                         .collect(),
                 ),
-                "priority" | "issuetype" => json!({"name": value}),
+                "priority" => json!({"name": value}),
                 "assignee" if api.cloud => json!({"accountId": value}),
                 "assignee" => json!({"name": value}),
                 // a custom field: JSON when it reads as JSON, a string otherwise
@@ -785,7 +794,8 @@ impl Jira {
         Ok(out)
     }
 
-    /// Where an issue would be after an update: its labels and type as the update sets them.
+    /// Where an issue would be after an update: its labels as the update sets them (its type is
+    /// never updated).
     fn after_update(scope: &ItemScope, fields: &Map<String, Value>) -> ItemScope {
         let mut after = scope.clone();
         if let Some(Value::Array(ls)) = fields.get("labels") {
@@ -793,9 +803,6 @@ impl Jira {
                 .iter()
                 .filter_map(|l| l.as_str().map(String::from))
                 .collect();
-        }
-        if let Some(n) = fields.get("issuetype").and_then(|v| v["name"].as_str()) {
-            after.kind = n.to_string();
         }
         after
     }
@@ -1043,7 +1050,15 @@ impl Builtin for Jira {
             return Ok(vec![Self::to_create(call, &t)?]);
         }
         let key = Self::key(call)?;
-        let issue = api.issue(&key, &[]).await?;
+        let issue = match api.issue(&key, &[]).await {
+            Ok(i) => i,
+            // unplaceable, so refused like an issue outside the target: a 404 would tell the two
+            // apart
+            Err(e) if e.status == StatusCode::NOT_FOUND.as_u16() => {
+                return Ok(vec![ItemScope::default()])
+            }
+            Err(e) => return Err(e),
+        };
         let Some(scope) = scope_of(&issue) else {
             return Ok(vec![ItemScope::default()]);
         };
@@ -1247,7 +1262,7 @@ mod tests {
             (json!({}), "project is required"),
             (json!({"project": "OPS AND x"}), "not a Jira project key"),
             (
-                json!({"project": "OPS", "fields": ["project"]}),
+                json!({"project": "OPS", "fields": ["IssueType"]}),
                 "cannot be updated",
             ),
         ] {
