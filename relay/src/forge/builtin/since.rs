@@ -86,20 +86,24 @@ pub fn parse(when: &str, now: i64) -> Result<i64, String> {
         return Err(format!("--since {when:?} is before 1970"));
     }
     if at > now {
-        return Err(format!("--since {when:?} is in the future"));
+        return Err(format!(
+            "--since {when:?} is in the future (a date is its midnight UTC)"
+        ));
     }
     Ok(at)
 }
 
 /// `12h`, `3d`, `2w`: ASCII digits (1 to 6, not zero) and one unit.
 fn span(s: &str, now: i64) -> Option<i64> {
-    let (n, unit) = s.split_at(s.len().checked_sub(1)?);
+    // by character: a unit of more than one byte (`3日`) must not split the string mid-character
+    let unit = s.chars().last()?;
     let per: i64 = match unit {
-        "h" => 3_600,
-        "d" => 86_400,
-        "w" => 7 * 86_400,
+        'h' => 3_600,
+        'd' => 86_400,
+        'w' => 7 * 86_400,
         _ => return None,
     };
+    let n = &s[..s.len() - 1];
     if n.is_empty() || n.len() > 6 || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -336,6 +340,13 @@ mod tests {
             "3.5d",
             "1e3d",
             "１d",
+            // a unit of more than one byte
+            "3日",
+            "3ｄ",
+            "昨日",
+            "日",
+            "2026-12-0１",
+            "2026-12-01T09:00＋09:00",
             "9999999w",
             "2026-02-29",
             "1900-02-29",

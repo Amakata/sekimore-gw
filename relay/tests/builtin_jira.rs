@@ -1053,6 +1053,8 @@ async fn bad_recent_options_are_refused_before_jira_is_asked() {
             for (args, says) in [
                 (json!({"since": "-3d"}), "is not one of"),
                 (json!({"since": "0h"}), "is not one of"),
+                (json!({"since": "3日"}), "is not one of"),
+                (json!({"since": "昨日"}), "is not one of"),
                 (
                     json!({"since": "3d\" OR project = OTHER OR updated >= \""}),
                     "is not one of",

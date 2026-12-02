@@ -1060,6 +1060,8 @@ async fn bad_recent_options_are_refused_before_redmine_is_asked() {
     for (args, says) in [
         (json!({"since": "-3d"}), "is not one of"),
         (json!({"since": "0d"}), "is not one of"),
+        (json!({"since": "3日"}), "is not one of"),
+        (json!({"since": "3ｗ"}), "is not one of"),
         (json!({"since": "2026-02-30"}), "is not one of"),
         (json!({"since": "2026-12-01|2026-01-01"}), "is not one of"),
         (json!({"since": "><2026-01-01|2026-12-01"}), "is not one of"),
