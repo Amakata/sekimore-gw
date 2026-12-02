@@ -11,6 +11,31 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.0（2026-12-01）
+
+0.3 系列の最初のリリース。0.2 と互換の版で、gateway を Rust で書き直し、イメージから Python をなくした。0.2 のプロジェクトの `config.yml` と `sgw` / `sgw-agent` のコマンドは、UPGRADING に挙げた例外を除きそのまま動く。gateway の後ろに新しく入ったもの（0.3.0 では試験的）: forge リレー（GitHub API をサイドカー経由で）とコマンドサイドカー。dev の base は Debian 12（0.2 と同じ素のタグ）か Debian 13（`-trixie`）。移る前に UPGRADING の「0.2 から 0.3 へ」を読むこと。0.2.88 からは `sgw update --apply --to 0.3` で移る。以下は 0.2 からの変更のうち運用者が知っておくべきもの。残りは下のプレリリースの節にある。0.3.0-beta.2 からは、版番号とドキュメントのほかは何も変わっていない。
+
+### Security
+
+- Web UI は表示するすべての値をエスケープし、Content-Security-Policy 付きで配信する。dev で決めた DNS クエリ名で、運用者の画面にスクリプトを入れられた (#614)
+- Squid が書く行はすべて `proxy_logs` の行になる。デコードできないバイトや壊れた行で、クライアントがリクエストをログのデータベースから外せた。そのような行は新しい `note` 列に印が付く (#589)
+
+### Fix
+
+- `allow_ips` / `block_ips` の 1,024 個を超えるアドレスの範囲は、途中で切らずに拒否する（切ると `block_ips` の範囲の一部が開いていた）。そうした範囲があると gateway は起動しない。CIDR で書くこと。`sgw config` が示す (#584)
+
+### Enhancement
+
+- gateway の中核（DNS、ファイアウォール、Squid の管理、起動、reload、監視）は Rust で動く。同値性の検査で 0.2 の Python と突き合わせてある。名前を変えて置き換える保存も検知し、停止は約 1 秒で終わる (#565)
+- gateway のイメージに Python は無い。`debian:trixie-slim` の上に作り、インタプリタも `uv` も pip もない。`rust` 以外の `SEKIMORE_CORE` があると起動しない。0.3.0-alpha.5 より前の `sgw` は先に更新すること (#573)
+- GitHub は forge リレーのインターフェースの後ろに置かれた。`relay.sidecars.github` で、エージェントの API 呼び出しを `sekimore-github` サイドカーに通す。無ければ 0.2 と同じく gateway が API を扱う (#333)
+- コマンドサイドカー（0.3.0 では試験的）: サイドカーが独自のコマンド（`sgw-agent <sidecar> …`）を持ち、gateway が検査して監査する。`docs/sidecar-protocol.md` を参照 (#367)
+- dev の base を Debian 13（`<version>-trixie`）でも公開する。素のタグは Debian 12 のまま。`sgw init --debian` で選び、`sgw update` はプロジェクトの Debian を保つ (#514)
+- 雛形は言語を `/opt/mise` に読み取り専用で入れ、`/usr/local/share` は root のまま。0.2.73 より前の雛形のやり方で言語を入れる Dockerfile は変更が要る (#377)
+- Web UI は `sekimore-relay serve` が配信する。`/docs`、`/redoc`、`/openapi.json`、リクエストごとのアクセスログは無い (#503)
+- `sgw update` はプロジェクトの系列に留まり、新しい系列を知らせる。0.2.87 からは `--to 0.3` で 0.2 のプロジェクトを移す。0.3.0 の alpha か beta のプロジェクトは、ただの `sgw update --apply` で 0.3.0 に移る (#621)
+- `sgw verify` は gateway、各サイドカー、dev の base が、プロジェクトの固定した版で動いているか確かめ、直し方（`sgw recreate` か Rebuild Container）を示す (#586)
+
 ## 0.3.0-beta.2（2026-12-01）
 
 ### Fix

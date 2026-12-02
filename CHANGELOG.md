@@ -12,6 +12,31 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.0 (2026-12-01)
+
+The first release of the 0.3 line: the 0.2-compatible version, with the gateway rewritten in Rust and no Python in the image. A 0.2 project's `config.yml` and the `sgw` / `sgw-agent` commands keep working, with the exceptions UPGRADING lists. New behind the gateway, experimental in 0.3.0: forge relays (the GitHub API through a sidecar) and command sidecars. The dev base is on Debian 12 (the plain tag, as in 0.2) or Debian 13 (`-trixie`). Before moving, read "From 0.2 to 0.3" in UPGRADING; from 0.2.88 the move is `sgw update --apply --to 0.3`. The bullets are the changes since 0.2 an operator should know; the prerelease sections below have the rest. Since 0.3.0-beta.2, nothing changed but the version and the documentation.
+
+### Security
+
+- The Web UI escapes every value it shows and is sent with a Content-Security-Policy: a DNS query name chosen in dev could put script into the operator's page (#614)
+- Every line Squid logs is a row of `proxy_logs`: a client could keep a request out of the log database with an undecodable byte or a malformed line. Such rows are marked in a new `note` column (#589)
+
+### Fix
+
+- An `allow_ips` / `block_ips` range over 1,024 addresses is refused instead of cut short, which left part of a `block_ips` range open: the gateway does not start with one. Write a CIDR; `sgw config` names it (#584)
+
+### Enhancement
+
+- The gateway's core (DNS, the firewall, Squid's management, start-up, reload, the watchers) runs in Rust, held to the 0.2 Python by an equivalence harness. A save by rename is seen; a stop takes about a second (#565)
+- The gateway image has no Python: `debian:trixie-slim`, no interpreter, `uv` or pip. `SEKIMORE_CORE` set to anything but `rust` stops it. An `sgw` older than 0.3.0-alpha.5 must be updated first (#573)
+- GitHub sits behind a forge relay interface; `relay.sidecars.github` sends the agent's API calls through the `sekimore-github` sidecar. Without it the gateway serves the API as in 0.2 (#333)
+- Command sidecars, experimental in 0.3.0: a sidecar brings its own commands (`sgw-agent <sidecar> …`), which the gateway checks and audits. See `docs/sidecar-protocol.md` (#367)
+- The dev base is also published on Debian 13 (`<version>-trixie`); the plain tag stays Debian 12. `sgw init --debian` chooses one, and `sgw update` keeps a project's Debian (#514)
+- The template installs languages into `/opt/mise`, read-only, and `/usr/local/share` stays root's. A Dockerfile that installs languages the way the template did before 0.2.73 must change (#377)
+- The Web UI is served by `sekimore-relay serve`, without `/docs`, `/redoc`, `/openapi.json` or a per-request access log (#503)
+- `sgw update` stays on the project's line and announces a newer one. From 0.2.87, `--to 0.3` moves a 0.2 project; a project on a 0.3.0 alpha or beta moves to 0.3.0 with plain `sgw update --apply` (#621)
+- `sgw verify` checks that the gateway, each sidecar and dev's base run the versions the project pins, and says which to fix: `sgw recreate` or Rebuild Container (#586)
+
 ## 0.3.0-beta.2 (2026-12-01)
 
 ### Fix

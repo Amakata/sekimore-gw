@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.0-beta.2 -->
+<!-- reviewed-up-to: 0.3.0 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -9,6 +9,11 @@ For any release that is not listed, `sgw update --apply` is the whole upgrade (b
 For what changed in each release, see the [changelog](CHANGELOG.md).
 
 **Moving from 0.2 to 0.3:** read [From 0.2 to 0.3](#from-02-to-03) first.
+
+**Staying on 0.2 with an `sgw` older than 0.2.87:** take 0.2.88 by name first,
+`sgw self-update --version 0.2.88`, then `sgw update --apply`. Since 0.3.0 is out, a plain
+`sgw update --apply` on such an `sgw` replaces it with the 0.3.0 `sgw`, which writes nothing in a
+0.2 project and says so ([0.2.87](#0287-sgw-update-stays-on-the-projects-line)).
 
 "A file you own" is a file that you copied from the sample:
 
@@ -47,9 +52,9 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.2.69 – 0.2.70 | [0.2.71](#0271-claude-code-codex-and-the-skills-come-from-your-image), **everyone: check the Dockerfile has `sgw-install-ai`, then Rebuild Container** |
 | 0.2.71 – 0.2.83 | [0.2.84](#0284-the-squid-template-is-read-from-where-the-template-mounts-it), **only if you have your own Squid template** |
 | 0.2.84 | [0.2.85](#0285-pr-merge-checks-the-pull-requests-base-and-head), **only if the agent merges pull requests** |
-| 0.2.85 – 0.2.86 | [0.2.87](#0287-sgw-update-stays-on-the-projects-line), **everyone, before 0.3.0 is out: take 0.2.87, so that `sgw update` keeps the project on 0.2** |
+| 0.2.85 – 0.2.86 | [0.2.87](#0287-sgw-update-stays-on-the-projects-line), **everyone: take 0.2.88 by name (`sgw self-update --version 0.2.88`), so that `sgw update` keeps the project on 0.2** |
 | 0.2.87 | [0.2.88](#0288-sgw-moves-between-lines-safely), **only if you will move to 0.3: take 0.2.88 first** |
-| 0.2.x, moving to 0.3 | [From 0.2 to 0.3](#from-02-to-03), **everyone**: the steps, the exceptions to "0.2 keeps working", and how to go back. Then 0.3.0-alpha.1 onward |
+| 0.2.x, moving to 0.3.0 | [From 0.2 to 0.3](#from-02-to-03), **everyone**: the steps (`sgw update --apply --to 0.3` from 0.2.88), the exceptions to "0.2 keeps working", and how to go back. Then the 0.3.0-alpha.1 to 0.3.0-beta.2 sections, which the move lists |
 | 0.2.86 | [0.3.0-alpha.1](#030-alpha1-the-github-api-can-run-in-a-sidecar-prerelease), **only if you edited `docker-compose.relay.yml`, or want the github sidecar** |
 | 0.3.0-alpha.1 | [0.3.0-alpha.2](#030-alpha2-languages-live-in-optmise-prerelease), **only if your Dockerfile installs languages or writes under `/usr/local/share`** |
 | 0.3.0-alpha.2 | [0.3.0-alpha.3](#030-alpha3-sidecar-text-is-checked-and-recreate-starts-sidecars-prerelease), **only if you run a command sidecar or a GitHub Enterprise Server whose Actions storage is on a private address** |
@@ -60,6 +65,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.7 | [0.3.0-alpha.8](#030-alpha8-the-gateway-has-no-python-prerelease), **everyone on the prerelease: update `sgw` first; remove `SEKIMORE_CORE=python` if you set it; and if the agent merges pull requests, see From 0.2.84 / 0.2.85 there** |
 | 0.3.0-alpha.8 | [0.3.0-alpha.9](#030-alpha9-a-range-over-1024-addresses-is-refused-prerelease), **only if `allow_ips` or `block_ips` has a range (`a-b`) of more than 1,024 addresses** |
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | [0.3.0-beta.2](#030-beta2-the-templates-dockerfile-keeps-the-languages-of-02-prerelease), **only if your Dockerfile came from a 0.3 template (moved with `sgw update --apply`, or made by `sgw init`): `sgw update --apply` brings back what it lost** |
+| 0.3.0-beta.2 | Nothing: 0.3.0 is 0.3.0-beta.2 with its final version number. `sgw update --apply` |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -84,8 +90,10 @@ the permission shape (Issue #412) come first. See
 ### Before you start
 
 - Bring the project to the newest 0.2 first (`sgw update --apply` on the 0.2 `sgw`), and do what
-  the 0.2 sections above ask. From 0.2.87, `sgw update` stays on 0.2 and only offers 0.3; an `sgw`
-  older than that moves a 0.2 project to the newest release, whatever its line.
+  the 0.2 sections above ask. From 0.2.87, `sgw update` stays on 0.2 and only offers 0.3
+  (`A newer line is out: 0.3 (newest 0.3.0) …`). An `sgw` older than 0.2.87 would replace itself
+  with the 0.3.0 `sgw` instead: take 0.2.88 by name first, `sgw self-update --version 0.2.88`
+  (an `sgw` older than 0.2.56 has no `self-update`: run install.sh with `--version 0.2.88`).
 - Commit, and work on a branch: going back is then `git switch` (below).
 - Export the secret store, a copy outside the gateway's volume: `sgw store export > store.json`.
   It is sealed, with the passphrase as its only protection: keep it out of the repository.
@@ -97,25 +105,24 @@ the permission shape (Issue #412) come first. See
 
 1. **Install the 0.3 `sgw`.** Every 0.2 `sgw` is older than 0.3.0-alpha.5, and its log and reload
    commands fail against a 0.3 gateway, so `sgw` moves first.
-   - **An `sgw` of 0.2.87 or later** installs it in step 3, as part of `sgw update --apply --to …`,
-     and runs again as it; until then the 0.2 `sgw` stays. Name the version in full while 0.3 has
-     only prereleases: `--to 0.3` alone stops with `0.3 has no release yet; its newest prerelease
-     is …` and installs nothing.
+   - **An `sgw` of 0.2.87 or later** (0.2.88, after [Before you start](#before-you-start))
+     installs it in step 3, as part of `sgw update --apply --to 0.3`, and runs again as it; until
+     then the 0.2 `sgw` stays.
    - **An older 0.2 `sgw`** does not know `--to`: install the 0.3 `sgw` by name first, then go on
      with step 2.
      ```sh
-     sgw self-update --version 0.3.0-beta.2
+     sgw self-update --version 0.3.0
      sgw --version
      ```
      `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` does the same
-     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0-beta.2`.
-2. **`sgw update --to 0.3.0-beta.2`**: the preview. Nothing is written. A 0.3 `sgw` shows what moves:
+     into `~/.local/bin`: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.0`.
+2. **`sgw update --to 0.3`**: the preview. Nothing is written. A 0.3 `sgw` shows what moves:
    the gateway and base pins, the template's files, and the UPGRADING sections crossed, this one
    first. A 0.2 `sgw` shows the pins only, since the 0.3 template comes with the 0.3 `sgw` (from
    0.2.88 it says so and links to this guide; 0.2.87 shows the pins and nothing more). Either way,
    read [What does not carry over](#what-does-not-carry-over-from-02) before step 3. Without `--to`,
    a 0.3 `sgw` in a 0.2 project writes nothing and says so.
-3. **`sgw update --apply --to 0.3.0-beta.2`**: a 0.2 `sgw` installs the 0.3 `sgw` and runs again as
+3. **`sgw update --apply --to 0.3`**: a 0.2 `sgw` installs the 0.3 `sgw` and runs again as
    it; the 0.3 `sgw` rewrites the pins and the template's files, listing the files and the
    UPGRADING sections as it goes (from 0.3.0-beta.2, this section first). A file you edited is left alone, with the new one beside it as
    `<file>.sgw-new`: merge it in (below). On a terminal it asks at the end
@@ -212,7 +219,7 @@ The relay requires components that a 0.0.x setup does not have. The relay's part
 is in a separate overlay compose file, so three additions are needed:
 
 1. `domain_handlers` and `relay` in `config.yml`
-   (the end of [`config/config.sample.yml`](https://github.com/Amakata/sekimore-gw/blob/main/config/config.sample.yml)
+   (the end of [`config/config.sample.yml`](config/config.sample.yml)
    is the current template)
 2. A copy of [`docker-compose.relay.yml`](examples/sgw-sample/.devcontainer/docker-compose.relay.yml),
    listed in `dockerComposeFile` in `devcontainer.json` **after** `docker-compose.yml`.
@@ -1174,9 +1181,13 @@ the version in full (`sgw update --to 0.2.87`). A prerelease is taken only when 
 `--to 0.3` while 0.3 has only prereleases names the newest one and stops. `sgw self-update` without
 `--version` stays on its own line as well.
 
-**An `sgw` older than 0.2.87 still moves to the newest release, whatever its line.** Once 0.3.0 is
-published, `sgw update --apply` with such an `sgw` takes a 0.2 project to 0.3.0. Take 0.2.87 before
-that: `sgw update --apply`, or `sgw self-update --version 0.2.87` after 0.3.0 is out.
+**An `sgw` older than 0.2.87 still moves to the newest release, whatever its line.** Now that
+0.3.0 is published, `sgw update --apply` with such an `sgw` installs the 0.3.0 `sgw` in its place
+and runs again as it. The 0.3.0 `sgw` writes nothing in a 0.2 project: it says that the project is
+on 0.2, names the install command of the 0.2 `sgw`, and exits 1. The project is unchanged. Take
+0.2.88 by name instead: `sgw self-update --version 0.2.88` (or install.sh with
+`--version 0.2.88`), then `sgw update --apply`. To move to 0.3, see
+[From 0.2 to 0.3](#from-02-to-03).
 
 ## 0.2.88 `sgw` moves between lines safely
 

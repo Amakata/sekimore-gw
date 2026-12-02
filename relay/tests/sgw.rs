@@ -2555,9 +2555,10 @@ fn the_notes_of_a_move_are_there_after_the_apply() {
 #[test]
 fn a_move_to_an_older_version_is_not_shown_as_an_update() {
     let (a, b, c, pre) = own_version();
-    let older = match pre {
-        Some(_) => format!("{a}.{b}.{c}-alpha.0"),
-        None => format!("{a}.{b}.{}", c - 1),
+    // a prerelease of this version is older than it, and is on its line: X.Y.0 has no X.Y.(0-1)
+    let older = match (pre, c) {
+        (None, 1..) => format!("{a}.{b}.{}", c - 1),
+        _ => format!("{a}.{b}.{c}-alpha.0"),
     };
     let registry = fake_registry(leak_tags(vec![
         older.clone(),
