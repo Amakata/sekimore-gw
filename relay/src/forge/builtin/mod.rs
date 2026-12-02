@@ -140,14 +140,63 @@ pub fn target_permissions(b: &dyn Builtin) -> Vec<String> {
     out
 }
 
-/// `relay.sidecars.<name>`'s settings for a built-in, sent with every call: which host, which
-/// deployment. Held by the gateway; the sidecar keeps none of it between calls.
+/// `relay.sidecars.<name>`'s settings for a built-in, sent with every call: which host, under
+/// which path, which deployment. Held by the gateway; the sidecar keeps none of it between calls.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// #666: the context path the service is served under (`/confluence`), as
+    /// [`context_path`] gives it; every request goes under it. `None`: the host's root
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<String>,
+}
+
+impl ServiceSettings {
+    /// The host and the path, for what the operator reads (`wiki.example.com/confluence`).
+    pub fn site(&self) -> String {
+        format!(
+            "{}{}",
+            self.host.as_deref().unwrap_or_default(),
+            self.path.as_deref().unwrap_or_default()
+        )
+    }
+}
+
+/// #666: `relay.sidecars.<name>.path`, checked and normalised: it starts with `/`, has no query,
+/// fragment, empty, `.` or `..` segment, and nothing a URL would rewrite (percent-encoding,
+/// `\`, spaces). A trailing `/` is dropped; `/` alone is the root, `None`.
+pub fn context_path(path: &str) -> Result<Option<String>, String> {
+    if !path.starts_with('/') {
+        return Err(format!("path {path:?} has to start with /"));
+    }
+    let trimmed = path.strip_suffix('/').unwrap_or(path);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bad = |why: &str| Err(format!("path {path:?}: {why}"));
+    if trimmed.contains(['?', '#']) {
+        return bad("no query or fragment, only the path");
+    }
+    if trimmed[1..]
+        .split('/')
+        .any(|s| s.is_empty() || s == "." || s == "..")
+    {
+        return bad("no empty, . or .. segment");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/-._~".contains(&b))
+    {
+        return bad("letters, digits, /, -, ., _ and ~ only");
+    }
+    // what a URL makes of it is what was written: nothing in it is rewritten
+    match url::Url::parse(&format!("https://h{trimmed}")) {
+        Ok(u) if u.path() == trimmed => Ok(Some(trimmed.to_string())),
+        _ => bad("not a plain URL path"),
+    }
 }
 
 /// One call, as a kind sees it.
@@ -208,6 +257,8 @@ pub struct Outcome {
 /// every call recorded.
 pub struct Upstream {
     host: Option<String>,
+    /// #666: the context path every request goes under; empty: the host's root
+    base: String,
     client: Option<reqwest::Client>,
     calls: Mutex<Vec<CallRecord>>,
     /// `https`, always, but in a test against a local server
@@ -215,13 +266,25 @@ pub struct Upstream {
 }
 
 impl Upstream {
-    /// A client for `host` that dials `via` (the gateway; `host:port`, port 443 by default). No
-    /// `via` dials the host's own address — for tests against a local server, never in a
-    /// deployment. No host: a kind that reaches nothing.
-    pub async fn new(host: Option<&str>, via: Option<&str>) -> anyhow::Result<Self> {
+    /// A client for `host` that dials `via` (the gateway; `host:port`, port 443 by default),
+    /// every request under `path` (#666; checked again here). No `via` dials the host's own
+    /// address — for tests against a local server, never in a deployment. No host: a kind that
+    /// reaches nothing.
+    pub async fn new(
+        host: Option<&str>,
+        path: Option<&str>,
+        via: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let base = match path {
+            Some(p) => context_path(p)
+                .map_err(anyhow::Error::msg)?
+                .unwrap_or_default(),
+            None => String::new(),
+        };
         let Some(host) = host else {
             return Ok(Upstream {
                 host: None,
+                base,
                 client: None,
                 calls: Mutex::default(),
                 scheme: "https",
@@ -255,15 +318,17 @@ impl Upstream {
         .context("build http client")?;
         Ok(Upstream {
             host: Some(host.to_string()),
+            base,
             client: Some(client),
             calls: Mutex::default(),
             scheme: "https",
         })
     }
 
-    /// One request to `https://<host><path>`. `path` starts with `/` and stays on the host; the
-    /// answer is read up to [`UPSTREAM_CAP`] and parsed as JSON (an empty body is `null`). A
-    /// status of 400 and above is returned, not turned into an error: the kind says what it means.
+    /// One request to `https://<host><context path><path>`. `path` starts with `/` and stays on
+    /// the host, under the context path; the answer is read up to [`UPSTREAM_CAP`] and parsed as
+    /// JSON (an empty body is `null`). A status of 400 and above is returned, not turned into an
+    /// error: the kind says what it means.
     pub async fn send(
         &self,
         method: Method,
@@ -287,6 +352,8 @@ impl Upstream {
                 format!("{path:?} is not a path on {host}"),
             ));
         }
+        let base = &self.base;
+        let path = format!("{base}{path}");
         let url = url::Url::parse(&format!("{}://{host}{path}", self.scheme)).map_err(|e| {
             fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -303,6 +370,14 @@ impl Upstream {
                 format!("{path:?} leaves {host}"),
             ));
         }
+        // #666: the URL resolves a `..` in the kind's path; it may not climb out of the context
+        // path
+        if !base.is_empty() && !url.path().starts_with(&format!("{base}/")) {
+            return Err(fail(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{path:?} leaves {host}{base}"),
+            ));
+        }
         let mut req = client.request(
             reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::GET),
             url,
@@ -313,9 +388,9 @@ impl Upstream {
         if let Some(b) = body {
             req = req.json(b);
         }
-        // the path without the query string is what the audit gets: a query can carry what the
-        // agent searched for
-        let logged = path.split('?').next().unwrap_or(path).to_string();
+        // the path without the query string is what the audit gets, the context path with it: a
+        // query can carry what the agent searched for
+        let logged = path.split('?').next().unwrap_or(&path).to_string();
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -471,7 +546,13 @@ impl Server {
             Err(e) => return error_reply(StatusCode::BAD_REQUEST, &e.to_string(), Vec::new()),
         };
         let service = r.service.clone().unwrap_or_default();
-        let upstream = match Upstream::new(service.host.as_deref(), self.via.as_deref()).await {
+        let upstream = match Upstream::new(
+            service.host.as_deref(),
+            service.path.as_deref(),
+            self.via.as_deref(),
+        )
+        .await
+        {
             Ok(u) => u,
             Err(e) => return error_reply(StatusCode::BAD_GATEWAY, &format!("{e:#}"), Vec::new()),
         };
@@ -668,15 +749,84 @@ mod tests {
         assert!(kind("nope").is_none());
     }
 
+    /// #666: a context path is a plain path under the host, normalised; anything else is refused.
+    #[test]
+    fn a_context_path_is_a_plain_path() {
+        for (given, want) in [
+            ("/confluence", Some("/confluence")),
+            ("/a/", Some("/a")),
+            ("/confluence/", Some("/confluence")),
+            ("/a/b-c_d.e~f", Some("/a/b-c_d.e~f")),
+            ("/", None),
+        ] {
+            assert_eq!(context_path(given).unwrap().as_deref(), want, "{given:?}");
+        }
+        for bad in [
+            "",
+            "confluence",
+            "//evil.example",
+            "/a//b",
+            "/a/../b",
+            "/..",
+            "/./a",
+            "/a?x=1",
+            "/a#f",
+            "/a%2e%2e",
+            "/a b",
+            "/a\\b",
+            "/a//",
+        ] {
+            assert!(context_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #666: no path, and the settings go on the wire as before.
+    #[test]
+    fn service_settings_without_a_path_are_sent_as_before() {
+        let s = ServiceSettings {
+            host: Some("h.example.com".into()),
+            path: None,
+            deployment: Some("datacenter".into()),
+        };
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"host":"h.example.com","deployment":"datacenter"}"#
+        );
+        assert_eq!(s.site(), "h.example.com");
+        let s = ServiceSettings {
+            path: Some("/jira".into()),
+            ..s
+        };
+        assert_eq!(s.site(), "h.example.com/jira");
+    }
+
+    /// #666: under a context path, a kind's path may not climb out of it.
+    #[tokio::test]
+    async fn the_upstream_client_stays_under_its_context_path() {
+        let u = Upstream::new(Some("svc.example"), Some("/wiki/"), None)
+            .await
+            .unwrap();
+        for bad in ["/../x", "/a/../../x", "/%2e%2e/x"] {
+            let e = u.send(Method::GET, bad, &[], None).await.unwrap_err();
+            assert_eq!(e.status, 500, "{bad}: {}", e.message);
+        }
+        assert!(u.take_calls().is_empty(), "nothing was sent");
+        assert!(Upstream::new(Some("svc.example"), Some("/a/../b"), None)
+            .await
+            .is_err());
+    }
+
     #[tokio::test]
     async fn the_upstream_client_stays_on_its_host() {
-        let u = Upstream::new(Some("svc.example"), None).await.unwrap();
+        let u = Upstream::new(Some("svc.example"), None, None)
+            .await
+            .unwrap();
         for bad in ["//evil.example/x", "x", "@evil.example/x"] {
             let e = u.send(Method::GET, bad, &[], None).await.unwrap_err();
             assert_eq!(e.status, 500, "{bad}: {}", e.message);
         }
         assert!(u.take_calls().is_empty(), "nothing was sent");
-        let none = Upstream::new(None, None).await.unwrap();
+        let none = Upstream::new(None, None, None).await.unwrap();
         assert!(none.send(Method::GET, "/x", &[], None).await.is_err());
     }
 
@@ -722,7 +872,7 @@ mod tests {
                 });
             }
         });
-        let u = Upstream::new(Some("svc.example"), Some(&addr.to_string()))
+        let u = Upstream::new(Some("svc.example"), None, Some(&addr.to_string()))
             .await
             .unwrap()
             .plain_http();

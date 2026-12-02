@@ -1248,7 +1248,7 @@ impl Builtin for Jira {
         .collect::<String>();
         Ok(format!(
             "{} ({}): signed in as {who}",
-            call.service.host.as_deref().unwrap_or_default(),
+            call.service.site(),
             call.service.deployment.as_deref().unwrap_or_default()
         ))
     }

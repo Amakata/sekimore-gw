@@ -30,6 +30,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # または datacenter
+         # path: /confluence               # コンテキストパスの下にある Data Center
          credentials:                      # Cloud
            email: "{confluence/email}"
            api_token: "{confluence/api_token}"
@@ -160,7 +161,9 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | 自分のページ | `authorId` と現在のユーザーの `accountId` | `history.createdBy.userKey` と `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
 
-Data Center は `host` のルートにあるものとして呼ぶ（`https://<host>/rest/api/…`）。
-コンテキストパス（`/confluence`）の下にあるインスタンスにはまだ対応していない。
+Data Center は `host` のルートにあるものとして呼ぶ（`https://<host>/rest/api/…`）。`path` を
+書くとその下を呼ぶ（`path: /confluence` なら `https://<host>/confluence/rest/api/…`。`sgw check` も）。
+`path` は `host` のどこを呼ぶかを絞るだけで、サイドカーが届くのは引き続き `host` だけ。Cloud には
+`path` を書けない。
 
 祖先やラベルが一度に返らない（続きのページがある）ページは場所が決まらないので、除く。

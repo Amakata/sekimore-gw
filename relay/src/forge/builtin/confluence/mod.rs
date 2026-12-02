@@ -828,7 +828,7 @@ impl Builtin for Confluence {
         let (name, _) = api.whoami().await?;
         Ok(format!(
             "{} ({}) takes the credential: signed in as {}",
-            call.service.host.as_deref().unwrap_or_default(),
+            call.service.site(),
             call.service.deployment.as_deref().unwrap_or_default(),
             name.escape_debug()
         ))

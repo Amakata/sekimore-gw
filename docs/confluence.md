@@ -31,6 +31,7 @@ Data Center; the agent's commands are the same for both.
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # or datacenter
+         # path: /confluence               # Data Center under a context path
          credentials:                      # Cloud
            email: "{confluence/email}"
            api_token: "{confluence/api_token}"
@@ -171,8 +172,10 @@ exactly what was checked.
 | Own pages | `authorId` against `accountId` of the current user | `history.createdBy.userKey` against `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
 
-Data Center is reached at the root of `host` (`https://<host>/rest/api/…`). An instance under a
-context path (`/confluence`) is not supported yet.
+Data Center is reached at the root of `host` (`https://<host>/rest/api/…`), or under `path` when
+it is set (`path: /confluence`: `https://<host>/confluence/rest/api/…`, `sgw check` included).
+`path` narrows where on `host` the calls go; the gateway still lets the sidecar reach `host` only.
+Cloud has no `path`.
 
 A page whose ancestors or labels do not come back whole (a next page of them) is placed nowhere,
 and left out.

@@ -24,6 +24,7 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
          resources: [jira]
          host: example.atlassian.net
          deployment: cloud                    # or datacenter
+         # path: /jira                        # Data Center under a context path
          credentials:                         # cloud
            email: "{jira/email}"
            api_token: "{jira/api_token}"
@@ -128,6 +129,9 @@ Type and label names are compared without case, so a name in another case than J
   without the credential ([sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)).
 
 ## The Jira API it uses
+
+With `path` set (Data Center only; `path: /jira`), every call below goes under it
+(`https://<host>/jira/rest/api/2/…`), `sgw check` included. The sidecar still reaches `host` only.
 
 | | Cloud | Data Center |
 |---|---|---|

@@ -935,6 +935,10 @@ pub struct SidecarConfig {
     /// #595: the host a built-in reaches (an `https-relay` domain), sent with each call
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// #666: the context path the service is served under on `host` (`/confluence`); every
+    /// call goes under it. Absent: the host's root
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// #596 / #651: which deployment of the service a built-in reaches (`cloud`, `datacenter`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<String>,
@@ -1005,9 +1009,13 @@ impl SidecarConfig {
                     .to_string(),
             ));
         }
-        if self.builtin.is_some() || self.host.is_some() || self.deployment.is_some() {
+        if self.builtin.is_some()
+            || self.host.is_some()
+            || self.path.is_some()
+            || self.deployment.is_some()
+        {
             return Err(bad(
-                "builtin, host and deployment are for a built-in command sidecar; a forge relay is built in already"
+                "builtin, host, path and deployment are for a built-in command sidecar; a forge relay is built in already"
                     .to_string(),
             ));
         }
@@ -1054,9 +1062,11 @@ impl SidecarConfig {
                     .to_string(),
             ));
         }
-        if self.builtin.is_none() && (self.host.is_some() || self.deployment.is_some()) {
+        if self.builtin.is_none()
+            && (self.host.is_some() || self.path.is_some() || self.deployment.is_some())
+        {
             return Err(bad(
-                "host and deployment are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
+                "host, path and deployment are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
                     .to_string(),
             ));
         }
@@ -1145,6 +1155,24 @@ impl SidecarConfig {
             }
             _ => {}
         }
+        // #666: the context path narrows where on the host the calls go, never which host: the
+        // gateway's passthrough is still by host
+        if let Some(p) = &self.path {
+            if self.host.is_none() {
+                return Err(bad(format!(
+                    "path is where on host the service is served; builtin {kind} has no host"
+                )));
+            }
+            if crate::forge::builtin::context_path(p)
+                .map_err(bad)?
+                .is_some()
+                && self.deployment.as_deref() == Some("cloud")
+            {
+                return Err(bad(
+                    "a Cloud site is served at its host's root; remove path".to_string(),
+                ));
+            }
+        }
         let deployments = b.deployments();
         match &self.deployment {
             None if !deployments.is_empty() => {
@@ -1179,10 +1207,15 @@ impl SidecarConfig {
         Ok(Some(b))
     }
 
-    /// #595: a built-in's host and deployment, as each call carries them.
+    /// #595: a built-in's host, path (#666, normalised) and deployment, as each call carries them.
     pub fn service_settings(&self) -> crate::forge::builtin::ServiceSettings {
         crate::forge::builtin::ServiceSettings {
             host: self.host.clone(),
+            // checked when the configuration was loaded
+            path: self
+                .path
+                .as_deref()
+                .and_then(|p| crate::forge::builtin::context_path(p).ok().flatten()),
             deployment: self.deployment.clone(),
         }
     }

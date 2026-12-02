@@ -253,7 +253,7 @@ The request. Everything in it has been checked.
 | `args` | Only declared names, every required one, each of its kind. An omitted or `null` argument is absent |
 | `credentials` | `relay.sidecars.<name>.credentials`, values from the secret store. `{}` when none are configured |
 | `target` | For a command with `target` only: `{"name": <logical name>, "settings": {…}}`, the target's keys but `allow` / `deny`, as written ([Targets](#targets)) |
-| `service` | A built-in only: `{"host": …, "deployment": …}` from `relay.sidecars.<name>` |
+| `service` | A built-in only: `{"host": …, "path": …, "deployment": …}` from `relay.sidecars.<name>`; `path` only when set |
 
 The reply. Every field is optional; `calls` defaults to `[]`.
 
@@ -464,15 +464,22 @@ relay:
       socket: /run/sekimore-sidecars/redmine.sock
       resources: [redmine]                  # exactly the kind's
       host: redmine.example.com             # an https-relay domain
+      path: /redmine                        # optional: the context path on host
       deployment: cloud                     # Atlassian kinds: cloud | datacenter
       credentials:
         api_key: "{redmine/api_key}"        # exactly the kind's names
 ```
 
 `config.yml` is refused when the kind is unknown, the resources or credentials are not the kind's,
-`host` is missing or not under `domain_handlers` with `handler: https-relay`, `deployment` is not
-one of the kind's, or a target names a permission or a setting the kind does not have. `host` and
-`deployment` are refused on a sidecar of one's own.
+`host` is missing or not under `domain_handlers` with `handler: https-relay`, `path` is not a plain
+path (it starts with `/`; no query, fragment, empty, `.` or `..` segment; a trailing `/` is
+dropped) or is set with `deployment: cloud`, `deployment` is not one of the kind's, or a target
+names a permission or a setting the kind does not have. `host`, `path` and `deployment` are
+refused on a sidecar of one's own.
+
+`path` (#666) puts every call under the context path, `/verify` included:
+`https://<host><path>/rest/api/…`. The sidecar still reaches only `host`; a call that would climb
+out of `path` is not sent.
 
 It runs as its own compose service, only when configured: the operator adds it with the config,
 and `sgw recreate` recreates it like any `sekimore-<name>` service. Put it in
