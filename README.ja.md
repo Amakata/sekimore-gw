@@ -100,7 +100,7 @@ dev コンテナから外に出る道はゲートウェイだけです。
 | `relay.project.name` | プロジェクトの名前。エージェントのトークンはこれに対して発行され、監査の見出しになる |
 | `domain_handlers` | 関所を通すドメイン: git、GitHub API、HTTPS |
 | `relay.project.repos` | エージェントが触ってよいリポジトリ |
-| `relay.project.permissions` | 許す操作 |
+| `relay.project.permissions` | 許す操作。対象ごとにも書ける: `github: {app: {repo: Org/App, mode: read-write, allow: [...]}}` はそのリポジトリに書いたものだけを許す |
 | `network.allowed_ports` | 届いてよいポート |
 
 ## コマンド

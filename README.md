@@ -103,7 +103,7 @@ The settings are in `.devcontainer/config/config.yml`; [config.sample.yml](confi
 | `relay.project.name` | The project's name: what the agent's token is issued for, and the label on the audit |
 | `domain_handlers` | The domains that go through the relay: git, the GitHub API, HTTPS |
 | `relay.project.repos` | The repositories the agent may touch |
-| `relay.project.permissions` | The actions it may take |
+| `relay.project.permissions` | The actions it may take. Also per target: `github: {app: {repo: Org/App, mode: read-write, allow: [...]}}` gives that repository only what it lists |
 | `network.allowed_ports` | The ports it may reach |
 
 ## Commands

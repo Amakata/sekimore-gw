@@ -267,6 +267,8 @@
   "op.check.boards": "ボード (Projects v2。--repo なしの呼び出しができること。判定は先頭 repo の {repo}（{mode}）で行う。--repo で変わりうる):",
   "op.check.boards_no_anchor": "ボード (Projects v2。--repo なしの呼び出しを判定できる repo がプロジェクトにない):",
   "op.check.board_permissions": "permissions: {perms}",
+  "op.check.repo_target": "    ターゲット: github.{target}（allow がそのまま全体。上の層の deny は効く）",
+  "op.check.targets": "サイドカーのターゲット (relay.project.permissions.<sidecar>。まだ効かない: コマンドが対象を運ばないので、何も許可しない):",
   "op.check.repo_permissions": "    権限: {perms}",
   "op.check.none": "(なし)",
   "op.check.state": "状態:",
