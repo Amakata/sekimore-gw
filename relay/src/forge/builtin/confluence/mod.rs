@@ -349,6 +349,10 @@ struct Recent {
     minutes: Option<i64>,
     sort: bool,
     author: Option<Who>,
+    /// `--updated-by`: has a change by them, as Jira's `updatedBy()`: CQL's `contributor`, who
+    /// created or edited it at any time (CQL cannot bound it by `--since`, nor ask for the last
+    /// change only)
+    updated_by: Option<Who>,
 }
 
 impl Recent {
@@ -365,19 +369,16 @@ impl Recent {
             Some("updated") => true,
             Some(o) => return Err(bad(format!("--sort {o:?}: the order taken is updated"))),
         };
-        // CQL has `contributor` (anyone who edited it, ever) and nothing for the last change:
-        // refused rather than answered with what was not asked
-        if call.arg_str("updated-by").is_some() {
-            return Err(bad(
-                "--updated-by is not supported for Confluence: CQL cannot filter on who changed a page last; use --since with --sort updated and read each item's updated_by",
-            ));
-        }
-        let author = call
-            .arg_str("author")
-            .map(|w| since::who("author", w, false).map_err(bad))
-            .transpose()?;
+        let person = |flag: &str| {
+            call.arg_str(flag)
+                .map(|w| since::who(flag, w, false).map_err(bad))
+                .transpose()
+        };
+        let author = person("author")?;
+        let updated_by = person("updated-by")?;
         Ok(Recent {
             minutes,
+            updated_by,
             sort,
             author,
         })
@@ -450,6 +451,9 @@ impl Confluence {
         if let Some(a) = &recent.author {
             cql.push_str(&format!(" and creator = {}", who_cql(a)));
         }
+        if let Some(u) = &recent.updated_by {
+            cql.push_str(&format!(" and contributor = {}", who_cql(u)));
+        }
         // #679: a cursor is the agent's for this target and this query only — the query as the
         // agent asked it: `--since 3d` is the same listing a minute later
         let key = format!(
@@ -474,7 +478,14 @@ impl Confluence {
         };
         let cursor = match call.arg_str("cursor").filter(|c| !c.is_empty()) {
             None => None,
-            Some(c) => Some(cursor::take(&key, c).map_err(bad)?),
+            Some(c) => {
+                let (c, asked) = cursor::take(&key, c).map_err(bad)?;
+                // the query the cursor was given for, its `--since` from the first page (#673)
+                if let Some(q) = asked {
+                    cql = q;
+                }
+                Some(c)
+            }
         };
         let api = Api::new(call)?;
         let found = api.search(&cql, limit as u64, cursor.as_deref()).await?;
@@ -490,7 +501,14 @@ impl Confluence {
                 p
             } else {
                 match api.page(&p.id, false).await {
-                    Ok(Some(q)) if q.id == p.id => q,
+                    // #673: Cloud's page by id (v2) has no `version.when` / `by` or `history`:
+                    // the search's are kept
+                    Ok(Some(q)) if q.id == p.id => Page {
+                        updated: q.updated.or(p.updated),
+                        updated_by: q.updated_by.or(p.updated_by),
+                        author: q.author.or(p.author),
+                        ..q
+                    },
                     _ => p,
                 }
             };
@@ -503,7 +521,7 @@ impl Confluence {
         // the message goes where the gateway does not check: the service's cursor only as a
         // number, any other behind an id of the sidecar's (#679)
         let more = found.next.is_some();
-        let next = found.next.and_then(|c| cursor::give(&key, c));
+        let next = found.next.and_then(|c| cursor::give(&key, c, &cql));
         let returned = items.len() + found.skipped;
         let message = if kept == 0 && returned > 0 {
             Some(all_left_out(returned, next.as_deref(), more))
@@ -837,7 +855,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
-             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by` is refused: Confluence cannot filter on who changed a page last. Each item shows `updated`, `updated_by` and `author`.\n\n\
+             `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight UTC, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). Each item shows `updated`, `updated_by` and `author`.\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
@@ -872,7 +890,10 @@ impl Builtin for Confluence {
             .chain(since::args())
             .chain([
                 since::who_arg("author", "Created by: me, or the author.id a listing shows"),
-                since::who_arg("updated-by", "Not supported for Confluence; refused"),
+                since::who_arg(
+                    "updated-by",
+                    "Has a change by them, at any time (CQL contributor): me, or an id a listing shows",
+                ),
             ])
             .collect::<Vec<_>>()
         };

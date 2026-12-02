@@ -120,7 +120,7 @@ Each permission is granted on its own, per target (`allow`).
 | `--since <when>` | Changed at or after it, to the minute | `lastmodified >= now("-<minutes>m")` |
 | `--sort updated` | Newest change first | `order by lastmodified desc` |
 | `--author <who>` | Created by them | `creator = …` |
-| `--updated-by <who>` | Refused: CQL can filter on who ever edited a page (`contributor`), not on who changed it last | — |
+| `--updated-by <who>` | Has a change by them: created or edited it, at any time (not only the last change, and not bounded by `--since`), as Jira's `updatedBy()` | `contributor = …` |
 
 - `<when>`: a date (`2026-12-01`, midnight UTC), a date-time with its zone
   (`2026-12-01T09:00+09:00`, `…Z`), or a span back from now (`12h`, `3d`, `2w`). Anything else is

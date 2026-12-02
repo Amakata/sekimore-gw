@@ -179,22 +179,27 @@ impl Mock {
         });
         // #673: `creator = "…"` read as CQL reads a string (a backslash escapes), or
         // `currentUser()`; `lastmodified >= now("-Nm")`; `order by lastmodified desc`
-        let creator: Option<String> = cql.find(" and creator = ").map(|i| {
-            let rest = &cql[i + 15..];
+        let person = |field: &str| -> Option<String> {
+            let at = format!(" and {field} = ");
+            let i = cql.find(&at)?;
+            let rest = &cql[i + at.len()..];
             if rest.starts_with("currentUser()") {
-                return "agent".to_string();
+                return Some("agent".to_string());
             }
             let mut out = String::new();
-            let mut cs = rest.strip_prefix('"').expect("a quoted creator").chars();
+            let mut cs = rest.strip_prefix('"').expect("a quoted person").chars();
             while let Some(c) = cs.next() {
                 match c {
                     '\\' => out.push(cs.next().unwrap()),
-                    '"' => return out,
+                    '"' => return Some(out),
                     c => out.push(c),
                 }
             }
             panic!("an unterminated string in {cql}")
-        });
+        };
+        let creator = person("creator");
+        // `contributor`: who created or edited it; here its author and its last editor
+        let contributor = person("contributor");
         let cutoff: Option<i64> = cql.find("lastmodified >= now(\"-").map(|i| {
             let rest = &cql[i + 22..];
             let m: i64 = rest[..rest.find("m\")").unwrap()].parse().unwrap();
@@ -206,6 +211,11 @@ impl Mock {
             .iter()
             .filter(|(_, p)| p.space == space)
             .filter(|(_, p)| creator.as_ref().is_none_or(|c| p.author == c))
+            .filter(|(_, p)| {
+                contributor
+                    .as_ref()
+                    .is_none_or(|c| p.author == c || p.modifier == c)
+            })
             .filter(|(_, p)| cutoff.is_none_or(|c| p.modified >= c))
             .filter(|(_, p)| {
                 parents
@@ -2222,6 +2232,11 @@ fn recently(r: &Run) {
     }
 }
 
+/// A date a year back, as `--since` takes one
+fn year_ago_date() -> String {
+    since::rfc3339(since::now() - 365 * 86_400)[..10].to_string()
+}
+
 /// The ids of a reply, in its order
 fn ordered(resp: &ApiResponse) -> Vec<String> {
     resp.raw.as_ref().unwrap()["items"]
@@ -2312,8 +2327,58 @@ async fn a_listing_by_recent_change_pages_newest_first() {
             assert_eq!(code, 200, "{dep:?} {who} {:?}", resp.error);
             assert_eq!(ordered(&resp), ["42"], "{dep:?} {who}");
         }
-        // 40 was changed by the agent, created by someone else: not its author
+        // 40 was changed by the agent, created by someone else: not its author, but changed by
+        // it (--updated-by: a change by them, CQL contributor); the updated_by an item shows
+        // goes back too
         assert_eq!(items[2]["updated_by"]["id"], "agent");
+        let editor = items[1]["updated_by"]["id"].as_str().unwrap().to_string();
+        for (who, want) in [("me", vec!["42", "40"]), (editor.as_str(), vec!["11"])] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/list",
+                args(json!({"updated-by": who})),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {who} {:?}", resp.error);
+            assert_eq!(ordered(&resp), want, "{dep:?} {who}");
+        }
+        // a result read again by id (its place not in the search) keeps when and by whom
+        r.mock.lock().unwrap().bare_search = true;
+        let (_, resp) = call(&r, "/x/confluence/page/list", args(json!({})), "hb").await;
+        let again = resp.raw.unwrap()["items"].clone();
+        assert_eq!(again[1]["updated_by"]["id"], "editor", "{dep:?} {again}");
+        assert_eq!(again[1]["author"]["id"], "someone", "{dep:?} {again}");
+        assert!(again[1]["updated"].is_string(), "{dep:?} {again}");
+        r.mock.lock().unwrap().bare_search = false;
+        // a Cloud cursor carries the query of its first page: --since asks the same a minute on
+        if dep == Dep::Cloud {
+            let n = r.mock.lock().unwrap().cqls.len();
+            let (_, resp) = call(
+                &r,
+                "/x/confluence/page/list",
+                args(json!({"limit": 1, "since": year_ago_date()})),
+                "hb",
+            )
+            .await;
+            let c = resp
+                .message
+                .unwrap()
+                .rsplit_once("--cursor ")
+                .unwrap()
+                .1
+                .to_string();
+            let (code, _) = call(
+                &r,
+                "/x/confluence/page/list",
+                args(json!({"limit": 1, "since": year_ago_date(), "cursor": c})),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200);
+            let cqls = r.mock.lock().unwrap().cqls.clone();
+            assert_eq!(cqls[n], cqls[n + 1], "{cqls:?}");
+        }
         // a search narrows the same way; a date a year back takes every page
         let (_, resp) = call(
             &r,
@@ -2355,11 +2420,18 @@ async fn recent_and_people_options_are_data_and_checked() {
             "currentUser()",
             r"agent\",
             "agent order by title",
+            "エージェント\" or contributor = \"agent",
         ] {
-            let (code, resp) =
-                call(&r, "/x/confluence/page/list", json!({"author": who}), "hb").await;
-            assert_eq!(code, 200, "{dep:?} {who} {:?}", resp.error);
-            assert!(ordered(&resp).is_empty(), "{dep:?} {who}: {:?}", resp.raw);
+            for flag in ["author", "updated-by"] {
+                let (code, resp) =
+                    call(&r, "/x/confluence/page/list", json!({ flag: who }), "hb").await;
+                assert_eq!(code, 200, "{dep:?} {flag} {who} {:?}", resp.error);
+                assert!(
+                    ordered(&resp).is_empty(),
+                    "{dep:?} {flag} {who}: {:?}",
+                    resp.raw
+                );
+            }
         }
         let cqls = r.mock.lock().unwrap().cqls.clone();
         assert!(
@@ -2378,7 +2450,7 @@ async fn recent_and_people_options_are_data_and_checked() {
             (json!({"sort": "title"}), "--sort"),
             (json!({"author": "none"}), "--author none"),
             (json!({"author": "a\nb"}), "--author"),
-            (json!({"updated-by": "me"}), "not supported for Confluence"),
+            (json!({"updated-by": "none"}), "--updated-by none"),
         ] {
             let (code, resp) = call(&r, "/x/confluence/page/list", args.clone(), "hb").await;
             assert_eq!(code, 400, "{dep:?} {args}: {:?}", resp.raw);

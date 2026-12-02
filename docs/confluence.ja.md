@@ -119,7 +119,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `--since <when>` | その時刻以降に変わったもの（分単位） | `lastmodified >= now("-<分>m")` |
 | `--sort updated` | 新しく変わった順 | `order by lastmodified desc` |
 | `--author <who>` | その人が作った | `creator = …` |
-| `--updated-by <who>` | 拒否する。CQL で絞れるのは一度でも編集した人（`contributor`）で、最後に変えた人ではない | — |
+| `--updated-by <who>` | その人の変更がある。作成または編集したことがあるもの（最後の変更に限らず、`--since` の期間にも限らない）。Jira の `updatedBy()` と同じ意味 | `contributor = …` |
 
 - `<when>`: 日付（`2026-12-01`。UTC の 0 時）、ゾーン付きの日時（`2026-12-01T09:00+09:00`、`…Z`）、
   今からさかのぼる期間（`12h`、`3d`、`2w`）。それ以外は拒否する。Confluence の現在時刻からの分で
