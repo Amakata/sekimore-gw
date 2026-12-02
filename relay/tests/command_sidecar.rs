@@ -278,7 +278,6 @@ async fn a_sidecar_that_claims_more_than_it_was_given_is_not_connected() {
 #[tokio::test]
 async fn a_sidecar_of_another_protocol_is_not_connected_and_says_what_to_update() {
     for (protocol, says) in [
-        (Value::Null, "update the notes sidecar"),
         (json!(0), "update the notes sidecar"),
         (json!(2), "update the gateway"),
     ] {
@@ -297,16 +296,41 @@ async fn a_sidecar_of_another_protocol_is_not_connected_and_says_what_to_update(
         assert!(msg.contains(says), "{msg}");
         assert!(msg.contains("speaks protocol 1"), "the gateway's: {msg}");
         assert!(msg.contains("notes 1.0.0"), "the sidecar's: {msg}");
-        if protocol.is_number() {
-            assert!(
-                msg.contains(&format!("speaks protocol {protocol},")),
-                "{msg}"
-            );
-        }
+        assert!(
+            msg.contains(&format!("speaks protocol {protocol},")),
+            "{msg}"
+        );
         assert!(commands_sent(&r.seen).is_empty());
         let (path, headers) = r.seen.lock().unwrap()[0].clone();
         assert_eq!(path, "/describe");
         assert_eq!(headers["sekimore-protocol"], "1");
+    }
+}
+
+/// #594: a sidecar of 0.3.0 or 0.3.1 sends no `protocol`. It is used as it was by a 0.3.1
+/// gateway, without optional features: what it sends as features is not read.
+#[tokio::test]
+async fn a_sidecar_without_a_protocol_version_is_used_as_before() {
+    for protocol in [None, Some(Value::Null)] {
+        let mut d = describe();
+        match protocol {
+            None => {
+                d.as_object_mut().unwrap().remove("protocol");
+            }
+            Some(p) => d["protocol"] = p,
+        }
+        d["features"] = json!(["Not A Word"]);
+        let r = run(&["notes:write"], d, State::Set(SECRET.into())).await;
+        let (code, resp) = post(
+            r.f.addr,
+            "/x/notes/note/add",
+            Some(&r.f.token),
+            &add(json!("hi")),
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert_eq!(resp.message.as_deref(), Some("added hi"));
+        assert_eq!(commands_sent(&r.seen).len(), 1);
     }
 }
 

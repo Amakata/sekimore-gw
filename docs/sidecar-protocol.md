@@ -75,17 +75,22 @@ The gateway and the sidecar agree on a version before the first call.
    speaks protocol 1
    ```
 
-   A describe without `protocol` is from before versions were negotiated (0.3.0), and is refused
-   the same way: update the sidecar.
+   A describe without `protocol` is from before versions were negotiated (0.3.0, 0.3.1). It is
+   connected as that protocol ([below](#compatibility-rule)).
 
 `name`, `version`, `protocol` and `features` keep their meaning in every version: the gateway reads
 them first, so a sidecar of another version is told so rather than "not readable".
 
 | Protocol | Gateway | Changes |
 |---|---|---|
-| 1 | the first release after 0.3.0 | This document |
+| 1 | 0.3.2 | This document |
 
 ### Compatibility rule
+
+**No `protocol`** — a sidecar of 0.3.0 or 0.3.1. Connected as it was, without optional features
+(its `features` are not read); the gateway logs one line asking to update it. A forge relay sidecar
+of that age refuses a newer query with its own parse error, and the gateway refuses what needed
+the answer (503, never done unchecked). Write `protocol` in a new sidecar.
 
 **No version change** — either side may add, and the other ignores what it does not know:
 
@@ -147,7 +152,7 @@ Who the sidecar is and what it offers.
 |---|---|---|
 | `name` | yes | Must equal the key under `relay.sidecars` |
 | `version` | yes | Free text, logged |
-| `protocol` | yes | The protocol version it speaks ([above](#protocol-version)) |
+| `protocol` | yes | The protocol version it speaks ([above](#protocol-version)). Without it: [0.3.0](#compatibility-rule) |
 | `features` | no | The optional features it has. None are defined in protocol 1 |
 | `resources` | yes | The resources its permissions use |
 | `about` | no | One line for the sidecar's entry in `sgw-agent --help`. Without it, the entry lists the commands |
@@ -179,7 +184,7 @@ A **word** is lower-case letters, digits, `_` and `-`, starting with a letter.
 
 | Rule | Example refused |
 |---|---|
-| `protocol` is one the gateway speaks | no `protocol`, `"protocol": 2` |
+| `protocol`, when given, is one the gateway speaks | `"protocol": 2` |
 | a feature is a word | `"features": ["Batch V2"]` |
 | `name` equals the key under `relay.sidecars` | `"name": "memo"` under `relay.sidecars.notes` |
 | every resource is listed in `relay.sidecars.<name>.resources` | `"resources": ["notes", "s3"]` |

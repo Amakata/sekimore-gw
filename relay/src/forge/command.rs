@@ -23,7 +23,7 @@ use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::sidecar::{exchange, read_describe, CallRecord, Describe, WireError};
+use super::sidecar::{exchange, protocol_of, read_describe, CallRecord, Describe, WireError};
 use crate::api::types::ApiResponse;
 use crate::api::ApiError;
 use crate::audit::{Actor, Audit};
@@ -442,11 +442,11 @@ impl CommandSidecar {
         let d = read_describe(&raw, &self.name).map_err(|e| self.refused(e))?;
         check_describe(&d, &self.name, &self.declared).map_err(|e| self.refused(e))?;
         log::info!(
-            "{} sidecar {} at {} (protocol {}{}): {} command(s) on {}",
+            "{} sidecar {} at {} ({}{}): {} command(s) on {}",
             self.name,
             d.version,
             self.socket.display(),
-            d.protocol.unwrap_or_default(),
+            protocol_of(&d),
             if d.features.is_empty() {
                 String::new()
             } else {

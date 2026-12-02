@@ -410,12 +410,15 @@ func refusals(t *testing.T, raw []byte, name string, declared []string) []string
 		return []string{"name, version, resources and guide are required"}
 	}
 	var out []string
-	if d.Protocol == nil || !slices.Contains(gatewayProtocols, *d.Protocol) {
-		out = append(out, "a protocol the gateway does not speak")
-	}
-	for _, f := range d.Features {
-		if !word.MatchString(f) {
-			out = append(out, "feature "+f)
+	// no protocol: a sidecar of 0.3.0 or 0.3.1, accepted without features
+	if d.Protocol != nil {
+		if !slices.Contains(gatewayProtocols, *d.Protocol) {
+			out = append(out, "a protocol the gateway does not speak")
+		}
+		for _, f := range d.Features {
+			if !word.MatchString(f) {
+				out = append(out, "feature "+f)
+			}
 		}
 	}
 	if *d.Name != name {
@@ -518,13 +521,17 @@ func TestTheCopyOfTheRulesRefusesWhatTheGatewayRefuses(t *testing.T) {
 	if got := refusals(t, []byte(base), "notes", declared); len(got) > 0 {
 		t.Fatalf("the base is refused: %v", got)
 	}
+	unversioned := strings.Replace(base, `"protocol": 1, `, "", 1)
+	if got := refusals(t, []byte(unversioned), "notes", declared); len(got) > 0 {
+		t.Fatalf("a describe without protocol is refused: %v", got)
+	}
 	cmd := func(fields string) string {
 		return `{"commands": [{"name": "note add", "about": "x", "permission": "notes:write"` + fields + `}]}`
 	}
 	for _, change := range []string{
 		`{"name": "memo"}`,
 		`{"version": null}`,
-		`{"protocol": null}`,
+		`{"protocol": 0}`,
 		`{"protocol": 2}`,
 		`{"features": ["Not A Word"]}`,
 		`{"guide": " "}`,

@@ -83,31 +83,54 @@ struct Handshake {
     features: Vec<String>,
 }
 
-/// #594: a sidecar's `/describe`, read when its protocol is one this gateway speaks. The error is
+/// #594: a sidecar's `/describe`, read when the gateway can work with its protocol. The error is
 /// for the operator: what is wrong and what to update.
+///
+/// A describe without `protocol` is from before versions were negotiated (0.3.0, 0.3.1). It is
+/// accepted as that protocol, without optional features, and one line asks to update it.
 pub fn read_describe(raw: &[u8], name: &str) -> Result<Describe, String> {
     let h: Handshake =
         serde_json::from_slice(raw).map_err(|e| format!("its /describe is not readable: {e}"))?;
     check_protocol(&h, name)?;
-    serde_json::from_slice(raw).map_err(|e| format!("its /describe is not readable: {e}"))
+    let mut d: Describe =
+        serde_json::from_slice(raw).map_err(|e| format!("its /describe is not readable: {e}"))?;
+    if d.protocol.is_none() {
+        d.features.clear();
+        log::warn!(
+            "the {name} sidecar ({name} {}) speaks no protocol version, so it is used as a sidecar of 0.3.0; update it to the gateway's release (sekimore-gw {}), then run `sgw recreate`",
+            d.version.escape_debug(),
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
+    Ok(d)
+}
+
+/// How a describe's protocol is logged.
+pub(crate) fn protocol_of(d: &Describe) -> String {
+    match d.protocol {
+        Some(p) => format!("protocol {p}"),
+        None => "no protocol (0.3.0)".into(),
+    }
 }
 
 /// #594: whether the gateway can work with the protocol a sidecar names and, when it cannot, what
-/// to update. A describe without `protocol` is from before versions were negotiated. A feature is
-/// a word; one the gateway does not know is ignored.
+/// to update. A feature is a word; one the gateway does not know is ignored.
 fn check_protocol(d: &Handshake, name: &str) -> Result<(), String> {
+    // before versions were negotiated: no features, and nothing more to check
+    let Some(p) = d.protocol else {
+        return Ok(());
+    };
     if let Some(f) = d.features.iter().find(|f| !crate::config::valid_word(f)) {
         return Err(format!(
             "feature {f:?} must be lower-case letters, digits, _ and -, starting with a letter"
         ));
     }
+    if PROTOCOLS.contains(&p) {
+        return Ok(());
+    }
     let newest = PROTOCOLS[PROTOCOLS.len() - 1];
-    let theirs = match d.protocol {
-        Some(p) if PROTOCOLS.contains(&p) => return Ok(()),
-        Some(p) => format!("protocol {p}"),
-        None => "no protocol version (it was built before versions were negotiated)".into(),
-    };
-    let update = if d.protocol.is_some_and(|p| p > newest) {
+    let theirs = format!("protocol {p}");
+    let update = if p > newest {
         format!("update the gateway (sgw update, then sgw recreate), or use a {name} sidecar that speaks protocol {newest}")
     } else {
         format!("update the {name} sidecar to one that speaks protocol {newest}, then ask a human to run `sgw recreate`")
@@ -464,11 +487,11 @@ impl SocketRelay {
             ));
         }
         log::info!(
-            "{} relay sidecar {} at {} speaks protocol {} and serves {}",
+            "{} relay sidecar {} at {} speaks {} and serves {}",
             self.name,
             d.version,
             self.socket.display(),
-            d.protocol.unwrap_or_default(),
+            protocol_of(&d),
             d.resources.join(" ")
         );
         let d = Arc::new(d);
@@ -492,7 +515,11 @@ impl SocketRelay {
         }
     }
 
-    async fn post<T: Serialize>(&self, path: &str, body: &T) -> Result<Reply, ApiError> {
+    async fn post<T: Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+    ) -> Result<(Arc<Describe>, Reply), ApiError> {
         let d = self.check().await?;
         let bytes = serde_json::to_vec(body).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -522,7 +549,7 @@ impl SocketRelay {
         if let Some(what) = &reply.unsupported {
             return Err(self.unsupported(&d, what).await);
         }
-        Ok(reply)
+        Ok((d, reply))
     }
 
     /// #485: fetch what the sidecar could not reach, and finish the operation with it. Only for
@@ -543,6 +570,23 @@ impl SocketRelay {
             .fetch(&f.url, CI_LOG_CAP, &[("sidecar", &self.name)])
             .await?;
         Ok(f.then.finish(&body))
+    }
+
+    /// A sidecar without a protocol version (0.3.0, 0.3.1) refuses a query added after it as a
+    /// request it cannot read. Said plainly, since the decision that needed the answer is not made
+    /// (#553: `pr merge`).
+    fn older_than_the_gateway(&self, query: &Query, e: &WireError) -> Option<ApiError> {
+        let kind = serde_json::to_value(query).ok()?;
+        let kind = kind.get("query")?.as_str()?;
+        let unknown = e.status == StatusCode::BAD_REQUEST.as_u16()
+            && e.message.contains(&format!("unknown variant `{kind}`"));
+        unknown.then(|| ApiError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!(
+                "the {name} relay sidecar is older than the gateway and cannot answer {kind}, so the operation is not done; ask a human to run `sgw recreate`, which moves the gateway and the sekimore-{name} service to one version",
+                name = self.name
+            ),
+        })
     }
 
     fn missing(&self, what: &str) -> ApiError {
@@ -570,7 +614,7 @@ impl ForgeRelay for SocketRelay {
             req: req.clone(),
             resolved: resolved.clone(),
         };
-        let reply = self.post("/call", &body).await?;
+        let (_, reply) = self.post("/call", &body).await?;
         if let Some(e) = reply.error {
             return Err(e.into_api());
         }
@@ -587,9 +631,15 @@ impl ForgeRelay for SocketRelay {
             token: self.token().await?,
             grant: grant.map(WireGrant::of),
         };
-        let reply = self.post("/query", &body).await?;
+        let (d, reply) = self.post("/query", &body).await?;
         if let Some(e) = reply.error {
-            return Err(e.into_api());
+            // a sidecar without a protocol version answers a query it does not know with its own
+            // parse error, not `unsupported`
+            let older = d
+                .protocol
+                .is_none()
+                .then(|| self.older_than_the_gateway(query, &e));
+            return Err(older.flatten().unwrap_or_else(|| e.into_api()));
         }
         reply.answer.ok_or_else(|| self.missing("answer"))
     }
@@ -612,7 +662,7 @@ impl ForgeRelay for SocketRelay {
             title: title.to_string(),
             body: body.to_string(),
         };
-        let reply = self
+        let (_, reply) = self
             .post("/open-pr", &req)
             .await
             .map_err(OpenPrError::CreateFailed)?;

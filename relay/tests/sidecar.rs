@@ -238,6 +238,16 @@ async fn scripted_sidecar_with(
     query: Answering,
     call: Answering,
 ) -> Seen {
+    scripted_sidecar_of(sock, serde_json::json!(1), query, call).await
+}
+
+/// The same, with `protocol` in its describe (`null`: a sidecar of 0.3.0 or 0.3.1, which sends none).
+async fn scripted_sidecar_of(
+    sock: std::path::PathBuf,
+    protocol: serde_json::Value,
+    query: Answering,
+    call: Answering,
+) -> Seen {
     use http_body_util::BodyExt;
     let seen: Seen = Default::default();
     let listener = sidecar::bind(&sock).unwrap();
@@ -248,20 +258,28 @@ async fn scripted_sidecar_with(
                 return;
             };
             let kept = kept.clone();
+            let protocol = protocol.clone();
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(
                     move |req: hyper::Request<hyper::body::Incoming>| {
                         let kept = kept.clone();
+                        let protocol = protocol.clone();
                         async move {
                             let path = req.uri().path().to_string();
                             let body = req.into_body().collect().await.unwrap().to_bytes();
                             let body: serde_json::Value =
                                 serde_json::from_slice(&body).unwrap_or_default();
                             let reply = match path.as_str() {
-                                "/describe" => serde_json::json!({
-                                    "name": "github", "version": "0", "protocol": 1, "guide": "g",
-                                    "resources": ["pr", "issue", "project", "repo", "ci", "release", "search", "security"]
-                                }),
+                                "/describe" => {
+                                    let mut d = serde_json::json!({
+                                        "name": "github", "version": "0", "guide": "g",
+                                        "resources": ["pr", "issue", "project", "repo", "ci", "release", "search", "security"]
+                                    });
+                                    if !protocol.is_null() {
+                                        d["protocol"] = protocol;
+                                    }
+                                    d
+                                }
                                 "/query" => query(&body["query"]),
                                 _ => call(&body),
                             };
@@ -363,6 +381,77 @@ async fn a_sidecar_older_than_the_merge_check_fails_the_merge_and_says_so() {
     assert!(calls(&seen).is_empty(), "nothing was merged");
 }
 
+/// #594: a github sidecar of 0.3.0 or 0.3.1 (no `protocol` in its describe) beside a newer
+/// gateway, as `sgw update` can leave it (#645), keeps working as it did beside a 0.3.1 gateway.
+#[tokio::test]
+async fn a_sidecar_without_a_protocol_version_is_used_as_before() {
+    fn target(q: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"answer": {"merge_target": {
+            "number": q["number"], "base": "main", "head": "sekimore/topic",
+            "head_repo": "LibOrg/awesome-lib", "head_sha": "c0ffee"
+        }}})
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("github.sock");
+    let seen = scripted_sidecar_of(
+        sock.clone(),
+        serde_json::Value::Null,
+        target,
+        |_| serde_json::json!({"response": {"ok": true, "message": "merged"}}),
+    )
+    .await;
+    let (code, err) = merge_through(sock, 42).await;
+    assert_eq!(code, 200, "{err}");
+    let calls = calls(&seen);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["resolved"]["merge_target"]["head_sha"], "c0ffee");
+}
+
+/// #594: a github sidecar of 0.3.0 (no `protocol`, and no `merge_target` yet) answers the merge
+/// check's question with its own parse error. The merge is refused as 0.3.1 refused it, never
+/// made unchecked.
+#[tokio::test]
+async fn a_sidecar_without_a_protocol_version_and_the_merge_check_refuses_the_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("github.sock");
+    // what the old sidecar answers: its own parse error, as a 400 in `error`
+    let seen = scripted_sidecar_of(
+        sock.clone(),
+        serde_json::Value::Null,
+        |q| match serde_json::from_value::<QueryBefore553>(q.clone()) {
+            Ok(_) => serde_json::json!({"answer": {"bool": true}}),
+            Err(e) => serde_json::json!({"error": {"status": 400, "message": e.to_string()}}),
+        },
+        |_| serde_json::json!({"response": {"ok": true, "message": "merged"}}),
+    )
+    .await;
+    let (code, err) = merge_through(sock, 42).await;
+    assert_eq!(code, 503, "{err}");
+    assert!(err.contains("older than the gateway"), "{err}");
+    assert!(err.contains("merge_target"), "{err}");
+    assert!(err.contains("sgw recreate"), "{err}");
+    assert!(calls(&seen).is_empty(), "nothing was merged");
+}
+
+/// #594: only a sidecar without a protocol version is read for "unknown variant". One that speaks
+/// a protocol answers with `unsupported`; its errors are passed on as they are. Still not merged.
+#[tokio::test]
+async fn a_protocol_sidecars_error_is_passed_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("github.sock");
+    let seen = scripted_sidecar(sock.clone(), |q| {
+        match serde_json::from_value::<QueryBefore553>(q.clone()) {
+            Ok(_) => serde_json::json!({"answer": {"bool": true}}),
+            Err(e) => serde_json::json!({"error": {"status": 400, "message": e.to_string()}}),
+        }
+    })
+    .await;
+    let (code, err) = merge_through(sock, 42).await;
+    assert_eq!(code, 400, "{err}");
+    assert!(err.contains("unknown variant"), "{err}");
+    assert!(calls(&seen).is_empty(), "nothing was merged");
+}
+
 /// #594: the gateway's own sidecar answers a query or an operation it does not have as
 /// unsupported — not as a request it could not read — and one it has but cannot read as a 400.
 #[tokio::test]
@@ -431,7 +520,7 @@ async fn the_sidecar_answers_what_it_does_not_have_as_unsupported() {
 #[tokio::test]
 async fn a_forge_sidecar_of_another_protocol_is_not_connected() {
     for (protocol, says) in [
-        (serde_json::Value::Null, "update the github sidecar"),
+        (serde_json::json!(0), "update the github sidecar"),
         (serde_json::json!(2), "update the gateway"),
     ] {
         let dir = tempfile::tempdir().unwrap();
