@@ -49,7 +49,7 @@ sekimore pr files --number N                                  [pr:read]  the fil
 sekimore pr diff --number N [--path p]                        [pr:read]  one file of the diff, with line numbers
                                                               #   pass these numbers to pr review --comment
                                                               #   --before <previous end> for the rest
-sekimore pr list [--state open]                               [pr:read]
+sekimore pr list [--state open]                               [pr:read]  number, state, title, author, branches; assignees when it has any
 sekimore pr status --number N                                 [pr:read]  CI checks (--json for machine-readable output)
 sekimore pr merge --number N                                  [pr:merge]  --method squash|merge|rebase if the repository requires one
                                                               #   --delete-branch also deletes the head branch, if the operator allows it
@@ -89,7 +89,8 @@ sekimore security reopen --number N                           [security:dismiss]
 sekimore issue create --title "…" --body="…" [--labels a,b]   [issue:create]
 sekimore issue view --number N                                [issue:read]  title, body, labels, assignees
 sekimore issue comments --number N                            [issue:read]
-sekimore issue list [--state open] [--labels bug]             [issue:read]
+sekimore issue list [--state open] [--labels bug]             [issue:read]  number, state, title, author, comments; assignees when it has any
+                                                              #   --assignee alice for one person's; --json carries assignees as logins
 sekimore issue update --number N [--title "…"] [--body="…"]    [issue:update]  the body is the change instruction; do not rewrite what a person wrote
 sekimore issue tasks --number N [--comment-id C]              [issue:read]  the task-list boxes, each with its id
 sekimore issue check --number N --match "text"                [issue:check]  tick one box instead of rewriting the body
