@@ -1000,6 +1000,12 @@ impl SidecarConfig {
                     .to_string(),
             ));
         }
+        if self.builtin.is_some() || self.host.is_some() || self.deployment.is_some() {
+            return Err(bad(
+                "builtin, host and deployment are for a built-in command sidecar; a forge relay is built in already"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 

@@ -345,4 +345,15 @@ async fn a_built_in_s_configuration_is_checked_when_it_is_loaded() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("for a built-in sidecar"), "{e}");
+    // and never on the forge relay
+    let text = config(sock, "").replace(
+        "  sidecars:\n",
+        "  sidecars:\n    github: { socket: /run/s/gh.sock, resources: [pr], builtin: echo }\n",
+    );
+    let e = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("a forge relay is built in already"), "{e}");
 }

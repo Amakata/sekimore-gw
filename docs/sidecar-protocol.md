@@ -439,7 +439,7 @@ exclusion wins.** The gateway applies it, at locate and on every reply item.
 | An item's place against the target (root, subtree, exclusions, labels, kind) | the gateway, from `scope` |
 | An item's `scope` itself: which project or page tree it is in, at the time of the call | **the built-in sidecar**, from the service (its upstream calls are audited) |
 | A search or a listing asks the service within the target (no subprojects unless granted) | **the built-in sidecar**; the gateway still drops what comes back outside |
-| `/locate` names every item the command will act on, and the command acts on those | **the built-in sidecar** |
+| `/locate` names every item the command will act on, and the command acts on those; an item moved between the two is checked again by the built-in where the service lets it | **the built-in sidecar** |
 | The sidecar reaches only `relay.sidecars.<name>.host` | **the built-in sidecar**'s client; the 443 passthrough routes by name and cannot tell which container dialed |
 | `message` | not checked: one or a few sentences the built-in writes |
 
