@@ -227,7 +227,14 @@ pub struct Call {
     pub local: Option<String>,
     /// #670: `--json`: the reply as JSON, never as lines
     pub json: bool,
+    /// #709: a command that reads (its permission is `read`): an empty reply prints as
+    /// `(no results)`. A write whose item the gateway held back answers with no item too, and
+    /// that is not an empty listing
+    pub listing: bool,
 }
+
+/// #709: the permission a target grants reading by, in every built-in kind
+const READ: &str = "read";
 
 /// #670: the CLI's flag for a reply as JSON
 const JSON_ARG: &str = "json";
@@ -277,6 +284,7 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
             target: String::new(),
             local: Some(targets_text(r)),
             json: false,
+            listing: false,
         });
     }
     let c = r.commands.iter().find(|c| c.spec.name == joined)?;
@@ -309,6 +317,7 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
         target,
         local: None,
         json,
+        listing: c.spec.permission == READ,
     })
 }
 
@@ -333,7 +342,7 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     if !resp.ok {
         anyhow::bail!("{}", resp.error.unwrap_or_else(|| "failed".into()));
     }
-    match render_target_reply(&resp, call.json) {
+    match render_reply(&resp, call.json, call.listing) {
         Some(text) => println!("{text}"),
         None => print_response(&resp),
     }
@@ -343,10 +352,10 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
 /// #670: a reply whose every item carries a `line` (`page tree`): those lines, one under the
 /// other, as the drawn tree. #709: no items at all, [`NOTHING`]: an empty listing reads as a
 /// listing, whatever kind of item it would have held. `None`: not such a reply.
-fn lines_of(items: &[Value]) -> Option<String> {
-    // #709: nothing came back: one line saying so, as a listing with results prints lines
+fn lines_of(items: &[Value], listing: bool) -> Option<String> {
+    // #709: an empty listing: one line saying so, as a listing with results prints lines
     if items.is_empty() {
-        return Some(NOTHING.to_string());
+        return listing.then(|| NOTHING.to_string());
     }
     let lines: Option<Vec<&str>> = items.iter().map(|i| i["line"].as_str()).collect();
     // a line is one line: a newline inside one (a title, say) would draw a page that is not there
@@ -375,6 +384,16 @@ pub const NOTHING: &str = "(no results)";
 /// breaks and tabs are left out, since it is the service's untrusted text. What the agent sees is
 /// this.
 pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) -> Option<String> {
+    render_reply(resp, json, true)
+}
+
+/// [`render_target_reply`], for a listing or not (#709): an empty reply to a command that is not
+/// a listing prints as the JSON it is, `"items": []` with the message.
+pub fn render_reply(
+    resp: &crate::api::types::ApiResponse,
+    json: bool,
+    listing: bool,
+) -> Option<String> {
     let raw = resp.raw.as_ref()?;
     raw.get("target")?.as_str()?;
     let items = raw.get("items")?.as_array()?;
@@ -383,7 +402,7 @@ pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) ->
     if json {
         return Some(json_reply(raw, resp.message.as_deref()));
     }
-    let mut text = match lines_of(items) {
+    let mut text = match lines_of(items, listing) {
         Some(lines) => lines,
         None => {
             let mut raw = raw.clone();
@@ -588,6 +607,9 @@ mod tests {
             ..tricky
         };
         assert_eq!(render_target_reply(&empty, false).unwrap(), NOTHING);
+        // #709: a show or a write whose item was held back is not an empty listing
+        let held = render_reply(&empty, false, false).unwrap();
+        assert!(held.contains("\"items\": []"), "{held}");
         assert!(render_target_reply(&empty, true)
             .unwrap()
             .contains("\"items\": []"));
@@ -724,6 +746,8 @@ mod tests {
                 target: String::new(),
                 local: None,
                 json: false,
+                // a write: an empty reply is not an empty listing
+                listing: false,
             })
         );
         // a required argument is required on the command line too, and an int is an int

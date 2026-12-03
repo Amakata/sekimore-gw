@@ -3174,8 +3174,9 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         let (_, resp) = show(json!({"max": size})).await;
         assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
         let (_, item, _) = shown_part(&resp, "text");
-        // #709: the whole page says it is complete
+        // #709: the whole page says it is complete, and is no part
         assert_eq!(item["complete"], true, "{dep:?} {item}");
+        assert!(item.get("part").is_none(), "{dep:?} {item}");
         let (_, resp) = show(json!({"max": size - 1})).await;
         assert!(resp
             .message
@@ -3287,6 +3288,7 @@ async fn parts_printed_join_up_to_the_page() {
                     Some(n) => {
                         // #709: false while more remains
                         assert_eq!(item["complete"], false, "{dep:?} {max}");
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         let n: usize = n.split(' ').next().unwrap().parse().unwrap();
                         assert_eq!(n, at + part.chars().count(), "{dep:?} {max}: {m}");
                         at = n;
@@ -3294,6 +3296,8 @@ async fn parts_printed_join_up_to_the_page() {
                     None => {
                         // #709: the last part says so
                         assert_eq!(item["complete"], true, "{dep:?} {max}");
+                        // still a part: never a body on its own
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         assert!(item["offset"].as_u64().unwrap() > 0, "{dep:?} {max}");
                         break;
                     }
