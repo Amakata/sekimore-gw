@@ -4260,7 +4260,9 @@ async fn raw_adf_is_masked_and_stays_json() {
             {"type": "table", "content": [
                 {"type": "tableRow", "content": [cell("User", "tableHeader"), cell("Password", "tableHeader")]},
                 {"type": "tableRow", "content": [cell("svc", "tableCell"), cell("Tr0ub4dor9", "tableCell")]}
-            ]}
+            ]},
+            // escaped line breaks in the raw JSON: decoded before the rules read it
+            {"type": "codeBlock", "content": [{"type": "text", "text": "user: svc\npassword: Pl0ugh5x9\ntoken\tghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2"}]}
         ]
     });
     let cli = cli_for(&r).await;
@@ -4272,7 +4274,7 @@ async fn raw_adf_is_masked_and_stays_json() {
     )
     .await;
     assert_eq!(code, 0, "{err}");
-    for s in ["Hunter22x", "Tr0ub4dor9"] {
+    for s in ["Hunter22x", "Tr0ub4dor9", "Pl0ugh5x9", "a1B2a1B2"] {
         assert!(!raw.contains(s), "{s} in {raw}");
     }
     let body = raw

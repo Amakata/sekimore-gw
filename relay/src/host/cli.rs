@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use crate::cli::color::{paint_err, Tone};
 use crate::i18n::t;
 
-use super::docker::{Docker, Tty};
+use super::docker::{Docker, Sides, Tty};
 use super::{open, ops, passphrase, project};
 
 #[derive(Parser, Debug)]
@@ -58,9 +58,18 @@ macro_rules! passthrough {
             Recreate {
                 #[arg(long = "no-unlock", help = t("sgw.cmd.recreate.no_unlock"))]
                 no_unlock: bool,
+                #[arg(long, help = t("sgw.cmd.recreate.gateway"))]
+                gateway: bool,
+                #[arg(long, help = t("sgw.cmd.recreate.sidecars"))]
+                sidecars: bool,
             },
             #[command(hide = true, about = t("sgw.cmd.restart"))]
-            Restart,
+            Restart {
+                #[arg(long, help = t("sgw.cmd.restart.gateway"))]
+                gateway: bool,
+                #[arg(long, help = t("sgw.cmd.restart.sidecars"))]
+                sidecars: bool,
+            },
             #[command(hide = true, about = t("sgw.cmd.logs"))]
             Logs {
                 #[arg(long, default_value_t = 100, help = t("sgw.cmd.logs.tail"))]
@@ -329,11 +338,21 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         RedactTest { sidecar, file } => ops::redact_test(&docker, sidecar.as_deref(), &file),
         UnlockAuto => passphrase::unlock_auto(&docker, &proj.name()),
         KeychainSet => passphrase::keychain_set(&proj.name()),
-        Recreate { no_unlock } => {
+        Recreate {
+            no_unlock,
+            gateway,
+            sidecars,
+        } => {
             super::update::warn_on_pins(&proj);
-            ops::recreate(&docker, &proj.name(), no_unlock, no_tty)
+            let sides = Sides::from_flags(gateway, sidecars);
+            ops::recreate(&docker, &proj.name(), no_unlock, no_tty, sides)
         }
-        Restart => ops::restart(&docker, &proj.name(), no_tty),
+        Restart { gateway, sidecars } => ops::restart(
+            &docker,
+            &proj.name(),
+            no_tty,
+            Sides::from_flags(gateway, sidecars),
+        ),
         Logs { tail } => ops::logs(&docker, tail),
         Audit => ops::gateway(
             &docker,

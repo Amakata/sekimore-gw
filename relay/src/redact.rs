@@ -446,6 +446,20 @@ fn numeric_or_date(v: &str) -> bool {
         .all(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '.' | ':' | ',' | ' ' | 'T' | 'Z'))
 }
 
+/// Whether a table cell under a secret's name is one to mask. A cell of several paragraphs
+/// shows them joined by ` / ` (or by spaces), its headings with `#` marks: each part is judged
+/// as a value, so `### Prod / Hunter22x` is not taken for a sentence.
+fn cell_value_ok(cell: &str, strength: Strength) -> bool {
+    let unmark = |p: &str| p.trim().trim_start_matches('#').trim().to_string();
+    let whole = unmark(cell);
+    value_ok(&whole, strength)
+        || cell.split(" / ").map(unmark).any(|p| {
+            value_ok(&p, strength)
+                || p.split_whitespace()
+                    .any(|w| value_ok(w, strength) && token_like(w))
+        })
+}
+
 /// Whether a value found by a name of `strength` is one to mask.
 fn value_ok(raw: &str, strength: Strength) -> bool {
     let v = raw.trim().trim_matches(['"', '\'', '`']).trim();
@@ -628,10 +642,21 @@ pub fn notice(n: usize) -> String {
 
 /// A span to mask: byte offsets, and the rule that found it.
 #[derive(Debug, Clone)]
-struct Span {
-    start: usize,
-    end: usize,
-    rule: String,
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub rule: String,
+    /// Masked with quotes around the placeholder: a JSON number or literal, which must stay a
+    /// value
+    pub quote: bool,
+}
+
+/// #727: a text masked, and each span of the original that became one [`PLACEHOLDER`], in order
+/// and apart (byte offsets into the original).
+#[derive(Debug, Clone)]
+pub struct Masked {
+    pub text: String,
+    pub spans: Vec<Span>,
 }
 
 /// The rules of one built-in, compiled.
@@ -766,43 +791,45 @@ impl Redactor {
     }
 
     /// [`Self::mask`] with the work the name rules may take.
-    fn mask_within(&self, text: &str, mut budget: usize, counts: &mut Counts) -> String {
+    fn mask_within(&self, text: &str, budget: usize, counts: &mut Counts) -> String {
+        let m = self.mask_mapped_within(text, budget);
+        for s in &m.spans {
+            counts.add(&s.rule);
+        }
+        m.text
+    }
+
+    /// #727: [`Self::mask`], with where each mask is: what a text cut into parts after masking
+    /// needs, to place the parts and the headings in the masked text.
+    pub fn mask_mapped(&self, text: &str) -> Masked {
+        self.mask_mapped_within(text, text.len().saturating_mul(WORK_PER_BYTE) + WORK_BASE)
+    }
+
+    fn mask_mapped_within(&self, text: &str, mut budget: usize) -> Masked {
         match self.spans_within(text, &mut budget) {
-            Ok(spans) => self.apply(text, spans, counts),
+            Ok(spans) => self.apply(text, spans),
             // more work than a text of this size should take: shown as nothing rather than
             // shown unchecked
-            Err(()) if text.trim() == PLACEHOLDER => text.to_string(),
-            Err(()) => {
-                counts.add("unchecked");
-                PLACEHOLDER.to_string()
-            }
+            Err(()) if text.trim() == PLACEHOLDER => Masked {
+                text: text.to_string(),
+                spans: Vec::new(),
+            },
+            Err(()) => Masked {
+                text: PLACEHOLDER.to_string(),
+                spans: vec![Span {
+                    start: 0,
+                    end: text.len(),
+                    rule: "unchecked".into(),
+                    quote: false,
+                }],
+            },
         }
     }
 
     /// Every span to mask in `text`. A JSON document in it (Jira Cloud's raw ADF) is masked by
-    /// its structure: the text rules on each string's content alone, never across a quote, so
-    /// it stays valid JSON, and the structural rules on the document.
+    /// its structure: see [`json`].
     fn spans_within(&self, text: &str, budget: &mut usize) -> Result<Vec<Span>, ()> {
-        let mut spans = Vec::new();
-        for seg in json::segments(text, budget)? {
-            match seg {
-                json::Segment::Plain(a, b) => self.text_spans(text, a, b, &mut spans, budget)?,
-                json::Segment::Json(node) => {
-                    let mut strs = Vec::new();
-                    json::values(&node, &mut strs);
-                    for st in strs {
-                        let mut local = Vec::new();
-                        self.text_spans(text, st.start, st.end, &mut local, budget)?;
-                        for mut sp in local {
-                            json::off_escapes(text, st, &mut sp);
-                            spans.push(sp);
-                        }
-                    }
-                    self.json_spans(text, &node, &mut spans);
-                }
-            }
-        }
-        Ok(spans)
+        json::spans(self, text, budget)
     }
 
     /// The text rules on `text[a..b]`, as spans of `text`.
@@ -826,6 +853,7 @@ impl Redactor {
             start: s.start + a,
             end: s.end + a,
             rule: s.rule,
+            quote: false,
         }));
         Ok(())
     }
@@ -932,6 +960,7 @@ impl Redactor {
                         start: m.start(),
                         end: m.end(),
                         rule: r.name.to_string(),
+                        quote: false,
                     });
                 }
             }
@@ -944,6 +973,7 @@ impl Redactor {
                         start: m.start(),
                         end: m.end(),
                         rule: name.clone(),
+                        quote: false,
                     });
                 }
             }
@@ -1021,6 +1051,7 @@ impl Redactor {
                         start: a,
                         end: b,
                         rule: "key-value".into(),
+                        quote: false,
                     });
                 }
             }
@@ -1045,6 +1076,7 @@ impl Redactor {
                         start: a,
                         end: b,
                         rule: "key-value".into(),
+                        quote: false,
                     });
                 }
             }
@@ -1082,29 +1114,46 @@ impl Redactor {
     /// cell masked (a key/value table); a column of secrets cannot be told here.
     fn bare_pipe_cell_spans(&self, text: &str, out: &mut Vec<Span>) {
         let mut cells: Vec<(usize, usize)> = Vec::new();
+        // pairs of a cell and the next, where a row's line ends at a pipe and the next cell's
+        // text (a heading, a paragraph) is on the line below: ` | Password |` / `### X`
+        let mut pairs: Vec<((usize, usize), (usize, usize))> = Vec::new();
         let mut offset = 0;
         let mut in_cell = false;
+        let mut pending: Option<(usize, usize)> = None;
         for line in text.split_inclusive('\n') {
             let body = line.trim_end_matches(['\n', '\r']);
-            if body.trim() == "|" {
+            let t = body.trim();
+            if let Some(last) = pending.take() {
+                // the cell below is the line's text up to its next `|`: more cells may follow
+                if !t.is_empty() && !t.starts_with('|') {
+                    let end = body.find('|').unwrap_or(body.len());
+                    pairs.push((last, (offset, offset + end)));
+                }
+            }
+            if t == "|" {
                 in_cell = true;
-            } else if in_cell && !body.trim().is_empty() {
+            } else if in_cell && !t.is_empty() {
                 cells.push((offset, offset + body.len()));
                 in_cell = false;
             } else {
                 in_cell = false;
+                if t.len() > 1 && t.starts_with('|') && t.ends_with('|') {
+                    pending = pipe_cells(body, offset).last().copied();
+                }
             }
             offset += line.len();
         }
-        for w in cells.windows(2) {
+        pairs.extend(cells.windows(2).map(|w| (w[0], w[1])));
+        for w in pairs.iter().map(|(a, b)| [*a, *b]) {
             let (a, b) = w[0];
             if let Some(st) = self.secret_name(&text[a..b]) {
                 let (c, d) = trimmed_range(text, w[1].0, w[1].1);
-                if c < d && value_ok(&text[c..d], st) {
+                if c < d && cell_value_ok(&text[c..d], st) {
                     out.push(Span {
                         start: c,
                         end: d,
                         rule: "table".into(),
+                        quote: false,
                     });
                 }
             }
@@ -1128,11 +1177,12 @@ impl Redactor {
         let cell_text = |&(a, b): &(usize, usize)| strip_tags(&text[a..b]);
         let mask_cell = |cell: &(usize, usize), st: Strength, out: &mut Vec<Span>| {
             let (a, b) = trimmed_range(text, cell.0, cell.1);
-            if a < b && value_ok(&strip_tags(&text[a..b]), st) {
+            if a < b && cell_value_ok(&strip_tags(&text[a..b]), st) {
                 out.push(Span {
                     start: a,
                     end: b,
                     rule: "table".into(),
+                    quote: false,
                 });
             }
         };
@@ -1165,7 +1215,7 @@ impl Redactor {
 
     /// The spans kept (not allowed, not already the placeholder), overlaps joined, and the text
     /// with each replaced by the placeholder.
-    fn apply(&self, text: &str, mut spans: Vec<Span>, counts: &mut Counts) -> String {
+    fn apply(&self, text: &str, mut spans: Vec<Span>) -> Masked {
         let held: Vec<(usize, usize)> = text
             .match_indices(PLACEHOLDER)
             .map(|(i, p)| (i, i + p.len()))
@@ -1180,13 +1230,19 @@ impl Redactor {
             s.start < s.end && !overlaps_held(s) && !self.allowed(&text[s.start..s.end])
         });
         if spans.is_empty() {
-            return text.to_string();
+            return Masked {
+                text: text.to_string(),
+                spans,
+            };
         }
         spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         let mut merged: Vec<Span> = Vec::new();
         for s in spans {
             match merged.last_mut() {
-                Some(m) if s.start < m.end => m.end = m.end.max(s.end),
+                Some(m) if s.start < m.end => {
+                    m.end = m.end.max(s.end);
+                    m.quote |= s.quote;
+                }
                 _ => merged.push(s),
             }
         }
@@ -1194,12 +1250,20 @@ impl Redactor {
         let mut at = 0;
         for s in &merged {
             out.push_str(&text[at..s.start]);
-            out.push_str(PLACEHOLDER);
-            counts.add(&s.rule);
+            if s.quote {
+                out.push('"');
+                out.push_str(PLACEHOLDER);
+                out.push('"');
+            } else {
+                out.push_str(PLACEHOLDER);
+            }
             at = s.end;
         }
         out.push_str(&text[at..]);
-        out
+        Masked {
+            text: out,
+            spans: merged,
+        }
     }
 }
 
@@ -1759,6 +1823,29 @@ mod tests {
         assert!(!out.contains("t0k3n-9876") && out.contains("db1"), "{out}");
         assert_eq!(c.total(), 1);
 
+        // three columns: the cell below is the text up to its `|`
+        let (out, c) = masked(" | Password |\n### Hunter22x | x");
+        assert!(!out.contains("Hunter22x") && out.ends_with("| x"), "{out}");
+        assert_eq!(c.total(), 1, "{c:?}");
+        // cells of several paragraphs, a heading among them
+        for t in [
+            " | Password |\n### Prod / Hunter22x",
+            " | Password | Prod db / Hunter22x",
+            "| Password | ### Prod Hunter22x |\n| --- | --- |",
+        ] {
+            let (out, _) = masked(t);
+            assert!(!out.contains("Hunter22x"), "{t:?} → {out}");
+        }
+        // still a sentence: words with no credential among them
+        keeps(" | Password | ask the team lead for it");
+        // a row's line that ends at a pipe, the next cell's heading on the line below
+        let (out, c) = masked("# Access\n | Password |\n### Hunter22x\n## End");
+        assert!(
+            !out.contains("Hunter22x") && out.contains("## End"),
+            "{out}"
+        );
+        assert_eq!(c.total(), 1, "{c:?}");
+        keeps("| Host | Port |\nsome text below");
         // Jira's wiki markup: `||` header cells
         let (out, _) = masked("|| User || Token ||\n| svc | tk-9a8b7c6d5e |");
         assert!(
@@ -1922,6 +2009,58 @@ mod tests {
         // not JSON after all: a line that starts like it is text
         keeps("[1] see the note\n{not json: here}");
         hides("[x] password: Hunter22x", "Hunter22x", "key-value");
+    }
+
+    /// JSON in a text: values under a secret's key whatever their type, a token as a key, a
+    /// name before a JSON line, strings decoded (escaped line breaks, surrogate pairs), and
+    /// what is not JSON taken as text. Each result that is JSON still parses.
+    #[test]
+    fn json_in_a_text_is_masked_by_its_structure() {
+        let gh = format!("ghp_{}", "a1B2".repeat(9));
+        let cases: Vec<(String, &str)> = vec![
+            (r#"{"password": 83749261}"#.into(), "83749261"),
+            (r#"{"pin": 482913}"#.into(), "482913"),
+            (r#"{"password": ["Hunter22x", {"x": "Sw0rdf1sh9"}]}"#.into(), "Hunter22x"),
+            (format!(r#"{{"{gh}": 1}}"#), "a1B2a1B2"),
+            ("password:\n[\"Hunter22x\"]".into(), "Hunter22x"),
+            (r#"{"text": "user: svc\npassword: Hunter22x"}"#.into(), "Hunter22x"),
+            (r#"{"text": "\ud83d\udd11 password: Hunter22x"}"#.into(), "Hunter22x"),
+            (r#"{"text": "token\tghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2"}"#.into(), "a1B2a1B2"),
+        ];
+        for (text, secret) in cases {
+            let (out, c) = masked(&text);
+            assert!(!out.contains(secret), "{text} → {out}");
+            assert!(c.total() >= 1, "{text}: {c:?}");
+            let json_part = out.trim_start_matches("password:\n");
+            serde_json::from_str::<serde_json::Value>(json_part)
+                .unwrap_or_else(|e| panic!("{text} → {out}: {e}"));
+        }
+        let (out, _) = masked(r#"{"password": ["Hunter22x", {"x": "Sw0rdf1sh9"}]}"#);
+        assert!(!out.contains("Sw0rdf1sh9"), "{out}");
+        let (out, _) = masked(r#"{"password": 83749261}"#);
+        assert_eq!(out, format!(r#"{{"password": "{PLACEHOLDER}"}}"#));
+        // under a weak or no name, a number is a number
+        keeps(r#"{"max_tokens": 4096, "count": 83749261}"#);
+        // an escape JSON does not have: text, masked as text
+        hides(r#"{"a": "\q", "password": "Hunter22x"}"#, "Hunter22x", "key-value");
+    }
+
+    /// Lines that start like JSON and are not (Markdown links, notes, a cut-off document) cost
+    /// what they are long: a long text of them is masked, not shown as nothing.
+    #[test]
+    fn lines_that_only_start_like_json_are_cheap() {
+        let mut text = String::new();
+        for n in 0..20_000 {
+            text.push_str(&format!("[see the page](page: {n}) and [1] more\n"));
+        }
+        text.push_str("[\"unterminated\n");
+        text.push_str(&"[".repeat(5000));
+        text.push_str("\npassword: Hunter22x\n");
+        let started = std::time::Instant::now();
+        let (out, c) = masked(&text);
+        assert!(started.elapsed() < time_bound());
+        assert!(c.0.get("unchecked").is_none(), "{c:?}");
+        assert!(!out.contains("Hunter22x") && out.contains("[see the page](page: 19999)"));
     }
 
     #[test]

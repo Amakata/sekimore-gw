@@ -18,6 +18,7 @@ pub mod builtin;
 pub mod command;
 pub mod github;
 pub mod sidecar;
+pub mod slice;
 pub mod target;
 
 use std::collections::HashMap;
