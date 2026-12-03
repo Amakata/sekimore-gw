@@ -394,8 +394,15 @@ pub fn expand_drawio(xml: &str, max: usize) -> Result<Option<String>, String> {
         rest = &rest[close..];
     }
     out.push_str(rest);
+    // the file with its diagrams expanded, whole, is held to the cap: it is what is returned
+    if out.len() > max {
+        return Err(TOO_LARGE.into());
+    }
     Ok(changed.then_some(out))
 }
+
+/// Why a draw.io file is returned as it is, when expanded it would be larger than the cap
+const TOO_LARGE: &str = "too large";
 
 /// `<diagram` as a tag of its own, not the start of `<diagramX`.
 fn find_tag(s: &str, tag: &str) -> Option<usize> {
@@ -423,15 +430,11 @@ fn inflate_diagram(packed: &str, budget: usize) -> Result<String, String> {
         .read_to_end(&mut inflated)
         .map_err(|e| format!("a diagram does not inflate: {e}"))?;
     if inflated.len() > budget * 3 {
-        return Err(format!(
-            "the diagrams are larger than {budget} bytes expanded"
-        ));
+        return Err(TOO_LARGE.to_string());
     }
     let decoded = percent_decode(&inflated)?;
     if decoded.len() > budget {
-        return Err(format!(
-            "the diagrams are larger than {budget} bytes expanded"
-        ));
+        return Err(TOO_LARGE.to_string());
     }
     String::from_utf8(decoded).map_err(|_| "a diagram is not UTF-8".to_string())
 }
@@ -482,11 +485,15 @@ mod tests {
         assert_eq!(x, mxfile(UNPACKED), "{x}");
         let plain = mxfile(UNPACKED);
         assert_eq!(expand_drawio(&plain, 1 << 20).unwrap(), None);
-        // the cap counts what comes out: at it, and one byte under it
-        let n = UNPACKED.len();
+        // the cap counts the whole file that comes out: at it, and one byte under it
+        let n = mxfile(UNPACKED).len();
         assert!(expand_drawio(&packed, n).unwrap().is_some());
         let e = expand_drawio(&packed, n - 1).unwrap_err();
-        assert!(e.contains("larger than"), "{e}");
+        assert_eq!(e, "too large");
+        // what returns it: the file as it is, said not to be expanded
+        let v = content("8", "Flow.drawio", None, packed.as_bytes(), n - 1);
+        assert_eq!(v["drawio"], "not expanded: too large");
+        assert_eq!(v["text"], packed);
         for bad in ["%%%not-base64", "aGVsbG8="] {
             assert!(expand_drawio(&mxfile(bad), 1 << 20).is_err(), "{bad}");
         }

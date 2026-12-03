@@ -3333,8 +3333,9 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         let (_, resp) = show(json!({"max": size})).await;
         assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
         let (_, item, _) = shown_part(&resp, "text");
-        // #709: the whole page says it is complete
+        // #709: the whole page says it is complete, and is no part
         assert_eq!(item["complete"], true, "{dep:?} {item}");
+        assert!(item.get("part").is_none(), "{dep:?} {item}");
         let (_, resp) = show(json!({"max": size - 1})).await;
         assert!(resp
             .message
@@ -3450,6 +3451,7 @@ async fn parts_printed_join_up_to_the_page() {
                     Some(n) => {
                         // #709: false while more remains
                         assert_eq!(item["complete"], false, "{dep:?} {max}");
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         let n: usize = n.split(' ').next().unwrap().parse().unwrap();
                         assert_eq!(n, at + part.chars().count(), "{dep:?} {max}: {m}");
                         at = n;
@@ -3457,6 +3459,8 @@ async fn parts_printed_join_up_to_the_page() {
                     None => {
                         // #709: the last part says so
                         assert_eq!(item["complete"], true, "{dep:?} {max}");
+                        // still a part: never a body on its own
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         assert!(item["offset"].as_u64().unwrap() > 0, "{dep:?} {max}");
                         break;
                     }
@@ -3794,7 +3798,7 @@ async fn attachments_of_a_page_outside_the_target_answer_as_missing() {
     }
 }
 
-/// What the agent gets: text printed, or written byte for byte; a binary only with --out; a
+/// What the agent gets: text printed, or written byte for byte; a binary saved by its name; a
 /// draw.io diagram as XML, compressed or plain, by the name its macro shows.
 #[tokio::test]
 async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
@@ -3806,13 +3810,16 @@ async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
         let printed = deliver_file(&resp, &FileOut::default(), false).unwrap();
         assert!(printed.ends_with("# a\nb"), "{dep:?} {printed:?}");
-        let out = dir.path().join("n.md");
         let f = FileOut {
-            out: Some(out.clone()),
+            out: Some("n.md".into()),
             force: false,
+            base: Some(dir.path().to_path_buf()),
         };
         deliver_file(&resp, &f, false).unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), NOTES.as_bytes());
+        assert_eq!(
+            std::fs::read(dir.path().join("n.md")).unwrap(),
+            NOTES.as_bytes()
+        );
         // binary, by id
         let id = resp.raw.as_ref().unwrap()["items"][0]["id"]
             .as_str()
@@ -3831,20 +3838,16 @@ async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
             .to_string();
         let (code, resp) = get_att(&r, json!({"page": "10", "id": png_id})).await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
-        let e = deliver_file(&resp, &FileOut::default(), false).unwrap_err();
-        assert!(
-            e.to_string()
-                .contains("shot.png is image/png, 11 bytes, not text"),
-            "{e}"
-        );
-        let png = dir.path().join("s.png");
+        // saved under the files directory by its own name
         let f = FileOut {
-            out: Some(png.clone()),
+            out: None,
             force: false,
+            base: Some(dir.path().to_path_buf()),
         };
+        let png = dir.path().join("shot.png");
         assert!(deliver_file(&resp, &f, false)
             .unwrap()
-            .starts_with("wrote "));
+            .starts_with(&format!("wrote {} (11 bytes, image/png)", png.display())));
         assert_eq!(std::fs::read(&png).unwrap(), PNG);
         // draw.io: compressed, by the macro's name (no extension); plain, with `.drawio` after
         let (code, resp) = get_att(&r, json!({"page": "10", "name": "Login flow"})).await;
@@ -4039,12 +4042,15 @@ async fn the_largest_attachment_reaches_the_agent_whole() {
         let (code, resp) = get_att(&r, json!({"page": "11", "name": "big.bin"})).await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("big.bin");
         let f = FileOut {
-            out: Some(out.clone()),
+            out: None,
             force: false,
+            base: Some(dir.path().to_path_buf()),
         };
         deliver_file(&resp, &f, false).unwrap();
-        assert!(std::fs::read(&out).unwrap() == bytes, "{dep:?}");
+        assert!(
+            std::fs::read(dir.path().join("big.bin")).unwrap() == bytes,
+            "{dep:?}"
+        );
     }
 }

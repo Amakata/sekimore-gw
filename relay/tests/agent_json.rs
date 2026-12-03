@@ -46,6 +46,18 @@ fn run(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String) {
 }
 
 fn run_raw(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String, Option<i32>) {
+    run_cmd(dir, reply, json, "page list", "read", &[])
+}
+
+/// `sgw-agent hb <command> --target docs [args] [--json]`, granted by `permission`
+fn run_cmd(
+    dir: &Path,
+    reply: serde_json::Value,
+    json: bool,
+    command: &str,
+    permission: &str,
+    args: &[&str],
+) -> (String, String, Option<i32>) {
     let addr = relay_answering(reply.to_string());
     let env_file = dir.join("env");
     std::fs::write(
@@ -60,8 +72,9 @@ fn run_raw(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String,
         &relays,
         serde_json::json!({"relays": [{
             "name": "hb", "kind": "command", "available": true,
-            "commands": [{"name": "page list", "about": "List pages", "permission": "read",
-                          "target": true, "granted": true, "targets": ["docs"]}]
+            "commands": [{"name": command, "about": "A command", "permission": permission,
+                          "target": true, "locate": true, "granted": true, "targets": ["docs"],
+                          "args": [{"name": "page", "kind": "string"}]}]
         }]})
         .to_string(),
     )
@@ -75,7 +88,10 @@ fn run_raw(dir: &Path, reply: serde_json::Value, json: bool) -> (String, String,
         .env("SEKIMORE_RELAYS_FILE", &relays)
         .env("SEKIMORE_AGENT_ENV_FILE", &env_file)
         .env("SEKIMORE_LANG", "en")
-        .args(["hb", "page", "list", "--target", "docs"]);
+        .arg("hb")
+        .args(command.split(' '))
+        .args(["--target", "docs"])
+        .args(args);
     if json {
         c.arg("--json");
     }
@@ -153,4 +169,29 @@ fn json_failure_is_stderr_and_exit_1_with_empty_stdout() {
     assert_eq!(stdout, "");
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("refused"), "{stderr}");
+}
+
+/// #709: an empty reply prints `(no results)` for a command that reads only; a write whose item
+/// the gateway held back prints the reply as it is.
+#[test]
+fn only_a_listing_prints_no_results() {
+    let reply = serde_json::json!({"ok": true, "message": "commented on page 1",
+                                   "raw": {"target": "docs", "items": []}});
+    let dir = tempfile::tempdir().unwrap();
+    let (out, err, code) = run_cmd(
+        dir.path(),
+        reply.clone(),
+        false,
+        "page comment",
+        "comment",
+        &["--page", "1"],
+    );
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        out.contains("\"items\": []") && !out.contains("(no results)"),
+        "{out}"
+    );
+    assert!(out.ends_with("commented on page 1\n"), "{out}");
+    let (out, _, _) = run_cmd(dir.path(), reply, false, "page search", "read", &[]);
+    assert_eq!(out, "(no results)\ncommented on page 1\n");
 }

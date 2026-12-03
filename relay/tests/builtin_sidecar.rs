@@ -514,37 +514,37 @@ async fn a_file_is_held_to_the_target_and_reaches_the_agent_as_text_or_bytes() {
     let printed = deliver_file(&resp, &FileOut::default(), false).unwrap();
     assert!(printed.ends_with("# Notes\nline two"), "{printed:?}");
     let dir = tempfile::tempdir().unwrap();
-    let out = dir.path().join("n.md");
+    let base = dir.path().join("files");
     let f = FileOut {
-        out: Some(out.clone()),
+        out: Some("n.md".into()),
         force: false,
+        base: Some(base.clone()),
     };
     deliver_file(&resp, &f, false).unwrap();
-    assert_eq!(std::fs::read(&out).unwrap(), text.as_bytes());
-    // binary: only with --out, byte for byte
+    assert_eq!(std::fs::read(base.join("n.md")).unwrap(), text.as_bytes());
+    // binary: written under the files directory, by its own name, byte for byte
     let bytes: &[u8] = b"\x89PNG\x00\xff";
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     let (code, resp) = call(
         &r,
         "/x/echo/item/file",
-        json!({"path": "ops/api", "name": "a.png", "base64": b64, "type": "image/png"}),
+        json!({"path": "ops/api", "name": "../.a.png", "base64": b64, "type": "image/png"}),
         "files",
     )
     .await;
     assert_eq!(code, 200, "{:?}", resp.error);
-    let e = deliver_file(&resp, &FileOut::default(), false).unwrap_err();
-    assert!(
-        e.to_string()
-            .contains("not text: write it to a file with --out"),
-        "{e}"
-    );
-    let png = dir.path().join("a.png");
     let f = FileOut {
-        out: Some(png.clone()),
+        out: None,
         force: false,
+        base: Some(base.clone()),
     };
-    deliver_file(&resp, &f, false).unwrap();
+    let printed = deliver_file(&resp, &f, false).unwrap();
+    let png = base.join("a.png");
+    assert!(
+        printed.starts_with(&format!("wrote {} (6 bytes, image/png)", png.display())),
+        "{printed}"
+    );
     assert_eq!(std::fs::read(&png).unwrap(), bytes);
     // again: the file is there, and is kept
     assert!(deliver_file(&resp, &f, false).is_err());
