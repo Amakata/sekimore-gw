@@ -195,3 +195,58 @@ fn only_a_listing_prints_no_results() {
     let (out, _, _) = run_cmd(dir.path(), reply, false, "page search", "read", &[]);
     assert_eq!(out, "(no results)\ncommented on page 1\n");
 }
+
+/// #745: a show prints one short line naming the item, then its text exactly, in each format;
+/// `--json` is the one document with every field. A page that holds only a children macro is
+/// such a show.
+#[test]
+fn a_show_prints_one_line_then_its_text() {
+    let page = |format: &str, key: &str, body: &str| {
+        let mut item = serde_json::json!({"id": "12", "title": "Index", "space": "DOCS",
+            "version": 4, "format": format, "attachments": {"count": 0, "more": false, "shown": []},
+            "size": body.chars().count(), "offset": 0, "complete": true});
+        item[key] = body.into();
+        item
+    };
+    let macro_only = "<ac:structured-macro ac:name=\"children\"/>";
+    let cases = [
+        (
+            page("markdown", "text", "(the child pages of this page)\n"),
+            // a text that may come in parts is printed as it is
+            "12  Index  (v4, 31 characters, complete)\n(the child pages of this page)\n\n",
+        ),
+        (
+            page("text", "text", "(the child pages of this page)"),
+            "12  Index  (v4, 30 characters, complete)\n(the child pages of this page)\n",
+        ),
+        (
+            page("raw", "storage", macro_only),
+            "12  Index  (v4, 41 characters, complete)\n<ac:structured-macro ac:name=\"children\"/>\n",
+        ),
+    ];
+    for (item, want) in cases {
+        let raw = serde_json::json!({"target": "docs", "items": [item]});
+        let reply = serde_json::json!({"ok": true, "raw": raw});
+        let dir = tempfile::tempdir().unwrap();
+        let (out, err, code) = run_cmd(
+            dir.path(),
+            reply.clone(),
+            false,
+            "page show",
+            "read",
+            &["--page", "12"],
+        );
+        assert_eq!(code, Some(0), "{err}");
+        assert_eq!(out, want);
+        let (out, _, _) = run_cmd(
+            dir.path(),
+            reply,
+            true,
+            "page show",
+            "read",
+            &["--page", "12"],
+        );
+        let doc: serde_json::Value = serde_json::from_str(&out).expect(&out);
+        assert_eq!(doc, raw);
+    }
+}

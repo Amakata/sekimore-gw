@@ -95,6 +95,8 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
 | `fields` | For `update`: the fields it may set (below). Without it: none |
 | `allow` / `deny` | `read`, `comment`, `status`, `update`, `create`. None implies another |
 
+A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
+
 Where a project is (its parent chain) is read from Redmine on every call, so a project moved under
 another follows its new parent.
 

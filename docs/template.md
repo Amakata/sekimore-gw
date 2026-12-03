@@ -11,7 +11,7 @@ carries the same files, byte for byte. Do not copy them by hand.
 
 ```
 <your project>/
-├── sgw.toml                        # sgw's record: the sha of each file as it wrote it (do not edit)
+├── sgw.toml                        # the project's version ([sekimore] version) and sgw's record of each file (docs/versions.md)
 └── .devcontainer/
     ├── devcontainer.json           # also turns off the host credentials VS Code would hand dev (#392)
     ├── docker-compose.yml          # two services, dev and sekimore-gw
@@ -37,7 +37,7 @@ carries the same files, byte for byte. Do not copy them by hand.
 - What it cannot turn off: `BROWSER` and the `code` command open a URL in the host's browser, which does not go through the gateway. The browser shows it; nothing reads the reply back into dev
 - The secret store is locked after every recreate. Locked, the relay cannot use the GitHub API; git over SSH still works
 - After adding or changing an upstream in `config.yml`: `sgw restart`, then `sgw refresh`
-- `sgw restart` and `sgw recreate` act on the gateway, then every sidecar service: one on the gateway's image with a `restart:` policy, or one with the sidecars' socket volume. Each container is named; one not running a few seconds later, not recreated, or crash-looping is named on stderr and the exit status is 1. `--gateway` or `--sidecars` for one side. `--gateway` leaves a stopped sidecar (`sekimore-github` included) stopped: `sgw recreate --sidecars` starts it
+- `sgw restart` and `sgw recreate` act on the gateway, then every sidecar service: one on the gateway's image with a `restart:` policy, or one with the sidecars' socket volume. Each container is named; one not running a few seconds later, not recreated, or crash-looping is named on stderr and the exit status is 1. `--gateway` or `--sidecars` for one side. A change to a target's `allow` / `deny` or another relay setting is read by the gateway: `sgw restart` (or `recreate`), not `sgw restart --sidecars`. `--gateway` leaves a stopped sidecar (`sekimore-github` included) stopped: `sgw recreate --sidecars` starts it
 - A command sidecar `<name>` (`relay.sidecars.<name>`) is the compose service `sekimore-<name>`; `sgw recreate` recreates it with the gateway (what it keeps in memory is lost). Experimental in 0.3.0: its protocol may change in 0.3.x, so it is updated with the gateway. See [docs/sidecar-protocol.md](sidecar-protocol.md#configuration)
 - The signing key's title on GitHub is `sekimore-agent-signing: <project> / <name> <email>`; `SEKIMORE_SIGNING_KEY_COMMENT` in `.env` changes it
 - When the project ends: `sgw revoke-project`
@@ -46,8 +46,9 @@ carries the same files, byte for byte. Do not copy them by hand.
 
 ## Keeping up to date
 
-Everything `sgw init` wrote is yours to edit. `sgw.toml` is sgw's record of what it wrote (the
-sha of each file), so `sgw update` can tell a file you edited from one a new version changes. The
+Everything `sgw init` wrote is yours to edit. `sgw.toml` holds the project's version, which every
+image tag follows ([versions.md](versions.md)), and sgw's record of what it wrote (the sha of each
+file), so `sgw update` can tell a file you edited from one a new version changes. The
 sha is of the file without the base tag's Debian suffix, so choosing a Debian is not an edit.
 
 ```bash

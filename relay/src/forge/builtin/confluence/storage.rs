@@ -189,7 +189,12 @@ pub fn decode(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let semi = rest[1..].find(';').filter(|n| *n <= 10).map(|n| n + 1);
+        // only the next few bytes: a text of `&` without `;` is not read again for each one
+        let semi = rest.as_bytes()[1..]
+            .iter()
+            .take(11)
+            .position(|b| *b == b';')
+            .map(|n| n + 1);
         let decoded = semi.and_then(|n| entity(&rest[1..n]).map(|c| (c, n)));
         match decoded {
             Some((c, n)) => {

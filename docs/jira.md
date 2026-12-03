@@ -100,6 +100,8 @@ Each is granted per target, on its own; none implies another.
 | `create` | `issue create` |
 | `attachment` | `attachment get` (#685) |
 
+A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
+
 ## Values the filters take (`meta`)
 
 `sgw-agent jira meta --target <t> [--kind type|status|priority|version|component]` (#716, `read`)
@@ -134,7 +136,11 @@ component 30001 API
   headings start at `####`; a body line that reads as `#` to `###` (a space or a tab after it),
   as a fence, or as a `---` / `===` line under text is escaped or set apart, so a body cannot
   forge a section. Link targets and image names are percent-encoded or stripped of what would
-  end them, `<` is printed as `&lt;`, and bidirectional, zero-width and line-separator
+  end them. HTML entities in Data Center's wiki markup (`&lt;`, `&amp;`, `&#39;`, `&#x3C;`) are
+  decoded, outside code, before it is converted (#745); Cloud's ADF text is plain text, an
+  entity in it printed as typed. Then a `<` that could open a tag or an autolink is
+  printed as `&lt;` (`a <- b` stays as written) and an `&` that would read as an entity as `\&`,
+  and bidirectional, zero-width and line-separator
   characters are dropped. A table shows at most 64 columns, and a body at most 200,000
   characters as Markdown, each cut said (`--format raw` has it whole). Issue keys, URLs and
   mentions written in a body are shown as written: they are the issue's own text.
@@ -168,8 +174,11 @@ component 30001 API
   the issue (its `attachment` field), so the sidecar pages them itself: the list is read again
   for each page, and a change between pages can shift it.
 - `attachment get --target <t> --key <KEY-1> (--name <file> | --id <id>) [--out <path>]
-  [--force]` (`attachment`): text is printed; anything else is written under `~/sekimore-files`
-  (`SEKIMORE_FILES_DIR`), by its own name or `--out` inside it. A draw.io file comes as its XML,
+  [--force]` (`attachment`): text is printed after one line naming it (id, name, size, media
+  type), as it is; `--json` gives the whole reply (#745). Anything else is written under
+  `~/sekimore-files` (`SEKIMORE_FILES_DIR`), at `--out` inside it or by its name made safe, as
+  [Confluence's](confluence.md#attachments) (`[`, `]` and other unsafe characters as `_`), and
+  the full path printed. A draw.io file comes as its XML,
   compressed diagrams expanded; `--name Flow` finds `Flow.drawio`. Jira lets an issue have two
   attachments of one name: `--name` is then refused, and `--id` picks one.
 - Only the issue's own attachments: the issue is read and held to the target's **reading** rule

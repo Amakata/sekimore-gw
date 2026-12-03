@@ -97,6 +97,8 @@
 | `create` | `issue create` |
 | `attachment` | `attachment get`（#685） |
 
+対象の変更（`allow`、`deny`、その設定）とほかのリレーの設定は、ゲートウェイが起動するときに読む。`sgw restart`（または `sgw recreate`）を実行する。`sgw restart --sidecars` では反映されない。
+
 ## 絞り込みに使える値（`meta`）
 
 `sgw-agent jira meta --target <t> [--kind type|status|priority|version|component]`（#716、`read`）は
@@ -127,7 +129,7 @@ component 30001 API
   表（結合セルは注記）、画像は `![名前](attachment: 名前)`（名前の無い Cloud の画像は
   `![image](attachment)`）。本文の見出しは `####` から始める。本文で `#`〜`###`（後ろが空白かタブ）、
   フェンス、文の下の `---` / `===` に読める行はエスケープするか離して、節を偽装できないようにする。
-  リンク先と画像名は区切りになる文字をエンコードするか除き、`<` は `&lt;` で出し、双方向・ゼロ幅・
+  リンク先と画像名は区切りになる文字をエンコードするか除く。Data Center の wiki 記法の HTML エンティティ（`&lt;`、`&amp;`、`&#39;`、`&#x3C;`）は、コードの外で変換の前に戻す（#745）。Cloud の ADF の文字はプレーンテキストなので、エンティティも書かれたまま出す。そのうえで、タグや自動リンクを始めうる `<` は `&lt;`（`a <- b` は書かれたまま）、エンティティに読める `&` は `\&` で出す。双方向・ゼロ幅・
   行区切りの文字は除く。表は 64 列まで、本文は Markdown で 200,000 文字までで、切ったときはそう書く
   （`--format raw` なら全体）。本文に書かれた課題キー、URL、メンションは書かれたまま出す（課題自身の本文のため）。
 - `text`: これまでどおりのプレーンテキストに、下のフィールドを加えたもの。
@@ -155,8 +157,9 @@ component 30001 API
   続きがあれば `more: --next <n>`。Jira は課題と一緒にすべての添付を返す（`attachment` フィールド）ので、
   ページ分けはサイドカーが行う。ページごとに読み直すため、間の変更で位置がずれうる。
 - `attachment get --target <t> --key <KEY-1> (--name <ファイル> | --id <id>) [--out <path>] [--force]`
-  （`attachment`）: テキストは表示し、それ以外は `~/sekimore-files`（`SEKIMORE_FILES_DIR`）の下に、
-  自分の名前か `--out` で書く。draw.io は XML で、圧縮された図は展開する。`--name Flow` で
+  （`attachment`）: テキストは名前を示す 1 行（id、名前、サイズ、メディアタイプ）に続けてそのまま表示する。
+  `--json` なら応答全体（#745）。それ以外は `~/sekimore-files`（`SEKIMORE_FILES_DIR`）の下に、`--out` か、
+  名前を安全にしたもの（[Confluence と同じ](confluence.ja.md#添付ファイル)。`[`、`]` などは `_`）で書き、フルパスを示す。draw.io は XML で、圧縮された図は展開する。`--name Flow` で
   `Flow.drawio` が見つかる。Jira は 1 つの課題に同じ名前の添付を 2 つ持てる。そのときは `--name` を
   拒否し、`--id` で選ぶ。
 - 課題自身の添付だけ: 課題を読み、ターゲットの**読む**ルールに照らし（書き込みの絞り込みでは添付を

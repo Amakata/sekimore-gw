@@ -104,7 +104,7 @@ Data Center; the agent's commands are the same for both.
 
 | Command | Permission |
 |---|---|
-| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — a page as Markdown (the default), plain text, or raw storage format ([Formats](#formats)), 30000 characters at a time, offsets in the format shown (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. A part carries `part: true` (never a body to send back on its own); `complete` is `false` while more remains, `true` on the whole page and on the last part; compare `version` across parts. `raw` is cut the same way: join every part before sending it back as `--body` | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — a page as Markdown (the default), plain text, or raw storage format ([Formats](#formats)), 30000 characters at a time, offsets in the format shown (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. A part carries `part: true` (never a body to send back on its own); `complete` is `false` while more remains, `true` on the whole page and on the last part; compare `version` across parts. `raw` is cut the same way: join every part before sending it back as `--body`. Without `--json` the text follows one line, `<id>  <title>  (v<version>, <size> characters, complete)`, or for a part `(v<version>, part: characters <from> to <to> of <size>)`, `complete` on the last (#745); `--json` has every field (`parent`, `labels`, `space`, `attachments`, …) | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` right after a Japanese, Chinese or Korean word matches nothing (Confluence's search splits such text into characters), and a full-width `＊` is no wildcard: search for the word, or a phrase; an empty result says so | `read` |
 | `page children --under <id>` — the direct children, each with how many it has; a line each, `id title (N children)` | `read` |
@@ -116,7 +116,7 @@ Data Center; the agent's commands are the same for both.
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` refuses it if the page changed | `update` |
 
-Each permission is granted on its own, per target (`allow`).
+Each permission is granted on its own, per target (`allow`). A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 ## Recent change and people
 
@@ -212,9 +212,13 @@ names it.
 - At most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at most 23 MiB); one
   larger is refused (413), before the download when the listing says its size.
 - Text (a text media type or extension, valid UTF-8) comes as `text`; anything else as
-  `content_base64`. `sgw-agent` prints text; anything else it saves under `~/sekimore-files`, by
-  its name made safe or at `--out <path>` inside that directory, never over an existing file
-  without `--force`, and prints the full path. Nothing is written elsewhere, the workspace
+  `content_base64`. `sgw-agent` prints text: one line naming it (`<id>  <name>  (<size> bytes,
+  <media type>)`), then the file as it is; `--json` gives the whole reply (#745). Anything else
+  it saves under `~/sekimore-files`, by its name made safe or at `--out <path>` inside that
+  directory, never over an existing file without `--force`, and prints the full path. The name
+  made safe: its last part after any `/` or `\`; letters, digits, `.`, `-`, `_` and spaces kept,
+  anything else (`[`, `]`, `:`, …) as `_`; no leading `.` or `-`; at most 200 characters
+  (`shot [1].png` is saved as `shot _1_.png`). Nothing is written elsewhere, the workspace
   included.
 - A download Confluence redirects is not followed: to another host, the error names the host;
   to a page of its own (a sign-in page), it says to check the credential.
