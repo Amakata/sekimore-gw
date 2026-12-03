@@ -19,6 +19,7 @@
 //! excluding nothing. An issue's scope then carries the target's own name for its type.
 
 pub mod adf;
+pub mod fields;
 pub mod jql;
 pub mod markdown;
 
@@ -59,6 +60,7 @@ const SETTINGS: &[&str] = &[
     "transitions",
     "fields",
     "create_types",
+    "read_fields",
 ];
 
 /// Fields `update` never changes, whatever `fields` says: where the issue is, what has a command
@@ -108,6 +110,8 @@ struct Target {
     transitions: Vec<String>,
     fields: Vec<String>,
     create_types: Vec<String>,
+    /// #720: the custom fields the agent may read, by id or by the name Jira shows
+    read_fields: Vec<String>,
 }
 
 fn narrowing(s: &Map<String, Value>, side: &str) -> Result<Narrowing, String> {
@@ -163,7 +167,16 @@ impl Target {
             transitions: string_list(s, "transitions")?,
             fields,
             create_types: string_list(s, "create_types")?,
+            read_fields: string_list(s, "read_fields")?,
         };
+        // #720: looked up by name in Jira's field list, never sent as written
+        if let Some(f) = t.read_fields.iter().find(|f| {
+            f.trim().is_empty() || f.chars().count() > 255 || f.chars().any(char::is_control)
+        }) {
+            return Err(format!(
+                "read_fields: {f:?} is not a field's id or name (customfield_10010, Story Points)"
+            ));
+        }
         for (key, xs) in [
             ("read_types", &t.read.types),
             ("read_exclude_types", &t.read.exclude_types),
@@ -545,20 +558,33 @@ impl<'a> Api<'a> {
         }
     }
 
-    /// #678: the ids of the custom fields that hold rich text (a paragraph field, `textarea`):
-    /// Cloud takes them in ADF only.
-    async fn rich_text_fields(&self) -> Result<Vec<String>, WireError> {
-        let v = self
-            .ok(Method::GET, "/field", None, "the field list")
-            .await?;
-        Ok(v.as_array()
-            .map(|xs| {
-                xs.iter()
-                    .filter(|f| s(f, &["schema", "custom"]).ends_with(":textarea"))
-                    .map(|f| s(f, &["id"]).to_string())
-                    .collect()
-            })
-            .unwrap_or_default())
+    /// Jira's field list (#678, #720).
+    async fn field_list(&self) -> Result<Value, WireError> {
+        self.ok(Method::GET, "/field", None, "the field list").await
+    }
+
+    /// #720: the target's `read_fields` as Jira has them, in its order; none asked of Jira when
+    /// it names none. A field Jira does not have, or has two of by that name, refuses the call:
+    /// the agent is told to ask for `sgw check`, the audit has which.
+    async fn read_fields(&self, t: &Target) -> Result<Vec<fields::Field>, WireError> {
+        if t.read_fields.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refused = |why: &str| {
+            self.call.upstream.note(why);
+            err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the target's read_fields could not be looked up in Jira, so nothing was done; ask a human to run `sgw check`, which says why",
+            )
+        };
+        let (status, v) = self.send(Method::GET, "/field", None).await?;
+        if !(200..300).contains(&status) {
+            if status == 401 || status == 429 {
+                return Err(upstream_error(status, &v, "the field list"));
+            }
+            return Err(refused(&format!("the field list: {status}")));
+        }
+        fields::resolve(&t.read_fields, &fields::catalog(&v)).map_err(|e| refused(&e))
     }
 
     /// #678: the issue types a command needing `permission` is held to, looked up in the
@@ -779,6 +805,19 @@ impl<'a> Api<'a> {
     }
 }
 
+/// #678: the ids of the custom fields of Jira's field list that hold rich text (a paragraph
+/// field, `textarea`): Cloud takes them in ADF only.
+fn rich_text_fields(list: &Value) -> Vec<String> {
+    list.as_array()
+        .map(|xs| {
+            xs.iter()
+                .filter(|f| s(f, &["schema", "custom"]).ends_with(":textarea"))
+                .map(|f| s(f, &["id"]).to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What a filter's name became ([`Api::named`]).
 enum Named {
     /// The ids Jira has for it
@@ -967,7 +1006,8 @@ fn split_labels(value: &str) -> Vec<String> {
 
 /// #676: one issue of a listing, as the agent gets it: short, the keys Redmine's has where they
 /// mean the same, and a line to read — what `sgw-agent` prints. The whole issue is `issue show`'s.
-fn listed(issue: &Value) -> Value {
+/// #720: the target's custom fields, short, before the type and summary (free text stays last).
+fn listed(issue: &Value, custom: &[(fields::Field, fields::Shown)]) -> Value {
     let mut v = summary_of(issue);
     let f = &issue["fields"];
     let (priority, due) = (s(f, &["priority", "name"]), s(f, &["duedate"]));
@@ -987,15 +1027,106 @@ fn listed(issue: &Value) -> Value {
     if !due.is_empty() {
         line.push_str(&format!(" | due {due}"));
     }
+    line.push_str(&format!(" | updated {}", s(f, &["updated"])));
+    for (field, shown) in custom {
+        line.push_str(&format!(" | {}: {}", field.name, short(&shown.text)));
+    }
+    if !custom.is_empty() {
+        v["custom_fields"] = custom_json(custom);
+    }
     line.push_str(&format!(
-        " | updated {} | [{}] {}",
-        s(f, &["updated"]),
+        " | [{}] {}",
         s(f, &["issuetype", "name"]),
         s(f, &["summary"])
     ));
     // one line, whatever a summary or a name holds
     v["line"] = Value::from(line.replace(|c: char| c.is_control(), " "));
     v
+}
+
+/// #720: a value's strings without the characters a line drops ([`markdown::hidden`]); line
+/// breaks and tabs kept.
+fn unhidden(v: &Value) -> Value {
+    match v {
+        Value::String(x) => Value::String(x.chars().filter(|c| !markdown::hidden(*c)).collect()),
+        Value::Array(xs) => Value::Array(xs.iter().map(unhidden).collect()),
+        Value::Object(o) => {
+            Value::Object(o.iter().map(|(k, x)| (k.clone(), unhidden(x))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// #720: a custom field's value in `issue show`: one line, hidden characters dropped
+/// ([`one_line`]), at most [`markdown::BODY_MAX`] characters, as a body is bounded.
+fn custom_value(v: &str) -> String {
+    let one = one_line(v);
+    if one.chars().count() <= markdown::BODY_MAX {
+        return one;
+    }
+    let mut out: String = one.chars().take(markdown::BODY_MAX).collect();
+    out.push_str(" … (cut)");
+    out
+}
+
+/// #720: a custom field's value in a listing's line: one line, no `|` (the line's separator), at
+/// most 80 characters.
+fn short(v: &str) -> String {
+    let one = one_line(v).replace('|', "/");
+    if one.chars().count() <= 80 {
+        return one;
+    }
+    let mut out: String = one.chars().take(79).collect();
+    out.push('…');
+    out
+}
+
+/// #720: the custom fields of an issue as `--json` has them: id, the name Jira shows, the value
+/// by its type, and the text a line shows.
+fn custom_json(custom: &[(fields::Field, fields::Shown)]) -> Value {
+    Value::Array(
+        custom
+            .iter()
+            .map(|(f, sh)| {
+                let mut v = json!({"id": f.id, "name": f.name, "value": unhidden(&sh.value), "text": one_line(&sh.text)});
+                if sh.outside > 0 {
+                    v["outside_target"] = json!(sh.outside);
+                }
+                v
+            })
+            .collect(),
+    )
+}
+
+/// #720: the target's custom fields of `issue`, shown; an issue key a value names is shown only
+/// when it is among `inside`.
+fn custom_of(
+    issue: &Value,
+    read: &[fields::Field],
+    inside: &[String],
+) -> Vec<(fields::Field, fields::Shown)> {
+    let is_in = |k: &str| inside.iter().any(|x| x == k);
+    read.iter()
+        .map(|f| {
+            let v = &issue["fields"][f.id.as_str()];
+            (f.clone(), fields::show(&f.kind, v, &is_in))
+        })
+        .collect()
+}
+
+/// #720: the issue keys the custom fields of `issues` name, once each.
+fn custom_keys(issues: &[&Value], read: &[fields::Field]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for i in issues {
+        for f in read {
+            for k in fields::issue_keys(&f.kind, &i["fields"][f.id.as_str()]) {
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// One issue of a listing, as the agent gets it.
@@ -1462,6 +1593,8 @@ impl Jira {
                 })?
         };
         let types = api.types(&t, READ).await?;
+        // #720: the custom fields the target reads, as Jira has them
+        let read = api.read_fields(&t).await?;
         let constraint = match &types {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
@@ -1495,13 +1628,18 @@ impl Jira {
             let (conditions, r) = self.filter_conditions(&api, &t, types.as_ref(), &f).await?;
             extra.extend(conditions);
             refusals = r;
+            extra.extend(
+                self.field_conditions(&api, &t, types.as_ref(), &read)
+                    .await?,
+            );
         }
         // a next page of Cloud's asks with the first page's query, which its token holds
         let jql = match &cloud_next {
             Some((_, q)) => q.clone(),
             None => wrap(&constraint, &extra)?,
         };
-        let fields: Vec<&str> = BASE_FIELDS.to_vec();
+        let mut fields: Vec<&str> = BASE_FIELDS.to_vec();
+        fields.extend(read.iter().map(|f| f.id.as_str()));
         let (path, body) = if api.cloud {
             let mut body = json!({"jql": jql, "maxResults": max, "fields": fields});
             if let Some((n, _)) = &cloud_next {
@@ -1526,6 +1664,7 @@ impl Jira {
             let id_given = |w: &Option<Who>| matches!(w, Some(Who::Id(_)));
             let free = !agent_jql.trim().is_empty()
                 || call.arg_str("label").is_some()
+                || !call.arg_list("field").is_empty()
                 || people.updated_by.is_some()
                 || id_given(&people.assignee)
                 || id_given(&people.author);
@@ -1536,9 +1675,9 @@ impl Jira {
             if people.updated_by.is_some() {
                 hint.push_str(" --updated-by uses JQL's updatedBy(), which not every Jira has.");
             }
-            let named: Vec<String> = ["label"]
+            let named: Vec<String> = ["label", "field"]
                 .iter()
-                .filter(|n| call.arg_str(n).is_some())
+                .filter(|n| call.arg_str(n).is_some() || !call.arg_list(n).is_empty())
                 .map(|n| format!("--{n}"))
                 .collect();
             if !named.is_empty() {
@@ -1579,17 +1718,18 @@ impl Jira {
             let end = start.saturating_add(got);
             (got > 0 && end < total).then(|| end.to_string())
         };
-        let items = v["issues"]
-            .as_array()
-            .map(|xs| {
-                xs.iter()
-                    .map(|i| ScopedItem {
-                        scope: scope_of(i, types.as_ref()),
-                        data: listed(i),
-                    })
-                    .collect()
+        let issues: Vec<&Value> = v["issues"].as_array().into_iter().flatten().collect();
+        // #720: the issues the custom fields name, looked up once for the page
+        let inside = self
+            .inside_keys(&api, &t, types.as_ref(), &custom_keys(&issues, &read))
+            .await?;
+        let items = issues
+            .iter()
+            .map(|i| ScopedItem {
+                scope: scope_of(i, types.as_ref()),
+                data: listed(i, &custom_of(i, &read, &inside)),
             })
-            .unwrap_or_default();
+            .collect();
         Ok(Outcome {
             // the zone and a token only: the message is not held to the target
             message: listing_message(call, more)?,
@@ -1679,6 +1819,151 @@ impl Jira {
         Ok((out, refusals))
     }
 
+    /// #720: `--field "Name<op>value"`, each on a custom field the target reads, as JQL on its id
+    /// (`cf[10100]`), the value quoted as data. An issue named as a value (Epic Link) is read
+    /// and held to the target first, and refused alike when it is outside, excluded or missing,
+    /// as `--parent` is.
+    async fn field_conditions(
+        &self,
+        api: &Api<'_>,
+        t: &Target,
+        types: Option<&Types>,
+        read: &[fields::Field],
+    ) -> Result<Vec<String>, WireError> {
+        let given = api.call.arg_list("field");
+        if given.is_empty() {
+            return Ok(Vec::new());
+        }
+        // the target's own entry for each field, in the order `read` has them
+        let entries: Vec<String> = read
+            .iter()
+            .map(|f| {
+                t.read_fields
+                    .iter()
+                    .find(|e| fields::named(std::slice::from_ref(f), e).len() == 1)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let mut filters = Vec::new();
+        for g in &given {
+            filters.push(
+                fields::parse(g, read, &entries).map_err(|e| err(StatusCode::BAD_REQUEST, e))?,
+            );
+        }
+        let mut out = Vec::new();
+        for (g, f) in given.iter().zip(&filters) {
+            if !f.issue() {
+                out.push(f.jql(None));
+                continue;
+            }
+            let outside = || {
+                err(
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "--field {g:?}: not an issue in the target {}",
+                        api.call
+                            .target()
+                            .map(|t| t.name.as_str())
+                            .unwrap_or_default()
+                    ),
+                )
+            };
+            let key = f.value.trim();
+            if !valid_issue_key(key) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "--field {g:?}: {} takes an issue key (OPS-12)",
+                        f.field.name
+                    ),
+                ));
+            }
+            let issue = api.issue_if_shown(key, &[]).await?.ok_or_else(outside)?;
+            let admitted =
+                scope_of(&issue, types).is_some_and(|sc| t.rule(READ).admits(&sc).is_ok());
+            let now = s(&issue, &["key"]);
+            if !admitted || !valid_issue_key(now) {
+                return Err(outside());
+            }
+            out.push(f.jql(Some(now)));
+        }
+        Ok(out)
+    }
+
+    /// #720: of `keys`, those of issues in the target, by key: a search under the target's
+    /// condition, each answer held to its rule here too. A key of another project is not looked
+    /// up; more than [`RELATED_MAX`] are not either. A search Jira refuses finds none: those
+    /// issues are counted as outside, the audit has why.
+    async fn inside_keys(
+        &self,
+        api: &Api<'_>,
+        t: &Target,
+        types: Option<&Types>,
+        keys: &[String],
+    ) -> Result<Vec<String>, WireError> {
+        let ours: Vec<&String> = keys
+            .iter()
+            .filter(|k| {
+                valid_issue_key(k) && k.rsplit_once('-').is_some_and(|(p, _)| p == t.project)
+            })
+            .take(RELATED_MAX)
+            .collect();
+        if ours.is_empty() {
+            return Ok(Vec::new());
+        }
+        let constraint = match types {
+            Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
+            None => jql::constraint(&t.project, &t.read),
+        };
+        let list: Vec<&str> = ours.iter().map(|k| k.as_str()).collect();
+        let Ok(jql) = jql::wrap_with(
+            &constraint,
+            "",
+            &[format!("issuekey in ({})", list.join(", "))],
+            false,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let fields: Vec<&str> = BASE_FIELDS.to_vec();
+        let max = ours.len();
+        let (path, body) = if api.cloud {
+            (
+                "/search/jql",
+                json!({"jql": jql, "maxResults": max, "fields": fields}),
+            )
+        } else {
+            (
+                "/search",
+                json!({"jql": jql, "startAt": 0, "maxResults": max, "fields": fields}),
+            )
+        };
+        let (status, v) = api.send(Method::POST, path, Some(&body)).await?;
+        if !(200..300).contains(&status) {
+            if status == 401 || status == 429 {
+                return Err(upstream_error(
+                    status,
+                    &v,
+                    "the issues the custom fields name",
+                ));
+            }
+            api.call.upstream.note(&format!(
+                "the issues the custom fields name: {status}{}",
+                jira_messages(&v)
+            ));
+            return Ok(Vec::new());
+        }
+        let rule = t.rule(READ);
+        Ok(v["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| ours.iter().any(|k| *k == s(i, &["key"])))
+            .filter(|i| scope_of(i, types).is_some_and(|sc| rule.admits(&sc).is_ok()))
+            .map(|i| s(i, &["key"]).to_string())
+            .collect())
+    }
+
     async fn show(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
@@ -1725,6 +2010,9 @@ impl Jira {
             ));
         }
         let types = api.types(&t, READ).await?;
+        // #720: the custom fields the target reads
+        let read = api.read_fields(&t).await?;
+        fields.extend(read.iter().map(|f| f.id.clone()));
         // #697: outside the target, not shown to the sidecar's account, or missing: one refusal,
         // as a write's, so that neither an empty answer nor a 404 tells them apart. No comments
         // are read
@@ -1792,6 +2080,15 @@ impl Jira {
         // #714: the parent, sub-tasks and linked issues: those in the target by key, the others
         // counted
         let related = self.related(&api, &t, types.as_ref(), f).await?;
+        // #720: the custom fields, an issue they name shown only when it is in the target
+        let inside = self
+            .inside_keys(&api, &t, types.as_ref(), &custom_keys(&[&issue], &read))
+            .await?;
+        let custom = custom_of(&issue, &read, &inside);
+        let custom_rows: Vec<(String, String)> = custom
+            .iter()
+            .map(|(fd, sh)| (one_line(&fd.name), custom_value(&sh.text)))
+            .collect();
         let body = |v: &Value| match format {
             Format::Markdown if api.cloud => markdown::from_adf(v),
             Format::Markdown => markdown::from_wiki(v.as_str().unwrap_or_default()),
@@ -1875,9 +2172,11 @@ impl Jira {
             _ => {}
         }
         for name in &t.fields {
+            // #720: a custom field is shown by its type, when `read_fields` names it
             if BASE_FIELDS.contains(&name.as_str())
                 || STANDARD_FIELDS.contains(&name.as_str())
                 || name == "description"
+                || name.starts_with("customfield_")
             {
                 continue;
             }
@@ -1941,6 +2240,14 @@ impl Jira {
             for (k, v) in &head {
                 text.push_str(&format!("- {k}: {v}\n"));
             }
+            // #720: a value as Markdown prints it, not as HTML, as the bodies are (#714)
+            for (k, v) in &custom_rows {
+                text.push_str(&format!(
+                    "- {}: {}\n",
+                    k.replace('<', "&lt;"),
+                    v.replace('<', "&lt;")
+                ));
+            }
             text.push_str(&format!(
                 "\n## Description\n\n{}\n",
                 body(&f["description"])
@@ -1988,7 +2295,11 @@ impl Jira {
                 "type", "status", "priority", "assignee", "reporter", "labels", "created",
                 "updated",
             ];
-            for (k, val) in head.iter().filter(|(k, _)| !paired.contains(&k.as_str())) {
+            for (k, val) in head
+                .iter()
+                .filter(|(k, _)| !paired.contains(&k.as_str()))
+                .chain(&custom_rows)
+            {
                 text.push_str(&format!("{k}: {val}\n"));
             }
             text.push_str(&format!("\ndescription:\n{}\n", body(&f["description"])));
@@ -2032,6 +2343,9 @@ impl Jira {
             "links": related.links_outside,
         });
         data["attachments"] = json!(attachments);
+        if !custom.is_empty() {
+            data["custom_fields"] = custom_json(&custom);
+        }
         data["text"] = Value::String(text);
         // #701: how to read the comments before and after these: numbers only; the format when
         // it is not the default
@@ -2321,7 +2635,9 @@ impl Jira {
                 "give --set <field>=<value> at least once",
             ));
         }
-        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        let mut pairs: Vec<(String, &str)> = Vec::new();
+        // Jira's field list, read once and only when needed
+        let mut list: Option<Value> = None;
         for set in sets {
             let Some((name, value)) = set.split_once('=') else {
                 return Err(err(
@@ -2330,27 +2646,62 @@ impl Jira {
                 ));
             };
             let name = name.trim();
-            if !t.fields.iter().any(|f| f == name) {
-                return Err(err(
+            let not_allowed = || -> Result<WireError, WireError> {
+                Ok(err(
                     StatusCode::FORBIDDEN,
                     format!(
                         "the target {} does not allow updating {name}; it allows {}",
                         api.call.target()?.name,
                         t.fields.join(", ")
                     ),
-                ));
+                ))
+            };
+            if t.fields.iter().any(|f| f == name) {
+                pairs.push((name.to_string(), value));
+                continue;
             }
-            pairs.push((name, value));
+            // #720: a custom field by the name Jira shows, one the target's `fields` names by
+            // its id. Refused alike whether Jira has such a field or not
+            if !t.fields.iter().any(|f| f.starts_with("customfield_")) {
+                return Err(not_allowed()?);
+            }
+            if list.is_none() {
+                list = Some(api.field_list().await?);
+            }
+            let cat = fields::catalog(list.as_ref().unwrap_or(&Value::Null));
+            let found = fields::named(&cat, name);
+            let allowed: Vec<&str> = found
+                .iter()
+                .filter(|f| t.fields.contains(&f.id))
+                .map(|f| f.id.as_str())
+                .collect();
+            match allowed.as_slice() {
+                [] => return Err(not_allowed()?),
+                [id] if found.len() == 1 => pairs.push((id.to_string(), value)),
+                ids => {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                        "--set {name:?}: Jira has {} custom fields by that name; write the id ({})",
+                        found.len(),
+                        ids.join(", ")
+                    ),
+                    ))
+                }
+            }
         }
         // #678: Cloud takes a paragraph (multi-line text) custom field in ADF only
         let rich = if api.cloud && pairs.iter().any(|(n, _)| n.starts_with("customfield_")) {
-            api.rich_text_fields().await?
+            if list.is_none() {
+                list = Some(api.field_list().await?);
+            }
+            rich_text_fields(list.as_ref().unwrap_or(&Value::Null))
         } else {
             Vec::new()
         };
         let mut out = Map::new();
         for (name, value) in pairs {
-            let v = match name {
+            let v = match name.as_str() {
                 "description" | "environment" => api.body_text(value),
                 "summary" => Value::String(value.to_string()),
                 "labels" => {
@@ -2363,13 +2714,13 @@ impl Jira {
                 "priority" => json!({"name": value}),
                 "assignee" if api.cloud => json!({"accountId": value}),
                 "assignee" => json!({"name": value}),
-                _ if rich.iter().any(|r| r == name) => api.body_text(value),
+                n if rich.iter().any(|r| r == n) => api.body_text(value),
                 // a custom field: JSON when it reads as JSON, a string otherwise
                 _ => {
                     serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
                 }
             };
-            out.insert(name.to_string(), v);
+            out.insert(name, v);
         }
         Ok(out)
     }
@@ -2564,10 +2915,11 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\
-             - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels (target, update)\n\
-             - `sgw-agent {name} issue create --target <t> --type <type or id> --summary <text> [--description <text>] [--label <l>]...` creates an issue of a type the target allows (target, create)\n\n\
+             - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels; a custom field by its id or the name Jira shows (`--set \"Story Points=5\"`) (target, update)\n\
+             - `sgw-agent {name} issue create --target <t> --type <type or id> --summary <text> [--description <text>] [--label <l>]... [--set <field>=<value>]...` creates an issue of a type the target allows (target, create)\n\n\
+             Custom fields the target reads are shown by the name Jira gives them, in `issue show` and in each listed issue (`--json`: `custom_fields`): an option by its value, a person as `name (id)`, a sprint as `name (state)`, an issue by its key when it is in the target, else only counted.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Jira's listing does not say who made the last change.\n\n\
-             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name, as a listing shows it or untranslated), `--type <name>` (as a listing shows it or untranslated), `--priority <name>`, `--version <name>` (fix version); each of these four also takes an id, as `meta` prints it, `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field (the next-page cursor and the zone note are then in the `message` field of the document).\n\n\
+             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name, as a listing shows it or untranslated), `--type <name>` (as a listing shows it or untranslated), `--priority <name>`, `--version <name>` (fix version); each of these four also takes an id, as `meta` prints it, `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--field \"<custom field><op><value>\"` (a custom field the target reads, by the name `issue show` prints; `=` `!=` and, on numbers and dates, `>` `>=` `<` `<=`, `~` on text; no value: empty; an issue key outside the target is refused; repeat for more), `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field (the next-page cursor and the zone note are then in the `message` field of the document).\n\n\
              `--next` takes the token the previous page printed (`more: --next <token>`); give the same options again with it. An issue that is not in the target is refused or left out, wherever it was before: an issue moved to another project follows its new project. Text is plain; Jira Cloud's rich text is shown as plain text.\n"
         )
     }
@@ -2585,7 +2937,17 @@ impl Builtin for Jira {
         };
         let listing = |mut a: Vec<ArgSpec>| {
             a.extend(recent_args());
-            a.extend([lim(), next()]);
+            a.extend([
+                // #720
+                arg(
+                    "field",
+                    "A custom field the target reads, \"Name<op>value\" (= != > >= < <=, ~ for text); repeat for more",
+                    ArgKind::List,
+                    false,
+                ),
+                lim(),
+                next(),
+            ]);
             a
         };
         vec![
@@ -2704,6 +3066,13 @@ impl Builtin for Jira {
                         false,
                     ),
                     arg("label", "A label; repeat for more", ArgKind::List, false),
+                    // #720
+                    arg(
+                        "set",
+                        "Another field the target allows, field=value (its id or the name Jira shows); repeat for more",
+                        ArgKind::List,
+                        false,
+                    ),
                 ],
             ),
         ]
@@ -2805,6 +3174,20 @@ impl Builtin for Jira {
             }
             if !labels.is_empty() {
                 fields["labels"] = json!(labels);
+            }
+            // #720: other fields the target's `fields` allows, by id or by the name Jira shows;
+            // what `create` has an option for is set by that option
+            let sets = call.arg_list("set");
+            if !sets.is_empty() {
+                for (k, v) in Self::updates(&api, &t, &sets).await? {
+                    if ["summary", "description", "labels"].contains(&k.as_str()) {
+                        return Err(err(
+                            StatusCode::BAD_REQUEST,
+                            format!("--set {k}: give it as --{}", k.trim_end_matches('s')),
+                        ));
+                    }
+                    fields[k] = v;
+                }
             }
             let v = api
                 .ok(
@@ -2940,6 +3323,8 @@ impl Builtin for Jira {
     ) -> Result<(), WireError> {
         let api = Api::new(call)?;
         let mut wrong: Vec<String> = Vec::new();
+        // #720: Jira's field list, read once for every target that names read_fields
+        let mut field_list: Option<Result<Value, String>> = None;
         for wt in targets {
             let t = match Target::read(&wt.settings) {
                 Ok(t) => t,
@@ -2960,6 +3345,27 @@ impl Builtin for Jira {
                     wt.name, t.project
                 ));
                 continue;
+            }
+            if !t.read_fields.is_empty() {
+                if field_list.is_none() {
+                    let (status, v) = api.send(Method::GET, "/field", None).await?;
+                    if status == 401 || status == 429 {
+                        return Err(upstream_error(status, &v, "the field list"));
+                    }
+                    field_list = Some(if (200..300).contains(&status) {
+                        Ok(v)
+                    } else {
+                        Err(format!("Jira's field list could not be read ({status})"))
+                    });
+                }
+                let resolved = match field_list.as_ref() {
+                    Some(Ok(v)) => fields::resolve(&t.read_fields, &fields::catalog(v)).map(|_| ()),
+                    Some(Err(e)) => Err(e.clone()),
+                    None => Ok(()),
+                };
+                if let Err(e) = resolved {
+                    wrong.push(format!("target {}: {e}", wt.name));
+                }
             }
             let names = t.type_names(CREATE);
             if names.is_empty() {

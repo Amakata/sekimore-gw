@@ -151,6 +151,49 @@ component 30001 API
 - Comment paging (`--comments`, `--comments-offset`) works in every format; the `older:` /
   `newer:` lines carry `--format` when it is not the default. There are no parts or outline.
 
+## Custom fields (`read_fields`)
+
+A target names the custom fields the agent may read (#720); without `read_fields` none is shown.
+
+```yaml
+ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チーム], fields: [customfield_10106], allow: [read, update] }
+```
+
+- An entry is a field's id or its name. A name is looked up in Jira's field list
+  (`GET …/field`, on each call that needs it): the name Jira shows, without case, then Cloud's
+  untranslated name. Only custom fields (`customfield_<digits>`). A name Jira does not have, one two
+  fields have, or two entries for one field refuse the target's `show` and listings with
+  `sgw check`, which says which (with the ids where two fields share a name).
+- `issue show` (every format) adds `Name: value` after the standard fields; each listed issue adds
+  ` | Name: value` before `[type] summary` (one line, `|` as `/`, at most 80 characters).
+  `--json`: `custom_fields`, each `id`, `name`, `value`, `text`, and `outside_target` (a count) when
+  it named issues outside the target.
+- Values by the field's schema (as remembered; to check on real instances): number, date and text
+  as Jira gives them (Cloud's rich text as plain text); an option by its value (`Parent / Child`
+  for a cascading one); a person as `name (id)` (Cloud's `accountId`, Data Center's user name); a
+  version, group or project by its name; arrays joined with `, `; a sprint as `name (state)`, from
+  Cloud's objects or Data Center's `…Sprint@…[…,state=ACTIVE,name=…]` strings; an issue (Epic
+  Link, Parent Link) by its key when it is in the target, else `an issue outside the target`. The
+  keys are looked up in one search per call (`<target> AND issuekey in (…)`, keys of the target's
+  project only, at most 100), each answer held to the target's rule; if Jira refuses it, all are
+  counted. Any other object is `(not shown)`. Values are untrusted text, masked like the rest.
+- `--field "<name><op><value>"` filters `issue list` and `issue search` on a field the target
+  reads (by the name `show` prints, its untranslated name, or its id). Operators: `=` `!=` on
+  options, people, sprints, issues and arrays; also `>` `>=` `<` `<=` on numbers and dates; `~`
+  only on text. No value: `is EMPTY` (`!=`: `is not EMPTY`). Sent as `cf[<id>] <op> "<value>"`,
+  quoted as data (a number unquoted, checked to be one), ANDed after the target's condition. An
+  issue value (`--field "Epic Link=OPS-12"`) is read first and held to the target: one outside it,
+  excluded or missing is refused alike, and nothing is searched. Anything else wrong (an operator
+  the type does not take, a field the target does not read) is refused before the search.
+- `issue update --set` and `issue create --set` take a custom field by the name Jira shows as well
+  as by its id (`--set "Story Points=5"`); the field must be in `fields`, by id. A name for a field
+  `fields` does not allow is refused in the same words whether Jira has one or not; a name two
+  fields have is refused with the ids `fields` allows. `create --set` does not take `summary`,
+  `description` or `labels` (its own options). Values are sent as before: JSON when they read as
+  JSON, else a string.
+- A custom field in `fields` is no longer shown by `issue show` through the generic path (its raw
+  value could be an issue key outside the target); name it in `read_fields` to see it.
+
 ## Recent change and people
 
 `issue list` and `issue search` take these, in any combination (#673):
@@ -202,6 +245,7 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 | `--due overdue\|before:<date>` | Due before today in `--tz` / before that day | `duedate < "<date>"` |
 | `--label <name>` | A label | `labels = "…"` |
 | `--created-since <when>` | Created at or after it | `created >= "-<minutes>m"` |
+| `--field "<name><op><value>"` | A custom field the target reads (#720, [above](#custom-fields-read_fields)) | `cf[<id>] <op> "<value>"` |
 | `--tz <zone>` | The zone dates are read in: `Asia/Tokyo`, `UTC`, `+09:00` | — |
 
 - The zone: `--tz`, else `relay.sidecars.<name>.timezone`, else UTC. When a date was read in
@@ -231,7 +275,8 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
   is sent quoted and lists nothing rather than being refused. Cloud's
   priorities are read from `/priority/search`, page by page (`/priority` where it is missing). A label is sent as it is; if Jira refuses the query, the
   agent is told to check `--label`.
-- Sprints are not filtered (`--version` is the fix version).
+- Sprints are filtered only through `--field` on a sprint field the target reads (`--version` is
+  the fix version).
 - Each issue prints as one line: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated
   … | [Task] summary`; `unassigned` when no one is. The item also has `key`, `summary`, `type`,
   `labels`, `status`, `priority`, `assignee`, `assignee_id`, `reporter`, `reporter_id`, `due`,
@@ -246,7 +291,8 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 | `read_exclude_types`, `read_exclude_labels` | Never read these | none |
 | `write_types`, `write_labels`, `write_exclude_types`, `write_exclude_labels` | The same, for comment, transition, update and create | any / none |
 | `transitions` | The transitions allowed: by name, or by the id of the status a transition leads to (`meta --kind status`; a transition's own id is its workflow's, and means another move in another workflow) | any the workflow offers |
-| `fields` | The fields `update` may change (`summary`, `description`, `labels`, `priority`, `assignee`, `customfield_…`) | `update` refused |
+| `fields` | The fields `update` (and `create --set`) may change (`summary`, `description`, `labels`, `priority`, `assignee`, `customfield_…`), by id; `--set` may name a custom one by the name Jira shows | `update` refused |
+| `read_fields` | The custom fields the agent may read and filter by, by id or name (#720) | none shown |
 | `create_types` | The issue types `create` may make; `create --type` takes the name, the shown name or the id of one | `create` refused |
 
 An exclusion wins over an allow. `project`, `status` and `issuetype` are never updatable.
@@ -294,9 +340,10 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
 - `issue show` prints a field the target names by its name or value; an object without one is
   `(not shown)`, since it can name issues outside the target. `parent`, `subtasks` and
   `issuelinks` in `fields` are not printed that way: they are shown as above, held to the
-  target.
+  target; nor is a `customfield_…` (#720: `read_fields` shows custom fields by their type).
 - `sgw check` signs in, then checks each target: its project exists and the sidecar's account sees
-  it, and every issue type it names (by name or id) is in the project. `transitions` is not
+  it, every issue type it names (by name or id) is in the project, and every `read_fields` entry
+  is one custom field (#720). `transitions` is not
   checked: Jira lists transitions per issue, and its workflow API needs an administrator.
 - What Jira returns is untrusted text; the agent's guide says so.
 - The credential is in the secret store, sent with each call, and never reaches dev. The sidecar
@@ -311,8 +358,12 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
 - **Both narrowings on writes.** Where a target sets both `read_labels` and `write_labels` (or both
   `…_types`), a write needs a label (type) that is in both lists: stricter than "one of each", never
   looser. Lists with none in common are refused when the configuration is loaded.
-- **No sprint filter.** `--version` is the fix version. A sprint name Jira does not know, or a site
-  without Jira Software, would fail the whole query.
+- **Sprints through `--field` only.** `--version` is the fix version. A sprint is filtered with
+  `--field "Sprint=<name>"` on a target that reads the sprint field; a sprint name Jira does not
+  know fails the query (Jira's 400, said as any refused query).
+- **Issue fields are known by their app.** A custom field is held to the target as an issue only
+  when its schema says Epic Link or Parent Link (#720). A field of another app that keeps an
+  issue key as plain text is shown as text: leave such a field out of `read_fields`.
 - **`--parent` on Data Center** finds sub-tasks only, not an epic's issues (those are linked through
   Jira Software's Epic Link, which is not sent). On Cloud it finds both.
 
@@ -330,6 +381,8 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | `--version` | `GET /rest/api/3/project/{key}/versions` (`id`, `name`) | the same on `/2` |
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components` (`id`, `name`) | the same on `/2` |
 | Rich-text custom fields (`update` of a `customfield_…`) | `GET /rest/api/3/field` (`schema.custom` `…:textarea`: sent in ADF) | not used |
+| `read_fields`; `--set` by name (#720) | `GET /rest/api/3/field` (`id`, `name`, `untranslatedName`, `schema`: `type`, `items`, `custom`) | `GET /rest/api/2/field` |
+| The issues custom fields name (#720) | `POST /rest/api/3/search/jql` (`<target> AND issuekey in (…)`) | `POST /rest/api/2/search` |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | Show: the related issues in the target | `POST /rest/api/3/search/jql` (`<target> AND id in (…)`) | `POST /rest/api/2/search` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |
