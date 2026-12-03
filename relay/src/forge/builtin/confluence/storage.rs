@@ -303,6 +303,22 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
     }
     let mut links: Vec<L> = Vec::new();
     let mut skip = 0usize;
+    // #714: table cells open, where each starts in `out`: a cell's blocks are joined with ` / `,
+    // so a row stays one line (a masker matches a column's header to its values by the line)
+    let mut cells: Vec<usize> = Vec::new();
+    fn brk(out: &mut String, cells: &[usize]) {
+        match cells.last() {
+            Some(&at) => {
+                let has = out.get(at..).is_some_and(|c| !c.trim().is_empty());
+                if has && !out.ends_with(" / ") {
+                    let t = out.trim_end_matches([' ', '\n']).len();
+                    out.truncate(t);
+                    out.push_str(" / ");
+                }
+            }
+            None => block(out),
+        }
+    }
     let line = |l: &L| -> String {
         match (&l.page, l.file) {
             (None, _) => l.shown.clone(),
@@ -350,22 +366,34 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                         });
                     }
                     "ac:task-id" | "ac:task-uuid" if !closed => skip += 1,
-                    "br" => out.push('\n'),
+                    "br" if cells.is_empty() => out.push('\n'),
+                    "br" => brk(&mut out, &cells),
                     "p" | "div" | "blockquote" | "pre" | "table" | "ul" | "ol" | "tr"
-                    | "ac:layout-section" | "ac:layout-cell" | "ac:task" => block(&mut out),
+                    | "ac:layout-section" | "ac:layout-cell" | "ac:task" => brk(&mut out, &cells),
                     "li" => {
-                        block(&mut out);
-                        out.push_str("- ");
+                        brk(&mut out, &cells);
+                        if cells.is_empty() {
+                            out.push_str("- ");
+                        }
                     }
-                    "td" | "th" => out.push_str(" | "),
+                    "td" | "th" => {
+                        out.push_str(" | ");
+                        if !closed {
+                            cells.push(out.len());
+                        }
+                    }
                     "ac:task-status" => {}
                     "ac:structured-macro" => {
-                        block(&mut out);
+                        brk(&mut out, &cells);
                         let m = t.attr("ac:name").unwrap_or("macro").to_string();
                         let label = format!("[{m}]");
                         let at = out.len();
                         out.push_str(&label);
-                        out.push('\n');
+                        if cells.is_empty() {
+                            out.push('\n');
+                        } else {
+                            out.push(' ');
+                        }
                         if *closed {
                             let shown = macro_label(&m, &[], ctx).unwrap_or(label.clone());
                             out.replace_range(at..at + label.len(), &shown);
@@ -380,7 +408,7 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                         }
                     }
                     "ac:plain-text-body" => {
-                        block(&mut out);
+                        brk(&mut out, &cells);
                     }
                     "ac:link" if !closed => links.push(L {
                         body: false,
@@ -469,7 +497,7 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                                 }
                             }
                         }
-                        block(&mut out);
+                        brk(&mut out, &cells);
                     }
                     "ac:link" => {
                         if let Some(l) = links.pop() {
@@ -485,9 +513,16 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                             }
                         }
                     }
-                    "td" | "th" => {}
-                    "ac:plain-text-body" => block(&mut out),
-                    n if is_block(n) || heading(n).is_some() => block(&mut out),
+                    "td" | "th" => {
+                        if cells.pop().is_some() {
+                            let t = out.trim_end_matches([' ', '/', '\n']).len();
+                            if t < out.len() && out.ends_with(" / ") {
+                                out.truncate(t);
+                            }
+                        }
+                    }
+                    "ac:plain-text-body" => brk(&mut out, &cells),
+                    n if is_block(n) || heading(n).is_some() => brk(&mut out, &cells),
                     _ => {}
                 }
             }
@@ -500,7 +535,12 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                 if links.last().is_some_and(|l| !l.body) {
                     continue;
                 }
-                out.push_str(&s.replace('\u{a0}', " "));
+                let s = s.replace('\u{a0}', " ");
+                if cells.is_empty() {
+                    out.push_str(&s);
+                } else {
+                    out.push_str(&s.replace(['\n', '\r'], " "));
+                }
             }
             // a link's own text
             Token::CData(s) if !links.is_empty() && in_param == 0 => {
@@ -508,6 +548,10 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                     l.body = true;
                 }
                 out.push_str(s);
+            }
+            Token::CData(s) if in_param == 0 && !cells.is_empty() => {
+                let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
+                out.push_str(&lines.join(" / "));
             }
             Token::CData(s) if in_param == 0 => {
                 out.push_str("```\n");
@@ -739,6 +783,24 @@ mod tests {
             .collect();
         assert_eq!(heads, ["# One", "## あ😀", "###"], "{text:?}");
         assert_eq!(text_and_headings("<p>a < b").0, "<p>a < b");
+    }
+
+    /// #714: a table row is one line in text, a cell's paragraphs, breaks, items and code
+    /// joined with ` / `
+    #[test]
+    fn a_table_row_is_one_line() {
+        let text = to_text(concat!(
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Password</p></th></tr>",
+            "<tr><td><p>db</p><p>primary</p></td><td><p>Hunter22x</p></td></tr>",
+            "<tr><td>a<br/>b</td><td><ul><li>x</li><li>y</li></ul></td></tr>",
+            "<tr><td><ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[one\ntwo]]></ac:plain-text-body></ac:structured-macro></td><td></td></tr>",
+            "</tbody></table><p>after</p>",
+        ));
+        assert_eq!(
+            text,
+            " | Item | Password\n | db / primary | Hunter22x\n | a / b | x / y\n | [code] / one / two |\nafter",
+            "{text:?}"
+        );
     }
 
     /// #685: the attachments the body uses: its own images and links, a draw.io macro's diagram;

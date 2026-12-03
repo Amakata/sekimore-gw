@@ -21,6 +21,7 @@ pub mod paths;
 pub mod pktline;
 pub mod policy;
 pub mod proxy_credential;
+pub mod redact;
 pub mod settings;
 pub mod ssh;
 pub mod store;

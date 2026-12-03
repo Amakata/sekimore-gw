@@ -1744,10 +1744,95 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             ),
         };
         println!("{line}");
+        // #715: the masking it runs with: the mode, and the own rules by name (rules are config,
+        // shown to the operator; values never)
+        let redact = match sidecar.redactor() {
+            Ok(Some(rd)) => tf(
+                "op.check.redact_on",
+                &[("name", name), ("rules", &rd.describe())],
+            ),
+            Ok(None) => tf("op.check.redact_off", &[("name", name)]),
+            Err(e) => tf(
+                "op.check.sidecar_bad",
+                &[
+                    ("name", name),
+                    ("state", &bad_word(&t("op.check.word.error"))),
+                    ("error", &e),
+                ],
+            ),
+        };
+        println!("{redact}");
     }
     // #355: a state that needs a human is exit 1, so `sgw verify` can say so without printing
     // every line of a check that passed
     Ok(i32::from(CHECK_BAD.load(Ordering::Relaxed)))
+}
+
+/// #715: `redact-test`: what a text would become with a built-in's redact rules — `relay.redact`
+/// and, with `sidecar`, that sidecar's own — whatever the mode. Nothing is sent anywhere: the
+/// text is read from `file` (`-`: stdin), the masked text goes to stdout, and the counts by rule
+/// to stderr.
+pub fn redact_test(path: &Path, sidecar: Option<&str>, file: &Path) -> anyhow::Result<i32> {
+    let r = resolve(path)?;
+    let own = match sidecar {
+        Some(n) => {
+            let s = r
+                .relay
+                .sidecars
+                .get(n)
+                .filter(|s| s.builtin.is_some())
+                .with_context(|| {
+                    let builtins: Vec<&str> = r
+                        .relay
+                        .sidecars
+                        .iter()
+                        .filter(|(_, s)| s.builtin.is_some())
+                        .map(|(k, _)| k.as_str())
+                        .collect();
+                    format!(
+                        "relay.sidecars has no built-in {n}; the built-in ones are: {}",
+                        if builtins.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            builtins.join(", ")
+                        }
+                    )
+                })?;
+            s.redact.as_ref()
+        }
+        None => None,
+    };
+    let rd = crate::redact::Redactor::always(r.relay.redact.as_ref(), own)
+        .map_err(|e| anyhow::anyhow!("redact: {e}"))?;
+    let mode = crate::redact::mode(r.relay.redact.as_ref(), own);
+    let text = if file == Path::new("-") {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).context("read stdin")?;
+        s
+    } else {
+        std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?
+    };
+    let mut counts = crate::redact::Counts::default();
+    print!("{}", rd.mask(&text, &mut counts));
+    eprintln!(
+        "{}",
+        tf(
+            "op.redact_test.summary",
+            &[
+                ("mode", mode.as_str()),
+                ("n", &counts.total().to_string()),
+                (
+                    "rules",
+                    &if counts.total() == 0 {
+                        "-".to_string()
+                    } else {
+                        counts.summary()
+                    }
+                ),
+            ]
+        )
+    );
+    Ok(0)
 }
 
 pub fn token(path: &Path, ttl: Option<&str>) -> anyhow::Result<()> {

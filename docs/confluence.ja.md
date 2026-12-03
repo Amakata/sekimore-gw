@@ -32,6 +32,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
          deployment: cloud                 # または datacenter
          # attachment_max: 20971520        # 返す添付ファイルの上限（バイト、既定 20 MiB）
          # path: /confluence               # コンテキストパスの下にある Data Center
+         # rate: { per_second: 10, burst: 20 }  # Confluence を呼ぶ速さ（既定値。429 は docs/sidecar-protocol.md）
          credentials:                      # Cloud
            email: "{confluence/email}"
            api_token: "{confluence/api_token}"
@@ -199,7 +200,7 @@ Markdown ではページの文字をマークアップとして読まれない�
 | 形式 | |
 |---|---|
 | `markdown`（既定） | GitHub 形式の Markdown。見出し、入れ子と番号付きのリスト、タスクは `- [ ]` / `- [x]`、`**太字**`、`*斜体*`、`~~取り消し~~`、`` `コード` ``、リンクと画像は上のとおり、表は GFM の表（1 行目を見出しにし、結合したセルは表の下に注記）、`code` / `noformat` は言語つきのコードブロック、`info`、`note`、`tip`、`warning`、`panel`、`expand` は引用（種類とタイトルを先頭に）、ソースを持つ Mermaid マクロは `mermaid` のブロック、`[drawio: <name>]`、それ以外のマクロは `[name]` と中身 |
-| `text` | プレーンテキスト。見出しは `#`、リストは `- `、セルは `\|` で区切り、マクロは `[name]` |
+| `text` | プレーンテキスト。見出しは `#`、リストは `- `、表の 1 行は 1 行のまま（セルは `\|` で区切り、セルの中の段落は ` / ` でつなぐ。秘密の列を伏せられるように）、マクロは `[name]` |
 | `raw` | ストレージ形式そのもの。返事の `storage` に入る。編集して送り返す用（`--storage` も同じ） |
 
 どれもストレージ形式だけから作る。表示用（エクスポート）の形式は使わない。インクルードしたページ（除外したページも）を取り込んでしまうため。インクルードは相手のタイトルで、本文ではない。`--offset`、`--max`、`complete`、`--outline`（見出しとその開始位置）、`--json` はどの形式でも使える。位置は表示した形式の文字数で数える。Markdown とテキストは最後に添付ファイルを示す。raw は示さない。

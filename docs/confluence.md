@@ -33,6 +33,7 @@ Data Center; the agent's commands are the same for both.
          deployment: cloud                 # or datacenter
          # attachment_max: 20971520        # the largest attachment returned, bytes (20 MiB)
          # path: /confluence               # Data Center under a context path
+         # rate: { per_second: 10, burst: 20 }  # calls to Confluence (default; 429s: docs/sidecar-protocol.md)
          credentials:                      # Cloud
            email: "{confluence/email}"
            api_token: "{confluence/api_token}"
@@ -250,7 +251,7 @@ not done yet: where an app keeps it has to be checked on a real instance.
 | Format | |
 |---|---|
 | `markdown` (default) | GitHub-flavoured Markdown: headings; nested and numbered lists, task lists as `- [ ]` / `- [x]`; `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``; links and images as above; tables as GFM tables, the first row the header (merged cells noted under the table); `code` / `noformat` fenced, with its language; `info`, `note`, `tip`, `warning`, `panel`, `expand` as quotes, their kind and title first; a Mermaid macro with its source as a `mermaid` block; `[drawio: <name>]`; any other macro as `[name]` and what it holds |
-| `text` | plain text: headings as `#`, list items as `- `, cells between `\|`, a macro as `[name]` |
+| `text` | plain text: headings as `#`, list items as `- `, a table row on one line, cells between `\|` and a cell's paragraphs joined with ` / ` (so a masked column stays a column), a macro as `[name]` |
 | `raw` | the storage format, as `storage` in the reply, to edit and send back (`--storage` is the same) |
 
 All are made from the storage format only, never the rendered (export) view: that would bring an

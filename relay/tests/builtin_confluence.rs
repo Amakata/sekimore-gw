@@ -67,6 +67,8 @@ struct Mock {
     log: Vec<String>,
     /// The same, with the query
     full: Vec<String>,
+    /// #718: answer every request 429 with this Retry-After (an HTTP date)
+    limited: Option<String>,
     /// After this many requests to this path, move the page under the parent
     move_after: Option<(String, usize, String, String)>,
     comments: Vec<(String, String)>,
@@ -906,6 +908,15 @@ async fn mock_confluence(dep: Dep, state: Arc<Mutex<Mock>>) -> SocketAddr {
                             .strip_prefix(m.prefix.as_str())
                             .filter(|p| p.starts_with('/'))
                             .map(String::from);
+                        if let Some(at) = m.limited.clone() {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(429)
+                                    .header("retry-after", at)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
                         // #685: a download is bytes, not JSON
                         if auth == want {
                             if let Some(r) = under.as_deref().and_then(|p| m.download(dep, p)) {
@@ -1012,6 +1023,8 @@ relay:
       host: {HOST}
       {path}
       deployment: {}
+      # #718: the mock answers as fast as it is asked; a tree of pages is many calls
+      rate: {{ per_second: 1000, burst: 1000 }}
       credentials: {credentials}
   project:
     name: case-confluence
@@ -1167,6 +1180,43 @@ fn audit(r: &Run) -> String {
 }
 
 const BOTH: [Dep; 2] = [Dep::Cloud, Dep::DataCenter];
+
+/// #718: Confluence's 429 with Retry-After as an HTTP date is the agent's error with the wait.
+#[tokio::test]
+async fn a_429_says_confluence_s_wait() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(90);
+        r.mock.lock().unwrap().limited = Some(
+            jiff::fmt::rfc2822::DateTimePrinter::new()
+                .timestamp_to_rfc9110_string(&at)
+                .unwrap(),
+        );
+        let cli = agent_cli(&r.f).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "confluence",
+                "page",
+                "show",
+                "--target",
+                "hb",
+                "--page",
+                "10",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0, "{dep:?} {out}");
+        assert!(out.is_empty(), "{out}");
+        // the date is to the second, and some of it has passed
+        let n: u64 = err
+            .strip_prefix("sgw-agent: rate limited by Confluence; retry after ")
+            .and_then(|e| e.strip_suffix(" s\n"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{dep:?} {err}"));
+        assert!((80..=90).contains(&n), "{dep:?} {err}");
+    }
+}
 
 #[tokio::test]
 async fn a_page_in_the_space_reads_as_text_and_an_include_brings_nothing_in() {
@@ -4446,4 +4496,103 @@ async fn only_the_first_pages_named_are_looked_up() {
     );
     let (_, again) = show_page(&r, "11", json!({})).await;
     assert_eq!(printed_text(&again), md);
+}
+
+/// #715: with `relay.redact`, a page's secrets are masked in its text and its storage form,
+/// the reply counts them, and a body that carries the placeholder back is not written.
+#[tokio::test]
+async fn a_page_s_secrets_are_masked_in_text_and_storage_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
+            "<p><strong>Password:</strong> Hunter22x</p>",
+            "<p>key <code>AKIAIOSFODNN7EXAMPLE</code></p>",
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Value</p></th></tr>",
+            "<tr><td><p>API token</p></td><td><p>tk-9a8b7c6d5e</p></td></tr></tbody></table>",
+            "<table><tbody><tr><th>User</th><th>Secret</th></tr><tr><td>svc</td><td>sv-4c3b2a19</td></tr></tbody></table>",
+        )
+        .into();
+        for (args, form) in [
+            (json!({"page": "40"}), "text"),
+            (json!({"page": "40", "storage": true}), "storage"),
+        ] {
+            let (code, resp) = call(&r, "/x/confluence/page/show", args, "hb").await;
+            assert_eq!(code, 200, "{dep:?} {form}: {:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            let raw = resp.raw.as_ref().unwrap().to_string();
+            for s in ["Hunter22x", "AKIAIOSFODNN7EXAMPLE", "tk-9a8b7c6d5e"] {
+                assert!(
+                    !shown.contains(s) && !raw.contains(s),
+                    "{dep:?} {form}: {s} in {shown}"
+                );
+            }
+            // a column of secrets: storage keeps the table (the text loses its rows: docs)
+            if form == "storage" {
+                assert!(!raw.contains("sv-4c3b2a19"), "{dep:?}: {raw}");
+            }
+            assert!(shown.contains(PLACEHOLDER), "{dep:?} {form}: {shown}");
+            assert!(
+                resp.message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("value(s) that look like secrets"),
+                "{dep:?} {form}: {:?}",
+                resp.message
+            );
+        }
+        assert!(audit(&r).contains("secrets_masked"));
+
+        // the storage form sent back as it was shown: refused, nothing written
+        let body = format!("<p><strong>Password:</strong> {PLACEHOLDER}</p>");
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": body}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 400, "{dep:?}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(
+            e.contains("cannot write it whole") && e.contains("ask a person"),
+            "{e}"
+        );
+        assert!(writes(&r).is_empty(), "{dep:?}: {:?}", writes(&r));
+    }
+}
+
+/// #714: in text, a table row is one line, a cell's paragraphs joined, so the masker matches a
+/// column's header to its values: a "Password" column is masked in text as in Markdown, at the
+/// agent's output.
+#[tokio::test]
+async fn a_secret_column_is_masked_in_text_too() {
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Password</p></th></tr>",
+            "<tr><td><p>db</p><p>primary</p></td><td><p>sv-4c3b2a19</p></td></tr>",
+            "<tr><td><p>cache</p></td><td><p>zq-77x1k3m9</p><p>rotated</p></td></tr>",
+            "</tbody></table>",
+        )
+        .into();
+        for format in ["text", "markdown"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "40", "format": format}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            for s in ["sv-4c3b2a19", "zq-77x1k3m9"] {
+                assert!(!shown.contains(s), "{dep:?} {format}: {s} in {shown}");
+            }
+            assert!(
+                shown.contains("db / primary") || format == "markdown",
+                "{dep:?} {shown}"
+            );
+        }
+    }
 }
