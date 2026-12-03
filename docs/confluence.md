@@ -31,6 +31,7 @@ Data Center; the agent's commands are the same for both.
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # or datacenter
+         # attachment_max: 20971520        # the largest attachment returned, bytes (20 MiB)
          # path: /confluence               # Data Center under a context path
          # rate: { per_second: 10, burst: 20 }  # calls to Confluence (default; 429s: docs/sidecar-protocol.md)
          credentials:                      # Cloud
@@ -49,7 +50,7 @@ Data Center; the agent's commands are the same for both.
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # what the instance draws Mermaid with
-             allow: [read, comment, create, update]
+             allow: [read, attachment, comment, create, update]
    ```
 
 2. The credential, on the host.
@@ -92,20 +93,25 @@ Data Center; the agent's commands are the same for both.
    sgw-agent confluence page show --target handbook --page 123
    sgw-agent confluence page comment --target handbook --page 778 --text "Checked: still accurate."
    sgw-agent confluence page create --target handbook --parent 777 --title "Notes" --body "<p>Hello</p>"
-   sgw-agent confluence page show --target handbook --page 778 --storage     # its storage form and version
+   sgw-agent confluence page show --target handbook --page 778 --format raw  # its storage form and version
    sgw-agent confluence page update --target handbook --page 778 --version 3 --body "<p>New text</p>"
+   sgw-agent confluence page attachments --target handbook --page 123
+   sgw-agent confluence attachment get --target handbook --page 123 --name "Login flow"     # a draw.io diagram, as XML
+   sgw-agent confluence attachment get --target handbook --page 123 --name shot.png --out shot.png
    ```
 
 ## Commands
 
 | Command | Permission |
 |---|---|
-| `page show --page <id> [--offset <n>] [--max <n>] [--outline]` — a page as text, 30000 characters at a time (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. A part carries `complete: false`; compare `version` across parts. `--storage` is cut the same way: join every part before sending it back as `--body` | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — a page as Markdown (the default), plain text, or raw storage format ([Formats](#formats)), 30000 characters at a time, offsets in the format shown (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. A part carries `part: true` (never a body to send back on its own); `complete` is `false` while more remains, `true` on the whole page and on the last part; compare `version` across parts. `raw` is cut the same way: join every part before sending it back as `--body` | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused | `read` |
-| `page children --under <id>` — the direct children, each with how many it has | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` right after a Japanese, Chinese or Korean word matches nothing (Confluence's search splits such text into characters), and a full-width `＊` is no wildcard: search for the word, or a phrase; an empty result says so | `read` |
+| `page children --under <id>` — the direct children, each with how many it has; a line each, `id title (N children)` | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`); with `--json` the next-page cursor and any note are in the `message` field | `read` |
-| `page show --page <id> --storage` — its storage form, to edit | `read` |
+| `page show --page <id> --format raw` — its storage form, to edit (`--storage` is the same) | `read` |
+| `page attachments --page <id> [--limit <n>] [--cursor <c>]` — a page's attachments, a line each: `id \| media type \| size \| updated <when> by <who> \| file name`; 50 at a time (at most 100) | `read` |
+| `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — one attachment of that page: text is printed, anything else needs `--out` ([Attachments](#attachments)) | `attachment` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` refuses it if the page changed | `update` |
@@ -156,10 +162,103 @@ A target is one space. Its keys:
   excluded.
 - An excluded page is refused by id (the same refusal as a page that does not exist), left out of
   lists and searches, and not readable through another page: a page is read in storage format
-  only, where an include is the other page's title, not its text. There is no export or
-  attachment command.
+  only, where an include is the other page's title, not its text. Its attachments are neither
+  listed nor fetched, by id or by name, with the same refusal. There is no export command.
 - A write goes only where reading is allowed too. The sidecar checks the page again just before
   it writes. A new page without `--parent` goes to the space's top, which `write.trees` excludes.
+
+## Attachments
+
+#685. Listing them needs `read`; fetching one needs `attachment`, off unless the target's `allow`
+names it.
+
+- `attachment get` looks for the attachment among that page's own (by `--id`, or `--name`
+  exactly, else `--name` with `.drawio` after it) and downloads it by the page and its name.
+  Another page's attachment, one not there, and any attachment of a page outside the target or
+  not there get one answer: the target's refusal (403), in the same words. `page show` of a page
+  that moved out of the target since it was located answers the same (it was a 404 before).
+- At most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at most 23 MiB); one
+  larger is refused (413), before the download when the listing says its size.
+- Text (a text media type or extension, valid UTF-8) comes as `text`; anything else as
+  `content_base64`. `sgw-agent` prints text; anything else it saves under `~/sekimore-files`, by
+  its name made safe or at `--out <path>` inside that directory, never over an existing file
+  without `--force`, and prints the full path. Nothing is written elsewhere, the workspace
+  included.
+- A download Confluence redirects is not followed: to another host, the error names the host;
+  to a page of its own (a sign-in page), it says to check the credential.
+- A draw.io file (`application/vnd.jgraph.mxfile`, `.drawio`, or `<mxfile` content) comes as its
+  XML with compressed diagrams expanded (`drawio: expanded`), so shapes, edges and labels can be
+  read. The draw.io macro names its diagram without the extension: `[drawio: Login flow]` in
+  `page show` is `attachment get --name "Login flow"`.
+- Content is whatever was uploaded: untrusted, like page text.
+
+`page show` (Markdown and text) ends with what is attached:
+
+```text
+Attachments: 4
+- Login flow | application/vnd.jgraph.mxfile | 2210 bytes | referenced
+- notes.md | text/markdown | 7 bytes
+…
+5 more: page attachments --target handbook --page 123
+```
+
+The first 20, `referenced` where the page's own text uses it (an image, a link, a draw.io macro).
+When the list cannot be read, one line says so, and the page is still shown. The list is read
+again with each part of a page shown in parts: if attachments changed meanwhile, the `size` does
+too; compare `size` and `version` across parts. The item carries the
+same as `attachments` (`count`, `more`, `shown`).
+
+Markdown also shows where things point: a link as `[text](page: <title>, id <id>)`,
+`[text](attachment: <file>)` or `[text](<address>)`; an image as `![name](attachment: <file>)` or
+`![image](<address>)`.
+
+**A page is named only inside the target** (#714). The pages a body names — by `ri:page`, by an
+address of this site (`…/pages/<id>/…`, `pageId=<id>`, `/display/<space>/<title>`), or in a
+macro's parameters — are looked up, the first 20 in the body's order. One inside the target shows
+its title and id; any other (outside or excluded, in another space, a blog post, not there, past
+the 20th, or whose lookup failed) shows its link text and `(page outside the target)`, with
+nothing of its title, id or address. A file of such a page is `(a file of a page outside the
+target)`. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
+
+Macros described by an allowlist of their parameters, in Markdown and text:
+
+| Macro | Shown |
+|---|---|
+| `jira` | `[jira: <key>]`, `[jira: jql=<query>]` |
+| `status` | `[status: <title> (<colour>)]` |
+| `children`, `subpage_list` | `[child pages: page children --target <t> --under <id>]` (this page, or the one it names when inside) |
+| `pagetree` | `[page tree: page tree --target <t> [--under <id>]]` |
+| `recently-updated` | `[recently updated pages: page list --target <t> --sort updated]` |
+| `view-file`, `image` | `[view-file: <file>]`; another page's only when inside the target |
+| `drawio`, `drawio-sketch` | `[drawio: <diagram>]` |
+| `mermaid`, `mermaid-cloud`, `mermaid-macro`, `mermaid-diagram` | a `mermaid` block of its source; else the file it names |
+| any other | `[name]`; the pages its parameters name as above (`[include: page outside the target]`) |
+
+Markdown escapes the page's text where it would be read as markup: `<` as `&lt;`, a line's leading
+`#` or `>`, and `[ ] ( )` in a link's text and target (not inside code). Control characters,
+bidirectional overrides and invisible marks are left out of Markdown and text (not of `raw`,
+which is sent back as `--body`). A table shows at most 64 columns; lists indent at most 10 levels
+and quotes nest 5; Markdown larger than four times the storage (and 64 KiB) is cut, and says so.
+
+A Mermaid app that keeps its source in an attachment shows the file in its parameters; fetch it
+with `attachment get`. Reading the source in place of the macro (`body.mermaid` for reading) is
+not done yet: where an app keeps it has to be checked on a real instance.
+
+## Formats
+
+#714. `page show --format`:
+
+| Format | |
+|---|---|
+| `markdown` (default) | GitHub-flavoured Markdown: headings; nested and numbered lists, task lists as `- [ ]` / `- [x]`; `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``; links and images as above; tables as GFM tables, the first row the header (merged cells noted under the table); `code` / `noformat` fenced, with its language; `info`, `note`, `tip`, `warning`, `panel`, `expand` as quotes, their kind and title first; a Mermaid macro with its source as a `mermaid` block; `[drawio: <name>]`; any other macro as `[name]` and what it holds |
+| `text` | plain text: headings as `#`, list items as `- `, a table row on one line, cells between `\|` and a cell's paragraphs joined with ` / ` (so a masked column stays a column), a macro as `[name]` |
+| `raw` | the storage format, as `storage` in the reply, to edit and send back (`--storage` is the same) |
+
+All are made from the storage format only, never the rendered (export) view: that would bring an
+included page in, an excluded one too. An include is the other page's title, never its text.
+`--offset`, `--max`, `complete`, `--outline` (the headings and where each starts) and `--json` work
+with every format; offsets count characters of the format shown. Markdown and text end with the
+attachments; raw does not.
 
 ## Page bodies
 
@@ -207,6 +306,8 @@ exactly what was checked.
 | An include's page | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | Own pages | `authorId` against `accountId` of the current user | `history.createdBy.userKey` against `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| Attachments (#685) | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
+| An attachment's bytes | `GET /wiki/download/attachments/{page}/{name}` (no redirect followed) | `GET /download/attachments/{page}/{name}` |
 
 Data Center is reached at the root of `host` (`https://<host>/rest/api/…`), or under `path` when
 it is set (`path: /confluence`: `https://<host>/confluence/rest/api/…`, `sgw check` included).

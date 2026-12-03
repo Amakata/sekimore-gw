@@ -35,12 +35,17 @@ pub mod api;
 pub mod body;
 mod cursor;
 mod entities;
+/// #714: what `page show` says of the pages a page names, and of its macros
+pub mod links;
+/// #714: `page show --format markdown`
+pub mod markdown;
 pub mod storage;
 /// #670: `page children`, `page tree`
 pub mod tree;
 
 use serde_json::{json, Map, Value};
 
+use super::attachment::{self as att, Listed, Pick};
 use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
@@ -59,6 +64,14 @@ pub const READ: &str = "read";
 pub const COMMENT: &str = "comment";
 pub const CREATE: &str = "create";
 pub const UPDATE: &str = "update";
+/// #685: fetching an attachment's content; listing them is `read`
+pub const ATTACHMENT: &str = super::attachment::PERMISSION;
+
+/// #685: how many attachments a listing reads at a time, by default and at most, and how many
+/// pages of them `attachment get` looks through for the one asked for
+const ATT_LIMIT: i64 = 50;
+const ATT_LIMIT_MAX: i64 = 100;
+const ATT_PAGES: usize = 20;
 
 /// A listing's or a search's page size, by default and at most
 const LIMIT: i64 = 25;
@@ -318,6 +331,34 @@ fn search_text(t: &str) -> Result<String, WireError> {
     Ok(out.join(" "))
 }
 
+/// #709: what an empty search says when a wildcard follows a word not in Latin letters
+const CJK_HINT: &str = "nothing found; a * after a word in Japanese, Chinese or Korean matches nothing in Confluence's search (and a full-width ＊ is not a wildcard): search for the word itself, or a \"phrase\"";
+
+/// #709: a character of Japanese (hiragana, katakana, kanji), Chinese or Korean (hangul) text
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30ff}'      // hiragana, katakana
+        | '\u{31f0}'..='\u{31ff}'    // katakana extensions
+        | '\u{ff66}'..='\u{ff9f}'    // half-width katakana
+        | '\u{3400}'..='\u{4dbf}'    // CJK extension A
+        | '\u{4e00}'..='\u{9fff}'    // CJK unified ideographs
+        | '\u{f900}'..='\u{faff}'    // CJK compatibility ideographs
+        | '\u{20000}'..='\u{2ffff}'  // CJK extensions B and on
+        | '\u{1100}'..='\u{11ff}'    // hangul jamo
+        | '\u{3130}'..='\u{318f}'    // hangul compatibility jamo
+        | '\u{ac00}'..='\u{d7af}' // hangul syllables
+    )
+}
+
+/// #709: whether `--text` has a wildcard (`*` `?`, or the full-width `＊` `？` that is none)
+/// right after a CJK character (`テスト*`): Confluence's search splits such text into single
+/// characters, and the wildcard then matches nothing.
+fn cjk_wildcard(t: &str) -> bool {
+    let cs: Vec<char> = t.chars().collect();
+    cs.windows(2)
+        .any(|w| matches!(w[1], '*' | '?' | '＊' | '？') && is_cjk(w[0]))
+}
+
 /// #699: what `page show` returns at a time, in characters, by default and at most
 const SHOW_MAX: usize = 30_000;
 const SHOW_MAX_MAX: i64 = 200_000;
@@ -326,11 +367,29 @@ const SHOW_MAX_MAX: i64 = 200_000;
 const OUTLINE_MAX: usize = 500;
 const HEADING_MAX: usize = 200;
 
-/// #699: the lines of `text` that start at the character offsets `at` (ascending, the page's
-/// own headings), each with its offset; the first [`OUTLINE_MAX`].
-fn outline(text: &str, at: &[usize]) -> Vec<Value> {
+/// #714: what `page show` shows a page as
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Format {
+    Markdown,
+    Text,
+    Raw,
+}
+
+impl Format {
+    fn word(self) -> &'static str {
+        match self {
+            Format::Markdown => "markdown",
+            Format::Text => "text",
+            Format::Raw => "raw",
+        }
+    }
+}
+
+/// #699: each of the character offsets `at` (ascending, the page's own headings) with the line
+/// of `text` that starts there, [`HEADING_MAX`] characters of it.
+fn line_headings(text: &str, at: &[usize]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut want = at.iter().take(OUTLINE_MAX).peekable();
+    let mut want = at.iter().peekable();
     for (n, (b, _)) in text.char_indices().enumerate() {
         let Some(&&o) = want.peek() else { break };
         if o == n {
@@ -342,8 +401,64 @@ fn outline(text: &str, at: &[usize]) -> Vec<Value> {
                 .chars()
                 .take(HEADING_MAX)
                 .collect();
-            out.push(json!({"offset": n, "heading": line}));
+            out.push((n, line));
         }
+    }
+    out
+}
+
+/// #714: the headings of a storage-format body: where each `<h1>`–`<h6>` starts, in characters,
+/// and its text. One pass over the body; what is in a CDATA section or a comment is not markup.
+fn raw_headings(raw: &str) -> Vec<(usize, String)> {
+    let b = raw.as_bytes();
+    let mut out = Vec::new();
+    let (mut i, mut chars, mut last) = (0usize, 0usize, 0usize);
+    // the heading open: its offset, its level, where its text starts
+    let mut open: Option<(usize, u8, usize)> = None;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &raw[i..];
+        let skip = |open: &str, close: &str| {
+            rest.starts_with(open)
+                .then(|| rest.find(close).map_or(rest.len(), |e| e + close.len()))
+        };
+        if let Some(n) = skip("<![CDATA[", "]]>").or_else(|| skip("<!--", "-->")) {
+            i += n;
+            continue;
+        }
+        if let Some((at, level, from)) = open {
+            if rest.starts_with("</h") && b.get(i + 3) == Some(&level) {
+                let text: String = format!(
+                    "{} {}",
+                    "#".repeat((level - b'0') as usize),
+                    storage::to_text(&raw[from..i])
+                )
+                .chars()
+                .take(HEADING_MAX)
+                .collect();
+                out.push((at, text.trim_end().to_string()));
+                open = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'h')
+            && matches!(b.get(i + 2), Some(b'1'..=b'6'))
+            && matches!(b.get(i + 3), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            let Some(gt) = rest.find('>') else { break };
+            chars += raw[last..i].chars().count();
+            last = i;
+            if !rest[..gt].ends_with('/') {
+                open = Some((chars, b[i + 2], i + gt + 1));
+            }
+            i += gt + 1;
+            continue;
+        }
+        i += 1;
     }
     out
 }
@@ -530,6 +645,19 @@ fn all_left_out(n: usize, next: Option<&str>, more: bool) -> String {
     }
 }
 
+/// #685 / #697: a page or an attachment outside the target, or not there: one answer, the
+/// gateway's own refusal at `/locate`, so neither the status nor the words tell them apart.
+fn not_in_target(call: &Call<'_>) -> WireError {
+    fail(
+        StatusCode::FORBIDDEN,
+        crate::forge::command::not_in_target(
+            call.sidecar,
+            call.command,
+            call.target().map(|t| t.name.as_str()).unwrap_or_default(),
+        ),
+    )
+}
+
 impl Confluence {
     fn settings(call: &Call<'_>) -> Result<Settings, WireError> {
         Settings::parse(&call.target()?.settings).map_err(|e| {
@@ -643,6 +771,8 @@ impl Confluence {
         let returned = items.len() + found.skipped;
         let message = if kept == 0 && returned > 0 {
             Some(all_left_out(returned, next.as_deref(), more))
+        } else if returned == 0 && text.is_some_and(cjk_wildcard) {
+            Some(CJK_HINT.to_string())
         } else {
             match next {
                 Some(c) => Some(format!("There is more: add --cursor {c}")),
@@ -701,11 +831,19 @@ impl Confluence {
             .iter()
             .map(|n| {
                 let data = if children {
+                    // #709: a line a child, as a listing prints
+                    let line = match n.children {
+                        Some(0) => format!("{} {}", n.page.id, n.page.title),
+                        Some(1) => format!("{} {} (1 child)", n.page.id, n.page.title),
+                        Some(c) => format!("{} {} ({c} children)", n.page.id, n.page.title),
+                        None => format!("{} {} (children not read)", n.page.id, n.page.title),
+                    };
                     json!({
                         "id": n.page.id,
                         "title": n.page.title,
                         "children": n.children,
                         "has_children": n.children.map(|c| c > 0),
+                        "line": line.replace(|c: char| c.is_control(), " "),
                     })
                 } else {
                     tree::data(n)
@@ -731,7 +869,8 @@ impl Confluence {
             .await?
             .filter(|p| p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()))
         else {
-            return Err(fail(StatusCode::NOT_FOUND, format!("page {id}: not found")));
+            // #685: as `/locate` refuses one outside the target, or not there
+            return Err(not_in_target(call));
         };
         let raw = p.body.as_deref().unwrap_or_default();
         let mut data = place(
@@ -744,30 +883,87 @@ impl Confluence {
             }),
         );
         let flag = |k: &str| call.args.get(k).and_then(Value::as_bool) == Some(true);
-        // the storage form, for an update; an include in it is a title, not the other page
-        if flag("outline") {
-            if flag("storage") {
-                return Err(bad("--outline is of the text: without --storage"));
+        // #714: what the page is shown as; `--storage` is `--format raw`
+        let format = match (call.arg_str("format"), flag("storage")) {
+            (None, false) => Format::Markdown,
+            (None, true) | (Some("raw"), _) => Format::Raw,
+            (Some(_), true) => {
+                return Err(bad("--storage is --format raw: give one of them"));
             }
-            if call.args.contains_key("offset") || call.args.contains_key("max") {
-                return Err(bad(
-                    "--outline lists every heading: without --offset or --max",
-                ));
+            (Some("markdown"), false) => Format::Markdown,
+            (Some("text"), false) => Format::Text,
+            (Some(f), false) => {
+                return Err(bad(format!(
+                    "--format {f:?}: markdown (the default), text or raw"
+                )))
             }
+        };
+        if flag("outline") && (call.args.contains_key("offset") || call.args.contains_key("max")) {
+            return Err(bad(
+                "--outline lists every heading: without --offset or --max",
+            ));
         }
-        let (key, content, heads) = if flag("storage") {
-            ("storage", raw.to_string(), Vec::new())
+        // the storage form, for an update; an include in it is a title, not the other page
+        let (key, content, heads) = if format == Format::Raw {
+            // #714: read only for an outline
+            let heads = if flag("outline") {
+                raw_headings(raw)
+            } else {
+                Vec::new()
+            };
+            ("storage", raw.to_string(), heads)
         } else {
-            let (text, heads) = storage::text_and_headings(raw);
+            // #714: the pages it names, looked up: named only inside the target
+            let ctx = self.link_ctx(call, &api, &id, raw).await?;
+            let (mut text, at) = match format {
+                Format::Text => storage::text_with(raw, &ctx),
+                _ => markdown::to_markdown(raw, Some(&ctx)),
+            };
+            // #685: what is attached to it, at the end of its text: metadata, under `read`,
+            // of this page only, which the target admits
+            let found = api.attachments(&id, ATT_LIMIT_MAX as u64, None).await;
+            let listed: Result<(&[Listed], bool), String> = match &found {
+                Ok(Some(a)) => Ok((&a.list, a.next.is_some())),
+                Ok(None) => Err("not found".into()),
+                Err(e) => Err(e.message.clone()),
+            };
+            let hint = format!(
+                "page attachments --target {} --page {id}",
+                call.target()?.name
+            );
+            let (section, v) = att::show_section(
+                listed
+                    .as_ref()
+                    .map(|(l, m)| (*l, *m))
+                    .map_err(String::as_str),
+                &storage::referenced_attachments(raw),
+                &hint,
+            );
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&section);
+            data["attachments"] = v;
+            let heads = line_headings(&text, &at);
             ("text", text, heads)
         };
+        data["format"] = json!(format.word());
         let size = content.chars().count();
         data["size"] = json!(size);
         // #699: the headings only, each where it starts, to show a part from
         if flag("outline") {
-            let listed = outline(&content, &heads);
+            let listed: Vec<Value> = heads
+                .iter()
+                .take(OUTLINE_MAX)
+                .map(|(o, h)| json!({"offset": o, "heading": h}))
+                .collect();
+            // #714: the offsets are of this format
+            let again = match format {
+                Format::Markdown => String::new(),
+                f => format!(" --format {}", f.word()),
+            };
             let mut message = format!(
-                "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>",
+                "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>{again}",
                 heads.len()
             );
             if listed.len() < heads.len() {
@@ -804,19 +1000,22 @@ impl Confluence {
         data[key] = json!(shown);
         data["offset"] = json!(offset);
         let part = end < size || offset > 0;
+        // #709: whether this reaches the page's end: true for the whole page and for the last
+        // part, false while more remains. `part`: not the whole page, whichever part it is: never
+        // a body to send back on its own
+        data["complete"] = json!(end >= size);
         if part {
-            // not the whole page: not a body to send back as it is
-            data["complete"] = json!(false);
+            data["part"] = json!(true);
         }
         let message = part.then(|| {
             let mut m = format!("page {id} is {size} characters; this is {offset} to {end}");
             if end < size {
                 m.push_str(&format!(
                     "; the next part: --offset {end}{}",
-                    if key == "storage" {
-                        " --storage"
-                    } else {
-                        " (--outline for its headings)"
+                    match format {
+                        Format::Raw => " --format raw",
+                        Format::Text => " --format text (--outline for its headings)",
+                        Format::Markdown => " (--outline for its headings)",
                     }
                 ));
             }
@@ -830,6 +1029,188 @@ impl Confluence {
         Ok(Outcome {
             message,
             items: vec![item(&p, data)],
+            data: None,
+        })
+    }
+
+    /// #714: what `page show` knows of the pages page `id`'s body names: the first
+    /// [`links::LOOKUP_MAX`] of them, in its order, each looked up and held to the read rule.
+    /// One not found, outside, in another space, or whose lookup failed is not named; nothing of
+    /// a lookup's answer is passed on.
+    async fn link_ctx(
+        &self,
+        call: &Call<'_>,
+        api: &Api<'_>,
+        id: &str,
+        raw: &str,
+    ) -> Result<links::Ctx, WireError> {
+        let s = Self::settings(call)?;
+        let mut ctx = links::Ctx {
+            page: id.to_string(),
+            target: call.target()?.name.clone(),
+            space: s.space.clone(),
+            host: call.service.host.clone(),
+            ..links::Ctx::default()
+        };
+        let rule = s.read_rule();
+        for r in links::refs(raw, &ctx).into_iter().take(links::LOOKUP_MAX) {
+            let found = match &r {
+                links::Ref::Title { space, title } if *space == s.space => {
+                    api.page_by_title(space, title).await.ok().flatten()
+                }
+                links::Ref::Title { .. } => None,
+                links::Ref::Id(x) => Some(x.clone()),
+            };
+            let Some(pid) = found else { continue };
+            if let Ok(Some(p)) = api.page(&pid, false).await {
+                if p.id == pid && p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()) {
+                    ctx.inside.insert(r, (p.id.clone(), p.title.clone()));
+                }
+            }
+        }
+        Ok(ctx)
+    }
+
+    /// #685: page `id` as the read rule admits it now, or the one refusal a page that is not
+    /// there gets: a page moved out of the target since `/locate` answers as missing.
+    async fn readable(&self, call: &Call<'_>, api: &Api<'_>, id: &str) -> Result<Page, WireError> {
+        let rule = Self::settings(call)?.read_rule();
+        api.page(id, false)
+            .await?
+            .filter(|p| p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()))
+            .ok_or_else(|| not_in_target(call))
+    }
+
+    /// #685: `page attachments`: one page of a page's attachments, a line each.
+    async fn attachments(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let id = page_arg(call)?;
+        let limit = match call.args.get("limit").and_then(Value::as_i64) {
+            None => ATT_LIMIT,
+            Some(n) if (1..=ATT_LIMIT_MAX).contains(&n) => n,
+            Some(_) => return Err(bad(format!("--limit: 1 to {ATT_LIMIT_MAX}"))),
+        };
+        // a cursor is for this target's listing of this page only (#679)
+        let key = format!("{}\nattachments\n{id}", call.target()?.name);
+        let cursor = match call.arg_str("cursor").filter(|c| !c.is_empty()) {
+            None => None,
+            Some(c) => Some(cursor::take(&key, c).map_err(bad)?.0),
+        };
+        let api = Api::new(call)?;
+        let p = self.readable(call, &api, &id).await?;
+        let found = api
+            .attachments(&id, limit as u64, cursor.as_deref())
+            .await?
+            .ok_or_else(|| not_in_target(call))?;
+        let more = found.next.is_some();
+        let next = found.next.and_then(|c| cursor::give(&key, c, ""));
+        let message = match next {
+            Some(c) => Some(format!("There is more: add --cursor {c}")),
+            None if more => Some("There is more, and its cursor could not be kept".into()),
+            None => None,
+        };
+        Ok(Outcome {
+            message,
+            items: found
+                .list
+                .iter()
+                .map(|a| {
+                    let mut v = a.data();
+                    v["page"] = json!(id);
+                    item(&p, v)
+                })
+                .collect(),
+            data: None,
+        })
+    }
+
+    /// #685: the attachment `pick` names among page `id`'s own, looked for through at most
+    /// [`ATT_PAGES`] pages of them.
+    async fn find_attachment(
+        &self,
+        api: &Api<'_>,
+        id: &str,
+        pick: &Pick,
+    ) -> Result<Option<Listed>, WireError> {
+        let mut cursor: Option<String> = None;
+        let mut all: Vec<Listed> = Vec::new();
+        for _ in 0..ATT_PAGES {
+            let Some(found) = api
+                .attachments(id, ATT_LIMIT_MAX as u64, cursor.as_deref())
+                .await?
+            else {
+                return Ok(None);
+            };
+            all.extend(found.list);
+            // an id is one attachment, done when seen; a name reads every page first, so an
+            // exact name on a later page wins over its `.drawio` spelling on this one
+            if let (Pick::Id(_), Some(a)) = (pick, att::find(&all, pick)) {
+                return Ok(Some(a.clone()));
+            }
+            match found.next {
+                Some(n) => cursor = Some(n),
+                None => break,
+            }
+        }
+        Ok(att::find(&all, pick).cloned())
+    }
+
+    /// #685: `attachment get`: one attachment of a page, its text or its bytes.
+    async fn attachment_get(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let id = page_arg(call)?;
+        let pick = att::pick(call)?;
+        let api = Api::new(call)?;
+        let p = self.readable(call, &api, &id).await?;
+        // an attachment that is not this page's, or not there: as a page outside the target
+        let missing = || not_in_target(call);
+        let a = self
+            .find_attachment(&api, &id, &pick)
+            .await?
+            .ok_or_else(missing)?;
+        let max = att::max(call.service);
+        if a.size.is_some_and(|n| n > max as u64) {
+            return Err(att::too_large(&a.name, a.size, max));
+        }
+        let d = api.download(&id, &a.name, max).await.map_err(|e| {
+            if e.status == StatusCode::PAYLOAD_TOO_LARGE.as_u16() {
+                att::too_large(&a.name, a.size, max)
+            } else {
+                e
+            }
+        })?;
+        match d.status {
+            200..=299 => {}
+            300..=399 if d.relative => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Confluence redirected the download of {:?} to a page of its own (a sign-in page, as a rule): ask a human to check the credential with sgw check",
+                        a.name
+                    ),
+                ))
+            }
+            300..=399 => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Confluence sent the download of {:?} to {}, and this sidecar reaches {} only; ask a human (relay.sidecars.<name>.host)",
+                        a.name,
+                        d.location.as_deref().unwrap_or("another place"),
+                        call.service.host.as_deref().unwrap_or("its host")
+                    ),
+                ))
+            }
+            404 => return Err(missing()),
+            s => return Err(api::refused(s, &format!("attachment {:?}", a.name))),
+        }
+        let media = a.media_type.clone().or_else(|| {
+            d.content_type
+                .map(|c| c.split(';').next().unwrap_or("").trim().to_string())
+        });
+        let mut v = att::content(&a.id, &a.name, media.as_deref(), &d.bytes, max);
+        v["page"] = json!(id);
+        Ok(Outcome {
+            message: None,
+            items: vec![item(&p, v)],
             data: None,
         })
     }
@@ -1022,7 +1403,7 @@ impl Confluence {
                 return Err(fail(
                     StatusCode::CONFLICT,
                     format!(
-                        "page {id} is at version {now}, not {seen}: read it again (page show --storage); nothing was done"
+                        "page {id} is at version {now}, not {seen}: read it again (page show --format raw); nothing was done"
                     ),
                 ));
             }
@@ -1055,17 +1436,19 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `complete: false`; compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max` (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max`. Markdown shows a link as `[text](page: <title>, id <id>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, child-page and page-tree macros as the command that lists them; a page outside the target as `(page outside the target)`, never its title; Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
+             - `sgw-agent {name} page attachments --target <t> --page <id> [--limit <n>] [--cursor <c>]` lists a page's attachments, a line each: id | media type | size | updated <when> by <who> | file name (target, read)\n\
+             - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed, anything else is saved under ~/sekimore-files (by its name, or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`; with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
-             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused (target, read)\n\
+             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` after a Japanese, Chinese or Korean word matches nothing: search for the word or a phrase (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
-             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with `complete: false` is a part, never a body to send back on its own; join every part, each of the same `version`, and send the whole. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
+             `--body` is Confluence storage format (XHTML). Get a page's with `page show --format raw`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with `part: true` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole (nothing can tell a body joined wrongly from one meant so: check it). The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
 
@@ -1116,20 +1499,55 @@ impl Builtin for Confluence {
                 args,
                 target: true,
                 locate,
+                file: false,
             };
         vec![
+            // #685
             target(
-                "page show",
-                "Show a page as text",
+                "page attachments",
+                "List a page's attachments",
                 READ,
                 vec![
                     page(),
                     arg(
-                        "storage",
-                        "Its storage format instead of text, to edit",
-                        ArgKind::Bool,
+                        "limit",
+                        &format!("How many, 1 to {ATT_LIMIT_MAX} ({ATT_LIMIT})"),
+                        ArgKind::Int,
                         false,
                     ),
+                    arg(
+                        "cursor",
+                        "Where the previous list stopped",
+                        ArgKind::String,
+                        false,
+                    ),
+                ],
+                true,
+            ),
+            CommandSpec {
+                file: true,
+                ..target(
+                    "attachment get",
+                    "Get a page's attachment: its text, or the file with --out",
+                    ATTACHMENT,
+                    [vec![page()], att::get_args()].concat(),
+                    true,
+                )
+            },
+            target(
+                "page show",
+                "Show a page as Markdown, text, or its storage format",
+                READ,
+                vec![
+                    page(),
+                    // #714
+                    arg(
+                        "format",
+                        "markdown (the default), text, or raw: its storage format, to edit",
+                        ArgKind::String,
+                        false,
+                    ),
+                    arg("storage", "The same as --format raw", ArgKind::Bool, false),
                     // #699
                     arg(
                         "offset",
@@ -1285,7 +1703,7 @@ impl Builtin for Confluence {
     ) -> Result<ScopeRule, String> {
         let s = Settings::parse(settings)?;
         match permission {
-            READ => Ok(s.read_rule()),
+            READ | ATTACHMENT => Ok(s.read_rule()),
             COMMENT | CREATE => Ok(s.write_rule()),
             UPDATE => Ok(s.update_rule()),
             other => Err(format!("{other:?} is not a permission of {KIND}")),
@@ -1335,6 +1753,8 @@ impl Builtin for Confluence {
             "page comment" => self.comment(call).await,
             "page create" => self.create(call).await,
             "page update" => self.update(call).await,
+            "page attachments" => self.attachments(call).await,
+            "attachment get" => self.attachment_get(call).await,
             other => Err(fail(StatusCode::NOT_FOUND, format!("no command {other}"))),
         }
     }
@@ -1469,6 +1889,35 @@ mod tests {
         assert_eq!(quote(r#"a "b" \c"#), r#""a \"b\" \\c""#);
     }
 
+    /// #709: the hint is for a wildcard after Japanese, Chinese or Korean text only
+    #[test]
+    fn a_wildcard_after_cjk_text_is_told_apart() {
+        for t in [
+            "テスト*",
+            "てすと?",
+            "設計*",
+            "한국*",
+            "ﾃｽﾄ*",
+            "テスト＊",
+            "设计？",
+            "𠀋*",
+        ] {
+            assert!(cjk_wildcard(t), "{t}");
+        }
+        for t in [
+            "test*",
+            "café*",
+            "Ωmega*",
+            "テスト",
+            "* テスト",
+            "テスト *",
+            "１２３*",
+            "ä?",
+        ] {
+            assert!(!cjk_wildcard(t), "{t}");
+        }
+    }
+
     #[test]
     fn a_page_of_results_all_left_out_says_how_many_and_where_to_go_on() {
         assert_eq!(
@@ -1491,7 +1940,7 @@ mod tests {
         assert!(d.guide.contains("untrusted"));
         assert_eq!(
             super::super::target_permissions(&Confluence),
-            [COMMENT, CREATE, READ, UPDATE]
+            [ATTACHMENT, COMMENT, CREATE, READ, UPDATE]
         );
     }
 }
