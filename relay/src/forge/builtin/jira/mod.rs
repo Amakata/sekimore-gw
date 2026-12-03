@@ -20,6 +20,7 @@
 
 pub mod adf;
 pub mod jql;
+pub mod markdown;
 
 use base64::Engine;
 use hyper::{Method, StatusCode};
@@ -1224,6 +1225,81 @@ fn field_text(v: &Value) -> String {
     }
 }
 
+/// #714: the fields `issue show` reads besides the base ones: Jira's standard fields.
+const STANDARD_FIELDS: &[&str] = &[
+    "resolution",
+    "resolutiondate",
+    "components",
+    "fixVersions",
+    "versions",
+    "duedate",
+    "parent",
+    "subtasks",
+    "issuelinks",
+    "attachment",
+];
+
+/// #714: the most related issues (parent, sub-tasks, links) looked up for one `show`; the rest
+/// are counted as outside, unconfirmed
+const RELATED_MAX: usize = 100;
+
+/// #714: what `issue show` prints its bodies as.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Format {
+    Markdown,
+    Text,
+    Raw,
+}
+
+impl Format {
+    fn word(self) -> &'static str {
+        match self {
+            Format::Markdown => "markdown",
+            Format::Text => "text",
+            Format::Raw => "raw",
+        }
+    }
+}
+
+/// `--format`: markdown (the default), text, or raw.
+fn show_format(call: &Call<'_>) -> Result<Format, WireError> {
+    match call.arg_str("format").map(str::trim) {
+        None | Some("markdown") => Ok(Format::Markdown),
+        Some("text") => Ok(Format::Text),
+        Some("raw") => Ok(Format::Raw),
+        Some(o) => Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("--format {o:?}: markdown, text or raw"),
+        )),
+    }
+}
+
+/// #714: an issue's parent, sub-tasks and links: those in the target, and how many are not.
+#[derive(Debug, Default)]
+struct Related {
+    parent: Option<Value>,
+    parent_outside: bool,
+    subtasks: Vec<Value>,
+    subtasks_outside: usize,
+    links: Vec<Value>,
+    links_outside: usize,
+}
+
+/// `OPS-5 [Open] summary`, of a related issue in the target.
+fn related_line(v: &Value) -> String {
+    format!(
+        "{} [{}] {}",
+        s(v, &["key"]),
+        s(v, &["status"]),
+        s(v, &["summary"])
+    )
+}
+
+/// A value on one line: control characters (a newline too) as spaces.
+fn one_line(v: &str) -> String {
+    v.replace(|c: char| c.is_control(), " ")
+}
+
 fn limit(call: &Call<'_>) -> Result<i64, WireError> {
     let n = call
         .args
@@ -1602,12 +1678,15 @@ impl Jira {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
         let key = Self::key(call)?;
+        // #714: the format first, before Jira is asked anything
+        let format = show_format(call)?;
         let mut fields = vec![
             "description".to_string(),
             "priority".into(),
             "reporter".into(),
             "created".into(),
         ];
+        fields.extend(STANDARD_FIELDS.iter().map(|f| f.to_string()));
         fields.extend(t.fields.iter().cloned());
         let want = call
             .args
@@ -1705,51 +1784,235 @@ impl Jira {
         }
         let shown = comments.len() as i64;
         let f = &issue["fields"];
-        let mut text = format!(
-            "{}  [{}] {}\nstatus: {}  priority: {}\nassignee: {}  reporter: {}\nlabels: {}\ncreated: {}  updated: {}\n",
-            s(&issue, &["key"]),
-            s(f, &["issuetype", "name"]),
-            s(f, &["summary"]),
-            s(f, &["status", "name"]),
-            s(f, &["priority", "name"]),
-            s(f, &["assignee", "displayName"]),
-            s(f, &["reporter", "displayName"]),
-            labels_of(&issue).join(", "),
-            s(f, &["created"]),
-            s(f, &["updated"]),
+        // #714: the parent, sub-tasks and linked issues: those in the target by key, the others
+        // counted
+        let related = self.related(&api, &t, types.as_ref(), f).await?;
+        let body = |v: &Value| match format {
+            Format::Markdown if api.cloud => markdown::from_adf(v),
+            Format::Markdown => markdown::from_wiki(v.as_str().unwrap_or_default()),
+            Format::Text => adf::to_text(v),
+            Format::Raw if v.is_string() || v.is_null() => {
+                v.as_str().unwrap_or_default().to_string()
+            }
+            Format::Raw => serde_json::to_string_pretty(v).unwrap_or_default(),
+        };
+        let line = |v: &str| one_line(v);
+        let names = |k: &str| {
+            f[k].as_array()
+                .into_iter()
+                .flatten()
+                .map(|x| line(s(x, &["name"])))
+                .filter(|n| !n.is_empty())
+                .collect::<Vec<_>>()
+        };
+        let attachments: Vec<Value> = f["attachment"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| {
+                json!({
+                    "id": s(a, &["id"]),
+                    "name": line(s(a, &["filename"])),
+                    "size": a["size"].as_u64().unwrap_or(0),
+                    "author": line(s(a, &["author", "displayName"])),
+                    "created": s(a, &["created"]),
+                })
+            })
+            .collect();
+        let (resolution, resolved) = (
+            line(s(f, &["resolution", "name"])),
+            line(s(f, &["resolutiondate"])),
         );
+        let (components, fix, affects) =
+            (names("components"), names("fixVersions"), names("versions"));
+        let due = line(s(f, &["duedate"]));
+        // the head: one `name: value` a line, the same in each format
+        let mut head: Vec<(String, String)> = vec![
+            ("type".into(), line(s(f, &["issuetype", "name"]))),
+            ("status".into(), line(s(f, &["status", "name"]))),
+            ("priority".into(), line(s(f, &["priority", "name"]))),
+        ];
+        if !resolution.is_empty() || !resolved.is_empty() {
+            head.push((
+                "resolution".into(),
+                if resolved.is_empty() {
+                    resolution.clone()
+                } else {
+                    format!("{resolution} ({resolved})")
+                },
+            ));
+        }
+        head.extend([
+            (
+                "assignee".to_string(),
+                line(s(f, &["assignee", "displayName"])),
+            ),
+            ("reporter".into(), line(s(f, &["reporter", "displayName"]))),
+            ("labels".into(), line(&labels_of(&issue).join(", "))),
+        ]);
+        for (k, v) in [
+            ("components", &components),
+            ("fix versions", &fix),
+            ("affects versions", &affects),
+        ] {
+            if !v.is_empty() {
+                head.push((k.into(), v.join(", ")));
+            }
+        }
+        if !due.is_empty() {
+            head.push(("due".into(), due.clone()));
+        }
+        head.push(("created".into(), line(s(f, &["created"]))));
+        head.push(("updated".into(), line(s(f, &["updated"]))));
+        match (&related.parent, related.parent_outside) {
+            (Some(p), _) => head.push(("parent".into(), related_line(p))),
+            (None, true) => head.push(("parent".into(), "an issue outside the target".into())),
+            _ => {}
+        }
         for name in &t.fields {
-            if BASE_FIELDS.contains(&name.as_str()) || name == "description" {
+            if BASE_FIELDS.contains(&name.as_str())
+                || STANDARD_FIELDS.contains(&name.as_str())
+                || name == "description"
+            {
                 continue;
             }
-            text.push_str(&format!("{name}: {}\n", field_text(&f[name.as_str()])));
+            head.push((name.clone(), line(&field_text(&f[name.as_str()]))));
         }
-        text.push_str(&format!(
-            "\ndescription:\n{}\n",
-            adf::to_text(&f["description"])
-        ));
-        if want > 0 {
-            text.push_str(&if shown == 0 {
-                format!("\ncomments: none shown of {total}\n")
-            } else {
-                format!(
-                    "\ncomments {}-{} of {total}, oldest first:\n",
-                    start + 1,
-                    start + shown
-                )
-            });
-            for c in &comments {
-                text.push_str(&format!(
-                    "\n--- {} at {}\n{}\n",
-                    s(c, &["author", "displayName"]),
-                    s(c, &["created"]),
-                    adf::to_text(&c["body"])
-                ));
+        let outside = |n: usize, one: &str, many: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one} outside the target")),
+            n => Some(format!("{n} {many} outside the target")),
+        };
+        let mut lists: Vec<(&str, Vec<String>)> = vec![
+            (
+                "Sub-tasks",
+                related
+                    .subtasks
+                    .iter()
+                    .map(related_line)
+                    .chain(outside(related.subtasks_outside, "sub-task", "sub-tasks"))
+                    .collect(),
+            ),
+            (
+                "Links",
+                related
+                    .links
+                    .iter()
+                    .map(|l| format!("{} {}", s(l, &["type"]), related_line(l)))
+                    .chain(outside(
+                        related.links_outside,
+                        "link to an issue",
+                        "links to issues",
+                    ))
+                    .collect(),
+            ),
+            (
+                "Attachments",
+                attachments
+                    .iter()
+                    .map(|a| {
+                        format!(
+                            "{} ({} bytes, {}, {})",
+                            s(a, &["name"]),
+                            a["size"],
+                            s(a, &["author"]),
+                            s(a, &["created"])
+                        )
+                    })
+                    .collect(),
+            ),
+        ];
+        lists.retain(|(_, xs)| !xs.is_empty());
+        let key_shown = line(s(&issue, &["key"]));
+        let summary = line(s(f, &["summary"]));
+        let comments_head = if shown == 0 {
+            format!("none shown of {total}")
+        } else {
+            format!("{}-{} of {total}, oldest first", start + 1, start + shown)
+        };
+        let mut text = String::new();
+        if format == Format::Markdown {
+            text.push_str(&format!("# {key_shown}: {summary}\n\n"));
+            for (k, v) in &head {
+                text.push_str(&format!("- {k}: {v}\n"));
+            }
+            text.push_str(&format!(
+                "\n## Description\n\n{}\n",
+                body(&f["description"])
+            ));
+            for (title, xs) in &lists {
+                text.push_str(&format!("\n## {title}\n\n"));
+                for x in xs {
+                    text.push_str(&format!("- {x}\n"));
+                }
+            }
+            if want > 0 {
+                text.push_str(&format!("\n## Comments ({comments_head})\n"));
+                for c in &comments {
+                    text.push_str(&format!(
+                        "\n### {} — {}\n\n{}\n",
+                        line(s(c, &["author", "displayName"])),
+                        line(s(c, &["created"])),
+                        body(&c["body"])
+                    ));
+                }
+            }
+        } else {
+            text.push_str(&format!(
+                "{key_shown}  [{}] {summary}\n",
+                line(s(f, &["issuetype", "name"]))
+            ));
+            for (k, v) in head.iter().skip(1) {
+                text.push_str(&format!("{k}: {v}\n"));
+            }
+            text.push_str(&format!("\ndescription:\n{}\n", body(&f["description"])));
+            for (title, xs) in &lists {
+                text.push_str(&format!("\n{}:\n", title.to_lowercase()));
+                for x in xs {
+                    text.push_str(&format!("- {x}\n"));
+                }
+            }
+            if want > 0 {
+                text.push_str(&if shown == 0 {
+                    format!("\ncomments: {comments_head}\n")
+                } else {
+                    format!("\ncomments {comments_head}:\n")
+                });
+                for c in &comments {
+                    text.push_str(&format!(
+                        "\n--- {} at {}\n{}\n",
+                        line(s(c, &["author", "displayName"])),
+                        line(s(c, &["created"])),
+                        body(&c["body"])
+                    ));
+                }
             }
         }
         let mut data = summary_of(&issue);
+        data["format"] = Value::from(format.word());
+        data["priority"] = Value::from(s(f, &["priority", "name"]));
+        data["resolution"] = Value::from(resolution);
+        data["resolved"] = Value::from(resolved);
+        data["components"] = json!(components);
+        data["fix_versions"] = json!(fix);
+        data["affects_versions"] = json!(affects);
+        data["due"] = Value::from(due);
+        data["parent"] = related.parent.clone().unwrap_or(Value::Null);
+        data["subtasks"] = json!(related.subtasks);
+        data["links"] = json!(related.links);
+        data["outside_target"] = json!({
+            "parent": u8::from(related.parent_outside),
+            "subtasks": related.subtasks_outside,
+            "links": related.links_outside,
+        });
+        data["attachments"] = json!(attachments);
         data["text"] = Value::String(text);
-        // #701: how to read the comments before and after these: numbers only
+        // #701: how to read the comments before and after these: numbers only; the format when
+        // it is not the default
+        let fmt = match format {
+            Format::Markdown => String::new(),
+            other => format!(" --format {}", other.word()),
+        };
         let mut more: Vec<String> = Vec::new();
         if want > 0 && start > 0 && total > 0 {
             // the comments just before these, no more: the oldest page can be a short one
@@ -1759,16 +2022,164 @@ impl Jira {
             if end - from < want {
                 line.push_str(&format!(" --comments {}", end - from));
             }
+            line.push_str(&fmt);
             more.push(line);
         }
         if want > 0 && start + shown < total {
-            more.push(format!("newer: --comments-offset {}", start + shown));
+            more.push(format!("newer: --comments-offset {}{fmt}", start + shown));
         }
         Ok(Outcome {
             message: (!more.is_empty()).then(|| more.join("\n")),
             items: vec![ScopedItem { scope, data }],
             ..Outcome::default()
         })
+    }
+
+    /// #714: the issue's parent, sub-tasks and linked issues, each looked up under the target's
+    /// condition in one search (the stubs Jira embeds have no labels, so they cannot be placed)
+    /// and held to the target's rule here: one in the target by its key, summary and status
+    /// (as the search has them now), any other only counted. A search Jira refuses, or more
+    /// than one page of them, counts the rest: never a failed `show`.
+    async fn related(
+        &self,
+        api: &Api<'_>,
+        t: &Target,
+        types: Option<&Types>,
+        f: &Value,
+    ) -> Result<Related, WireError> {
+        let stub_id = |x: &Value| s(x, &["id"]).to_string();
+        let parent = (!f["parent"].is_null()).then(|| stub_id(&f["parent"]));
+        let subtasks: Vec<String> = f["subtasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(stub_id)
+            .collect();
+        // (the link's type in its direction, the other issue's id)
+        let links: Vec<(String, String)> = f["issuelinks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| {
+                if !l["outwardIssue"].is_null() {
+                    Some((
+                        s(l, &["type", "outward"]).to_string(),
+                        stub_id(&l["outwardIssue"]),
+                    ))
+                } else if !l["inwardIssue"].is_null() {
+                    Some((
+                        s(l, &["type", "inward"]).to_string(),
+                        stub_id(&l["inwardIssue"]),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut ids: Vec<String> = Vec::new();
+        for id in parent
+            .iter()
+            .chain(&subtasks)
+            .chain(links.iter().map(|(_, i)| i))
+        {
+            if valid_id(id) && !ids.contains(id) && ids.len() < RELATED_MAX {
+                ids.push(id.clone());
+            }
+        }
+        let found = self.inside(api, t, types, &ids).await?;
+        let entry = |id: &str| found.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone());
+        let mut out = Related::default();
+        if let Some(p) = &parent {
+            match entry(p) {
+                Some(v) => out.parent = Some(v),
+                None => out.parent_outside = true,
+            }
+        }
+        for id in &subtasks {
+            match entry(id) {
+                Some(v) => out.subtasks.push(v),
+                None => out.subtasks_outside += 1,
+            }
+        }
+        for (kind, id) in &links {
+            match entry(id) {
+                Some(mut v) => {
+                    v["type"] = Value::from(one_line(kind));
+                    out.links.push(v);
+                }
+                None => out.links_outside += 1,
+            }
+        }
+        Ok(out)
+    }
+
+    /// #714: of `ids`, those of issues in the target: a search under the target's condition,
+    /// each answer held to its rule here too. `(id, {key, summary, status})`.
+    async fn inside(
+        &self,
+        api: &Api<'_>,
+        t: &Target,
+        types: Option<&Types>,
+        ids: &[String],
+    ) -> Result<Vec<(String, Value)>, WireError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let constraint = match types {
+            Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
+            None => jql::constraint(&t.project, &t.read),
+        };
+        let Ok(jql) = jql::wrap_with(
+            &constraint,
+            "",
+            &[format!("id in ({})", ids.join(", "))],
+            false,
+        ) else {
+            return Ok(Vec::new());
+        };
+        let fields: Vec<&str> = BASE_FIELDS.to_vec();
+        let max = ids.len();
+        let (path, body) = if api.cloud {
+            (
+                "/search/jql",
+                json!({"jql": jql, "maxResults": max, "fields": fields}),
+            )
+        } else {
+            (
+                "/search",
+                json!({"jql": jql, "startAt": 0, "maxResults": max, "fields": fields}),
+            )
+        };
+        let (status, v) = api.send(Method::POST, path, Some(&body)).await?;
+        if !(200..300).contains(&status) {
+            if status == 401 || status == 429 {
+                return Err(upstream_error(status, &v, "the related issues"));
+            }
+            // counted, not named: the audit has why
+            api.call.upstream.note(&format!(
+                "the related issues: {status}{}",
+                jira_messages(&v)
+            ));
+            return Ok(Vec::new());
+        }
+        let rule = t.rule(READ);
+        Ok(v["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|i| ids.iter().any(|x| x == s(i, &["id"])))
+            .filter(|i| scope_of(i, types).is_some_and(|sc| rule.admits(&sc).is_ok()))
+            .map(|i| {
+                (
+                    s(i, &["id"]).to_string(),
+                    json!({
+                        "key": one_line(s(i, &["key"])),
+                        "summary": one_line(s(i, &["fields", "summary"])),
+                        "status": one_line(s(i, &["fields", "status", "name"])),
+                    }),
+                )
+            })
+            .collect())
     }
 
     /// The issue a write acts on, read now and held to the target's rule for `permission` by the
@@ -2112,7 +2523,7 @@ impl Builtin for Jira {
             "## {name}\n\n\
              Jira issues, in the Jira projects this project's configuration names as targets. Each command acts on one target (`--target <name>`); each needs its own permission on that target.\n\n\
              - `sgw-agent {name} meta --target <t> [--kind type|status|priority|version|component]` lists the values the filters take, one a line: kind, id, the name as Jira shows it, and its untranslated name in brackets where Jira gives one; only what the target reads (target, read)\n\
-             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>]` shows an issue: fields, description and the last comments, as text; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say; an offset past the last comment is refused with the count (target, read)\n\
+             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>] [--format markdown|text|raw]` shows an issue: its fields (resolution, components, versions, due, parent), description, sub-tasks, links, attachments and the last comments; Markdown by default, `text` plain, `raw` the body as Jira stores it (Data Center's wiki markup, Cloud's ADF as JSON); a parent, sub-task or linked issue outside the target is only counted; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say; an offset past the last comment is refused with the count (target, read)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
              - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
@@ -2172,6 +2583,12 @@ impl Builtin for Jira {
                         "comments-offset",
                         "The first comment shown, counted from the oldest (0); as the reply's older: / newer: says",
                         ArgKind::Int,
+                        false,
+                    ),
+                    arg(
+                        "format",
+                        "markdown (default), text, or raw (Data Center's wiki markup, Cloud's ADF as JSON)",
+                        ArgKind::String,
                         false,
                     ),
                 ],
