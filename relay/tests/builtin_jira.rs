@@ -3952,9 +3952,7 @@ async fn show_prints_each_format_with_the_standard_fields() {
         let (code, text, err) = sgw_agent(&cli, &[&show[..], &["--format", "text"]].concat()).await;
         assert_eq!(code, 0, "{err}");
         for l in [
-            "OPS-1  [Task] summary of OPS-1\nstatus: Open\npriority: Medium\nresolution: Fixed (2026-12-02T10:00:00.000+0000)\n",
-            "\ncomponents: API\nfix versions: 1.0\naffects versions: リリース2\ndue: 2026-12-10\n",
-            "\nparent: OPS-3 [Open] summary of OPS-3\n",
+            "OPS-1  [Task] summary of OPS-1\nstatus: Open  priority: Medium\nassignee:   reporter: \nlabels: public\ncreated:   updated: 2026-12-01T00:00:00.000+0000\nresolution: Fixed (2026-12-02T10:00:00.000+0000)\ncomponents: API\nfix versions: 1.0\naffects versions: リリース2\ndue: 2026-12-10\nparent: OPS-3 [Open] summary of OPS-3\n\ndescription:\n",
             "\nsub-tasks:\n- OPS-4 [In Progress] summary of OPS-4\n- 1 sub-task outside the target\n",
             "\nlinks:\n- is blocked by OPS-4 [In Progress] summary of OPS-4\n- 2 links to issues outside the target\n",
             "\nattachments:\n- shot.png (2048 bytes, Ann, 2026-12-01T09:00:00.000+0000)\n",

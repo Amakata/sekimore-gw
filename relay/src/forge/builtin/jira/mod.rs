@@ -1962,8 +1962,29 @@ impl Jira {
                 "{key_shown}  [{}] {summary}\n",
                 line(s(f, &["issuetype", "name"]))
             ));
-            for (k, v) in head.iter().skip(1) {
-                text.push_str(&format!("{k}: {v}\n"));
+            // the lines as before #714, then the fields it adds, one a line
+            let v = |k: &str| {
+                head.iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or_default()
+            };
+            text.push_str(&format!(
+                "status: {}  priority: {}\nassignee: {}  reporter: {}\nlabels: {}\ncreated: {}  updated: {}\n",
+                v("status"),
+                v("priority"),
+                v("assignee"),
+                v("reporter"),
+                v("labels"),
+                v("created"),
+                v("updated"),
+            ));
+            let paired = [
+                "type", "status", "priority", "assignee", "reporter", "labels", "created",
+                "updated",
+            ];
+            for (k, val) in head.iter().filter(|(k, _)| !paired.contains(&k.as_str())) {
+                text.push_str(&format!("{k}: {val}\n"));
             }
             text.push_str(&format!("\ndescription:\n{}\n", body(&f["description"])));
             for (title, xs) in &lists {

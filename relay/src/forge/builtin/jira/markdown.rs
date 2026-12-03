@@ -13,20 +13,43 @@ const HEADING_BASE: usize = 4;
 /// How deep a document is walked
 const DEPTH_MAX: usize = 64;
 
+/// Marks the fence lines the converter writes, so that [`finish`] tells them from a body's own
+/// text that reads as one (a private-use character, taken out of every input first).
+const FENCE_MARK: char = '\u{E000}';
+
 /// An ADF document (or a plain string) as Markdown.
 pub fn from_adf(v: &Value) -> String {
     let mut out = String::new();
-    block(v, &mut out, 0);
+    block(&unmarked(v, 0), &mut out, 0);
     finish(&out)
 }
 
 /// Data Center's wiki markup as Markdown.
 pub fn from_wiki(text: &str) -> String {
-    finish(&wiki(text))
+    finish(&wiki(&text.replace(FENCE_MARK, "")))
+}
+
+/// `v` without [`FENCE_MARK`] in any of its strings.
+fn unmarked(v: &Value, depth: usize) -> Value {
+    match v {
+        Value::String(s) => Value::String(s.replace(FENCE_MARK, "")),
+        Value::Array(xs) if depth <= DEPTH_MAX => {
+            Value::Array(xs.iter().map(|x| unmarked(x, depth + 1)).collect())
+        }
+        Value::Object(o) if depth <= DEPTH_MAX => Value::Object(
+            o.iter()
+                .map(|(k, x)| (k.clone(), unmarked(x, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(_) | Value::Object(_) => Value::Null,
+        other => other.clone(),
+    }
 }
 
 /// The body as printed: control characters out, no run of blank lines, and a line that reads as
-/// a heading of the layout's (`#` to `###`) escaped, outside code fences.
+/// a heading of the layout's (`#` to `###`) escaped, outside the code fences the converter wrote.
+/// A line of the body's own text that reads as a fence is escaped too: it would open one that
+/// hides what follows.
 fn finish(md: &str) -> String {
     let md: String = md
         .replace("\r\n", "\n")
@@ -34,20 +57,24 @@ fn finish(md: &str) -> String {
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
         .collect();
     let mut out: Vec<String> = Vec::new();
-    let mut fence: Option<String> = None;
+    let mut fenced = false;
     let mut blank = 0;
     for line in md.lines() {
         let t = line.trim_start();
-        if let Some(f) = &fence {
-            if t.starts_with(f.as_str()) && t.trim_start_matches('`').trim().is_empty() {
-                fence = None;
-            }
+        if let Some(rest) = t.strip_prefix(FENCE_MARK) {
+            fenced = !fenced;
+            let indent = &line[..line.len() - t.len()];
+            out.push(format!("{indent}{rest}"));
+            blank = 0;
+            continue;
+        }
+        if fenced {
             out.push(line.to_string());
             continue;
         }
-        if t.starts_with("```") {
-            fence = Some(t.chars().take_while(|c| *c == '`').collect());
-            out.push(line.to_string());
+        if t.starts_with("```") || t.starts_with("~~~") {
+            let indent = &line[..line.len() - t.len()];
+            out.push(format!("{indent}\\{t}"));
             blank = 0;
             continue;
         }
@@ -73,7 +100,8 @@ fn finish(md: &str) -> String {
     while out.last().is_some_and(|l| l.is_empty()) {
         out.pop();
     }
-    out.join("\n")
+    // a fence inside a quote (`> ```…`): its mark is not at the line's start
+    out.join("\n").replace(FENCE_MARK, "")
 }
 
 /// A fence longer than any run of backticks in `code`, at least three.
@@ -99,7 +127,10 @@ fn code_block(lang: &str, code: &str) -> String {
         .take(32)
         .collect();
     let f = fence_for(code);
-    format!("{f}{lang}\n{}\n{f}\n\n", code.trim_end_matches('\n'))
+    format!(
+        "{FENCE_MARK}{f}{lang}\n{}\n{FENCE_MARK}{f}\n\n",
+        code.trim_end_matches('\n')
+    )
 }
 
 /// Text as a quote: `> ` before each line.
@@ -543,7 +574,14 @@ fn inline_wiki(t: &str) -> String {
             i += 2;
             continue;
         }
-        if c == '\\' && i + 1 < chars.len() {
+        // an escaped mark of the markup's; any other backslash is text (`C:\temp`)
+        if c == '\\'
+            && chars
+                .get(i + 1)
+                .is_some_and(|n| "*_-+{}[]!|^~?#\\".contains(*n))
+        {
+            // still not markup in Markdown
+            out.push('\\');
             out.push(chars[i + 1]);
             i += 2;
             continue;
@@ -566,17 +604,19 @@ fn inline_wiki(t: &str) -> String {
         if c == '[' {
             if let Some(end) = rest.find(']') {
                 let inner = &rest[1..end];
-                if !inner.is_empty() && !inner.contains('[') {
-                    out.push_str(&link(inner));
-                    i += rest[..=end].chars().count();
-                    continue;
+                if !inner.contains('[') {
+                    if let Some(l) = link(inner) {
+                        out.push_str(&l);
+                        i += rest[..=end].chars().count();
+                        continue;
+                    }
                 }
             }
         }
         if c == '!' {
             if let Some(end) = rest[1..].find('!') {
                 let inner = &rest[1..1 + end];
-                let name = inner.split('|').next().unwrap_or_default().trim();
+                let name = inner.split('|').next().unwrap_or_default();
                 if !name.is_empty() && !name.contains(char::is_whitespace) {
                     out.push_str(&if name.contains("://") {
                         format!("![image]({name})")
@@ -618,23 +658,27 @@ fn inline_wiki(t: &str) -> String {
     out
 }
 
-/// `[text|url]`, `[url]`, `[~user]`, `[KEY-1]` as Markdown. An issue key stays its key: Jira's
-/// summary of it is not read (it may be outside the target).
-fn link(inner: &str) -> String {
-    if let Some(user) = inner.strip_prefix('~') {
-        return format!("@{user}");
+/// `[text|url]`, `[url]`, `[~user]`, `[KEY-1]` as Markdown; `None` for brackets that are not
+/// a link (`[1]`, `arr[i]`): they stay as written. An issue key stays its key: Jira's summary of
+/// it is not read (it may be outside the target).
+fn link(inner: &str) -> Option<String> {
+    if let Some(user) = inner.strip_prefix('~').filter(|u| !u.trim().is_empty()) {
+        return Some(format!("@{user}"));
     }
     let (text, target) = match inner.split_once('|') {
         Some((t, u)) => (t.trim(), u.trim()),
         None => ("", inner.trim()),
     };
     let web = target.contains("://") || target.starts_with("mailto:");
-    match (text.is_empty(), web) {
+    let key = super::valid_issue_key(target) && target.contains('-');
+    Some(match (text.is_empty(), web) {
         (true, true) => format!("<{target}>"),
         (false, true) => format!("[{}]({target})", inline_wiki(text)),
-        (true, false) => target.to_string(),
+        (true, false) if key => target.to_string(),
+        (true, false) => return None,
+        (false, false) if target.is_empty() => return None,
         (false, false) => format!("{} ({target})", inline_wiki(text)),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -708,6 +752,24 @@ mod tests {
             md.starts_with("\\## Comments\n\n\\# x\n\n```\n## in code\n```\n\n#### h"),
             "{md}"
         );
+        // a body's own text that reads as a fence does not hide what follows
+        let doc = json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "```"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "## Links"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "\u{E000}```"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "## Attachments"}]}
+        ]});
+        let md = from_adf(&doc);
+        assert_eq!(
+            md, "\\```\n\n\\## Links\n\n\\```\n\n\\## Attachments",
+            "{md}"
+        );
+        let md = from_wiki("```\n## Links\n\u{E000}```\nh1. x");
+        assert!(
+            !md.lines()
+                .any(|l| l.starts_with("```") || l.starts_with("## ")),
+            "{md}"
+        );
         let md = from_wiki("## Comments\nh1. top\n{code}\n## kept\n{code}");
         assert!(
             !md.lines().any(|l| l.starts_with("## ") && l != "## kept"),
@@ -727,6 +789,16 @@ mod tests {
         assert!(md.contains("> said\n"), "{md}");
         assert!(md.contains("line one\nline two"), "{md}");
         assert!(md.contains("red 2-3 a*b"), "{md}");
+    }
+
+    #[test]
+    fn text_that_is_not_markup_stays_as_written() {
+        let md =
+            from_wiki("C:\\temp\\x and \\*not bold\\*, [1], arr[i], [ ], Wow! Great! [text|] [~]");
+        assert_eq!(
+            md, "C:\\temp\\x and \\*not bold\\*, [1], arr[i], [ ], Wow! Great! [text|] [~]",
+            "{md}"
+        );
     }
 
     #[test]
