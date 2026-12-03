@@ -138,7 +138,7 @@
 | オプション | 意味 | 足す JQL |
 |---|---|---|
 | `--status open\|closed\|all\|<名前>` | `open` / `closed` は Jira のステータスカテゴリ。ほかはステータス名（#694: 一覧の表示どおり、または翻訳前） | `statusCategory != Done` / `statusCategory = Done` / `status in (<id>)` |
-| `--type <名前>` | 課題の種別。プロジェクトの種別から引く（名前か翻訳前の名前。無ければ引用して送る、#710） | `issuetype in (<id>)` |
+| `--type <名前>` | 課題の種別。プロジェクトの種別から引く（名前か翻訳前の名前。無ければ引用して送る、#710） | `issuetype in (<id>)` / `issuetype = "<名前>"` |
 | `--priority <名前>` | 優先度。一覧の表示どおり | `priority in (<id>)` |
 | `--version <名前>` | プロジェクトの修正バージョン | `fixVersion in (<id>)` |
 | `--parent <KEY-1>` | その子課題（Cloud はエピックの課題も） | `parent = <id>` |
@@ -161,7 +161,11 @@
   出さない。翻訳前の名前を Jira が返さないものがあるとき（Data Center のステータス、優先度、バージョン、
   Data Center の Jira Software の種別 Story や Epic、#710）は、
   見つからなければ名前を引用して送り（Jira は翻訳前の名前を受け付ける）、Jira の 400 を同じ拒否に
-  する。このとき、Jira にはあってもプロジェクトが使わない名前は拒否されず、0 件になる。Cloud の優先度は `/priority/search` からページごとに読む（無ければ `/priority`）。ラベルはそのまま送り、Jira がクエリを
+  する。クエリにほかの自由な値（`--jql`、`--label`、`--updated-by`、人の id）もあるときは、Jira の 400 は
+  ほかの拒否と同じ文で伝え、その拒否を原因の候補の 1 つとして添える。ターゲットが読まない種別は、
+  表示名でも翻訳前の名前でも、Jira に無い名前と同じく拒否する。Jira にはあってもプロジェクトが
+  使わない名前と、ターゲットが読まない種別のうち翻訳前の名前が無いものの英語名は、引用して送り、
+  拒否されず 0 件になる。Cloud の優先度は `/priority/search` からページごとに読む（無ければ `/priority`）。ラベルはそのまま送り、Jira がクエリを
   拒んだら `--label` を確かめるよう伝える。
 - スプリントでは絞り込まない（`--version` は修正バージョン）。
 - 各課題は 1 行で出る: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated … | [Task] 要約`。

@@ -142,7 +142,7 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 | Option | Meaning | JQL added |
 |---|---|---|
 | `--status open\|closed\|all\|<name>` | `open` / `closed`: Jira's status categories; another value: a status by name (#694: as a listing shows it, or untranslated) | `statusCategory != Done` / `statusCategory = Done` / `status in (<id>)` |
-| `--type <name>` | An issue type, looked up in the project (name or untranslated name; else sent quoted, #710) | `issuetype in (<id>)` |
+| `--type <name>` | An issue type, looked up in the project (name or untranslated name; else sent quoted, #710) | `issuetype in (<id>)` / `issuetype = "<name>"` |
 | `--priority <name>` | A priority, as a listing shows it | `priority in (<id>)` |
 | `--version <name>` | A fix version of the project | `fixVersion in (<id>)` |
 | `--parent <KEY-1>` | Its children (Cloud: also an epic's issues) | `parent = <id>` |
@@ -166,8 +166,12 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
   not found is refused with the names there are, never Jira's 400. Where Jira gives some of them no
   untranslated name (Data Center's statuses; priorities; versions; Data Center's Jira Software issue
   types such as Story and Epic, #710), a name not found is sent quoted — Jira takes an untranslated
-  name — and Jira's 400 for it becomes that same refusal. A name Jira knows but the project does not
-  use then lists nothing rather than being refused. Cloud's
+  name — and Jira's 400 for it becomes that same refusal; with other free-form values in the query
+  (`--jql`, `--label`, `--updated-by`, a person's id), Jira's 400 is said as any refused query, with
+  that refusal as one possible cause. An issue type the target does not read is refused like a name
+  Jira does not have, by its shown or untranslated name. A name Jira knows but the project does not
+  use, or the English name of a type the target does not read that Jira gives no untranslated name,
+  is sent quoted and lists nothing rather than being refused. Cloud's
   priorities are read from `/priority/search`, page by page (`/priority` where it is missing). A label is sent as it is; if Jira refuses the query, the
   agent is told to check `--label`.
 - Sprints are not filtered (`--version` is the fix version).

@@ -604,6 +604,8 @@ impl<'a> Api<'a> {
             (t.read.types.is_empty() || only.iter().any(|x| x == id))
                 && !excluded.iter().any(|x| x == id)
         };
+        // #710: the project's issue types the target does not read
+        let mut hidden: Vec<Value> = Vec::new();
         let list: Vec<Value> = match flag {
             "type" => {
                 let v = self
@@ -614,13 +616,14 @@ impl<'a> Api<'a> {
                         "the project's issue types",
                     )
                     .await?;
-                v["issueTypes"]
+                let (shown, not): (Vec<Value>, Vec<Value>) = v["issueTypes"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|x| readable(s(x, &["id"])))
                     .cloned()
-                    .collect()
+                    .partition(|x| readable(s(x, &["id"])));
+                hidden = not;
+                shown
             }
             // per issue type, each with its statuses
             "status" => {
@@ -661,6 +664,11 @@ impl<'a> Api<'a> {
             name.trim(),
             names_of(&list)
         );
+        // #710: a type the target does not read is refused as one Jira does not have, not sent
+        // quoted (an empty list would tell it apart from a missing one)
+        if !ids_named(&hidden, name).is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, refusal));
+        }
         // #710: Data Center gives Jira Software's issue types (Story, Epic) no untranslated
         // name beside the others: refused here only where every entry has one
         if !list.is_empty() && list.iter().all(|x| !s(x, &["untranslatedName"]).is_empty()) {
@@ -1339,8 +1347,15 @@ impl Jira {
             let said = jira_messages(&v);
             call.upstream.note(said.strip_prefix(": ").unwrap_or(&said));
             // a name sent quoted, not found where Jira gives some entries no untranslated name
-            // (#694, #710): the names there are, as when it is found missing before the query
-            if !refusals.is_empty() {
+            // (#694, #710): the names there are, as when it is found missing before the query —
+            // alone only when nothing else free-form is in the query that Jira could refuse
+            let id_given = |w: &Option<Who>| matches!(w, Some(Who::Id(_)));
+            let free = !agent_jql.trim().is_empty()
+                || call.arg_str("label").is_some()
+                || people.updated_by.is_some()
+                || id_given(&people.assignee)
+                || id_given(&people.author);
+            if !refusals.is_empty() && !free {
                 return Err(err(StatusCode::BAD_REQUEST, refusals.join("; or ")));
             }
             let mut hint = String::new();
@@ -1357,6 +1372,9 @@ impl Jira {
                     " {} must be a value Jira takes.",
                     named.join(", ")
                 ));
+            }
+            if !refusals.is_empty() {
+                hint.push_str(&format!(" Or {}.", refusals.join("; or ")));
             }
             return Err(err(
                 StatusCode::BAD_REQUEST,
