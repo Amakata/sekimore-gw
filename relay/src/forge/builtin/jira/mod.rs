@@ -19,6 +19,7 @@
 //! excluding nothing. An issue's scope then carries the target's own name for its type.
 
 pub mod adf;
+pub mod attach;
 pub mod jql;
 pub mod markdown;
 
@@ -27,6 +28,7 @@ use hyper::{Method, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::attachment as att;
 use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
@@ -208,7 +210,7 @@ impl Target {
             kinds_exclude: folded(&r.exclude_types),
             ..ScopeRule::default()
         };
-        if permission == READ {
+        if reads(permission) {
             return rule;
         }
         let w = &self.write;
@@ -224,7 +226,7 @@ impl Target {
     fn type_names(&self, permission: &str) -> Vec<String> {
         let mut out = folded(&self.read.types);
         out = union(out, folded(&self.read.exclude_types));
-        if permission != READ {
+        if !reads(permission) {
             out = union(out, folded(&self.write.types));
             out = union(out, folded(&self.write.exclude_types));
         }
@@ -391,6 +393,14 @@ const COMMENT: &str = "comment";
 const TRANSITION: &str = "transition";
 const UPDATE: &str = "update";
 const CREATE: &str = "create";
+/// #685: fetching an attachment's content; listing them is `read`. Either is reading: held to
+/// the reading narrowing only
+const ATTACHMENT: &str = super::attachment::PERMISSION;
+
+/// Whether `permission` only reads, and is held to the reading narrowing alone.
+fn reads(permission: &str) -> bool {
+    permission == READ || permission == ATTACHMENT
+}
 
 fn err(status: StatusCode, message: impl Into<String>) -> WireError {
     WireError {
@@ -1810,20 +1820,30 @@ impl Jira {
                 .filter(|n| !n.is_empty())
                 .collect::<Vec<_>>()
         };
-        let attachments: Vec<Value> = f["attachment"]
-            .as_array()
+        // #685: the attachments, as Confluence's page shows them: the first 20 a line each,
+        // `referenced` where the description uses one, and the command that lists them all.
+        // Jira gives them all with the issue: there is never a page more to read
+        let attachments: Vec<att::Listed> = attach::of_issue(f)
             .into_iter()
-            .flatten()
-            .map(|a| {
-                json!({
-                    "id": s(a, &["id"]),
-                    "name": line(s(a, &["filename"])),
-                    "size": a["size"].as_u64().unwrap_or(0),
-                    "author": line(s(a, &["author", "displayName"])),
-                    "created": s(a, &["created"]),
-                })
+            .map(|mut a| {
+                a.name = line(&a.name);
+                a
             })
             .collect();
+        let description_md = if api.cloud {
+            markdown::from_adf(&f["description"])
+        } else {
+            markdown::from_wiki(f["description"].as_str().unwrap_or_default())
+        };
+        let (attachments_text, attachments_value) = att::show_section(
+            Ok((&attachments, false)),
+            &attach::referenced(&description_md),
+            &format!(
+                "issue attachments --target {} --key {}",
+                call.target()?.name,
+                line(s(&issue, &["key"]))
+            ),
+        );
         let (resolution, resolved) = (
             line(s(f, &["resolution", "name"])),
             line(s(f, &["resolutiondate"])),
@@ -1911,21 +1931,6 @@ impl Jira {
                     ))
                     .collect(),
             ),
-            (
-                "Attachments",
-                attachments
-                    .iter()
-                    .map(|a| {
-                        format!(
-                            "{} ({} bytes, {}, {})",
-                            s(a, &["name"]),
-                            a["size"],
-                            s(a, &["author"]),
-                            s(a, &["created"])
-                        )
-                    })
-                    .collect(),
-            ),
         ];
         lists.retain(|(_, xs)| !xs.is_empty());
         let key_shown = line(s(&issue, &["key"]));
@@ -1951,6 +1956,10 @@ impl Jira {
                     text.push_str(&format!("- {x}\n"));
                 }
             }
+            text.push_str(&format!(
+                "\n## Attachments\n\n{}\n",
+                attachments_text.replace('<', "&lt;")
+            ));
             if want > 0 {
                 text.push_str(&format!("\n## Comments ({comments_head})\n"));
                 for c in &comments {
@@ -1998,6 +2007,7 @@ impl Jira {
                     text.push_str(&format!("- {x}\n"));
                 }
             }
+            text.push_str(&format!("\n{attachments_text}\n"));
             if want > 0 {
                 text.push_str(&if shown == 0 {
                     format!("\ncomments: {comments_head}\n")
@@ -2031,7 +2041,7 @@ impl Jira {
             "subtasks": related.subtasks_outside,
             "links": related.links_outside,
         });
-        data["attachments"] = json!(attachments);
+        data["attachments"] = attachments_value;
         data["text"] = Value::String(text);
         // #701: how to read the comments before and after these: numbers only; the format when
         // it is not the default
@@ -2558,7 +2568,9 @@ impl Builtin for Jira {
             "## {name}\n\n\
              Jira issues, in the Jira projects this project's configuration names as targets. Each command acts on one target (`--target <name>`); each needs its own permission on that target.\n\n\
              - `sgw-agent {name} meta --target <t> [--kind type|status|priority|version|component]` lists the values the filters take, one a line: kind, id, the name as Jira shows it, and its untranslated name in brackets where Jira gives one; only what the target reads (target, read)\n\
-             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>] [--format markdown|text|raw]` shows an issue: its fields (resolution, components, versions, due, parent), description, sub-tasks, links, attachments and the last comments; Markdown by default, `text` plain, `raw` the body as Jira stores it (Data Center's wiki markup, Cloud's ADF as JSON); a parent, sub-task or linked issue outside the target is only counted; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say; an offset past the last comment is refused with the count (target, read)\n\
+             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>] [--format markdown|text|raw]` shows an issue: its fields (resolution, components, versions, due, parent), description, sub-tasks, links, attachments and the last comments; Markdown by default, `text` plain, `raw` the body as Jira stores it (Data Center's wiki markup, Cloud's ADF as JSON); a parent, sub-task or linked issue outside the target is only counted; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say; an offset past the last comment is refused with the count; Markdown and text list the attachments (`Attachments: <count>`, the first 20 a line each: name | media type | size, `referenced` where the description uses it) (target, read)\n\
+             - `sgw-agent {name} issue attachments --target <t> --key <KEY-1> [--limit <n>] [--next <n>]` lists an issue's attachments, a line each: id | media type | size | updated <when> by <who> | file name; `more: --next <n>` when there are more (target, read)\n\
+             - `sgw-agent {name} attachment get --target <t> --key <KEY-1> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed, anything else is saved under ~/sekimore-files (by its name, or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded; where two attachments share a name, give `--id` (target, attachment)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
              - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
@@ -2628,6 +2640,38 @@ impl Builtin for Jira {
                     ),
                 ],
             ),
+            // #685
+            command(
+                "issue attachments",
+                "List an issue's attachments",
+                READ,
+                true,
+                vec![
+                    key(),
+                    arg(
+                        "limit",
+                        &format!("How many, 1 to {} ({})", attach::LIMIT_MAX, attach::LIMIT),
+                        ArgKind::Int,
+                        false,
+                    ),
+                    arg(
+                        "next",
+                        "Where the previous list stopped, as it printed it",
+                        ArgKind::String,
+                        false,
+                    ),
+                ],
+            ),
+            CommandSpec {
+                file: true,
+                ..command(
+                    "attachment get",
+                    "Get an issue's attachment: its text, or the file with --out",
+                    ATTACHMENT,
+                    true,
+                    [vec![key()], att::get_args()].concat(),
+                )
+            },
             command(
                 "issue list",
                 "List the target's issues, most recently updated first",
@@ -2760,6 +2804,9 @@ impl Builtin for Jira {
     async fn run(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
         match call.command {
             "issue show" => return self.show(call).await,
+            // #685: held to the reading narrowing by the sidecar itself, not through `writable`
+            "issue attachments" => return self.attachments(call).await,
+            "attachment get" => return self.attachment_get(call).await,
             "meta" => return self.meta(call).await,
             "issue list" => return self.search(call, "").await,
             "issue search" => {
