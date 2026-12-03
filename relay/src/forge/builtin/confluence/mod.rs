@@ -896,8 +896,13 @@ impl Confluence {
                 .take(OUTLINE_MAX)
                 .map(|(o, h)| json!({"offset": o, "heading": h}))
                 .collect();
+            // #714: the offsets are of this format
+            let again = match format {
+                Format::Markdown => String::new(),
+                f => format!(" --format {}", f.word()),
+            };
             let mut message = format!(
-                "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>",
+                "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>{again}",
                 heads.len()
             );
             if listed.len() < heads.len() {

@@ -1234,6 +1234,14 @@ async fn a_page_shows_in_each_format_and_an_include_stays_a_title() {
                 .map(|h| h["heading"].as_str().unwrap())
                 .collect();
             assert_eq!(names, want, "{dep:?} {format}");
+            // the message says how to show a part in the format its offsets are of
+            let m = resp.message.clone().unwrap();
+            let again = if format == "markdown" {
+                "--offset <offset>".to_string()
+            } else {
+                format!("--offset <offset> --format {format}")
+            };
+            assert!(m.ends_with(&again), "{dep:?} {format}: {m}");
             // a part from an offset starts at the heading, in that format
             let end = heads[1]["offset"].as_u64().unwrap();
             let (_, resp) = printed(json!({"format": format, "offset": end, "max": 6})).await;

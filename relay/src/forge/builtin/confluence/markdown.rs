@@ -27,6 +27,11 @@ use super::storage::{address, diagram_params, heading, one_line, tokens, Token};
 /// the page are left out before)
 const HEAD: char = '\u{1}';
 
+/// An attribute's value as text: one line, no control character (an entity can decode to one)
+fn clean(s: &str) -> String {
+    one_line(s)
+}
+
 /// What a panel macro is called in its quote
 fn panel(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -108,6 +113,8 @@ struct Md {
     item_start: bool,
     /// Inside `ac:task-status`: its text is the box
     in_status: bool,
+    /// Inside `pre`: line breaks are kept
+    in_pre: usize,
 }
 
 impl Md {
@@ -133,10 +140,8 @@ impl Md {
             return;
         }
         if depth > 0 {
-            if !b.ends_with('\n') {
-                b.push('\n');
-            }
-            b.push_str(&"  ".repeat(depth));
+            self.line();
+            self.buf().push_str(&"  ".repeat(depth));
         } else if !b.ends_with("\n\n") {
             b.push_str(if b.ends_with('\n') { "\n" } else { "\n\n" });
         }
@@ -144,6 +149,11 @@ impl Md {
 
     fn line(&mut self) {
         let b = self.buf();
+        // a continuation indent with nothing after it is not a line
+        let tail = b.len() - b.trim_end_matches(' ').len();
+        if tail > 0 && b[..b.len() - tail].ends_with('\n') {
+            b.truncate(b.len() - tail);
+        }
         if !b.is_empty() && !b.ends_with('\n') {
             b.push('\n');
         }
@@ -252,6 +262,7 @@ fn start(m: &mut Md, t: &Token, name: &str, closed: bool) {
         "pre" => {
             m.block();
             m.push("```\n");
+            m.in_pre += 1;
         }
         "table" => {
             m.block();
@@ -276,14 +287,14 @@ fn start(m: &mut Md, t: &Token, name: &str, closed: bool) {
         "ac:structured-macro" if !closed => {
             m.block();
             m.open(Open::Macro {
-                name: t.attr("ac:name").unwrap_or("macro").to_string(),
+                name: clean(t.attr("ac:name").unwrap_or("macro")),
                 params: Vec::new(),
                 body: None,
             });
         }
         "ac:structured-macro" => {
             m.block();
-            let n = t.attr("ac:name").unwrap_or("macro").to_string();
+            let n = clean(t.attr("ac:name").unwrap_or("macro"));
             m.push(&format!("[{n}]"));
         }
         "ac:link" if !closed => m.open(Open::Link {
@@ -297,10 +308,7 @@ fn start(m: &mut Md, t: &Token, name: &str, closed: bool) {
             }
         }
         "ac:image" if !closed => {
-            m.image = Some((
-                t.attr("ac:alt").unwrap_or("image").to_string(),
-                String::new(),
-            ))
+            m.image = Some((clean(t.attr("ac:alt").unwrap_or("image")), String::new()))
         }
         "ac:image" => m.push("![image]()"),
         "ri:page" | "ri:blog-post" | "ri:attachment" | "ri:user" | "ri:url" => {
@@ -318,10 +326,10 @@ fn start(m: &mut Md, t: &Token, name: &str, closed: bool) {
 
 /// A reference inside a link or an image: where it points.
 fn reference(m: &mut Md, t: &Token, name: &str) {
-    let title = t.attr("ri:content-title").unwrap_or_default();
+    let title = &clean(t.attr("ri:content-title").unwrap_or_default());
     let (shown, to) = match name {
         "ri:attachment" => {
-            let f = t.attr("ri:filename").unwrap_or_default();
+            let f = &clean(t.attr("ri:filename").unwrap_or_default());
             (f.to_string(), format!("attachment: {f}"))
         }
         "ri:user" => ("@user".to_string(), String::new()),
@@ -381,6 +389,7 @@ fn end(m: &mut Md, name: &str) {
         "s" | "del" | "strike" => m.push("~~"),
         "code" => m.push("`"),
         "pre" => {
+            m.in_pre = m.in_pre.saturating_sub(1);
             m.line();
             m.push("```");
             m.block();
@@ -454,10 +463,18 @@ fn end(m: &mut Md, name: &str) {
 }
 
 fn text(m: &mut Md, s: &str) {
+    // a line break in the source is a space, but in `pre`
+    let keep = m.in_pre > 0;
     let s: String = s
         .chars()
-        .filter(|c| !c.is_control() || *c == '\t')
-        .map(|c| if c == '\u{a0}' { ' ' } else { c })
+        .filter_map(|c| match c {
+            '\n' if keep => Some('\n'),
+            '\r' => None,
+            '\n' | '\u{a0}' => Some(' '),
+            '\t' => Some('\t'),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
         .collect();
     if m.in_status {
         let done = s.trim() == "complete";
@@ -612,7 +629,12 @@ fn tidy(s: &str) -> (String, Vec<usize>) {
     let mut fence: Option<String> = None;
     for raw in s.lines() {
         let head = raw.contains(HEAD);
-        let l: String = raw.chars().filter(|c| *c != HEAD).collect();
+        // the page's own control characters were left out where it was read; this is a second
+        // net, as the plain text's
+        let l: String = raw
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t')
+            .collect();
         let l = if fence.is_some() {
             l.as_str()
         } else {
@@ -731,6 +753,30 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want}\n---\n{text}");
         }
+    }
+
+    /// A line break in the source is a space, but in a `pre`; items with paragraphs in them are
+    /// still one list; an entity that decodes to a control character in an attribute reaches
+    /// neither the text nor the outline.
+    #[test]
+    fn line_breaks_paragraph_items_and_control_characters() {
+        let (text, heads) = to_markdown(concat!(
+            "<p>one\ntwo\r\nthree</p><pre>a\n  b\nc</pre>",
+            "<ul><li><p>a</p></li><li><p>b</p><p>more</p></li></ul>",
+            "<p><ac:link><ri:page ri:content-title=\"x&#7;&#1;&#27;[2Jy\"/></ac:link></p>",
+            "<p><ac:image ac:alt=\"&#1;z\"><ri:attachment ri:filename=\"f&#1;.png\"/></ac:image></p>",
+            "<ac:structured-macro ac:name=\"x&#1;y\"/>",
+        ));
+        assert!(
+            text.starts_with("one two three\n\n```\na\n  b\nc\n```"),
+            "{text:?}"
+        );
+        assert!(text.contains("\n- a\n- b\n  more\n"), "{text:?}");
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        assert!(heads.is_empty(), "{heads:?}");
     }
 
     #[test]
