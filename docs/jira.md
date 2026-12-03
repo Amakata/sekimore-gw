@@ -130,8 +130,13 @@ component 30001 API
   wiki markup are converted: headings, lists, task lists, emphasis, links, code with its
   language, panels and quotes, tables (merged cells noted), images as
   `![name](attachment: name)` (a Cloud image without a name as `![image](attachment)`). A body's
-  headings start at `####`, and a body line that reads as `#` to `###` is escaped (`\## …`).
-  An issue key in Data Center's markup stays its key.
+  headings start at `####`; a body line that reads as `#` to `###` (a space or a tab after it),
+  as a fence, or as a `---` / `===` line under text is escaped or set apart, so a body cannot
+  forge a section. Link targets and image names are percent-encoded or stripped of what would
+  end them, `<` is printed as `&lt;`, and bidirectional, zero-width and line-separator
+  characters are dropped. A table shows at most 64 columns, and a body at most 200,000
+  characters as Markdown, each cut said (`--format raw` has it whole). Issue keys, URLs and
+  mentions written in a body are shown as written: they are the issue's own text.
 - `text`: plain text, as before, with the fields below.
 - `raw`: the bodies as Jira stores them: Data Center's wiki markup, Cloud's ADF as JSON.
 - Every format shows Jira's standard fields: resolution and its date, components, fix and

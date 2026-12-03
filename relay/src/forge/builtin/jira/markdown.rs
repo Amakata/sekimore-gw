@@ -8,10 +8,29 @@
 
 use serde_json::Value;
 
+use crate::forge::command::is_unsafe_char;
+
 /// The level a body's `h1` becomes.
 const HEADING_BASE: usize = 4;
 /// How deep a document is walked
 const DEPTH_MAX: usize = 64;
+/// The most columns a table is shown with: a wide row would pad every other row to its width
+const COLUMNS_MAX: usize = 64;
+/// The most characters one body is converted to; past it, a note says it was cut
+pub const BODY_MAX: usize = 200_000;
+/// How far ahead inline markup looks for its closing mark: a line of unclosed marks stays linear
+const WINDOW: usize = 1000;
+
+/// A character not printed: control characters (but tab and newline), bidirectional overrides
+/// and marks, zero-width ones, and the Unicode line and paragraph separators, as a line is held
+/// to elsewhere.
+pub fn hidden(c: char) -> bool {
+    (is_unsafe_char(c) && c != '\n' && c != '\t')
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200d}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+        )
+}
 
 /// Marks the fence lines the converter writes, so that [`finish`] tells them from a body's own
 /// text that reads as one (a private-use character, taken out of every input first).
@@ -54,21 +73,35 @@ fn finish(md: &str) -> String {
     let md: String = md
         .replace("\r\n", "\n")
         .chars()
-        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .filter(|c| !hidden(*c))
         .collect();
     let mut out: Vec<String> = Vec::new();
-    let mut fenced = false;
+    // the backticks of the fence open, if one is
+    let mut fenced: Option<String> = None;
     let mut blank = 0;
+    let mut size = 0;
     for line in md.lines() {
+        size += line.len() + 1;
+        if size > BODY_MAX {
+            out.push(String::new());
+            out.push(format!(
+                "(cut: the body is longer than {BODY_MAX} characters as Markdown; --format raw has it whole)"
+            ));
+            break;
+        }
         let t = line.trim_start();
-        if let Some(rest) = t.strip_prefix(FENCE_MARK) {
-            fenced = !fenced;
-            let indent = &line[..line.len() - t.len()];
-            out.push(format!("{indent}{rest}"));
+        // a fence the converter wrote, wherever its mark is: after a list item's marker, in a
+        // quote
+        if let Some((_, f)) = line.split_once(FENCE_MARK) {
+            fenced = match fenced {
+                Some(_) => None,
+                None => Some(f.chars().take_while(|c| *c == '`').collect()),
+            };
+            out.push(line.replace(FENCE_MARK, ""));
             blank = 0;
             continue;
         }
-        if fenced {
+        if fenced.is_some() {
             out.push(line.to_string());
             continue;
         }
@@ -87,9 +120,21 @@ fn finish(md: &str) -> String {
             continue;
         }
         blank = 0;
+        // a line of `=` or `-` under a paragraph's line makes it a (setext) heading of level 1
+        // or 2: a blank line before it keeps it a rule, or text
+        let under = t.trim_end();
+        if !under.is_empty()
+            && (under.chars().all(|c| c == '=') || under.chars().all(|c| c == '-'))
+            && out.last().is_some_and(|l| !l.is_empty())
+        {
+            out.push(String::new());
+        }
         let hashes = t.chars().take_while(|c| *c == '#').count();
         if (1..HEADING_BASE).contains(&hashes)
-            && t[hashes..].chars().next().is_none_or(|c| c == ' ')
+            && t[hashes..]
+                .chars()
+                .next()
+                .is_none_or(|c| c == ' ' || c == '\t')
         {
             let indent = &line[..line.len() - t.len()];
             out.push(format!("{indent}\\{t}"));
@@ -97,11 +142,65 @@ fn finish(md: &str) -> String {
             out.push(line.to_string());
         }
     }
+    if let Some(f) = fenced {
+        // a cut inside a fence: closed, so that the layout after it is not code
+        out.push(f);
+    }
     while out.last().is_some_and(|l| l.is_empty()) {
         out.pop();
     }
-    // a fence inside a quote (`> ```…`): its mark is not at the line's start
-    out.join("\n").replace(FENCE_MARK, "")
+    out.join("\n")
+}
+
+/// Inline code: delimited by a run of backticks longer than any inside it, padded with a space
+/// where it starts or ends with one.
+fn code_span(t: &str) -> String {
+    let mut longest = 0;
+    let mut run = 0;
+    for c in t.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let f = "`".repeat(longest + 1);
+    let pad = if t.starts_with('`') || t.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{f}{pad}{t}{pad}{f}")
+}
+
+/// A link's destination as Markdown takes it whole: what would end it or open another
+/// (`()[]<>`, whitespace) percent-encoded.
+fn href(u: &str) -> String {
+    let mut out = String::new();
+    for c in u.trim().chars() {
+        if matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\\') || c.is_whitespace() {
+            let mut b = [0; 4];
+            for x in c.encode_utf8(&mut b).bytes() {
+                out.push_str(&format!("%{x:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A name shown inside `[…]` / `(…)`: without the brackets that would end them.
+fn bare(name: &str) -> String {
+    name.chars()
+        .filter(|c| !matches!(c, '(' | ')' | '[' | ']' | '<' | '>'))
+        .collect()
+}
+
+/// Text as Markdown prints it, not as HTML: `<` as `&lt;`.
+fn text_md(t: &str) -> String {
+    t.replace('<', "&lt;")
 }
 
 /// A fence longer than any run of backticks in `code`, at least three.
@@ -160,20 +259,31 @@ fn cell(text: &str) -> String {
         .join("<br>")
 }
 
-/// Rows of cells as a GFM table, the first row its header; short rows padded.
+/// Rows of cells as a GFM table, the first row its header; short rows padded, at most
+/// [`COLUMNS_MAX`] columns, and no more than [`BODY_MAX`] characters (said where cut).
 fn table(rows: &[Vec<String>], merged: bool) -> String {
-    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let all = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let width = all.min(COLUMNS_MAX);
     if width == 0 {
         return String::new();
     }
     let mut out = String::new();
     for (i, r) in rows.iter().enumerate() {
-        let mut cells: Vec<String> = r.iter().map(|c| cell(c)).collect();
+        let mut cells: Vec<String> = r.iter().take(width).map(|c| cell(c)).collect();
         cells.resize(width, String::new());
         out.push_str(&format!("| {} |\n", cells.join(" | ")));
         if i == 0 {
             out.push_str(&format!("|{}\n", " --- |".repeat(width)));
         }
+        if out.len() > BODY_MAX {
+            out.push_str(&format!("\n(cut: {} more rows)\n", rows.len() - i - 1));
+            break;
+        }
+    }
+    if all > width {
+        out.push_str(&format!(
+            "\n(only the first {width} of {all} columns shown)\n"
+        ));
     }
     if merged {
         out.push_str("\n(merged cells are shown as separate ones)\n");
@@ -210,23 +320,34 @@ fn inline_node(v: &Value, out: &mut String, depth: usize) {
     }
     match v["type"].as_str().unwrap_or_default() {
         "text" => {
-            let mut t = v["text"].as_str().unwrap_or_default().to_string();
+            let raw = v["text"].as_str().unwrap_or_default();
+            let marks: Vec<&str> = v["marks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["type"].as_str())
+                .collect();
+            // code is as written; other text is not HTML
+            let mut t = if marks.contains(&"code") {
+                code_span(raw)
+            } else {
+                text_md(raw)
+            };
             let mut link: Option<String> = None;
             for m in v["marks"].as_array().into_iter().flatten() {
                 match m["type"].as_str().unwrap_or_default() {
                     "strong" => t = format!("**{t}**"),
                     "em" => t = format!("*{t}*"),
                     "strike" => t = format!("~~{t}~~"),
-                    "code" => {
-                        let f = if t.contains('`') { "``" } else { "`" };
-                        t = format!("{f}{t}{f}");
-                    }
-                    "link" => link = m["attrs"]["href"].as_str().map(String::from),
+                    "link" => link = m["attrs"]["href"].as_str().map(href),
                     _ => {}
                 }
             }
             match link {
-                Some(h) => out.push_str(&format!("[{t}]({h})")),
+                Some(h) => out.push_str(&format!(
+                    "[{}]({h})",
+                    t.replace('[', "\\[").replace(']', "\\]")
+                )),
                 None => out.push_str(&t),
             }
         }
@@ -240,16 +361,19 @@ fn inline_node(v: &Value, out: &mut String, depth: usize) {
                 t
             })
         }
-        "inlineCard" | "blockCard" | "embedCard" => out.push_str(&format!("<{}>", attr(v, "url"))),
+        "inlineCard" | "blockCard" | "embedCard" => {
+            out.push_str(&format!("<{}>", href(attr(v, "url"))))
+        }
         "date" => out.push_str(attr(v, "timestamp")),
         "status" => out.push_str(&format!("[{}]", attr(v, "text"))),
         // an image: its alternative text (the file name, where Jira gives one); never an id
         "media" | "mediaInline" => {
-            let alt = attr(v, "alt");
+            let alt = bare(attr(v, "alt"));
+            let alt = alt.trim();
             out.push_str(&if alt.is_empty() {
                 "![image](attachment)".to_string()
             } else {
-                format!("![{alt}](attachment: {alt})")
+                format!("![{alt}](attachment: {})", href(alt))
             })
         }
         _ => {
@@ -560,15 +684,23 @@ fn list_item(t: &str) -> Option<String> {
 }
 
 /// The inline markup of one line: `*bold*`, `_em_`, `-strike-`, `{{mono}}`, `[text|url]`,
-/// `[~user]`, `!image.png!`, `\\` (a line break), `{color:red}…{color}`.
+/// `[~user]`, `!image.png!`, `\\\\` (a line break), `{color:red}…{color}`. A closing mark is looked
+/// for within [`WINDOW`] characters, so that a line of unclosed ones is not read again and again.
 fn inline_wiki(t: &str) -> String {
     let chars: Vec<char> = t.chars().collect();
+    // the byte offset of each character, and of the end
+    let mut at: Vec<usize> = t.char_indices().map(|(b, _)| b).collect();
+    at.push(t.len());
     let mut out = String::new();
     let mut i = 0;
     let boundary = |c: Option<&char>| c.is_none_or(|c| !c.is_alphanumeric());
+    // what follows character `i`, at most WINDOW characters of it
+    let ahead = |i: usize| &t[at[i]..at[(i + WINDOW).min(chars.len())]];
+    // the character index `bytes` past character `i`
+    let past = |i: usize, bytes: usize| at.partition_point(|&b| b < at[i] + bytes);
     while i < chars.len() {
         let c = chars[i];
-        let rest: String = chars[i..].iter().collect();
+        let rest = ahead(i);
         if c == '\\' && chars.get(i + 1) == Some(&'\\') {
             out.push('\n');
             i += 2;
@@ -590,14 +722,13 @@ fn inline_wiki(t: &str) -> String {
             .strip_prefix("{{")
             .and_then(|r| r.find("}}").map(|end| &r[..end]))
         {
-            let f = if code.contains('`') { "``" } else { "`" };
-            out.push_str(&format!("{f}{code}{f}"));
-            i += 2 + code.chars().count() + 2;
+            out.push_str(&code_span(code));
+            i = past(i, code.len() + 4);
             continue;
         }
         if rest.starts_with("{color") {
             if let Some(end) = rest.find('}') {
-                i += rest[..=end].chars().count();
+                i = past(i, end + 1);
                 continue;
             }
         }
@@ -607,7 +738,7 @@ fn inline_wiki(t: &str) -> String {
                 if !inner.contains('[') {
                     if let Some(l) = link(inner) {
                         out.push_str(&l);
-                        i += rest[..=end].chars().count();
+                        i = past(i, end + 1);
                         continue;
                     }
                 }
@@ -619,11 +750,11 @@ fn inline_wiki(t: &str) -> String {
                 let name = inner.split('|').next().unwrap_or_default();
                 if !name.is_empty() && !name.contains(char::is_whitespace) {
                     out.push_str(&if name.contains("://") {
-                        format!("![image]({name})")
+                        format!("![image]({})", href(name))
                     } else {
-                        format!("![{name}](attachment: {name})")
+                        format!("![{}](attachment: {})", bare(name), href(name))
                     });
-                    i += inner.chars().count() + 2;
+                    i = past(i, end + 2);
                     continue;
                 }
             }
@@ -642,17 +773,21 @@ fn inline_wiki(t: &str) -> String {
                     .get(i + 1)
                     .is_some_and(|n| !n.is_whitespace() && *n != c)
             {
-                if let Some(end) = (i + 2..chars.len()).find(|&j| {
+                if let Some(end) = (i + 2..chars.len().min(i + WINDOW)).find(|&j| {
                     chars[j] == c && !chars[j - 1].is_whitespace() && boundary(chars.get(j + 1))
                 }) {
-                    let inner: String = chars[i + 1..end].iter().collect();
-                    out.push_str(&format!("{md}{}{md}", inline_wiki(&inner)));
+                    let inner = &t[at[i + 1]..at[end]];
+                    out.push_str(&format!("{md}{}{md}", inline_wiki(inner)));
                     i = end + 1;
                     continue;
                 }
             }
         }
-        out.push(c);
+        if c == '<' {
+            out.push_str("&lt;");
+        } else {
+            out.push(c);
+        }
         i += 1;
     }
     out
@@ -672,8 +807,12 @@ fn link(inner: &str) -> Option<String> {
     let web = target.contains("://") || target.starts_with("mailto:");
     let key = super::valid_issue_key(target) && target.contains('-');
     Some(match (text.is_empty(), web) {
-        (true, true) => format!("<{target}>"),
-        (false, true) => format!("[{}]({target})", inline_wiki(text)),
+        (true, true) => format!("<{}>", href(target)),
+        (false, true) => format!(
+            "[{}]({})",
+            inline_wiki(text).replace('[', "\\[").replace(']', "\\]"),
+            href(target)
+        ),
         (true, false) if key => target.to_string(),
         (true, false) => return None,
         (false, false) if target.is_empty() => return None,
@@ -789,6 +928,151 @@ mod tests {
         assert!(md.contains("> said\n"), "{md}");
         assert!(md.contains("line one\nline two"), "{md}");
         assert!(md.contains("red 2-3 a*b"), "{md}");
+    }
+
+    /// The lines outside fenced code, as a Markdown reader sees them.
+    fn outside_fences(md: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut fence: Option<String> = None;
+        for l in md.lines() {
+            let t = l.trim_start_matches([' ', '-', '>', '1', '.']).trim_start();
+            let run: String = t.chars().take_while(|c| *c == '`').collect();
+            match &fence {
+                Some(f) if run.len() >= f.len() && t[run.len()..].trim().is_empty() => fence = None,
+                Some(_) => {}
+                None if run.len() >= 3 => fence = Some(run),
+                None => out.push(l.to_string()),
+            }
+        }
+        out
+    }
+
+    /// No line a reader would take for a heading of the layout's: `#` to `###` (ATX, a space or
+    /// a tab after it), or a line under text that a `=` / `-` line makes a heading (setext).
+    fn forged(md: &str) -> Vec<String> {
+        let lines = outside_fences(md);
+        let mut bad = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let t = l.trim_start();
+            let h = t.chars().take_while(|c| *c == '#').count();
+            if (1..4).contains(&h) && t[h..].chars().next().is_none_or(|c| c == ' ' || c == '\t') {
+                bad.push(l.clone());
+            }
+            let u = t.trim_end();
+            let under =
+                !u.is_empty() && (u.chars().all(|c| c == '=') || u.chars().all(|c| c == '-'));
+            if under && i > 0 && !lines[i - 1].trim().is_empty() {
+                bad.push(format!("{} / {l}", lines[i - 1]));
+            }
+        }
+        bad
+    }
+
+    #[test]
+    fn code_in_a_list_item_does_not_stop_the_escaping() {
+        for list in ["bulletList", "orderedList"] {
+            let doc = json!({"type": "doc", "content": [
+                {"type": list, "content": [{"type": "listItem", "content": [
+                    {"type": "codeBlock", "content": [{"type": "text", "text": "x\n```"}]}
+                ]}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "## Links"}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "##\tAttachments"}]}
+            ]});
+            let md = from_adf(&doc);
+            assert!(forged(&md).is_empty(), "{list}: {:?}\n{md}", forged(&md));
+            assert!(
+                md.contains("\\## Links") && md.contains("\\##\tAttachments"),
+                "{md}"
+            );
+        }
+        for w in [
+            "* {code}\nx\n{code}\n## Links\n{code}\n## Links",
+            "* a\n{code}\ny\n{code}\nh. x\n## Links",
+            "# item\n{noformat}\n```\n{noformat}\n## Links",
+        ] {
+            let md = from_wiki(w);
+            assert!(forged(&md).is_empty(), "{w}: {:?}\n{md}", forged(&md));
+        }
+    }
+
+    #[test]
+    fn a_rule_under_text_does_not_make_it_a_heading() {
+        let md = from_wiki("Links\n----\nAttachments\n=====");
+        assert!(forged(&md).is_empty(), "{:?}\n{md}", forged(&md));
+        let doc = json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [
+                {"type": "text", "text": "Links"}, {"type": "hardBreak"}, {"type": "text", "text": "---"},
+                {"type": "hardBreak"}, {"type": "text", "text": "Comments"}, {"type": "hardBreak"},
+                {"type": "text", "text": "==="}
+            ]}
+        ]});
+        let md = from_adf(&doc);
+        assert!(forged(&md).is_empty(), "{:?}\n{md}", forged(&md));
+    }
+
+    #[test]
+    fn a_wide_table_stays_within_the_cap() {
+        // one row of many columns pads every other row to its width
+        let mut w = String::from("||");
+        w.push_str(&"a||".repeat(10_000));
+        w.push('\n');
+        w.push_str(&"|\n".repeat(20_000));
+        assert!(w.len() < 80_000);
+        let md = from_wiki(&w);
+        assert!(md.len() <= BODY_MAX + 1_000, "{}", md.len());
+        assert!(
+            md.contains("(only the first 64 of 10000 columns shown)") || md.contains("(cut:"),
+            "{}",
+            &md[md.len() - 300..]
+        );
+        let row = |n: usize| json!({"type": "tableRow", "content": vec![json!({"type": "tableCell", "content": []}); n]});
+        let mut rows = vec![row(5_000)];
+        rows.extend(std::iter::repeat_n(row(1), 20_000));
+        let md = from_adf(&json!({"type": "doc", "content": [{"type": "table", "content": rows}]}));
+        assert!(md.len() <= BODY_MAX + 1_000, "{}", md.len());
+        assert!(md.contains("(cut:"), "{}", &md[md.len() - 300..]);
+        // a long body is cut with a note, a fence open at the cut closed
+        let long = format!("{{code}}\n{}\n{{code}}\n## Links", "x\n".repeat(BODY_MAX));
+        let md = from_wiki(&long);
+        assert!(
+            md.len() <= BODY_MAX + 1_000 && md.ends_with("```"),
+            "{}",
+            &md[md.len() - 200..]
+        );
+        assert!(md.contains("(cut: the body is longer than"));
+    }
+
+    #[test]
+    fn links_images_and_text_cannot_inject_markup() {
+        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "a]b", "marks": [{"type": "link", "attrs": {"href": "https://x.example/a) [evil](https://y.example <z>"}}]},
+            {"type": "text", "text": " <script>x</script> "},
+            {"type": "text", "text": "a`b", "marks": [{"type": "code"}]},
+            {"type": "text", "text": " "},
+            {"type": "text", "text": "`x", "marks": [{"type": "code"}]},
+            {"type": "mediaInline", "attrs": {"alt": "a](https://evil.example) x"}},
+            {"type": "inlineCard", "attrs": {"url": "https://x.example/> <b"}}
+        ]}]});
+        let md = from_adf(&doc);
+        assert_eq!(
+            md,
+            "[a\\]b](https://x.example/a%29%20%5Bevil%5D%28https://y.example%20%3Cz%3E) &lt;script>x&lt;/script> ``a`b`` `` `x ``![ahttps://evil.example x](attachment: ahttps://evil.example%20x)<https://x.example/%3E%20%3Cb>"
+        );
+        let md = from_wiki("[a|https://x.example/a) b] !a(b).png! <i> {{a`b}}");
+        assert_eq!(
+            md,
+            "[a](https://x.example/a%29%20b) ![ab.png](attachment: a%28b%29.png) &lt;i> ``a`b``"
+        );
+    }
+
+    #[test]
+    fn hidden_characters_are_dropped() {
+        let md = from_wiki("a\u{202e}b\u{200b}c\u{2028}d\u{2029}e\u{feff}f\u{1b}g\th");
+        assert_eq!(md, "abcdefg\th");
+        let md = from_adf(
+            &json!({"type": "paragraph", "content": [{"type": "text", "text": "x\u{2066}y\u{200d}z"}]}),
+        );
+        assert_eq!(md, "xyz");
     }
 
     #[test]
