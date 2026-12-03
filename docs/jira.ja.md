@@ -90,11 +90,12 @@
 
 | 名前 | コマンド |
 |---|---|
-| `read` | `meta`、`issue show`、`issue list`、`issue search` |
+| `read` | `meta`、`issue show`、`issue list`、`issue search`、`issue attachments` |
 | `comment` | `issue comment` |
 | `transition` | `issue transitions`、`issue transition` |
 | `update` | `issue update` |
 | `create` | `issue create` |
+| `attachment` | `attachment get`（#685） |
 
 ## 絞り込みに使える値（`meta`）
 
@@ -132,14 +133,53 @@ component 30001 API
 - `text`: これまでどおりのプレーンテキストに、下のフィールドを加えたもの。
 - `raw`: Jira が保存している本文。Data Center は wiki 記法、Cloud は ADF の JSON。
 - どの形式でも Jira の標準フィールドを出す: 解決状況とその日時、コンポーネント、修正バージョンと
-  影響バージョン、期限、親、サブタスク、リンク（向きに合わせたリンク種別と相手の課題）、添付
-  （名前、大きさ、作成者、作成日時）。親・サブタスク・リンク先は、ターゲットの条件の下で 1 回の検索
+  影響バージョン、期限、親、サブタスク、リンク（向きに合わせたリンク種別と相手の課題）。親・サブタスク・リンク先は、ターゲットの条件の下で 1 回の検索
   （`id in (…)`）で引き、ルールに照らす。ターゲット内のものはキー、ステータス、要約で示し、それ以外は
   数だけ（`2 links to issues outside the target`）。Jira がこの検索を拒んだら、すべて数える。
 - `--json` ではフィールドとして: `resolution`、`resolved`、`components`、`fix_versions`、
   `affects_versions`、`due`、`parent`、`subtasks`、`links`、`outside_target`（数）、`attachments`、`format`。
+- 添付（#685）は Confluence の `page show` と同じ形で出す: `Attachments: <数>`、最初の 20 件を 1 行ずつ
+  （`名前 | メディアタイプ | 大きさ`、説明が画像として使っていれば `| referenced`）、続いて
+  `<n> more: issue attachments --target <t> --key <KEY-1>`。Markdown では `## Attachments` の下。
+  `--json` の `attachments` は `{count, more, shown: [{id, name, media_type, size, referenced}]}`。
+  **#714 からの変更**: 以前は `名前 (大きさ bytes, 作成者, 作成日時)` を並べ、リストで返していた。
 - コメントのページ送り（`--comments`、`--comments-offset`）はどの形式でも使える。`older:` / `newer:` の
   行は、既定でない形式なら `--format` を含む。部分取得とアウトラインは無い。
+
+## 添付（`issue attachments`、`attachment get`）
+
+#685。Confluence のサイドカーと同じ添付の API を使う（[confluence.ja.md](confluence.ja.md)）。
+
+- `issue attachments --target <t> --key <KEY-1> [--limit <n>] [--next <n>]`（`read`）: 1 行ずつ
+  `id | メディアタイプ | 大きさ | updated <作成日時> by <名前> (<id>) | ファイル名`。既定で 50 件、1〜100。
+  続きがあれば `more: --next <n>`。Jira は課題と一緒にすべての添付を返す（`attachment` フィールド）ので、
+  ページ分けはサイドカーが行う。ページごとに読み直すため、間の変更で位置がずれうる。
+- `attachment get --target <t> --key <KEY-1> (--name <ファイル> | --id <id>) [--out <path>] [--force]`
+  （`attachment`）: テキストは表示し、それ以外は `~/sekimore-files`（`SEKIMORE_FILES_DIR`）の下に、
+  自分の名前か `--out` で書く。draw.io は XML で、圧縮された図は展開する。`--name Flow` で
+  `Flow.drawio` が見つかる。Jira は 1 つの課題に同じ名前の添付を 2 つ持てる。そのときは `--name` を
+  拒否し、`--id` で選ぶ。
+- 課題自身の添付だけ: 課題を読み、ターゲットの**読む**ルールに照らし（書き込みの絞り込みでは添付を
+  止めない）、その一覧から添付を探す。ターゲット外・除外・存在しない課題、ほかの課題の添付、課題に
+  無い名前や id は、すべて関所と同じ 1 つの答え（`… is refused: what it would act on is not in the
+  target <t>; nothing was done`、403）で、何もダウンロードしない。
+- ダウンロードのパスはサイドカーが id（Data Center ではファイル名も、1 つのパスセグメントとして
+  パーセントエンコードして）から作る。Jira が返す `content` のリンクは使わない: Cloud は
+  `GET /rest/api/3/attachment/content/{id}?redirect=false`、Data Center は
+  `GET /secure/attachment/{id}/{name}`（`path` があればその下）。
+- **リダイレクトはたどらない。** Cloud には中身そのものを求める（`redirect=false`。記憶による。実機で
+  確かめる）。それでもリダイレクトされたら拒否する。別のホストへなら、そのホストだけを伝える。Jira
+  自身のページ（サインインのページ。相対でも自分のホストでも）へなら、資格情報の問題として伝える。
+- ドットだけのファイル名（`.`、`..`）は Data Center のパスに入れられない（エスケープしても URL は
+  ステップと読む）。その添付は何も聞かずに拒否する。`--name` が 2 つとも見つける添付
+  （`--name Flow` に `Flow.drawio` が 2 つ）は `--id` で選ぶ。
+- 実機で確かめること: Data Center が名前のセグメントの `%2F` を受けるか、名前を確かめているか。
+- 大きさ: `relay.sidecars.<name>.attachment_max`（既定 20 MiB）。一覧での大きさが上回るものは
+  ダウンロードの前に、読んでみて上回ったものは読む途中で拒否する。
+- 返るものは信頼できない。マスク（`redact:`）はテキストの中身にかかる: `text` として返るファイル
+  （テキストの型で、UTF-8 として正しいもの）。**バイナリと UTF-8 でないテキストは、マスクせずそのまま
+  書く**。その `content_base64` はマスクに通さない（通すとファイルが壊れる）。base64 で送るテキスト
+  （エスケープすると大きくなるもの）は、関所がそれを戻すようになってから（#729）マスクされる。
 
 ## 最近の変更と人
 
@@ -299,6 +339,8 @@ component 30001 API
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | 表示: ターゲット内の関連課題 | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
+| 添付の一覧（#685） | 課題の `attachment` フィールド（`GET /rest/api/3/issue/{key}?fields=…,attachment`） | `/2` で同じ |
+| 添付の中身（#685） | `GET /rest/api/3/attachment/content/{id}?redirect=false` | `GET /secure/attachment/{id}/{name}` |
 | 検索・一覧 | `POST /rest/api/3/search/jql`（`jql`、`maxResults`、`fields`、`nextPageToken`） | `POST /rest/api/2/search`（`jql`、`startAt`、`maxResults`、`fields`） |
 | コメント追加 | `POST /rest/api/3/issue/{id}/comment`（本文は ADF） | `POST /rest/api/2/issue/{id}/comment`（テキスト） |
 | トランジション | `GET`・`POST /rest/api/3/issue/{id}/transitions` | `/2` で同じ |
