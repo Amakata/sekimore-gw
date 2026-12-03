@@ -25,6 +25,7 @@
          host: redmine.example.com
          # path: /redmine                     # サブ URI の下で動かしているとき
          # timezone: Asia/Tokyo               # 日付を読むタイムゾーン（既定は UTC）
+         # rate: { per_second: 10, burst: 20 }  # Redmine を呼ぶ速さ（既定値。429 は docs/sidecar-protocol.md）
          credentials:
            api_key: "{redmine/api_key}"
      project:

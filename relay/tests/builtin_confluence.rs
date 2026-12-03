@@ -820,6 +820,8 @@ relay:
       host: {HOST}
       {path}
       deployment: {}
+      # #718: the mock answers as fast as it is asked; a tree of pages is many calls
+      rate: {{ per_second: 1000, burst: 1000 }}
       credentials: {credentials}
   project:
     name: case-confluence

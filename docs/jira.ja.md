@@ -23,6 +23,7 @@
          host: example.atlassian.net
          deployment: cloud                    # または datacenter
          # path: /jira                        # コンテキストパスの下にある Data Center
+         # rate: { per_second: 10, burst: 20 }  # Jira を呼ぶ速さ（既定値。429 は docs/sidecar-protocol.md）
          credentials:                         # cloud
            email: "{jira/email}"
            api_token: "{jira/api_token}"

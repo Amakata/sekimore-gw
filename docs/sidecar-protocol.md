@@ -253,7 +253,7 @@ The request. Everything in it has been checked.
 | `args` | Only declared names, every required one, each of its kind. An omitted or `null` argument is absent |
 | `credentials` | `relay.sidecars.<name>.credentials`, values from the secret store. `{}` when none are configured |
 | `target` | For a command with `target` only: `{"name": <logical name>, "settings": {…}}`, the target's keys but `allow` / `deny`, as written ([Targets](#targets)) |
-| `service` | A built-in only: `{"host": …, "path": …, "deployment": …, "timezone": …}` from `relay.sidecars.<name>`; `path` and `timezone` only when set |
+| `service` | A built-in only: `{"host": …, "path": …, "deployment": …, "timezone": …, "rate": …}` from `relay.sidecars.<name>`; `path`, `timezone` and `rate` only when set |
 
 The reply. Every field is optional; `calls` defaults to `[]`.
 
@@ -281,6 +281,7 @@ The reply. Every field is optional; `calls` defaults to `[]`.
 | `unsupported` | What this sidecar does not have for the call ([Unsupported](#unsupported)). The command is refused |
 | `items` | For a command with `target`: everything it returns, `[{"scope": {…}, "data": …}]` ([Targets](#targets)) |
 | `calls` | Every upstream call made for this command. The gateway writes each to its audit as `api_call`. A call may carry `detail`, what the service said where the agent got a fixed text (#678): it goes to the audit only |
+| `warning` | One line for the gateway's log (#718: a built-in whose service rate limited calls repeatedly). The agent does not see it |
 
 Report calls even when the command failed. Leaving one out hides nothing: the connection still
 crossed the gateway's 443 passthrough, which logs it.
@@ -294,6 +295,7 @@ crossed the gateway's 443 passthrough, which logs it.
 | 400 | An argument is unknown, missing or of the wrong kind (the sidecar is not called) |
 | 403 | The project does not grant the command's permission, or the named target does not (the sidecar is not called); or an item the command would act on is outside its target (nothing is done) |
 | 404 | No such sidecar, or no such command after re-reading the describe |
+| 429 | `error.status` 429: rate limited (a built-in: `rate limited by <service>; retry after N s`). The gateway audits it as `rate_limited` |
 | 501 | The reply was `unsupported`: the command is not done |
 | 502 | The reply is not readable JSON |
 | 503 | The sidecar does not answer, answered non-2xx, did not reply in time, its describe was refused (another protocol version included), or a credential is missing or the secret store is locked |
@@ -360,7 +362,9 @@ The compose service runs next to the gateway, on the internal network, with the 
 It is named `sekimore-<name>`, `<name>` being the key under `relay.sidecars`. `sgw recreate`
 recreates (`docker compose up -d --force-recreate --no-deps`) every such service the compose
 declares, running or not, and no other: not dev, and not a service outside the convention. What
-a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot lose. A
+a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot lose. (A
+built-in keeps one thing between calls: its pace, below. That is not data, and a fresh start
+after a recreate is right.) A
 configured sidecar with no `sekimore-<name>` service is named in one line, and the recreate
 goes on.
 See [the template's README](../examples/sidecar-template/README.md#compose).
@@ -467,6 +471,7 @@ relay:
       path: /redmine                        # optional: the context path on host
       deployment: cloud                     # Atlassian kinds: cloud | datacenter
       timezone: Asia/Tokyo                  # optional: the zone a date is read in (UTC)
+      rate: { per_second: 10, burst: 20 }   # optional: how fast it calls the service (#718)
       credentials:
         api_key: "{redmine/api_key}"        # exactly the kind's names
 ```
@@ -475,9 +480,9 @@ relay:
 `host` is missing or not under `domain_handlers` with `handler: https-relay`, `path` is not a plain
 path (it starts with `/`; no query, fragment, empty, `.` or `..` segment; a trailing `/` is
 dropped) or is set with `deployment: cloud`, `deployment` is not one of the kind's, `timezone` is
-not an IANA name, `UTC` or `±HH:MM` (#676), or a target
-names a permission or a setting the kind does not have. `host`, `path`, `deployment` and `timezone` are
-refused on a sidecar of one's own.
+not an IANA name, `UTC` or `±HH:MM` (#676), `rate` is outside 0.1–1000 a second or a burst of
+1–10000 (#718), or a target names a permission or a setting the kind does not have. `host`,
+`path`, `deployment`, `timezone` and `rate` are refused on a sidecar of one's own.
 
 `path` (#666) puts every call under the context path, `/verify` included:
 `https://<host><path>/rest/api/…`. The sidecar still reaches only `host`; a call that would climb
@@ -526,7 +531,18 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 - the credentials of each call, dropped with it;
 - an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
   reported for the audit with its path (no query string). It follows no redirect, not even on the
-  host: an item moved elsewhere would come back under the place asked for. A 3xx is returned.
+  host: an item moved elsewhere would come back under the place asked for. A 3xx is returned;
+- the pace (#718): one token bucket in the sidecar process, counting every request a command
+  makes, at `rate` (default 10 a second, 20 at once). A request waits for its turn up to 2 s
+  (60 s once the command has written, so it is not left half done), else the command is
+  refused with the wait. The service's rate headers (Data Center:
+  `X-RateLimit-Limit`, `-Remaining`, `-FillRate`, `-Interval-Seconds`) lower the rate, never
+  raise it. A 429, or a 503 with `Retry-After` (seconds or an HTTP date, held to an hour at
+  most), holds every call back until then, and the agent reads `rate limited by <service>; retry
+  after N s` (status 429). The gateway audits each such refusal as `rate_limited` (sidecar,
+  command, wait; the 429 itself is an `api_call` with what the service's headers said). Three
+  in ten minutes: one warning line in the gateway's log per ten minutes, and on the sidecar's
+  `sgw check` line.
 
 A kind writes its commands, how a target's settings become a rule, and the calls.
 

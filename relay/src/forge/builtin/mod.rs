@@ -23,6 +23,8 @@ pub mod jira;
 
 /// #596: Confluence Cloud and Data Center
 pub mod confluence;
+/// #718: the calls to the service, paced
+pub mod pace;
 /// #595: Redmine
 pub mod redmine;
 /// #673: `--since` and `<who>` of the list and search commands
@@ -169,6 +171,9 @@ pub struct ServiceSettings {
     /// configuration was loaded. `None`: UTC
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// #718: `relay.sidecars.<name>.rate`. `None`: [`pace::DEFAULT`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<pace::Rate>,
 }
 
 impl ServiceSettings {
@@ -280,6 +285,8 @@ pub struct Upstream {
     calls: Mutex<Vec<CallRecord>>,
     /// `https`, always, but in a test against a local server
     scheme: &'static str,
+    /// #718: the sidecar's pace; `None` only in a kind's own tests
+    pace: Option<Arc<pace::Pacer>>,
 }
 
 impl Upstream {
@@ -305,6 +312,7 @@ impl Upstream {
                 client: None,
                 calls: Mutex::default(),
                 scheme: "https",
+                pace: None,
             });
         };
         let mut connect_to: Vec<(String, SocketAddr)> = Vec::new();
@@ -339,13 +347,21 @@ impl Upstream {
             client: Some(client),
             calls: Mutex::default(),
             scheme: "https",
+            pace: None,
         })
+    }
+
+    /// #718: every request paced by the sidecar's bucket.
+    pub fn paced(mut self, pacer: Arc<pace::Pacer>) -> Self {
+        self.pace = Some(pacer);
+        self
     }
 
     /// One request to `https://<host><context path><path>`. `path` starts with `/` and stays on
     /// the host, under the context path; the answer is read up to [`UPSTREAM_CAP`] and parsed as
     /// JSON (an empty body is `null`). A status of 400 and above is returned, not turned into an
-    /// error: the kind says what it means.
+    /// error: the kind says what it means. Paced (#718), a 429 (or a 503 with `Retry-After`) is
+    /// the error, with the wait.
     pub async fn send(
         &self,
         method: Method,
@@ -408,6 +424,16 @@ impl Upstream {
         // the path without the query string is what the audit gets, the context path with it: a
         // query can carry what the agent searched for
         let logged = path.split('?').next().unwrap_or(&path).to_string();
+        if let Some(p) = &self.pace {
+            // #718: once the command wrote, a request waits its turn rather than leave it half done
+            let wrote = self
+                .calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|c| c.method != "GET");
+            p.turn(wrote).await?;
+        }
         let resp = match req.send().await {
             Ok(r) => r,
             Err(e) => {
@@ -422,6 +448,14 @@ impl Upstream {
         };
         let status = resp.status().as_u16();
         self.record(method.as_str(), &logged, status);
+        if let Some((e, detail)) = self
+            .pace
+            .as_ref()
+            .and_then(|p| p.observe(status, resp.headers()))
+        {
+            self.note(&detail);
+            return Err(e);
+        }
         let mut resp = resp;
         let mut buf: Vec<u8> = Vec::new();
         loop {
@@ -553,6 +587,8 @@ pub struct Server {
     /// #596: plain HTTP to the service, for a kind's tests against a local mock (test builds)
     #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
     plain_http: bool,
+    /// #718: the bucket every call's requests take turns from
+    pace: Arc<pace::Pacer>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -569,6 +605,7 @@ impl Server {
             kind,
             via,
             plain_http: false,
+            pace: Arc::new(pace::Pacer::new(name, kind.kind())),
         }
     }
 
@@ -603,6 +640,8 @@ impl Server {
         } else {
             upstream
         };
+        self.pace.configure(service.rate);
+        let upstream = upstream.paced(self.pace.clone());
         // `/verify` is about the sidecar, not a command: it names none and no target
         let wants_target = if at == Endpoint::Verify {
             false
@@ -696,6 +735,7 @@ impl Server {
             },
         };
         reply.calls = upstream.take_calls();
+        self.pace.finish(at == Endpoint::Verify, &mut reply);
         reply
     }
 
@@ -835,6 +875,7 @@ mod tests {
             path: None,
             deployment: Some("datacenter".into()),
             timezone: None,
+            rate: None,
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),
