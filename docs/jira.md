@@ -92,11 +92,33 @@ Each is granted per target, on its own; none implies another.
 
 | Name | Commands |
 |---|---|
-| `read` | `issue show`, `issue list`, `issue search` |
+| `read` | `meta`, `issue show`, `issue list`, `issue search` |
 | `comment` | `issue comment` |
 | `transition` | `issue transitions`, `issue transition` |
 | `update` | `issue update` |
 | `create` | `issue create` |
+
+## Values the filters take (`meta`)
+
+`sgw-agent jira meta --target <t> [--kind type|status|priority|version|component]` (#716, `read`)
+prints one value a line: kind, id, the name as Jira shows it in the account's language, and the
+untranslated name in brackets where Jira gives one that differs.
+
+```
+type 10001 タスク (Task)
+status 3 進行中 (In Progress)
+priority 2 高
+version 20002 2.0
+component 30001 API
+```
+
+- Only what the target reads: not an issue type its reading narrowing leaves out, nor a status
+  only such a type has. Priorities are the site's; versions and components the project's.
+- Every name filter takes the id it prints (`--type 10001`), and a target's settings may name
+  types by id and transitions by the id of the status they lead to, so a localized instance
+  needs no localized names.
+- `--json` adds `kind`, `id` (a string, as Redmine's), `name`, `untranslated`. A bad `--kind` is refused before Jira is
+  asked.
 
 ## Recent change and people
 
@@ -142,9 +164,9 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 | Option | Meaning | JQL added |
 |---|---|---|
 | `--status open\|closed\|all\|<name>` | `open` / `closed`: Jira's status categories; another value: a status by name (#694: as a listing shows it, or untranslated) | `statusCategory != Done` / `statusCategory = Done` / `status in (<id>)` |
-| `--type <name>` | An issue type, looked up in the project (name or untranslated name; else sent quoted, #710) | `issuetype in (<id>)` / `issuetype = "<name>"` |
-| `--priority <name>` | A priority, as a listing shows it | `priority in (<id>)` |
-| `--version <name>` | A fix version of the project | `fixVersion in (<id>)` |
+| `--type <name>` | An issue type, looked up in the project (name, untranslated name or id; else sent quoted, #710) | `issuetype in (<id>)` / `issuetype = "<name>"` |
+| `--priority <name>` | A priority, as a listing shows it, or its id | `priority in (<id>)` |
+| `--version <name>` | A fix version of the project, or its id | `fixVersion in (<id>)` |
 | `--parent <KEY-1>` | Its children (Cloud: also an epic's issues) | `parent = <id>` |
 | `--due overdue\|before:<date>` | Due before today in `--tz` / before that day | `duedate < "<date>"` |
 | `--label <name>` | A label | `labels = "…"` |
@@ -160,7 +182,8 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 - `--status`, `--type`, `--priority` and `--version` are looked up by id before the search (#694):
   in the project's statuses (`GET …/project/{key}/statuses`), its issue types, the priorities
   (`GET …/priority`) and the project's versions (`GET …/project/{key}/versions`), by the name Jira
-  shows in the account's language, else the untranslated one, without case. So a name printed by a
+  shows in the account's language, else the untranslated one, without case, else (#716) the id
+  `meta` prints. So a name printed by a
   listing can be passed back on an instance in any language. Only what the target reads is looked
   in: not an issue type its reading narrowing leaves out, nor a status only such a type has. A name
   not found is refused with the names there are, never Jira's 400. Where Jira gives some of them no
@@ -168,7 +191,10 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
   types such as Story and Epic, #710), a name not found is sent quoted — Jira takes an untranslated
   name — and Jira's 400 for it becomes that same refusal; with other free-form values in the query
   (`--jql`, `--label`, `--updated-by`, a person's id), Jira's 400 is said as any refused query, with
-  that refusal as one possible cause. An issue type the target does not read is refused like a name
+  that refusal as one possible cause. A value that reads as a number
+  (`10002`, `+10002`, `10002.0`, `-5`) is looked up as an id (`+10002` and `10002.0` name 10002)
+  and, not found, refused before the search, never sent: the excluded type's id, a status only it has, another
+  project's version. An issue type the target does not read is refused like a name
   Jira does not have, by its shown or untranslated name. A name Jira knows but the project does not
   use, or the English name of a type the target does not read that Jira gives no untranslated name,
   is sent quoted and lists nothing rather than being refused. Cloud's
@@ -188,9 +214,9 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 | `read_types`, `read_labels` | Read only issues of these types / with one of these labels | any |
 | `read_exclude_types`, `read_exclude_labels` | Never read these | none |
 | `write_types`, `write_labels`, `write_exclude_types`, `write_exclude_labels` | The same, for comment, transition, update and create | any / none |
-| `transitions` | The transitions allowed, by name | any the workflow offers |
+| `transitions` | The transitions allowed: by name, or by the id of the status a transition leads to (`meta --kind status`; a transition's own id is its workflow's, and means another move in another workflow) | any the workflow offers |
 | `fields` | The fields `update` may change (`summary`, `description`, `labels`, `priority`, `assignee`, `customfield_…`) | `update` refused |
-| `create_types` | The issue types `create` may make | `create` refused |
+| `create_types` | The issue types `create` may make; `create --type` takes the name, the shown name or the id of one | `create` refused |
 
 An exclusion wins over an allow. `project`, `status` and `issuetype` are never updatable.
 
@@ -201,10 +227,14 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   refused when the configuration is loaded. An update may not take an issue out of the target
   (adding an excluded label, removing the one it is narrowed to).
 - **Issue types are compared by Jira's id.** The names are looked up in the project's issue types
-  (by name, or Cloud's untranslated name), without case, on each call that needs them. A name the
+  (by name, or Cloud's untranslated name), without case, or by id (`read_exclude_types: [10002]`,
+  #716), on each call that needs them. A name the
   project does not have — misspelt, renamed, in another language than the sidecar's account — refuses
-  every such call instead of excluding nothing; `sgw check` says which. The query and `create` use
-  the id.
+  every such call instead of excluding nothing; `sgw check` says which, with each type the project
+  has and its id (`Task (10001)`). The query and `create` use the id. A type named once by name and once by id is compared as
+  written where two lists must have one in common (`read_types` and `write_types`): write it the
+  same way in both, or the configuration is refused when loaded. Across the other lists (say
+  `read_types: [Task]` and `create_types: [10001]`) `sgw check` refuses it as one type named twice.
 - Label names are compared without case, so a name in another case than Jira's still narrows and
   excludes.
 - `project` is upper case, as Jira's keys are.
@@ -233,7 +263,8 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
 - `issue show` prints a field the target names by its name or value; an object without one
   (issue links, a parent) is `(not shown)`, since it can name issues outside the target.
 - `sgw check` signs in, then checks each target: its project exists and the sidecar's account sees
-  it, and every issue type it names is in the project.
+  it, and every issue type it names (by name or id) is in the project. `transitions` is not
+  checked: Jira lists transitions per issue, and its workflow API needs an administrator.
 - What Jira returns is untrusted text; the agent's guide says so.
 - The credential is in the secret store, sent with each call, and never reaches dev. The sidecar
   reaches only `host`, through the gateway's 443 passthrough. `host` is reachable from dev too,
@@ -264,6 +295,7 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | `--status` | `GET /rest/api/3/project/{key}/statuses` (per issue type: `statuses`: `id`, `name`, `untranslatedName`) | the same on `/2` |
 | `--priority` | `GET /rest/api/3/priority` (`id`, `name`) | the same on `/2` |
 | `--version` | `GET /rest/api/3/project/{key}/versions` (`id`, `name`) | the same on `/2` |
+| `meta --kind component` | `GET /rest/api/3/project/{key}/components` (`id`, `name`) | the same on `/2` |
 | Rich-text custom fields (`update` of a `customfield_…`) | `GET /rest/api/3/field` (`schema.custom` `…:textarea`: sent in ADF) | not used |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |

@@ -90,7 +90,7 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
 | `project` | Required. The Redmine project's **identifier** (`ops`), not its id or name |
 | `subprojects` | `true`: the project and every project under it. Default: the project alone |
 | `exclude` | Subprojects taken out, each with everything under it. Needs `subprojects: true`. An exclusion wins |
-| `transitions` | For `status`: `{from: [to, …]}`, status names, `*` for any from. Without it: whatever Redmine's workflow allows |
+| `transitions` | For `status`: `{from: [to, …]}`, status names or ids (#716), `*` for any from. Without it: whatever Redmine's workflow allows |
 | `fields` | For `update`: the fields it may set (below). Without it: none |
 | `allow` / `deny` | `read`, `comment`, `status`, `update`, `create`. None implies another |
 
@@ -107,6 +107,7 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 
 | Command | Permission |
 |---|---|
+| `meta [--kind tracker\|status\|priority\|version\|category] [--project <id>]` (#716) | `read` |
 | `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` | `read` |
 | `issue search --query <text> [same options]` | `read` |
 | `issue show --id <n>` (with its notes) | `read` |
@@ -120,6 +121,27 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 `--project` names a project inside the target; without it, the target's own.
 
 With `--json` a reply is one JSON document; the next-page cursor and any note are in its `message` field.
+
+### Values the filters take (`meta`)
+
+`meta` (#716) prints one value a line: kind, id, name. Trackers are those the listed project
+(`--project`, else the target's) enables (`--type` takes any of the site's); versions and
+categories are the project's. Versions include those shared with it that the target lets the
+agent see, marked `(shared)` without saying whose: one shared from a project the target takes,
+or system-wide from outside its tree; not one owned by an excluded subproject, nor one shared
+from outside the tree otherwise. `--version` takes the same versions. A closed status is marked
+`(closed)`.
+
+```
+tracker 1 Bug
+status 5 Closed (closed)
+priority 2 Normal
+version 31 2.0 (shared)
+category 42 画面
+```
+
+`--json` gives `kind`, `id` (a string, as Jira's), `name`, `closed`, `shared`. A bad `--kind` is refused before Redmine
+is asked.
 
 ### Recent change and people
 
@@ -163,7 +185,9 @@ too.
 - A name is looked up in Redmine's list (`/issue_statuses.json`, `/trackers.json`,
   `/enumerations/issue_priorities.json`, the project's `versions.json` and
   `issue_categories.json`) and sent as its id: as Redmine writes it, or in another case when that
-  names only one. A name it does not have is refused with the names it has. A keyword (`open`,
+  names only one, or the id `meta` prints (#716). A name or id it does not have is refused with
+  the names it has: another project's version or category is not taken. Trackers are the site's
+  (`meta` lists those the project enables). A keyword (`open`,
   `closed`, `all`) wins over a status of that name.
 - A version or category is the listed project's own: on a target with `subprojects`, give
   `--project` for a subproject's. Not confirmed on a real instance.
@@ -207,7 +231,8 @@ Short (#676): `id`, `subject`, `type`, `status`, `priority`, `assignee` and `ass
   parent or a relation: they name issues and projects that may be outside the target.
 - A redirect (a renamed wiki page) is said as moved, not followed.
 - `sgw check` looks up each target's `project` and each `exclude`, and fails on one the key cannot
-  see or one not under the target's project: a misspelt `exclude` would exclude nothing.
+  see or one not under the target's project: a misspelt `exclude` would exclude nothing. It also
+  fails on a status in `transitions`, by name or id, that Redmine does not have (#716).
 - The API key is sent as `X-Redmine-API-Key`, only to `host`. It is not logged; the audit has
   each call's method, path (no query) and status.
 - What the agent reads from Redmine is untrusted text; its guide says so.
@@ -228,7 +253,7 @@ With `path` set (`path: /redmine`), every call below goes under it
 | `GET /users/current.json` | `sgw check` (401 without a valid key) |
 | `GET /projects/<id or identifier>.json` → `project.id`, `identifier`, `parent.id` | where a project is |
 | `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&tracker_id=&priority_id=&fixed_version_id=&category_id=&parent_id=&due_date=<=&created_on=>=&sort=&limit=&offset=` | `issue list` |
-| `GET /issue_statuses.json`, `/trackers.json`, `/enumerations/issue_priorities.json`, `/projects/<id>/versions.json`, `/projects/<id>/issue_categories.json` | a filter's name to its id |
+| `GET /issue_statuses.json`, `/trackers.json`, `/projects/<id>.json?include=trackers` → `project.trackers` (`meta`), `/enumerations/issue_priorities.json`, `/projects/<id>/versions.json` (with shared versions, each with its `project`), `/projects/<id>/issue_categories.json` | a filter's name to its id; `meta` |
 | the same with `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`, locate |
 | `GET /issues/<id>.json?include=allowed_statuses`, else `GET /issue_statuses.json` | `issue status` |
