@@ -184,10 +184,20 @@ component 30001 API
   `GET /secure/attachment/{id}/{name}` (under `path` when set).
 - **No redirect is followed.** Cloud is asked for the content itself (`redirect=false`, as
   remembered; to check on a real site). A redirect anyway is refused: to another host, said with
-  that host only; to a page of Jira's own (a sign-in page), said as the credential's.
+  that host only; to a page of Jira's own (a sign-in page, relative or on its own host), said as
+  the credential's.
+- A file name of dots only (`.`, `..`) cannot be put in Data Center's path (a URL reads it as a
+  step, escaped or not): such an attachment is refused, with nothing asked. Two attachments that
+  `--name` would both find (`Flow.drawio` twice for `--name Flow`) take `--id`.
+- To check on real instances: whether Data Center takes `%2F` in the name segment, and whether it
+  checks the name at all.
 - Size: `relay.sidecars.<name>.attachment_max` (20 MiB by default). One listed larger is refused
   before the download; one larger when read is refused while read.
-- What comes back is untrusted text, masked like the rest of a reply.
+- What comes back is untrusted. Masking (`redact:`) applies to text content: a file returned as
+  `text` (a text type, valid UTF-8). **A binary, and text that is not UTF-8, is written as it is,
+  unmasked**; its `content_base64` is never run through the masker, which would corrupt it. A
+  text file sent as base64 (where escaping it would be larger) is masked only once the gateway
+  decodes it (#729).
 
 ## Recent change and people
 

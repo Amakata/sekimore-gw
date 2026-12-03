@@ -91,6 +91,8 @@ struct Jira {
     files: HashMap<String, (Vec<u8>, String)>,
     /// #685: answer a download with a 302 to this `Location`
     download_redirect: Option<String>,
+    /// #685 review: issue keys Jira answers 403 for, as for an issue the account may not see
+    forbidden: Vec<String>,
 }
 
 /// #694 review: a quoted name in JQL as Jira takes it (as remembered): its untranslated name; any
@@ -439,6 +441,10 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             let key = format!("{}-100", body["fields"]["project"]["key"].as_str().unwrap());
             (201, json!({"id": "100", "key": key}))
         }
+        (_, ["issue", k, ..]) if j.forbidden.iter().any(|f| f == k) => (
+            403,
+            json!({"errorMessages": ["You do not have the permission to see the specified issue."]}),
+        ),
         (m, ["issue", k, more @ ..]) => {
             if m == "GET" && more.is_empty() {
                 let n = {
@@ -4287,10 +4293,13 @@ async fn the_related_issues_lookup_is_the_target_s_and_bounded() {
 /// #685: a target that reads and fetches attachments; it excludes Epic for writing only, which
 /// does not hold an attachment back
 const ATT_TARGETS: &str = "        ops-att: { project: OPS, read_exclude_labels: [secret], write_exclude_types: [Epic], allow: [read, attachment] }
+        ops-nobug: { project: OPS, read_exclude_types: [Bug], allow: [read, attachment] }
 ";
 
 const DRAWIO_PACKED: &str = include_str!("../src/forge/builtin/testdata/drawio-packed.txt");
 const DRAWIO_UNPACKED: &str = r#"<mxGraphModel><root><mxCell id="0"/><mxCell id="2" value="Start &amp; end" vertex="1"/></root></mxGraphModel>"#;
+/// #685 review: bytes that are not UTF-8, with a secret in them
+const CRED_BIN: &[u8] = b"\xff\xfedb password: Hunter22x\x00";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x01\x02";
 
 fn mxfile(inner: &str) -> String {
@@ -4304,8 +4313,18 @@ fn mxfile(inner: &str) -> String {
 /// OPS-1 has the files the tests fetch; OPS-3 (an Epic) has 25; OPS-5 none; OPS-2 (excluded by
 /// label) and OTHER-1 one each.
 async fn att_run(cloud: bool, under: Option<(&str, &str)>) -> Run {
-    let r = start_with(cloud, under, ATT_TARGETS).await;
+    att_run_with(cloud, under, "").await
+}
+
+/// [`att_run`], with more configuration (`redact:`). OPS-6 has names a path must not take as
+/// they are, two draw.io files of one name, and a text and a binary that hold a secret.
+async fn att_run_with(cloud: bool, under: Option<(&str, &str)>, extra: &str) -> Run {
+    let r = start_with(cloud, under, &format!("{ATT_TARGETS}{extra}")).await;
     let mut j = r.jira.lock().unwrap();
+    j.issues
+        .insert("OPS-5".into(), issue(7, "OPS-5", "Task", &[]));
+    j.issues
+        .insert("OPS-6".into(), issue(8, "OPS-6", "Task", &[]));
     let author = if cloud {
         json!({"accountId": "acc-ann", "displayName": "Ann"})
     } else {
@@ -4418,8 +4437,49 @@ async fn att_run(cloud: bool, under: Option<(&str, &str)>) -> Run {
         b"other".to_vec(),
         None,
     );
-    j.issues
-        .insert("OPS-5".into(), issue(7, "OPS-5", "Task", &[]));
+    for (id, name) in [
+        ("911", ".."),
+        ("912", "."),
+        ("913", "100%"),
+        ("914", "a/b"),
+        ("915", "図.png"),
+    ] {
+        add(
+            "OPS-6",
+            id,
+            name,
+            "text/plain",
+            format!("file {id}").into_bytes(),
+            None,
+        );
+    }
+    let packed = mxfile(DRAWIO_PACKED.trim());
+    for id in ["916", "917"] {
+        add(
+            "OPS-6",
+            id,
+            "Flow.drawio",
+            "application/vnd.jgraph.mxfile",
+            packed.clone().into_bytes(),
+            None,
+        );
+    }
+    add(
+        "OPS-6",
+        "918",
+        "cred.txt",
+        "text/plain",
+        b"db password: Hunter22x\n".to_vec(),
+        None,
+    );
+    add(
+        "OPS-6",
+        "919",
+        "cred.bin",
+        "application/octet-stream",
+        CRED_BIN.to_vec(),
+        None,
+    );
     drop(j);
     r
 }
@@ -4934,5 +4994,242 @@ async fn show_lists_the_attachments() {
         );
         assert_eq!(a["shown"][1]["referenced"], true);
         assert!(downloads(&r).is_empty());
+    }
+}
+
+/// #685 review: a name a URL would read as a step (`..`, `.`) is not put in Data Center's path
+/// (escaped, a URL still reads `%2E%2E` as one): refused, nothing asked. Others go as one
+/// segment, as the mock receives it. Cloud fetches each by id. `--name Flow` with two
+/// `Flow.drawio` is refused as `find` would pick one: give `--id`.
+#[tokio::test]
+async fn names_stay_one_segment_and_a_drawio_name_twice_takes_an_id() {
+    for cloud in [true, false] {
+        let r = att_run(cloud, None).await;
+        let cli = agent_cli(&r.f).await;
+        let get = |pick: &'static str, v: &'static str| {
+            vec![
+                "jira",
+                "attachment",
+                "get",
+                "--target",
+                "ops-att",
+                "--key",
+                "OPS-6",
+                pick,
+                v,
+            ]
+        };
+        for (name, id, dc) in [
+            ("100%", "913", "/secure/attachment/913/100%25"),
+            ("a/b", "914", "/secure/attachment/914/a%2Fb"),
+            ("図.png", "915", "/secure/attachment/915/%E5%9B%B3.png"),
+        ] {
+            let (code, out, err) = sgw_agent(&cli, &get("--name", name)).await;
+            assert_eq!(code, 0, "{name}: {err}");
+            assert!(out.contains(&format!("file {id}")), "{name}: {out}");
+            let want = if cloud {
+                format!("/rest/api/3/attachment/content/{id}?redirect=false")
+            } else {
+                dc.to_string()
+            };
+            assert_eq!(downloads(&r).last().unwrap().path, want, "{name}");
+        }
+        for (name, id) in [("..", "911"), (".", "912")] {
+            let before = downloads(&r).len();
+            let (code, out, err) = sgw_agent(&cli, &get("--id", id)).await;
+            if cloud {
+                assert_eq!(code, 0, "{name}: {err}");
+                assert!(out.contains(&format!("file {id}")), "{out}");
+            } else {
+                assert_ne!(code, 0, "{name}: {out}");
+                assert!(
+                    err.contains("cannot be put in Data Center's download path"),
+                    "{err}"
+                );
+                assert_eq!(downloads(&r).len(), before, "{name}");
+            }
+        }
+        let (code, _, err) = sgw_agent(&cli, &get("--name", "Flow")).await;
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("OPS-6 has 2 attachments named \"Flow\"; give --id"),
+            "{err}"
+        );
+        let (code, out, err) = sgw_agent(&cli, &get("--id", "917")).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("Start &amp; end"), "{out}");
+    }
+}
+
+/// #685 review: an issue the target leaves out by type, one Jira refuses the sidecar (403) and
+/// one in another project answer alike.
+#[tokio::test]
+async fn an_excluded_type_and_a_jira_403_answer_as_outside() {
+    for cloud in [true, false] {
+        let r = att_run(cloud, None).await;
+        r.jira.lock().unwrap().forbidden = vec!["OPS-5".into()];
+        let cli = agent_cli(&r.f).await;
+        let mut answers = Vec::new();
+        for key in ["OTHER-1", "OPS-2", "OPS-5"] {
+            for args in [
+                vec![
+                    "jira",
+                    "issue",
+                    "attachments",
+                    "--target",
+                    "ops-nobug",
+                    "--key",
+                    key,
+                ],
+                vec![
+                    "jira",
+                    "attachment",
+                    "get",
+                    "--target",
+                    "ops-nobug",
+                    "--key",
+                    key,
+                    "--id",
+                    "950",
+                ],
+            ] {
+                let (code, out, err) = sgw_agent(&cli, &args).await;
+                let err = err
+                    .replace("issue attachments", "C")
+                    .replace("attachment get", "C");
+                answers.push((code, out, err));
+            }
+        }
+        assert_ne!(answers[0].0, 0);
+        assert!(
+            answers[0].2.contains("not in the target ops-nobug"),
+            "{answers:?}"
+        );
+        assert!(
+            answers.iter().all(|a| *a == answers[0]),
+            "cloud {cloud}: {answers:#?}"
+        );
+        assert!(downloads(&r).is_empty());
+    }
+}
+
+/// #685 review: `--next` at or past the end: no lines, and the count said.
+#[tokio::test]
+async fn a_next_past_the_end_says_the_count() {
+    let r = att_run(false, None).await;
+    let cli = agent_cli(&r.f).await;
+    for n in ["25", "30"] {
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira",
+                "issue",
+                "attachments",
+                "--target",
+                "ops-att",
+                "--key",
+                "OPS-3",
+                "--next",
+                n,
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(!out.contains(" | "), "{out}");
+        assert!(
+            out.contains(&format!(
+                "OPS-3 has 25 attachments; --next {n} is past the last"
+            )),
+            "{out}"
+        );
+    }
+}
+
+/// #685 review: a redirect to the Jira host itself, written as a whole URL, is a page of its own.
+#[tokio::test]
+async fn a_redirect_to_the_jira_host_is_a_sign_in_page() {
+    for cloud in [true, false] {
+        let r = att_run(cloud, None).await;
+        r.jira.lock().unwrap().download_redirect =
+            Some(format!("https://{}/login.jsp?x=1", HOST.to_uppercase()));
+        let cli = agent_cli(&r.f).await;
+        let (code, _, err) = sgw_agent(
+            &cli,
+            &[
+                "jira",
+                "attachment",
+                "get",
+                "--target",
+                "ops-att",
+                "--key",
+                "OPS-1",
+                "--name",
+                "notes.md",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("a sign-in page") && err.contains("sgw check"),
+            "{err}"
+        );
+    }
+}
+
+/// #685 review: with masking on, a text attachment is masked; a binary (not UTF-8) is written
+/// byte for byte, unmasked; the cap's message on a file larger than listed gives no size.
+#[tokio::test]
+async fn text_is_masked_and_a_binary_is_written_as_it_is() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    for cloud in [true, false] {
+        let r = att_run_with(cloud, None, "  redact: secrets\n").await;
+        let cli = agent_cli(&r.f).await;
+        let dir = tempfile::tempdir().unwrap();
+        let get = |v: &'static str| {
+            vec![
+                "jira",
+                "attachment",
+                "get",
+                "--target",
+                "ops-att",
+                "--key",
+                "OPS-6",
+                "--name",
+                v,
+            ]
+        };
+        let (code, out, err) = sgw_agent_files(&cli, dir.path(), &get("cred.txt")).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            !out.contains("Hunter22x") && out.contains(PLACEHOLDER),
+            "{out}"
+        );
+        let (code, _, err) = sgw_agent_files(&cli, dir.path(), &get("cred.bin")).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            std::fs::read(dir.path().join("cred.bin")).unwrap(),
+            CRED_BIN
+        );
+        let (code, _, err) = sgw_agent_files(
+            &cli,
+            dir.path(),
+            &[
+                "jira",
+                "attachment",
+                "get",
+                "--target",
+                "ops-att",
+                "--key",
+                "OPS-1",
+                "--name",
+                "lied.txt",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0);
+        assert!(
+            err.contains(&format!("\"lied.txt\" is larger than the {ATT_MAX} bytes")),
+            "{err}"
+        );
     }
 }

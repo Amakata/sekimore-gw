@@ -849,6 +849,11 @@ impl Redactor {
                 let cf = m.get("property").and_then(Value::as_str) == Some("cf")
                     && m.get("name").is_some_and(|n| ids.contains(&scalar_text(n)));
                 for (k, x) in m.iter_mut() {
+                    // #685: a fetched file's bytes, as base64: text matched in it is no text, and
+                    // a change would corrupt the file
+                    if k == "content_base64" {
+                        continue;
+                    }
                     let by_pair = match k.as_str() {
                         "value" => named,
                         "old_value" | "new_value" if cf => Some(Strength::Strong),
@@ -1947,5 +1952,27 @@ allow: ["dummy-.*"]
         assert_eq!(c.summary(), "aws-access-key 1, key-value 1");
         assert!(!c.summary().contains("hunter22"));
         assert!(notice(2).starts_with("2 value(s)") && notice(2).contains(PLACEHOLDER));
+    }
+
+    /// #685: a fetched file's text is masked; its bytes as base64 are left as they are, even
+    /// where they would read as a secret (corrupting the file otherwise).
+    #[test]
+    fn a_file_s_base64_is_not_masked() {
+        let b64 = "password: Hunter22xAbc";
+        let mut v = serde_json::json!({"items": [
+            {"name": "a.txt", "text": "password: Hunter22x"},
+            {"name": "a.bin", "content_base64": b64},
+        ]});
+        let mut c = Counts::default();
+        on().mask_json(&mut v, &mut c);
+        assert_eq!(v["items"][1]["content_base64"], b64);
+        assert!(
+            !v["items"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Hunter22x"),
+            "{v}"
+        );
+        assert_eq!(c.total(), 1);
     }
 }

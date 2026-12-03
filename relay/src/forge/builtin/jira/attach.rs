@@ -99,11 +99,12 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// A file name as one path segment: every byte but letters, digits and `-._~` escaped, and a
-/// name of dots only escaped whole, so that it cannot leave the attachment's own path.
-pub fn segment(name: &str) -> String {
+/// A file name as one path segment: every byte but letters, digits and `-._~` escaped. `None`
+/// for a name of dots only (or none): a URL reads `.` and `..` as a step, escaped or not
+/// (`%2E%2E`), and would leave the attachment's own path.
+pub fn segment(name: &str) -> Option<String> {
     if name.chars().all(|c| c == '.') {
-        return name.replace('.', "%2E");
+        return None;
     }
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {
@@ -113,7 +114,21 @@ pub fn segment(name: &str) -> String {
             out.push_str(&format!("%{b:02X}"));
         }
     }
-    out
+    Some(out)
+}
+
+/// Data Center's download path of attachment `id` named `name`; `None` where the name would not
+/// stay one segment under `/secure/attachment/<id>/` as a URL reads it.
+pub fn dc_path(id: &str, name: &str) -> Option<String> {
+    let path = format!("/secure/attachment/{id}/{}", segment(name)?);
+    let parsed = url::Url::parse(&format!("http://host{path}")).ok()?;
+    let prefix = format!("/secure/attachment/{id}/");
+    let rest = parsed.path().strip_prefix(&prefix)?;
+    (!rest.is_empty()
+        && !rest.contains('/')
+        && parsed.query().is_none()
+        && parsed.fragment().is_none())
+    .then_some(path)
 }
 
 /// #685 / #697: an issue or an attachment outside the target, or not there: one answer, the
@@ -211,9 +226,16 @@ impl Jira {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
         let (key, scope, list) = Self::with_attachments(call, &api, &t).await?;
-        // Jira lets an issue have two attachments of one name: the agent picks by id then
+        // Jira lets an issue have two attachments of one name: the agent picks by id then. As
+        // `find` matches: the exact name, else the name with `.drawio` after it
         if let Pick::Name(n) = &pick {
-            let same = list.iter().filter(|a| a.name == *n).count();
+            let exact = list.iter().filter(|a| a.name == *n).count();
+            let same = if exact > 0 {
+                exact
+            } else {
+                let drawio = format!("{n}.drawio");
+                list.iter().filter(|a| a.name == drawio).count()
+            };
             if same > 1 {
                 return Err(err(
                     StatusCode::BAD_REQUEST,
@@ -229,22 +251,38 @@ impl Jira {
         let path = if api.cloud {
             format!("/rest/api/3/attachment/content/{}?redirect=false", a.id)
         } else {
-            format!("/secure/attachment/{}/{}", a.id, segment(&a.name))
+            dc_path(&a.id, &a.name).ok_or_else(|| {
+                err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("attachment {} is named {:?}, which cannot be put in Data Center's download path; ask a human to rename it in Jira", a.id, a.name),
+                )
+            })?
         };
         let d = call
             .upstream
             .get_bytes(&path, &[("Authorization", api.auth.as_str())], max)
             .await
             .map_err(|e| {
+                // larger than it was listed: its listed size is not what it is
                 if e.status == StatusCode::PAYLOAD_TOO_LARGE.as_u16() {
-                    att::too_large(&a.name, a.size, max)
+                    att::too_large(&a.name, None, max)
                 } else {
                     e
                 }
             })?;
+        // a redirect to the Jira host itself, written whole, is one to a page of its own too
+        let own_host = call.service.host.as_deref().map(|h| {
+            h.rsplit_once(':')
+                .map_or(h, |(n, _)| n)
+                .to_ascii_lowercase()
+        });
+        let to_itself = d.relative
+            || d.location
+                .as_deref()
+                .is_some_and(|l| own_host.as_deref() == Some(l.to_ascii_lowercase().as_str()));
         match d.status {
             200..=299 => {}
-            300..=399 if d.relative => {
+            300..=399 if to_itself => {
                 return Err(err(
                     StatusCode::BAD_GATEWAY,
                     format!("Jira redirected the download of {:?} to a page of its own (a sign-in page, as a rule), which the sidecar does not follow: ask a human to check the credential with sgw check", a.name),
@@ -293,12 +331,20 @@ mod tests {
 
     #[test]
     fn a_name_is_one_segment() {
-        assert_eq!(segment("shot 1.png"), "shot%201.png");
-        assert_eq!(segment("../x"), "..%2Fx");
-        assert_eq!(segment("a/b"), "a%2Fb");
-        assert_eq!(segment("x?y#z"), "x%3Fy%23z");
-        assert_eq!(segment(".."), "%2E%2E");
-        assert_eq!(segment("図.png"), "%E5%9B%B3.png");
+        let p = |n: &str| dc_path("9", n);
+        assert_eq!(
+            p("shot 1.png").unwrap(),
+            "/secure/attachment/9/shot%201.png"
+        );
+        assert_eq!(p("../x").unwrap(), "/secure/attachment/9/..%2Fx");
+        assert_eq!(p("a/b").unwrap(), "/secure/attachment/9/a%2Fb");
+        assert_eq!(p("x?y#z").unwrap(), "/secure/attachment/9/x%3Fy%23z");
+        assert_eq!(p("100%").unwrap(), "/secure/attachment/9/100%25");
+        assert_eq!(p("図.png").unwrap(), "/secure/attachment/9/%E5%9B%B3.png");
+        // a URL reads these as steps, escaped or not
+        for n in ["..", ".", "...", ""] {
+            assert_eq!(p(n), None, "{n:?}");
+        }
     }
 
     #[test]

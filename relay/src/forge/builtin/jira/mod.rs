@@ -2666,7 +2666,7 @@ impl Builtin for Jira {
                 file: true,
                 ..command(
                     "attachment get",
-                    "Get an issue's attachment: its text, or the file with --out",
+                    "Get an issue's attachment: text is printed; any other file is written under ~/sekimore-files, --out or not",
                     ATTACHMENT,
                     true,
                     [vec![key()], att::get_args()].concat(),
