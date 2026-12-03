@@ -2066,6 +2066,73 @@ mod tests {
         );
     }
 
+    /// A JSON document named a secret by what is before it (a table cell under `Password`, a
+    /// line `password:`), ADF values in text nodes of their own, fields described by a name,
+    /// a name-value pair as an array, a number in any notation under a sure name.
+    #[test]
+    fn json_named_from_outside_split_across_nodes_or_described_by_a_name() {
+        let t = |s: &str| serde_json::json!({"type": "text", "text": s});
+        let para = |c: serde_json::Value| {
+            serde_json::to_string_pretty(&serde_json::json!({"type": "doc", "version": 1,
+                "content": [{"type": "paragraph", "content": c}]}))
+            .unwrap()
+        };
+        let cases: Vec<(String, &str)> = vec![
+            ("|\nPassword\n|\n[\"Hunter22x\"]".into(), "Hunter22x"),
+            ("|\nPassword\n|\n[83749261]".into(), "83749261"),
+            (
+                "<table><tr><th>Password</th><td>\n[\"Hunter22x\"]\n</td></tr></table>".into(),
+                "Hunter22x",
+            ),
+            (
+                para(
+                    serde_json::json!([t("password: "), {"type": "text", "text": "Hunter22x", "marks": [{"type": "code"}]}]),
+                ),
+                "Hunter22x",
+            ),
+            (
+                para(serde_json::json!([t("password:"), {"type": "hardBreak"}, t("Hunter22x")])),
+                "Hunter22x",
+            ),
+            (
+                para(
+                    serde_json::json!([t("DB password: "), {"type": "text", "text": "Hunter22x", "marks": [{"type": "strong"}]}]),
+                ),
+                "Hunter22x",
+            ),
+            (
+                r#"{"key": "DB_PASSWORD", "value": "Hunter22x"}"#.into(),
+                "Hunter22x",
+            ),
+            (
+                r#"{"label": "Password", "text": "Hunter22x"}"#.into(),
+                "Hunter22x",
+            ),
+            (r#"["password", "Hunter22x"]"#.into(), "Hunter22x"),
+            (r#"{"password": 1e5}"#.into(), "1e5"),
+        ];
+        for (text, secret) in cases {
+            let (out, _) = masked(&text);
+            assert!(!out.contains(secret), "{text} → {out}");
+            if let Some(i) = out
+                .find(['{', '['])
+                .filter(|_| text.starts_with(['{', '[']))
+            {
+                serde_json::from_str::<serde_json::Value>(&out[i..])
+                    .unwrap_or_else(|e| panic!("{text} → {out}: {e}"));
+            }
+        }
+        // the text around a split value stays: only the value's node is masked
+        let (out, _) = masked(&para(serde_json::json!([t("password: "), t("Hunter22x")])));
+        assert!(
+            out.contains("\"password: \"") && out.contains(PLACEHOLDER),
+            "{out}"
+        );
+        // a pair whose first is not a secret's name, a short number under a weak name: as is
+        keeps(r#"["user", "svc"]"#);
+        keeps(r#"{"max_tokens": 4096}"#);
+    }
+
     /// Lines that start like JSON and are not (Markdown links, notes, a cut-off document) cost
     /// what they are long: a long text of them is masked, not shown as nothing.
     #[test]
@@ -2082,6 +2149,12 @@ mod tests {
         assert!(started.elapsed() < time_bound());
         assert!(!c.0.contains_key("unchecked"), "{c:?}");
         assert!(!out.contains("Hunter22x") && out.contains("[see the page](page: 19999)"));
+        // a document of many short strings is read as one text, not string by string
+        let many = format!("[{}]", vec!["\"a\""; 1_000_000].join(","));
+        let started = std::time::Instant::now();
+        let (out, c) = masked(&many);
+        assert!(started.elapsed() < time_bound());
+        assert_eq!((out.len(), c.total()), (many.len(), 0));
     }
 
     #[test]

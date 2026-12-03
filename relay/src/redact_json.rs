@@ -321,8 +321,9 @@ pub(super) fn spans(r: &Redactor, text: &str, budget: &mut usize) -> Result<Vec<
         let k = docs.partition_point(|d| d.end <= sp.start);
         match docs.get(k).filter(|d| d.start < sp.end) {
             None => out.push(sp),
-            // `password:` and the document below it: a value named a secret
-            Some(d) if sp.rule == "key-value" && sp.start <= d.start => named[k] = true,
+            // a name before the document — `password:` above it, a table cell under `Password`
+            // or a macro parameter that holds it — names its values a secret
+            Some(d) if sp.start <= d.start => named[k] = true,
             // inside a document: its own rules decide there
             Some(_) => {}
         }
@@ -338,7 +339,11 @@ pub(super) fn spans(r: &Redactor, text: &str, budget: &mut usize) -> Result<Vec<
 }
 
 impl Redactor {
-    /// The text rules on each string of a document, decoded, and the pattern rules on its keys.
+    /// The text rules on a document's strings, decoded and read as one text: the strings of an
+    /// inline run (ADF's text nodes of one paragraph: `password: ` then a `code`-marked value)
+    /// joined as they read, every other string on a line of its own; and the pattern rules on its
+    /// keys, joined the same way. Each span is mapped back to the strings it covers, over whole
+    /// escapes. One pass over each joined text, whatever the number of strings.
     fn doc_spans(
         &self,
         text: &str,
@@ -346,36 +351,15 @@ impl Redactor {
         out: &mut Vec<Span>,
         budget: &mut usize,
     ) -> Result<(), ()> {
-        fn strings(node: &Node, out: &mut Vec<(Str, bool)>) {
-            match node {
-                Node::Obj(m) => {
-                    for (k, v) in m {
-                        out.push((*k, true));
-                        strings(v, out);
-                    }
-                }
-                Node::Arr(xs) => xs.iter().for_each(|x| strings(x, out)),
-                Node::Str(s) => out.push((*s, false)),
-                Node::Other(..) => {}
-            }
-        }
-        let mut all = Vec::new();
-        strings(node, &mut all);
-        for (s, key) in all {
-            let (d, map) = decode(text, s);
-            let mut found = Vec::new();
-            if key {
-                self.pattern_spans(&d, &mut found);
-            } else {
-                self.text_spans(&d, 0, d.len(), &mut found, budget)?;
-            }
-            out.extend(found.into_iter().map(|sp| Span {
-                start: map[sp.start],
-                end: map[sp.end],
-                rule: sp.rule,
-                quote: false,
-            }));
-        }
+        let mut values = Joined::default();
+        let mut keys = Joined::default();
+        collect(text, node, &mut values, &mut keys);
+        let mut found = Vec::new();
+        self.text_spans(&values.text, 0, values.text.len(), &mut found, budget)?;
+        values.map_back(text, found, out);
+        let mut found = Vec::new();
+        self.pattern_spans(&keys.text, &mut found);
+        keys.map_back(text, found, out);
         Ok(())
     }
 
@@ -384,12 +368,20 @@ impl Redactor {
     pub(super) fn json_spans(&self, text: &str, node: &Node, out: &mut Vec<Span>) {
         match node {
             Node::Obj(m) => {
-                if let (Some(n), Some(v)) = (
-                    string_of(text, member(text, m, "name")),
-                    member(text, m, "value"),
-                ) {
-                    if let Some(st) = self.secret_name(&n) {
-                        mask_all(text, v, st, out);
+                // `{name, value}`, `{key, value}`, `{label, text}`: a field described by its name
+                for (n, v) in [
+                    ("name", "value"),
+                    ("key", "value"),
+                    ("label", "value"),
+                    ("label", "text"),
+                    ("key", "text"),
+                ] {
+                    if let (Some(n), Some(v)) =
+                        (string_of(text, member(text, m, n)), member(text, m, v))
+                    {
+                        if let Some(st) = self.secret_name(&n) {
+                            mask_all(text, v, st, out);
+                        }
                     }
                 }
                 if string_of(text, member(text, m, "type")).as_deref() == Some("table") {
@@ -402,7 +394,15 @@ impl Redactor {
                     }
                 }
             }
-            Node::Arr(xs) => xs.iter().for_each(|x| self.json_spans(text, x, out)),
+            Node::Arr(xs) => {
+                // `["password", "Hunter22x"]`: a pair, its name first
+                if let [Node::Str(n), v] = xs.as_slice() {
+                    if let Some(st) = self.secret_name(&decoded(text, *n)) {
+                        mask_all(text, v, st, out);
+                    }
+                }
+                xs.iter().for_each(|x| self.json_spans(text, x, out))
+            }
             _ => {}
         }
     }
@@ -530,8 +530,10 @@ fn mask_all(text: &str, node: &Node, st: Strength, out: &mut Vec<Span>) {
         }
         Node::Other(a, b) => {
             let lit = &text[*a..*b];
-            if lit.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && super::value_ok(lit, st)
-            {
+            // a number under a sure name is masked whatever its length (`1e5`); under a weak
+            // one (`max tokens`) only as a value is
+            let number = lit.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+            if number && (st == Strength::Strong || super::value_ok(lit, st)) {
                 out.push(Span {
                     start: *a,
                     end: *b,
@@ -542,5 +544,125 @@ fn mask_all(text: &str, node: &Node, st: Strength, out: &mut Vec<Span>) {
         }
         Node::Arr(xs) => xs.iter().for_each(|x| mask_all(text, x, st, out)),
         Node::Obj(m) => m.iter().for_each(|(_, v)| mask_all(text, v, st, out)),
+    }
+}
+
+/// Strings of a document read as one text: each string's place in it.
+#[derive(Default)]
+struct Joined {
+    text: String,
+    /// (the string, where its decoded text starts in `text`, where it ends)
+    parts: Vec<(Str, usize, usize)>,
+}
+
+impl Joined {
+    fn push(&mut self, src: &str, s: Str, glued: bool) {
+        if !glued && !self.text.is_empty() {
+            self.text.push('\n');
+        }
+        let d = decoded(src, s);
+        let at = self.text.len();
+        self.text.push_str(&d);
+        self.parts.push((s, at, self.text.len()));
+    }
+
+    fn line_break(&mut self) {
+        self.text.push('\n');
+    }
+
+    /// Spans of the joined text as spans of the source: a piece in each string they cover.
+    fn map_back(&self, src: &str, found: Vec<Span>, out: &mut Vec<Span>) {
+        for sp in found {
+            let first = self.parts.partition_point(|p| p.2 <= sp.start);
+            for &(s, a, b) in self.parts[first..].iter().take_while(|p| p.1 < sp.end) {
+                let (from, to) = (sp.start.max(a) - a, sp.end.min(b) - a);
+                if from >= to {
+                    continue;
+                }
+                let (_, map) = decode(src, s);
+                out.push(Span {
+                    start: map[from],
+                    end: map[to],
+                    rule: sp.rule.clone(),
+                    quote: false,
+                });
+            }
+        }
+    }
+}
+
+/// ADF's inline nodes: what a paragraph's content holds.
+const INLINE: &[&str] = &[
+    "text",
+    "hardBreak",
+    "mention",
+    "emoji",
+    "inlineCard",
+    "date",
+    "status",
+];
+
+/// A document's value strings and keys, in order, into `values` and `keys`.
+fn collect(src: &str, node: &Node, values: &mut Joined, keys: &mut Joined) {
+    match node {
+        Node::Obj(m) => {
+            for (k, v) in m {
+                keys.push(src, *k, false);
+                collect(src, v, values, keys);
+            }
+        }
+        Node::Arr(xs) => {
+            let inline = !xs.is_empty()
+                && xs.iter().all(|x| match x {
+                    Node::Obj(m) => string_of(src, member(src, m, "type"))
+                        .is_some_and(|t| INLINE.contains(&t.as_str())),
+                    _ => false,
+                });
+            if !inline {
+                xs.iter().for_each(|x| collect(src, x, values, keys));
+                return;
+            }
+            // one run of inline content: its words joined as they read
+            let mut main = Vec::new();
+            let mut glued = false;
+            for x in xs {
+                let Node::Obj(m) = x else { continue };
+                if string_of(src, member(src, m, "type")).as_deref() == Some("hardBreak") {
+                    values.line_break();
+                    glued = true;
+                    continue;
+                }
+                let mut shown = Vec::new();
+                inline_strings(src, x, &mut shown);
+                for s in shown {
+                    values.push(src, s, glued);
+                    glued = true;
+                    main.push(s.start);
+                }
+            }
+            // what else they hold (a link's href, attributes), each on a line of its own
+            for x in xs {
+                collect_except(src, x, &main, values, keys);
+            }
+        }
+        Node::Str(s) => values.push(src, *s, false),
+        Node::Other(..) => {}
+    }
+}
+
+/// [`collect`], leaving out the strings starting at `skip` (already read).
+fn collect_except(src: &str, node: &Node, skip: &[usize], values: &mut Joined, keys: &mut Joined) {
+    match node {
+        Node::Obj(m) => {
+            for (k, v) in m {
+                keys.push(src, *k, false);
+                collect_except(src, v, skip, values, keys);
+            }
+        }
+        Node::Arr(xs) => xs
+            .iter()
+            .for_each(|x| collect_except(src, x, skip, values, keys)),
+        Node::Str(s) if !skip.contains(&s.start) => values.push(src, *s, false),
+        _ => {}
     }
 }
