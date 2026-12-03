@@ -605,7 +605,8 @@ impl<'a> Api<'a> {
         flag: &str,
         name: &str,
     ) -> Result<Named, WireError> {
-        let list = self.values(t, types, flag).await?;
+        // #710: with the project's issue types the target does not read
+        let (list, hidden) = self.values_and_hidden(t, types, flag).await?;
         let ids = ids_named(&list, name);
         if !ids.is_empty() {
             return Ok(Named::Ids(ids));
@@ -615,6 +616,11 @@ impl<'a> Api<'a> {
             name.trim(),
             names_of(&list)
         );
+        // #710: a type the target does not read is refused as one Jira does not have, not sent
+        // quoted (an empty list would tell it apart from a missing one)
+        if !ids_named(&hidden, name).is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, refusal));
+        }
         // #710: Data Center gives Jira Software's issue types (Story, Epic) no untranslated
         // name beside the others: refused here only where every entry has one
         let digits = name.trim().bytes().all(|b| b.is_ascii_digit());
@@ -636,6 +642,16 @@ impl<'a> Api<'a> {
         types: Option<&Types>,
         kind: &str,
     ) -> Result<Vec<Value>, WireError> {
+        Ok(self.values_and_hidden(t, types, kind).await?.0)
+    }
+
+    /// [`Api::values`], and for `type` the project's issue types the target does not read.
+    async fn values_and_hidden(
+        &self,
+        t: &Target,
+        types: Option<&Types>,
+        kind: &str,
+    ) -> Result<(Vec<Value>, Vec<Value>), WireError> {
         // an issue type the target reads, by its id
         let only = types.map(|ty| ty.ids(&t.read.types)).unwrap_or_default();
         let excluded = types
@@ -650,14 +666,15 @@ impl<'a> Api<'a> {
             let desc = format!("the project's {desc}");
             async move { self.ok(Method::GET, &path, None, &desc).await }
         };
-        Ok(match kind {
-            "type" => project("", "issue types").await?["issueTypes"]
+        if kind == "type" {
+            return Ok(project("", "issue types").await?["issueTypes"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|x| readable(s(x, &["id"])))
                 .cloned()
-                .collect(),
+                .partition(|x| readable(s(x, &["id"]))));
+        }
+        let list = match kind {
             // per issue type, each with its statuses
             "status" => project("/statuses", "statuses")
                 .await?
@@ -678,7 +695,8 @@ impl<'a> Api<'a> {
                 .cloned()
                 .unwrap_or_default(),
             _ => self.priorities().await?,
-        })
+        };
+        Ok((list, Vec::new()))
     }
 
     /// #716: `create`'s `--type` as the target's `create_types` writes it: as given when it is
@@ -1398,8 +1416,15 @@ impl Jira {
             let said = jira_messages(&v);
             call.upstream.note(said.strip_prefix(": ").unwrap_or(&said));
             // a name sent quoted, not found where Jira gives some entries no untranslated name
-            // (#694, #710): the names there are, as when it is found missing before the query
-            if !refusals.is_empty() {
+            // (#694, #710): the names there are, as when it is found missing before the query —
+            // alone only when nothing else free-form is in the query that Jira could refuse
+            let id_given = |w: &Option<Who>| matches!(w, Some(Who::Id(_)));
+            let free = !agent_jql.trim().is_empty()
+                || call.arg_str("label").is_some()
+                || people.updated_by.is_some()
+                || id_given(&people.assignee)
+                || id_given(&people.author);
+            if !refusals.is_empty() && !free {
                 return Err(err(StatusCode::BAD_REQUEST, refusals.join("; or ")));
             }
             let mut hint = String::new();
@@ -1416,6 +1441,9 @@ impl Jira {
                     " {} must be a value Jira takes.",
                     named.join(", ")
                 ));
+            }
+            if !refusals.is_empty() {
+                hint.push_str(&format!(" Or {}.", refusals.join("; or ")));
             }
             return Err(err(
                 StatusCode::BAD_REQUEST,
@@ -1968,9 +1996,8 @@ impl Jira {
         // the gateway holds every item to the target's rule for issues: a value is no issue, so
         // it is placed where such an issue would be admitted — an issue type at its own kind,
         // which the gateway checks again; any other at a kind and a label the target reads
-        let first = |only: &[String], out: &[String]| {
-            only.iter().find(|x| !out.contains(x)).cloned()
-        };
+        let first =
+            |only: &[String], out: &[String]| only.iter().find(|x| !out.contains(x)).cloned();
         let admitted_label = first(&rule.labels_only, &rule.labels_exclude);
         let admitted_kind = first(&rule.kinds_only, &rule.kinds_exclude).unwrap_or_default();
         let mut items: Vec<ScopedItem> = Vec::new();

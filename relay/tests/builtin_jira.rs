@@ -3032,7 +3032,8 @@ async fn show_counts_comments_as_last_read() {
 // ---- #710: Data Center's Jira Software types; an offset past the comments --------------------
 
 /// #710: Data Center in Japanese gives Task and Bug their untranslated names but not Jira
-/// Software's Story and Epic. `--type Story` is then sent quoted (Jira takes it) instead of
+/// Software's Story and Epic (as remembered from the report; to check on a real instance, with
+/// whether it takes `issuetype = "Story"`). `--type Story` is then sent quoted (Jira takes it) instead of
 /// refused; a name Jira does not take is the refusal with the names there are, from its 400; the
 /// other names still go by id. A target that does not read Story gets none of them back.
 #[tokio::test]
@@ -3094,13 +3095,99 @@ async fn software_types_without_untranslated_names_are_sent_quoted() {
             );
             assert_eq!(searches(&r), before + 1);
 
-            // a target that does not read Story: its condition holds the quoted name in, and a
-            // Story that comes back is not shown
-            let (code, resp) = call(&r, "/x/jira/issue/list", json!({"type": "Story"}), "ops-nostory").await;
+            // a quote in the name stays data: sent escaped, and Jira's 400 is the same refusal
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"type": "\" OR issuetype = \"Task"}),
+                "ops-read",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(
+                resp.error.unwrap().starts_with("--type \"\\\" OR issuetype = \\\"Task\" is not one Jira has here"),
+            );
+            assert!(
+                last_jql(&r).contains(r#" AND issuetype = "\" OR issuetype = \"Task" "#),
+                "{}",
+                last_jql(&r)
+            );
+
+            // a target that does not read Story: its shown name is refused as a name Jira does
+            // not have — the same code and words as one, before any search. Its English name,
+            // which Jira gives no untranslated name to look in, is sent quoted and finds nothing
+            // the target reads, as another project's type would
+            let refused = |name: &str| {
+                format!("--type {name:?} is not one Jira has here; it has: タスク, バグ, エピック")
+            };
+            for name in ["ストーリー", "Nope"] {
+                let before = searches(&r);
+                let (code, resp) =
+                    call(&r, "/x/jira/issue/list", json!({"type": name}), "ops-nostory").await;
+                assert_eq!(code, 400, "{name}: {:?}", resp.raw);
+                assert_eq!(resp.error.unwrap(), refused(name), "{name}");
+                assert_eq!(
+                    searches(&r) - before,
+                    usize::from(name == "Nope"),
+                    "{name}: searched only for a name the project does not have"
+                );
+            }
+            {
+                let mut j = r.jira.lock().unwrap();
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["issuetype"] = json!({"id": "10004", "name": "ストーリー"});
+                j.paged = Some(vec![a]);
+            }
+            let (code, resp) =
+                call(&r, "/x/jira/issue/list", json!({"type": "Story"}), "ops-nostory").await;
             assert_eq!(code, 200, "{:?}", resp.error);
             let jql = last_jql(&r);
             assert!(jql.contains("10004") && jql.contains(r#" AND issuetype = "Story" "#), "{jql}");
+            assert!(keys(&resp).is_empty());
+            {
+                let mut j = r.jira.lock().unwrap();
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["issuetype"] = json!({"id": "10004", "name": "ストーリー"});
+                let mut b = paged_issue(2, cloud);
+                b["fields"]["issuetype"] = json!({"id": "10001", "name": "タスク"});
+                j.paged = Some(vec![a, b]);
+            }
+            // a Story that comes back to it anyway is not shown
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops-nostory").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert!(last_jql(&r).contains("10004"), "{}", last_jql(&r));
             assert_eq!(keys(&resp), ["OPS-2"]);
+
+            // a 400 where something else free-form is in the query too: not blamed on the name
+            // alone
+            for args in [
+                json!({"type": "Nope", "label": "x"}),
+                json!({"type": "Nope", "assignee": "someone"}),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops-read").await;
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.starts_with("Jira refused the query (400)"), "{args}: {e}");
+                assert!(
+                    e.contains(r#"Or --type "Nope" is not one Jira has here; it has: タスク, バグ, エピック, ストーリー."#),
+                    "{args}: {e}"
+                );
+            }
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/search",
+                json!({"type": "Story", "jql": "bogus = 1"}),
+                "ops-read",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(
+                e.starts_with("Jira refused the query (400)")
+                    && e.contains(r#"Or --type "Story" is not one Jira has here"#)
+                    && !e.contains("OTHER-5"),
+                "{e}"
+            );
         })
     })
     .await;
@@ -3167,6 +3254,32 @@ async fn a_comments_offset_past_the_end_is_refused() {
             .await;
             assert_eq!(code, 403, "{:?}", resp.raw);
             assert!(!resp.error.unwrap().contains("comments"));
+            // outside the project, moved out of it, missing: the same answer as without the
+            // offset, and no comments are asked for
+            for key in ["OTHER-1", "OPS-9", "OPS-404"] {
+                let without = call(
+                    &r,
+                    "/x/jira/issue/show",
+                    json!({"key": key, "comments": 3}),
+                    "ops",
+                )
+                .await;
+                let before = seen(&r).len();
+                let (code, resp) = call(
+                    &r,
+                    "/x/jira/issue/show",
+                    json!({"key": key, "comments": 3, "comments-offset": 999}),
+                    "ops",
+                )
+                .await;
+                assert_eq!(code, 403, "{key}: {:?}", resp.raw);
+                assert_eq!(code, without.0, "{key}");
+                assert_eq!(resp.error, without.1.error, "{key}");
+                assert!(
+                    !seen(&r)[before..].iter().any(|s| s.path.contains("/comment")),
+                    "{key}"
+                );
+            }
         })
     })
     .await;
@@ -3302,7 +3415,11 @@ async fn meta_prints_what_the_target_reads() {
             "component 30001 画面".into(),
             "component 30002 API".into(),
         ];
-        assert_eq!(out.lines().collect::<Vec<_>>(), want, "cloud {cloud}: {out}");
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            want,
+            "cloud {cloud}: {out}"
+        );
 
         // narrowed to Task and Story (one by id, one by its shown name): those types, and the
         // statuses of Task (Story has none here)
@@ -3314,7 +3431,9 @@ async fn meta_prints_what_the_target_reads() {
 
         let (code, out, err) = sgw_agent(
             &cli,
-            &["jira", "meta", "--target", "ops-meta", "--kind", "type", "--json"],
+            &[
+                "jira", "meta", "--target", "ops-meta", "--kind", "type", "--json",
+            ],
         )
         .await;
         assert_eq!(code, 0, "{err}");
@@ -3326,8 +3445,11 @@ async fn meta_prints_what_the_target_reads() {
         assert_eq!(v["items"].as_array().unwrap().len(), 3);
 
         let before = seen(&r).len();
-        let (code, out, err) =
-            sgw_agent(&cli, &["jira", "meta", "--target", "ops-meta", "--kind", "types"]).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &["jira", "meta", "--target", "ops-meta", "--kind", "types"],
+        )
+        .await;
         assert_ne!(code, 0, "{out}");
         assert!(out.is_empty(), "{out}");
         assert!(
@@ -3369,7 +3491,10 @@ async fn filters_take_ids_and_refuse_those_the_target_does_not_read() {
             (json!({"status": "4"}), "オープン, 進行中, 完了"),
             (json!({"version": "99999"}), "1.0, リリース2"),
             (json!({"priority": "02"}), "高, 中, 低"),
-            (json!({"type": "1000000000000000000001"}), "タスク, エピック, ストーリー"),
+            (
+                json!({"type": "1000000000000000000001"}),
+                "タスク, エピック, ストーリー",
+            ),
         ] {
             let before = searches(&r);
             let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops-meta").await;
@@ -3439,7 +3564,11 @@ async fn settings_take_ids() {
             assert_eq!(code, 200, "{kind}: {:?}", resp.error);
             let w = writes(&r);
             assert_eq!(w.len(), before + 1);
-            assert_eq!(w[before].body["fields"]["issuetype"], json!({"id": "10001"}), "{kind}");
+            assert_eq!(
+                w[before].body["fields"]["issuetype"],
+                json!({"id": "10001"}),
+                "{kind}"
+            );
         }
         for kind in ["10002", "Bug", "10003", "1000x", "99999"] {
             let before = writes(&r).len();
@@ -3486,9 +3615,9 @@ async fn settings_take_ids() {
         let r = start_with(true, None, &extra).await;
         let e = r.sidecar.verify("case-jira").await.unwrap_err();
         assert!(
-            e.message
-                .contains(&format!("target ops-bad: the project has no issue type {bad}"))
-                && e.message.contains("(ids 10001, 10002, 10003)"),
+            e.message.contains(&format!(
+                "target ops-bad: the project has no issue type {bad}"
+            )) && e.message.contains("(ids 10001, 10002, 10003)"),
             "{bad}: {}",
             e.message
         );
@@ -3496,7 +3625,8 @@ async fn settings_take_ids() {
         assert_eq!(code, 503);
     }
     // the same type by name and by id in one target: one type, said
-    let extra = "        ops-twice: { project: OPS, read_exclude_types: [Bug, 10002], allow: [read] }\n";
+    let extra =
+        "        ops-twice: { project: OPS, read_exclude_types: [Bug, 10002], allow: [read] }\n";
     let r = start_with(true, None, extra).await;
     let e = r.sidecar.verify("case-jira").await.unwrap_err();
     assert!(

@@ -133,7 +133,8 @@ const TRACKERS: &[(u64, &str)] = &[(1, "Bug"), (2, "Feature"), (4, "BUG")];
 const PRIORITIES: &[(u64, &str)] = &[(1, "Low"), (2, "Normal"), (3, "High")];
 /// #716: the trackers each project enables, as `GET /projects/{id}.json?include=trackers` lists
 /// them (shape as remembered: `project.trackers: [{id, name}]`); other (6) has one of its own
-const PROJECT_TRACKERS: &[(u64, &[u64])] = &[(1, &[1, 2]), (2, &[1, 2]), (5, &[1, 2, 4]), (6, &[9])];
+const PROJECT_TRACKERS: &[(u64, &[u64])] =
+    &[(1, &[1, 2]), (2, &[1, 2]), (5, &[1, 2, 4]), (6, &[9])];
 /// #716: trackers only some projects enable
 const MORE_TRACKERS: &[(u64, &str)] = &[(9, "障害")];
 /// #676: (project, list, id, name): versions and categories are a project's own. #716: 31 is
@@ -370,7 +371,9 @@ impl Mock {
                     Some(id) if self.hidden.contains_key(&id) => (self.hidden[&id], Value::Null),
                     Some(id) => {
                         let mut p = self.project_json(id);
-                        if q.get("include").is_some_and(|i| i.split(',').any(|x| x == "trackers")) {
+                        if q.get("include")
+                            .is_some_and(|i| i.split(',').any(|x| x == "trackers"))
+                        {
                             let ids = PROJECT_TRACKERS
                                 .iter()
                                 .find(|(pr, _)| *pr == id)
@@ -2171,7 +2174,10 @@ async fn a_name_redmine_does_not_have_is_refused_with_what_it_has() {
     let r = start().await;
     for (args, says) in [
         (json!({"type": "Nope"}), "Redmine has: Bug, Feature, BUG"),
-        (json!({"type": "bug"}), "more than one of the project's trackers"),
+        (
+            json!({"type": "bug"}),
+            "more than one of the project's trackers",
+        ),
         (
             json!({"priority": "Urgent"}),
             "Redmine has: Low, Normal, High",
@@ -2478,22 +2484,37 @@ async fn meta_prints_the_project_s_values_one_a_line() {
     );
     let (code, out, err) = sgw_agent(
         &cli,
-        &["redmine", "meta", "--target", "ops", "--kind", "category", "--json"],
+        &[
+            "redmine", "meta", "--target", "ops", "--kind", "category", "--json",
+        ],
     )
     .await;
     assert_eq!(code, 0, "{err}");
     let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["items"][2], json!({"kind": "category", "id": 42, "name": "画面", "line": "category 42 画面"}));
+    assert_eq!(
+        v["items"][2],
+        json!({"kind": "category", "id": 42, "name": "画面", "line": "category 42 画面"})
+    );
     assert_eq!(v["items"].as_array().unwrap().len(), 3, "{out}");
 
     // a subproject inside the target: its own trackers; none of its categories (none: said)
     let (code, out, err) = sgw_agent(
         &cli,
-        &["redmine", "meta", "--target", "platform", "--project", "platform-api"],
+        &[
+            "redmine",
+            "meta",
+            "--target",
+            "platform",
+            "--project",
+            "platform-api",
+        ],
     )
     .await;
     assert_eq!(code, 0, "{err}");
-    assert!(out.starts_with("tracker 1 Bug\ntracker 2 Feature\nstatus 1 New"), "{out}");
+    assert!(
+        out.starts_with("tracker 1 Bug\ntracker 2 Feature\nstatus 1 New"),
+        "{out}"
+    );
     assert!(
         out.contains("\nversion 31 共有版 (shared)\n")
             && !out.contains("障害")
@@ -2503,17 +2524,38 @@ async fn meta_prints_the_project_s_values_one_a_line() {
     );
     let (code, out, err) = sgw_agent(
         &cli,
-        &["redmine", "meta", "--target", "platform", "--project", "platform-api", "--kind", "category"],
+        &[
+            "redmine",
+            "meta",
+            "--target",
+            "platform",
+            "--project",
+            "platform-api",
+            "--kind",
+            "category",
+        ],
     )
     .await;
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("\"items\": []") && out.trim_end().ends_with("no category values in platform-api"), "{out}");
+    assert!(
+        out.contains("\"items\": []")
+            && out
+                .trim_end()
+                .ends_with("no category values in platform-api"),
+        "{out}"
+    );
 
     let before = seen_count(&r);
     // an excluded subproject, another project: refused
     for (args, says) in [
-        (vec!["--target", "platform", "--project", "platform-secret"], "not in the target"),
-        (vec!["--target", "ops", "--project", "other"], "not in the target"),
+        (
+            vec!["--target", "platform", "--project", "platform-secret"],
+            "not in the target",
+        ),
+        (
+            vec!["--target", "ops", "--project", "other"],
+            "not in the target",
+        ),
     ] {
         let (code, out, err) = sgw_agent(&cli, &[&["redmine", "meta"][..], &args].concat()).await;
         assert_ne!(code, 0, "{out}");
@@ -2521,14 +2563,21 @@ async fn meta_prints_the_project_s_values_one_a_line() {
     }
     let after_refusals = seen_count(&r);
     assert!(after_refusals > before);
-    let (code, out, err) =
-        sgw_agent(&cli, &["redmine", "meta", "--target", "ops", "--kind", "trackers"]).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &["redmine", "meta", "--target", "ops", "--kind", "trackers"],
+    )
+    .await;
     assert_ne!(code, 0, "{out}");
     assert!(
         err.contains("--kind \"trackers\": one of tracker, status, priority, version, category"),
         "{err}"
     );
-    assert_eq!(seen_count(&r), after_refusals, "a bad --kind asks Redmine nothing");
+    assert_eq!(
+        seen_count(&r),
+        after_refusals,
+        "a bad --kind asks Redmine nothing"
+    );
     assert!(writes(&r).is_empty());
 }
 
@@ -2557,8 +2606,14 @@ async fn filters_take_ids_of_the_project_only() {
         // other's (6) own tracker: Redmine has it, the project does not enable it
         (json!({"type": "9"}), "not one of the project's trackers"),
         (json!({"type": "障害"}), "not one of the project's trackers"),
-        (json!({"version": "30"}), "not one of the project's versions"),
-        (json!({"label": "50"}), "not one of the project's issue categories"),
+        (
+            json!({"version": "30"}),
+            "not one of the project's versions",
+        ),
+        (
+            json!({"label": "50"}),
+            "not one of the project's issue categories",
+        ),
         (json!({"type": "2x"}), "not one of the project's trackers"),
         (json!({"type": "-2"}), "not one of the project's trackers"),
         (json!({"priority": "03"}), "not one of the priorities"),
@@ -2590,9 +2645,10 @@ async fn transitions_take_status_ids_and_sgw_check_names_an_unknown_one() {
     )
     .await;
     assert_eq!(code, 403, "{:?}", resp.raw);
-    assert!(
-        resp.error.unwrap().contains("from New it may go to: 2, resolved"),
-    );
+    assert!(resp
+        .error
+        .unwrap()
+        .contains("from New it may go to: 2, resolved"),);
     assert!(writes(&r).is_empty());
     let (code, resp) = call(
         &r,
@@ -2615,9 +2671,18 @@ async fn transitions_take_status_ids_and_sgw_check_names_an_unknown_one() {
     r.sidecar.verify("case-redmine").await.unwrap();
 
     for (bad, says) in [
-        (r#"{ "7": [In Progress] }"#, r#"transitions: "7" is not a status Redmine has"#),
-        (r#"{ New: [Doing] }"#, r#"transitions: "doing" is not a status Redmine has"#),
-        (r#"{ "*": ["2", "1x"] }"#, r#"transitions: "1x" is not a status Redmine has"#),
+        (
+            r#"{ "7": [In Progress] }"#,
+            r#"transitions: "7" is not a status Redmine has"#,
+        ),
+        (
+            r#"{ New: [Doing] }"#,
+            r#"transitions: "doing" is not a status Redmine has"#,
+        ),
+        (
+            r#"{ "*": ["2", "1x"] }"#,
+            r#"transitions: "1x" is not a status Redmine has"#,
+        ),
     ] {
         let targets = format!(
             "\n      redmine:\n        t: {{ project: ops, allow: [status], transitions: {bad} }}\n"

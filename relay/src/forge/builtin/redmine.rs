@@ -1041,30 +1041,10 @@ impl Redmine {
         };
         let mut picked: Vec<(&str, String)> = Vec::new();
         for (flag, wanted, kind, field) in [
-            (
-                "type",
-                &f.tracker,
-                MetaKind::Tracker,
-                "tracker_id",
-            ),
-            (
-                "priority",
-                &f.priority,
-                MetaKind::Priority,
-                "priority_id",
-            ),
-            (
-                "version",
-                &f.version,
-                MetaKind::Version,
-                "fixed_version_id",
-            ),
-            (
-                "label",
-                &f.category,
-                MetaKind::Category,
-                "category_id",
-            ),
+            ("type", &f.tracker, MetaKind::Tracker, "tracker_id"),
+            ("priority", &f.priority, MetaKind::Priority, "priority_id"),
+            ("version", &f.version, MetaKind::Version, "fixed_version_id"),
+            ("label", &f.category, MetaKind::Category, "category_id"),
         ] {
             let (path, key, what) = kind.source(project.id);
             if let Some(w) = wanted {
@@ -1174,7 +1154,12 @@ impl Redmine {
         for kind in &kinds {
             let (path, key, what) = kind.source(project.id);
             let v = r.get(&path, &what).await?;
-            for x in v.pointer(key).and_then(Value::as_array).into_iter().flatten() {
+            for x in v
+                .pointer(key)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
                 let (Some(id), Some(name)) = (int(&x["id"]), x["name"].as_str()) else {
                     continue;
                 };
@@ -1201,7 +1186,11 @@ impl Redmine {
             message: items.is_empty().then(|| {
                 format!(
                     "no {} values in {}",
-                    kinds.iter().map(|k| k.word()).collect::<Vec<_>>().join(", "),
+                    kinds
+                        .iter()
+                        .map(|k| k.word())
+                        .collect::<Vec<_>>()
+                        .join(", "),
                     project.identifier
                 )
             }),
@@ -1971,7 +1960,10 @@ impl Builtin for Redmine {
                 .flat_map(|(from, to)| std::iter::once(from).chain(to))
                 .map(String::as_str)
                 .filter(|n| {
-                    *n != "*" && !known.iter().any(|(id, name)| name == n || id.to_string() == *n)
+                    *n != "*"
+                        && !known
+                            .iter()
+                            .any(|(id, name)| name == n || id.to_string() == *n)
                 })
                 .collect();
             if let Some(n) = unknown.first() {
