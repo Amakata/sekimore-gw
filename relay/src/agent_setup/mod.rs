@@ -6,6 +6,7 @@
 
 pub mod discover;
 pub mod files;
+pub mod from_gateway;
 pub mod instructions;
 pub mod proxy_env;
 pub mod relay;
@@ -38,6 +39,8 @@ pub struct Settings {
     pub ssh_keygen: String,
     pub ssh_keyscan: String,
     pub ssh_add: String,
+    /// #742: where the gateway's sgw-agent is installed; ahead of `/usr/local/bin` on PATH
+    pub agent_bin_dir: PathBuf,
 }
 
 impl Settings {
@@ -69,6 +72,12 @@ impl Settings {
             ssh_keygen: var("SEKIMORE_SSH_KEYGEN").unwrap_or_else(|| "ssh-keygen".into()),
             ssh_keyscan: var("SEKIMORE_SSH_KEYSCAN").unwrap_or_else(|| "ssh-keyscan".into()),
             ssh_add: var("SEKIMORE_SSH_ADD").unwrap_or_else(|| "ssh-add".into()),
+            // a test's directory, never root's: `sudo -E` hands the agent user's environment
+            // through, and root would install wherever it named
+            agent_bin_dir: var("SEKIMORE_AGENT_BIN_DIR")
+                .filter(|_| !is_root())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/opt/sekimore/bin")),
         }
     }
 
@@ -130,6 +139,33 @@ pub async fn run(opts: Options) -> anyhow::Result<i32> {
             ip
         }
     };
+    // #742: the gateway's own sgw-agent, and the rest of the setup by it, so the guide and the
+    // commands it saves are its version's too. This image's copy goes on when that fails
+    if std::env::var_os(from_gateway::HANDED_OVER).is_none() {
+        #[cfg(not(feature = "test-hooks"))]
+        let own = env!("CARGO_PKG_VERSION");
+        // a test runs the real binary as if this image were on another version
+        #[cfg(feature = "test-hooks")]
+        let own = std::env::var("SEKIMORE_TEST_AGENT_OWN_VERSION")
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+        #[cfg(feature = "test-hooks")]
+        let own = own.as_str();
+        if let Some(bin) =
+            from_gateway::ensure(&s.agent_bin_dir, &gw.to_string(), s.webui_port, own).await
+        {
+            match from_gateway::hand_over(&bin, gw) {
+                Ok(0) => return Ok(0),
+                r => {
+                    let why = match r {
+                        Ok(code) => format!("exit {code}"),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    from_gateway::remove(&s.agent_bin_dir);
+                    println!("[agent] WARNING: the gateway's sgw-agent failed the setup ({why}); removed it, and going on with this image's {own}");
+                }
+            }
+        }
+    }
     // the proxy environment (#212): a gateway too old to answer, or one with no upstream proxy,
     // leaves this container as it was
     match proxy_env::fetch(&gw.to_string(), s.webui_port).await {

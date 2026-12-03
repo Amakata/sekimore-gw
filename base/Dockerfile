@@ -322,6 +322,20 @@ COPY scripts/sekimore /usr/local/bin/sekimore
 COPY scripts/sgw-post-start /usr/local/bin/sgw-post-start
 RUN chmod +x /usr/local/bin/sgw-agent /usr/local/bin/sekimore-relay /usr/local/bin/sekimore /usr/local/bin/sgw-post-start
 RUN mkdir -p /etc/sekimore-agent
+# #742: `sgw-agent setup` installs the gateway's own sgw-agent here at every start, so the agent's
+# command is the gateway's version without a rebuild of this image; the copy above stays for setup
+# itself and for when the gateway serves none. Root's, and ahead of /usr/local/bin for every
+# process (ENV) and for a login shell, whose /etc/profile assigns PATH (#60).
+RUN install -d -m 0755 -o root -g root /opt/sekimore /opt/sekimore/bin \
+ && printf '%s\n' \
+      '# the gateway'"'"'s sgw-agent, installed by sgw-agent setup, ahead of the image'"'"'s (#742)' \
+      'case ":$PATH:" in' \
+      '  *":/opt/sekimore/bin:"*) ;;' \
+      '  *) PATH="/opt/sekimore/bin:$PATH" ;;' \
+      'esac' \
+      'export PATH' \
+    > /etc/profile.d/06-sekimore-agent.sh && chmod 0644 /etc/profile.d/06-sekimore-agent.sh
+ENV PATH="/opt/sekimore/bin:${PATH}"
 
 USER ${USERNAME}
 WORKDIR /workspace

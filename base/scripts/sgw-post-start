@@ -6,6 +6,7 @@
 #                                  keys, the project token, known_hosts, ~/.ssh/config, git's
 #                                  signing settings, the agent guide, the credential helper taken
 #                                  out. -E hands every SEKIMORE_* variable of .env through sudo
+#      #742: it installs the gateway's own sgw-agent first, and that one does the rest
 #   2. the skills staged in /etc/skel/.claude/skills/ copied into ~/.claude/skills/ (#407)
 #   3. docker-init.sh              the inner Docker daemon
 #   4. .devcontainer/scripts/post-create.sh of the project, when it has one
