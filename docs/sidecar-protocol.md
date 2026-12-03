@@ -462,16 +462,23 @@ issue: one item, held to the target where the item that owns it is.
 | `content_base64` | otherwise, its bytes |
 | `drawio` | `expanded` (its compressed diagrams expanded), `plain`, or `not expanded: <why>` |
 
-`sgw-agent` adds `--out <path>` and `--force` of its own, never sent:
+`sgw-agent` adds `--out <path>` and `--force` of its own, never sent. Files are written under
+one directory only: `~/sekimore-files` (made 0700), or `SEKIMORE_FILES_DIR` set in the image;
+never the workspace, never where an argument points outside it.
 
-- text without `--out` prints as an item's text does; anything else without `--out` exits 1,
-  saying the name, media type and size;
-- `--out` writes the bytes (text byte for byte), refused before the call when the path has
-  `..`, is under a system directory (`/etc`, `/usr`, …), is a directory, its directory is
-  missing, or the file exists without `--force`. `--force` writes beside it and renames over it:
-  a link there is replaced, not followed;
-- `--json` prints one JSON document: the content in it, or with `--out` the path (`out`) and the
-  bytes written (`written`) in its place.
+- text without `--out` prints as an item's text does (control characters, bidirectional
+  overrides and invisible marks left out, line breaks and tabs kept);
+- anything else is written there under the attachment's name made safe (its last part; letters,
+  digits, `.` `-` `_` and spaces; no leading `.` or `-`), or at `--out`, and the full path is
+  printed. Its bytes never go to the terminal, `--json` or not;
+- `--out` is a path inside that directory: plain names only (no `..`, `.`, or absolute path),
+  subdirectories made 0700; a link on the way, or a place that resolves outside it, is refused.
+  An existing file is kept without `--force` (checked before the call when `--out` names it);
+  `--force` writes beside it and renames over it: a link there is replaced, not followed;
+- `--json` prints one JSON document: the text in it, or where the file was written (`out`, the
+  full path) and how many bytes (`written`);
+- a command that returns a file waits 150 s for the gateway, which waits 120 s for the sidecar;
+  a download has until 110 s after the call started.
 
 A built-in returns at most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at
 most 23 MiB, so the base64 fits the 32 MiB the gateway reads from a sidecar); one larger is

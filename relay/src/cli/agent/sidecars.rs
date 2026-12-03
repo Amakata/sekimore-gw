@@ -200,7 +200,7 @@ fn add(parent: Command, words: &[&str], c: &GrantedCommand) -> Command {
                 .arg(
                     Arg::new(OUT_ARG)
                         .long(OUT_ARG)
-                        .help("Write the file here (needed for one that is not text); not over an existing file without --force")
+                        .help("Where under ~/sekimore-files to write it (default: its own name); not over an existing file without --force")
                         .value_parser(clap::value_parser!(PathBuf)),
                 )
                 .arg(
@@ -266,13 +266,22 @@ const JSON_ARG: &str = "json";
 const OUT_ARG: &str = FILE_ARGS[0];
 const FORCE_ARG: &str = FILE_ARGS[1];
 
+/// #685: how long the CLI waits for a command that returns a file: longer than the gateway
+/// waits for the sidecar ([`crate::forge::sidecar::CALL_TIMEOUT`]), so the gateway's answer,
+/// even a timeout, is what the agent gets.
+pub const FILE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
+const _: () =
+    assert!(FILE_CALL_TIMEOUT.as_secs() > crate::forge::sidecar::CALL_TIMEOUT.as_secs() + 10);
+
 /// #685: what to do with the file a command returns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FileOut {
-    /// `--out`
+    /// `--out`: a path under the files directory
     pub out: Option<PathBuf>,
     /// `--force`
     pub force: bool,
+    /// The files directory; `None`: [`files_dir`]. Set by tests only
+    pub base: Option<PathBuf>,
 }
 
 /// #595: `sgw-agent <sidecar> targets`: each target with the commands it allows, from the saved
@@ -350,6 +359,7 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
     let file = (c.spec.file && c.spec.target).then(|| FileOut {
         out: m.get_one::<PathBuf>(OUT_ARG).cloned(),
         force: m.get_flag(FORCE_ARG),
+        base: None,
     });
     Some(Call {
         sidecar: name.to_string(),
@@ -371,9 +381,17 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     }
     // #685: a place the file cannot go is refused before anything is fetched
     if let Some(out) = call.file.as_ref().and_then(|f| f.out.as_deref()) {
-        check_out(out, call.file.as_ref().is_some_and(|f| f.force))?;
+        check_out(
+            &files_dir(),
+            out,
+            call.file.as_ref().is_some_and(|f| f.force),
+        )?;
     }
-    let client = AgentClient::from_env()?;
+    let mut client = AgentClient::from_env()?;
+    // #685: a file can take the gateway's whole wait for the sidecar, and then some
+    if call.file.is_some() {
+        client = client.with_timeout(FILE_CALL_TIMEOUT);
+    }
     let path = format!("/x/{}/{}", call.sidecar, call.words.join("/"));
     let resp = client
         .call(
@@ -465,9 +483,11 @@ pub fn render_reply(
                 // printed join up to the whole; its end may be in the middle of a line
                 let part = o.contains_key("offset");
                 if let Some(Value::String(t)) = o.remove("text") {
+                    // the service's text: no control character, bidirectional override or
+                    // invisible mark (#685, as a line is held to), but line breaks and tabs
                     let t: String = t
                         .chars()
-                        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+                        .filter(|c| !is_unsafe_char(*c) || *c == '\n' || *c == '\t')
                         .collect();
                     texts.push(if part { t } else { t.trim_end().to_string() });
                 }
@@ -498,79 +518,182 @@ fn json_reply(raw: &Value, message: Option<&str>) -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_default()
 }
 
-/// #685: directories a file is never written under, whatever `--out` says.
-const SYSTEM_DIRS: &[&str] = &[
-    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/run", "/sbin", "/sys",
-    "/usr",
-];
+/// #685: where files are written, set in the image: `SEKIMORE_FILES_DIR`, else
+/// `~/sekimore-files`. Never the workspace, and never what the agent's arguments say.
+pub const FILES_DIR_ENV: &str = "SEKIMORE_FILES_DIR";
 
-/// #685: whether `--out` names a place a file may be written: a file name at the end, no `..`
-/// anywhere, not under a system directory, not a directory, its directory there, and — without
-/// `--force` — nothing there yet. Checked before the call and again when writing.
-pub fn check_out(path: &Path, force: bool) -> anyhow::Result<()> {
-    let shown = path.display();
-    if path.as_os_str().is_empty() {
+/// #685: the directory files are written under.
+pub fn files_dir() -> PathBuf {
+    std::env::var_os(FILES_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("sekimore-files")
+        })
+}
+
+/// #685: a service's file name as a file name here: its last part only (after any `/` or `\`),
+/// letters, digits, `.`, `-`, `_` and spaces, the rest `_`; no leading `.` or `-` (`.bashrc` is
+/// `bashrc`); at most 200 characters; `attachment` when nothing is left.
+pub fn safe_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !is_unsafe_char(*c))
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed: String = cleaned
+        .trim_start_matches(['.', '-', ' '])
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .take(200)
+        .collect();
+    if trimmed.is_empty() {
+        "attachment".into()
+    } else {
+        trimmed
+    }
+}
+
+/// #685: `--out` as written: a path relative to the files directory, of plain names only (no
+/// `..`, `.`, root or drive), with a file name at its end.
+fn check_rel(rel: &Path) -> anyhow::Result<()> {
+    let shown = rel.display();
+    if rel.as_os_str().is_empty() {
         anyhow::bail!("--out is empty");
     }
-    if path.components().any(|c| c == Component::ParentDir) {
-        anyhow::bail!("--out {shown}: no `..` in the path");
+    if rel.is_absolute() || rel.has_root() {
+        anyhow::bail!(
+            "--out {shown}: a path inside {}, not an absolute one",
+            files_dir().display()
+        );
     }
-    if path.is_absolute() && SYSTEM_DIRS.iter().any(|d| path.starts_with(d)) {
-        anyhow::bail!("--out {shown}: not under a system directory");
+    if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        anyhow::bail!("--out {shown}: plain names only, no `..` or `.`");
     }
-    if path.file_name().is_none() || path.to_string_lossy().ends_with('/') {
+    if rel.to_string_lossy().ends_with('/') {
         anyhow::bail!("--out {shown}: a file name, not a directory");
-    }
-    if let Ok(m) = std::fs::symlink_metadata(path) {
-        if m.is_dir() {
-            anyhow::bail!("--out {shown} is a directory; name a file");
-        }
-        if !force {
-            anyhow::bail!("--out {shown} exists; nothing was written (--force replaces it)");
-        }
-    }
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
-    if dir.is_some_and(|d| !d.is_dir()) {
-        anyhow::bail!("--out {shown}: its directory does not exist");
     }
     Ok(())
 }
 
-/// #685: `bytes` at `path`, checked by [`check_out`]: a new file, or with `force` one that
-/// replaces what is there (written beside it, then renamed over it: a link there is replaced,
-/// not followed).
-pub fn write_out(path: &Path, bytes: &[u8], force: bool) -> anyhow::Result<()> {
-    check_out(path, force)?;
-    let shown = path.display();
+/// #685: where `rel` is under `base`, its directories made (0700) when `create`: each step
+/// must be a directory, not a link, and the place it comes to must still be under `base`.
+fn place_under(base: &Path, rel: &Path, create: bool) -> anyhow::Result<PathBuf> {
+    check_rel(rel)?;
+    let shown = rel.display();
+    if create {
+        make_dir(base)?;
+    }
+    let mut dir = base.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for c in parent.components() {
+            dir.push(c);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    anyhow::bail!("--out {shown}: {} is a link", dir.display())
+                }
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => anyhow::bail!("--out {shown}: {} is not a directory", dir.display()),
+                Err(_) if create => make_dir(&dir)?,
+                // nothing there yet: made when the file is written
+                Err(_) => return Ok(dir.join(rel.file_name().unwrap_or_default())),
+            }
+        }
+    }
+    if create {
+        let real = std::fs::canonicalize(&dir)?;
+        let root = std::fs::canonicalize(base)?;
+        if !real.starts_with(&root) {
+            anyhow::bail!("--out {shown}: it is not under {}", base.display());
+        }
+    }
+    Ok(dir.join(rel.file_name().unwrap_or_default()))
+}
+
+fn make_dir(d: &Path) -> anyhow::Result<()> {
+    if std::fs::symlink_metadata(d).is_ok() {
+        return Ok(());
+    }
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(d)
+        .map_err(|e| anyhow::anyhow!("cannot make {}: {e}", d.display()))
+}
+
+/// #685: whether `--out` names a place under the files directory a file may go — and, without
+/// `--force`, where nothing is yet. Checked before the call, and again when writing.
+pub fn check_out(base: &Path, rel: &Path, force: bool) -> anyhow::Result<()> {
+    let path = place_under(base, rel, false)?;
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if m.is_dir() {
+            anyhow::bail!("{} is a directory; name a file", path.display());
+        }
+        if !force {
+            anyhow::bail!(
+                "{} exists; nothing was written (--force replaces it)",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// #685: `bytes` at `rel` under `base`: a new file, or with `force` one that replaces what is
+/// there (written beside it, then renamed over it: a link there is replaced, not followed).
+/// The path written.
+pub fn write_out(base: &Path, rel: &Path, bytes: &[u8], force: bool) -> anyhow::Result<PathBuf> {
+    check_out(base, rel, force)?;
+    let path = place_under(base, rel, true)?;
+    let shown = path.display().to_string();
     let new = |p: &Path| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(p)
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        o.open(p)
     };
     if !force {
-        let mut f = new(path).map_err(|e| anyhow::anyhow!("--out {shown}: {e}"))?;
-        return f
-            .write_all(bytes)
-            .map_err(|e| anyhow::anyhow!("--out {shown}: {e}"));
+        let mut f = new(&path).map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
+        f.write_all(bytes)
+            .map_err(|e| anyhow::anyhow!("{shown}: {e}"))?;
+        return Ok(path);
     }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!(".{name}.sgw-{}", std::process::id()));
-    let written = new(&tmp)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| std::fs::rename(&tmp, path));
+    // only a file made here is removed when the write fails
+    let mut f = new(&tmp).map_err(|e| anyhow::anyhow!("{}: {e}", tmp.display()))?;
+    let written = f
+        .write_all(bytes)
+        .and_then(|()| std::fs::rename(&tmp, &path));
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
-        anyhow::bail!("--out {shown}: {e}");
+        anyhow::bail!("{shown}: {e}");
     }
-    Ok(())
+    Ok(path)
 }
 
 /// #685: the reply of a command that returns a file ([`crate::forge::command::CommandSpec::file`]),
-/// as `sgw-agent` prints it — and, with `--out`, the file written. Text without `--out` prints
-/// as any item's text does; anything else without `--out` is refused (an error, exit 1), as is a
-/// reply with no file. `--json` prints one JSON document: with the content in it, or with `--out`
-/// in its place the path written.
+/// as `sgw-agent` prints it, and the file written. Text without `--out` prints as any item's text
+/// does (with `--json`, inside the document). Anything else — and text with `--out` — is written
+/// under the files directory, at `--out` or the attachment's name made safe, and the full path
+/// printed: bytes never go to the terminal, `--json` or not. No file in the reply is an error.
 pub fn deliver_file(
     resp: &crate::api::types::ApiResponse,
     f: &FileOut,
@@ -595,33 +718,33 @@ pub fn deliver_file(
             }
         );
     };
-    let name = plain(item["name"].as_str().unwrap_or("the attachment"));
+    let name = item["name"].as_str().unwrap_or("attachment");
     let bytes: Vec<u8> = match (item["text"].as_str(), item["content_base64"].as_str()) {
         (Some(t), _) => t.as_bytes().to_vec(),
         (None, Some(b)) => base64::engine::general_purpose::STANDARD
             .decode(b)
-            .map_err(|e| anyhow::anyhow!("{name}: its content is not base64: {e}"))?,
-        (None, None) => anyhow::bail!("{name}: the reply carries no content"),
+            .map_err(|e| anyhow::anyhow!("{}: its content is not base64: {e}", plain(name)))?,
+        (None, None) => anyhow::bail!("{}: the reply carries no content", plain(name)),
     };
-    let Some(out) = &f.out else {
-        if json {
-            return Ok(json_reply(raw, resp.message.as_deref()));
-        }
-        if item.get("text").is_some() {
-            return Ok(render_target_reply(resp, false).unwrap_or_default());
-        }
-        anyhow::bail!(
-            "{name} is {}, {} bytes, not text: write it to a file with --out <path>",
-            plain(item["media_type"].as_str().unwrap_or("of no media type")),
-            bytes.len()
-        );
-    };
-    write_out(out, &bytes, f.force)?;
+    let is_text = item.get("text").is_some();
+    if is_text && f.out.is_none() {
+        return Ok(if json {
+            json_reply(raw, resp.message.as_deref())
+        } else {
+            render_target_reply(resp, false).unwrap_or_default()
+        });
+    }
+    let base = f.base.clone().unwrap_or_else(files_dir);
+    let rel = f
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(safe_name(name)));
+    let path = write_out(&base, &rel, &bytes, f.force)?;
     let mut doc = item.clone();
     if let Some(o) = doc.as_object_mut() {
         o.remove("text");
         o.remove("content_base64");
-        o.insert("out".into(), Value::from(out.display().to_string()));
+        o.insert("out".into(), Value::from(path.display().to_string()));
         o.insert("written".into(), Value::from(bytes.len()));
     }
     if json {
@@ -631,7 +754,7 @@ pub fn deliver_file(
     }
     let mut text = format!(
         "wrote {} ({} bytes, {}){}",
-        out.display(),
+        plain(&path.display().to_string()),
         bytes.len(),
         plain(item["media_type"].as_str().unwrap_or("no media type")),
         match item["drawio"].as_str() {
