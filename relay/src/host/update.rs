@@ -112,8 +112,73 @@ pub fn sidecar_pins_off(relay_yml: &str, gw_pin: &str) -> Vec<String> {
         .collect()
 }
 
+/// The files in `.devcontainer/` whose tags follow sgw.toml's `[sekimore] version` (#740).
+pub const PINNED_FILES: [&str; 3] = [
+    "docker-compose.yml",
+    "docker-compose.relay.yml",
+    "Dockerfile",
+];
+
+/// #740: the tags `text` pins the gateway's image or the base at that are not `pin` (a base tag
+/// on any Debian is on the pin when its version is).
+pub fn pins_off(text: &str, pin: &str) -> Vec<String> {
+    let mut off = pins_of(text, GW_IMAGE);
+    off.extend(pins_of(text, BASE_IMAGE));
+    off.retain(|t| split_debian(t).0 != pin);
+    off
+}
+
+/// #740: a file of `PINNED_FILES` and the tags it pins off the project's version.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PinOff {
+    pub file: &'static str,
+    pub tags: Vec<String>,
+}
+
+impl PinOff {
+    /// The line `verify` prints (in English, like its other lines), without the hint.
+    pub fn english(&self, pin: &str) -> String {
+        format!(
+            "{} pins {}, sgw.toml's [sekimore] version is {pin}",
+            self.file,
+            self.tags.join(", ")
+        )
+    }
+}
+
+/// #740: the project's version from sgw.toml's `[sekimore] version`, and every file that pins
+/// anything else; None for a project without that line (from before #740), which `sgw update
+/// --apply` gives one. A file that is not there is not looked at.
+pub fn pin_drift(project: &Project) -> Option<(String, Vec<PinOff>)> {
+    let toml = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME)).ok()?;
+    let toml = SgwToml::parse(&toml);
+    if !toml.pinned || ver_key(&toml.version).is_none() {
+        return None;
+    }
+    let off = PINNED_FILES
+        .iter()
+        .filter_map(|file| {
+            let text = std::fs::read_to_string(project.compose_dir.join(file)).ok()?;
+            let tags = pins_off(&text, &toml.version);
+            (!tags.is_empty()).then_some(PinOff { file, tags })
+        })
+        .collect();
+    Some((toml.version, off))
+}
+
+/// #740: sgw.toml's `[sekimore] version` when it is there and not a version: such a project is
+/// not checked against it, and is said to be.
+pub fn pin_unreadable(project: &Project) -> Option<String> {
+    std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
+        .ok()
+        .map(|t| SgwToml::parse(&t))
+        .filter(|t| t.pinned && ver_key(&t.version).is_none())
+        .map(|t| t.version)
+}
+
 /// #598: `sgw recreate` and `sgw check` say, on stderr, when the project pins a newer version
-/// than this sgw, and go on. #645: and when the sidecars are pinned off the gateway.
+/// than this sgw, and go on. #740: and each file pinned off sgw.toml's version; #645: in a
+/// project from before #740, the sidecars pinned off the gateway.
 pub fn warn_on_pins(project: &Project) {
     let warn = |line: String| {
         eprintln!(
@@ -126,6 +191,22 @@ pub fn warn_on_pins(project: &Project) {
             "sgw.sgw_older",
             &[("sgw", VERSION), ("pin", &pin), ("file", file)],
         ));
+    }
+    if let Some(v) = pin_unreadable(project) {
+        warn(tf("sgw.pin_unreadable", &[("version", &v)]));
+    }
+    if let Some((pin, off)) = pin_drift(project) {
+        for o in off {
+            warn(tf(
+                "sgw.pin_off",
+                &[
+                    ("file", o.file),
+                    ("tags", &o.tags.join(", ")),
+                    ("pin", &pin),
+                ],
+            ));
+        }
+        return;
     }
     let read = |name: &str| std::fs::read_to_string(project.compose_dir.join(name)).ok();
     if let (Some(gw), Some(relay)) = (
@@ -1114,12 +1195,87 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     let recorded = std::fs::read_to_string(&toml_path)
         .ok()
         .map(|s| SgwToml::parse(&s));
-    // #619: the line is the project's, read off its pins — the newer of sgw.toml's version and
-    // the gateway's — never this sgw's: one sgw serves every project on the host
-    let project_ver = match recorded.as_ref().map(|r| r.version.as_str()) {
-        Some(v) if semver::ver_lt(&cur_gw, v) => v.to_string(),
-        _ => cur_gw.clone(),
+    // #740: sgw.toml's `[sekimore] version`, where the project has one, is its version and the
+    // source of every pin in the files
+    let pinned = recorded
+        .as_ref()
+        .filter(|r| r.pinned && ver_key(&r.version).is_some())
+        .map(|r| r.version.clone());
+    // #619: the line is the project's, read off its pins — the newest of sgw.toml's version, the
+    // gateway's and the base's — never this sgw's: one sgw serves every project on the host
+    let mut project_ver = cur_gw.clone();
+    for v in [
+        recorded.as_ref().map(|r| r.version.clone()),
+        Some(cur_base.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ver_key(&v).is_some() && semver::ver_lt(&project_ver, &v) {
+            project_ver = v;
+        }
+    }
+    // a refusal for the operator: nothing is written, and the next step is named
+    let refuse = |line: String| -> anyhow::Result<i32> {
+        eprintln!("{line}");
+        eprintln!("{}", t("sgw.update.unchanged"));
+        Ok(1)
     };
+    let not_notes = opts.mode != Mode::Notes;
+    // #740: the gateway and the base go to one version, so a base on a newer line than the
+    // gateway is moved only to a version named: the gateway would otherwise change lines without
+    // its UPGRADING (#619). A base on an older line moves up with the gateway, as it always did
+    if opts.to.is_none() && not_notes && line_of(&cur_gw) < line_of(&cur_base) {
+        return refuse(tf(
+            "sgw.update.lines_apart",
+            &[("gw", &cur_gw), ("base", &base_tag(&cur_base, debian))],
+        ));
+    }
+    // #740: files that pin another version than sgw.toml's are moved to it, as `--to <version>`
+    // would: the version is changed in sgw.toml (by hand or by `--to`), and the files follow.
+    // Only up, and within the line: a file newer than the version, or a version on another line
+    // than the files, is moved only with `--to` named. Not to a version older than this sgw
+    // either: that sgw may be one from before #740, which writes sgw.toml without [sekimore] and
+    // [plugins]; the plain update moves every pin up to one version instead
+    let drift = pin_drift(project).map(|(_, off)| off).unwrap_or_default();
+    let mut implied: Option<(String, To)> = None;
+    if let (Some(p), None, false, true) = (&pinned, &opts.to, drift.is_empty(), not_notes) {
+        let newer: Vec<String> = drift
+            .iter()
+            .flat_map(|o| {
+                o.tags
+                    .iter()
+                    .filter(|t| ver_lt(p, split_debian(t).0))
+                    .map(move |t| format!("{} {t}", o.file))
+            })
+            .collect();
+        if !newer.is_empty() {
+            return refuse(tf(
+                "sgw.update.files_newer",
+                &[("files", &newer.join(", ")), ("pin", p)],
+            ));
+        }
+        if line_of(p) != line_of(&cur_gw) {
+            return refuse(tf(
+                "sgw.update.pin_other_line",
+                &[
+                    ("pin", p),
+                    ("line", &line_str(line_of(p).unwrap_or_default())),
+                    ("files", &line_str(line_of(&cur_gw).unwrap_or_default())),
+                    ("upgrading", &upgrading_url(p, l)),
+                ],
+            ));
+        }
+        if ver_lt(p, VERSION) {
+            println!(
+                "{}",
+                tf("sgw.update.pin_below_sgw", &[("pin", p), ("sgw", VERSION)])
+            );
+        } else {
+            implied = Some((p.clone(), To::Version(p.clone())));
+        }
+    }
+    let to_arg = opts.to.as_ref().or(implied.as_ref());
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1131,7 +1287,18 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         rt.block_on(tags_on_ghcr(GW_IMAGE))
             .map_err(|e| format!("{e:#}"))
     };
-    let to = opts.to.as_ref().map(|(_, to)| to);
+    // #740: said first: it is why this run goes where it goes, or is refused
+    if let (Some((pin, _)), false) = (&implied, opts.mode == Mode::Notes) {
+        let files: Vec<&str> = drift.iter().map(|o| o.file).collect();
+        println!(
+            "{}",
+            tf(
+                "sgw.update.follow_pin",
+                &[("pin", pin), ("files", &files.join(", "))]
+            )
+        );
+    }
+    let to = to_arg.map(|(_, to)| to);
     let plan = match plan(
         &project_ver,
         to,
@@ -1173,19 +1340,15 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     } else if plan.named {
         (VERSION.to_string(), VERSION.to_string())
     } else {
-        let v = VERSION.to_string();
-        (
-            if ver_lt(&v, &cur_gw) {
-                cur_gw.clone()
-            } else {
-                v.clone()
-            },
-            if ver_lt(&v, &cur_base) {
-                cur_base.clone()
-            } else {
-                v
-            },
-        )
+        // #740: one version for both, which sgw.toml records: the newest of this sgw's and the
+        // two pins, so neither goes backwards and the pin is what the files say
+        let mut v = VERSION.to_string();
+        for cur in [&cur_gw, &cur_base] {
+            if ver_lt(&v, cur) {
+                v = cur.clone();
+            }
+        }
+        (v.clone(), v)
     };
     let mut lang_rows: Vec<(LangPin, Option<String>)> = Vec::new();
     if !opts.offline {
@@ -1228,7 +1391,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             let exe = super::selfupdate::current_exe()?;
             match super::selfupdate::run(Some(v)) {
                 Ok(_) => {
-                    let to = opts.to.as_ref().map(|(arg, _)| arg.as_str());
+                    let to = to_arg.map(|(arg, _)| arg.as_str());
                     return Err(super::selfupdate::reexec(&exe, to));
                 }
                 Err(e) if partial => eprintln!(
@@ -1464,8 +1627,8 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         // #300: the template as the recorded version wrote it, when the two differ only in the pins
         let old_like = recorded
             .as_ref()
-            .filter(|r| !r.version.is_empty() && r.version != VERSION)
-            .map(|r| sha256_hex(as_of_version(tpl.content, &r.version).as_bytes()));
+            .filter(|r| !r.template.is_empty() && r.template != VERSION)
+            .map(|r| sha256_hex(as_of_version(tpl.content, &r.template).as_bytes()));
         let st = file_state(rec, current.as_deref(), &new, old_like.as_deref());
         let word = match st {
             FileState::Same => t("sgw.update.f_same"),
@@ -1536,6 +1699,9 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     if df_ai.is_some() {
         println!("  {}", t("sgw.update.m_install_ai"));
     }
+    if pinned.is_none() {
+        println!("  {}", t("sgw.update.m_pin"));
+    }
     println!();
     let notes = sections(upgrading(l), &cur_gw, &new_gw, &cur_base, &new_base, false);
     if notes.trim().is_empty() {
@@ -1562,8 +1728,16 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         .filter(|(_, st, _, _)| *st == FileState::Conflict && !opts.force)
         .map(|(tpl, _, _, _)| *tpl)
         .collect();
+    // #740: the project's version is the gateway's new tag, which every other pin moves to; the
+    // record is of this sgw's template; the plugins are carried over as they are
     let toml_new = SgwToml {
-        version: VERSION.to_string(),
+        version: new_gw.clone(),
+        template: VERSION.to_string(),
+        pinned: true,
+        plugins: recorded
+            .as_ref()
+            .map(|r| r.plugins.clone())
+            .unwrap_or_default(),
         // a file the project left out is not recorded; one `to_write` is about to create is,
         // because after this run it is on disk as this version wrote it
         files: states
@@ -2673,6 +2847,26 @@ mod tests {
 
     /// #595: a built-in command sidecar the operator adds to docker-compose.relay.yml by hand
     /// moves with the gateway, as the forge sidecar does.
+    /// #740: a tag is off the project's version unless it is that version, on any Debian.
+    #[test]
+    fn pins_off_the_version_are_read_off_both_images() {
+        let text = "image: ghcr.io/amakata/sekimore-gw:0.3.2\n\
+                    image: ghcr.io/amakata/sekimore-gw:0.3.1\n\
+                    FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.2-trixie\n\
+                    FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.1-bookworm\n\
+                    FROM ghcr.io/amakata/sgw-lang-ruby:3.3\n";
+        assert_eq!(
+            pins_off(text, "0.3.2"),
+            strings(&["0.3.1", "0.3.2-beta.1-bookworm"])
+        );
+        assert!(pins_off("", "0.3.2").is_empty());
+        // a prerelease version on another Debian is on it; the release of it is not
+        let pre = "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.1-trixie\n\
+                   image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.1\n\
+                   image: ghcr.io/amakata/sekimore-gw:0.3.2\n";
+        assert_eq!(pins_off(pre, "0.3.2-beta.1"), strings(&["0.3.2"]));
+    }
+
     #[test]
     fn a_hand_added_built_in_sidecar_follows_the_gateway() {
         let relay = "services:\n  sekimore-github:\n    image: ghcr.io/amakata/sekimore-gw:0.3.1\n  sekimore-redmine:\n    image: ghcr.io/amakata/sekimore-gw:0.3.1\n    entrypoint: [sekimore-relay, sidecar, redmine]\n";

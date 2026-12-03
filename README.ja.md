@@ -162,6 +162,7 @@ Issue #412 が決まるまでサポートしません。
 ## ドキュメント
 
 - [docs/template.ja.md](docs/template.ja.md) — `sgw init` が書くファイル
+- [docs/versions.ja.md](docs/versions.ja.md) — プロジェクトの版は 1 つ: `sgw.toml` の `[sekimore] version`。イメージのタグはすべてこれに従う
 - [docs/languages.ja.md](docs/languages.ja.md) — dev コンテナの言語: 読み取り専用の system ディレクトリ、ビルド済みのイメージ、各自が足す方法
 - [docs/remote-ssh.ja.md](docs/remote-ssh.ja.md) — Remote-SSH で繋ぐ Linux VM の上で dev コンテナを動かす
 - [base/README.ja.md](base/README.ja.md) — dev コンテナのイメージの中身

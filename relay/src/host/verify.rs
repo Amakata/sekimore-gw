@@ -507,8 +507,21 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     let ask = |c: Captured| (c.code == 0).then(|| relay_version(&c.stdout)).flatten();
     let recreate = "run sgw recreate on the host";
     let mut found = vec![sgw_finding(VERSION, project_pin_above_sgw(ctx.project))];
-    // #645: a sidecar pinned off the gateway runs off it after every recreate
-    if let (Some(gw), Ok(relay)) = (
+    // #740: a file pinned off sgw.toml's version; #645, in a project from before it: a sidecar
+    // pinned off the gateway runs off it after every recreate
+    if let Some(v) = super::update::pin_unreadable(ctx.project) {
+        found.push(Finding::Differs(format!(
+            "sgw.toml's [sekimore] version is not X.Y.Z (\"{v}\"), so the files are not checked against it: write a version there on the host"
+        )));
+    }
+    if let Some((pin, off)) = super::update::pin_drift(ctx.project) {
+        found.extend(off.iter().map(|o| {
+            Finding::Differs(format!(
+                "{}: run sgw update --apply on the host",
+                o.english(&pin)
+            ))
+        }));
+    } else if let (Some(gw), Ok(relay)) = (
         gw_pin.as_deref(),
         std::fs::read_to_string(ctx.project.compose_dir.join("docker-compose.relay.yml")),
     ) {
