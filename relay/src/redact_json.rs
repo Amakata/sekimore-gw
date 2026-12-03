@@ -195,7 +195,13 @@ impl Parser<'_> {
             match self.b[q] {
                 b'"' => {
                     self.saw(q);
-                    return Ok((Str { start: p + 1, end: q }, q + 1));
+                    return Ok((
+                        Str {
+                            start: p + 1,
+                            end: q,
+                        },
+                        q + 1,
+                    ));
                 }
                 b'\\' => match self.b.get(q + 1) {
                     Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => q += 2,
@@ -324,7 +330,7 @@ pub(super) fn spans(r: &Redactor, text: &str, budget: &mut usize) -> Result<Vec<
     for (d, named) in docs.iter().zip(named) {
         r.doc_spans(text, &d.node, &mut out, budget)?;
         if named {
-            r.mask_all(text, &d.node, Strength::Strong, &mut out);
+            mask_all(text, &d.node, Strength::Strong, &mut out);
         }
         r.json_spans(text, &d.node, &mut out);
     }
@@ -340,7 +346,22 @@ impl Redactor {
         out: &mut Vec<Span>,
         budget: &mut usize,
     ) -> Result<(), ()> {
-        let mut on = |s: Str, key: bool, out: &mut Vec<Span>, budget: &mut usize| {
+        fn strings(node: &Node, out: &mut Vec<(Str, bool)>) {
+            match node {
+                Node::Obj(m) => {
+                    for (k, v) in m {
+                        out.push((*k, true));
+                        strings(v, out);
+                    }
+                }
+                Node::Arr(xs) => xs.iter().for_each(|x| strings(x, out)),
+                Node::Str(s) => out.push((*s, false)),
+                Node::Other(..) => {}
+            }
+        }
+        let mut all = Vec::new();
+        strings(node, &mut all);
+        for (s, key) in all {
             let (d, map) = decode(text, s);
             let mut found = Vec::new();
             if key {
@@ -354,64 +375,8 @@ impl Redactor {
                 rule: sp.rule,
                 quote: false,
             }));
-            Ok::<_, ()>(())
-        };
-        fn walk(
-            node: &Node,
-            on: &mut dyn FnMut(Str, bool, &mut Vec<Span>, &mut usize) -> Result<(), ()>,
-            out: &mut Vec<Span>,
-            budget: &mut usize,
-        ) -> Result<(), ()> {
-            match node {
-                Node::Obj(m) => {
-                    for (k, v) in m {
-                        on(*k, true, out, budget)?;
-                        walk(v, on, out, budget)?;
-                    }
-                }
-                Node::Arr(xs) => {
-                    for x in xs {
-                        walk(x, on, out, budget)?;
-                    }
-                }
-                Node::Str(s) => on(*s, false, out, budget)?,
-                Node::Other(..) => {}
-            }
-            Ok(())
         }
-        walk(node, &mut on, out, budget)
-    }
-
-    /// Every value in `node` that is one to mask: strings by their content, numbers whole and
-    /// quoted.
-    fn mask_all(&self, text: &str, node: &Node, st: Strength, out: &mut Vec<Span>) {
-        match node {
-            Node::Str(s) => {
-                if super::value_ok(&decoded(text, *s), st) {
-                    out.push(Span {
-                        start: s.start,
-                        end: s.end,
-                        rule: "field".into(),
-                        quote: false,
-                    });
-                }
-            }
-            Node::Other(a, b) => {
-                let lit = &text[*a..*b];
-                if lit.starts_with(|c: char| c == '-' || c.is_ascii_digit())
-                    && super::value_ok(lit, st)
-                {
-                    out.push(Span {
-                        start: *a,
-                        end: *b,
-                        rule: "field".into(),
-                        quote: true,
-                    });
-                }
-            }
-            Node::Arr(xs) => xs.iter().for_each(|x| self.mask_all(text, x, st, out)),
-            Node::Obj(m) => m.iter().for_each(|(_, v)| self.mask_all(text, v, st, out)),
-        }
+        Ok(())
     }
 
     /// The structural rules on a JSON document: a value under a key named like a secret, the
@@ -419,11 +384,12 @@ impl Redactor {
     pub(super) fn json_spans(&self, text: &str, node: &Node, out: &mut Vec<Span>) {
         match node {
             Node::Obj(m) => {
-                if let (Some(n), Some(v)) =
-                    (string_of(text, member(text, m, "name")), member(text, m, "value"))
-                {
+                if let (Some(n), Some(v)) = (
+                    string_of(text, member(text, m, "name")),
+                    member(text, m, "value"),
+                ) {
                     if let Some(st) = self.secret_name(&n) {
-                        self.mask_all(text, v, st, out);
+                        mask_all(text, v, st, out);
                     }
                 }
                 if string_of(text, member(text, m, "type")).as_deref() == Some("table") {
@@ -431,7 +397,7 @@ impl Redactor {
                 }
                 for (k, v) in m {
                     match self.secret_name(&decoded(text, *k)) {
-                        Some(st) => self.mask_all(text, v, st, out),
+                        Some(st) => mask_all(text, v, st, out),
                         None => self.json_spans(text, v, out),
                     }
                 }
@@ -446,7 +412,9 @@ impl Redactor {
     /// joined by ` / `. Read as the text table rule reads one: a row whose first cell names a
     /// secret, and a first row's cell that names one for the column below (not the first).
     fn adf_table(&self, text: &str, content: Option<&Node>, out: &mut Vec<Span>) {
-        let Some(Node::Arr(rows)) = content else { return };
+        let Some(Node::Arr(rows)) = content else {
+            return;
+        };
         let cells_of = |row: &Node| -> Vec<(String, Vec<Str>)> {
             let Node::Obj(m) = row else { return Vec::new() };
             if string_of(text, member(text, m, "type")).as_deref() != Some("tableRow") {
@@ -543,5 +511,36 @@ fn inline_strings(text: &str, node: &Node, out: &mut Vec<Str>) {
         }
         Node::Arr(xs) => xs.iter().for_each(|x| inline_strings(text, x, out)),
         _ => {}
+    }
+}
+
+/// Every value in `node` that is one to mask: strings by their content, numbers whole and
+/// quoted.
+fn mask_all(text: &str, node: &Node, st: Strength, out: &mut Vec<Span>) {
+    match node {
+        Node::Str(s) => {
+            if super::value_ok(&decoded(text, *s), st) {
+                out.push(Span {
+                    start: s.start,
+                    end: s.end,
+                    rule: "field".into(),
+                    quote: false,
+                });
+            }
+        }
+        Node::Other(a, b) => {
+            let lit = &text[*a..*b];
+            if lit.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && super::value_ok(lit, st)
+            {
+                out.push(Span {
+                    start: *a,
+                    end: *b,
+                    rule: "field".into(),
+                    quote: true,
+                });
+            }
+        }
+        Node::Arr(xs) => xs.iter().for_each(|x| mask_all(text, x, st, out)),
+        Node::Obj(m) => m.iter().for_each(|(_, v)| mask_all(text, v, st, out)),
     }
 }

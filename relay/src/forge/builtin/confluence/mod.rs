@@ -1505,7 +1505,7 @@ impl Builtin for Confluence {
                 file: true,
                 ..target(
                     "attachment get",
-                    "Get a page's attachment: its text, or the file with --out",
+                    "Get a page's attachment: text is printed; any other file is written under ~/sekimore-files, --out or not",
                     ATTACHMENT,
                     [vec![page()], att::get_args()].concat(),
                     true,

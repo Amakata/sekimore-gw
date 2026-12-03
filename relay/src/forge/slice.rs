@@ -103,7 +103,13 @@ fn mapped(text: String, redactor: Option<&Redactor>) -> Mapped {
         let masked_start = (start as isize + delta) as usize;
         // a JSON value masked is the placeholder in quotes
         let with = ph + if s.quote { 2 } else { 0 };
-        masks.push((start, start + len, masked_start, masked_start + with, s.rule.clone()));
+        masks.push((
+            start,
+            start + len,
+            masked_start,
+            masked_start + with,
+            s.rule.clone(),
+        ));
         delta += with as isize - len as isize;
     }
     Mapped {
