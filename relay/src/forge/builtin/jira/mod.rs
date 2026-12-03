@@ -421,6 +421,7 @@ fn command(
         args,
         target: true,
         locate,
+        file: false,
     }
 }
 

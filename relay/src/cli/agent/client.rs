@@ -13,6 +13,7 @@ pub struct AgentClient {
     endpoint: String,
     token: Option<String>,
     http: reqwest::Client,
+    timeout: Option<std::time::Duration>,
 }
 
 impl AgentClient {
@@ -37,7 +38,14 @@ impl AgentClient {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             token,
             http,
+            timeout: None,
         })
+    }
+
+    /// #685: wait this long for an answer instead of 60 s (a command that returns a file)
+    pub fn with_timeout(mut self, t: std::time::Duration) -> Self {
+        self.timeout = Some(t);
+        self
     }
 
     pub async fn call(&self, path: &str, req: &ApiRequest) -> anyhow::Result<ApiResponse> {
@@ -46,11 +54,15 @@ impl AgentClient {
                 "SEKIMORE_TOKEN is not set (source /etc/sekimore-agent/env or re-run agent-setup)"
             )
         })?;
-        let resp = self
+        let mut post = self
             .http
             .post(format!("{}{}", self.endpoint, path))
             .bearer_auth(token)
-            .json(req)
+            .json(req);
+        if let Some(t) = self.timeout {
+            post = post.timeout(t);
+        }
+        let resp = post
             .send()
             .await
             .with_context(|| format!("cannot reach the gateway at {}", self.endpoint))?;

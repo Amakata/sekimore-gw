@@ -1972,7 +1972,8 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     ];
     let (code, out, err) = sgw_agent(&cli, &list).await;
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("\"items\": []"), "{out}");
+    // #709: a line saying nothing came back, not the empty list as JSON
+    assert!(out.starts_with("(no results)\n"), "{out}");
     assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
     let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--offset", "2"]].concat()).await;
     assert_eq!(code, 0, "{err}");
@@ -2626,10 +2627,7 @@ async fn meta_prints_the_project_s_values_one_a_line() {
     .await;
     assert_eq!(code, 0, "{err}");
     assert!(
-        out.contains("\"items\": []")
-            && out
-                .trim_end()
-                .ends_with("no category values in platform-api"),
+        out == "(no results)\nno category values in platform-api\n", /* #709: an empty read prints a line */
         "{out}"
     );
 

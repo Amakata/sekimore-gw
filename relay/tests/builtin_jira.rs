@@ -1624,7 +1624,8 @@ async fn every_page_of(
             assert!(line.starts_with(&format!("{k} ")), "{shown}");
         }
         if ks.is_empty() {
-            assert!(shown.contains("\"items\": []"), "{shown}");
+            // #709: a line saying so, not the empty list as JSON
+            assert!(shown.starts_with("(no results)"), "{shown}");
         }
         pages.push(keys(&resp));
         items.extend(
@@ -3508,10 +3509,7 @@ async fn meta_prints_what_the_target_reads() {
         .await;
         assert_eq!(code, 0, "{err}");
         assert!(
-            out.contains("\"items\": []")
-                && out
-                    .trim_end()
-                    .ends_with("no component values in the target"),
+            out == "(no results)\nno component values in the target\n", /* #709: an empty read prints a line */
             "{out}"
         );
 

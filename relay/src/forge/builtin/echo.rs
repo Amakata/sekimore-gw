@@ -63,7 +63,8 @@ impl Builtin for Echo {
              - `sgw-agent {name} item list --target <name> --path <a/b>...` lists an item per path (target, read)\n\
              - `sgw-agent {name} item show --target <name> --path <a/b>` shows one (target, read)\n\
              - `sgw-agent {name} item add --target <name> --path <a/b> --text <text>` adds one (target, write)\n\
-             - `sgw-agent {name} item text --target <name> --path <a/b> --text <text> [--offset <n>] [--max <n>] [--outline]` shows the text a part at a time; its `# ` lines are headings (target, read)\n"
+             - `sgw-agent {name} item text --target <name> --path <a/b> --text <text> [--offset <n>] [--max <n>] [--outline]` shows the text a part at a time; its `# ` lines are headings (target, read)\n\
+             - `sgw-agent {name} item file --target <name> --path <a/b> --name <file> (--text <text> | --base64 <bytes>) [--type <media type>]` returns it as a file of the item (target, attachment)\n"
         )
     }
 
@@ -84,6 +85,7 @@ impl Builtin for Echo {
                 args: vec![arg("text", "The text", ArgKind::String, true)],
                 target: false,
                 locate: false,
+                file: false,
             },
             CommandSpec {
                 name: "item list".into(),
@@ -97,6 +99,7 @@ impl Builtin for Echo {
                 )],
                 target: true,
                 locate: false,
+                file: false,
             },
             CommandSpec {
                 name: "item show".into(),
@@ -105,6 +108,7 @@ impl Builtin for Echo {
                 args: vec![path(true)],
                 target: true,
                 locate: true,
+                file: false,
             },
             // #727: a long text, cut into parts by the gateway after masking
             CommandSpec {
@@ -128,6 +132,23 @@ impl Builtin for Echo {
                 args: vec![path(true), arg("text", "Its text", ArgKind::String, true)],
                 target: true,
                 locate: true,
+                file: false,
+            },
+            // #685: a file, as a kind's `attachment get` returns one
+            CommandSpec {
+                name: "item file".into(),
+                about: "Return a file of an item".into(),
+                permission: super::attachment::PERMISSION.into(),
+                args: vec![
+                    path(true),
+                    arg("name", "Its file name", ArgKind::String, true),
+                    arg("text", "Its content, as text", ArgKind::String, false),
+                    arg("base64", "Its content, as base64", ArgKind::String, false),
+                    arg("type", "Its media type", ArgKind::String, false),
+                ],
+                target: true,
+                locate: true,
+                file: true,
             },
         ]
     }
@@ -218,6 +239,40 @@ impl Builtin for Echo {
                 )],
                 ..Outcome::default()
             },
+            "item file" => {
+                use base64::Engine;
+                let bytes = match (call.arg_str("text"), call.arg_str("base64")) {
+                    (Some(t), None) => t.as_bytes().to_vec(),
+                    (None, Some(b)) => base64::engine::general_purpose::STANDARD
+                        .decode(b)
+                        .map_err(|e| WireError {
+                            status: 400,
+                            message: format!("--base64: {e}"),
+                        })?,
+                    _ => {
+                        return Err(WireError {
+                            status: 400,
+                            message: "give one of --text or --base64".into(),
+                        })
+                    }
+                };
+                let name = call.arg_str("name").unwrap_or_default();
+                let max = super::attachment::max(call.service);
+                if bytes.len() > max {
+                    return Err(super::attachment::too_large(
+                        name,
+                        Some(bytes.len() as u64),
+                        max,
+                    ));
+                }
+                Outcome {
+                    items: vec![item(
+                        path,
+                        super::attachment::content(path, name, call.arg_str("type"), &bytes, max),
+                    )],
+                    ..Outcome::default()
+                }
+            }
             other => {
                 return Err(WireError {
                     status: 404,
