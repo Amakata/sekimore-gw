@@ -89,6 +89,142 @@ struct Mock {
     cqls: Vec<String>,
     /// #691: Data Center's children call gives at most this many a page, whatever is asked
     child_cap: Option<usize>,
+    /// #685: every page's attachments
+    atts: Vec<MockAtt>,
+    /// #685: Cloud sends a download to its media host
+    redirect: bool,
+    /// #685: listing attachments is refused (403)
+    atts_refused: bool,
+}
+
+/// #685: an attachment
+#[derive(Clone)]
+struct MockAtt {
+    id: String,
+    page: String,
+    name: String,
+    media: &'static str,
+    bytes: Vec<u8>,
+    /// The size the listing says, when not the bytes'
+    said: Option<usize>,
+}
+
+/// #685: a percent-encoded path segment, decoded
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+impl Mock {
+    /// #685: add an attachment to `page`; its id
+    fn attach(&mut self, page: &str, name: &str, media: &'static str, bytes: &[u8]) -> String {
+        let id = match self.dc {
+            true => format!("{}", 9000 + self.atts.len()),
+            false => format!("att{}", 9000 + self.atts.len()),
+        };
+        self.atts.push(MockAtt {
+            id: id.clone(),
+            page: page.into(),
+            name: name.into(),
+            media,
+            bytes: bytes.to_vec(),
+            said: None,
+        });
+        id
+    }
+
+    /// #685: one page of `page`'s attachments as each deployment lists them
+    fn att_list(&self, dep: Dep, page: &str, q: &HashMap<String, String>) -> (u16, Value) {
+        if self.atts_refused {
+            return (403, json!({"message": "forbidden"}));
+        }
+        if self.pages.get(page).is_none_or(|p| p.status != "current") {
+            return (404, json!({"message": "no page"}));
+        }
+        let all: Vec<&MockAtt> = self.atts.iter().filter(|a| a.page == page).collect();
+        let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+        let key = if dep == Dep::Cloud { "cursor" } else { "start" };
+        let start: usize = q.get(key).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let results: Vec<Value> = all
+            .iter()
+            .skip(start)
+            .take(limit)
+            .map(|a| {
+                let size = a.said.unwrap_or(a.bytes.len());
+                match dep {
+                    Dep::Cloud => json!({
+                        "id": a.id, "status": "current", "title": a.name, "mediaType": a.media,
+                        "fileSize": size, "pageId": a.page,
+                        "version": {"createdAt": "2026-12-01T00:00:00.000Z", "authorId": "someone"},
+                        "downloadLink": format!("/download/attachments/{}/{}?version=1&api=v2", a.page, a.name)
+                    }),
+                    Dep::DataCenter => json!({
+                        "id": a.id, "type": "attachment", "status": "current", "title": a.name,
+                        "metadata": {"mediaType": a.media},
+                        "extensions": {"mediaType": a.media, "fileSize": size},
+                        "version": {"when": "2026-12-01T00:00:00.000Z", "by": self.user("someone")},
+                        "container": {"id": a.page, "type": "page"},
+                        "_links": {"download": format!("/download/attachments/{}/{}?version=1", a.page, a.name)}
+                    }),
+                }
+            })
+            .collect();
+        let mut links = json!({});
+        if start + limit < all.len() {
+            links["next"] = json!(match dep {
+                Dep::Cloud => format!(
+                    "/wiki/api/v2/pages/{page}/attachments?cursor={}&limit={limit}",
+                    start + limit
+                ),
+                Dep::DataCenter => format!(
+                    "/rest/api/content/{page}/child/attachment?limit={limit}&start={}",
+                    start + limit
+                ),
+            });
+        }
+        (
+            200,
+            json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
+        )
+    }
+
+    /// #685: a download: the bytes, a redirect, or a 404
+    fn download(&self, dep: Dep, path: &str) -> Option<Response<Full<Bytes>>> {
+        let rest = match dep {
+            Dep::Cloud => path.strip_prefix("/wiki/download/attachments/")?,
+            Dep::DataCenter => path.strip_prefix("/download/attachments/")?,
+        };
+        let (page, name) = rest.split_once('/')?;
+        let name = unescape(name);
+        let r = Response::builder();
+        Some(
+            match self.atts.iter().find(|a| a.page == page && a.name == name) {
+                Some(_) if self.redirect => r
+                    .status(302)
+                    .header(
+                        "location",
+                        "https://media.example.net/file/abc/binary?token=SECRET-TOKEN",
+                    )
+                    .body(Full::new(Bytes::new())),
+                Some(a) => r
+                    .header("content-type", a.media)
+                    .body(Full::new(Bytes::from(a.bytes.clone()))),
+                None => r.status(404).body(Full::new(Bytes::new())),
+            }
+            .unwrap(),
+        )
+    }
 }
 
 fn space_id(key: &str) -> &'static str {
@@ -404,6 +540,11 @@ fn answer(
             None => (404, json!({"errors": [{"status": 404}]})),
         },
         // bare_by_id: a next page of each, which the sidecar does not follow
+        // #685
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "attachments"])
+        | (Dep::DataCenter, "GET", ["rest", "api", "content", id, "child", "attachment"]) => {
+            m.att_list(dep, id, &q)
+        }
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "ancestors"]) => (
             200,
             json!({"results": m.ancestors(id).iter().map(|a| json!({"id": a, "type": "page"})).collect::<Vec<_>>(),
@@ -731,6 +872,12 @@ async fn mock_confluence(dep: Dep, state: Arc<Mutex<Mock>>) -> SocketAddr {
                             .strip_prefix(m.prefix.as_str())
                             .filter(|p| p.starts_with('/'))
                             .map(String::from);
+                        // #685: a download is bytes, not JSON
+                        if auth == want {
+                            if let Some(r) = under.as_deref().and_then(|p| m.download(dep, p)) {
+                                return Ok::<_, std::convert::Infallible>(r);
+                            }
+                        }
                         let (status, v) = match under {
                             None => (404, json!({"message": "not under the context path"})),
                             Some(_) if auth != want => (401, json!({"message": "unauthorized"})),
@@ -792,14 +939,25 @@ const TARGETS: &str = r#"
 "#;
 
 fn config(sock: &Path, dep: Dep, targets: &str) -> String {
-    config_at(sock, dep, targets, None, None)
+    config_at(sock, dep, targets, None, None, None)
 }
 
 /// `path` and #698 `timezone` of the sidecar, where given
-fn config_at(sock: &Path, dep: Dep, targets: &str, path: Option<&str>, tz: Option<&str>) -> String {
+fn config_at(
+    sock: &Path,
+    dep: Dep,
+    targets: &str,
+    path: Option<&str>,
+    tz: Option<&str>,
+    att_max: Option<u64>,
+) -> String {
     let mut path = path.map(|p| format!("path: {p}")).unwrap_or_default();
     if let Some(z) = tz {
         path.push_str(&format!("\n      timezone: {z}"));
+    }
+    // #685
+    if let Some(n) = att_max {
+        path.push_str(&format!("\n      attachment_max: {n}"));
     }
     let credentials = match dep {
         Dep::Cloud => r#"{ email: "{confluence/email}", api_token: "{confluence/api_token}" }"#,
@@ -872,7 +1030,7 @@ async fn start_with(dep: Dep, targets: &str, good: bool) -> Run {
 
 /// #666: `path` set, the mock served under `prefix`
 async fn start_at(dep: Dep, targets: &str, good: bool, under: Option<(&str, &str)>) -> Run {
-    start_full(dep, targets, good, under, None).await
+    start_full(dep, targets, good, under, None, None).await
 }
 
 /// #698: the sidecar's `timezone` set too
@@ -882,6 +1040,7 @@ async fn start_full(
     good: bool,
     under: Option<(&str, &str)>,
     tz: Option<&str>,
+    att_max: Option<u64>,
 ) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("confluence.sock");
@@ -902,7 +1061,7 @@ async fn start_full(
     tokio::spawn(builtin::run(listener, server));
     let r = sekimore_relay::config::parse(
         Path::new("t.yml"),
-        &config_at(&sock, dep, targets, under.map(|(c, _)| c), tz),
+        &config_at(&sock, dep, targets, under.map(|(c, _)| c), tz, att_max),
     )
     .unwrap()
     .resolve()
@@ -3033,7 +3192,7 @@ fn minutes_asked(r: &Run) -> i64 {
 #[tokio::test]
 async fn a_date_is_read_in_the_zone_asked() {
     for dep in BOTH {
-        let r = start_full(dep, TARGETS, true, None, Some("Asia/Tokyo")).await;
+        let r = start_full(dep, TARGETS, true, None, Some("Asia/Tokyo"), None).await;
         recently(&r);
         let day = &since::rfc3339(since::now() - 3 * 86_400)[..10];
         // the sidecar's timezone
@@ -3271,7 +3430,11 @@ async fn parts_printed_join_up_to_the_page() {
             .as_u64()
             .unwrap() as usize;
         assert_eq!(whole.chars().count(), size, "{dep:?}");
-        assert!(whole.ends_with("😀 bbbbbbbbbbc"), "{dep:?}");
+        // #685: the text ends with what is attached to the page
+        assert!(
+            whole.ends_with("😀 bbbbbbbbbbc\n\nAttachments: 0"),
+            "{dep:?}"
+        );
         // cut before あ, between あ and 😀, after 😀, after the space
         for max in [29_998usize, 29_999, 30_000, 30_001, 7_000] {
             let mut joined = String::new();
@@ -3411,5 +3574,451 @@ async fn an_empty_search_prints_a_line_and_a_cjk_wildcard_a_hint() {
         let (_, resp) = search("Guid*").await;
         let printed = render_target_reply(&resp, false).unwrap();
         assert!(printed.starts_with("10 | HB | "), "{dep:?} {printed}");
+    }
+}
+
+// #685: attachments
+
+/// The project's targets, and `files`, which may fetch attachments
+fn att_targets() -> String {
+    format!(
+        "{TARGETS}        files:
+          space: HB
+          read:
+            exclude: {{ trees: [\"20\"], labels: [secret] }}
+          allow: [read, attachment]
+"
+    )
+}
+
+/// A draw.io file with one diagram, `inner` inside it
+fn mxfile(inner: &str) -> String {
+    format!(
+        r#"<mxfile host="app.diagrams.net"><diagram id="d1" name="Page-1">{inner}</diagram></mxfile>"#
+    )
+}
+/// Compressed as draw.io does, made with Python's zlib (see `attachment.rs`'s tests)
+const PACKED: &str = include_str!("../src/forge/builtin/testdata/drawio-packed.txt");
+const UNPACKED: &str = r#"<mxGraphModel><root><mxCell id="0"/><mxCell id="2" value="Start &amp; end" vertex="1"/></root></mxGraphModel>"#;
+const NOTES: &str = "# a\r\nb\n";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x01\x02";
+
+/// The ids of the attachments of pages outside `files`, by page
+struct Atts {
+    outside: Vec<(&'static str, String)>,
+}
+
+/// Attachments on the site: page 10 (drawio, text, image), 11 (one), 40 (25), 41 (none), and
+/// pages outside the target (21 in an excluded tree, 30 by label, 50 in another space).
+fn with_atts(r: &Run) -> Atts {
+    let mut m = r.mock.lock().unwrap();
+    m.attach(
+        "10",
+        "Login flow",
+        "application/vnd.jgraph.mxfile",
+        mxfile(PACKED.trim()).as_bytes(),
+    );
+    m.attach(
+        "10",
+        "Plain.drawio",
+        "application/octet-stream",
+        mxfile(UNPACKED).as_bytes(),
+    );
+    m.attach("10", "notes.md", "text/markdown", NOTES.as_bytes());
+    m.attach("10", "shot.png", "image/png", PNG);
+    m.attach("11", "one.txt", "text/plain", b"one");
+    for i in 0..25 {
+        m.attach("40", &format!("f{i:02}.png"), "image/png", b"x");
+    }
+    let outside = ["21", "30", "50"]
+        .into_iter()
+        .map(|p| {
+            let id = m.attach(p, "secret.txt", "text/plain", SECRET.as_bytes());
+            (p, id)
+        })
+        .collect();
+    let body = &mut m.pages.get_mut("10").unwrap().body;
+    body.push_str(r#"<ac:structured-macro ac:name="drawio"><ac:parameter ac:name="diagramName">Login flow</ac:parameter><ac:parameter ac:name="revision">2</ac:parameter></ac:structured-macro><p><ac:image><ri:attachment ri:filename="shot.png"/></ac:image></p>"#);
+    Atts { outside }
+}
+
+async fn att_start(dep: Dep) -> (Run, Atts) {
+    let r = start_with(dep, &att_targets(), true).await;
+    let a = with_atts(&r);
+    (r, a)
+}
+
+async fn list_atts(r: &Run, args: Value) -> (u16, ApiResponse) {
+    call(r, "/x/confluence/page/attachments", args, "files").await
+}
+
+async fn get_att(r: &Run, args: Value) -> (u16, ApiResponse) {
+    call(r, "/x/confluence/attachment/get", args, "files").await
+}
+
+fn downloads(r: &Run) -> Vec<String> {
+    r.mock
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|l| l.contains("/download/"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_page_s_attachments_are_listed_a_line_each_and_paged() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        // none
+        let (code, resp) = list_atts(&r, json!({"page": "41"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(render_target_reply(&resp, false).unwrap(), "(no results)");
+        // one
+        let (_, resp) = list_atts(&r, json!({"page": "11"})).await;
+        let printed = render_target_reply(&resp, false).unwrap();
+        let by = match dep {
+            Dep::Cloud => "someone (someone)",
+            Dep::DataCenter => "Name of someone (someone)",
+        };
+        assert!(
+            printed.ends_with(&format!(
+                " | text/plain | 3 bytes | updated 2026-12-01T00:00:00.000Z by {by} | one.txt"
+            )) && printed.lines().count() == 1,
+            "{dep:?} {printed}"
+        );
+        // more: a page, the next, and the last
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for want in [10, 10, 5] {
+            let mut args = json!({"page": "40", "limit": 10});
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let (code, resp) = list_atts(&r, args).await;
+            assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+            let printed = render_target_reply(&resp, false).unwrap();
+            let lines: Vec<&str> = printed.lines().filter(|l| l.contains(" | ")).collect();
+            assert_eq!(lines.len(), want, "{dep:?} {printed}");
+            seen.extend(
+                lines
+                    .iter()
+                    .map(|l| l.rsplit(" | ").next().unwrap().to_string()),
+            );
+            cursor = resp
+                .message
+                .as_deref()
+                .and_then(|m| m.strip_prefix("There is more: add --cursor "))
+                .map(String::from);
+            assert_eq!(cursor.is_some(), want == 10, "{dep:?} {:?}", resp.message);
+            if let Some(c) = &cursor {
+                assert!(printed.ends_with(&format!("There is more: add --cursor {c}")));
+            }
+        }
+        let want: Vec<String> = (0..25).map(|i| format!("f{i:02}.png")).collect();
+        assert_eq!(seen, want, "{dep:?}");
+        // a cursor is this page's listing's only
+        let (code, _) = list_atts(&r, json!({"page": "10", "cursor": "c0000"})).await;
+        assert_eq!(code, 400, "{dep:?}");
+    }
+}
+
+/// Attachments of an excluded, outside or missing page are neither listed nor fetched, by id
+/// or by name, and the refusal is the same; another page's attachment is not fetched through an
+/// allowed page.
+#[tokio::test]
+async fn attachments_of_a_page_outside_the_target_answer_as_missing() {
+    for dep in BOTH {
+        let (r, a) = att_start(dep).await;
+        let mut cases: Vec<(&str, String)> = a.outside.clone();
+        cases.push(("999", "att1".into()));
+        for (page, id) in &cases {
+            for (path, args) in [
+                ("/x/confluence/page/attachments", json!({"page": page})),
+                (
+                    "/x/confluence/attachment/get",
+                    json!({"page": page, "id": id}),
+                ),
+                (
+                    "/x/confluence/attachment/get",
+                    json!({"page": page, "name": "secret.txt"}),
+                ),
+            ] {
+                let (code, resp) = call(&r, path, args.clone(), "files").await;
+                assert_eq!(code, 403, "{dep:?} {path} {args}");
+                let e = resp.error.unwrap();
+                assert!(e.contains("not in the target files"), "{e}");
+                assert!(!e.contains(SECRET), "{e}");
+            }
+        }
+        // an allowed page, another page's attachment: not its own, not found
+        for args in [
+            json!({"page": "10", "id": a.outside[0].1}),
+            json!({"page": "10", "name": "secret.txt"}),
+        ] {
+            let (code, resp) = get_att(&r, args.clone()).await;
+            assert_eq!(code, 404, "{dep:?} {args}");
+            assert!(resp
+                .error
+                .unwrap()
+                .contains("page 10 has no such attachment"));
+        }
+        assert!(downloads(&r).is_empty(), "{dep:?} {:?}", downloads(&r));
+        // a target without `attachment` lists but does not fetch
+        let (code, _) = call(
+            &r,
+            "/x/confluence/page/attachments",
+            json!({"page": "10"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?}");
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/attachment/get",
+            json!({"page": "10", "name": "notes.md"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(code, 403, "{dep:?}");
+        assert!(resp.error.unwrap().contains("not allowed"));
+        // one of --name and --id
+        for args in [
+            json!({"page": "10"}),
+            json!({"page": "10", "name": "a", "id": "b"}),
+        ] {
+            let (code, _) = get_att(&r, args).await;
+            assert_eq!(code, 400, "{dep:?}");
+        }
+    }
+}
+
+/// What the agent gets: text printed, or written byte for byte; a binary only with --out; a
+/// draw.io diagram as XML, compressed or plain, by the name its macro shows.
+#[tokio::test]
+async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
+    use sekimore_relay::cli::agent::sidecars::{deliver_file, FileOut};
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "notes.md"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let printed = deliver_file(&resp, &FileOut::default(), false).unwrap();
+        assert!(printed.ends_with("# a\nb"), "{dep:?} {printed:?}");
+        let out = dir.path().join("n.md");
+        let f = FileOut {
+            out: Some(out.clone()),
+            force: false,
+        };
+        deliver_file(&resp, &f, false).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), NOTES.as_bytes());
+        // binary, by id
+        let id = resp.raw.as_ref().unwrap()["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!id.is_empty());
+        let (_, list) = list_atts(&r, json!({"page": "10"})).await;
+        let png_id = list.raw.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "shot.png")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (code, resp) = get_att(&r, json!({"page": "10", "id": png_id})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let e = deliver_file(&resp, &FileOut::default(), false).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("shot.png is image/png, 11 bytes, not text"),
+            "{e}"
+        );
+        let png = dir.path().join("s.png");
+        let f = FileOut {
+            out: Some(png.clone()),
+            force: false,
+        };
+        assert!(deliver_file(&resp, &f, false)
+            .unwrap()
+            .starts_with("wrote "));
+        assert_eq!(std::fs::read(&png).unwrap(), PNG);
+        // draw.io: compressed, by the macro's name (no extension); plain, with `.drawio` after
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "Login flow"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let it = &resp.raw.as_ref().unwrap()["items"][0];
+        assert_eq!(it["drawio"], "expanded");
+        assert_eq!(it["text"], mxfile(UNPACKED));
+        assert!(deliver_file(&resp, &FileOut::default(), false)
+            .unwrap()
+            .contains("value=\"Start &amp; end\""));
+        let (_, resp) = get_att(&r, json!({"page": "10", "name": "Plain"})).await;
+        let it = &resp.raw.as_ref().unwrap()["items"][0];
+        assert_eq!(
+            (&it["name"], &it["drawio"]),
+            (&json!("Plain.drawio"), &json!("plain"))
+        );
+        assert_eq!(it["text"], mxfile(UNPACKED));
+        // the downloads were the page's own, made from the page and the name
+        let d = downloads(&r);
+        assert!(
+            d.iter().all(|l| l.contains("/download/attachments/10/")),
+            "{dep:?} {d:?}"
+        );
+        assert!(d.iter().any(|l| l.ends_with("/Login%20flow")), "{d:?}");
+    }
+}
+
+/// `attachment_max`: under it and at it, returned; over it, refused before the download when
+/// the listing says so, and while reading when the listing said less.
+#[tokio::test]
+async fn an_attachment_over_the_cap_is_refused() {
+    for dep in BOTH {
+        let r = start_full(dep, &att_targets(), true, None, None, Some(10)).await;
+        with_atts(&r);
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.attach("11", "nine.txt", "text/plain", b"123456789");
+            m.attach("11", "ten.txt", "text/plain", b"1234567890");
+            m.attach("11", "eleven.txt", "text/plain", b"12345678901");
+            m.attach("11", "liar.txt", "text/plain", b"12345678901");
+            m.atts.last_mut().unwrap().said = Some(5);
+        }
+        for (name, ok) in [
+            ("nine.txt", true),
+            ("ten.txt", true),
+            ("eleven.txt", false),
+            ("liar.txt", false),
+        ] {
+            let (code, resp) = get_att(&r, json!({"page": "11", "name": name})).await;
+            if ok {
+                assert_eq!(code, 200, "{dep:?} {name} {:?}", resp.error);
+            } else {
+                assert_eq!(code, 413, "{dep:?} {name}");
+                let e = resp.error.unwrap();
+                assert!(e.contains("larger than the 10 bytes"), "{e}");
+            }
+        }
+        let d = downloads(&r);
+        assert!(
+            !d.iter().any(|l| l.ends_with("/eleven.txt")),
+            "listed too large: not fetched {d:?}"
+        );
+        assert!(d.iter().any(|l| l.ends_with("/liar.txt")), "{d:?}");
+    }
+}
+
+/// From memory: Cloud may send a download to its media host. The sidecar does not follow it,
+/// and says where only by its host (the rest carries a token).
+#[tokio::test]
+async fn a_download_sent_elsewhere_is_not_followed() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        r.mock.lock().unwrap().redirect = true;
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "shot.png"})).await;
+        assert_eq!(code, 502, "{dep:?}");
+        let e = resp.error.unwrap();
+        assert!(e.contains("media.example.net") && e.contains(HOST), "{e}");
+        assert!(
+            !e.contains("SECRET-TOKEN") && !audit(&r).contains("SECRET-TOKEN"),
+            "{e}"
+        );
+        assert!(!r
+            .mock
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("/file/abc")));
+    }
+}
+
+/// #666: under a context path, both calls go there.
+#[tokio::test]
+async fn attachments_under_a_context_path() {
+    let r = start_at(
+        Dep::DataCenter,
+        &att_targets(),
+        true,
+        Some(("/confluence", "/confluence")),
+    )
+    .await;
+    with_atts(&r);
+    let (code, resp) = list_atts(&r, json!({"page": "11"})).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(ids(&resp).len(), 1);
+    let (code, resp) = get_att(&r, json!({"page": "10", "name": "notes.md"})).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let log = r.mock.lock().unwrap().log.join("\n");
+    assert!(
+        log.contains("GET /confluence/rest/api/content/11/child/attachment"),
+        "{log}"
+    );
+    assert!(
+        log.contains("GET /confluence/download/attachments/10/notes.md"),
+        "{log}"
+    );
+}
+
+/// `page show` ends with what is attached: none, a few (those its text uses marked), more than
+/// it names; and a list it could not read in one line, the page still shown.
+#[tokio::test]
+async fn a_page_shows_what_is_attached_to_it() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        let show = |page: &'static str| {
+            call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": page}),
+                "files",
+            )
+        };
+        let (code, resp) = show("41").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert!(
+            printed_text(&resp).ends_with("\n\nAttachments: 0"),
+            "{dep:?}"
+        );
+        let (_, resp) = show("10").await;
+        let text = printed_text(&resp);
+        let n = mxfile(PACKED.trim()).len();
+        let tail = format!(
+            "Attachments: 4\n- Login flow | application/vnd.jgraph.mxfile | {n} bytes | referenced\n- Plain.drawio | application/octet-stream | {} bytes\n- notes.md | text/markdown | 7 bytes\n- shot.png | image/png | 11 bytes | referenced",
+            mxfile(UNPACKED).len()
+        );
+        assert!(text.ends_with(&tail), "{dep:?}\n{text}");
+        assert!(
+            text.contains("[drawio: Login flow]") && !text.contains("revision"),
+            "{text}"
+        );
+        assert!(text.contains("![shot.png](attachment: shot.png)"), "{text}");
+        assert_eq!(
+            resp.raw.as_ref().unwrap()["items"][0]["attachments"]["count"],
+            4
+        );
+        let (_, resp) = show("40").await;
+        let text = printed_text(&resp);
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("- f")).collect();
+        assert_eq!(lines.len(), 20, "{dep:?}");
+        assert!(
+            text.ends_with("\n- f19.png | image/png | 1 bytes\n5 more: page attachments --target files --page 40"),
+            "{dep:?} {text}"
+        );
+        r.mock.lock().unwrap().atts_refused = true;
+        let (code, resp) = show("10").await;
+        assert_eq!(code, 200, "{dep:?}");
+        let text = printed_text(&resp);
+        assert!(
+            text.lines()
+                .last()
+                .unwrap()
+                .starts_with("Attachments: could not be read (")
+                && text.contains("(403)"),
+            "{dep:?} {text}"
+        );
     }
 }

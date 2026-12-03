@@ -30,6 +30,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # または datacenter
+         # attachment_max: 20971520        # 返す添付ファイルの上限（バイト、既定 20 MiB）
          # path: /confluence               # コンテキストパスの下にある Data Center
          credentials:                      # Cloud
            email: "{confluence/email}"
@@ -47,7 +48,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # インスタンスで Mermaid を描くマクロ
-             allow: [read, comment, create, update]
+             allow: [read, attachment, comment, create, update]
    ```
 
 2. ホストで認証情報を入れる。
@@ -92,6 +93,9 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
    sgw-agent confluence page create --target handbook --parent 777 --title "Notes" --body "<p>Hello</p>"
    sgw-agent confluence page show --target handbook --page 778 --storage     # ストレージ形式と版
    sgw-agent confluence page update --target handbook --page 778 --version 3 --body "<p>New text</p>"
+   sgw-agent confluence page attachments --target handbook --page 123
+   sgw-agent confluence attachment get --target handbook --page 123 --name "Login flow"     # draw.io の図を XML で
+   sgw-agent confluence attachment get --target handbook --page 123 --name shot.png --out shot.png
    ```
 
 ## コマンド
@@ -104,6 +108,8 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`） | `read` |
 | `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
 | `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
+| `page attachments --page <id> [--limit <n>] [--cursor <c>]` — ページの添付ファイルを 1 行ずつ: `id \| メディアタイプ \| 大きさ \| updated <日時> by <人> \| ファイル名`。一度に 50（最大 100） | `read` |
+| `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — そのページの添付ファイル 1 つ。テキストは表示し、それ以外は `--out` が要る（[添付ファイル](#添付ファイル)） | `attachment` |
 | `page comment --page <id> --text <text>` — プレーンテキスト。1 行が 1 段落 | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` を渡すと、その間に変わったページは拒否する | `update` |
@@ -150,8 +156,34 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 - ページ id はページの URL にある数字。文字列で書く: `["123456"]`
 - ページの場所は呼び出しの時点で確かめる。除外したツリーの下へ移されたページは除外される
 - 除外したページは、id で指定すれば拒否し（存在しないページと同じ拒否）、一覧と検索からは除く。
-  ほかのページ経由でも読めない。本文はストレージ形式でだけ読み、インクルードはそこでは相手のタイトルで、本文ではない。エクスポートと添付ファイルのコマンドはない
+  ほかのページ経由でも読めない。本文はストレージ形式でだけ読み、インクルードはそこでは相手のタイトルで、本文ではない。その添付ファイルも、id でも名前でも、一覧にも取得にも出さない（拒否は同じ）。エクスポートのコマンドはない
 - 書き込みは読める場所に限る。サイドカーは書く直前にもう一度ページの場所を確かめる。`--parent` の無い新しいページはスペースの最上位に置かれ、`write.trees` があれば拒否する
+
+## 添付ファイル
+
+#685。一覧は `read`、取得は `attachment` が要る。`attachment` は対象の `allow` に書かない限り無効。
+
+- `attachment get` はそのページ自身の添付ファイルの中から探し（`--id`、または `--name` に完全一致、無ければ `--name` に `.drawio` を付けた名前）、ページと名前からダウンロードする。ほかのページの添付ファイルの id は見つからない。対象の外のページは、存在しないページと同じく拒否する
+- 上限は `relay.sidecars.<name>.attachment_max` バイト（既定 20 MiB、最大 23 MiB）。超えるものは拒否する（413）。一覧が大きさを示していればダウンロードの前に断る
+- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを表示し、ファイルは `--out` の場所にだけ書く。既存のファイルは `--force` なしでは上書きせず、`..` を含むパスとシステムのディレクトリの下には書かない
+- draw.io のファイル（`application/vnd.jgraph.mxfile`、`.drawio`、中身が `<mxfile`）は、圧縮された図を展開した XML で返す（`drawio: expanded`）。図形、線、ラベルを読める。draw.io マクロは図の名前を拡張子なしで持つ: `page show` の `[drawio: Login flow]` は `attachment get --name "Login flow"`
+- 中身はアップロードした人のもの。ページの本文と同じく信用しない
+
+`page show`（テキスト）の最後に添付ファイルを示す:
+
+```text
+Attachments: 4
+- Login flow | application/vnd.jgraph.mxfile | 2210 bytes | referenced
+- notes.md | text/markdown | 7 bytes
+…
+5 more: page attachments --target handbook --page 123
+```
+
+最初の 20 個まで。本文が使っているもの（画像、リンク、draw.io マクロ）には `referenced` を付ける。一覧を読めないときは 1 行でそう伝え、ページは表示する。項目の `attachments`（`count`、`more`、`shown`）にも同じものが入る。
+
+本文のテキストはリンク先も示す: リンクは `[text](page: <タイトル>)`、`[text](attachment: <ファイル>)`（ほかのページのものは `… on page: <タイトル>`）、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。図のマクロは自身のパラメータを付ける: draw.io の `diagramName`（`[drawio: <name>]`）、`mermaid`、`mermaid-cloud`、`mermaid-macro`、`mermaid-diagram` のうちファイルを指すもの（`filename`、`attachment`、`name`）。ほかのマクロのパラメータと、`inc-drawio`（ほかのページの図）のものは出さない。
+
+ソースを添付ファイルに置く Mermaid アプリは、パラメータにそのファイルが出るので `attachment get` で取る。マクロの代わりにソースを読む設定（読み取り用の `body.mermaid`）はまだ無い。アプリがどこに置くかを実機で確かめてから。
 
 ## ページの本文
 
@@ -186,6 +218,8 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | インクルード先のページ | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | 自分のページ | `authorId` と現在のユーザーの `accountId` | `history.createdBy.userKey` と `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| 添付ファイル（#685） | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
+| 添付ファイルの中身 | `GET /wiki/download/attachments/{page}/{name}`（リダイレクトはたどらない） | `GET /download/attachments/{page}/{name}` |
 
 Data Center は `host` のルートにあるものとして呼ぶ（`https://<host>/rest/api/…`）。`path` を
 書くとその下を呼ぶ（`path: /confluence` なら `https://<host>/confluence/rest/api/…`。`sgw check` も）。

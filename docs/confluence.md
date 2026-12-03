@@ -31,6 +31,7 @@ Data Center; the agent's commands are the same for both.
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # or datacenter
+         # attachment_max: 20971520        # the largest attachment returned, bytes (20 MiB)
          # path: /confluence               # Data Center under a context path
          credentials:                      # Cloud
            email: "{confluence/email}"
@@ -48,7 +49,7 @@ Data Center; the agent's commands are the same for both.
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # what the instance draws Mermaid with
-             allow: [read, comment, create, update]
+             allow: [read, attachment, comment, create, update]
    ```
 
 2. The credential, on the host.
@@ -93,6 +94,9 @@ Data Center; the agent's commands are the same for both.
    sgw-agent confluence page create --target handbook --parent 777 --title "Notes" --body "<p>Hello</p>"
    sgw-agent confluence page show --target handbook --page 778 --storage     # its storage form and version
    sgw-agent confluence page update --target handbook --page 778 --version 3 --body "<p>New text</p>"
+   sgw-agent confluence page attachments --target handbook --page 123
+   sgw-agent confluence attachment get --target handbook --page 123 --name "Login flow"     # a draw.io diagram, as XML
+   sgw-agent confluence attachment get --target handbook --page 123 --name shot.png --out shot.png
    ```
 
 ## Commands
@@ -105,6 +109,8 @@ Data Center; the agent's commands are the same for both.
 | `page children --under <id>` — the direct children, each with how many it has; a line each, `id title (N children)` | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`); with `--json` the next-page cursor and any note are in the `message` field | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
+| `page attachments --page <id> [--limit <n>] [--cursor <c>]` — a page's attachments, a line each: `id \| media type \| size \| updated <when> by <who> \| file name`; 50 at a time (at most 100) | `read` |
+| `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — one attachment of that page: text is printed, anything else needs `--out` ([Attachments](#attachments)) | `attachment` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` refuses it if the page changed | `update` |
@@ -155,10 +161,55 @@ A target is one space. Its keys:
   excluded.
 - An excluded page is refused by id (the same refusal as a page that does not exist), left out of
   lists and searches, and not readable through another page: a page is read in storage format
-  only, where an include is the other page's title, not its text. There is no export or
-  attachment command.
+  only, where an include is the other page's title, not its text. Its attachments are neither
+  listed nor fetched, by id or by name, with the same refusal. There is no export command.
 - A write goes only where reading is allowed too. The sidecar checks the page again just before
   it writes. A new page without `--parent` goes to the space's top, which `write.trees` excludes.
+
+## Attachments
+
+#685. Listing them needs `read`; fetching one needs `attachment`, off unless the target's `allow`
+names it.
+
+- `attachment get` looks for the attachment among that page's own (by `--id`, or `--name`
+  exactly, else `--name` with `.drawio` after it) and downloads it by the page and its name. An
+  id of another page's attachment is not found; a page outside the target is refused as a missing
+  one.
+- At most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at most 23 MiB); one
+  larger is refused (413), before the download when the listing says its size.
+- Text (a text media type or extension, valid UTF-8) comes as `text`; anything else as
+  `content_base64`. `sgw-agent` prints text, and writes a file only where `--out` says: not over
+  an existing file without `--force`, never with `..` or under a system directory.
+- A draw.io file (`application/vnd.jgraph.mxfile`, `.drawio`, or `<mxfile` content) comes as its
+  XML with compressed diagrams expanded (`drawio: expanded`), so shapes, edges and labels can be
+  read. The draw.io macro names its diagram without the extension: `[drawio: Login flow]` in
+  `page show` is `attachment get --name "Login flow"`.
+- Content is whatever was uploaded: untrusted, like page text.
+
+`page show` (text) ends with what is attached:
+
+```text
+Attachments: 4
+- Login flow | application/vnd.jgraph.mxfile | 2210 bytes | referenced
+- notes.md | text/markdown | 7 bytes
+…
+5 more: page attachments --target handbook --page 123
+```
+
+The first 20, `referenced` where the page's own text uses it (an image, a link, a draw.io macro).
+When the list cannot be read, one line says so, and the page is still shown. The item carries the
+same as `attachments` (`count`, `more`, `shown`).
+
+The text also shows where things point: a link as `[text](page: <title>)`,
+`[text](attachment: <file>)` (`… on page: <title>` for another page's) or `[text](<address>)`; an
+image as `![name](attachment: <file>)` or `![image](<address>)`; a diagram macro with its own
+parameters: draw.io's `diagramName` (`[drawio: <name>]`), and of `mermaid`, `mermaid-cloud`,
+`mermaid-macro`, `mermaid-diagram` the ones that name a file (`filename`, `attachment`, `name`).
+No other macro's parameters, and none of `inc-drawio` (a diagram of another page).
+
+A Mermaid app that keeps its source in an attachment shows the file in its parameters; fetch it
+with `attachment get`. Reading the source in place of the macro (`body.mermaid` for reading) is
+not done yet: where an app keeps it has to be checked on a real instance.
 
 ## Page bodies
 
@@ -206,6 +257,8 @@ exactly what was checked.
 | An include's page | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | Own pages | `authorId` against `accountId` of the current user | `history.createdBy.userKey` against `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| Attachments (#685) | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
+| An attachment's bytes | `GET /wiki/download/attachments/{page}/{name}` (no redirect followed) | `GET /download/attachments/{page}/{name}` |
 
 Data Center is reached at the root of `host` (`https://<host>/rest/api/…`), or under `path` when
 it is set (`path: /confluence`: `https://<host>/confluence/rest/api/…`, `sgw check` included).
