@@ -35,6 +35,8 @@ pub mod api;
 pub mod body;
 mod cursor;
 mod entities;
+/// #714: what `page show` says of the pages a page names, and of its macros
+pub mod links;
 /// #714: `page show --format markdown`
 pub mod markdown;
 pub mod storage;
@@ -406,35 +408,57 @@ fn line_headings(text: &str, at: &[usize]) -> Vec<(usize, String)> {
 }
 
 /// #714: the headings of a storage-format body: where each `<h1>`–`<h6>` starts, in characters,
-/// and its text.
+/// and its text. One pass over the body; what is in a CDATA section or a comment is not markup.
 fn raw_headings(raw: &str) -> Vec<(usize, String)> {
+    let b = raw.as_bytes();
     let mut out = Vec::new();
-    let mut chars = 0usize;
-    let mut last = 0usize;
-    for (b, _) in raw.match_indices("<h") {
-        let rest = &raw[b + 2..];
-        let Some(level) = rest.chars().next().filter(|c| ('1'..='6').contains(c)) else {
-            continue;
-        };
-        if !rest[1..].starts_with(['>', ' ', '\t', '\n', '\r']) {
+    let (mut i, mut chars, mut last) = (0usize, 0usize, 0usize);
+    // the heading open: its offset, its level, where its text starts
+    let mut open: Option<(usize, u8, usize)> = None;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
             continue;
         }
-        chars += raw[last..b].chars().count();
-        last = b;
-        let close = format!("</h{level}>");
-        let inner = rest
-            .find('>')
-            .and_then(|g| rest[g + 1..].find(&close).map(|e| &rest[g + 1..g + 1 + e]))
-            .unwrap_or_default();
-        let text: String = format!(
-            "{} {}",
-            "#".repeat(level.to_digit(10).unwrap_or(1) as usize),
-            storage::to_text(inner)
-        )
-        .chars()
-        .take(HEADING_MAX)
-        .collect();
-        out.push((chars, text.trim_end().to_string()));
+        let rest = &raw[i..];
+        let skip = |open: &str, close: &str| {
+            rest.starts_with(open)
+                .then(|| rest.find(close).map_or(rest.len(), |e| e + close.len()))
+        };
+        if let Some(n) = skip("<![CDATA[", "]]>").or_else(|| skip("<!--", "-->")) {
+            i += n;
+            continue;
+        }
+        if let Some((at, level, from)) = open {
+            if rest.starts_with("</h") && b.get(i + 3) == Some(&level) {
+                let text: String = format!(
+                    "{} {}",
+                    "#".repeat((level - b'0') as usize),
+                    storage::to_text(&raw[from..i])
+                )
+                .chars()
+                .take(HEADING_MAX)
+                .collect();
+                out.push((at, text.trim_end().to_string()));
+                open = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'h')
+            && matches!(b.get(i + 2), Some(b'1'..=b'6'))
+            && matches!(b.get(i + 3), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            let Some(gt) = rest.find('>') else { break };
+            chars += raw[last..i].chars().count();
+            last = i;
+            if !rest[..gt].ends_with('/') {
+                open = Some((chars, b[i + 2], i + gt + 1));
+            }
+            i += gt + 1;
+            continue;
+        }
+        i += 1;
     }
     out
 }
@@ -881,12 +905,19 @@ impl Confluence {
         }
         // the storage form, for an update; an include in it is a title, not the other page
         let (key, content, heads) = if format == Format::Raw {
-            let heads = raw_headings(raw);
+            // #714: read only for an outline
+            let heads = if flag("outline") {
+                raw_headings(raw)
+            } else {
+                Vec::new()
+            };
             ("storage", raw.to_string(), heads)
         } else {
+            // #714: the pages it names, looked up: named only inside the target
+            let ctx = self.link_ctx(call, &api, &id, raw).await?;
             let (mut text, at) = match format {
-                Format::Text => storage::text_and_headings(raw),
-                _ => markdown::to_markdown(raw),
+                Format::Text => storage::text_with(raw, &ctx),
+                _ => markdown::to_markdown(raw, Some(&ctx)),
             };
             // #685: what is attached to it, at the end of its text: metadata, under `read`,
             // of this page only, which the target admits
@@ -1000,6 +1031,44 @@ impl Confluence {
             items: vec![item(&p, data)],
             data: None,
         })
+    }
+
+    /// #714: what `page show` knows of the pages page `id`'s body names: the first
+    /// [`links::LOOKUP_MAX`] of them, in its order, each looked up and held to the read rule.
+    /// One not found, outside, in another space, or whose lookup failed is not named; nothing of
+    /// a lookup's answer is passed on.
+    async fn link_ctx(
+        &self,
+        call: &Call<'_>,
+        api: &Api<'_>,
+        id: &str,
+        raw: &str,
+    ) -> Result<links::Ctx, WireError> {
+        let s = Self::settings(call)?;
+        let mut ctx = links::Ctx {
+            page: id.to_string(),
+            target: call.target()?.name.clone(),
+            space: s.space.clone(),
+            host: call.service.host.clone(),
+            ..links::Ctx::default()
+        };
+        let rule = s.read_rule();
+        for r in links::refs(raw, &ctx).into_iter().take(links::LOOKUP_MAX) {
+            let found = match &r {
+                links::Ref::Title { space, title } if *space == s.space => {
+                    api.page_by_title(space, title).await.ok().flatten()
+                }
+                links::Ref::Title { .. } => None,
+                links::Ref::Id(x) => Some(x.clone()),
+            };
+            let Some(pid) = found else { continue };
+            if let Ok(Some(p)) = api.page(&pid, false).await {
+                if p.id == pid && p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()) {
+                    ctx.inside.insert(r, (p.id.clone(), p.title.clone()));
+                }
+            }
+        }
+        Ok(ctx)
     }
 
     /// #685: page `id` as the read rule admits it now, or the one refusal a page that is not
@@ -1367,7 +1436,7 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max`. Markdown shows a link as `[text](page: <title>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`; Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max`. Markdown shows a link as `[text](page: <title>, id <id>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, child-page and page-tree macros as the command that lists them; a page outside the target as `(page outside the target)`, never its title; Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
              - `sgw-agent {name} page attachments --target <t> --page <id> [--limit <n>] [--cursor <c>]` lists a page's attachments, a line each: id | media type | size | updated <when> by <who> | file name (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed, anything else is saved under ~/sekimore-files (by its name, or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
@@ -1467,7 +1536,7 @@ impl Builtin for Confluence {
             },
             target(
                 "page show",
-                "Show a page as text",
+                "Show a page as Markdown, text, or its storage format",
                 READ,
                 vec![
                     page(),

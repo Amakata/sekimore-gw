@@ -1185,10 +1185,12 @@ async fn a_page_in_the_space_reads_as_text_and_an_include_brings_nothing_in() {
         let text = p["text"].as_str().unwrap();
         assert!(text.starts_with("# Guide\n\nRead this."), "{dep:?} {text}");
         // the include names the excluded page; its text stays out
+        // #714: the included page is excluded: neither its text nor its title
         assert!(
-            text.contains("[include]\n[Secret child](page: Secret child)"),
+            text.contains("[include: page outside the target]"),
             "{text}"
         );
+        assert!(!text.contains("Secret child"), "{text}");
         assert!(!raw.to_string().contains(SECRET), "{dep:?} {raw}");
     }
 }
@@ -1220,7 +1222,7 @@ async fn a_page_shows_in_each_format_and_an_include_stays_a_title() {
         let md = printed_text(&resp);
         assert_eq!(
             md,
-            "# Intro\n\nSome **bold** and [a link](https://x.example/).\n\n1. one\n2. two\n\n| k | v |\n| --- | --- |\n| a | 1 |\n\n```sh\necho hi\n```\n\n[include]\n[Secret child](page: Secret child)\n\n## End\n\nAttachments: 0",
+            "# Intro\n\nSome **bold** and [a link](https://x.example/).\n\n1. one\n2. two\n\n| k | v |\n| --- | --- |\n| a | 1 |\n\n```sh\necho hi\n```\n\n[include: page outside the target]\n\n## End\n\nAttachments: 0",
             "{dep:?}"
         );
         let (_, resp) = printed(json!({"format": "markdown"})).await;
@@ -1229,7 +1231,8 @@ async fn a_page_shows_in_each_format_and_an_include_stays_a_title() {
         let text = printed_text(&resp);
         assert!(
             text.starts_with("# Intro\nSome bold and a link.\n- one\n- two")
-                && text.contains("[include]\nSecret child"),
+                && text.contains("[include: page outside the target]")
+                && !text.contains("Secret child"),
             "{dep:?} {text}"
         );
         assert_eq!(resp.raw.as_ref().unwrap()["items"][0]["format"], "text");
@@ -4315,4 +4318,132 @@ async fn a_download_sent_to_sign_in_says_so() {
         let e = resp.error.unwrap();
         assert!(e.contains("sign-in page") && e.contains("sgw check"), "{e}");
     }
+}
+
+/// #714: in Markdown and text, a page another names is named — title and id — only when it is
+/// inside the target; one outside (excluded, another space), by `ri:page`, by this site's address
+/// or in a macro's parameters, is "a page outside the target" with nothing of it. The macros
+/// described say what they show and how to see it. Raw is the storage as it is.
+#[tokio::test]
+async fn links_and_macros_name_only_what_is_inside_the_target() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = concat!(
+            r#"<p>A <ac:link><ri:page ri:content-title="Writable"/></ac:link>"#,
+            r#" B <ac:link><ri:page ri:content-title="Secret child"/><ac:plain-text-link-body><![CDATA[secret]]></ac:plain-text-link-body></ac:link>"#,
+            r#" C <ac:link><ri:page ri:content-title="Secret child"/></ac:link>"#,
+            r#" D <ac:link><ri:page ri:space-key="XX" ri:content-title="Other space"/></ac:link>"#,
+            r#" E <a href="https://wiki.test/wiki/spaces/HB/pages/40/Writable">w</a>"#,
+            r#" F <a href="https://wiki.test/wiki/spaces/HB/pages/21/Secret+child">s</a>"#,
+            r#" G <a href="https://wiki.test/pages/viewpage.action?pageId=50"></a></p>"#,
+            r#"<ac:structured-macro ac:name="jira"><ac:parameter ac:name="key">OPS-1</ac:parameter><ac:parameter ac:name="serverId">abc-123</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="status"><ac:parameter ac:name="title">Done</ac:parameter><ac:parameter ac:name="colour">Green</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="children"/>"#,
+            r#"<ac:structured-macro ac:name="children"><ac:parameter ac:name="page"><ac:link><ri:page ri:content-title="Writable"/></ac:link></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="children"><ac:parameter ac:name="page"><ac:link><ri:page ri:content-title="Secret child"/></ac:link></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="pagetree"><ac:parameter ac:name="root">@self</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="recently-updated"/>"#,
+            r#"<ac:structured-macro ac:name="view-file"><ac:parameter ac:name="name"><ri:attachment ri:filename="spec.pdf"/></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="view-file"><ac:parameter ac:name="name"><ri:attachment ri:filename="hidden.pdf"><ri:page ri:content-title="Secret child"/></ri:attachment></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">sh</ac:parameter><ac:plain-text-body><![CDATA[make]]></ac:plain-text-body></ac:structured-macro>"#,
+        )
+        .into();
+        let show = |format: &str| {
+            call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "11", "format": format}),
+                "hb",
+            )
+        };
+        let (code, resp) = show("markdown").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let md = printed_text(&resp);
+        for want in [
+            "A [Writable](page: Writable, id 40)",
+            "B secret (page outside the target)",
+            "C (page outside the target)",
+            "D (page outside the target)",
+            "E [w](page: Writable, id 40)",
+            "F s (page outside the target)",
+            "G (page outside the target)",
+            "[jira: OPS-1]",
+            "[status: Done (Green)]",
+            "[child pages: page children --target hb --under 11]",
+            "[child pages: page children --target hb --under 40]",
+            "[child pages of a page outside the target]",
+            "[page tree: page tree --target hb --under 11]",
+            "[recently updated pages: page list --target hb --sort updated]",
+            "[view-file: spec.pdf]",
+            "[view-file: a file of a page outside the target]",
+            "```sh\nmake\n```",
+        ] {
+            assert!(md.contains(want), "{dep:?} {want}\n---\n{md}");
+        }
+        let (_, resp) = show("text").await;
+        let text = printed_text(&resp);
+        for want in [
+            "A Writable B secret (page outside the target) C (page outside the target) D (page outside the target) E w F s G",
+            "[jira: OPS-1]",
+            "[child pages of a page outside the target]",
+            "[view-file: a file of a page outside the target]",
+        ] {
+            assert!(text.contains(want), "{dep:?} {want}\n---\n{text}");
+        }
+        for resp in [show("markdown").await.1, show("text").await.1] {
+            for json in [false, true] {
+                let out = render_target_reply(&resp, json).unwrap();
+                for not in [
+                    "Secret child",
+                    "Secret+child",
+                    "pages/21",
+                    "Other space",
+                    "pageId=50",
+                    "hidden.pdf",
+                    "abc-123",
+                    "\"21\"",
+                ] {
+                    assert!(!out.contains(not), "{dep:?} {not}\n---\n{out}");
+                }
+            }
+        }
+        // raw is the storage as it is, to edit
+        let (_, resp) = show("raw").await;
+        assert!(resp.raw.unwrap()["items"][0]["storage"]
+            .as_str()
+            .unwrap()
+            .contains("Secret child"));
+    }
+}
+
+/// #714: the pages a body names are looked up the first 20 only, in its order: the rest are
+/// said to be outside, every time alike.
+#[tokio::test]
+async fn only_the_first_pages_named_are_looked_up() {
+    let r = start(Dep::DataCenter).await;
+    {
+        let mut m = r.mock.lock().unwrap();
+        let mut body = String::new();
+        for i in 0..25 {
+            let id = format!("{}", 300 + i);
+            m.pages.insert(
+                id,
+                page("HB", Some("10"), &format!("Named {i:02}"), &["public"]),
+            );
+            body.push_str(&format!(
+                r#"<p><ac:link><ri:page ri:content-title="Named {i:02}"/></ac:link></p>"#
+            ));
+        }
+        m.pages.get_mut("11").unwrap().body = body;
+    }
+    let (code, resp) = show_page(&r, "11", json!({})).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let md = printed_text(&resp);
+    assert!(md.contains("[Named 19](page: Named 19, id 319)"), "{md}");
+    assert!(
+        md.contains("\n\n(page outside the target)\n\n") && !md.contains("Named 20"),
+        "{md}"
+    );
+    let (_, again) = show_page(&r, "11", json!({})).await;
+    assert_eq!(printed_text(&again), md);
 }

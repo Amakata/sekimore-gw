@@ -207,12 +207,37 @@ again with each part of a page shown in parts: if attachments changed meanwhile,
 too; compare `size` and `version` across parts. The item carries the
 same as `attachments` (`count`, `more`, `shown`).
 
-Markdown also shows where things point: a link as `[text](page: <title>)`,
-`[text](attachment: <file>)` (`… on page: <title>` for another page's) or `[text](<address>)`; an
-image as `![name](attachment: <file>)` or `![image](<address>)`; a diagram macro with its own
-parameters: draw.io's `diagramName` (`[drawio: <name>]`), and of `mermaid`, `mermaid-cloud`,
-`mermaid-macro`, `mermaid-diagram` the ones that name a file (`filename`, `attachment`, `name`).
-No other macro's parameters, and none of `inc-drawio` (a diagram of another page).
+Markdown also shows where things point: a link as `[text](page: <title>, id <id>)`,
+`[text](attachment: <file>)` or `[text](<address>)`; an image as `![name](attachment: <file>)` or
+`![image](<address>)`.
+
+**A page is named only inside the target** (#714). The pages a body names — by `ri:page`, by an
+address of this site (`…/pages/<id>/…`, `pageId=<id>`, `/display/<space>/<title>`), or in a
+macro's parameters — are looked up, the first 20 in the body's order. One inside the target shows
+its title and id; any other (outside or excluded, in another space, a blog post, not there, past
+the 20th, or whose lookup failed) shows its link text and `(page outside the target)`, with
+nothing of its title, id or address. A file of such a page is `(a file of a page outside the
+target)`. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
+
+Macros described by an allowlist of their parameters, in Markdown and text:
+
+| Macro | Shown |
+|---|---|
+| `jira` | `[jira: <key>]`, `[jira: jql=<query>]` |
+| `status` | `[status: <title> (<colour>)]` |
+| `children`, `subpage_list` | `[child pages: page children --target <t> --under <id>]` (this page, or the one it names when inside) |
+| `pagetree` | `[page tree: page tree --target <t> [--under <id>]]` |
+| `recently-updated` | `[recently updated pages: page list --target <t> --sort updated]` |
+| `view-file`, `image` | `[view-file: <file>]`; another page's only when inside the target |
+| `drawio`, `drawio-sketch` | `[drawio: <diagram>]` |
+| `mermaid`, `mermaid-cloud`, `mermaid-macro`, `mermaid-diagram` | a `mermaid` block of its source; else the file it names |
+| any other | `[name]`; the pages its parameters name as above (`[include: page outside the target]`) |
+
+Markdown escapes the page's text where it would be read as markup: `<` as `&lt;`, a line's leading
+`#` or `>`, and `[ ] ( )` in a link's text and target (not inside code). Control characters,
+bidirectional overrides and invisible marks are left out of Markdown and text (not of `raw`,
+which is sent back as `--body`). A table shows at most 64 columns; lists indent at most 10 levels
+and quotes nest 5; Markdown larger than four times the storage (and 64 KiB) is cut, and says so.
 
 A Mermaid app that keeps its source in an attachment shows the file in its parameters; fetch it
 with `attachment get`. Reading the source in place of the macro (`body.mermaid` for reading) is

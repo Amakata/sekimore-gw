@@ -182,7 +182,13 @@ Attachments: 4
 
 最初の 20 個まで。本文が使っているもの（画像、リンク、draw.io マクロ）には `referenced` を付ける。一覧を読めないときは 1 行でそう伝え、ページは表示する。部分ごとに表示するときは部分ごとに一覧を読み直すので、その間に添付ファイルが変わると `size` も変わる。部分どうしの `size` と `version` を比べる。項目の `attachments`（`count`、`more`、`shown`）にも同じものが入る。
 
-Markdown ではリンク先も示す: リンクは `[text](page: <タイトル>)`、`[text](attachment: <ファイル>)`（ほかのページのものは `… on page: <タイトル>`）、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。図のマクロは自身のパラメータを付ける: draw.io の `diagramName`（`[drawio: <name>]`）、`mermaid`、`mermaid-cloud`、`mermaid-macro`、`mermaid-diagram` のうちファイルを指すもの（`filename`、`attachment`、`name`）。ほかのマクロのパラメータと、`inc-drawio`（ほかのページの図）のものは出さない。
+Markdown ではリンク先も示す: リンクは `[text](page: <タイトル>, id <id>)`、`[text](attachment: <ファイル>)`、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。
+
+**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順に最初の 20 個を調べる。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、21 個目以降、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。テキスト形式も同じ。`raw` はストレージ形式そのまま。
+
+パラメータの許可リストで示すマクロ（Markdown とテキスト）: `jira`（`[jira: <key>]`、`[jira: jql=<query>]`）、`status`（`[status: <title> (<colour>)]`）、`children`・`subpage_list`（`[child pages: page children --target <t> --under <id>]`）、`pagetree`（`[page tree: page tree --target <t> [--under <id>]]`）、`recently-updated`（`[recently updated pages: page list --target <t> --sort updated]`）、`view-file`・`image`（`[view-file: <file>]`。ほかのページのものは対象の中のときだけ）、`drawio`（`[drawio: <diagram>]`）、Mermaid（ソースがあれば `mermaid` ブロック、無ければファイル名）。それ以外は `[name]` と、パラメータが指すページを上のとおり（`[include: page outside the target]`）。
+
+Markdown ではページの文字をマークアップとして読まれないようにエスケープする: `<` は `&lt;`、行頭の `#` と `>`、リンクの文字と行き先の `[ ] ( )`（コードの中はしない）。制御文字、双方向の上書き、見えない記号は Markdown とテキストから除く（`raw` からは除かない。`--body` で送り返すため）。表は 64 列まで、リストの字下げは 10 段、引用の入れ子は 5 段まで。Markdown がストレージ形式の 4 倍（と 64 KiB）を超えるときは切り、そう書く。
 
 ソースを添付ファイルに置く Mermaid アプリは、パラメータにそのファイルが出るので `attachment get` で取る。マクロの代わりにソースを読む設定（読み取り用の `body.mermaid`）はまだ無い。アプリがどこに置くかを実機で確かめてから。
 

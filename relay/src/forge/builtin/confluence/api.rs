@@ -143,6 +143,9 @@ pub struct Api<'a> {
     up: &'a Upstream,
     pub deployment: Deployment,
     auth: String,
+    /// #714: Cloud's space ids by key, as read in this call: a page that names many pages by
+    /// title looks each up in the same space
+    space_ids: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 fn id_of(v: &Value) -> Option<String> {
@@ -272,6 +275,7 @@ impl<'a> Api<'a> {
             up: call.upstream,
             deployment,
             auth,
+            space_ids: Default::default(),
         })
     }
 
@@ -573,6 +577,23 @@ impl<'a> Api<'a> {
 
     /// A Cloud space's id, from its key.
     async fn cloud_space_id(&self, key: &str) -> Result<String, WireError> {
+        if let Some(id) = self
+            .space_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            return Ok(id.clone());
+        }
+        let id = self.cloud_space_id_read(key).await?;
+        self.space_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), id.clone());
+        Ok(id)
+    }
+
+    async fn cloud_space_id_read(&self, key: &str) -> Result<String, WireError> {
         let v = self
             .get_ok(
                 &format!("/wiki/api/v2/spaces?keys={}", enc(key)),
