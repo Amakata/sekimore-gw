@@ -363,8 +363,13 @@ relay:
 
 The compose service runs next to the gateway, on the internal network, with the socket volume.
 It is named `sekimore-<name>`, `<name>` being the key under `relay.sidecars`. `sgw recreate`
-recreates (`docker compose up -d --force-recreate --no-deps`) every such service the compose
-declares, running or not, and no other: not dev, and not a service outside the convention. What
+recreates (`docker compose up -d --force-recreate --no-deps`), after the gateway, every sidecar
+service the compose declares, running or not: such a service, one on the gateway's image with a
+`restart:` policy (a one-shot job is not a sidecar), and one that mounts the volume the gateway
+keeps the sockets in (`/run/sekimore-sidecars`). Never dev. `sgw restart` restarts the same
+services' running containers. Each container is named; one not running a few seconds later, not
+recreated, or crash-looping is named on stderr, and the exit status is 1. `--sidecars` acts on
+them alone. What
 a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot lose. (A
 built-in keeps one thing between calls: its pace, below. That is not data, and a fresh start
 after a recreate is right.) A
@@ -532,7 +537,7 @@ setting the kind does not have. `host`, `path`, `deployment`, `timezone`, `attac
 out of `path` is not sent.
 
 It runs as its own compose service, only when configured: the operator adds it with the config,
-and `sgw recreate` recreates it like any `sekimore-<name>` service. Put it in
+and `sgw recreate` recreates it like every sidecar service. Put it in
 `docker-compose.relay.yml`, beside `sekimore-github`: `sgw update --apply` moves every
 `sekimore-gw` image pin there with the gateway's, so the sidecar stays on the gateway's version.
 
