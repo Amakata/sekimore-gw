@@ -205,6 +205,9 @@ pub struct CommandReply {
     pub items: Option<Vec<ScopedItem>>,
     #[serde(default)]
     pub calls: Vec<CallRecord>,
+    /// #718: a built-in's warning for the gateway's log (its service limited calls repeatedly)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Holds a sidecar's `/describe` to the configuration. A failure says what is wrong, for the
@@ -794,6 +797,10 @@ impl CommandSidecar {
             }
             self.audit
                 .log_edge(paths::SIDECAR_API, "api_call", Actor::System, &fields);
+        }
+        // #718: a built-in's 429 says its wait in a form the audit reads
+        if self.builtin.is_some() {
+            super::builtin::pace::on_reply(&self.audit, &self.name, command, &reply);
         }
         if let Some(what) = &reply.unsupported {
             // read the describe again next time, in case the sidecar is replaced

@@ -1516,3 +1516,55 @@ pub fn relays_for(
 }
 /// #345: the checklist issue #60 carries.
 pub const TASK_BODY: &str = "## Deploy\n\n- [ ] build\n- [x] push image\n- Staging\n  - [ ] smoke test\n- Production\n  - [ ] smoke test\n";
+
+/// `sgw-agent <sidecar> …` as the agent runs it: the process, its stdout, stderr and exit code,
+/// against the gateway's API, with the relays file `sgw-agent setup` would save.
+pub struct AgentCli {
+    _dir: tempfile::TempDir,
+    pub env_file: std::path::PathBuf,
+    pub relays: std::path::PathBuf,
+}
+
+pub async fn agent_cli(f: &ApiFixture) -> AgentCli {
+    let dir = tempfile::tempdir().unwrap();
+    let (code, resp) = post(f.addr, "/relays", Some(&f.token), &ApiRequest::default()).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let relays = dir.path().join("relays.json");
+    std::fs::write(&relays, resp.raw.unwrap().to_string()).unwrap();
+    let env_file = dir.path().join("env");
+    std::fs::write(
+        &env_file,
+        format!(
+            "SEKIMORE_ENDPOINT=http://{}\nSEKIMORE_TOKEN={}\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n",
+            f.addr, f.token
+        ),
+    )
+    .unwrap();
+    AgentCli {
+        _dir: dir,
+        env_file,
+        relays,
+    }
+}
+
+pub async fn sgw_agent(cli: &AgentCli, args: &[&str]) -> (i32, String, String) {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
+    c.env_remove("SEKIMORE_TOKEN")
+        .env_remove("SEKIMORE_TOKEN_EXPIRES")
+        .env_remove("SEKIMORE_ENDPOINT")
+        .env_remove("SEKIMORE_ENV_OVERRIDE")
+        .env_remove("SEKIMORE_REPO")
+        .env("SEKIMORE_AGENT_ENV_FILE", &cli.env_file)
+        .env("SEKIMORE_RELAYS_FILE", &cli.relays)
+        .env("SEKIMORE_LANG", "en")
+        .args(args);
+    // the gateway runs on this runtime; the child must not block one of its threads
+    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
+        .await
+        .unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}

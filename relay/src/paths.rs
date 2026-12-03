@@ -146,6 +146,8 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     // of a reply left out for the same reason
     (RELAY_SIDECAR, "target_refused"),
     (RELAY_SIDECAR, "item_left_out"),
+    // #718: a call refused as rate limited, by the service or by the built-in's pace
+    (RELAY_SIDECAR, "rate_limited"),
     (SIDECAR_API, "api_call"),
     // what a push made of the API, on the logical edge: the hop is on the api_call entries
     (RELAY_GITHUB_API, "pr_created"),

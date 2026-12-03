@@ -67,6 +67,8 @@ struct Mock {
     log: Vec<String>,
     /// The same, with the query
     full: Vec<String>,
+    /// #718: answer every request 429 with this Retry-After (an HTTP date)
+    limited: Option<String>,
     /// After this many requests to this path, move the page under the parent
     move_after: Option<(String, usize, String, String)>,
     comments: Vec<(String, String)>,
@@ -731,6 +733,15 @@ async fn mock_confluence(dep: Dep, state: Arc<Mutex<Mock>>) -> SocketAddr {
                             .strip_prefix(m.prefix.as_str())
                             .filter(|p| p.starts_with('/'))
                             .map(String::from);
+                        if let Some(at) = m.limited.clone() {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(429)
+                                    .header("retry-after", at)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
                         let (status, v) = match under {
                             None => (404, json!({"message": "not under the context path"})),
                             Some(_) if auth != want => (401, json!({"message": "unauthorized"})),
@@ -820,6 +831,8 @@ relay:
       host: {HOST}
       {path}
       deployment: {}
+      # #718: the mock answers as fast as it is asked; a tree of pages is many calls
+      rate: {{ per_second: 1000, burst: 1000 }}
       credentials: {credentials}
   project:
     name: case-confluence
@@ -974,6 +987,43 @@ fn audit(r: &Run) -> String {
 }
 
 const BOTH: [Dep; 2] = [Dep::Cloud, Dep::DataCenter];
+
+/// #718: Confluence's 429 with Retry-After as an HTTP date is the agent's error with the wait.
+#[tokio::test]
+async fn a_429_says_confluence_s_wait() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(90);
+        r.mock.lock().unwrap().limited = Some(
+            jiff::fmt::rfc2822::DateTimePrinter::new()
+                .timestamp_to_rfc9110_string(&at)
+                .unwrap(),
+        );
+        let cli = agent_cli(&r.f).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "confluence",
+                "page",
+                "show",
+                "--target",
+                "hb",
+                "--page",
+                "10",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0, "{dep:?} {out}");
+        assert!(out.is_empty(), "{out}");
+        // the date is to the second, and some of it has passed
+        let n: u64 = err
+            .strip_prefix("sgw-agent: rate limited by Confluence; retry after ")
+            .and_then(|e| e.strip_suffix(" s\n"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{dep:?} {err}"));
+        assert!((80..=90).contains(&n), "{dep:?} {err}");
+    }
+}
 
 #[tokio::test]
 async fn a_page_in_the_space_reads_as_text_and_an_include_brings_nothing_in() {

@@ -25,6 +25,7 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
          host: example.atlassian.net
          deployment: cloud                    # or datacenter
          # path: /jira                        # Data Center under a context path
+         # rate: { per_second: 10, burst: 20 }  # calls to Jira (default; 429s: docs/sidecar-protocol.md)
          credentials:                         # cloud
            email: "{jira/email}"
            api_token: "{jira/api_token}"

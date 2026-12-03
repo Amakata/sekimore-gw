@@ -43,6 +43,9 @@ struct Jira {
     seen: Vec<Seen>,
     /// answer every call 401, as Jira does a wrong or expired credential
     refuse_auth: bool,
+    /// #718: answer every call 429, as Data Center's rate limiting does: Retry-After and its
+    /// X-RateLimit-* headers
+    limited: bool,
     /// Cloud's next-page token, when not the default
     page_token: Option<String>,
     /// #666: the context path it is served under; anything outside it is a 404
@@ -511,6 +514,19 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             .map(String::from);
                         let (status, out) = match under {
                             None => (404, Value::Null),
+                            Some(_) if j.limited => {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(429)
+                                        .header("retry-after", "12")
+                                        .header("x-ratelimit-limit", "50")
+                                        .header("x-ratelimit-remaining", "0")
+                                        .header("x-ratelimit-fillrate", "10")
+                                        .header("x-ratelimit-interval-seconds", "1")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
                             Some(_) if j.refuse_auth && j.html_401 => {
                                 return Ok::<_, std::convert::Infallible>(
                                     Response::builder()
@@ -778,6 +794,34 @@ async fn verify_signs_in_with_the_deployment_s_credential() {
         })
     })
     .await;
+}
+
+/// #718: Jira's 429 is the agent's error with Jira's wait, on Cloud and Data Center alike, as
+/// `sgw-agent` prints it, with `--json` too.
+#[tokio::test]
+async fn a_429_says_jira_s_wait() {
+    for cloud in [true, false] {
+        let r = start(cloud).await;
+        let cli = agent_cli(&r.f).await;
+        r.jira.lock().unwrap().limited = true;
+        let show = ["jira", "issue", "show", "--target", "ops", "--key", "OPS-1"];
+        let (code, out, err) = sgw_agent(&cli, &show).await;
+        assert_ne!(code, 0, "cloud {cloud}: {out}");
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(
+            err, "sgw-agent: rate limited by Jira; retry after 12 s\n",
+            "cloud {cloud}"
+        );
+        // held back now: not asked again, and the wait is what is left of Jira's
+        let asked = r.jira.lock().unwrap().seen.len();
+        let (_, out, err) = sgw_agent(&cli, &[&show[..], &["--json"]].concat()).await;
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.starts_with("sgw-agent: rate limited by Jira; retry after 1"),
+            "{err}"
+        );
+        assert_eq!(r.jira.lock().unwrap().seen.len(), asked);
+    }
 }
 
 /// #666: Data Center under a context path: every call goes under it, `/verify` included, and the

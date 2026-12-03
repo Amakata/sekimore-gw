@@ -126,6 +126,9 @@ struct Mock {
     put_taken: bool,
     /// #675: fields a PUT drops, as Redmine does a field the account may not set
     ignores: Vec<String>,
+    /// #718: a Redmine behind a rate limit: every request is answered 429 with this
+    /// `Retry-After`
+    limited: Option<&'static str>,
 }
 
 /// #676: two trackers whose names differ only in case, as an instance may have
@@ -671,6 +674,16 @@ async fn start_mock(prefix: &str) -> (Shared, String) {
                                         .unwrap(),
                                 );
                             };
+                            if let Some(after) = m.limited {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(429)
+                                        .header("retry-after", after)
+                                        .header("x-ratelimit-remaining", "0")
+                                        .body(Full::new(Bytes::from_static(b"<html>busy</html>")))
+                                        .unwrap(),
+                                );
+                            }
                             if key != SECRET {
                                 (401, Value::Null)
                             } else if path == "/projects/5/wiki/Moved.json" {
@@ -1231,6 +1244,17 @@ async fn a_redmine_target_is_checked_when_loaded() {
             "      builtin: redmine\n",
             "      builtin: redmine\n      timezone: \"+0900\"\n",
             "is not a time zone",
+        ),
+        // #718: a pace the sidecar could not keep
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      rate: { per_second: 0, burst: 20 }\n",
+            "rate.per_second 0 is not a number of calls a second from 0.1 to 1000",
+        ),
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      rate: { per_second: 5, burst: 0 }\n",
+            "rate.burst 0 is not a number of calls from 1 to 10000",
         ),
     ] {
         let text = config(sock).replace(from, to);
@@ -1932,62 +1956,8 @@ async fn every_command_under_a_two_level_sub_uri() {
     assert_eq!(writes(&r), ["POST /a/redmine/issues.json"]);
 }
 
-/// `sgw-agent redmine …` as the agent runs it: the process, its stdout, stderr and exit code,
-/// against the gateway's API, with the relays file `sgw-agent setup` would save.
-struct Cli {
-    _dir: tempfile::TempDir,
-    env_file: PathBuf,
-    relays: PathBuf,
-}
-
-async fn cli_for(r: &Run) -> Cli {
-    let dir = tempfile::tempdir().unwrap();
-    let (code, resp) = post(
-        r.f.addr,
-        "/relays",
-        Some(&r.f.token),
-        &ApiRequest::default(),
-    )
-    .await;
-    assert_eq!(code, 200, "{:?}", resp.error);
-    let relays = dir.path().join("relays.json");
-    std::fs::write(&relays, resp.raw.unwrap().to_string()).unwrap();
-    let env_file = dir.path().join("env");
-    std::fs::write(
-        &env_file,
-        format!(
-            "SEKIMORE_ENDPOINT=http://{}\nSEKIMORE_TOKEN={}\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n",
-            r.f.addr, r.f.token
-        ),
-    )
-    .unwrap();
-    Cli {
-        _dir: dir,
-        env_file,
-        relays,
-    }
-}
-
-async fn sgw_agent(cli: &Cli, args: &[&str]) -> (i32, String, String) {
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
-    c.env_remove("SEKIMORE_TOKEN")
-        .env_remove("SEKIMORE_TOKEN_EXPIRES")
-        .env_remove("SEKIMORE_ENDPOINT")
-        .env_remove("SEKIMORE_ENV_OVERRIDE")
-        .env_remove("SEKIMORE_REPO")
-        .env("SEKIMORE_AGENT_ENV_FILE", &cli.env_file)
-        .env("SEKIMORE_RELAYS_FILE", &cli.relays)
-        .env("SEKIMORE_LANG", "en")
-        .args(args);
-    // the gateway runs on this runtime; the child must not block one of its threads
-    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
-        .await
-        .unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+async fn cli_for(r: &Run) -> AgentCli {
+    agent_cli(&r.f).await
 }
 
 /// What the agent sees: a page of only excluded issues prints no issue and where to go on; the
@@ -2058,6 +2028,79 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     assert_ne!(code, 0, "{out}");
     assert!(err.contains("is not one of"), "{err}");
     assert_eq!(writes(&r), ["PUT /issues/14.json"]);
+}
+
+/// #718: Redmine rate limits. The agent is told the wait, on stderr and in `--json`'s message;
+/// each refusal is audited with the sidecar, the command and the wait, the 429 with what Redmine
+/// said; repeated ones make a warning in `sgw check`'s line; and while the wait lasts nothing more
+/// is sent to Redmine.
+#[tokio::test]
+async fn a_rate_limit_is_said_with_its_wait_and_audited() {
+    let r = start().await;
+    let cli = cli_for(&r).await;
+    let list = ["redmine", "issue", "list", "--target", "ops"];
+    // a short wait: each next call waits it out and is answered 429 again
+    r.mock.lock().unwrap().limited = Some("1");
+    for _ in 0..3 {
+        let (code, out, err) = sgw_agent(&cli, &list).await;
+        assert_ne!(code, 0, "{out}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("rate limited by Redmine; retry after 1 s"),
+            "{err}"
+        );
+    }
+    let log = audit(&r);
+    let limited: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["event"] == "rate_limited")
+        .collect();
+    assert_eq!(limited.len(), 3, "{log}");
+    assert_eq!(limited[0]["sidecar"], "redmine");
+    assert_eq!(limited[0]["command"], "issue list");
+    assert_eq!(limited[0]["wait"], "1s");
+    let calls: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["event"] == "api_call" && v["status"] == "429")
+        .collect();
+    assert_eq!(calls.len(), 3, "{log}");
+    assert!(
+        calls[0]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("429; held back 1 s (retry-after: 1"),
+        "{log}"
+    );
+    // `sgw check`: the sidecar's line says the service limited calls repeatedly
+    let e = r.sidecar.verify("case-redmine").await.unwrap_err();
+    assert!(
+        e.message.starts_with("rate limited by Redmine; retry after 1 s; warning: Redmine rate limited 4 calls in the last 10 min"),
+        "{}",
+        e.message
+    );
+    // a long wait: the next call is refused without asking Redmine
+    r.mock.lock().unwrap().limited = Some("30");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (_, _, err) = sgw_agent(&cli, &list).await;
+    assert!(
+        err.contains("rate limited by Redmine; retry after 30 s"),
+        "{err}"
+    );
+    let asked = seen_count(&r);
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--json"]].concat()).await;
+    assert_ne!(code, 0, "{out}");
+    // with --json too: an error is the same line on stderr, nothing on stdout. The clock is the
+    // real one: some of the 30 s may have passed
+    assert!(out.is_empty(), "{out}");
+    let n: u64 = err
+        .strip_prefix("sgw-agent: rate limited by Redmine; retry after ")
+        .and_then(|e| e.strip_suffix(" s\n"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!((20..=30).contains(&n), "{err}");
+    assert_eq!(seen_count(&r), asked, "nothing sent while the wait lasts");
 }
 
 // ---- #676: ticket filters and the short item ----------------------------------------------

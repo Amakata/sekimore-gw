@@ -25,6 +25,7 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
          host: redmine.example.com
          # path: /redmine                     # when Redmine is served under a sub-URI
          # timezone: Asia/Tokyo               # the zone dates are read in (default UTC)
+         # rate: { per_second: 10, burst: 20 }  # calls to Redmine (default; 429s: docs/sidecar-protocol.md)
          credentials:
            api_key: "{redmine/api_key}"
      project:

@@ -41,6 +41,8 @@ pub struct Jira;
 pub const KIND: &str = "jira";
 const CLOUD: &str = "cloud";
 const DATACENTER: &str = "datacenter";
+/// #718: the POSTs that only read (`issue list` / `issue search`)
+const SEARCHES: &[&str] = &["/search", "/search/jql"];
 
 /// The settings of a target.
 const SETTINGS: &[&str] = &[
@@ -483,20 +485,19 @@ impl<'a> Api<'a> {
         body: Option<&Value>,
     ) -> Result<(u16, Value), WireError> {
         let path = format!("{}{path}", self.base());
-        self.call
-            .upstream
-            .send(
-                method,
-                &path,
-                &[
-                    ("Authorization", self.auth.as_str()),
-                    ("Accept", "application/json"),
-                    // DC refuses a write without it when XSRF checks are on
-                    ("X-Atlassian-Token", "no-check"),
-                ],
-                body,
-            )
-            .await
+        let headers = [
+            ("Authorization", self.auth.as_str()),
+            ("Accept", "application/json"),
+            // DC refuses a write without it when XSRF checks are on
+            ("X-Atlassian-Token", "no-check"),
+        ];
+        // #718: a search is a POST that reads; it is not the command's write
+        let up = &self.call.upstream;
+        if method == Method::POST && SEARCHES.iter().any(|s| path.ends_with(s)) {
+            up.send_read(method, &path, &headers, body).await
+        } else {
+            up.send(method, &path, &headers, body).await
+        }
     }
 
     /// A call that must succeed; any other answer is the agent's error, said in Jira's terms.
@@ -881,6 +882,7 @@ fn upstream_error(status: u16, v: &Value, what: &str) -> WireError {
             format!("{what} does not exist, or the sidecar's account cannot see it (404)"),
         ),
         400 => err(StatusCode::BAD_REQUEST, format!("Jira refused the request for {what} (400){said}")),
+        // a paced sidecar answers a 429 in Upstream::send (#718); this is for an unpaced client
         429 => err(StatusCode::TOO_MANY_REQUESTS, "Jira is rate limiting; wait and try again (429)"),
         s => err(StatusCode::BAD_GATEWAY, format!("Jira answered {s} for {what}{said}")),
     }
