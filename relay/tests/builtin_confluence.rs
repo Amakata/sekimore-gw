@@ -3647,7 +3647,18 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             "{dep:?} {printed}"
         );
         assert_eq!(item["complete"], true, "{dep:?} {item}");
-        assert!(printed.contains("\"complete\": true"), "{dep:?} {printed}");
+        // #745: one line naming it and its size, then the text; no JSON
+        let first = printed.lines().next().unwrap();
+        assert_eq!(
+            first,
+            format!(
+                "11  {}  ({} characters)",
+                item["title"].as_str().unwrap(),
+                item["size"]
+            ),
+            "{dep:?} {printed}"
+        );
+        assert!(!printed.contains("\"complete\""), "{dep:?} {printed}");
         // the outline: each heading where it starts, and a part from there
         let (_, resp) = show(json!({"outline": true})).await;
         let item = resp.raw.as_ref().unwrap()["items"][0].clone();
@@ -3691,15 +3702,16 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
     }
 }
 
-/// #699: the text a `page show` reply prints, after its JSON and before its message
+/// #699: the text a `page show` reply prints, after its line (#745) and before its message
 fn printed_text(resp: &ApiResponse) -> String {
     let printed = render_target_reply(resp, false).unwrap();
     let body = match &resp.message {
         Some(m) => printed.strip_suffix(&format!("\n{m}")).unwrap().to_string(),
         None => printed,
     };
-    let at = body.find("\n}\n\n").unwrap() + 4;
-    body[at..].to_string()
+    let (head, text) = body.split_once('\n').unwrap();
+    assert!(!head.starts_with('{'), "{body}");
+    text.to_string()
 }
 
 async fn show_page(r: &Run, page: &str, args: Value) -> (u16, ApiResponse) {

@@ -1958,7 +1958,7 @@ impl Jira {
             }
             text.push_str(&format!(
                 "\n## Attachments\n\n{}\n",
-                attachments_text.replace('<', "&lt;")
+                markdown::escape_text(&attachments_text)
             ));
             if want > 0 {
                 text.push_str(&format!("\n## Comments ({comments_head})\n"));

@@ -116,7 +116,7 @@ Data Center; the agent's commands are the same for both.
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` refuses it if the page changed | `update` |
 
-Each permission is granted on its own, per target (`allow`).
+Each permission is granted on its own, per target (`allow`). A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 ## Recent change and people
 
@@ -212,9 +212,13 @@ names it.
 - At most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at most 23 MiB); one
   larger is refused (413), before the download when the listing says its size.
 - Text (a text media type or extension, valid UTF-8) comes as `text`; anything else as
-  `content_base64`. `sgw-agent` prints text; anything else it saves under `~/sekimore-files`, by
-  its name made safe or at `--out <path>` inside that directory, never over an existing file
-  without `--force`, and prints the full path. Nothing is written elsewhere, the workspace
+  `content_base64`. `sgw-agent` prints text: one line naming it (`<id>  <name>  (<size> bytes,
+  <media type>)`), then the file as it is; `--json` gives the whole reply (#745). Anything else
+  it saves under `~/sekimore-files`, by its name made safe or at `--out <path>` inside that
+  directory, never over an existing file without `--force`, and prints the full path. The name
+  made safe: its last part after any `/` or `\`; letters, digits, `.`, `-`, `_` and spaces kept,
+  anything else (`[`, `]`, `:`, …) as `_`; no leading `.` or `-`; at most 200 characters
+  (`shot [1].png` is saved as `shot _1_.png`). Nothing is written elsewhere, the workspace
   included.
 - A download Confluence redirects is not followed: to another host, the error names the host;
   to a page of its own (a sign-in page), it says to check the credential.

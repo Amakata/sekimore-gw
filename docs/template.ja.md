@@ -36,7 +36,7 @@
 - 止められないもの: `BROWSER` と `code` コマンドは、ホストのブラウザで URL を開く。ホストのブラウザは gateway を通らない。ブラウザに表示されるので人の目には触れ、返事が dev に戻ることもない
 - 秘密ストアは作り直すたびに施錠される。施錠中は関所が GitHub API を使えない。SSH の git は動く
 - `config.yml` に上流を足したり変えたりしたら: `sgw restart`、そのあと `sgw refresh`
-- `sgw restart` と `sgw recreate` はゲートウェイ、続けてサイドカーのサービスすべて（ゲートウェイのイメージで `restart:` のあるもの、またはサイドカーのソケットのボリュームを持つもの）に効く。コンテナを 1 つずつ示し、数秒後に動いていない・作り直されていない・再起動を繰り返しているものは標準エラーに出して終了コード 1。片側だけなら `--gateway` / `--sidecars`。`--gateway` は止まっているサイドカー（`sekimore-github` も）を起動しない。起動は `sgw recreate --sidecars`
+- `sgw restart` と `sgw recreate` はゲートウェイ、続けてサイドカーのサービスすべて（ゲートウェイのイメージで `restart:` のあるもの、またはサイドカーのソケットのボリュームを持つもの）に効く。コンテナを 1 つずつ示し、数秒後に動いていない・作り直されていない・再起動を繰り返しているものは標準エラーに出して終了コード 1。片側だけなら `--gateway` / `--sidecars`。対象の `allow` / `deny` やほかのリレーの設定の変更はゲートウェイが読むので、`sgw restart`（または `recreate`）。`sgw restart --sidecars` では反映されない。`--gateway` は止まっているサイドカー（`sekimore-github` も）を起動しない。起動は `sgw recreate --sidecars`
 - コマンドサイドカー `<name>`（`relay.sidecars.<name>`）は compose のサービス `sekimore-<name>` として動かす。`sgw recreate` がゲートウェイと一緒に作り直す（サイドカーがメモリに持つものは消える）。0.3.0 では試験的な機能で、プロトコルは 0.3.x で変わることがあるので、ゲートウェイと一緒に更新する。詳しくは [docs/sidecar-protocol.md](sidecar-protocol.md#configuration)
 - 署名鍵の GitHub での題名は `sekimore-agent-signing: <project> / <name> <email>`。`.env` の `SEKIMORE_SIGNING_KEY_COMMENT` で変えられる
 - 案件が終わったら: `sgw revoke-project`

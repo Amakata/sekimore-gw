@@ -113,7 +113,7 @@ dev コンテナから外に出る道はゲートウェイだけです。
 | 構成を確認する | `sgw verify` |
 | 設定が解決した結果 / いまの状態を見る | `sgw config` / `sgw check` |
 | `config.yml` の変更を反映する | `sgw restart`。上流を足した・変えたときは続けて `sgw refresh`（エージェントの ssh 設定を書き直す） |
-| 片側だけ再起動・作り直す（既定はゲートウェイ、続けてサイドカーすべて） | `sgw restart --sidecars` / `sgw recreate --gateway` |
+| 片側だけ再起動・作り直す（既定はゲートウェイ、続けてサイドカーすべて）。対象の権限やほかのリレーの設定の変更はゲートウェイが要る: `sgw restart` | `sgw restart --sidecars` / `sgw recreate --gateway` |
 | 新しい版に上げる | `sgw update --apply`: プロジェクトの系列 `X.Y` の最新に上げる（要ればその `sgw` を先に入れる）。新しい系列は案内だけで、移るのは `sgw update --apply --to X.Y` |
 | 許可・ブロックされた通信を Web UI で見る | `sgw web` |
 | エージェントの操作記録を見る | `sgw audit` |

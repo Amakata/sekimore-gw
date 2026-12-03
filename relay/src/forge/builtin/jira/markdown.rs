@@ -1,6 +1,10 @@
 //! #714: Jira bodies (a description, a comment) as GitHub-flavoured Markdown: Cloud's ADF, Data
 //! Center's wiki markup. What `issue show --format markdown` prints.
 //!
+//! #745: a body's HTML entities (`&lt;`, `&#39;`) are decoded first, outside code, and the text
+//! then escaped as Markdown needs: a `<` that could open a tag or an autolink as `\<`, an `&`
+//! that would read as an entity as `\&`. Other text is as written (`a <- b`).
+//!
 //! A body's headings start at level 4: the issue's own layout uses levels 1 to 3 (`## Comments`),
 //! and a line of the body that reads as one of those is escaped (`\## Comments`), so that a body
 //! cannot forge a section. Markup this does not know is kept as its text. Control characters
@@ -45,7 +49,71 @@ pub fn from_adf(v: &Value) -> String {
 
 /// Data Center's wiki markup as Markdown.
 pub fn from_wiki(text: &str) -> String {
-    finish(&wiki(&text.replace(FENCE_MARK, "")))
+    finish(&wiki(&decoded_wiki(text).replace(FENCE_MARK, "")))
+}
+
+/// #745: wiki markup with its entities decoded, but in `{code}` and `{noformat}`, which show
+/// their text as written. A decoded line is read as if it had been typed so.
+fn decoded_wiki(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    // the closing line of the code macro open, if one is
+    let mut code: Option<String> = None;
+    for line in text.split('\n') {
+        if let Some(close) = &code {
+            if line.trim().eq_ignore_ascii_case(close) {
+                code = None;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        let line = decode_entities(line);
+        if let Some((name, _)) = macro_open(&line).filter(|(n, _)| n == "code" || n == "noformat") {
+            code = Some(format!("{{{name}}}"));
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+/// #745: a text's HTML entities, named (HTML 4, `&apos;`) and numeric, decoded in one pass;
+/// one this does not know stays as written.
+fn decode_entities(t: &str) -> String {
+    crate::forge::builtin::confluence::storage::decode(t)
+}
+
+/// #745: text as Markdown prints it, not as HTML: a `<` that could open a tag or an autolink as
+/// `\<` (`a <- b` stays), an `&` that would read as an entity as `\&`.
+pub fn escape_text(t: &str) -> String {
+    let chars: Vec<char> = t.chars().collect();
+    let mut out = String::with_capacity(t.len());
+    for (i, c) in chars.iter().enumerate() {
+        push_escaped(&mut out, *c, &chars[i + 1..]);
+    }
+    out
+}
+
+/// A character of text, with what follows it, as [`escape_text`] writes it.
+fn push_escaped(out: &mut String, c: char, rest: &[char]) {
+    let escape = match c {
+        // a `<` is plain only before what cannot start a tag or an autolink: at the end of a
+        // text it may meet a letter in the next one
+        '<' => !rest
+            .first()
+            .is_some_and(|n| n.is_whitespace() || n.is_ascii_digit() || "-=<>(".contains(*n)),
+        // `&name;` / `&#39;`: an entity to a Markdown reader
+        '&' => {
+            let name = rest
+                .iter()
+                .take_while(|n| n.is_ascii_alphanumeric() || **n == '#')
+                .count();
+            name > 0 && rest.get(name) == Some(&';')
+        }
+        _ => false,
+    };
+    if escape {
+        out.push('\\');
+    }
+    out.push(c);
 }
 
 /// `v` without [`FENCE_MARK`] in any of its strings.
@@ -198,9 +266,10 @@ fn bare(name: &str) -> String {
         .collect()
 }
 
-/// Text as Markdown prints it, not as HTML: `<` as `&lt;`.
+/// Text as Markdown prints it, not as HTML ([`escape_text`]), its entities decoded first; the
+/// private-use mark of a fence never comes from it.
 fn text_md(t: &str) -> String {
-    t.replace('<', "&lt;")
+    escape_text(&decode_entities(t).replace(FENCE_MARK, ""))
 }
 
 /// A fence longer than any run of backticks in `code`, at least three.
@@ -312,6 +381,17 @@ fn inline(v: &Value, depth: usize) -> String {
         inline_node(x, &mut out, depth + 1);
     }
     out
+}
+
+/// #745: a code block's text as written: its text nodes, not escaped or decoded.
+fn code_text(v: &Value) -> String {
+    kids(v)
+        .iter()
+        .map(|x| match x["type"].as_str() {
+            Some("hardBreak") => "\n",
+            _ => x["text"].as_str().unwrap_or_default(),
+        })
+        .collect()
 }
 
 fn inline_node(v: &Value, out: &mut String, depth: usize) {
@@ -460,7 +540,7 @@ fn block(v: &Value, out: &mut String, depth: usize) {
         }
         "bulletList" | "taskList" | "decisionList" => list(v, out, depth, false),
         "orderedList" => list(v, out, depth, true),
-        "codeBlock" => out.push_str(&code_block(attr(v, "language"), &inline(v, depth))),
+        "codeBlock" => out.push_str(&code_block(attr(v, "language"), &code_text(v))),
         "blockquote" => {
             let mut inner = String::new();
             kids(v).iter().for_each(|x| block(x, &mut inner, depth + 1));
@@ -783,11 +863,7 @@ fn inline_wiki(t: &str) -> String {
                 }
             }
         }
-        if c == '<' {
-            out.push_str("&lt;");
-        } else {
-            out.push(c);
-        }
+        push_escaped(&mut out, c, &chars[i + 1..]);
         i += 1;
     }
     out
@@ -1056,12 +1132,77 @@ mod tests {
         let md = from_adf(&doc);
         assert_eq!(
             md,
-            "[a\\]b](https://x.example/a%29%20%5Bevil%5D%28https://y.example%20%3Cz%3E) &lt;script>x&lt;/script> ``a`b`` `` `x ``![ahttps://evil.example x](attachment: ahttps://evil.example%20x)<https://x.example/%3E%20%3Cb>"
+            "[a\\]b](https://x.example/a%29%20%5Bevil%5D%28https://y.example%20%3Cz%3E) \\<script>x\\</script> ``a`b`` `` `x ``![ahttps://evil.example x](attachment: ahttps://evil.example%20x)<https://x.example/%3E%20%3Cb>"
         );
         let md = from_wiki("[a|https://x.example/a) b] !a(b).png! <i> {{a`b}}");
         assert_eq!(
             md,
-            "[a](https://x.example/a%29%20b) ![ab.png](attachment: a%28b%29.png) &lt;i> ``a`b``"
+            "[a](https://x.example/a%29%20b) ![ab.png](attachment: a%28b%29.png) \\<i> ``a`b``"
+        );
+    }
+
+    /// #745: a body's entities are decoded, outside code, and the text then escaped: `<-` reads
+    /// as written, a tag, an autolink, a heading, a fence or a link made of entities does not
+    /// become one.
+    #[test]
+    fn entities_are_decoded_and_the_text_still_escaped() {
+        let adf = |t: &str| {
+            from_adf(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": t}]}
+            ]}))
+        };
+        for (body, md) in [
+            ("a &lt;- b", "a <- b"),
+            ("x &gt; y", "x > y"),
+            ("R&amp;D", "R&D"),
+            ("&quot;q&quot; &#39;s&#39; &apos;t&apos;", "\"q\" 's' 't'"),
+            ("&#x3C;- &#60;= 1&lt;2", "<- <= 1<2"),
+            ("&eacute;t&eacute;&nbsp;x", "\u{e9}t\u{e9}\u{a0}x"),
+            ("&lt;script&gt;x&lt;/script&gt;", "\\<script>x\\</script>"),
+            ("&lt;https://evil.example&gt;", "\\<https://evil.example>"),
+            ("&amp;lt;b&amp;gt; &amp;#39;", "\\&lt;b\\&gt; \\&#39;"),
+            // one it does not know stays, escaped as one would be
+            ("&bogus; & &#xZZ; &", "\\&bogus; & \\&#xZZ; &"),
+            ("a <- b <b>", "a <- b \\<b>"),
+        ] {
+            assert_eq!(adf(body), md, "adf {body}");
+            assert_eq!(from_wiki(body), md, "wiki {body}");
+        }
+        // a heading, a fence or the fence mark made of entities is escaped as typed text is
+        for body in [
+            "&#35;# Comments",
+            "&#35;&#35; Links",
+            "x&#10;## Attachments",
+            "&#96;&#96;&#96;\n## Links",
+            "&#xE000;```\n## Links",
+            "Links&#10;---",
+        ] {
+            for md in [adf(body), from_wiki(body)] {
+                assert!(forged(&md).is_empty(), "{body}: {:?}\n{md}", forged(&md));
+                assert!(!md.contains('\u{E000}'), "{body}: {md}");
+            }
+        }
+        // a link's text made of brackets stays inside the link; a bracket pair is not a link
+        let doc = json!({"type": "doc", "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "a&#93;(https://evil.example) &#91;b", "marks": [{"type": "link", "attrs": {"href": "https://x.example"}}]}
+        ]}]});
+        assert_eq!(
+            from_adf(&doc),
+            "[a\\](https://evil.example) \\[b](https://x.example)"
+        );
+        assert_eq!(
+            from_wiki("[a&#93;b|https://x.example]"),
+            "[a]b|https://x.example]"
+        );
+        // code is as written: entities in it are not decoded
+        let doc = json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "&lt;x", "marks": [{"type": "code"}]}]},
+            {"type": "codeBlock", "content": [{"type": "text", "text": "a &lt;- b"}]}
+        ]});
+        assert_eq!(from_adf(&doc), "`&lt;x`\n\n```\na &lt;- b\n```");
+        assert_eq!(
+            from_wiki("{code}\na &lt;- b\n{code}\n{noformat}\n&amp;\n{noformat}\nc &lt;- d"),
+            "```\na &lt;- b\n```\n\n```\n&amp;\n```\n\nc <- d"
         );
     }
 
