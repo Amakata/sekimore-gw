@@ -90,7 +90,7 @@
 | `project` | 必須。Redmine プロジェクトの**識別子**（`ops`）。id や名前ではない |
 | `subprojects` | `true`: そのプロジェクトと配下すべて。既定はそのプロジェクトだけ |
 | `exclude` | 外す子プロジェクト（配下ごと）。`subprojects: true` が要る。除外が勝つ |
-| `transitions` | `status` 用: `{元: [先, …]}`、ステータス名、`*` は任意の元。無ければ Redmine のワークフローどおり |
+| `transitions` | `status` 用: `{元: [先, …]}`、ステータス名か id（#716）、`*` は任意の元。無ければ Redmine のワークフローどおり |
 | `fields` | `update` 用: 変えてよい項目（下記）。無ければ何も変えられない |
 | `allow` / `deny` | `read`、`comment`、`status`、`update`、`create`。どれも他を含まない |
 
@@ -107,6 +107,7 @@
 
 | コマンド | 権限 |
 |---|---|
+| `meta [--kind tracker\|status\|priority\|version\|category] [--project <id>]`（#716） | `read` |
 | `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` | `read` |
 | `issue search --query <text> [同じオプション]` | `read` |
 | `issue show --id <n>`（注記つき） | `read` |
@@ -120,6 +121,22 @@
 `--project` はターゲット内のプロジェクト。無ければターゲット自身。
 
 `--json` では返答は 1 つの JSON 文書で、次ページのカーソルと注記は `message` フィールドに入る。
+
+### 絞り込みに使える値（`meta`）
+
+`meta`（#716）は値を 1 行に 1 つ出す。種類、id、名前。トラッカー、バージョン、カテゴリは一覧する
+プロジェクト（`--project`、無ければターゲットのもの）のもの。バージョンは共有されたものも含め、
+`(shared)` を付ける（どのプロジェクトのものかは出さない）。完了のステータスには `(closed)` を付ける。
+
+```
+tracker 1 Bug
+status 5 Closed (closed)
+priority 2 Normal
+version 31 2.0 (shared)
+category 42 画面
+```
+
+`--json` では `kind`、`id`、`name`、`closed`、`shared`。誤った `--kind` は Redmine に問い合わせる前に拒否する。
 
 ### 最近の変更と人
 
@@ -148,7 +165,7 @@
 | オプション | 意味 | Redmine のフィルタ |
 |---|---|---|
 | `--status <s>` | `open`（既定）、`closed`、`all`、またはステータスの名前か id | `status_id` |
-| `--type <名前>` | トラッカー | `tracker_id` |
+| `--type <名前>` | 一覧するプロジェクトで使えるトラッカー | `tracker_id` |
 | `--priority <名前>` | 優先度 | `priority_id` |
 | `--version <名前>` | 一覧するプロジェクトの対象バージョン | `fixed_version_id` |
 | `--label <名前>` | 一覧するプロジェクトのカテゴリ | `category_id` |
@@ -158,8 +175,10 @@
 | `--created-since <when>` | その時刻以降に作られた（`--since` と同じ形） | `created_on=>=` |
 | `--tz <zone>` | 日付を読むタイムゾーン | — |
 
-- 名前は Redmine の一覧で引き、id にして送る。Redmine の書き方どおり、または別の大文字小文字でも
-  1 つに決まるなら取る。無い名前は、ある名前を添えて拒否する。`open`・`closed`・`all` は同名の
+- 名前は Redmine の一覧で引き、id にして送る。トラッカーはプロジェクトのもの
+  （`/projects/<id>.json?include=trackers`、#716）。Redmine の書き方どおり、または別の大文字小文字でも
+  1 つに決まるなら取る。`meta` が出す id も取る。無い名前や id は、ある名前を添えて拒否する
+  （他のプロジェクトのトラッカー、バージョン、カテゴリは取らない）。`open`・`closed`・`all` は同名の
   ステータスより優先する。
 - バージョンとカテゴリは一覧するプロジェクトのもの。`subprojects` のターゲットでサブプロジェクトの
   ものを使うときは `--project` を付ける。実機では未確認。
@@ -202,6 +221,7 @@
 - リダイレクト（名前の変わった wiki ページ）は移動したと伝え、追わない。
 - `sgw check` は各ターゲットの `project` と `exclude` を引き、キーで見えないもの、ターゲットの
   プロジェクトの下に無いものがあれば失敗する。綴りを誤った `exclude` は何も除外しないため。
+  `transitions` に Redmine に無いステータス（名前か id）があっても失敗する（#716）。
 - API キーは `X-Redmine-API-Key` で `host` にだけ送る。ログには出さない。監査に残るのは各呼び出しの
   メソッド、パス（クエリなし）、ステータス。
 - Redmine から読んだものは信頼できない文字列。エージェントのガイドにそう書いてある。
@@ -222,7 +242,7 @@ Redmine 5.x 以降を想定（版は未確認）。実機で確かめること�
 | `GET /users/current.json` | `sgw check`（正しいキーが無ければ 401） |
 | `GET /projects/<id または識別子>.json` → `project.id`、`identifier`、`parent.id` | プロジェクトの位置 |
 | `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&tracker_id=&priority_id=&fixed_version_id=&category_id=&parent_id=&due_date=<=&created_on=>=&sort=&limit=&offset=` | `issue list` |
-| `GET /issue_statuses.json`、`/trackers.json`、`/enumerations/issue_priorities.json`、`/projects/<id>/versions.json`、`/projects/<id>/issue_categories.json` | 絞り込みの名前を id に |
+| `GET /issue_statuses.json`、`/projects/<id>.json?include=trackers` → `project.trackers`、`/enumerations/issue_priorities.json`、`/projects/<id>/versions.json`（共有されたバージョンも。それぞれに `project`）、`/projects/<id>/issue_categories.json` | 絞り込みの名前を id に、`meta` |
 | 同じく `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`、場所の確認 |
 | `GET /issues/<id>.json?include=allowed_statuses`、無ければ `GET /issue_statuses.json` | `issue status` |
