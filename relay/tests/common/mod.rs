@@ -594,8 +594,16 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         );
     }
     // #652: sorted by update, the listing carries what 0.3.1 did not show: a milestone, and when
-    // #730: seventy issues, served page by page as GitHub does, for a listing read in pages
-    if method == "GET" && p.ends_with("/issues") && decoded.contains("labels=paged") {
+    // #730: 70 issues (`paged`) or 120 (`many`), served page by page as GitHub does, for a listing read in pages
+    if method == "GET"
+        && p.ends_with("/issues")
+        && (decoded.contains("labels=paged") || decoded.contains("labels=many"))
+    {
+        let count = if decoded.contains("labels=many") {
+            120
+        } else {
+            70
+        };
         let q = |k: &str| {
             decoded
                 .split(['?', '&'])
@@ -603,7 +611,7 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 .and_then(|v| v.parse::<usize>().ok())
         };
         let (per, page) = (q("per_page").unwrap_or(30), q("page").unwrap_or(1));
-        let all: Vec<serde_json::Value> = (0..70)
+        let all: Vec<serde_json::Value> = (0..count)
             .map(|i| {
                 serde_json::json!({"number": 1100 - i, "title": format!("issue {i}"),
                 "state": "open", "user": {"login": "alice"}, "labels": [{"name": "paged"}],
@@ -676,6 +684,13 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 {"number": 2, "title": "0.3.1", "state": "closed", "due_on": null,
                  "open_issues": 0, "closed_issues": 9, "html_url": "https://github.example/milestone/2"}
             ]),
+        );
+    }
+    // #730: whom #45 waits on, as REST names it
+    if method == "GET" && p.ends_with("/pulls/45/requested_reviewers") {
+        return (
+            StatusCode::OK,
+            serde_json::json!({"users": [], "teams": [{"slug": "core", "id": 9, "name": "Core"}]}),
         );
     }
     if method == "GET" && p.ends_with("/pulls") {
@@ -776,6 +791,33 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         // #41 has no review decision yet.
         if query.contains("pullRequests(") {
             let v = |k: &str| body.pointer(&format!("/variables/{k}")).cloned();
+            // A team's fields need `read:org`, which the relay's token does not carry
+            if query.contains("on Team") {
+                return (
+                    StatusCode::OK,
+                    serde_json::json!({"errors": [{"type": "INSUFFICIENT_SCOPES",
+                        "message": "Your token has not been granted the required scopes to execute this query. The 'slug' field requires one of the following scopes: ['read:org']"}]}),
+                );
+            }
+            // Only a repository of a project: the authorized one, never another
+            let repo = format!(
+                "{}/{}",
+                v("owner")
+                    .and_then(|o| o.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                v("name")
+                    .and_then(|n| n.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            );
+            if !["LibOrg/awesome-lib", "VendorOrg/reference-impl", "Org/Repo"]
+                .contains(&repo.as_str())
+            {
+                return (
+                    StatusCode::OK,
+                    serde_json::json!({"data": {"repository": null}, "errors": [
+                        {"type": "NOT_FOUND", "message": format!("Could not resolve to a Repository with the name '{repo}'.")}]}),
+                );
+            }
             let base = v("base").and_then(|b| b.as_str().map(str::to_string));
             if base.as_deref() == Some("oversized") {
                 return (StatusCode::OK, serde_json::json!({"data": oversized()}));
@@ -801,16 +843,40 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 "reviewDecision": "CHANGES_REQUESTED",
                 "assignees": {"nodes": []}, "labels": {"nodes": [{"name": "bug"}]},
                 "milestone": {"title": "0.3.2"},
-                "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "Team", "slug": "core"}}]},
+                // a team, whose name this query cannot have: REST gives it
+                "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "Team"}}]},
                 "updatedAt": "2026-12-01T09:00:00Z"});
-            let all = if base.as_deref() == Some("main") {
-                let mut pr43 = pr43;
-                // 0.3.1's listing: no milestone on #43
-                pr43["milestone"] = serde_json::Value::Null;
-                vec![pr41, pr43]
-            } else {
-                vec![pr45, pr43, pr41]
+            // #730: opened long ago and updated lately, and the other way round, for --since
+            let rebased = |n: u64, updated: &str| {
+                serde_json::json!({"number": n, "url": format!("https://github.example/pr/{n}"),
+                "title": format!("pr {n}"), "state": "OPEN", "isDraft": false,
+                "author": {"__typename": "User", "login": "alice"},
+                "headRefName": format!("sekimore/{n}"), "baseRefName": "rebased",
+                "reviewDecision": null, "assignees": {"nodes": []}, "labels": {"nodes": []},
+                "milestone": null, "reviewRequests": {"nodes": []}, "updatedAt": updated})
             };
+            let mut all = match base.as_deref() {
+                Some("main") => {
+                    let mut pr43 = pr43;
+                    // 0.3.1's listing: no milestone on #43
+                    pr43["milestone"] = serde_json::Value::Null;
+                    vec![pr41, pr43]
+                }
+                Some("rebased") => vec![
+                    rebased(50, "2026-10-01T09:00:00Z"),
+                    rebased(44, "2026-11-20T09:00:00Z"),
+                    rebased(39, "2026-12-02T09:00:00Z"),
+                ],
+                _ => vec![pr45, pr43, pr41],
+            };
+            // As GitHub orders them: by the field asked for, newest first
+            if v("order")
+                .and_then(|o| o.as_str().map(str::to_string))
+                .as_deref()
+                == Some("UPDATED_AT")
+            {
+                all.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
+            }
             let first = v("first").and_then(|f| f.as_u64()).unwrap_or(0) as usize;
             let from: usize = v("after")
                 .and_then(|a| {

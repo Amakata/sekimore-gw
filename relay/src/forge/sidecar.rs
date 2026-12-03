@@ -148,9 +148,9 @@ fn check_protocol(d: &Handshake, name: &str) -> Result<(), String> {
 pub struct UpstreamApi {
     pub api_base: Url,
     pub graphql_base: Url,
-    /// #730: the gateway's `relay.limits.api_body_max_bytes`, the largest JSON answer the
+    /// #730: the gateway's `relay.limits.upstream_body_max_bytes`, the largest JSON answer the
     /// sidecar reads from the upstream. A gateway before it sends none, and the sidecar keeps
-    /// its own 1 MiB
+    /// the default (`github::RESPONSE_CAP`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_cap: Option<usize>,
 }
@@ -1061,6 +1061,23 @@ pub async fn run(listener: tokio::net::UnixListener, sidecar: Arc<Sidecar>) -> a
 
 #[cfg(test)]
 mod tests {
+
+    /// #730: a gateway before the cap was handed over sends no `response_cap`; it still reads,
+    /// and the sidecar keeps its default. A gateway with it sends the number.
+    #[test]
+    fn an_upstream_without_a_response_cap_still_reads() {
+        let old: UpstreamApi = serde_json::from_value(serde_json::json!({
+            "api_base": "https://api.github.com/", "graphql_base": "https://api.github.com/graphql"
+        }))
+        .unwrap();
+        assert_eq!(old.response_cap, None);
+        let new = UpstreamApi {
+            response_cap: Some(65536),
+            ..old
+        };
+        let wire = serde_json::to_value(&new).unwrap();
+        assert_eq!(wire["response_cap"], 65536);
+    }
     use super::*;
     use crate::policy::{Action, Resource};
 

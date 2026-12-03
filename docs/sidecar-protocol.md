@@ -307,6 +307,7 @@ crossed the gateway's 443 passthrough, which logs it.
 | What | Limit |
 |---|---|
 | The agent's request to the gateway | `relay.limits.api_body_max_bytes` (1 MiB by default) |
+| An answer the gateway, or a GitHub forge sidecar, reads from the GitHub API | `relay.limits.upstream_body_max_bytes` (8 MiB by default; the gateway hands it to the sidecar as `upstream.response_cap`) |
 | A reply the gateway reads | 32 MiB |
 | One exchange, connect to last byte | 120 s |
 | What the sidecar reads | Its own choice. Cap it; the template takes 8 MiB |

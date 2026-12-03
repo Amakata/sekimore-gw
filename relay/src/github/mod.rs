@@ -35,14 +35,14 @@ use upstream_token::{TokenError, UpstreamTokenStore};
 
 pub const API_VERSION: &str = "2022-11-28";
 /// The largest JSON answer read from the upstream unless the operator says otherwise
-/// (`relay.limits.api_body_max_bytes`, `GitHub::with_response_cap`). An answer past it is an
-/// error ([`GhError::TooLarge`]), never parsed cut short.
-const RESPONSE_CAP: usize = 1 << 20;
+/// (`relay.limits.upstream_body_max_bytes`, `GitHub::with_response_cap`), and its default
+/// there. An answer past it is an error ([`GhError::TooLarge`]), never parsed cut short.
+pub const RESPONSE_CAP: usize = 8 << 20;
 /// CI logs are large. The relay truncates them to the tail before returning, but caps the fetch at 16 MiB.
 pub const CI_LOG_CAP: usize = 16 << 20;
 /// #173: how many files of a pull request are asked for at once. Every file's patch comes with it
-/// whether or not it is wanted, and `rest` refuses an answer past `RESPONSE_CAP` (1 MiB by
-/// default), so the page is kept well inside that rather than GitHub's 100.
+/// whether or not it is wanted, and `rest` refuses an answer past `RESPONSE_CAP`, which the
+/// operator may set lower, so the page is kept well inside it rather than GitHub's 100.
 const PR_FILES_PER_PAGE: u32 = 30;
 /// #173: how many such pages are walked. 30 × 10 = 300 files, past which listing a pull request
 /// file by file has stopped being a way to read it.
@@ -85,6 +85,8 @@ pub enum GhError {
         method: String,
         path: String,
         cap: usize,
+        /// A listing, which `--limit` makes smaller ([`GhError::in_list`])
+        list: bool,
     },
     Graphql(String),
     /// 0.2.34 (#172): the upstream would have allowed it and the relay would not. Its own variant
@@ -131,10 +133,21 @@ impl fmt::Display for GhError {
                 body,
             } => write!(f, "{method} {path}: HTTP {status} ({body})"),
             GhError::Parse(m) => write!(f, "parse upstream response: {m}"),
-            GhError::TooLarge { method, path, cap } => write!(
+            GhError::TooLarge {
+                method,
+                path,
+                cap,
+                list,
+            } => write!(
                 f,
                 "the answer from GitHub to {method} {path} is larger than \
-                 relay.limits.api_body_max_bytes ({cap} bytes); use --limit or raise the limit"
+                 relay.limits.upstream_body_max_bytes ({cap} bytes), which the operator sets in \
+                 the gateway's config.yml{}",
+                if *list {
+                    "; ask for fewer with --limit"
+                } else {
+                    ""
+                }
             ),
             GhError::Graphql(m) => write!(f, "graphql: {m}"),
             GhError::Refused(m) => write!(f, "{m}"),
@@ -167,6 +180,21 @@ impl GhError {
     /// so a 401 is about that token and nothing else.
     pub fn rejects_token(&self) -> bool {
         matches!(self, GhError::Status { status: 401, .. })
+    }
+
+    /// #730: an answer too large for a listing, where `--limit` is the agent's own way out.
+    pub fn in_list(self) -> Self {
+        match self {
+            GhError::TooLarge {
+                method, path, cap, ..
+            } => GhError::TooLarge {
+                method,
+                path,
+                cap,
+                list: true,
+            },
+            e => e,
+        }
     }
 }
 
@@ -448,7 +476,7 @@ pub struct PrBrief {
     pub labels: Vec<String>,
     pub milestone: Option<String>,
     pub requested_reviewers: Vec<String>,
-    /// `approved`, `changes_requested` or `none`; null when the upstream did not say
+    /// `approved`, `changes_requested` or `none` (no decision yet, or none required)
     pub review_decision: Option<String>,
     pub updated_at: String,
 }
@@ -492,7 +520,7 @@ pub struct ListFilter {
 }
 
 impl ListFilter {
-    /// Whether a pull request passes. `/pulls` filters on none of these, so the relay does.
+    /// Whether a pull request passes. `pullRequests` filters on none of these, so the relay does.
     fn admits_pr(&self, p: &PrBrief) -> bool {
         let has = |v: &[String], who: &str| v.iter().any(|x| x.eq_ignore_ascii_case(who));
         (self.labels.iter().all(|l| has(&p.labels, l)))
@@ -2645,7 +2673,7 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
             } else {
                 format!("{path}&page={page}")
             };
-            let answer: Value = self.rest("GET", &p, None).await?;
+            let answer: Value = self.rest("GET", &p, None).await.map_err(GhError::in_list)?;
             let got = match items {
                 Some(k) => answer.get(k),
                 None => Some(&answer),
@@ -2776,6 +2804,7 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
                 method: method.to_string(),
                 path: audit_path.to_string(),
                 cap: self.response_cap,
+                list: false,
             });
         }
         if let Some(why) = off_origin {
@@ -3361,19 +3390,14 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
         assignees(first:20){ nodes{ login } }
         labels(first:100){ nodes{ name } }
         milestone{ title }
-        reviewRequests(first:50){ nodes{ requestedReviewer{ __typename ... on User{ login } ... on Bot{ login } ... on Mannequin{ login } ... on Team{ slug } } } }
+        reviewRequests(first:50){ nodes{ requestedReviewer{ __typename ... on User{ login } ... on Bot{ login } ... on Mannequin{ login } } } }
       }
     }
   }
 }"#;
         let limit = limit.clamp(1, 100) as usize;
         let scan = f.narrows_prs();
-        // REST's `closed` is closed or merged; `all` is no filter
-        let states = match state {
-            "open" => json!(["OPEN"]),
-            "closed" => json!(["CLOSED", "MERGED"]),
-            _ => Value::Null,
-        };
+        let states = pr_states(state);
         // #730: with `since`, read newest-updated first and stop at the first one older, then
         // put them back in the order asked for. Read by creation, `since` passes over every pull
         // request ever opened that has not moved since
@@ -3401,7 +3425,8 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
                     json!({"owner": owner, "name": name, "first": first, "after": after,
                            "states": states, "base": base, "order": order}),
                 )
-                .await?;
+                .await
+                .map_err(GhError::in_list)?;
             let Some(conn) = out.pointer("/data/repository/pullRequests") else {
                 break;
             };
@@ -3410,15 +3435,19 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            for p in nodes.iter().map(pr_brief) {
+            for node in &nodes {
+                let mut p = pr_brief(node);
                 read += 1;
+                // Newest-updated first: past `since`, nothing further can pass
+                if scan && by_updated && !f.since.is_empty() && p.updated_at < f.since {
+                    break 'pages;
+                }
+                if asks_a_team(node) {
+                    p.requested_reviewers = self.requested_reviewers(auth, p.number).await?;
+                }
                 if !scan {
                     prs.push(p);
                     continue;
-                }
-                // Newest-updated first: past `since`, nothing further can pass
-                if by_updated && !f.since.is_empty() && p.updated_at < f.since {
-                    break 'pages;
                 }
                 if f.admits_pr(&p) {
                     prs.push(p);
@@ -3449,6 +3478,22 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
             prs.truncate(limit);
         }
         Ok((prs, capped))
+    }
+
+    /// #730: whom a pull request waits on, as REST lists them: people, then teams as `@slug`.
+    /// Asked only for a pull request that waits on a team. A team's fields over GraphQL need
+    /// `read:org`, which the relay's token does not carry; this endpoint does not.
+    async fn requested_reviewers(&self, auth: &Grant, number: u64) -> Result<Vec<String>, GhError> {
+        auth.ensure(Resource::Pr, Action::Read)?;
+        let out: Value = self
+            .rest(
+                "GET",
+                &format!("/repos/{}/pulls/{number}/requested_reviewers", auth.repo()),
+                None,
+            )
+            .await
+            .map_err(GhError::in_list)?;
+        Ok(reviewers_of(&out))
     }
 
     /// #652: one page of the repository's milestones. Reading them is reading issues; the
@@ -3540,9 +3585,8 @@ fn pr_brief(p: &Value) -> PrBrief {
             .unwrap_or_default()
     };
     let at = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    // As REST names them: a team as `@slug`, an app as `name[bot]`
+    // As REST names it: an app as `name[bot]`. A team is not asked for here (`asks_a_team`)
     let login = |v: &Value| match v.get("__typename").and_then(Value::as_str) {
-        Some("Team") => at(v, "slug").map(|s| format!("@{s}")),
         Some("Bot") => at(v, "login").map(|l| format!("{l}[bot]")),
         _ => at(v, "login"),
     };
@@ -3556,7 +3600,12 @@ fn pr_brief(p: &Value) -> PrBrief {
         title: str_at(p, "title"),
         state: state.to_string(),
         draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
-        author: p.get("author").and_then(login).unwrap_or_default(),
+        // A deleted account: REST names it `ghost`, GraphQL gives null
+        author: p
+            .get("author")
+            .filter(|a| !a.is_null())
+            .and_then(login)
+            .unwrap_or_else(|| "ghost".to_string()),
         head: str_at(p, "headRefName"),
         base: str_at(p, "baseRefName"),
         assignees: nodes("assignees")
@@ -3583,6 +3632,44 @@ fn pr_brief(p: &Value) -> PrBrief {
         ),
         updated_at: str_at(p, "updatedAt"),
     }
+}
+
+/// #730: `pr list --state` as `pullRequests(states:)`. REST's `closed` is closed or merged; `all`
+/// (and anything else, which the API refuses before here) is no filter.
+fn pr_states(state: &str) -> Value {
+    match state {
+        "open" => json!(["OPEN"]),
+        "closed" => json!(["CLOSED", "MERGED"]),
+        _ => Value::Null,
+    }
+}
+
+/// #730: whether a `pullRequests` node waits on a team, whose name GraphQL gives only with
+/// `read:org`. Its node names the type and nothing else, or is null where the reviewer cannot
+/// be seen at all.
+fn asks_a_team(node: &Value) -> bool {
+    node.pointer("/reviewRequests/nodes")
+        .and_then(Value::as_array)
+        .is_some_and(|a| {
+            a.iter().any(|r| match r.get("requestedReviewer") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.get("__typename").and_then(Value::as_str) == Some("Team"),
+            })
+        })
+}
+
+/// #730: `GET /pulls/{n}/requested_reviewers` as REST's listing gave it: people, then teams.
+fn reviewers_of(v: &Value) -> Vec<String> {
+    let mut out = logins(v.get("users"));
+    if let Some(teams) = v.get("teams").and_then(Value::as_array) {
+        out.extend(
+            teams
+                .iter()
+                .filter_map(|t| t.get("slug").and_then(Value::as_str))
+                .map(|s| format!("@{s}")),
+        );
+    }
+    out
 }
 
 /// #652: an item's milestone title, or None when it has none.
@@ -4234,9 +4321,62 @@ mod tests {
             e,
             format!(
                 "the answer from GitHub to GET /user is larger than \
-                 relay.limits.api_body_max_bytes ({} bytes); use --limit or raise the limit",
+                 relay.limits.upstream_body_max_bytes ({} bytes), which the operator sets in \
+                 the gateway's config.yml",
                 body.len() - 1
             )
+        );
+    }
+
+    /// #730: a `pullRequests` node read as REST's listing read it.
+    #[test]
+    fn a_pull_request_node_reads_as_rest_did() {
+        let p = pr_brief(&json!({
+            "number": 9, "title": "t", "state": "MERGED", "isDraft": false,
+            "url": "https://github.example/pr/9", "updatedAt": "2026-12-01T00:00:00Z",
+            "headRefName": "h", "baseRefName": "b", "reviewDecision": null,
+            "author": {"__typename": "Bot", "login": "dependabot"},
+            "assignees": {"nodes": [{"login": "bob"}]},
+            "labels": {"nodes": [{"name": "bug"}]}, "milestone": {"title": "0.3.2"},
+            "reviewRequests": {"nodes": [
+                {"requestedReviewer": {"__typename": "User", "login": "carol"}},
+                {"requestedReviewer": {"__typename": "Bot", "login": "copilot"}}
+            ]}
+        }));
+        assert_eq!(p.state, "closed", "merged is closed, as REST says");
+        assert_eq!(p.author, "dependabot[bot]");
+        assert_eq!(p.requested_reviewers, ["carol", "copilot[bot]"]);
+        assert_eq!(p.review_decision.as_deref(), Some("none"));
+        assert_eq!(p.html_url, "https://github.example/pr/9");
+        let open = pr_brief(&json!({"number": 1, "state": "OPEN", "author": null}));
+        assert_eq!(open.state, "open");
+        assert_eq!(open.author, "ghost", "a deleted account, as REST names it");
+        assert_eq!(pr_brief(&json!({"state": "CLOSED"})).state, "closed");
+    }
+
+    #[test]
+    fn pr_list_states_are_rests() {
+        assert_eq!(pr_states("open"), json!(["OPEN"]));
+        assert_eq!(pr_states("closed"), json!(["CLOSED", "MERGED"]));
+        assert_eq!(pr_states("all"), Value::Null);
+    }
+
+    /// #730: a team's name needs `read:org` over GraphQL, so a node that waits on one — or on
+    /// someone the token cannot see — is read again over REST, people first as REST lists them.
+    #[test]
+    fn a_team_reviewer_is_read_over_rest_people_first() {
+        let node = |r: Value| json!({"reviewRequests": {"nodes": [{"requestedReviewer": r}]}});
+        assert!(asks_a_team(&node(json!({"__typename": "Team"}))));
+        assert!(asks_a_team(&node(Value::Null)));
+        assert!(!asks_a_team(&node(
+            json!({"__typename": "User", "login": "a"})
+        )));
+        assert!(!asks_a_team(&json!({"reviewRequests": {"nodes": []}})));
+        assert_eq!(
+            reviewers_of(
+                &json!({"teams": [{"slug": "core"}], "users": [{"login": "carol"}, {"login": "dave"}]})
+            ),
+            ["carol", "dave", "@core"]
         );
     }
 }

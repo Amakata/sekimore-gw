@@ -132,7 +132,7 @@ pub fn build_github_for(
         audit,
     )
     .with_route(paths::github_route(r.proxy.as_ref()))
-    .with_response_cap(r.relay.limits.api_body_max_bytes);
+    .with_response_cap(r.relay.limits.upstream_body_max_bytes);
     if let Some(f) = fetcher {
         gh = gh.with_fetcher(f);
     }
