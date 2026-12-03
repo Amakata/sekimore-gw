@@ -142,7 +142,7 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 | Option | Meaning | JQL added |
 |---|---|---|
 | `--status open\|closed\|all\|<name>` | `open` / `closed`: Jira's status categories; another value: a status by name (#694: as a listing shows it, or untranslated) | `statusCategory != Done` / `statusCategory = Done` / `status in (<id>)` |
-| `--type <name>` | An issue type, looked up in the project (name or untranslated name) | `issuetype in (<id>)` |
+| `--type <name>` | An issue type, looked up in the project (name or untranslated name; else sent quoted, #710) | `issuetype in (<id>)` / `issuetype = "<name>"` |
 | `--priority <name>` | A priority, as a listing shows it | `priority in (<id>)` |
 | `--version <name>` | A fix version of the project | `fixVersion in (<id>)` |
 | `--parent <KEY-1>` | Its children (Cloud: also an epic's issues) | `parent = <id>` |
@@ -163,9 +163,15 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
   shows in the account's language, else the untranslated one, without case. So a name printed by a
   listing can be passed back on an instance in any language. Only what the target reads is looked
   in: not an issue type its reading narrowing leaves out, nor a status only such a type has. A name
-  not found is refused with the names there are, never Jira's 400. Where Jira gives no untranslated
-  names to look in (Data Center's statuses; priorities; versions), a name not found is sent quoted —
-  Jira takes an untranslated name — and Jira's 400 for it becomes that same refusal. Cloud's
+  not found is refused with the names there are, never Jira's 400. Where Jira gives some of them no
+  untranslated name (Data Center's statuses; priorities; versions; Data Center's Jira Software issue
+  types such as Story and Epic, #710), a name not found is sent quoted — Jira takes an untranslated
+  name — and Jira's 400 for it becomes that same refusal; with other free-form values in the query
+  (`--jql`, `--label`, `--updated-by`, a person's id), Jira's 400 is said as any refused query, with
+  that refusal as one possible cause. An issue type the target does not read is refused like a name
+  Jira does not have, by its shown or untranslated name. A name Jira knows but the project does not
+  use, or the English name of a type the target does not read that Jira gives no untranslated name,
+  is sent quoted and lists nothing rather than being refused. Cloud's
   priorities are read from `/priority/search`, page by page (`/priority` where it is missing). A label is sent as it is; if Jira refuses the query, the
   agent is told to check `--label`.
 - Sprints are not filtered (`--version` is the fix version).
@@ -216,7 +222,9 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
 - `issue show --comments <n>` (0 to 100, 20 by default) shows the last comments; `--comments-offset
   <m>` shows `n` from the `m`-th, counted from the oldest (0). The text says `comments 81-100 of 250,
   oldest first`; the reply ends with `older: --comments-offset …` / `newer: --comments-offset …` when
-  there are more (#701).
+  there are more (#701). An offset past the last comment is refused with the count and the last
+  offset (`--comments-offset 250: OPS-1 has 250 comments; the last is at --comments-offset 249`;
+  #710); `0` on an issue without comments shows none.
 - Labels (`--label`, `create --label`, `update --set labels=`) are one word each: a label with a
   space is refused before Jira is asked (#700). Every value written into JQL as text is quoted, its
   quotes and backslashes escaped.

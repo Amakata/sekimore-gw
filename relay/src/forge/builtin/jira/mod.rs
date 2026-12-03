@@ -584,9 +584,10 @@ impl<'a> Api<'a> {
     /// name: the name as Jira shows it (in the account's language), else the untranslated one,
     /// without case. Only what the target can show is looked in: not an issue type its reading
     /// narrowing leaves out, nor a status only such a type has. A name not found is refused with
-    /// the names there are — unless Jira gives no untranslated names to look in (Data Center's
-    /// statuses, priorities, versions), where the name may be an untranslated one: it is then
-    /// sent quoted, and a 400 for it is that refusal ([`Named::Quoted`]).
+    /// the names there are — unless Jira gives no untranslated name for some of them (Data
+    /// Center's statuses, priorities, versions, and its Jira Software issue types), where the
+    /// name may be an untranslated one: it is then sent quoted, and a 400 for it is that refusal
+    /// ([`Named::Quoted`]).
     async fn named(
         &self,
         t: &Target,
@@ -603,6 +604,8 @@ impl<'a> Api<'a> {
             (t.read.types.is_empty() || only.iter().any(|x| x == id))
                 && !excluded.iter().any(|x| x == id)
         };
+        // #710: the project's issue types the target does not read
+        let mut hidden: Vec<Value> = Vec::new();
         let list: Vec<Value> = match flag {
             "type" => {
                 let v = self
@@ -613,13 +616,14 @@ impl<'a> Api<'a> {
                         "the project's issue types",
                     )
                     .await?;
-                v["issueTypes"]
+                let (shown, not): (Vec<Value>, Vec<Value>) = v["issueTypes"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|x| readable(s(x, &["id"])))
                     .cloned()
-                    .collect()
+                    .partition(|x| readable(s(x, &["id"])));
+                hidden = not;
+                shown
             }
             // per issue type, each with its statuses
             "status" => {
@@ -660,7 +664,14 @@ impl<'a> Api<'a> {
             name.trim(),
             names_of(&list)
         );
-        if list.iter().any(|x| !s(x, &["untranslatedName"]).is_empty()) {
+        // #710: a type the target does not read is refused as one Jira does not have, not sent
+        // quoted (an empty list would tell it apart from a missing one)
+        if !ids_named(&hidden, name).is_empty() {
+            return Err(err(StatusCode::BAD_REQUEST, refusal));
+        }
+        // #710: Data Center gives Jira Software's issue types (Story, Epic) no untranslated
+        // name beside the others: refused here only where every entry has one
+        if !list.is_empty() && list.iter().all(|x| !s(x, &["untranslatedName"]).is_empty()) {
             return Err(err(StatusCode::BAD_REQUEST, refusal));
         }
         Ok(Named::Quoted(refusal))
@@ -709,8 +720,8 @@ impl<'a> Api<'a> {
 enum Named {
     /// The ids Jira has for it
     Ids(Vec<String>),
-    /// None found where Jira gives no untranslated names: the name goes quoted, and if Jira
-    /// refuses it, this is the answer
+    /// None found where Jira gives some entries no untranslated name: the name goes quoted, and
+    /// if Jira refuses it, this is the answer
     Quoted(String),
 }
 
@@ -1335,9 +1346,16 @@ impl Jira {
             // OTHER-5`) or speak of the target's own condition: the operator reads it in the audit
             let said = jira_messages(&v);
             call.upstream.note(said.strip_prefix(": ").unwrap_or(&said));
-            // a name sent quoted, not found where Jira gives no untranslated names (#694): the
-            // names there are, as when it is found missing before the query
-            if !refusals.is_empty() {
+            // a name sent quoted, not found where Jira gives some entries no untranslated name
+            // (#694, #710): the names there are, as when it is found missing before the query —
+            // alone only when nothing else free-form is in the query that Jira could refuse
+            let id_given = |w: &Option<Who>| matches!(w, Some(Who::Id(_)));
+            let free = !agent_jql.trim().is_empty()
+                || call.arg_str("label").is_some()
+                || people.updated_by.is_some()
+                || id_given(&people.assignee)
+                || id_given(&people.author);
+            if !refusals.is_empty() && !free {
                 return Err(err(StatusCode::BAD_REQUEST, refusals.join("; or ")));
             }
             let mut hint = String::new();
@@ -1354,6 +1372,9 @@ impl Jira {
                     " {} must be a value Jira takes.",
                     named.join(", ")
                 ));
+            }
+            if !refusals.is_empty() {
+                hint.push_str(&format!(" Or {}.", refusals.join("; or ")));
             }
             return Err(err(
                 StatusCode::BAD_REQUEST,
@@ -1572,6 +1593,22 @@ impl Jira {
             }
             comments = page["comments"].as_array().cloned().unwrap_or_default();
             comments.truncate(want as usize);
+            // #710: an offset past the last comment is refused, not an empty page: the count
+            // and where the last one is (the issue is the target's, so its count is shown)
+            if let Some(o) = offset.filter(|o| *o > 0 && *o >= total && comments.is_empty()) {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    if total == 0 {
+                        format!("--comments-offset {o}: {key} has no comments")
+                    } else {
+                        format!(
+                            "--comments-offset {o}: {key} has {total} comment{}; the last is at --comments-offset {}",
+                            if total == 1 { "" } else { "s" },
+                            total - 1
+                        )
+                    },
+                ));
+            }
         }
         let shown = comments.len() as i64;
         let f = &issue["fields"];
@@ -1896,7 +1933,7 @@ impl Builtin for Jira {
         format!(
             "## {name}\n\n\
              Jira issues, in the Jira projects this project's configuration names as targets. Each command acts on one target (`--target <name>`); each needs its own permission on that target.\n\n\
-             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>]` shows an issue: fields, description and the last comments, as text; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say (target, read)\n\
+             - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>]` shows an issue: fields, description and the last comments, as text; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say; an offset past the last comment is refused with the count (target, read)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
              - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
@@ -1905,7 +1942,7 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels (target, update)\n\
              - `sgw-agent {name} issue create --target <t> --type <type> --summary <text> [--description <text>] [--label <l>]...` creates an issue of a type the target allows (target, create)\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Jira's listing does not say who made the last change.\n\n\
-             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name, as a listing shows it or untranslated), `--type <name>`, `--priority <name>`, `--version <name>` (fix version), `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field (the next-page cursor and the zone note are then in the `message` field of the document).\n\n\
+             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name, as a listing shows it or untranslated), `--type <name>` (as a listing shows it or untranslated), `--priority <name>`, `--version <name>` (fix version), `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field (the next-page cursor and the zone note are then in the `message` field of the document).\n\n\
              `--next` takes the token the previous page printed (`more: --next <token>`); give the same options again with it. An issue that is not in the target is refused or left out, wherever it was before: an issue moved to another project follows its new project. Text is plain; Jira Cloud's rich text is shown as plain text.\n"
         )
     }
