@@ -1044,6 +1044,31 @@ fn listed(issue: &Value, custom: &[(fields::Field, fields::Shown)]) -> Value {
     v
 }
 
+/// #720: a value's strings without the characters a line drops ([`markdown::hidden`]); line
+/// breaks and tabs kept.
+fn unhidden(v: &Value) -> Value {
+    match v {
+        Value::String(x) => Value::String(x.chars().filter(|c| !markdown::hidden(*c)).collect()),
+        Value::Array(xs) => Value::Array(xs.iter().map(unhidden).collect()),
+        Value::Object(o) => {
+            Value::Object(o.iter().map(|(k, x)| (k.clone(), unhidden(x))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// #720: a custom field's value in `issue show`: one line, hidden characters dropped
+/// ([`one_line`]), at most [`markdown::BODY_MAX`] characters, as a body is bounded.
+fn custom_value(v: &str) -> String {
+    let one = one_line(v);
+    if one.chars().count() <= markdown::BODY_MAX {
+        return one;
+    }
+    let mut out: String = one.chars().take(markdown::BODY_MAX).collect();
+    out.push_str(" … (cut)");
+    out
+}
+
 /// #720: a custom field's value in a listing's line: one line, no `|` (the line's separator), at
 /// most 80 characters.
 fn short(v: &str) -> String {
@@ -1063,7 +1088,7 @@ fn custom_json(custom: &[(fields::Field, fields::Shown)]) -> Value {
         custom
             .iter()
             .map(|(f, sh)| {
-                let mut v = json!({"id": f.id, "name": f.name, "value": sh.value, "text": sh.text});
+                let mut v = json!({"id": f.id, "name": f.name, "value": unhidden(&sh.value), "text": one_line(&sh.text)});
                 if sh.outside > 0 {
                     v["outside_target"] = json!(sh.outside);
                 }
@@ -2062,7 +2087,7 @@ impl Jira {
         let custom = custom_of(&issue, &read, &inside);
         let custom_rows: Vec<(String, String)> = custom
             .iter()
-            .map(|(fd, sh)| (one_line(&fd.name), one_line(&sh.text)))
+            .map(|(fd, sh)| (one_line(&fd.name), custom_value(&sh.text)))
             .collect();
         let body = |v: &Value| match format {
             Format::Markdown if api.cloud => markdown::from_adf(v),
@@ -2212,8 +2237,16 @@ impl Jira {
         let mut text = String::new();
         if format == Format::Markdown {
             text.push_str(&format!("# {key_shown}: {summary}\n\n"));
-            for (k, v) in head.iter().chain(&custom_rows) {
+            for (k, v) in &head {
                 text.push_str(&format!("- {k}: {v}\n"));
+            }
+            // #720: a value as Markdown prints it, not as HTML, as the bodies are (#714)
+            for (k, v) in &custom_rows {
+                text.push_str(&format!(
+                    "- {}: {}\n",
+                    k.replace('<', "&lt;"),
+                    v.replace('<', "&lt;")
+                ));
             }
             text.push_str(&format!(
                 "\n## Description\n\n{}\n",

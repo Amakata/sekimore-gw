@@ -4838,3 +4838,36 @@ async fn the_related_issues_lookup_is_the_target_s_and_bounded() {
         );
     }
 }
+
+/// #720 with #714's rules: a custom field's value is Markdown's text in `show` (`<` as `&lt;`),
+/// plain in `text`; bidirectional and zero-width characters are dropped everywhere.
+#[tokio::test]
+async fn a_custom_field_value_keeps_the_markdown_rules() {
+    for cloud in [true, false] {
+        let r = custom_run(cloud, "").await;
+        r.jira.lock().unwrap().issues.get_mut("OPS-1").unwrap()["fields"]["customfield_10303"] =
+            json!("<b>x</b>\u{202e}y\u{200b}z\n## Comments");
+        let cli = agent_cli(&r.f).await;
+        let show = [
+            "jira", "issue", "show", "--target", "ops-cf", "--key", "OPS-1",
+        ];
+        let (code, md, err) = sgw_agent(&cli, &show).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            md.contains("\n- Notes: &lt;b>x&lt;/b>yz ## Comments\n"),
+            "{md}"
+        );
+        let sections = md.lines().filter(|l| l.starts_with("## Comments")).count();
+        assert_eq!(sections, 1, "{md}");
+        let (code, text, _) = sgw_agent(&cli, &[&show[..], &["--format", "text"]].concat()).await;
+        assert_eq!(code, 0);
+        assert!(text.contains("\nNotes: <b>x</b>yz ## Comments\n"), "{text}");
+        let (code, out, _) =
+            sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
+        assert_eq!(code, 0);
+        assert!(out.contains(" | Notes: <b>x</b>yz ## Comments | "), "{out}");
+        for o in [&md, &text, &out] {
+            assert!(!o.contains('\u{202e}') && !o.contains('\u{200b}'), "{o}");
+        }
+    }
+}
