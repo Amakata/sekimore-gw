@@ -10,6 +10,8 @@
 //! | A space's id | `GET /wiki/api/v2/spaces?keys=…` | — |
 //! | Create | `POST /wiki/api/v2/pages` | `POST /rest/api/content` (`type: page`) |
 //! | Update | `PUT /wiki/api/v2/pages/{id}` | `PUT /rest/api/content/{id}` |
+//! | A page's attachments (#685) | `GET /wiki/api/v2/pages/{id}/attachments` | `GET /rest/api/content/{id}/child/attachment` |
+//! | An attachment's bytes (#685) | `GET /wiki/download/attachments/{page}/{name}` | `GET /download/attachments/{page}/{name}` |
 //!
 //! Where a page is — its space, the pages above it, its labels — is read from the service on
 //! every call, never from what the agent or the target says. A page without its space has no
@@ -21,7 +23,8 @@ use base64::Engine;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
 
-use super::super::{Call, Upstream};
+use super::super::attachment::Listed;
+use super::super::{Call, Download, Upstream};
 use crate::forge::sidecar::WireError;
 use crate::forge::target::{ItemScope, ScopeRule};
 
@@ -140,6 +143,9 @@ pub struct Api<'a> {
     up: &'a Upstream,
     pub deployment: Deployment,
     auth: String,
+    /// #714: Cloud's space ids by key, as read in this call: a page that names many pages by
+    /// title looks each up in the same space
+    space_ids: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 fn id_of(v: &Value) -> Option<String> {
@@ -269,6 +275,7 @@ impl<'a> Api<'a> {
             up: call.upstream,
             deployment,
             auth,
+            space_ids: Default::default(),
         })
     }
 
@@ -570,6 +577,23 @@ impl<'a> Api<'a> {
 
     /// A Cloud space's id, from its key.
     async fn cloud_space_id(&self, key: &str) -> Result<String, WireError> {
+        if let Some(id) = self
+            .space_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+        {
+            return Ok(id.clone());
+        }
+        let id = self.cloud_space_id_read(key).await?;
+        self.space_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_string(), id.clone());
+        Ok(id)
+    }
+
+    async fn cloud_space_id_read(&self, key: &str) -> Result<String, WireError> {
         let v = self
             .get_ok(
                 &format!("/wiki/api/v2/spaces?keys={}", enc(key)),
@@ -749,6 +773,129 @@ impl<'a> Api<'a> {
     }
 }
 
+/// #685: one page of a page's attachments, and the cursor of the next.
+#[derive(Debug, Default)]
+pub struct Attachments {
+    pub list: Vec<Listed>,
+    pub next: Option<String>,
+}
+
+/// #685: an attachment as Cloud's v2 API gives it; `None` for one of another page.
+fn cloud_attachment(v: &Value, page: &str) -> Option<Listed> {
+    if v["pageId"].as_str().is_some_and(|p| p != page) {
+        return None;
+    }
+    if v["status"].as_str().is_some_and(|s| s != "current") {
+        return None;
+    }
+    Some(Listed {
+        id: v["id"].as_str()?.to_string(),
+        name: v["title"].as_str()?.to_string(),
+        media_type: v["mediaType"].as_str().map(String::from),
+        size: v["fileSize"].as_u64(),
+        updated: v["version"]["createdAt"].as_str().map(String::from),
+        by: v["version"]["authorId"]
+            .as_str()
+            .map(|a| (a.to_string(), a.to_string())),
+        download: None,
+    })
+}
+
+/// #685: an attachment as the v1 API (Data Center) gives it; `None` for one of another page.
+fn v1_attachment(v: &Value, page: &str) -> Option<Listed> {
+    if v["type"].as_str().is_some_and(|t| t != "attachment") {
+        return None;
+    }
+    if v["status"].as_str().is_some_and(|s| s != "current") {
+        return None;
+    }
+    if id_of(&v["container"]["id"]).is_some_and(|c| c != page) {
+        return None;
+    }
+    let by = person(&v["version"]["by"]).map(|p| (p.id, p.name));
+    Some(Listed {
+        id: id_of(&v["id"])?,
+        name: v["title"].as_str()?.to_string(),
+        media_type: v["extensions"]["mediaType"]
+            .as_str()
+            .or_else(|| v["metadata"]["mediaType"].as_str())
+            .map(String::from),
+        size: v["extensions"]["fileSize"].as_u64(),
+        updated: v["version"]["when"].as_str().map(String::from),
+        by,
+        download: None,
+    })
+}
+
+impl Api<'_> {
+    /// #685: one page of page `id`'s attachments, from `cursor`. `None`: no such page the
+    /// credential can see. An attachment the service says is another page's is left out.
+    pub async fn attachments(
+        &self,
+        id: &str,
+        limit: u64,
+        cursor: Option<&str>,
+    ) -> Result<Option<Attachments>, WireError> {
+        let (mut path, key) = match self.deployment {
+            Deployment::Cloud => (
+                format!("/wiki/api/v2/pages/{id}/attachments?limit={limit}"),
+                "cursor",
+            ),
+            Deployment::DataCenter => (
+                format!(
+                    "/rest/api/content/{id}/child/attachment?limit={limit}&expand=version,container"
+                ),
+                "start",
+            ),
+        };
+        if let Some(c) = cursor {
+            path.push_str(&format!("&{key}={}", enc(c)));
+        }
+        let (status, v) = self.send(Method::GET, &path, None).await?;
+        match status {
+            200..=299 => {}
+            400 | 404 => return Ok(None),
+            s => return Err(refused(s, &format!("the attachments of page {id}"))),
+        }
+        let results = v["results"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let list = results
+            .iter()
+            .filter_map(|x| match self.deployment {
+                Deployment::Cloud => cloud_attachment(x, id),
+                Deployment::DataCenter => v1_attachment(x, id),
+            })
+            .collect();
+        let next = match self.deployment {
+            Deployment::Cloud => v["_links"]["next"]
+                .as_str()
+                .and_then(|l| query_param(l, "cursor")),
+            Deployment::DataCenter => next_start(&v),
+        };
+        Ok(Some(Attachments { list, next }))
+    }
+
+    /// #685: the bytes of page `page`'s attachment `name`, up to `max`. The path is made from the
+    /// page and the name, never from a link the service or the agent gives.
+    pub async fn download(
+        &self,
+        page: &str,
+        name: &str,
+        max: usize,
+    ) -> Result<Download, WireError> {
+        let root = match self.deployment {
+            Deployment::Cloud => "/wiki",
+            Deployment::DataCenter => "",
+        };
+        let path = format!("{root}/download/attachments/{page}/{}", enc(name));
+        self.up
+            .get_bytes(&path, &[("authorization", self.auth.as_str())], max)
+            .await
+    }
+}
+
 /// #679: the id of what a 2xx says it made; an answer without one is not taken as success.
 fn id_or_502(v: &Value, what: &str) -> Result<String, WireError> {
     id_of(&v["id"]).ok_or_else(|| {
@@ -777,6 +924,7 @@ pub fn refused(status: u16, what: &str) -> WireError {
             StatusCode::CONFLICT,
             "it changed meanwhile (409); read it again".to_string(),
         ),
+        // a paced sidecar answers a 429 in Upstream::send (#718); this is for an unpaced client
         429 => (
             StatusCode::TOO_MANY_REQUESTS,
             "Confluence asks to slow down (429); try again later".to_string(),

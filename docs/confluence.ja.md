@@ -30,7 +30,9 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # または datacenter
+         # attachment_max: 20971520        # 返す添付ファイルの上限（バイト、既定 20 MiB）
          # path: /confluence               # コンテキストパスの下にある Data Center
+         # rate: { per_second: 10, burst: 20 }  # Confluence を呼ぶ速さ（既定値。429 は docs/sidecar-protocol.md）
          credentials:                      # Cloud
            email: "{confluence/email}"
            api_token: "{confluence/api_token}"
@@ -47,7 +49,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # インスタンスで Mermaid を描くマクロ
-             allow: [read, comment, create, update]
+             allow: [read, attachment, comment, create, update]
    ```
 
 2. ホストで認証情報を入れる。
@@ -90,20 +92,25 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
    sgw-agent confluence page show --target handbook --page 123
    sgw-agent confluence page comment --target handbook --page 778 --text "Checked: still accurate."
    sgw-agent confluence page create --target handbook --parent 777 --title "Notes" --body "<p>Hello</p>"
-   sgw-agent confluence page show --target handbook --page 778 --storage     # ストレージ形式と版
+   sgw-agent confluence page show --target handbook --page 778 --format raw  # ストレージ形式と版
    sgw-agent confluence page update --target handbook --page 778 --version 3 --body "<p>New text</p>"
+   sgw-agent confluence page attachments --target handbook --page 123
+   sgw-agent confluence attachment get --target handbook --page 123 --name "Login flow"     # draw.io の図を XML で
+   sgw-agent confluence attachment get --target handbook --page 123 --name shot.png --out shot.png
    ```
 
 ## コマンド
 
 | コマンド | 権限 |
 |---|---|
-| `page show --page <id> [--offset <n>] [--max <n>] [--outline]` — ページをテキストで表示。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `complete: false` を持つ。部分どうしの `version` を比べる。`--storage` も同じく分ける（すべての部分をつないでから `--body` で送り返す） | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す） | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
-| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る | `read` |
-| `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |
+| `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る。日本語・中国語・韓国語の語の直後の `*` は何にも一致しない（Confluence の検索はその文字列を 1 文字ずつに分ける）。全角の `＊` はワイルドカードではない。語そのものかフレーズで探す。結果が空ならそう伝える | `read` |
+| `page children --under <id>` — 直下の子ページ。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`） | `read` |
 | `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`、`path`: ツリーの上からのタイトルを `/` でつないだもの。対象の `trees` にそのまま書ける）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
-| `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
+| `page show --page <id> --format raw` — 編集用のストレージ形式（`--storage` も同じ） | `read` |
+| `page attachments --page <id> [--limit <n>] [--cursor <c>]` — ページの添付ファイルを 1 行ずつ: `id \| メディアタイプ \| 大きさ \| updated <日時> by <人> \| ファイル名`。一度に 50（最大 100） | `read` |
+| `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — そのページの添付ファイル 1 つ。テキストは表示し、それ以外は `--out` が要る（[添付ファイル](#添付ファイル)） | `attachment` |
 | `page comment --page <id> --text <text>` — プレーンテキスト。1 行が 1 段落 | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` を渡すと、その間に変わったページは拒否する | `update` |
@@ -162,8 +169,53 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 - YAML は `0123`（先頭が 0）を文字列として読む。ページ 123 ではなくタイトルになる
 - ページの場所は呼び出しの時点で確かめる。除外したツリーの下へ移されたページは除外される
 - 除外したページは、id で指定すれば拒否し（存在しないページと同じ拒否）、一覧と検索からは除く。
-  ほかのページ経由でも読めない。本文はストレージ形式でだけ読み、インクルードはそこでは相手のタイトルで、本文ではない。エクスポートと添付ファイルのコマンドはない
+  ほかのページ経由でも読めない。本文はストレージ形式でだけ読み、インクルードはそこでは相手のタイトルで、本文ではない。その添付ファイルも、id でも名前でも、一覧にも取得にも出さない（拒否は同じ）。エクスポートのコマンドはない
 - 書き込みは読める場所に限る。サイドカーは書く直前にもう一度ページの場所を確かめる。`--parent` の無い新しいページはスペースの最上位に置かれ、`write.trees` があれば拒否する
+
+## 添付ファイル
+
+#685。一覧は `read`、取得は `attachment` が要る。`attachment` は対象の `allow` に書かない限り無効。
+
+- `attachment get` はそのページ自身の添付ファイルの中から探し（`--id`、または `--name` に完全一致、無ければ `--name` に `.drawio` を付けた名前）、ページと名前からダウンロードする。ほかのページの添付ファイル、存在しない添付ファイル、対象の外のページや存在しないページの添付ファイルは、どれも同じ答え（対象の拒否、403、同じ文言）になる。対象の外へ移されたページの `page show` も同じ（以前は 404）
+- 上限は `relay.sidecars.<name>.attachment_max` バイト（既定 20 MiB、最大 23 MiB）。超えるものは拒否する（413）。一覧が大きさを示していればダウンロードの前に断る
+- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを表示し、それ以外は `~/sekimore-files` の下に保存する（名前を安全にしたもの、または `--out <path>` でそのディレクトリの中）。既存のファイルは `--force` なしでは上書きしない。書いた場所はフルパスで示す。ほかの場所（ワークスペースも）には書かない
+- Confluence がダウンロードをリダイレクトしたときはたどらない。別のホストならそのホスト名を、Confluence 自身のページ（サインイン画面）なら認証情報の確認を促す
+- draw.io のファイル（`application/vnd.jgraph.mxfile`、`.drawio`、中身が `<mxfile`）は、圧縮された図を展開した XML で返す（`drawio: expanded`）。図形、線、ラベルを読める。draw.io マクロは図の名前を拡張子なしで持つ: `page show` の `[drawio: Login flow]` は `attachment get --name "Login flow"`
+- 中身はアップロードした人のもの。ページの本文と同じく信用しない
+
+`page show`（Markdown とテキスト）の最後に添付ファイルを示す:
+
+```text
+Attachments: 4
+- Login flow | application/vnd.jgraph.mxfile | 2210 bytes | referenced
+- notes.md | text/markdown | 7 bytes
+…
+5 more: page attachments --target handbook --page 123
+```
+
+最初の 20 個まで。本文が使っているもの（画像、リンク、draw.io マクロ）には `referenced` を付ける。一覧を読めないときは 1 行でそう伝え、ページは表示する。部分ごとに表示するときは部分ごとに一覧を読み直すので、その間に添付ファイルが変わると `size` も変わる。部分どうしの `size` と `version` を比べる。項目の `attachments`（`count`、`more`、`shown`）にも同じものが入る。
+
+Markdown ではリンク先も示す: リンクは `[text](page: <タイトル>, id <id>)`、`[text](attachment: <ファイル>)`、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。
+
+**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順に最初の 20 個を調べる。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、21 個目以降、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。テキスト形式も同じ。`raw` はストレージ形式そのまま。
+
+パラメータの許可リストで示すマクロ（Markdown とテキスト）: `jira`（`[jira: <key>]`、`[jira: jql=<query>]`）、`status`（`[status: <title> (<colour>)]`）、`children`・`subpage_list`（`[child pages: page children --target <t> --under <id>]`）、`pagetree`（`[page tree: page tree --target <t> [--under <id>]]`）、`recently-updated`（`[recently updated pages: page list --target <t> --sort updated]`）、`view-file`・`image`（`[view-file: <file>]`。ほかのページのものは対象の中のときだけ）、`drawio`（`[drawio: <diagram>]`）、Mermaid（ソースがあれば `mermaid` ブロック、無ければファイル名）。それ以外は `[name]` と、パラメータが指すページを上のとおり（`[include: page outside the target]`）。
+
+Markdown ではページの文字をマークアップとして読まれないようにエスケープする: `<` は `&lt;`、行頭の `#` と `>`、リンクの文字と行き先の `[ ] ( )`（コードの中はしない）。制御文字、双方向の上書き、見えない記号は Markdown とテキストから除く（`raw` からは除かない。`--body` で送り返すため）。表は 64 列まで、リストの字下げは 10 段、引用の入れ子は 5 段まで。Markdown がストレージ形式の 4 倍（と 64 KiB）を超えるときは切り、そう書く。
+
+ソースを添付ファイルに置く Mermaid アプリは、パラメータにそのファイルが出るので `attachment get` で取る。マクロの代わりにソースを読む設定（読み取り用の `body.mermaid`）はまだ無い。アプリがどこに置くかを実機で確かめてから。
+
+## 形式
+
+#714。`page show --format`:
+
+| 形式 | |
+|---|---|
+| `markdown`（既定） | GitHub 形式の Markdown。見出し、入れ子と番号付きのリスト、タスクは `- [ ]` / `- [x]`、`**太字**`、`*斜体*`、`~~取り消し~~`、`` `コード` ``、リンクと画像は上のとおり、表は GFM の表（1 行目を見出しにし、結合したセルは表の下に注記）、`code` / `noformat` は言語つきのコードブロック、`info`、`note`、`tip`、`warning`、`panel`、`expand` は引用（種類とタイトルを先頭に）、ソースを持つ Mermaid マクロは `mermaid` のブロック、`[drawio: <name>]`、それ以外のマクロは `[name]` と中身 |
+| `text` | プレーンテキスト。見出しは `#`、リストは `- `、表の 1 行は 1 行のまま（セルは `\|` で区切り、セルの中の段落は ` / ` でつなぐ。秘密の列を伏せられるように）、マクロは `[name]` |
+| `raw` | ストレージ形式そのもの。返事の `storage` に入る。編集して送り返す用（`--storage` も同じ） |
+
+どれもストレージ形式だけから作る。表示用（エクスポート）の形式は使わない。インクルードしたページ（除外したページも）を取り込んでしまうため。インクルードは相手のタイトルで、本文ではない。`--offset`、`--max`、`complete`、`--outline`（見出しとその開始位置）、`--json` はどの形式でも使える。位置は表示した形式の文字数で数える。Markdown とテキストは最後に添付ファイルを示す。raw は示さない。
 
 ## ページの本文
 
@@ -199,6 +251,8 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | 自分のページ | `authorId` と現在のユーザーの `accountId` | `history.createdBy.userKey` と `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
 | タイトルで書いたツリー | `GET /wiki/api/v2/pages?space-id=…&title=…`、パスはページを id でも読む | `GET /rest/api/content?spaceKey=…&title=…`、パスはページを id でも読む |
+| 添付ファイル（#685） | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
+| 添付ファイルの中身 | `GET /wiki/download/attachments/{page}/{name}`（リダイレクトはたどらない） | `GET /download/attachments/{page}/{name}` |
 
 Data Center は `host` のルートにあるものとして呼ぶ（`https://<host>/rest/api/…`）。`path` を
 書くとその下を呼ぶ（`path: /confluence` なら `https://<host>/confluence/rest/api/…`。`sgw check` も）。

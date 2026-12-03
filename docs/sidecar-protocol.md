@@ -163,6 +163,7 @@ Who the sidecar is and what it offers.
 | `commands[].permission` | yes | `<resource>:<action>`, the resource one of its own. With `target`: the name a target grants it by, a word (`read`) or `<resource>:<action>` |
 | `commands[].target` | no | `true`: the command acts on one target ([Targets](#targets)). Read only with the feature `targets` |
 | `commands[].locate` | no | `true`: before the call the gateway asks where its items are (`POST /locate`). Only with `target` |
+| `commands[].file` | no | `true`: it returns a file, one item with `name`, `media_type`, `size` and `text` or `content_base64` ([Files](#files)). Only with `target` |
 | `commands[].args` | no | The arguments |
 | `args[].name` | yes | `--<name>` on the command line, `"<name>"` on the wire |
 | `args[].help` | no | One line |
@@ -220,6 +221,7 @@ With the feature `targets` ([Targets](#targets)):
 | it has no argument `target` (the CLI's `--target`) | `{"name": "target"}` |
 | no command starts with `targets` (the CLI's `sgw-agent <name> targets`) | `targets show` |
 | `locate` only with `target` | |
+| `file` only with `target`, and no argument `out` or `force` (the CLI's) | `{"name": "out"}` |
 | every name the project's targets allow or deny is one of its commands' (a built-in) | `deny: [wirte]` |
 
 ### When it is read
@@ -253,7 +255,7 @@ The request. Everything in it has been checked.
 | `args` | Only declared names, every required one, each of its kind. An omitted or `null` argument is absent |
 | `credentials` | `relay.sidecars.<name>.credentials`, values from the secret store. `{}` when none are configured |
 | `target` | For a command with `target` only: `{"name": <logical name>, "settings": {…}}`, the target's keys but `allow` / `deny`, as written ([Targets](#targets)) |
-| `service` | A built-in only: `{"host": …, "path": …, "deployment": …, "timezone": …}` from `relay.sidecars.<name>`; `path` and `timezone` only when set |
+| `service` | A built-in only: `{"host": …, "path": …, "deployment": …, "timezone": …, "rate": …}` from `relay.sidecars.<name>`; `path`, `timezone` and `rate` only when set |
 
 The reply. Every field is optional; `calls` defaults to `[]`.
 
@@ -281,6 +283,7 @@ The reply. Every field is optional; `calls` defaults to `[]`.
 | `unsupported` | What this sidecar does not have for the call ([Unsupported](#unsupported)). The command is refused |
 | `items` | For a command with `target`: everything it returns, `[{"scope": {…}, "data": …}]` ([Targets](#targets)) |
 | `calls` | Every upstream call made for this command. The gateway writes each to its audit as `api_call`. A call may carry `detail`, what the service said where the agent got a fixed text (#678): it goes to the audit only |
+| `warning` | A built-in only: one line for the gateway's log (#718: its service rate limited calls repeatedly). The agent does not see it |
 
 Report calls even when the command failed. Leaving one out hides nothing: the connection still
 crossed the gateway's 443 passthrough, which logs it.
@@ -294,6 +297,7 @@ crossed the gateway's 443 passthrough, which logs it.
 | 400 | An argument is unknown, missing or of the wrong kind (the sidecar is not called) |
 | 403 | The project does not grant the command's permission, or the named target does not (the sidecar is not called); or an item the command would act on is outside its target (nothing is done) |
 | 404 | No such sidecar, or no such command after re-reading the describe |
+| 429 | `error.status` 429 from a built-in: rate limited (`rate limited by <service>; retry after N s`, or `too many calls to <service> at once …` when the sidecar paces), audited as `rate_limited` |
 | 501 | The reply was `unsupported`: the command is not done |
 | 502 | The reply is not readable JSON |
 | 503 | The sidecar does not answer, answered non-2xx, did not reply in time, its describe was refused (another protocol version included), or a credential is missing or the secret store is locked |
@@ -360,7 +364,9 @@ The compose service runs next to the gateway, on the internal network, with the 
 It is named `sekimore-<name>`, `<name>` being the key under `relay.sidecars`. `sgw recreate`
 recreates (`docker compose up -d --force-recreate --no-deps`) every such service the compose
 declares, running or not, and no other: not dev, and not a service outside the convention. What
-a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot lose. A
+a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot lose. (A
+built-in keeps one thing between calls: its pace, below. That is not data, and a fresh start
+after a recreate is right.) A
 configured sidecar with no `sekimore-<name>` service is named in one line, and the recreate
 goes on.
 See [the template's README](../examples/sidecar-template/README.md#compose).
@@ -459,6 +465,44 @@ exclusion wins.** The gateway applies it, at locate and on every reply item.
 A third party's sidecar is not trusted with these in 0.3.x; that is why only a built-in may
 declare a target.
 
+### Files
+
+A command with `file` (0.3.2+, #685) returns a file, such as an attachment of a page or an
+issue: one item, held to the target where the item that owns it is.
+
+| field | |
+|---|---|
+| `id`, `name`, `media_type`, `size` | as the service has them; `size` in bytes |
+| `text` | the file as text: a text type, valid UTF-8 |
+| `content_base64` | otherwise, its bytes |
+| `drawio` | `expanded` (its compressed diagrams expanded), `plain`, or `not expanded: <why>` |
+
+`sgw-agent` adds `--out <path>` and `--force` of its own, never sent. Files are written under
+one directory only: `~/sekimore-files` (made 0700), or `SEKIMORE_FILES_DIR` set in the image;
+never the workspace, never where an argument points outside it. A files directory that is a link
+is refused. (The variable is read from the environment: the agent's own shell can set it too, so
+it keeps files out of the workspace by default, not against an agent that means otherwise.)
+
+- text without `--out` prints as an item's text does (control characters, bidirectional
+  overrides and invisible marks left out, line breaks and tabs kept);
+- anything else is written there under the attachment's name made safe (its last part; letters,
+  digits, `.` `-` `_` and spaces; no leading `.` or `-`), or at `--out`, and the full path is
+  printed. Its bytes never go to the terminal, `--json` or not;
+- `--out` is a path inside that directory: plain names only (no `..`, `.`, or absolute path),
+  subdirectories made 0700; a link on the way, or a place that resolves outside it, is refused.
+  An existing file is kept without `--force` (checked before the call when `--out` names it);
+  `--force` writes beside it and renames over it: a link there is replaced, not followed;
+- `--json` prints one JSON document: the text in it, or where the file was written (`out`, the
+  full path) and how many bytes (`written`);
+- a command that returns a file waits 250 s for the gateway, which waits up to 120 s for each of
+  `/locate` and `/command`; a download has until 110 s after its call started.
+
+A built-in returns at most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at
+most 23 MiB, so the base64 fits the 32 MiB the gateway reads from a sidecar); one larger is
+refused with 413. The shared parts are in `relay/src/forge/builtin/attachment.rs`: the
+permission name `attachment`, the cap, how a listing line and an item's `show` name
+attachments, picking one by `--name` / `--id` among the item's own, and the item above.
+
 ## Built-in sidecars
 
 Command sidecars in the gateway's image, written in Rust like the forge relay: Confluence
@@ -478,6 +522,8 @@ relay:
       path: /redmine                        # optional: the context path on host
       deployment: cloud                     # Atlassian kinds: cloud | datacenter
       timezone: Asia/Tokyo                  # optional: the zone a date is read in (UTC)
+      attachment_max: 20971520              # optional: the largest attachment returned, bytes
+      rate: { per_second: 10, burst: 20 }   # optional: how fast it calls the service (#718)
       credentials:
         api_key: "{redmine/api_key}"        # exactly the kind's names
 ```
@@ -486,9 +532,10 @@ relay:
 `host` is missing or not under `domain_handlers` with `handler: https-relay`, `path` is not a plain
 path (it starts with `/`; no query, fragment, empty, `.` or `..` segment; a trailing `/` is
 dropped) or is set with `deployment: cloud`, `deployment` is not one of the kind's, `timezone` is
-not an IANA name, `UTC` or `±HH:MM` (#676), or a target
-names a permission or a setting the kind does not have. `host`, `path`, `deployment` and `timezone` are
-refused on a sidecar of one's own.
+not an IANA name, `UTC` or `±HH:MM` (#676), `attachment_max` is not 1 to 24117248 (#685), `rate`
+is outside 0.1–1000 a second or a burst of 1–10000 (#718), or a target names a permission or a
+setting the kind does not have. `host`, `path`, `deployment`, `timezone`, `attachment_max` and
+`rate` are refused on a sidecar of one's own.
 
 `path` (#666) puts every call under the context path, `/verify` included:
 `https://<host><path>/rest/api/…`. The sidecar still reaches only `host`; a call that would climb
@@ -539,7 +586,22 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 - the credentials of each call, dropped with it;
 - an HTTP client for `https://<host>` only, dialed at the gateway's 443 (`--via`), every call
   reported for the audit with its path (no query string). It follows no redirect, not even on the
-  host: an item moved elsewhere would come back under the place asked for. A 3xx is returned.
+  host: an item moved elsewhere would come back under the place asked for. A 3xx is returned;
+- the pace (#718): one token bucket in the sidecar process, counting every request a command
+  makes, at `rate` (default 10 a second, 20 at once). A request waits for its turn up to 2 s
+  (60 s once the command has written, so it is not left half done, and never past 100 s from
+  the command's start), else the command is refused with the wait. A call already waiting is
+  held by a 429 another call gets. A search Jira takes as a POST is a read. The service's rate headers (Data Center:
+  `X-RateLimit-Limit`, `-Remaining`, `-FillRate`, `-Interval-Seconds`) lower the rate (not
+  below 0.1 a second), never raise it, and are forgotten after ten minutes without them. A 429, or a 503 with `Retry-After` (seconds or an HTTP date, held to an hour at
+  most), holds every call back until then, and the agent reads `rate limited by <service>; retry
+  after N s` (status 429). The gateway audits each such refusal as `rate_limited` (sidecar,
+  command, wait; the 429 itself is an `api_call` with what the service's headers said). Three
+  in ten minutes: one warning line in the gateway's log per ten minutes, and on the sidecar's
+  `sgw check` line.
+- `Upstream::get_bytes` (#685): the same client for a file: its bytes up to a cap (413 over it,
+  without reading the rest), its `content-type`, and for a 3xx only the host it points at (the
+  rest of a redirect can carry a token). A 3xx is not followed. Paced as a read.
 
 A kind writes its commands, how a target's settings become a rule, and the calls.
 

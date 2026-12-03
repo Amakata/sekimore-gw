@@ -29,6 +29,14 @@ const TARGETS: &str = r#"
 "#;
 
 fn config(sock: &Path, targets: &str) -> String {
+    config_max(sock, targets, None)
+}
+
+/// #685: with `attachment_max`, where given
+fn config_max(sock: &Path, targets: &str, max: Option<u64>) -> String {
+    let max = max
+        .map(|n| format!("attachment_max: {n}"))
+        .unwrap_or_default();
     format!(
         r#"
 domain_handlers:
@@ -39,6 +47,7 @@ relay:
       builtin: echo
       socket: {}
       resources: [echo]
+      {max}
   project:
     name: case-echo
     repos:
@@ -100,6 +109,17 @@ async fn start(targets: &str, widen: Option<&[&str]>) -> Run {
 /// [`start`], with project-wide allow / deny keys set over the config's, and the silent sidecar
 /// when `silent`.
 async fn start_with(targets: &str, allow: &[&str], deny: &[&str], silent: bool) -> Run {
+    start_full(targets, allow, deny, silent, None).await
+}
+
+/// [`start_with`], the sidecar's `attachment_max` set (#685)
+async fn start_full(
+    targets: &str,
+    allow: &[&str],
+    deny: &[&str],
+    silent: bool,
+    max: Option<u64>,
+) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("echo.sock");
     if silent {
@@ -109,7 +129,7 @@ async fn start_with(targets: &str, allow: &[&str], deny: &[&str], silent: bool) 
         let server = Arc::new(Server::new("echo", builtin::kind("echo").unwrap(), None));
         tokio::spawn(builtin::run(listener, server));
     }
-    let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock, targets))
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &config_max(&sock, targets, max))
         .unwrap()
         .resolve()
         .unwrap();
@@ -463,4 +483,119 @@ async fn a_built_in_answers_verify() {
         r.sidecar.verify("case-echo").await.unwrap(),
         "nothing to check"
     );
+}
+
+const FILES: &str = r#"
+      echo:
+        files:
+          space: ops
+          subtree: true
+          exclude: [ops-secret]
+          allow: [read, attachment]
+        readonly: { space: ops, subtree: true, allow: [read] }
+"#;
+
+/// #685: a file comes back where its item is in the target, as `sgw-agent` prints or writes
+/// it; an item outside the target or excluded is refused as one that is not there, and a target
+/// without `attachment` does not get it.
+#[tokio::test]
+async fn a_file_is_held_to_the_target_and_reaches_the_agent_as_text_or_bytes() {
+    use sekimore_relay::cli::agent::sidecars::{deliver_file, FileOut};
+    let r = start_full(FILES, &[], &[], false, None).await;
+    let text = "# Notes\r\nline two\n\n";
+    let (code, resp) = call(
+        &r,
+        "/x/echo/item/file",
+        json!({"path": "ops/api", "name": "notes.md", "text": text, "type": "text/markdown"}),
+        "files",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let printed = deliver_file(&resp, &FileOut::default(), false).unwrap();
+    assert!(printed.ends_with("# Notes\nline two"), "{printed:?}");
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("files");
+    let f = FileOut {
+        out: Some("n.md".into()),
+        force: false,
+        base: Some(base.clone()),
+    };
+    deliver_file(&resp, &f, false).unwrap();
+    assert_eq!(std::fs::read(base.join("n.md")).unwrap(), text.as_bytes());
+    // binary: written under the files directory, by its own name, byte for byte
+    let bytes: &[u8] = b"\x89PNG\x00\xff";
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let (code, resp) = call(
+        &r,
+        "/x/echo/item/file",
+        json!({"path": "ops/api", "name": "../.a.png", "base64": b64, "type": "image/png"}),
+        "files",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let f = FileOut {
+        out: None,
+        force: false,
+        base: Some(base.clone()),
+    };
+    let printed = deliver_file(&resp, &f, false).unwrap();
+    let png = base.join("a.png");
+    assert!(
+        printed.starts_with(&format!("wrote {} (6 bytes, image/png)", png.display())),
+        "{printed}"
+    );
+    assert_eq!(std::fs::read(&png).unwrap(), bytes);
+    // again: the file is there, and is kept
+    assert!(deliver_file(&resp, &f, false).is_err());
+    assert_eq!(std::fs::read(&png).unwrap(), bytes);
+    // excluded, outside, and a target that does not allow it: refused before the call
+    for (path, target, says) in [
+        ("ops/ops-secret/x", "files", "not in the target"),
+        ("docs/x", "files", "not in the target"),
+        ("ops/api", "readonly", "not allowed"),
+    ] {
+        let (code, resp) = call(
+            &r,
+            "/x/echo/item/file",
+            json!({"path": path, "name": "a.txt", "text": "secret"}),
+            target,
+        )
+        .await;
+        assert_eq!(code, 403, "{path} {target}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(e.contains(says), "{path} {target}: {e}");
+        assert!(!e.contains("secret\""), "{e}");
+    }
+}
+
+/// #685: `attachment_max` caps what a file may be: at it and under it, returned; over it,
+/// refused with the cap; and the configuration refuses a cap a reply could not carry.
+#[tokio::test]
+async fn a_file_over_the_sidecar_s_cap_is_refused() {
+    let r = start_full(FILES, &[], &[], false, Some(4)).await;
+    for (text, ok) in [("abc", true), ("abcd", true), ("abcde", false)] {
+        let (code, resp) = call(
+            &r,
+            "/x/echo/item/file",
+            json!({"path": "ops/a", "name": "a.txt", "text": text}),
+            "files",
+        )
+        .await;
+        if ok {
+            assert_eq!(code, 200, "{text}: {:?}", resp.error);
+        } else {
+            assert_eq!(code, 413, "{text}");
+            let e = resp.error.unwrap();
+            assert!(e.contains("larger than the 4 bytes"), "{e}");
+        }
+    }
+    let sock = Path::new("/run/x.sock");
+    let max = sekimore_relay::forge::builtin::attachment::MAX_MAX;
+    for (n, ok) in [(0, false), (1, true), (max, true), (max + 1, false)] {
+        let parsed =
+            sekimore_relay::config::parse(Path::new("t.yml"), &config_max(sock, FILES, Some(n)))
+                .and_then(|c| c.resolve().map(|_| ()));
+        assert_eq!(parsed.is_ok(), ok, "{n}: {parsed:?}");
+    }
 }

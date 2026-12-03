@@ -23,6 +23,7 @@
          host: example.atlassian.net
          deployment: cloud                    # または datacenter
          # path: /jira                        # コンテキストパスの下にある Data Center
+         # rate: { per_second: 10, burst: 20 }  # Jira を呼ぶ速さ（既定値。429 は docs/sidecar-protocol.md）
          credentials:                         # cloud
            email: "{jira/email}"
            api_token: "{jira/api_token}"
@@ -89,11 +90,56 @@
 
 | 名前 | コマンド |
 |---|---|
-| `read` | `issue show`、`issue list`、`issue search` |
+| `read` | `meta`、`issue show`、`issue list`、`issue search` |
 | `comment` | `issue comment` |
 | `transition` | `issue transitions`、`issue transition` |
 | `update` | `issue update` |
 | `create` | `issue create` |
+
+## 絞り込みに使える値（`meta`）
+
+`sgw-agent jira meta --target <t> [--kind type|status|priority|version|component]`（#716、`read`）は
+値を 1 行に 1 つ出す。種類、id、アカウントの言語での表示名、翻訳前の名前（Jira が返し、表示名と
+違うとき括弧で）。
+
+```
+type 10001 タスク (Task)
+status 3 進行中 (In Progress)
+priority 2 高
+version 20002 2.0
+component 30001 API
+```
+
+- 出すのはターゲットが読むものだけ。読みの絞り込みが除く種別と、その種別にしか無いステータスは
+  出さない。優先度はサイト全体、バージョンとコンポーネントはプロジェクトのもの。
+- 名前で絞り込むオプションはどれも、ここに出る id も受け付ける（`--type 10001`）。ターゲットの設定も
+  種別を id で、トランジションをその行き先のステータスの id で書ける。翻訳されたインスタンスでも設定に翻訳後の名前は要らない。
+- `--json` では `kind`、`id`（Redmine と同じく文字列）、`name`、`untranslated`。誤った `--kind` は Jira に問い合わせる前に拒否する。
+
+## 課題の表示（`issue show`）
+
+`issue show --format markdown|text|raw`（#714。既定は Markdown）:
+
+- `markdown`: フィールドの一覧（`- status: …`）、続いて `## Description`、`## Sub-tasks`、`## Links`、
+  `## Attachments`、`## Comments`（各コメントは `### 作成者 — 時刻`）。Cloud の ADF と Data Center の
+  wiki 記法を変換する: 見出し、リスト、タスクリスト、強調、リンク、言語付きのコード、パネルと引用、
+  表（結合セルは注記）、画像は `![名前](attachment: 名前)`（名前の無い Cloud の画像は
+  `![image](attachment)`）。本文の見出しは `####` から始める。本文で `#`〜`###`（後ろが空白かタブ）、
+  フェンス、文の下の `---` / `===` に読める行はエスケープするか離して、節を偽装できないようにする。
+  リンク先と画像名は区切りになる文字をエンコードするか除き、`<` は `&lt;` で出し、双方向・ゼロ幅・
+  行区切りの文字は除く。表は 64 列まで、本文は Markdown で 200,000 文字までで、切ったときはそう書く
+  （`--format raw` なら全体）。本文に書かれた課題キー、URL、メンションは書かれたまま出す（課題自身の本文のため）。
+- `text`: これまでどおりのプレーンテキストに、下のフィールドを加えたもの。
+- `raw`: Jira が保存している本文。Data Center は wiki 記法、Cloud は ADF の JSON。
+- どの形式でも Jira の標準フィールドを出す: 解決状況とその日時、コンポーネント、修正バージョンと
+  影響バージョン、期限、親、サブタスク、リンク（向きに合わせたリンク種別と相手の課題）、添付
+  （名前、大きさ、作成者、作成日時）。親・サブタスク・リンク先は、ターゲットの条件の下で 1 回の検索
+  （`id in (…)`）で引き、ルールに照らす。ターゲット内のものはキー、ステータス、要約で示し、それ以外は
+  数だけ（`2 links to issues outside the target`）。Jira がこの検索を拒んだら、すべて数える。
+- `--json` ではフィールドとして: `resolution`、`resolved`、`components`、`fix_versions`、
+  `affects_versions`、`due`、`parent`、`subtasks`、`links`、`outside_target`（数）、`attachments`、`format`。
+- コメントのページ送り（`--comments`、`--comments-offset`）はどの形式でも使える。`older:` / `newer:` の
+  行は、既定でない形式なら `--format` を含む。部分取得とアウトラインは無い。
 
 ## 最近の変更と人
 
@@ -138,9 +184,9 @@
 | オプション | 意味 | 足す JQL |
 |---|---|---|
 | `--status open\|closed\|all\|<名前>` | `open` / `closed` は Jira のステータスカテゴリ。ほかはステータス名（#694: 一覧の表示どおり、または翻訳前） | `statusCategory != Done` / `statusCategory = Done` / `status in (<id>)` |
-| `--type <名前>` | 課題の種別。プロジェクトの種別から引く（名前か翻訳前の名前。無ければ引用して送る、#710） | `issuetype in (<id>)` / `issuetype = "<名前>"` |
-| `--priority <名前>` | 優先度。一覧の表示どおり | `priority in (<id>)` |
-| `--version <名前>` | プロジェクトの修正バージョン | `fixVersion in (<id>)` |
+| `--type <名前>` | 課題の種別。プロジェクトの種別から引く（名前、翻訳前の名前、id。無ければ引用して送る、#710） | `issuetype in (<id>)` / `issuetype = "<名前>"` |
+| `--priority <名前>` | 優先度。一覧の表示どおり、または id | `priority in (<id>)` |
+| `--version <名前>` | プロジェクトの修正バージョン、または id | `fixVersion in (<id>)` |
 | `--parent <KEY-1>` | その子課題（Cloud はエピックの課題も） | `parent = <id>` |
 | `--due overdue\|before:<日付>` | `--tz` で今日より前が期限／その日より前が期限 | `duedate < "<日付>"` |
 | `--label <名前>` | ラベル | `labels = "…"` |
@@ -155,14 +201,15 @@
 - `--status`、`--type`、`--priority`、`--version` は検索の前に id で引く（#694）。プロジェクトの
   ステータス（`GET …/project/{key}/statuses`）、種別、優先度（`GET …/priority`）、プロジェクトの
   バージョン（`GET …/project/{key}/versions`）から、アカウントの言語での表示名か翻訳前の名前で、
-  大文字小文字を区別せずに探す（表示名が先、無ければ翻訳前の名前）。どの言語のインスタンスでも、
+  大文字小文字を区別せずに探す（表示名が先、無ければ翻訳前の名前、無ければ #716 で `meta` が出す id）。どの言語のインスタンスでも、
   一覧に出た名前をそのまま渡せる。探すのはターゲットが読むものだけで、読みの絞り込みが除く種別と、
   その種別にしか無いステータスは含めない。見つからない名前は、ある名前を挙げて拒否する。Jira の 400 は
   出さない。翻訳前の名前を Jira が返さないものがあるとき（Data Center のステータス、優先度、バージョン、
   Data Center の Jira Software の種別 Story や Epic、#710）は、
   見つからなければ名前を引用して送り（Jira は翻訳前の名前を受け付ける）、Jira の 400 を同じ拒否に
   する。クエリにほかの自由な値（`--jql`、`--label`、`--updated-by`、人の id）もあるときは、Jira の 400 は
-  ほかの拒否と同じ文で伝え、その拒否を原因の候補の 1 つとして添える。ターゲットが読まない種別は、
+  ほかの拒否と同じ文で伝え、その拒否を原因の候補の 1 つとして添える。数に読める値（`10002`、`+10002`、`10002.0`、`-5`）は id として引き
+  （`+10002` と `10002.0` は 10002）、見つからなければ送らずに拒否する（除外した種別の id、その種別にしか無いステータス、他のプロジェクトのバージョン）。ターゲットが読まない種別は、
   表示名でも翻訳前の名前でも、Jira に無い名前と同じく拒否する。Jira にはあってもプロジェクトが
   使わない名前と、ターゲットが読まない種別のうち翻訳前の名前が無いものの英語名は、引用して送り、
   拒否されず 0 件になる。Cloud の優先度は `/priority/search` からページごとに読む（無ければ `/priority`）。ラベルはそのまま送り、Jira がクエリを
@@ -181,9 +228,9 @@
 | `read_types`、`read_labels` | この種別の課題／このラベルのどれかを持つ課題だけ読む | すべて |
 | `read_exclude_types`、`read_exclude_labels` | これらは読まない | なし |
 | `write_types`、`write_labels`、`write_exclude_types`、`write_exclude_labels` | 同じことを comment・transition・update・create に | すべて／なし |
-| `transitions` | 許すトランジションの名前 | ワークフローが出すものすべて |
+| `transitions` | 許すトランジション。名前か、行き先のステータスの id（`meta --kind status`。トランジション自身の id はワークフローごとで、別のワークフローでは別の遷移を指す） | ワークフローが出すものすべて |
 | `fields` | `update` が変えてよいフィールド（`summary`、`description`、`labels`、`priority`、`assignee`、`customfield_…`） | `update` は拒否 |
-| `create_types` | `create` が作れる課題の種別 | `create` は拒否 |
+| `create_types` | `create` が作れる課題の種別。`create --type` はその名前、表示名、id のどれでもよい | `create` は拒否 |
 
 除外は許可に勝つ。`project`、`status`、`issuetype` は update できない。
 
@@ -193,9 +240,13 @@
   ラベル（種別）が要る。共通するものが無ければ設定の読み込みで拒否する。update で課題を
   ターゲットの外に出すこと（除外ラベルを付ける、絞り込みのラベルを外す）はできない。
 - **種別は Jira の id で比べる。** 名前は呼び出しのたびにプロジェクトの種別から引く（名前、または
-  Cloud の翻訳前の名前。大文字小文字は区別しない）。プロジェクトに無い名前（綴り違い、改名、
+  Cloud の翻訳前の名前。大文字小文字は区別しない）か id（`read_exclude_types: [10002]`、#716）。プロジェクトに無い名前（綴り違い、改名、
   サイドカーのアカウントと違う言語）があると、それを使う呼び出しは何も除外せずに通るのではなく
-  拒否される。どれかは `sgw check` が示す。クエリと `create` は id を使う。
+  拒否される。どれかは `sgw check` が、プロジェクトにある種別をその id とともに（`タスク (10001)`）示す。クエリと `create` は id を使う。
+  共通するものが要る 2 つのリスト（`read_types` と `write_types`）では書いたとおりに比べるので、
+  同じ種別を片方は名前、片方は id で書くと設定の読み込みで拒否される。どちらも同じ書き方にする。
+  ほかのリストの間（`read_types: [Task]` と `create_types: [10001]` など）では、`sgw check` が
+  同じ種別を 2 通りに書いたとして拒否する。
 - ラベルの名前は大文字小文字を区別せずに比べる。Jira と違う書き方でも絞り込みと除外は効く。
 - `project` は Jira のキーと同じく大文字。
 
@@ -212,8 +263,9 @@
   聞く前に拒否する（#700）。JQL に文字列として入れる値はすべて引用し、引用符とバックスラッシュを
   エスケープする。
 - `issue show` は、ターゲット外の課題、Jira が見せない課題、存在しない課題を同じ答えで拒否する（`OPS-9 is not in the target ops`、#697）。`sgw-agent` はエラーで終わる。
-- `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクト（課題リンク、親）は `(not shown)`。ターゲット外の課題を名指しうるため。
-- `sgw check` はサインインのあと各ターゲットを確かめる。プロジェクトがあってサイドカーのアカウントから見えること、挙げた種別がすべてプロジェクトにあること。
+- `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクトは `(not shown)`。ターゲット外の課題を名指しうるため。`fields` の `parent`、`subtasks`、`issuelinks` はこの形では出さず、上のとおりターゲットに照らして出す。
+- `sgw check` はサインインのあと各ターゲットを確かめる。プロジェクトがあってサイドカーのアカウントから見えること、挙げた種別（名前か id）がすべてプロジェクトにあること。`transitions` は確かめない
+  （Jira はトランジションを課題ごとに出し、ワークフローの API には管理者権限が要る）。
 - Jira が返すものは信頼できないテキスト。エージェントのガイドにそう書いてある。
 - 資格情報は秘密ストアにあり、呼び出しごとに送られ、dev には届かない。サイドカーは関所の 443 パススルーを通って `host` にだけ届く。`host` には資格情報なしで dev からも届く（[sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)）。
 
@@ -242,8 +294,10 @@
 | `--status` | `GET /rest/api/3/project/{key}/statuses`（種別ごとの `statuses`: `id`、`name`、`untranslatedName`） | `/2` で同じ |
 | `--priority` | `GET /rest/api/3/priority`（`id`、`name`） | `/2` で同じ |
 | `--version` | `GET /rest/api/3/project/{key}/versions`（`id`、`name`） | `/2` で同じ |
+| `meta --kind component` | `GET /rest/api/3/project/{key}/components`（`id`、`name`） | `/2` で同じ |
 | リッチテキストのカスタムフィールド（`customfield_…` の `update`） | `GET /rest/api/3/field`（`schema.custom` が `…:textarea` なら ADF で送る） | 使わない |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
+| 表示: ターゲット内の関連課題 | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
 | 検索・一覧 | `POST /rest/api/3/search/jql`（`jql`、`maxResults`、`fields`、`nextPageToken`） | `POST /rest/api/2/search`（`jql`、`startAt`、`maxResults`、`fields`） |
 | コメント追加 | `POST /rest/api/3/issue/{id}/comment`（本文は ADF） | `POST /rest/api/2/issue/{id}/comment`（テキスト） |

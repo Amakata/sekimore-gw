@@ -67,6 +67,8 @@ struct Mock {
     log: Vec<String>,
     /// The same, with the query
     full: Vec<String>,
+    /// #718: answer every request 429 with this Retry-After (an HTTP date)
+    limited: Option<String>,
     /// After this many requests to this path, move the page under the parent
     move_after: Option<(String, usize, String, String)>,
     comments: Vec<(String, String)>,
@@ -89,6 +91,176 @@ struct Mock {
     cqls: Vec<String>,
     /// #691: Data Center's children call gives at most this many a page, whatever is asked
     child_cap: Option<usize>,
+    /// #685: every page's attachments
+    atts: Vec<MockAtt>,
+    /// #685: Cloud sends a download to its media host
+    redirect: bool,
+    /// #685: listing attachments is refused (403)
+    atts_refused: bool,
+    /// #685: a listing also carries what is not the page's own: another page's (by its
+    /// `pageId` / `container`) and one not current
+    stray: bool,
+    /// #685: a download is sent to the sign-in page
+    login: bool,
+}
+
+/// #685: an attachment
+#[derive(Clone)]
+struct MockAtt {
+    id: String,
+    page: String,
+    name: String,
+    media: &'static str,
+    bytes: Vec<u8>,
+    /// The size the listing says, when not the bytes'
+    said: Option<usize>,
+}
+
+/// #685: a percent-encoded path segment, decoded
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+impl Mock {
+    /// #685: add an attachment to `page`; its id
+    fn attach(&mut self, page: &str, name: &str, media: &'static str, bytes: &[u8]) -> String {
+        let id = match self.dc {
+            true => format!("{}", 9000 + self.atts.len()),
+            false => format!("att{}", 9000 + self.atts.len()),
+        };
+        self.atts.push(MockAtt {
+            id: id.clone(),
+            page: page.into(),
+            name: name.into(),
+            media,
+            bytes: bytes.to_vec(),
+            said: None,
+        });
+        id
+    }
+
+    /// #685: one page of `page`'s attachments as each deployment lists them
+    fn att_list(&self, dep: Dep, page: &str, q: &HashMap<String, String>) -> (u16, Value) {
+        if self.atts_refused {
+            return (403, json!({"message": "forbidden"}));
+        }
+        if self.pages.get(page).is_none_or(|p| p.status != "current") {
+            return (404, json!({"message": "no page"}));
+        }
+        let all: Vec<&MockAtt> = self.atts.iter().filter(|a| a.page == page).collect();
+        let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+        let key = if dep == Dep::Cloud { "cursor" } else { "start" };
+        let start: usize = q.get(key).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let stray: Vec<MockAtt> = if self.stray {
+            vec![
+                MockAtt {
+                    id: "att777".into(),
+                    page: "21".into(),
+                    name: "stray-secret.txt".into(),
+                    media: "text/plain",
+                    bytes: SECRET.as_bytes().to_vec(),
+                    said: None,
+                },
+                MockAtt {
+                    id: "att778".into(),
+                    page: page.into(),
+                    name: "old.txt".into(),
+                    media: "text/plain",
+                    bytes: b"old".to_vec(),
+                    said: None,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        let results: Vec<Value> = all
+            .iter()
+            .copied()
+            .chain(stray.iter())
+            .skip(start)
+            .take(limit)
+            .map(|a| {
+                let status = if a.name == "old.txt" { "archived" } else { "current" };
+                let size = a.said.unwrap_or(a.bytes.len());
+                match dep {
+                    Dep::Cloud => json!({
+                        "id": a.id, "status": status, "title": a.name, "mediaType": a.media,
+                        "fileSize": size, "pageId": a.page,
+                        "version": {"createdAt": "2026-12-01T00:00:00.000Z", "authorId": "someone"},
+                        "downloadLink": format!("/download/attachments/{}/{}?version=1&api=v2", a.page, a.name)
+                    }),
+                    Dep::DataCenter => json!({
+                        "id": a.id, "type": "attachment", "status": status, "title": a.name,
+                        "metadata": {"mediaType": a.media},
+                        "extensions": {"mediaType": a.media, "fileSize": size},
+                        "version": {"when": "2026-12-01T00:00:00.000Z", "by": self.user("someone")},
+                        "container": {"id": a.page, "type": "page"},
+                        "_links": {"download": format!("/download/attachments/{}/{}?version=1", a.page, a.name)}
+                    }),
+                }
+            })
+            .collect();
+        let mut links = json!({});
+        if start + limit < all.len() {
+            links["next"] = json!(match dep {
+                Dep::Cloud => format!(
+                    "/wiki/api/v2/pages/{page}/attachments?cursor={}&limit={limit}",
+                    start + limit
+                ),
+                Dep::DataCenter => format!(
+                    "/rest/api/content/{page}/child/attachment?limit={limit}&start={}",
+                    start + limit
+                ),
+            });
+        }
+        (
+            200,
+            json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
+        )
+    }
+
+    /// #685: a download: the bytes, a redirect, or a 404
+    fn download(&self, dep: Dep, path: &str) -> Option<Response<Full<Bytes>>> {
+        let rest = match dep {
+            Dep::Cloud => path.strip_prefix("/wiki/download/attachments/")?,
+            Dep::DataCenter => path.strip_prefix("/download/attachments/")?,
+        };
+        let (page, name) = rest.split_once('/')?;
+        let name = unescape(name);
+        let r = Response::builder();
+        Some(
+            match self.atts.iter().find(|a| a.page == page && a.name == name) {
+                Some(_) if self.login => r
+                    .status(302)
+                    .header("location", "/login.action?os_destination=%2Fdownload")
+                    .body(Full::new(Bytes::new())),
+                Some(_) if self.redirect => r
+                    .status(302)
+                    .header(
+                        "location",
+                        "https://media.example.net/file/abc/binary?token=SECRET-TOKEN",
+                    )
+                    .body(Full::new(Bytes::new())),
+                Some(a) => r
+                    .header("content-type", a.media)
+                    .body(Full::new(Bytes::from(a.bytes.clone()))),
+                None => r.status(404).body(Full::new(Bytes::new())),
+            }
+            .unwrap(),
+        )
+    }
 }
 
 fn space_id(key: &str) -> &'static str {
@@ -404,6 +576,11 @@ fn answer(
             None => (404, json!({"errors": [{"status": 404}]})),
         },
         // bare_by_id: a next page of each, which the sidecar does not follow
+        // #685
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "attachments"])
+        | (Dep::DataCenter, "GET", ["rest", "api", "content", id, "child", "attachment"]) => {
+            m.att_list(dep, id, &q)
+        }
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "ancestors"]) => (
             200,
             json!({"results": m.ancestors(id).iter().map(|a| json!({"id": a, "type": "page"})).collect::<Vec<_>>(),
@@ -731,6 +908,21 @@ async fn mock_confluence(dep: Dep, state: Arc<Mutex<Mock>>) -> SocketAddr {
                             .strip_prefix(m.prefix.as_str())
                             .filter(|p| p.starts_with('/'))
                             .map(String::from);
+                        if let Some(at) = m.limited.clone() {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(429)
+                                    .header("retry-after", at)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        // #685: a download is bytes, not JSON
+                        if auth == want {
+                            if let Some(r) = under.as_deref().and_then(|p| m.download(dep, p)) {
+                                return Ok::<_, std::convert::Infallible>(r);
+                            }
+                        }
                         let (status, v) = match under {
                             None => (404, json!({"message": "not under the context path"})),
                             Some(_) if auth != want => (401, json!({"message": "unauthorized"})),
@@ -792,14 +984,25 @@ const TARGETS: &str = r#"
 "#;
 
 fn config(sock: &Path, dep: Dep, targets: &str) -> String {
-    config_at(sock, dep, targets, None, None)
+    config_at(sock, dep, targets, None, None, None)
 }
 
 /// `path` and #698 `timezone` of the sidecar, where given
-fn config_at(sock: &Path, dep: Dep, targets: &str, path: Option<&str>, tz: Option<&str>) -> String {
+fn config_at(
+    sock: &Path,
+    dep: Dep,
+    targets: &str,
+    path: Option<&str>,
+    tz: Option<&str>,
+    att_max: Option<u64>,
+) -> String {
     let mut path = path.map(|p| format!("path: {p}")).unwrap_or_default();
     if let Some(z) = tz {
         path.push_str(&format!("\n      timezone: {z}"));
+    }
+    // #685
+    if let Some(n) = att_max {
+        path.push_str(&format!("\n      attachment_max: {n}"));
     }
     let credentials = match dep {
         Dep::Cloud => r#"{ email: "{confluence/email}", api_token: "{confluence/api_token}" }"#,
@@ -820,6 +1023,8 @@ relay:
       host: {HOST}
       {path}
       deployment: {}
+      # #718: the mock answers as fast as it is asked; a tree of pages is many calls
+      rate: {{ per_second: 1000, burst: 1000 }}
       credentials: {credentials}
   project:
     name: case-confluence
@@ -872,7 +1077,7 @@ async fn start_with(dep: Dep, targets: &str, good: bool) -> Run {
 
 /// #666: `path` set, the mock served under `prefix`
 async fn start_at(dep: Dep, targets: &str, good: bool, under: Option<(&str, &str)>) -> Run {
-    start_full(dep, targets, good, under, None).await
+    start_full(dep, targets, good, under, None, None).await
 }
 
 /// #698: the sidecar's `timezone` set too
@@ -882,6 +1087,7 @@ async fn start_full(
     good: bool,
     under: Option<(&str, &str)>,
     tz: Option<&str>,
+    att_max: Option<u64>,
 ) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("confluence.sock");
@@ -902,7 +1108,7 @@ async fn start_full(
     tokio::spawn(builtin::run(listener, server));
     let r = sekimore_relay::config::parse(
         Path::new("t.yml"),
-        &config_at(&sock, dep, targets, under.map(|(c, _)| c), tz),
+        &config_at(&sock, dep, targets, under.map(|(c, _)| c), tz, att_max),
     )
     .unwrap()
     .resolve()
@@ -975,6 +1181,43 @@ fn audit(r: &Run) -> String {
 
 const BOTH: [Dep; 2] = [Dep::Cloud, Dep::DataCenter];
 
+/// #718: Confluence's 429 with Retry-After as an HTTP date is the agent's error with the wait.
+#[tokio::test]
+async fn a_429_says_confluence_s_wait() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(90);
+        r.mock.lock().unwrap().limited = Some(
+            jiff::fmt::rfc2822::DateTimePrinter::new()
+                .timestamp_to_rfc9110_string(&at)
+                .unwrap(),
+        );
+        let cli = agent_cli(&r.f).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "confluence",
+                "page",
+                "show",
+                "--target",
+                "hb",
+                "--page",
+                "10",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0, "{dep:?} {out}");
+        assert!(out.is_empty(), "{out}");
+        // the date is to the second, and some of it has passed
+        let n: u64 = err
+            .strip_prefix("sgw-agent: rate limited by Confluence; retry after ")
+            .and_then(|e| e.strip_suffix(" s\n"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{dep:?} {err}"));
+        assert!((80..=90).contains(&n), "{dep:?} {err}");
+    }
+}
+
 #[tokio::test]
 async fn a_page_in_the_space_reads_as_text_and_an_include_brings_nothing_in() {
     for dep in BOTH {
@@ -987,11 +1230,180 @@ async fn a_page_in_the_space_reads_as_text_and_an_include_brings_nothing_in() {
         assert_eq!(p["space"], "HB");
         assert_eq!(p["parent"], "1");
         assert_eq!(p["labels"], json!(["public"]));
+        // #714: Markdown by default
+        assert_eq!(p["format"], "markdown");
         let text = p["text"].as_str().unwrap();
-        assert!(text.starts_with("# Guide\nRead this."), "{dep:?} {text}");
+        assert!(text.starts_with("# Guide\n\nRead this."), "{dep:?} {text}");
         // the include names the excluded page; its text stays out
-        assert!(text.contains("[include]"), "{text}");
+        // #714: the included page is excluded: neither its text nor its title
+        assert!(
+            text.contains("[include: page outside the target]"),
+            "{text}"
+        );
+        assert!(!text.contains("Secret child"), "{text}");
         assert!(!raw.to_string().contains(SECRET), "{dep:?} {raw}");
+    }
+}
+
+/// #714: each format at the agent's output: Markdown (the default), plain text, raw storage
+/// (`--storage` the same); none brings an included excluded page's text in.
+#[tokio::test]
+async fn a_page_shows_in_each_format_and_an_include_stays_a_title() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = concat!(
+            "<h1>Intro</h1><p>Some <strong>bold</strong> and <a href=\"https://x.example/\">a link</a>.</p>",
+            "<ol><li>one</li><li>two</li></ol>",
+            "<table><tbody><tr><th>k</th><th>v</th></tr><tr><td>a</td><td>1</td></tr></tbody></table>",
+            "<ac:structured-macro ac:name=\"code\"><ac:parameter ac:name=\"language\">sh</ac:parameter><ac:plain-text-body><![CDATA[echo hi]]></ac:plain-text-body></ac:structured-macro>",
+            "<ac:structured-macro ac:name=\"include\"><ac:parameter ac:name=\"\"><ac:link><ri:page ri:content-title=\"Secret child\"/></ac:link></ac:parameter></ac:structured-macro>",
+            "<h2>End</h2>"
+        )
+        .into();
+        let printed = |args: Value| {
+            let mut a = json!({"page": "11"});
+            for (k, v) in args.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            call(&r, "/x/confluence/page/show", a, "hb")
+        };
+        let (code, resp) = printed(json!({})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let md = printed_text(&resp);
+        assert_eq!(
+            md,
+            "# Intro\n\nSome **bold** and [a link](https://x.example/).\n\n1. one\n2. two\n\n| k | v |\n| --- | --- |\n| a | 1 |\n\n```sh\necho hi\n```\n\n[include: page outside the target]\n\n## End\n\nAttachments: 0",
+            "{dep:?}"
+        );
+        let (_, resp) = printed(json!({"format": "markdown"})).await;
+        assert_eq!(printed_text(&resp), md);
+        let (_, resp) = printed(json!({"format": "text"})).await;
+        let text = printed_text(&resp);
+        assert!(
+            text.starts_with("# Intro\nSome bold and a link.\n- one\n- two")
+                && text.contains("[include: page outside the target]")
+                && !text.contains("Secret child"),
+            "{dep:?} {text}"
+        );
+        assert_eq!(resp.raw.as_ref().unwrap()["items"][0]["format"], "text");
+        for args in [json!({"format": "raw"}), json!({"storage": true})] {
+            let (code, resp) = printed(args).await;
+            assert_eq!(code, 200, "{dep:?}");
+            let it = &resp.raw.as_ref().unwrap()["items"][0];
+            assert_eq!(it["format"], "raw");
+            assert!(it["storage"]
+                .as_str()
+                .unwrap()
+                .starts_with("<h1>Intro</h1>"));
+            assert!(it.get("text").is_none() && it.get("attachments").is_none());
+        }
+        for resp in [
+            printed(json!({})).await.1,
+            printed(json!({"format": "text"})).await.1,
+            printed(json!({"format": "raw"})).await.1,
+        ] {
+            assert!(!render_target_reply(&resp, false).unwrap().contains(SECRET));
+            assert!(!render_target_reply(&resp, true).unwrap().contains(SECRET));
+        }
+        // the outline of each, in its own offsets
+        for (format, key, want) in [
+            ("markdown", "text", ["# Intro", "## End"]),
+            ("text", "text", ["# Intro", "## End"]),
+            ("raw", "storage", ["# Intro", "## End"]),
+        ] {
+            let (code, resp) = printed(json!({"format": format, "outline": true})).await;
+            assert_eq!(code, 200, "{dep:?} {format} {:?}", resp.error);
+            let heads = resp.raw.as_ref().unwrap()["items"][0]["outline"].clone();
+            let names: Vec<&str> = heads
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["heading"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, want, "{dep:?} {format}");
+            // the message says how to show a part in the format its offsets are of
+            let m = resp.message.clone().unwrap();
+            let again = if format == "markdown" {
+                "--offset <offset>".to_string()
+            } else {
+                format!("--offset <offset> --format {format}")
+            };
+            assert!(m.ends_with(&again), "{dep:?} {format}: {m}");
+            // a part from an offset starts at the heading, in that format
+            let end = heads[1]["offset"].as_u64().unwrap();
+            let (_, resp) = printed(json!({"format": format, "offset": end, "max": 6})).await;
+            let part = resp.raw.as_ref().unwrap()["items"][0][key]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let starts = if format == "raw" { "<h2>En" } else { "## End" };
+            assert_eq!(part, starts, "{dep:?} {format}");
+        }
+        for (args, says) in [
+            (json!({"format": "html"}), "--format"),
+            (
+                json!({"format": "text", "storage": true}),
+                "--storage is --format raw",
+            ),
+            (
+                json!({"format": "raw", "outline": true, "max": 3}),
+                "--outline",
+            ),
+        ] {
+            let (code, resp) = printed(args.clone()).await;
+            assert_eq!(code, 400, "{dep:?} {args}");
+            assert!(resp.error.unwrap().contains(says), "{args}");
+        }
+    }
+}
+
+/// #714: parts in each format join up, as printed, to the whole of that format.
+#[tokio::test]
+async fn parts_join_up_in_each_format() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = format!(
+            "<h1>A</h1><p><strong>{}</strong></p><ul><li>あ😀 {}</li></ul><table><tbody><tr><td>{}</td></tr></tbody></table>",
+            "a".repeat(5_000),
+            "b".repeat(3_000),
+            "c".repeat(2_000)
+        );
+        for format in ["markdown", "text", "raw"] {
+            let key = if format == "raw" { "storage" } else { "text" };
+            let show = |args: Value| {
+                let mut a = json!({"page": "11", "format": format});
+                for (k, v) in args.as_object().unwrap() {
+                    a[k] = v.clone();
+                }
+                call(&r, "/x/confluence/page/show", a, "hb")
+            };
+            let (_, resp) = show(json!({"max": 200_000})).await;
+            let it = resp.raw.as_ref().unwrap()["items"][0].clone();
+            let whole = it[key].as_str().unwrap().to_string();
+            assert_eq!(it["complete"], true);
+            assert_eq!(it["size"].as_u64().unwrap() as usize, whole.chars().count());
+            let mut joined = String::new();
+            let mut at = 0usize;
+            loop {
+                let (code, resp) = show(json!({"offset": at, "max": 3_001})).await;
+                assert_eq!(code, 200, "{dep:?} {format}");
+                let it = &resp.raw.as_ref().unwrap()["items"][0];
+                let part = it[key].as_str().unwrap();
+                joined.push_str(part);
+                at += part.chars().count();
+                if it["complete"] == true {
+                    break;
+                }
+                let m = resp.message.unwrap();
+                let hint = match format {
+                    "raw" => format!("--offset {at} --format raw"),
+                    "text" => format!("--offset {at} --format text"),
+                    _ => format!("--offset {at} (--outline"),
+                };
+                assert!(m.contains(&hint), "{dep:?} {format}: {m}");
+            }
+            assert_eq!(joined, whole, "{dep:?} {format}");
+        }
     }
 }
 
@@ -2293,7 +2705,20 @@ async fn children_are_the_direct_ones_in_the_target() {
             ],
             "{dep:?}"
         );
-        // a page with none, and one in an excluded tree: none
+        // #709: printed a line a child, as a listing is
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/children",
+            json!({"under": "10"}),
+            "hb",
+        )
+        .await;
+        assert_eq!(
+            render_target_reply(&resp, false).unwrap(),
+            "11 Guide child\n70 Moving\n40 Writable (2 children)",
+            "{dep:?}"
+        );
+        // a page with none, and one in an excluded tree: none, said in a line
         for under in ["11", "20"] {
             let (code, resp) = call(
                 &r,
@@ -2304,6 +2729,11 @@ async fn children_are_the_direct_ones_in_the_target() {
             .await;
             assert_eq!(code, 200);
             assert!(ids(&resp).is_empty(), "{dep:?} {under}");
+            assert_eq!(
+                render_target_reply(&resp, false).unwrap(),
+                "(no results)",
+                "{dep:?} {under}"
+            );
         }
         let (code, _) = call(&r, "/x/confluence/page/children", json!({}), "hb").await;
         assert_eq!(code, 400, "--under is required");
@@ -2543,7 +2973,7 @@ async fn data_center_children_are_read_past_a_page() {
             assert_eq!(code, 200, "{cap:?} {n}: {:?}", resp.error);
             assert_eq!(ids(&resp).len(), n, "{cap:?} {n}");
             assert!(resp.message.is_none(), "{cap:?} {n}: {:?}", resp.message);
-            let printed = render_target_reply(&resp, false).unwrap();
+            let printed = render_target_reply(&resp, true).unwrap();
             let shown: Value = serde_json::from_str(&printed).unwrap();
             let titles: Vec<&str> = shown["items"]
                 .as_array()
@@ -2988,7 +3418,7 @@ async fn a_listing_prints_a_line_a_page() {
         ] {
             assert!(json.contains(k), "{dep:?} {k}: {json}");
         }
-        // none: the empty list
+        // none: a line saying so (#709); --json, the empty list
         let (_, resp) = call(
             &r,
             "/x/confluence/page/search",
@@ -2996,7 +3426,8 @@ async fn a_listing_prints_a_line_a_page() {
             "hb",
         )
         .await;
-        assert!(render_target_reply(&resp, false)
+        assert_eq!(render_target_reply(&resp, false).unwrap(), "(no results)");
+        assert!(render_target_reply(&resp, true)
             .unwrap()
             .contains("\"items\": []"));
     }
@@ -3014,7 +3445,7 @@ fn minutes_asked(r: &Run) -> i64 {
 #[tokio::test]
 async fn a_date_is_read_in_the_zone_asked() {
     for dep in BOTH {
-        let r = start_full(dep, TARGETS, true, None, Some("Asia/Tokyo")).await;
+        let r = start_full(dep, TARGETS, true, None, Some("Asia/Tokyo"), None).await;
         recently(&r);
         let day = &since::rfc3339(since::now() - 3 * 86_400)[..10];
         // the sidecar's timezone
@@ -3155,7 +3586,9 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         let (_, resp) = show(json!({"max": size})).await;
         assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
         let (_, item, _) = shown_part(&resp, "text");
-        assert!(item.get("complete").is_none(), "{dep:?} {item}");
+        // #709: the whole page says it is complete, and is no part
+        assert_eq!(item["complete"], true, "{dep:?} {item}");
+        assert!(item.get("part").is_none(), "{dep:?} {item}");
         let (_, resp) = show(json!({"max": size - 1})).await;
         assert!(resp
             .message
@@ -3172,6 +3605,8 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             resp.message.is_none() && !printed.contains("characters; this is"),
             "{dep:?} {printed}"
         );
+        assert_eq!(item["complete"], true, "{dep:?} {item}");
+        assert!(printed.contains("\"complete\": true"), "{dep:?} {printed}");
         // the outline: each heading where it starts, and a part from there
         let (_, resp) = show(json!({"outline": true})).await;
         let item = resp.raw.as_ref().unwrap()["items"][0].clone();
@@ -3193,7 +3628,7 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         assert_eq!(part, "<h1>Intro</h1><");
         let m = resp.message.unwrap();
         assert!(
-            m.contains("the next part: --offset 15 --storage")
+            m.contains("the next part: --offset 15 --format raw")
                 && m.contains("not a body to send back"),
             "{m}"
         );
@@ -3204,7 +3639,7 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             (json!({"offset": size + 1}), "--offset"),
             (json!({"max": 0}), "--max"),
             (json!({"max": 200_001}), "--max"),
-            (json!({"outline": true, "storage": true}), "--outline"),
+            // #714: an outline of the storage form is taken (a_page_shows_in_each_format…)
             (json!({"outline": true, "offset": 0}), "--outline"),
             (json!({"outline": true, "max": 9}), "--outline"),
         ] {
@@ -3249,7 +3684,11 @@ async fn parts_printed_join_up_to_the_page() {
             .as_u64()
             .unwrap() as usize;
         assert_eq!(whole.chars().count(), size, "{dep:?}");
-        assert!(whole.ends_with("😀 bbbbbbbbbbc"), "{dep:?}");
+        // #685: the text ends with what is attached to the page
+        assert!(
+            whole.ends_with("😀 bbbbbbbbbbc\n\nAttachments: 0"),
+            "{dep:?}"
+        );
         // cut before あ, between あ and 😀, after 😀, after the space
         for max in [29_998usize, 29_999, 30_000, 30_001, 7_000] {
             let mut joined = String::new();
@@ -3258,17 +3697,26 @@ async fn parts_printed_join_up_to_the_page() {
                 let (code, resp) = show_page(&r, "11", json!({"offset": at, "max": max})).await;
                 assert_eq!(code, 200, "{dep:?} {max} {at}");
                 let item = resp.raw.as_ref().unwrap()["items"][0].clone();
-                assert_eq!(item["complete"], false, "{dep:?} {max}");
                 let part = printed_text(&resp);
                 joined.push_str(&part);
                 let m = resp.message.clone().unwrap();
                 match m.split("--offset ").nth(1) {
                     Some(n) => {
+                        // #709: false while more remains
+                        assert_eq!(item["complete"], false, "{dep:?} {max}");
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         let n: usize = n.split(' ').next().unwrap().parse().unwrap();
                         assert_eq!(n, at + part.chars().count(), "{dep:?} {max}: {m}");
                         at = n;
                     }
-                    None => break,
+                    None => {
+                        // #709: the last part says so
+                        assert_eq!(item["complete"], true, "{dep:?} {max}");
+                        // still a part: never a body on its own
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
+                        assert!(item["offset"].as_u64().unwrap() > 0, "{dep:?} {max}");
+                        break;
+                    }
                 }
             }
             assert_eq!(joined, whole, "{dep:?} {max}");
@@ -3325,7 +3773,7 @@ async fn an_outline_lists_the_page_s_own_headings() {
 /// #699: a page moved out of the target between `/locate` and the read answers as one that is
 /// not there, and nothing of it comes back.
 #[tokio::test]
-async fn a_page_moved_out_before_it_is_shown_answers_as_not_found() {
+async fn a_page_moved_out_before_it_is_shown_answers_as_one_outside_the_target() {
     for dep in BOTH {
         let r = start(dep).await;
         let at = match dep {
@@ -3335,12 +3783,817 @@ async fn a_page_moved_out_before_it_is_shown_answers_as_not_found() {
         r.mock.lock().unwrap().move_after =
             Some((at.to_string(), 1, "41".to_string(), "20".to_string()));
         let (code, resp) = show_page(&r, "41", json!({})).await;
-        assert_eq!(code, 404, "{dep:?} {:?}", resp.raw);
-        assert_eq!(resp.error.as_deref(), Some("page 41: not found"), "{dep:?}");
+        // #685: in the words of the refusal at `/locate`, for a missing page as for an outside one
+        assert_eq!(code, 403, "{dep:?} {:?}", resp.raw);
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("confluence page show is refused: what it would act on is not in the target hb; nothing was done"),
+            "{dep:?}"
+        );
+        let (code2, missing) = show_page(&r, "999", json!({})).await;
+        assert_eq!(
+            (code2, missing.error),
+            (code, resp.error.clone()),
+            "{dep:?}"
+        );
         assert!(resp
             .raw
             .as_ref()
             .is_none_or(|v| !v.to_string().contains("Writable child")));
+    }
+}
+
+/// #709: a search that finds nothing prints a line, not JSON; one with a `*` right after a word
+/// in Japanese, Chinese or Korean says why it may have found nothing.
+#[tokio::test]
+async fn an_empty_search_prints_a_line_and_a_cjk_wildcard_a_hint() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let search = |text: &str| {
+            call(
+                &r,
+                "/x/confluence/page/search",
+                json!({ "text": text }),
+                "hb",
+            )
+        };
+        let (code, resp) = search("nowhere-to-be-found").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(render_target_reply(&resp, false).unwrap(), "(no results)");
+        for text in ["テスト*", "設計 文書?", "\"x\" 한국*"] {
+            let (code, resp) = search(text).await;
+            assert_eq!(code, 200, "{dep:?} {text} {:?}", resp.error);
+            let printed = render_target_reply(&resp, false).unwrap();
+            assert!(
+                printed.starts_with("(no results)\nnothing found; a * after a word in Japanese, Chinese or Korean matches nothing"),
+                "{dep:?} {text}: {printed}"
+            );
+        }
+        // a Latin word with a wildcard, or a CJK word without one: no hint
+        for text in ["zzz*", "テスト"] {
+            let (_, resp) = search(text).await;
+            assert_eq!(
+                render_target_reply(&resp, false).unwrap(),
+                "(no results)",
+                "{dep:?} {text}"
+            );
+        }
+        // with results, lines as before
+        let (_, resp) = search("Guid*").await;
+        let printed = render_target_reply(&resp, false).unwrap();
+        assert!(printed.starts_with("10 | HB | "), "{dep:?} {printed}");
+    }
+}
+
+// #685: attachments
+
+/// The project's targets, and `files`, which may fetch attachments
+fn att_targets() -> String {
+    format!(
+        "{TARGETS}        files:
+          space: HB
+          read:
+            exclude: {{ trees: [20], labels: [secret] }}
+          allow: [read, attachment]
+"
+    )
+}
+
+/// A draw.io file with one diagram, `inner` inside it
+fn mxfile(inner: &str) -> String {
+    format!(
+        r#"<mxfile host="app.diagrams.net"><diagram id="d1" name="Page-1">{inner}</diagram></mxfile>"#
+    )
+}
+/// Compressed as draw.io does, made with Python's zlib (see `attachment.rs`'s tests)
+const PACKED: &str = include_str!("../src/forge/builtin/testdata/drawio-packed.txt");
+const UNPACKED: &str = r#"<mxGraphModel><root><mxCell id="0"/><mxCell id="2" value="Start &amp; end" vertex="1"/></root></mxGraphModel>"#;
+const NOTES: &str = "# a\r\nb\n";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x01\x02";
+
+/// The ids of the attachments of pages outside `files`, by page
+struct Atts {
+    outside: Vec<(&'static str, String)>,
+}
+
+/// Attachments on the site: page 10 (drawio, text, image), 11 (one), 40 (25), 41 (none), and
+/// pages outside the target (21 in an excluded tree, 30 by label, 50 in another space).
+fn with_atts(r: &Run) -> Atts {
+    let mut m = r.mock.lock().unwrap();
+    m.attach(
+        "10",
+        "Login flow",
+        "application/vnd.jgraph.mxfile",
+        mxfile(PACKED.trim()).as_bytes(),
+    );
+    m.attach(
+        "10",
+        "Plain.drawio",
+        "application/octet-stream",
+        mxfile(UNPACKED).as_bytes(),
+    );
+    m.attach("10", "notes.md", "text/markdown", NOTES.as_bytes());
+    m.attach("10", "shot.png", "image/png", PNG);
+    m.attach("11", "one.txt", "text/plain", b"one");
+    for i in 0..25 {
+        m.attach("40", &format!("f{i:02}.png"), "image/png", b"x");
+    }
+    let outside = ["21", "30", "50"]
+        .into_iter()
+        .map(|p| {
+            let id = m.attach(p, "secret.txt", "text/plain", SECRET.as_bytes());
+            (p, id)
+        })
+        .collect();
+    let body = &mut m.pages.get_mut("10").unwrap().body;
+    body.push_str(r#"<ac:structured-macro ac:name="drawio"><ac:parameter ac:name="diagramName">Login flow</ac:parameter><ac:parameter ac:name="revision">2</ac:parameter></ac:structured-macro><p><ac:image><ri:attachment ri:filename="shot.png"/></ac:image></p>"#);
+    Atts { outside }
+}
+
+async fn att_start(dep: Dep) -> (Run, Atts) {
+    let r = start_with(dep, &att_targets(), true).await;
+    let a = with_atts(&r);
+    (r, a)
+}
+
+async fn list_atts(r: &Run, args: Value) -> (u16, ApiResponse) {
+    call(r, "/x/confluence/page/attachments", args, "files").await
+}
+
+async fn get_att(r: &Run, args: Value) -> (u16, ApiResponse) {
+    call(r, "/x/confluence/attachment/get", args, "files").await
+}
+
+fn downloads(r: &Run) -> Vec<String> {
+    r.mock
+        .lock()
+        .unwrap()
+        .log
+        .iter()
+        .filter(|l| l.contains("/download/"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn a_page_s_attachments_are_listed_a_line_each_and_paged() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        // none
+        let (code, resp) = list_atts(&r, json!({"page": "41"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(render_target_reply(&resp, false).unwrap(), "(no results)");
+        // one
+        let (_, resp) = list_atts(&r, json!({"page": "11"})).await;
+        let printed = render_target_reply(&resp, false).unwrap();
+        let by = match dep {
+            Dep::Cloud => "someone (someone)",
+            Dep::DataCenter => "Name of someone (someone)",
+        };
+        assert!(
+            printed.ends_with(&format!(
+                " | text/plain | 3 bytes | updated 2026-12-01T00:00:00.000Z by {by} | one.txt"
+            )) && printed.lines().count() == 1,
+            "{dep:?} {printed}"
+        );
+        // more: a page, the next, and the last
+        let mut seen: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for want in [10, 10, 5] {
+            let mut args = json!({"page": "40", "limit": 10});
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let (code, resp) = list_atts(&r, args).await;
+            assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+            let printed = render_target_reply(&resp, false).unwrap();
+            let lines: Vec<&str> = printed.lines().filter(|l| l.contains(" | ")).collect();
+            assert_eq!(lines.len(), want, "{dep:?} {printed}");
+            seen.extend(
+                lines
+                    .iter()
+                    .map(|l| l.rsplit(" | ").next().unwrap().to_string()),
+            );
+            cursor = resp
+                .message
+                .as_deref()
+                .and_then(|m| m.strip_prefix("There is more: add --cursor "))
+                .map(String::from);
+            assert_eq!(cursor.is_some(), want == 10, "{dep:?} {:?}", resp.message);
+            if let Some(c) = &cursor {
+                assert!(printed.ends_with(&format!("There is more: add --cursor {c}")));
+            }
+        }
+        let want: Vec<String> = (0..25).map(|i| format!("f{i:02}.png")).collect();
+        assert_eq!(seen, want, "{dep:?}");
+        // a cursor is this page's listing's only
+        let (code, _) = list_atts(&r, json!({"page": "10", "cursor": "c0000"})).await;
+        assert_eq!(code, 400, "{dep:?}");
+    }
+}
+
+/// Attachments of an excluded, outside or missing page are neither listed nor fetched, by id
+/// or by name, and the refusal is the same; another page's attachment is not fetched through an
+/// allowed page.
+#[tokio::test]
+async fn attachments_of_a_page_outside_the_target_answer_as_missing() {
+    for dep in BOTH {
+        let (r, a) = att_start(dep).await;
+        let mut cases: Vec<(&str, String)> = a.outside.clone();
+        cases.push(("999", "att1".into()));
+        for (page, id) in &cases {
+            for (path, args) in [
+                ("/x/confluence/page/attachments", json!({"page": page})),
+                (
+                    "/x/confluence/attachment/get",
+                    json!({"page": page, "id": id}),
+                ),
+                (
+                    "/x/confluence/attachment/get",
+                    json!({"page": page, "name": "secret.txt"}),
+                ),
+            ] {
+                let (code, resp) = call(&r, path, args.clone(), "files").await;
+                assert_eq!(code, 403, "{dep:?} {path} {args}");
+                let e = resp.error.unwrap();
+                assert!(e.contains("not in the target files"), "{e}");
+                assert!(!e.contains(SECRET), "{e}");
+            }
+        }
+        // an allowed page, another page's attachment, or none of that name: one answer, the
+        // same as for a page outside the target
+        let outside = get_att(&r, json!({"page": "21", "name": "secret.txt"})).await;
+        for args in [
+            json!({"page": "10", "id": a.outside[0].1}),
+            json!({"page": "10", "name": "secret.txt"}),
+            json!({"page": "10", "name": "no-such-file"}),
+        ] {
+            let (code, resp) = get_att(&r, args.clone()).await;
+            assert_eq!(code, outside.0, "{dep:?} {args}");
+            assert_eq!(resp.error, outside.1.error, "{dep:?} {args}");
+        }
+        assert!(downloads(&r).is_empty(), "{dep:?} {:?}", downloads(&r));
+        // a target without `attachment` lists but does not fetch
+        let (code, _) = call(
+            &r,
+            "/x/confluence/page/attachments",
+            json!({"page": "10"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(code, 200, "{dep:?}");
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/attachment/get",
+            json!({"page": "10", "name": "notes.md"}),
+            "plain",
+        )
+        .await;
+        assert_eq!(code, 403, "{dep:?}");
+        assert!(resp.error.unwrap().contains("not allowed"));
+        // one of --name and --id
+        for args in [
+            json!({"page": "10"}),
+            json!({"page": "10", "name": "a", "id": "b"}),
+        ] {
+            let (code, _) = get_att(&r, args).await;
+            assert_eq!(code, 400, "{dep:?}");
+        }
+    }
+}
+
+/// What the agent gets: text printed, or written byte for byte; a binary saved by its name; a
+/// draw.io diagram as XML, compressed or plain, by the name its macro shows.
+#[tokio::test]
+async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
+    use sekimore_relay::cli::agent::sidecars::{deliver_file, FileOut};
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "notes.md"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let printed = deliver_file(&resp, &FileOut::default(), false).unwrap();
+        assert!(printed.ends_with("# a\nb"), "{dep:?} {printed:?}");
+        let f = FileOut {
+            out: Some("n.md".into()),
+            force: false,
+            base: Some(dir.path().to_path_buf()),
+        };
+        deliver_file(&resp, &f, false).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("n.md")).unwrap(),
+            NOTES.as_bytes()
+        );
+        // binary, by id
+        let id = resp.raw.as_ref().unwrap()["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!id.is_empty());
+        let (_, list) = list_atts(&r, json!({"page": "10"})).await;
+        let png_id = list.raw.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == "shot.png")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (code, resp) = get_att(&r, json!({"page": "10", "id": png_id})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        // saved under the files directory by its own name
+        let f = FileOut {
+            out: None,
+            force: false,
+            base: Some(dir.path().to_path_buf()),
+        };
+        let png = dir.path().join("shot.png");
+        assert!(deliver_file(&resp, &f, false)
+            .unwrap()
+            .starts_with(&format!("wrote {} (11 bytes, image/png)", png.display())));
+        assert_eq!(std::fs::read(&png).unwrap(), PNG);
+        // draw.io: compressed, by the macro's name (no extension); plain, with `.drawio` after
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "Login flow"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let it = &resp.raw.as_ref().unwrap()["items"][0];
+        assert_eq!(it["drawio"], "expanded");
+        assert_eq!(it["text"], mxfile(UNPACKED));
+        assert!(deliver_file(&resp, &FileOut::default(), false)
+            .unwrap()
+            .contains("value=\"Start &amp; end\""));
+        let (_, resp) = get_att(&r, json!({"page": "10", "name": "Plain"})).await;
+        let it = &resp.raw.as_ref().unwrap()["items"][0];
+        assert_eq!(
+            (&it["name"], &it["drawio"]),
+            (&json!("Plain.drawio"), &json!("plain"))
+        );
+        assert_eq!(it["text"], mxfile(UNPACKED));
+        // the downloads were the page's own, made from the page and the name
+        let d = downloads(&r);
+        assert!(
+            d.iter().all(|l| l.contains("/download/attachments/10/")),
+            "{dep:?} {d:?}"
+        );
+        assert!(d.iter().any(|l| l.ends_with("/Login%20flow")), "{d:?}");
+    }
+}
+
+/// `attachment_max`: under it and at it, returned; over it, refused before the download when
+/// the listing says so, and while reading when the listing said less.
+#[tokio::test]
+async fn an_attachment_over_the_cap_is_refused() {
+    for dep in BOTH {
+        let r = start_full(dep, &att_targets(), true, None, None, Some(10)).await;
+        with_atts(&r);
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.attach("11", "nine.txt", "text/plain", b"123456789");
+            m.attach("11", "ten.txt", "text/plain", b"1234567890");
+            m.attach("11", "eleven.txt", "text/plain", b"12345678901");
+            m.attach("11", "liar.txt", "text/plain", b"12345678901");
+            m.atts.last_mut().unwrap().said = Some(5);
+        }
+        for (name, ok) in [
+            ("nine.txt", true),
+            ("ten.txt", true),
+            ("eleven.txt", false),
+            ("liar.txt", false),
+        ] {
+            let (code, resp) = get_att(&r, json!({"page": "11", "name": name})).await;
+            if ok {
+                assert_eq!(code, 200, "{dep:?} {name} {:?}", resp.error);
+            } else {
+                assert_eq!(code, 413, "{dep:?} {name}");
+                let e = resp.error.unwrap();
+                assert!(e.contains("larger than the 10 bytes"), "{e}");
+            }
+        }
+        let d = downloads(&r);
+        assert!(
+            !d.iter().any(|l| l.ends_with("/eleven.txt")),
+            "listed too large: not fetched {d:?}"
+        );
+        assert!(d.iter().any(|l| l.ends_with("/liar.txt")), "{d:?}");
+    }
+}
+
+/// From memory: Cloud may send a download to its media host. The sidecar does not follow it,
+/// and says where only by its host (the rest carries a token).
+#[tokio::test]
+async fn a_download_sent_elsewhere_is_not_followed() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        r.mock.lock().unwrap().redirect = true;
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "shot.png"})).await;
+        assert_eq!(code, 502, "{dep:?}");
+        let e = resp.error.unwrap();
+        assert!(e.contains("media.example.net") && e.contains(HOST), "{e}");
+        assert!(
+            !e.contains("SECRET-TOKEN") && !audit(&r).contains("SECRET-TOKEN"),
+            "{e}"
+        );
+        assert!(!r
+            .mock
+            .lock()
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.contains("/file/abc")));
+    }
+}
+
+/// #666: under a context path, both calls go there.
+#[tokio::test]
+async fn attachments_under_a_context_path() {
+    let r = start_at(
+        Dep::DataCenter,
+        &att_targets(),
+        true,
+        Some(("/confluence", "/confluence")),
+    )
+    .await;
+    with_atts(&r);
+    let (code, resp) = list_atts(&r, json!({"page": "11"})).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(ids(&resp).len(), 1);
+    let (code, resp) = get_att(&r, json!({"page": "10", "name": "notes.md"})).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let log = r.mock.lock().unwrap().log.join("\n");
+    assert!(
+        log.contains("GET /confluence/rest/api/content/11/child/attachment"),
+        "{log}"
+    );
+    assert!(
+        log.contains("GET /confluence/download/attachments/10/notes.md"),
+        "{log}"
+    );
+}
+
+/// `page show` ends with what is attached: none, a few (those its text uses marked), more than
+/// it names; and a list it could not read in one line, the page still shown.
+#[tokio::test]
+async fn a_page_shows_what_is_attached_to_it() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        let show = |page: &'static str| {
+            call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": page}),
+                "files",
+            )
+        };
+        let (code, resp) = show("41").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert!(
+            printed_text(&resp).ends_with("\n\nAttachments: 0"),
+            "{dep:?}"
+        );
+        let (_, resp) = show("10").await;
+        let text = printed_text(&resp);
+        let n = mxfile(PACKED.trim()).len();
+        let tail = format!(
+            "Attachments: 4\n- Login flow | application/vnd.jgraph.mxfile | {n} bytes | referenced\n- Plain.drawio | application/octet-stream | {} bytes\n- notes.md | text/markdown | 7 bytes\n- shot.png | image/png | 11 bytes | referenced",
+            mxfile(UNPACKED).len()
+        );
+        assert!(text.ends_with(&tail), "{dep:?}\n{text}");
+        assert!(
+            text.contains("[drawio: Login flow]") && !text.contains("revision"),
+            "{text}"
+        );
+        assert!(text.contains("![shot.png](attachment: shot.png)"), "{text}");
+        assert_eq!(
+            resp.raw.as_ref().unwrap()["items"][0]["attachments"]["count"],
+            4
+        );
+        let (_, resp) = show("40").await;
+        let text = printed_text(&resp);
+        let lines: Vec<&str> = text.lines().filter(|l| l.starts_with("- f")).collect();
+        assert_eq!(lines.len(), 20, "{dep:?}");
+        assert!(
+            text.ends_with("\n- f19.png | image/png | 1 bytes\n5 more: page attachments --target files --page 40"),
+            "{dep:?} {text}"
+        );
+        r.mock.lock().unwrap().atts_refused = true;
+        let (code, resp) = show("10").await;
+        assert_eq!(code, 200, "{dep:?}");
+        let text = printed_text(&resp);
+        assert!(
+            text.lines()
+                .last()
+                .unwrap()
+                .starts_with("Attachments: could not be read (")
+                && text.contains("(403)"),
+            "{dep:?} {text}"
+        );
+    }
+}
+
+/// The largest file the cap takes reaches the agent whole, through the sidecar's reply and the
+/// gateway, on both deployments.
+#[tokio::test]
+async fn the_largest_attachment_reaches_the_agent_whole() {
+    use sekimore_relay::cli::agent::sidecars::{deliver_file, FileOut};
+    let max = builtin::attachment::MAX_MAX;
+    let bytes: Vec<u8> = (0..max).map(|i| (i % 251) as u8).collect();
+    for dep in BOTH {
+        let r = start_full(dep, &att_targets(), true, None, None, Some(max)).await;
+        r.mock
+            .lock()
+            .unwrap()
+            .attach("11", "big.bin", "application/octet-stream", &bytes);
+        let (code, resp) = get_att(&r, json!({"page": "11", "name": "big.bin"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let dir = tempfile::tempdir().unwrap();
+        let f = FileOut {
+            out: None,
+            force: false,
+            base: Some(dir.path().to_path_buf()),
+        };
+        deliver_file(&resp, &f, false).unwrap();
+        assert!(
+            std::fs::read(dir.path().join("big.bin")).unwrap() == bytes,
+            "{dep:?}"
+        );
+    }
+}
+
+/// #685: what a listing carries that is not the page's own — another page's attachment (by its
+/// `pageId` / `container`), one not current — is never shown, nor fetched.
+#[tokio::test]
+async fn a_listing_shows_the_page_s_own_current_attachments_only() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        r.mock.lock().unwrap().stray = true;
+        let (code, resp) = list_atts(&r, json!({"page": "11"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        for json in [false, true] {
+            let printed = render_target_reply(&resp, json).unwrap();
+            assert!(printed.contains("one.txt"), "{dep:?} {printed}");
+            assert!(
+                !printed.contains("stray-secret") && !printed.contains("old.txt"),
+                "{dep:?} {printed}"
+            );
+        }
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/show",
+            json!({"page": "11"}),
+            "files",
+        )
+        .await;
+        let text = printed_text(&resp);
+        assert!(
+            text.ends_with("Attachments: 1\n- one.txt | text/plain | 3 bytes"),
+            "{dep:?} {text}"
+        );
+        for name in ["stray-secret.txt", "old.txt"] {
+            let (code, _) = get_att(&r, json!({"page": "11", "name": name})).await;
+            assert_eq!(code, 403, "{dep:?} {name}");
+        }
+        assert!(downloads(&r).is_empty(), "{dep:?}");
+    }
+}
+
+/// #685: a download sent to a page of Confluence's own (its sign-in page) says to check the
+/// credential.
+#[tokio::test]
+async fn a_download_sent_to_sign_in_says_so() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        r.mock.lock().unwrap().login = true;
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "shot.png"})).await;
+        assert_eq!(code, 502, "{dep:?}");
+        let e = resp.error.unwrap();
+        assert!(e.contains("sign-in page") && e.contains("sgw check"), "{e}");
+    }
+}
+
+/// #714: in Markdown and text, a page another names is named — title and id — only when it is
+/// inside the target; one outside (excluded, another space), by `ri:page`, by this site's address
+/// or in a macro's parameters, is "a page outside the target" with nothing of it. The macros
+/// described say what they show and how to see it. Raw is the storage as it is.
+#[tokio::test]
+async fn links_and_macros_name_only_what_is_inside_the_target() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = concat!(
+            r#"<p>A <ac:link><ri:page ri:content-title="Writable"/></ac:link>"#,
+            r#" B <ac:link><ri:page ri:content-title="Secret child"/><ac:plain-text-link-body><![CDATA[secret]]></ac:plain-text-link-body></ac:link>"#,
+            r#" C <ac:link><ri:page ri:content-title="Secret child"/></ac:link>"#,
+            r#" D <ac:link><ri:page ri:space-key="XX" ri:content-title="Other space"/></ac:link>"#,
+            r#" E <a href="https://wiki.test/wiki/spaces/HB/pages/40/Writable">w</a>"#,
+            r#" F <a href="https://wiki.test/wiki/spaces/HB/pages/21/Secret+child">s</a>"#,
+            r#" G <a href="https://wiki.test/pages/viewpage.action?pageId=50"></a></p>"#,
+            r#"<ac:structured-macro ac:name="jira"><ac:parameter ac:name="key">OPS-1</ac:parameter><ac:parameter ac:name="serverId">abc-123</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="status"><ac:parameter ac:name="title">Done</ac:parameter><ac:parameter ac:name="colour">Green</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="children"/>"#,
+            r#"<ac:structured-macro ac:name="children"><ac:parameter ac:name="page"><ac:link><ri:page ri:content-title="Writable"/></ac:link></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="children"><ac:parameter ac:name="page"><ac:link><ri:page ri:content-title="Secret child"/></ac:link></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="pagetree"><ac:parameter ac:name="root">@self</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="recently-updated"/>"#,
+            r#"<ac:structured-macro ac:name="view-file"><ac:parameter ac:name="name"><ri:attachment ri:filename="spec.pdf"/></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="view-file"><ac:parameter ac:name="name"><ri:attachment ri:filename="hidden.pdf"><ri:page ri:content-title="Secret child"/></ri:attachment></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">sh</ac:parameter><ac:plain-text-body><![CDATA[make]]></ac:plain-text-body></ac:structured-macro>"#,
+        )
+        .into();
+        let show = |format: &str| {
+            call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "11", "format": format}),
+                "hb",
+            )
+        };
+        let (code, resp) = show("markdown").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let md = printed_text(&resp);
+        for want in [
+            "A [Writable](page: Writable, id 40)",
+            "B secret (page outside the target)",
+            "C (page outside the target)",
+            "D (page outside the target)",
+            "E [w](page: Writable, id 40)",
+            "F s (page outside the target)",
+            "G (page outside the target)",
+            "[jira: OPS-1]",
+            "[status: Done (Green)]",
+            "[child pages: page children --target hb --under 11]",
+            "[child pages: page children --target hb --under 40]",
+            "[child pages of a page outside the target]",
+            "[page tree: page tree --target hb --under 11]",
+            "[recently updated pages: page list --target hb --sort updated]",
+            "[view-file: spec.pdf]",
+            "[view-file: a file of a page outside the target]",
+            "```sh\nmake\n```",
+        ] {
+            assert!(md.contains(want), "{dep:?} {want}\n---\n{md}");
+        }
+        let (_, resp) = show("text").await;
+        let text = printed_text(&resp);
+        for want in [
+            "A Writable B secret (page outside the target) C (page outside the target) D (page outside the target) E w F s G",
+            "[jira: OPS-1]",
+            "[child pages of a page outside the target]",
+            "[view-file: a file of a page outside the target]",
+        ] {
+            assert!(text.contains(want), "{dep:?} {want}\n---\n{text}");
+        }
+        for resp in [show("markdown").await.1, show("text").await.1] {
+            for json in [false, true] {
+                let out = render_target_reply(&resp, json).unwrap();
+                for not in [
+                    "Secret child",
+                    "Secret+child",
+                    "pages/21",
+                    "Other space",
+                    "pageId=50",
+                    "hidden.pdf",
+                    "abc-123",
+                    "\"21\"",
+                ] {
+                    assert!(!out.contains(not), "{dep:?} {not}\n---\n{out}");
+                }
+            }
+        }
+        // raw is the storage as it is, to edit
+        let (_, resp) = show("raw").await;
+        assert!(resp.raw.unwrap()["items"][0]["storage"]
+            .as_str()
+            .unwrap()
+            .contains("Secret child"));
+    }
+}
+
+/// #714: the pages a body names are looked up the first 20 only, in its order: the rest are
+/// said to be outside, every time alike.
+#[tokio::test]
+async fn only_the_first_pages_named_are_looked_up() {
+    let r = start(Dep::DataCenter).await;
+    {
+        let mut m = r.mock.lock().unwrap();
+        let mut body = String::new();
+        for i in 0..25 {
+            let id = format!("{}", 300 + i);
+            m.pages.insert(
+                id,
+                page("HB", Some("10"), &format!("Named {i:02}"), &["public"]),
+            );
+            body.push_str(&format!(
+                r#"<p><ac:link><ri:page ri:content-title="Named {i:02}"/></ac:link></p>"#
+            ));
+        }
+        m.pages.get_mut("11").unwrap().body = body;
+    }
+    let (code, resp) = show_page(&r, "11", json!({})).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let md = printed_text(&resp);
+    assert!(md.contains("[Named 19](page: Named 19, id 319)"), "{md}");
+    assert!(
+        md.contains("\n\n(page outside the target)\n\n") && !md.contains("Named 20"),
+        "{md}"
+    );
+    let (_, again) = show_page(&r, "11", json!({})).await;
+    assert_eq!(printed_text(&again), md);
+}
+
+/// #715: with `relay.redact`, a page's secrets are masked in its text and its storage form,
+/// the reply counts them, and a body that carries the placeholder back is not written.
+#[tokio::test]
+async fn a_page_s_secrets_are_masked_in_text_and_storage_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
+            "<p><strong>Password:</strong> Hunter22x</p>",
+            "<p>key <code>AKIAIOSFODNN7EXAMPLE</code></p>",
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Value</p></th></tr>",
+            "<tr><td><p>API token</p></td><td><p>tk-9a8b7c6d5e</p></td></tr></tbody></table>",
+            "<table><tbody><tr><th>User</th><th>Secret</th></tr><tr><td>svc</td><td>sv-4c3b2a19</td></tr></tbody></table>",
+        )
+        .into();
+        for (args, form) in [
+            (json!({"page": "40"}), "text"),
+            (json!({"page": "40", "storage": true}), "storage"),
+        ] {
+            let (code, resp) = call(&r, "/x/confluence/page/show", args, "hb").await;
+            assert_eq!(code, 200, "{dep:?} {form}: {:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            let raw = resp.raw.as_ref().unwrap().to_string();
+            for s in ["Hunter22x", "AKIAIOSFODNN7EXAMPLE", "tk-9a8b7c6d5e"] {
+                assert!(
+                    !shown.contains(s) && !raw.contains(s),
+                    "{dep:?} {form}: {s} in {shown}"
+                );
+            }
+            // a column of secrets: storage keeps the table (the text loses its rows: docs)
+            if form == "storage" {
+                assert!(!raw.contains("sv-4c3b2a19"), "{dep:?}: {raw}");
+            }
+            assert!(shown.contains(PLACEHOLDER), "{dep:?} {form}: {shown}");
+            assert!(
+                resp.message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("value(s) that look like secrets"),
+                "{dep:?} {form}: {:?}",
+                resp.message
+            );
+        }
+        assert!(audit(&r).contains("secrets_masked"));
+
+        // the storage form sent back as it was shown: refused, nothing written
+        let body = format!("<p><strong>Password:</strong> {PLACEHOLDER}</p>");
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": body}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 400, "{dep:?}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(
+            e.contains("cannot write it whole") && e.contains("ask a person"),
+            "{e}"
+        );
+        assert!(writes(&r).is_empty(), "{dep:?}: {:?}", writes(&r));
+    }
+}
+
+/// #714: in text, a table row is one line, a cell's paragraphs joined, so the masker matches a
+/// column's header to its values: a "Password" column is masked in text as in Markdown, at the
+/// agent's output.
+#[tokio::test]
+async fn a_secret_column_is_masked_in_text_too() {
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Password</p></th></tr>",
+            "<tr><td><p>db</p><p>primary</p></td><td><p>sv-4c3b2a19</p></td></tr>",
+            "<tr><td><p>cache</p></td><td><p>zq-77x1k3m9</p><p>rotated</p></td></tr>",
+            "</tbody></table>",
+        )
+        .into();
+        for format in ["text", "markdown"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "40", "format": format}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            for s in ["sv-4c3b2a19", "zq-77x1k3m9"] {
+                assert!(!shown.contains(s), "{dep:?} {format}: {s} in {shown}");
+            }
+            assert!(
+                shown.contains("db / primary") || format == "markdown",
+                "{dep:?} {shown}"
+            );
+        }
     }
 }
 

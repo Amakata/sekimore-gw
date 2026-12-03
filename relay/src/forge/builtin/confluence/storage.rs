@@ -6,6 +6,8 @@
 //! inside this one. In storage form an include is a reference: the other page's title, never its
 //! text.
 
+use crate::forge::command::is_unsafe_char;
+
 /// One piece of a storage-format document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
@@ -254,14 +256,22 @@ pub fn to_text(src: &str) -> String {
 }
 
 /// #699: [`to_text`], and the character offset of each line that is one of the body's own
-/// headings (`h1`–`h6`): not a `#` in a paragraph or a code block.
+/// headings (`h1`–`h6`): not a `#` in a paragraph or a code block. Every other page is said to be
+/// outside the target: [`text_with`] knows better.
 pub fn text_and_headings(src: &str) -> (String, Vec<usize>) {
+    text_with(src, &super::links::Ctx::default())
+}
+
+/// #714: the plain text, a page another names said as [`super::links`] says it: its title only
+/// when it is inside the target; a macro of [`super::links::macro_label`]'s described by it.
+pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
+    use super::links::{macro_label, reads_param, Named, Param, Ref, OUTSIDE};
     let toks = match tokens(src) {
         Ok(t) => t,
         Err(_) => {
             let shown = src
                 .chars()
-                .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                .filter(|c| !is_unsafe_char(*c) || matches!(c, '\n' | '\t'))
                 .collect();
             return (shown, Vec::new());
         }
@@ -270,53 +280,170 @@ pub fn text_and_headings(src: &str) -> (String, Vec<usize>) {
     let mut heads: Vec<usize> = Vec::new();
     let (mut counted, mut newlines) = (0usize, 0usize);
     let mut out = String::new();
-    // whether the text of an `ac:parameter` (a macro's settings) is being skipped
+    // whether the text of an `ac:parameter` (a macro's settings) is being read for its macro
     let mut in_param = 0usize;
-    // `ac:link`s open: whether each has a body of its own, and what it shows without one
-    let mut links: Vec<(bool, String)> = Vec::new();
+    let mut param: Option<Param> = None;
+    // macros open: name, where its `[name]` is in `out` and how long, its parameters, the pages
+    // they name
+    struct M {
+        name: String,
+        at: usize,
+        len: usize,
+        params: Vec<Param>,
+        pages: Vec<Option<Ref>>,
+    }
+    let mut macros: Vec<M> = Vec::new();
+    // `ac:link`s open: whether each has a body of its own, what it shows without one, the page
+    // it (or its file) is of: `Some(None)` one never named
+    struct L {
+        body: bool,
+        shown: String,
+        page: Option<Option<Ref>>,
+        file: bool,
+    }
+    let mut links: Vec<L> = Vec::new();
+    let mut skip = 0usize;
+    // #714: table cells open, where each starts in `out`: a cell's blocks are joined with ` / `,
+    // so a row stays one line (a masker matches a column's header to its values by the line)
+    let mut cells: Vec<usize> = Vec::new();
+    fn brk(out: &mut String, cells: &[usize]) {
+        match cells.last() {
+            Some(&at) => {
+                let has = out.get(at..).is_some_and(|c| !c.trim().is_empty());
+                if has && !out.ends_with(" / ") {
+                    let t = out.trim_end_matches([' ', '\n']).len();
+                    out.truncate(t);
+                    out.push_str(" / ");
+                }
+            }
+            None => block(out),
+        }
+    }
+    let line = |l: &L| -> String {
+        match (&l.page, l.file) {
+            (None, _) => l.shown.clone(),
+            (Some(r), file) => match ctx.named(r.as_ref()) {
+                Named::Inside(_, title) if !file => title.to_string(),
+                Named::Inside(..) => l.shown.clone(),
+                Named::Outside if file => format!("(a file of a {OUTSIDE})"),
+                Named::Outside => format!("({OUTSIDE})"),
+            },
+        }
+    };
     for t in &toks {
         match t {
             Token::Start { name, closed, .. } => {
                 let n = name.as_str();
-                match n {
-                    "ac:parameter" if !closed => in_param += 1,
-                    "br" => out.push('\n'),
-                    "p" | "div" | "blockquote" | "pre" | "table" | "ul" | "ol" | "tr"
-                    | "ac:layout-section" | "ac:layout-cell" | "ac:task" => block(&mut out),
-                    "li" => {
-                        block(&mut out);
-                        out.push_str("- ");
-                    }
-                    "td" | "th" => out.push_str(" | "),
-                    "ac:task-status" => {}
-                    "ac:structured-macro" => {
-                        block(&mut out);
-                        out.push_str(&format!("[{}]\n", t.attr("ac:name").unwrap_or("macro")));
-                    }
-                    "ac:plain-text-body" => {
-                        block(&mut out);
-                    }
-                    "ac:link" if !closed => links.push((false, String::new())),
-                    "ac:link-body" | "ac:plain-text-link-body" => {
-                        if let Some(l) = links.last_mut() {
-                            l.0 = true;
+                if in_param > 0 {
+                    let r = match n {
+                        "ri:page" => Some(ctx.page_ref(t)),
+                        "ri:blog-post" | "ri:content-entity" => Some(None),
+                        _ => None,
+                    };
+                    if let Some(p) = param.as_mut() {
+                        match (n, &r) {
+                            (_, Some(r)) => p.page = Some(r.clone()),
+                            ("ri:attachment", _) => {
+                                p.file = Some(t.attr("ri:filename").unwrap_or_default().into())
+                            }
+                            _ => {}
                         }
                     }
-                    "ri:page" | "ri:blog-post" | "ri:attachment" | "ri:user" => {
+                    if let (Some(r), Some(m)) = (r, macros.last_mut()) {
+                        m.pages.push(r);
+                    }
+                    if n == "ac:parameter" && !closed {
+                        in_param += 1;
+                    }
+                    continue;
+                }
+                match n {
+                    "ac:parameter" if !closed => {
+                        in_param += 1;
+                        param = macros.last().map(|_| Param {
+                            name: t.attr("ac:name").unwrap_or_default().to_string(),
+                            ..Param::default()
+                        });
+                    }
+                    "ac:task-id" | "ac:task-uuid" if !closed => skip += 1,
+                    "br" if cells.is_empty() => out.push('\n'),
+                    "br" => brk(&mut out, &cells),
+                    "p" | "div" | "blockquote" | "pre" | "table" | "ul" | "ol" | "tr"
+                    | "ac:layout-section" | "ac:layout-cell" | "ac:task" => brk(&mut out, &cells),
+                    "li" => {
+                        brk(&mut out, &cells);
+                        if cells.is_empty() {
+                            out.push_str("- ");
+                        }
+                    }
+                    "td" | "th" => {
+                        out.push_str(" | ");
+                        if !closed {
+                            cells.push(out.len());
+                        }
+                    }
+                    "ac:task-status" => {}
+                    "ac:structured-macro" => {
+                        brk(&mut out, &cells);
+                        let m = t.attr("ac:name").unwrap_or("macro").to_string();
+                        let label = format!("[{m}]");
+                        let at = out.len();
+                        out.push_str(&label);
+                        if cells.is_empty() {
+                            out.push('\n');
+                        } else {
+                            out.push(' ');
+                        }
+                        if *closed {
+                            let shown = macro_label(&m, &[], ctx).unwrap_or(label.clone());
+                            out.replace_range(at..at + label.len(), &shown);
+                        } else {
+                            macros.push(M {
+                                name: m,
+                                at,
+                                len: label.len(),
+                                params: Vec::new(),
+                                pages: Vec::new(),
+                            });
+                        }
+                    }
+                    "ac:plain-text-body" => {
+                        brk(&mut out, &cells);
+                    }
+                    "ac:link" if !closed => links.push(L {
+                        body: false,
+                        shown: String::new(),
+                        page: None,
+                        file: false,
+                    }),
+                    "ac:link-body" | "ac:plain-text-link-body" => {
                         if let Some(l) = links.last_mut() {
-                            l.1 = match n {
-                                "ri:attachment" => t.attr("ri:filename").unwrap_or_default(),
-                                "ri:user" => "@user",
-                                _ => t.attr("ri:content-title").unwrap_or_default(),
+                            l.body = true;
+                        }
+                    }
+                    "ri:page" | "ri:blog-post" | "ri:content-entity" | "ri:attachment"
+                    | "ri:user" => {
+                        if let Some(l) = links.last_mut() {
+                            match n {
+                                "ri:attachment" => {
+                                    l.shown = t.attr("ri:filename").unwrap_or_default().into();
+                                    l.file = true;
+                                }
+                                "ri:user" => l.shown = "@user".into(),
+                                "ri:page" if l.page.is_none() => {
+                                    l.page = Some(ctx.page_ref(t));
+                                }
+                                _ if l.page.is_none() => l.page = Some(None),
+                                _ => {}
                             }
-                            .to_string();
                         }
                     }
                     "ac:image" => out.push_str("[image]"),
                     _ => {
                         if let Some(h) = heading(n) {
                             block(&mut out);
-                            newlines += out[counted..].matches('\n').count();
+                            newlines +=
+                                out.get(counted..).unwrap_or_default().matches('\n').count();
                             counted = out.len();
                             heads.push(newlines);
                             out.push_str(&"#".repeat(h));
@@ -325,30 +452,106 @@ pub fn text_and_headings(src: &str) -> (String, Vec<usize>) {
                     }
                 }
             }
-            Token::End(name) => match name.as_str() {
-                "ac:parameter" => in_param = in_param.saturating_sub(1),
-                "ac:link" => {
-                    if let Some((false, fallback)) = links.pop() {
-                        out.push_str(&fallback);
+            Token::End(name) => {
+                if in_param > 0 {
+                    if name == "ac:parameter" {
+                        in_param -= 1;
+                        if in_param == 0 {
+                            if let (Some(p), Some(m)) = (param.take(), macros.last_mut()) {
+                                if reads_param(&m.name, &p.name) {
+                                    m.params.push(p);
+                                }
+                            }
+                        }
                     }
-                }
-                "td" | "th" => {}
-                "ac:plain-text-body" => block(&mut out),
-                n if is_block(n) || heading(n).is_some() => block(&mut out),
-                _ => {}
-            },
-            Token::Text(s) if in_param == 0 => {
-                if links.last().is_some_and(|l| !l.0) {
                     continue;
                 }
-                out.push_str(&s.replace('\u{a0}', " "));
+                match name.as_str() {
+                    "ac:task-id" | "ac:task-uuid" => skip = skip.saturating_sub(1),
+                    "ac:structured-macro" => {
+                        if let Some(m) = macros.pop() {
+                            let shown = macro_label(&m.name, &m.params, ctx).or_else(|| {
+                                (!m.pages.is_empty()).then(|| {
+                                    let named: Vec<String> = m
+                                        .pages
+                                        .iter()
+                                        .map(|r| match ctx.named(r.as_ref()) {
+                                            Named::Inside(_, title) => title.to_string(),
+                                            Named::Outside => OUTSIDE.to_string(),
+                                        })
+                                        .collect();
+                                    format!("[{}: {}]", m.name, named.join(", "))
+                                })
+                            });
+                            if let Some(shown) = shown {
+                                let shown = one_line(&shown);
+                                if m.at + m.len <= out.len()
+                                    && out.is_char_boundary(m.at)
+                                    && out.is_char_boundary(m.at + m.len)
+                                {
+                                    out.replace_range(m.at..m.at + m.len, &shown);
+                                    // what was counted for headings is after it: shifted alike
+                                    if counted > m.at {
+                                        counted = (counted + shown.len()).saturating_sub(m.len);
+                                    }
+                                }
+                            }
+                        }
+                        brk(&mut out, &cells);
+                    }
+                    "ac:link" => {
+                        if let Some(l) = links.pop() {
+                            if !l.body {
+                                out.push_str(&line(&l));
+                            } else if matches!(&l.page, Some(r) if matches!(ctx.named(r.as_ref()), Named::Outside))
+                            {
+                                out.push_str(if l.file {
+                                    " (a file of a page outside the target)"
+                                } else {
+                                    " (page outside the target)"
+                                });
+                            }
+                        }
+                    }
+                    "td" | "th" => {
+                        if cells.pop().is_some() {
+                            let t = out.trim_end_matches([' ', '/', '\n']).len();
+                            if t < out.len() && out.ends_with(" / ") {
+                                out.truncate(t);
+                            }
+                        }
+                    }
+                    "ac:plain-text-body" => brk(&mut out, &cells),
+                    n if is_block(n) || heading(n).is_some() => brk(&mut out, &cells),
+                    _ => {}
+                }
+            }
+            Token::Text(s) if in_param > 0 => {
+                if let Some(p) = param.as_mut() {
+                    p.text.push_str(s);
+                }
+            }
+            Token::Text(s) if skip == 0 => {
+                if links.last().is_some_and(|l| !l.body) {
+                    continue;
+                }
+                let s = s.replace('\u{a0}', " ");
+                if cells.is_empty() {
+                    out.push_str(&s);
+                } else {
+                    out.push_str(&s.replace(['\n', '\r'], " "));
+                }
             }
             // a link's own text
-            Token::CData(s) if !links.is_empty() => {
+            Token::CData(s) if !links.is_empty() && in_param == 0 => {
                 if let Some(l) = links.last_mut() {
-                    l.0 = true;
+                    l.body = true;
                 }
                 out.push_str(s);
+            }
+            Token::CData(s) if in_param == 0 && !cells.is_empty() => {
+                let lines: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
+                out.push_str(&lines.join(" / "));
             }
             Token::CData(s) if in_param == 0 => {
                 out.push_str("```\n");
@@ -364,7 +567,75 @@ pub fn text_and_headings(src: &str) -> (String, Vec<usize>) {
     tidy(&out, &heads)
 }
 
-fn heading(n: &str) -> Option<usize> {
+/// Text on one line: control characters as spaces, runs of white space as one.
+pub(super) fn one_line(s: &str) -> String {
+    s.split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An address as a link shows it: one line, no space or parenthesis that would end it.
+pub(super) fn address(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            ' ' => "%20".to_string(),
+            '(' => "%28".to_string(),
+            ')' => "%29".to_string(),
+            c => c.to_string(),
+        })
+        .collect()
+}
+
+/// #685: the attachments of this page that its body uses: an image or a link to one of its
+/// own files (not another page's), and a draw.io macro's diagram.
+pub fn referenced_attachments(src: &str) -> Vec<String> {
+    let Ok(toks) = tokens(src) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut open: Option<String> = None;
+    let mut drawio = false;
+    let mut name_param = false;
+    for t in &toks {
+        match t {
+            Token::Start { name, closed, .. } => match name.as_str() {
+                "ri:attachment" => {
+                    let f = t.attr("ri:filename").unwrap_or_default().to_string();
+                    if *closed {
+                        out.push(f);
+                    } else {
+                        open = Some(f);
+                    }
+                }
+                // inside `ri:attachment`: the file is that page's (or that content's)
+                "ri:page" | "ri:blog-post" | "ri:content-entity" => open = None,
+                "ac:structured-macro" if !closed => {
+                    drawio = matches!(t.attr("ac:name"), Some("drawio" | "drawio-sketch"));
+                }
+                "ac:parameter" if !closed => {
+                    name_param = drawio && t.attr("ac:name") == Some("diagramName");
+                }
+                _ => {}
+            },
+            Token::End(name) => match name.as_str() {
+                "ri:attachment" => out.extend(open.take()),
+                "ac:parameter" => name_param = false,
+                "ac:structured-macro" => drawio = false,
+                _ => {}
+            },
+            Token::Text(v) if name_param => out.push(v.trim().to_string()),
+            _ => {}
+        }
+    }
+    out.retain(|n| !n.is_empty());
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub(super) fn heading(n: &str) -> Option<usize> {
     match n {
         "h1" => Some(1),
         "h2" => Some(2),
@@ -413,7 +684,7 @@ fn tidy(s: &str, heads: &[usize]) -> (String, Vec<usize>) {
     for (i, l) in s.lines().enumerate() {
         let l: String = l
             .chars()
-            .filter(|c| !c.is_control() || *c == '\t')
+            .filter(|c| !is_unsafe_char(*c) || *c == '\t')
             .collect();
         let l = l.trim_end();
         let mut head = false;
@@ -486,9 +757,16 @@ mod tests {
             !text.contains("rust"),
             "a macro's parameters are not text: {text}"
         );
-        assert!(text.contains("see Other page and this"), "{text}");
+        // #714: without a lookup, every other page is outside the target: no title
+        assert!(
+            text.contains("see (page outside the target) and this (page outside the target)"),
+            "{text}"
+        );
         // an include shows what the page says, a reference, and nothing of the other page
-        assert!(text.ends_with("[include]\nSecret"), "{text}");
+        assert!(
+            text.ends_with("[include: page outside the target]"),
+            "{text}"
+        );
     }
 
     /// #699: the body's own headings, where they start in the text: not a `#` in a paragraph or
@@ -505,6 +783,42 @@ mod tests {
             .collect();
         assert_eq!(heads, ["# One", "## あ😀", "###"], "{text:?}");
         assert_eq!(text_and_headings("<p>a < b").0, "<p>a < b");
+    }
+
+    /// #714: a table row is one line in text, a cell's paragraphs, breaks, items and code
+    /// joined with ` / `
+    #[test]
+    fn a_table_row_is_one_line() {
+        let text = to_text(concat!(
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Password</p></th></tr>",
+            "<tr><td><p>db</p><p>primary</p></td><td><p>Hunter22x</p></td></tr>",
+            "<tr><td>a<br/>b</td><td><ul><li>x</li><li>y</li></ul></td></tr>",
+            "<tr><td><ac:structured-macro ac:name=\"code\"><ac:plain-text-body><![CDATA[one\ntwo]]></ac:plain-text-body></ac:structured-macro></td><td></td></tr>",
+            "</tbody></table><p>after</p>",
+        ));
+        assert_eq!(
+            text,
+            " | Item | Password\n | db / primary | Hunter22x\n | a / b | x / y\n | [code] / one / two |\nafter",
+            "{text:?}"
+        );
+    }
+
+    /// #685: the attachments the body uses: its own images and links, a draw.io macro's diagram;
+    /// not another page's file, nor an included diagram's
+    #[test]
+    fn the_attachments_a_body_uses_are_its_own() {
+        let body = concat!(
+            r#"<p><ac:image><ri:attachment ri:filename="flow.png"/></ac:image></p>"#,
+            r#"<p><ac:image><ri:attachment ri:filename="theirs.png"><ri:page ri:content-title="Secret"/></ri:attachment></ac:image></p>"#,
+            r#"<p><ac:link><ri:attachment ri:filename="spec.pdf"/></ac:link></p>"#,
+            r#"<ac:structured-macro ac:name="drawio"><ac:parameter ac:name="diagramName">Login flow</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="inc-drawio"><ac:parameter ac:name="diagramName">Secret flow</ac:parameter></ac:structured-macro>"#,
+        );
+        assert_eq!(
+            referenced_attachments(body),
+            ["Login flow", "flow.png", "spec.pdf"]
+        );
+        assert!(referenced_attachments("<p>a < b").is_empty());
     }
 
     #[test]

@@ -946,6 +946,22 @@ pub struct SidecarConfig {
     /// IANA name (`Asia/Tokyo`) or a fixed offset (`+09:00`). Absent: UTC
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// #685: the largest attachment a built-in returns, in bytes (1 to
+    /// [`crate::forge::builtin::attachment::MAX_MAX`]). Absent: 20 MiB
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_max: Option<u64>,
+    /// #718: how fast a built-in calls its service: `{per_second, burst}`. Absent: about 10 a
+    /// second, 20 at once
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<crate::forge::builtin::pace::Rate>,
+    /// #715: a built-in's secrets masked in what it returns: `secrets`, `off`, or a map with the
+    /// mode and own rules. Over `relay.redact`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact: Option<crate::redact::Settings>,
+    /// #715: `relay.redact`, set on each sidecar when the configuration is resolved, so a sidecar
+    /// built from this alone has the project-wide rules too. Never read from the file
+    #[serde(skip)]
+    pub inherited_redact: Option<crate::redact::Settings>,
 }
 
 /// The forge relays that exist. A sidecar named one of these is that forge relay; any other name
@@ -1018,9 +1034,12 @@ impl SidecarConfig {
             || self.path.is_some()
             || self.deployment.is_some()
             || self.timezone.is_some()
+            || self.attachment_max.is_some()
+            || self.rate.is_some()
+            || self.redact.is_some()
         {
             return Err(bad(
-                "builtin, host, path, deployment and timezone are for a built-in command sidecar; a forge relay is built in already"
+                "builtin, host, path, deployment, timezone, attachment_max, rate and redact are for a built-in command sidecar; a forge relay is built in already"
                     .to_string(),
             ));
         }
@@ -1071,10 +1090,13 @@ impl SidecarConfig {
             && (self.host.is_some()
                 || self.path.is_some()
                 || self.deployment.is_some()
-                || self.timezone.is_some())
+                || self.timezone.is_some()
+                || self.attachment_max.is_some()
+                || self.rate.is_some()
+                || self.redact.is_some())
         {
             return Err(bad(
-                "host, path, deployment and timezone are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
+                "host, path, deployment, timezone, attachment_max, rate and redact are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
                     .to_string(),
             ));
         }
@@ -1163,10 +1185,23 @@ impl SidecarConfig {
             }
             _ => {}
         }
+        // #718
+        if let Some(rate) = &self.rate {
+            rate.check().map_err(bad)?;
+        }
         // #676: a zone the sidecar could not read would refuse every listing with a date
         if let Some(z) = &self.timezone {
             crate::forge::builtin::since::Zone::parse(z)
                 .map_err(|e| bad(format!("timezone {e}")))?;
+        }
+        // #685: an attachment, as base64 in the reply, has to fit in what the gateway reads
+        if let Some(n) = self.attachment_max {
+            let max = crate::forge::builtin::attachment::MAX_MAX;
+            if !(1..=max).contains(&n) {
+                return Err(bad(format!(
+                    "attachment_max {n}: 1 to {max} bytes (23 MiB), what a reply can carry"
+                )));
+            }
         }
         // #666: the context path narrows where on the host the calls go, never which host: the
         // gateway's passthrough is still by host
@@ -1231,6 +1266,8 @@ impl SidecarConfig {
                 .and_then(|p| crate::forge::builtin::context_path(p).ok().flatten()),
             deployment: self.deployment.clone(),
             timezone: self.timezone.clone(),
+            attachment_max: self.attachment_max,
+            rate: self.rate,
         }
     }
 }
@@ -1242,6 +1279,11 @@ fn validate_sidecars(
     domains: &[String],
     https_domains: &[String],
 ) -> Result<(), ConfigError> {
+    // #715: each section's patterns compile, and the two together (a rule named in both)
+    if let Some(r) = &relay.redact {
+        r.validate()
+            .map_err(|e| ConfigError::Invalid(format!("relay.redact: {e}")))?;
+    }
     let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
     for (name, s) in &relay.sidecars {
         s.validate(name, domains)?;
@@ -1249,6 +1291,10 @@ fn validate_sidecars(
             continue;
         }
         s.builtin_kind(name, https_domains)?;
+        if let Some(own) = &s.redact {
+            crate::redact::Redactor::build(relay.redact.as_ref(), Some(own))
+                .map_err(|e| ConfigError::Invalid(format!("relay.sidecars.{name}.redact: {e}")))?;
+        }
         for r in &s.resources {
             if let Some(other) = owner.insert(r, name) {
                 return Err(ConfigError::Invalid(format!(
@@ -1517,6 +1563,10 @@ pub struct RelayConfig {
     /// built in. The git path and the operator's commands use the built-in one either way
     #[serde(default)]
     pub sidecars: BTreeMap<String, SidecarConfig>,
+    /// #715: secrets masked in what every built-in sidecar returns; a sidecar's own `redact`
+    /// adds to it and its mode wins
+    #[serde(default)]
+    pub redact: Option<crate::redact::Settings>,
     pub project: ProjectConfig,
     /// Test only: run a command instead of the upstream ssh (the parent directory for `["git", "receive-pack", "<bare-dir>"]`)
     #[cfg(feature = "test-hooks")]
@@ -1906,6 +1956,12 @@ impl Loaded {
             &self.git_relay_domains(),
             &self.https_relay_domains(),
         )?;
+        // #715: every built-in carries the project-wide redact with its own
+        let mut relay = relay;
+        let inherited = relay.redact.clone();
+        for s in relay.sidecars.values_mut() {
+            s.inherited_redact = inherited.clone();
+        }
 
         let upstreams = self.resolve_upstreams(&relay)?;
         let default_up = upstreams[0].clone();

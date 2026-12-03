@@ -126,21 +126,51 @@ struct Mock {
     put_taken: bool,
     /// #675: fields a PUT drops, as Redmine does a field the account may not set
     ignores: Vec<String>,
+    /// #718: a Redmine behind a rate limit: every request is answered 429 with this
+    /// `Retry-After`
+    limited: Option<&'static str>,
 }
 
 /// #676: two trackers whose names differ only in case, as an instance may have
 const TRACKERS: &[(u64, &str)] = &[(1, "Bug"), (2, "Feature"), (4, "BUG")];
 const PRIORITIES: &[(u64, &str)] = &[(1, "Low"), (2, "Normal"), (3, "High")];
-/// #676: (project, list, id, name): versions and categories are a project's own
+/// #716: the trackers each project enables, as `GET /projects/{id}.json?include=trackers` lists
+/// them (shape as remembered: `project.trackers: [{id, name}]`); other (6) has one of its own
+const PROJECT_TRACKERS: &[(u64, &[u64])] =
+    &[(1, &[1, 2]), (2, &[1, 2]), (5, &[1, 2, 4]), (6, &[9])];
+/// #716: trackers only some projects enable
+const MORE_TRACKERS: &[(u64, &str)] = &[(9, "障害")];
+/// #676: (project, list, id, name): versions and categories are a project's own. #716: shared
+/// versions ([`SHARED_VERSIONS`]) are listed under the projects they are shared with too, each
+/// with its own `project`
 const PROJECT_NAMES: &[(u64, &str, u64, &str)] = &[
     (5, "versions", 10, "1.0"),
     (5, "versions", 11, "2.0"),
     (1, "versions", 20, "2026-Q1"),
     (6, "versions", 30, "9.9"),
+    (6, "versions", 31, "共有版"),
+    (3, "versions", 25, "secret-1.0"),
+    (2, "versions", 27, "api-1.0"),
     (5, "issue_categories", 40, "backend"),
     (5, "issue_categories", 41, "frontend"),
+    (5, "issue_categories", 42, "画面"),
     (6, "issue_categories", 50, "secret-cat"),
 ];
+/// #716: (version, its `sharing`, the projects it is listed under besides its own; none: every
+/// one). 31 is other's, shared system-wide; 25 is platform-secret's and 27 platform-api's, each
+/// shared with the platform tree.
+const SHARED_VERSIONS: &[(u64, &str, &[u64])] = &[
+    (31, "system", &[]),
+    (25, "tree", &[1, 2, 3, 4]),
+    (27, "tree", &[1, 2, 3, 4]),
+];
+
+fn shared_with(version: u64, project: u64) -> Option<&'static str> {
+    SHARED_VERSIONS
+        .iter()
+        .find(|(v, _, to)| *v == version && (to.is_empty() || to.contains(&project)))
+        .map(|(_, sharing, _)| *sharing)
+}
 
 const STATUSES: &[(u64, &str)] = &[
     (1, "New"),
@@ -327,7 +357,7 @@ impl Mock {
             ("GET", ["users", "current.json"]) => (200, json!({"user": {"id": 1, "login": "bot"}})),
             ("GET", ["trackers.json"]) => (
                 200,
-                json!({"trackers": TRACKERS.iter().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}),
+                json!({"trackers": TRACKERS.iter().chain(MORE_TRACKERS).map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}),
             ),
             ("GET", ["enumerations", "issue_priorities.json"]) => (
                 200,
@@ -338,19 +368,45 @@ impl Mock {
                 let key = list.trim_end_matches(".json");
                 let named: Vec<Value> = PROJECT_NAMES
                     .iter()
-                    .filter(|(pr, k, _, _)| *pr == pid && *k == key)
-                    .map(|(_, _, i, n)| json!({"id": i, "name": n}))
+                    .filter(|(pr, k, i, _)| {
+                        *k == key
+                            && (*pr == pid || (key == "versions" && shared_with(*i, pid).is_some()))
+                    })
+                    .map(|(pr, _, i, n)| {
+                        let mut x = json!({"id": i, "name": n, "project": {"id": pr, "name": format!("P{pr}")}});
+                        if let Some(sharing) = shared_with(*i, pid) {
+                            x["sharing"] = json!(sharing);
+                        }
+                        x
+                    })
                     .collect();
                 (200, json!({ key: named }))
             }
             ("GET", ["issue_statuses.json"]) => (
                 200,
-                json!({"issue_statuses": STATUSES.iter().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()}),
+                json!({"issue_statuses": STATUSES.iter().map(|(i, n)| json!({"id": i, "name": n, "is_closed": *i == 5})).collect::<Vec<_>>()}),
             ),
             ("GET", ["projects", p]) if p.ends_with(".json") => {
                 match self.project_ref(p.trim_end_matches(".json")) {
                     Some(id) if self.hidden.contains_key(&id) => (self.hidden[&id], Value::Null),
-                    Some(id) => (200, json!({"project": self.project_json(id)})),
+                    Some(id) => {
+                        let mut p = self.project_json(id);
+                        if q.get("include")
+                            .is_some_and(|i| i.split(',').any(|x| x == "trackers"))
+                        {
+                            let ids = PROJECT_TRACKERS
+                                .iter()
+                                .find(|(pr, _)| *pr == id)
+                                .map_or(&[][..], |(_, ts)| *ts);
+                            p["trackers"] = json!(TRACKERS
+                                .iter()
+                                .chain(MORE_TRACKERS)
+                                .filter(|(i, _)| ids.contains(i))
+                                .map(|(i, n)| json!({"id": i, "name": n}))
+                                .collect::<Vec<_>>());
+                        }
+                        (200, json!({"project": p}))
+                    }
                     None => (404, Value::Null),
                 }
             }
@@ -618,6 +674,16 @@ async fn start_mock(prefix: &str) -> (Shared, String) {
                                         .unwrap(),
                                 );
                             };
+                            if let Some(after) = m.limited {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(429)
+                                        .header("retry-after", after)
+                                        .header("x-ratelimit-remaining", "0")
+                                        .body(Full::new(Bytes::from_static(b"<html>busy</html>")))
+                                        .unwrap(),
+                                );
+                            }
                             if key != SECRET {
                                 (401, Value::Null)
                             } else if path == "/projects/5/wiki/Moved.json" {
@@ -1178,6 +1244,17 @@ async fn a_redmine_target_is_checked_when_loaded() {
             "      builtin: redmine\n",
             "      builtin: redmine\n      timezone: \"+0900\"\n",
             "is not a time zone",
+        ),
+        // #718: a pace the sidecar could not keep
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      rate: { per_second: 0, burst: 20 }\n",
+            "rate.per_second 0 is not a number of calls a second from 0.1 to 1000",
+        ),
+        (
+            "      builtin: redmine\n",
+            "      builtin: redmine\n      rate: { per_second: 5, burst: 0 }\n",
+            "rate.burst 0 is not a number of calls from 1 to 10000",
         ),
     ] {
         let text = config(sock).replace(from, to);
@@ -1879,62 +1956,8 @@ async fn every_command_under_a_two_level_sub_uri() {
     assert_eq!(writes(&r), ["POST /a/redmine/issues.json"]);
 }
 
-/// `sgw-agent redmine …` as the agent runs it: the process, its stdout, stderr and exit code,
-/// against the gateway's API, with the relays file `sgw-agent setup` would save.
-struct Cli {
-    _dir: tempfile::TempDir,
-    env_file: PathBuf,
-    relays: PathBuf,
-}
-
-async fn cli_for(r: &Run) -> Cli {
-    let dir = tempfile::tempdir().unwrap();
-    let (code, resp) = post(
-        r.f.addr,
-        "/relays",
-        Some(&r.f.token),
-        &ApiRequest::default(),
-    )
-    .await;
-    assert_eq!(code, 200, "{:?}", resp.error);
-    let relays = dir.path().join("relays.json");
-    std::fs::write(&relays, resp.raw.unwrap().to_string()).unwrap();
-    let env_file = dir.path().join("env");
-    std::fs::write(
-        &env_file,
-        format!(
-            "SEKIMORE_ENDPOINT=http://{}\nSEKIMORE_TOKEN={}\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n",
-            r.f.addr, r.f.token
-        ),
-    )
-    .unwrap();
-    Cli {
-        _dir: dir,
-        env_file,
-        relays,
-    }
-}
-
-async fn sgw_agent(cli: &Cli, args: &[&str]) -> (i32, String, String) {
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
-    c.env_remove("SEKIMORE_TOKEN")
-        .env_remove("SEKIMORE_TOKEN_EXPIRES")
-        .env_remove("SEKIMORE_ENDPOINT")
-        .env_remove("SEKIMORE_ENV_OVERRIDE")
-        .env_remove("SEKIMORE_REPO")
-        .env("SEKIMORE_AGENT_ENV_FILE", &cli.env_file)
-        .env("SEKIMORE_RELAYS_FILE", &cli.relays)
-        .env("SEKIMORE_LANG", "en")
-        .args(args);
-    // the gateway runs on this runtime; the child must not block one of its threads
-    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
-        .await
-        .unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+async fn cli_for(r: &Run) -> AgentCli {
+    agent_cli(&r.f).await
 }
 
 /// What the agent sees: a page of only excluded issues prints no issue and where to go on; the
@@ -1949,7 +1972,8 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     ];
     let (code, out, err) = sgw_agent(&cli, &list).await;
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("\"items\": []"), "{out}");
+    // #709: a line saying nothing came back, not the empty list as JSON
+    assert!(out.starts_with("(no results)\n"), "{out}");
     assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
     let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--offset", "2"]].concat()).await;
     assert_eq!(code, 0, "{err}");
@@ -2005,6 +2029,79 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     assert_ne!(code, 0, "{out}");
     assert!(err.contains("is not one of"), "{err}");
     assert_eq!(writes(&r), ["PUT /issues/14.json"]);
+}
+
+/// #718: Redmine rate limits. The agent is told the wait, on stderr and in `--json`'s message;
+/// each refusal is audited with the sidecar, the command and the wait, the 429 with what Redmine
+/// said; repeated ones make a warning in `sgw check`'s line; and while the wait lasts nothing more
+/// is sent to Redmine.
+#[tokio::test]
+async fn a_rate_limit_is_said_with_its_wait_and_audited() {
+    let r = start().await;
+    let cli = cli_for(&r).await;
+    let list = ["redmine", "issue", "list", "--target", "ops"];
+    // a short wait: each next call waits it out and is answered 429 again
+    r.mock.lock().unwrap().limited = Some("1");
+    for _ in 0..3 {
+        let (code, out, err) = sgw_agent(&cli, &list).await;
+        assert_ne!(code, 0, "{out}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("rate limited by Redmine; retry after 1 s"),
+            "{err}"
+        );
+    }
+    let log = audit(&r);
+    let limited: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["event"] == "rate_limited")
+        .collect();
+    assert_eq!(limited.len(), 3, "{log}");
+    assert_eq!(limited[0]["sidecar"], "redmine");
+    assert_eq!(limited[0]["command"], "issue list");
+    assert_eq!(limited[0]["wait"], "1s");
+    let calls: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|v| v["event"] == "api_call" && v["status"] == "429")
+        .collect();
+    assert_eq!(calls.len(), 3, "{log}");
+    assert!(
+        calls[0]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("429; held back 1 s (retry-after: 1"),
+        "{log}"
+    );
+    // `sgw check`: the sidecar's line says the service limited calls repeatedly
+    let e = r.sidecar.verify("case-redmine").await.unwrap_err();
+    assert!(
+        e.message.starts_with("rate limited by Redmine; retry after 1 s; warning: Redmine rate limited 4 calls in the last 10 min"),
+        "{}",
+        e.message
+    );
+    // a long wait: the next call is refused without asking Redmine
+    r.mock.lock().unwrap().limited = Some("30");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let (_, _, err) = sgw_agent(&cli, &list).await;
+    assert!(
+        err.contains("rate limited by Redmine; retry after 30 s"),
+        "{err}"
+    );
+    let asked = seen_count(&r);
+    let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--json"]].concat()).await;
+    assert_ne!(code, 0, "{out}");
+    // with --json too: an error is the same line on stderr, nothing on stdout. The clock is the
+    // real one: some of the 30 s may have passed
+    assert!(out.is_empty(), "{out}");
+    let n: u64 = err
+        .strip_prefix("sgw-agent: rate limited by Redmine; retry after ")
+        .and_then(|e| e.strip_suffix(" s\n"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!((20..=30).contains(&n), "{err}");
+    assert_eq!(seen_count(&r), asked, "nothing sent while the wait lasts");
 }
 
 // ---- #676: ticket filters and the short item ----------------------------------------------
@@ -2407,4 +2504,359 @@ async fn the_sidecar_s_zone_is_the_default() {
         .pop()
         .unwrap()
         .contains("updated_on=%3E%3D2026-12-01T00%3A00%3A00Z"));
+}
+
+/// #715: with `relay.redact`, an issue's notes are masked as the agent reads them, and an
+/// update that carries the placeholder back is not sent.
+#[tokio::test]
+async fn an_issue_s_secrets_are_masked_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    // the sidecar's own section this time
+    let r = start_with(SECRET, None, TARGETS, "      redact: secrets\n").await;
+    r.mock.lock().unwrap().issues.get_mut(&14).unwrap()["notes"] = json!([
+        "*Password:* Hunter22x",
+        "|_. Name |_. Token |\n| svc | tk-9a8b7c6d5e |"
+    ]);
+    let (code, resp) = call(&r, "/x/redmine/issue/show", json!({"id": 14}), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let raw = resp.raw.as_ref().unwrap().to_string();
+    for s in ["Hunter22x", "tk-9a8b7c6d5e"] {
+        assert!(!raw.contains(s), "{s} in {raw}");
+    }
+    assert!(raw.contains("svc"), "{raw}");
+    assert!(resp.message.unwrap().contains("2 value(s)"));
+
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": [format!("description=pw {PLACEHOLDER}")]}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 400, "{:?}", resp.raw);
+    assert!(resp.error.unwrap().contains("ask a person"));
+}
+
+// ---- #716: meta, filters and transitions by id --------------------------------------------
+
+/// `meta` as the agent runs it: one line a value, the project's own trackers, versions (one
+/// shared from another project, said as shared without whose) and categories; another
+/// project's are not listed. `--kind` narrows it; a bad one exits non-zero before Redmine is
+/// asked.
+#[tokio::test]
+async fn meta_prints_the_project_s_values_one_a_line() {
+    let r = start().await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(&cli, &["redmine", "meta", "--target", "ops"]).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "tracker 1 Bug",
+            "tracker 2 Feature",
+            "tracker 4 BUG",
+            "status 1 New",
+            "status 2 In Progress",
+            "status 3 Resolved",
+            "status 5 Closed (closed)",
+            "priority 1 Low",
+            "priority 2 Normal",
+            "priority 3 High",
+            "version 10 1.0",
+            "version 11 2.0",
+            "version 31 共有版 (shared)",
+            "category 40 backend",
+            "category 41 frontend",
+            "category 42 画面",
+        ],
+        "{out}"
+    );
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "meta", "--target", "ops", "--kind", "category", "--json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["items"][2],
+        json!({"kind": "category", "id": "42", "name": "画面", "line": "category 42 画面"})
+    );
+    assert_eq!(v["items"].as_array().unwrap().len(), 3, "{out}");
+
+    // a subproject inside the target: its own trackers; none of its categories (none: said)
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "meta",
+            "--target",
+            "platform",
+            "--project",
+            "platform-api",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with("tracker 1 Bug\ntracker 2 Feature\nstatus 1 New"),
+        "{out}"
+    );
+    assert!(
+        out.contains("\nversion 31 共有版 (shared)\n")
+            && !out.contains("障害")
+            && !out.contains("2026-Q1")
+            && !out.contains("version 10"),
+        "{out}"
+    );
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "meta",
+            "--target",
+            "platform",
+            "--project",
+            "platform-api",
+            "--kind",
+            "category",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out == "(no results)\nno category values in platform-api\n", /* #709: an empty read prints a line */
+        "{out}"
+    );
+
+    let before = seen_count(&r);
+    // an excluded subproject, another project: refused
+    for (args, says) in [
+        (
+            vec!["--target", "platform", "--project", "platform-secret"],
+            "not in the target",
+        ),
+        (
+            vec!["--target", "ops", "--project", "other"],
+            "not in the target",
+        ),
+    ] {
+        let (code, out, err) = sgw_agent(&cli, &[&["redmine", "meta"][..], &args].concat()).await;
+        assert_ne!(code, 0, "{out}");
+        assert!(out.is_empty() && err.contains(says), "{args:?}: {err}");
+    }
+    let after_refusals = seen_count(&r);
+    assert!(after_refusals > before);
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &["redmine", "meta", "--target", "ops", "--kind", "trackers"],
+    )
+    .await;
+    assert_ne!(code, 0, "{out}");
+    assert!(
+        err.contains("--kind \"trackers\": one of tracker, status, priority, version, category"),
+        "{err}"
+    );
+    assert_eq!(
+        seen_count(&r),
+        after_refusals,
+        "a bad --kind asks Redmine nothing"
+    );
+    assert!(writes(&r).is_empty());
+}
+
+/// Every name filter takes the id `meta` prints: another project's version or category id is
+/// refused before the listing, and so is an id written with something else around it. A shared
+/// version is taken. Trackers are the site's, as before.
+#[tokio::test]
+async fn filters_take_ids_of_the_project_only() {
+    let r = start().await;
+    for (args, query) in [
+        (json!({"type": "2"}), "tracker_id=2"),
+        (json!({"status": "5"}), "status_id=5"),
+        (json!({"priority": "3"}), "priority_id=3"),
+        (json!({"version": "31"}), "fixed_version_id=31"),
+        (json!({"version": "共有版"}), "fixed_version_id=31"),
+        (json!({"label": "42"}), "category_id=42"),
+        (json!({"label": "画面"}), "category_id=42"),
+    ] {
+        let (code, resp) = call(&r, "/x/redmine/issue/list", args.clone(), "ops").await;
+        assert_eq!(code, 200, "{args}: {:?}", resp.error);
+        let q = listing_queries(&r).pop().unwrap();
+        assert!(q.contains(query), "{args}: {q}");
+    }
+    let listed = listing_queries(&r).len();
+    for (args, says) in [
+        (
+            json!({"version": "30"}),
+            "not one of the project's versions",
+        ),
+        (
+            json!({"label": "50"}),
+            "not one of the project's issue categories",
+        ),
+        (json!({"type": "2x"}), "not one of the trackers"),
+        (json!({"type": "-2"}), "not one of the trackers"),
+        (json!({"priority": "03"}), "not one of the priorities"),
+        (json!({"status": "99"}), "not one of the statuses"),
+    ] {
+        let (code, resp) = call(&r, "/x/redmine/issue/list", args.clone(), "ops").await;
+        assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(e.contains(says), "{args}: {e}");
+    }
+    assert_eq!(listing_queries(&r).len(), listed);
+}
+
+/// A target's `transitions` may name statuses by id (as `meta` prints them), and by name as
+/// before; `sgw check` names a status Redmine does not have, by name or by id.
+#[tokio::test]
+async fn transitions_take_status_ids_and_sgw_check_names_an_unknown_one() {
+    let targets = r#"
+      redmine:
+        by-id: { project: ops, allow: [status], transitions: { "1": ["2", Resolved] } }
+        by-name: { project: ops, allow: [status], transitions: { new: [in progress] } }
+"#;
+    let r = start_with(SECRET, None, targets, "").await;
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/status",
+        json!({"id": 14, "status": "Closed"}),
+        "by-id",
+    )
+    .await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert!(resp
+        .error
+        .unwrap()
+        .contains("from New it may go to: 2, resolved"),);
+    assert!(writes(&r).is_empty());
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/status",
+        json!({"id": 14, "status": "In Progress"}),
+        "by-id",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(writes(&r), ["PUT /issues/14.json"]);
+    // from In Progress (2) the id-keyed target allows nothing
+    let (code, _) = call(
+        &r,
+        "/x/redmine/issue/status",
+        json!({"id": 14, "status": "Resolved"}),
+        "by-id",
+    )
+    .await;
+    assert_eq!(code, 403);
+    r.sidecar.verify("case-redmine").await.unwrap();
+
+    for (bad, says) in [
+        (
+            r#"{ "7": [In Progress] }"#,
+            r#"transitions: "7" is not a status Redmine has"#,
+        ),
+        (
+            r#"{ New: [Doing] }"#,
+            r#"transitions: "doing" is not a status Redmine has"#,
+        ),
+        (
+            r#"{ "*": ["2", "1x"] }"#,
+            r#"transitions: "1x" is not a status Redmine has"#,
+        ),
+        (
+            r#"{ "7": [Doing, "2"] }"#,
+            r#"transitions: "7", "doing" is not a status Redmine has"#,
+        ),
+    ] {
+        let targets = format!(
+            "\n      redmine:\n        t: {{ project: ops, allow: [status], transitions: {bad} }}\n"
+        );
+        let r = start_with(SECRET, None, &targets, "").await;
+        let e = r.sidecar.verify("case-redmine").await.unwrap_err();
+        assert!(
+            e.message.contains(says)
+                && e.message.contains("in progress (2)")
+                && e.message.contains("fix it in config.yml"),
+            "{bad}: {}",
+            e.message
+        );
+    }
+}
+
+/// #716: a version shared with the listed project is listed and taken only where the target lets
+/// the agent see it: not one owned by an excluded subproject (by name or id), while one of a
+/// subproject in the target and one shared system-wide from outside are; the refusal does not
+/// name the excluded one.
+#[tokio::test]
+async fn shared_versions_are_those_the_target_sees() {
+    let r = start().await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "meta", "--target", "platform", "--kind", "version",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "version 20 2026-Q1",
+            "version 31 共有版 (shared)",
+            "version 27 api-1.0 (shared)",
+        ],
+        "{out}"
+    );
+    // a target without subprojects does not see platform-api's either
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "meta",
+            "--target",
+            "plat-only",
+            "--kind",
+            "version",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["version 20 2026-Q1", "version 31 共有版 (shared)"],
+        "{out}"
+    );
+    let listed = listing_queries(&r).len();
+    for v in ["secret-1.0", "25"] {
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/list",
+            json!({"version": v}),
+            "platform",
+        )
+        .await;
+        assert_eq!(code, 400, "{v}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(
+            e.ends_with("Redmine has: 2026-Q1, 共有版, api-1.0"),
+            "{v}: {e}"
+        );
+    }
+    assert_eq!(listing_queries(&r).len(), listed);
+    for (v, id) in [("27", "27"), ("共有版", "31")] {
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/list",
+            json!({"version": v}),
+            "platform",
+        )
+        .await;
+        assert_eq!(code, 200, "{v}: {:?}", resp.error);
+        let q = listing_queries(&r).pop().unwrap();
+        assert!(q.contains(&format!("fixed_version_id={id}")), "{q}");
+    }
 }

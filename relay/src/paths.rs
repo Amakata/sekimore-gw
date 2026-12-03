@@ -151,6 +151,12 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     (RELAY_SIDECAR, "target_resolved"),
     (RELAY_SIDECAR, "target_unresolved"),
     (RELAY_SIDECAR, "target_closed"),
+    // #715: secrets masked in a built-in's reply (counts by rule, never a value), and an argument
+    // that carried the placeholder back
+    (RELAY_SIDECAR, "secrets_masked"),
+    (RELAY_SIDECAR, "masked_value_refused"),
+    // #718: a call refused as rate limited, by the service or by the built-in's pace
+    (RELAY_SIDECAR, "rate_limited"),
     (SIDECAR_API, "api_call"),
     // what a push made of the API, on the logical edge: the hop is on the api_call entries
     (RELAY_GITHUB_API, "pr_created"),

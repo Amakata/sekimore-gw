@@ -177,6 +177,7 @@ sidecar built outside this repository is not supported until Issue #412 is settl
 - [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — write a command sidecar: commands of your own, checked and audited by the gateway (experimental in 0.3.0)
 - [docs/confluence.md](docs/confluence.md) — the Confluence sidecar: the agent reads, comments on, creates and updates pages in the spaces a project names (experimental in 0.3.x)
 - [docs/jira.md](docs/jira.md) — the Jira sidecar: Jira issues in the projects `config.yml` names (experimental)
+- [docs/redact.md](docs/redact.md) — mask secrets in what the built-in sidecars return (off unless configured)
 - [CONTRIBUTING.md](CONTRIBUTING.md), [RELEASING.md](RELEASING.md)
 
 ## Troubleshooting

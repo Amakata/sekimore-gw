@@ -173,6 +173,7 @@ Issue #412 が決まるまでサポートしません。
 - [docs/sidecar-protocol.md](docs/sidecar-protocol.md) — コマンドサイドカーの書き方。独自のコマンドを関所が確かめ、監査する（英語。0.3.0 では試験的な機能）
 - [docs/confluence.ja.md](docs/confluence.ja.md) — Confluence サイドカー。プロジェクトが指定したスペースで、AI がページを読み、コメントし、作成・更新する（0.3.x では試験的な機能）
 - [docs/jira.ja.md](docs/jira.ja.md) — Jira サイドカー。`config.yml` が名指しするプロジェクトの課題を扱う（試験的な機能）
+- [docs/redact.ja.md](docs/redact.ja.md) — 組み込みサイドカーの応答で秘密をマスクする（設定しなければ無効）
 - [CONTRIBUTING.md](CONTRIBUTING.md)、[RELEASING.md](RELEASING.md)
 
 ## トラブルシューティング
