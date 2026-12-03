@@ -536,6 +536,33 @@ mod tests {
         assert!(v.get("text").is_none() && v.get("content_base64").is_some());
     }
 
+    /// The largest file the cap lets through, binary or text that escapes badly, fits in a
+    /// sidecar's reply as the gateway reads it.
+    #[test]
+    fn the_largest_file_fits_in_a_reply() {
+        let max = MAX_MAX as usize;
+        for (name, media, bytes) in [
+            ("a.bin", "application/octet-stream", vec![0xffu8; max]),
+            ("q.txt", "text/plain", vec![b'"'; max]),
+            ("c.txt", "text/plain", vec![1u8; max]),
+        ] {
+            let v = content("att1", name, Some(media), &bytes, max);
+            let reply = crate::forge::command::CommandReply {
+                message: Some("x".repeat(500)),
+                items: Some(vec![crate::forge::target::ScopedItem {
+                    scope: Some(crate::forge::target::ItemScope {
+                        path: vec!["HB".into(); 50],
+                        ..Default::default()
+                    }),
+                    data: v,
+                }]),
+                ..Default::default()
+            };
+            let n = serde_json::to_vec(&reply).unwrap().len();
+            assert!(n <= REPLY_CAP, "{name}: {n} > {REPLY_CAP}");
+        }
+    }
+
     #[test]
     fn a_listing_line_is_one_line_with_the_name_last() {
         let a = Listed {
