@@ -798,7 +798,10 @@ impl CommandSidecar {
             self.audit
                 .log_edge(paths::SIDECAR_API, "api_call", Actor::System, &fields);
         }
-        super::builtin::pace::on_reply(&self.audit, &self.name, command, &reply);
+        // #718: a built-in's 429 says its wait in a form the audit reads
+        if self.builtin.is_some() {
+            super::builtin::pace::on_reply(&self.audit, &self.name, command, &reply);
+        }
         if let Some(what) = &reply.unsupported {
             // read the describe again next time, in case the sidecar is replaced
             *self.describe.lock().await = None;

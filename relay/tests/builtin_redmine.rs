@@ -1903,62 +1903,8 @@ async fn every_command_under_a_two_level_sub_uri() {
     assert_eq!(writes(&r), ["POST /a/redmine/issues.json"]);
 }
 
-/// `sgw-agent redmine …` as the agent runs it: the process, its stdout, stderr and exit code,
-/// against the gateway's API, with the relays file `sgw-agent setup` would save.
-struct Cli {
-    _dir: tempfile::TempDir,
-    env_file: PathBuf,
-    relays: PathBuf,
-}
-
-async fn cli_for(r: &Run) -> Cli {
-    let dir = tempfile::tempdir().unwrap();
-    let (code, resp) = post(
-        r.f.addr,
-        "/relays",
-        Some(&r.f.token),
-        &ApiRequest::default(),
-    )
-    .await;
-    assert_eq!(code, 200, "{:?}", resp.error);
-    let relays = dir.path().join("relays.json");
-    std::fs::write(&relays, resp.raw.unwrap().to_string()).unwrap();
-    let env_file = dir.path().join("env");
-    std::fs::write(
-        &env_file,
-        format!(
-            "SEKIMORE_ENDPOINT=http://{}\nSEKIMORE_TOKEN={}\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n",
-            r.f.addr, r.f.token
-        ),
-    )
-    .unwrap();
-    Cli {
-        _dir: dir,
-        env_file,
-        relays,
-    }
-}
-
-async fn sgw_agent(cli: &Cli, args: &[&str]) -> (i32, String, String) {
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
-    c.env_remove("SEKIMORE_TOKEN")
-        .env_remove("SEKIMORE_TOKEN_EXPIRES")
-        .env_remove("SEKIMORE_ENDPOINT")
-        .env_remove("SEKIMORE_ENV_OVERRIDE")
-        .env_remove("SEKIMORE_REPO")
-        .env("SEKIMORE_AGENT_ENV_FILE", &cli.env_file)
-        .env("SEKIMORE_RELAYS_FILE", &cli.relays)
-        .env("SEKIMORE_LANG", "en")
-        .args(args);
-    // the gateway runs on this runtime; the child must not block one of its threads
-    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
-        .await
-        .unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+async fn cli_for(r: &Run) -> AgentCli {
+    agent_cli(&r.f).await
 }
 
 /// What the agent sees: a page of only excluded issues prints no issue and where to go on; the

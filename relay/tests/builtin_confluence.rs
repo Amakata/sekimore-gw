@@ -999,15 +999,29 @@ async fn a_429_says_confluence_s_wait() {
                 .timestamp_to_rfc9110_string(&at)
                 .unwrap(),
         );
-        let (code, resp) = call(&r, "/x/confluence/page/show", json!({"page": "10"}), "hb").await;
-        assert_eq!(code, 429, "{dep:?} {:?}", resp.raw);
-        let e = resp.error.unwrap();
-        // the date is to the second, so the wait is 89 or 90 s
-        assert!(
-            e == "rate limited by Confluence; retry after 90 s"
-                || e == "rate limited by Confluence; retry after 89 s",
-            "{dep:?} {e}"
-        );
+        let cli = agent_cli(&r.f).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "confluence",
+                "page",
+                "show",
+                "--target",
+                "hb",
+                "--page",
+                "10",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0, "{dep:?} {out}");
+        assert!(out.is_empty(), "{out}");
+        // the date is to the second, and some of it has passed
+        let n: u64 = err
+            .strip_prefix("sgw-agent: rate limited by Confluence; retry after ")
+            .and_then(|e| e.strip_suffix(" s\n"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{dep:?} {err}"));
+        assert!((80..=90).contains(&n), "{dep:?} {err}");
     }
 }
 

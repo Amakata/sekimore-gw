@@ -287,7 +287,7 @@ pub struct Upstream {
     /// `https`, always, but in a test against a local server
     scheme: &'static str,
     /// #718: the sidecar's pace; `None` only in a kind's own tests
-    pace: Option<Arc<pace::Pacer>>,
+    pace: Option<pace::Paced>,
 }
 
 impl Upstream {
@@ -354,7 +354,7 @@ impl Upstream {
 
     /// #718: every request paced by the sidecar's bucket.
     pub fn paced(mut self, pacer: Arc<pace::Pacer>) -> Self {
-        self.pace = Some(pacer);
+        self.pace = Some(pace::Paced::new(pacer));
         self
     }
 
@@ -369,6 +369,30 @@ impl Upstream {
         path: &str,
         headers: &[(&str, &str)],
         body: Option<&Value>,
+    ) -> Result<(u16, Value), WireError> {
+        let write = !matches!(method, Method::GET | Method::HEAD);
+        self.send_as(method, path, headers, body, write).await
+    }
+
+    /// #718: [`Upstream::send`] for a request that changes nothing whatever its method (Jira's
+    /// `POST /search`): it does not count as the command's write when it is paced.
+    pub async fn send_read(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(u16, Value), WireError> {
+        self.send_as(method, path, headers, body, false).await
+    }
+
+    async fn send_as(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+        write: bool,
     ) -> Result<(u16, Value), WireError> {
         let fail = |status: StatusCode, m: String| WireError {
             status: status.as_u16(),
@@ -426,14 +450,7 @@ impl Upstream {
         // query can carry what the agent searched for
         let logged = path.split('?').next().unwrap_or(&path).to_string();
         if let Some(p) = &self.pace {
-            // #718: once the command wrote, a request waits its turn rather than leave it half done
-            let wrote = self
-                .calls
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|c| c.method != "GET");
-            p.turn(wrote).await?;
+            p.turn(write).await?;
         }
         let resp = match req.send().await {
             Ok(r) => r,

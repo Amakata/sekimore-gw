@@ -31,9 +31,13 @@ pub const DEFAULT: Rate = Rate {
 };
 /// The longest a request waits for its turn. Beyond: refused with the wait
 pub const MAX_WAIT: Duration = Duration::from_secs(2);
-/// The same, once the command has written: it is not left half done for a short wait. Within the
-/// gateway's [`crate::forge::sidecar::CALL_TIMEOUT`]
+/// The same, once the command has written: it is not left half done for a short wait
 pub const MAX_WAIT_AFTER_WRITE: Duration = Duration::from_secs(60);
+/// No wait goes past this, from the command's start: the gateway gives up on the sidecar at
+/// [`crate::forge::sidecar::CALL_TIMEOUT`] (120 s), and the command is better refused before
+pub const COMMAND_DEADLINE: Duration = Duration::from_secs(100);
+/// The slowest rate a service's headers are taken to say, as for `rate.per_second`
+const SLOWEST: f64 = 0.1;
 /// The longest a service's `Retry-After` holds the sidecar back: a value beyond it is taken as
 /// this, so one odd header does not stop the sidecar until it is recreated
 pub const MAX_BACKOFF: Duration = Duration::from_secs(3600);
@@ -108,6 +112,8 @@ impl Clock for SystemClock {
 struct Told {
     per_second: Option<f64>,
     burst: Option<f64>,
+    /// When a header last said any of it: forgotten after [`WINDOW`] without one
+    at: Option<Instant>,
 }
 
 struct State {
@@ -137,6 +143,13 @@ impl State {
     }
 
     fn refill(&mut self, now: Instant) {
+        if self
+            .told
+            .at
+            .is_some_and(|t| now.saturating_duration_since(t) > WINDOW)
+        {
+            self.told = Told::default();
+        }
         let (per_second, burst) = self.effective();
         if now > self.at {
             self.tokens += (now - self.at).as_secs_f64() * per_second;
@@ -217,19 +230,37 @@ impl Pacer {
         }
     }
 
-    /// Before a request: wait for its turn, up to [`MAX_WAIT`] ([`MAX_WAIT_AFTER_WRITE`] once
-    /// the command `wrote`), or the refusal. A command of many requests goes on at the rate; only
-    /// a request that would wait longer is refused.
-    pub async fn turn(&self, wrote: bool) -> Result<(), WireError> {
-        let wait = self.admit(if wrote {
-            MAX_WAIT_AFTER_WRITE
-        } else {
-            MAX_WAIT
-        })?;
-        if !wait.is_zero() {
+    pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    /// Before a request: wait for its turn, up to `budget`, or the refusal. A hold the service
+    /// sets while this one waits (a 429 to another call) holds it too: it waits on within the
+    /// budget, or is refused.
+    pub async fn turn(&self, budget: Duration) -> Result<(), WireError> {
+        let mut wait = self.admit(budget)?;
+        let mut left = budget;
+        while !wait.is_zero() {
             self.clock.sleep(wait).await;
+            left = left.saturating_sub(wait);
+            let now = self.clock.now();
+            let mut s = self.lock();
+            wait = s.at.saturating_duration_since(now);
+            if wait > left {
+                // the turn it took is given back
+                s.tokens += 1.0;
+                return Err(self.held(wait));
+            }
         }
         Ok(())
+    }
+
+    fn held(&self, wait: Duration) -> WireError {
+        too_many(format!(
+            "rate limited by {}; retry after {} s",
+            self.service,
+            seconds(wait)
+        ))
     }
 
     /// Take a turn for one request: how long to wait for it, if that is within `budget`; else
@@ -251,20 +282,15 @@ impl Pacer {
             return Ok(wait);
         }
         s.tokens += 1.0;
-        Err(too_many(if held > Duration::ZERO {
-            format!(
-                "rate limited by {}; retry after {} s",
-                self.service,
-                seconds(wait)
-            )
-        } else {
-            format!(
-                "too many calls to {} at once (the sidecar paces them to {}/s); retry after {} s",
-                self.service,
-                (per_second * 100.0).round() / 100.0,
-                seconds(wait)
-            )
-        }))
+        if held > Duration::ZERO {
+            return Err(self.held(held));
+        }
+        Err(too_many(format!(
+            "too many calls to {} at once (the sidecar paces them to {}/s); retry after {} s",
+            self.service,
+            (per_second * 100.0).round() / 100.0,
+            seconds(wait)
+        )))
     }
 
     /// What the service said of its limit in an answer, taken in; for a 429, or a 503 with
@@ -293,13 +319,15 @@ impl Pacer {
         s.refill(now);
         if let Some(limit) = number("x-ratelimit-limit").filter(|x| *x >= 1.0) {
             s.told.burst = Some(limit);
+            s.told.at = Some(now);
         }
         if let (Some(fill), Some(interval)) = (
             number("x-ratelimit-fillrate").filter(|x| *x > 0.0),
             number("x-ratelimit-interval-seconds").filter(|x| *x > 0.0),
         ) {
-            // no slower than one call in an hour: a header that says less is not taken
-            s.told.per_second = Some((fill / interval).max(1.0 / 3600.0));
+            // no slower than the slowest rate the configuration may set
+            s.told.per_second = Some((fill / interval).max(SLOWEST));
+            s.told.at = Some(now);
         }
         if let Some(remaining) = number("x-ratelimit-remaining") {
             s.tokens = s.tokens.min(remaining);
@@ -317,8 +345,8 @@ impl Pacer {
         if until > s.at {
             s.at = until;
         }
-        // the first call after the wait goes at once, the rest at the rate
-        s.tokens = 1.0;
+        // calls already admitted keep their turns, after the wait
+        s.tokens = s.tokens.min(1.0);
         s.limited.push_back(now);
         s.trim(now);
         let n = seconds(wait);
@@ -385,6 +413,45 @@ impl Pacer {
         }
         s.warned = Some(now);
         reply.warning = Some(w);
+    }
+}
+
+/// One command's side of the pace: when it started, and whether it has written.
+pub struct Paced {
+    pacer: Arc<Pacer>,
+    started: Instant,
+    wrote: std::sync::atomic::AtomicBool,
+}
+
+impl Paced {
+    pub fn new(pacer: Arc<Pacer>) -> Self {
+        Paced {
+            started: pacer.now(),
+            pacer,
+            wrote: Default::default(),
+        }
+    }
+
+    /// Before a request, `write` when it changes something: its turn. Up to [`MAX_WAIT`]; once
+    /// the command has written, up to [`MAX_WAIT_AFTER_WRITE`], and never past
+    /// [`COMMAND_DEADLINE`].
+    pub async fn turn(&self, write: bool) -> Result<(), WireError> {
+        use std::sync::atomic::Ordering;
+        let budget = if self.wrote.load(Ordering::Relaxed) {
+            let spent = self.pacer.now().saturating_duration_since(self.started);
+            MAX_WAIT_AFTER_WRITE.min(COMMAND_DEADLINE.saturating_sub(spent))
+        } else {
+            MAX_WAIT
+        };
+        self.pacer.turn(budget).await?;
+        if write {
+            self.wrote.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub fn observe(&self, status: u16, headers: &HeaderMap) -> Option<(WireError, String)> {
+        self.pacer.observe(status, headers)
     }
 }
 
@@ -457,6 +524,8 @@ mod tests {
         wall: SystemTime,
         offset: Mutex<Duration>,
         slept: Mutex<Vec<Duration>>,
+        /// What happens elsewhere while the next sleep lasts, before the time moves on
+        meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Manual {
@@ -466,6 +535,7 @@ mod tests {
                 wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
                 offset: Mutex::default(),
                 slept: Mutex::default(),
+                meanwhile: Mutex::default(),
             })
         }
         fn advance(&self, d: Duration) {
@@ -485,6 +555,10 @@ mod tests {
         }
         fn sleep(&self, d: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             self.slept.lock().unwrap().push(d);
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            if let Some(f) = meanwhile {
+                f();
+            }
             self.advance(d);
             Box::pin(std::future::ready(()))
         }
@@ -543,42 +617,131 @@ mod tests {
         }
     }
 
+    fn one_a_second(c: &Arc<Manual>) -> Arc<Pacer> {
+        pacer(
+            c,
+            Some(Rate {
+                per_second: 1.0,
+                burst: 1,
+            }),
+        )
+    }
+
     /// A command of many requests goes on at the rate, each waiting its turn.
     #[tokio::test]
     async fn a_long_command_goes_on_at_the_rate() {
         let c = Manual::new();
-        let p = pacer(
-            &c,
-            Some(Rate {
-                per_second: 1.0,
-                burst: 1,
-            }),
-        );
+        let one = Paced::new(one_a_second(&c));
         for _ in 0..10 {
-            p.turn(false).await.unwrap();
+            one.turn(false).await.unwrap();
         }
         assert_eq!(c.slept(), vec![Duration::from_secs(1); 9]);
     }
 
-    /// A command that has written waits longer rather than be refused half done.
+    /// A command that has written waits longer rather than be refused half done; a read (a
+    /// search sent as a POST is one) does not count as its write.
     #[tokio::test]
     async fn a_command_that_wrote_is_not_refused_for_a_short_wait() {
         let c = Manual::new();
-        let p = pacer(
-            &c,
-            Some(Rate {
-                per_second: 1.0,
-                burst: 1,
-            }),
-        );
-        p.admit(MAX_WAIT).unwrap();
-        // two waiting ahead of it: a wait of 3 s
+        let p = one_a_second(&c);
+        let reader = Paced::new(p.clone());
+        let writer = Paced::new(p.clone());
+        writer.turn(true).await.unwrap();
+        reader.turn(false).await.unwrap();
+        c.slept();
+        // two waiting ahead: a wait of 3 s
         for _ in 0..2 {
             p.admit(MAX_WAIT).unwrap();
         }
-        assert!(p.admit(MAX_WAIT).is_err());
-        p.turn(true).await.unwrap();
+        assert!(reader.turn(false).await.is_err());
+        writer.turn(false).await.unwrap();
         assert_eq!(c.slept(), [Duration::from_secs(3)]);
+    }
+
+    /// After its write, a command's waits stop short of the gateway's timeout: each is held to
+    /// what is left of the [`COMMAND_DEADLINE`] from the command's start.
+    #[tokio::test]
+    async fn a_command_s_waits_end_before_the_gateway_gives_up() {
+        let c = Manual::new();
+        let p = one_a_second(&c);
+        let one = Paced::new(p.clone());
+        one.turn(true).await.unwrap();
+        c.advance(Duration::from_secs(90));
+        for _ in 0..3 {
+            p.admit(MAX_WAIT).unwrap();
+        }
+        // 3 s, with 10 left
+        one.turn(false).await.unwrap();
+        assert_eq!(c.slept(), [Duration::from_secs(3)]);
+        // at 99 s: a wait of 2 s, with 1 left
+        c.advance(Duration::from_secs(6));
+        for _ in 0..2 {
+            p.admit(MAX_WAIT).unwrap();
+        }
+        let e = one.turn(false).await.unwrap_err();
+        assert_eq!(
+            e.message,
+            "too many calls to Jira at once (the sidecar paces them to 1/s); retry after 2 s"
+        );
+    }
+
+    /// A call already waiting for its turn is held by a 429 another call gets meanwhile: it
+    /// waits on within its budget, or is refused with the service's wait.
+    #[tokio::test]
+    async fn a_waiting_call_is_held_by_a_later_429() {
+        for (wrote, held) in [(false, false), (true, true)] {
+            let c = Manual::new();
+            let p = one_a_second(&c);
+            let one = Paced::new(p.clone());
+            if wrote {
+                one.turn(true).await.unwrap();
+            } else {
+                p.admit(MAX_WAIT).unwrap();
+            }
+            let other = p.clone();
+            *c.meanwhile.lock().unwrap() = Some(Box::new(move || {
+                other.observe(429, &headers(&[("retry-after", "3")]));
+            }));
+            let r = one.turn(false).await;
+            if held {
+                r.unwrap();
+                assert_eq!(c.slept(), [Duration::from_secs(1), Duration::from_secs(2)]);
+            } else {
+                assert_eq!(
+                    r.unwrap_err().message,
+                    "rate limited by Jira; retry after 2 s"
+                );
+                // its turn is given back: after the wait, one turn ahead (the call the
+                // service limited took it), not two
+                c.advance(Duration::from_secs(2));
+                assert_eq!(p.admit(MAX_WAIT).unwrap(), Duration::from_secs(1));
+            }
+        }
+    }
+
+    /// What the service's headers say is forgotten after a while without them, and a rate
+    /// they say is not taken below the slowest the configuration may set.
+    #[test]
+    fn what_the_headers_said_is_forgotten_and_floored() {
+        let c = Manual::new();
+        let p = pacer(&c, None);
+        p.observe(
+            200,
+            &headers(&[
+                ("x-ratelimit-fillrate", "1"),
+                ("x-ratelimit-interval-seconds", "3600"),
+                ("x-ratelimit-remaining", "0"),
+            ]),
+        );
+        assert_eq!(
+            p.admit(Duration::from_secs(60)).unwrap(),
+            ms(10_000),
+            "0.1/s"
+        );
+        c.advance(WINDOW + Duration::from_secs(1));
+        for _ in 0..20 {
+            assert_eq!(p.admit(MAX_WAIT).unwrap(), Duration::ZERO);
+        }
     }
 
     #[test]
@@ -866,15 +1029,18 @@ mod tests {
         };
         let writer = call().await;
         writer.send(Method::PUT, "/x", &[], None).await.unwrap();
+        // a search sent as a POST reads
+        let reader = call().await;
+        c.advance(Duration::from_secs(1));
+        reader
+            .send_read(Method::POST, "/search", &[], None)
+            .await
+            .unwrap();
         // two waiting ahead: 3 s
         for _ in 0..2 {
             p.admit(MAX_WAIT).unwrap();
         }
-        let e = call()
-            .await
-            .send(Method::GET, "/x", &[], None)
-            .await
-            .unwrap_err();
+        let e = reader.send(Method::GET, "/x", &[], None).await.unwrap_err();
         assert_eq!(
             e.message,
             "too many calls to Jira at once (the sidecar paces them to 1/s); retry after 3 s"

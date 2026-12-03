@@ -780,19 +780,31 @@ async fn verify_signs_in_with_the_deployment_s_credential() {
     .await;
 }
 
-/// #718: Jira's 429 is the agent's error with Jira's wait, on Cloud and Data Center alike.
+/// #718: Jira's 429 is the agent's error with Jira's wait, on Cloud and Data Center alike, as
+/// `sgw-agent` prints it, with `--json` too.
 #[tokio::test]
 async fn a_429_says_jira_s_wait() {
     for cloud in [true, false] {
         let r = start(cloud).await;
+        let cli = agent_cli(&r.f).await;
         r.jira.lock().unwrap().limited = true;
-        let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
-        assert_eq!(code, 429, "{:?}", resp.raw);
+        let show = ["jira", "issue", "show", "--target", "ops", "--key", "OPS-1"];
+        let (code, out, err) = sgw_agent(&cli, &show).await;
+        assert_ne!(code, 0, "cloud {cloud}: {out}");
+        assert!(out.is_empty(), "{out}");
         assert_eq!(
-            resp.error.unwrap(),
-            "rate limited by Jira; retry after 12 s",
+            err, "sgw-agent: rate limited by Jira; retry after 12 s\n",
             "cloud {cloud}"
         );
+        // held back now: not asked again, and the wait is what is left of Jira's
+        let asked = r.jira.lock().unwrap().seen.len();
+        let (_, out, err) = sgw_agent(&cli, &[&show[..], &["--json"]].concat()).await;
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.starts_with("sgw-agent: rate limited by Jira; retry after 1"),
+            "{err}"
+        );
+        assert_eq!(r.jira.lock().unwrap().seen.len(), asked);
     }
 }
 

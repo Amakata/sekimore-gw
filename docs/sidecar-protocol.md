@@ -281,7 +281,7 @@ The reply. Every field is optional; `calls` defaults to `[]`.
 | `unsupported` | What this sidecar does not have for the call ([Unsupported](#unsupported)). The command is refused |
 | `items` | For a command with `target`: everything it returns, `[{"scope": {…}, "data": …}]` ([Targets](#targets)) |
 | `calls` | Every upstream call made for this command. The gateway writes each to its audit as `api_call`. A call may carry `detail`, what the service said where the agent got a fixed text (#678): it goes to the audit only |
-| `warning` | One line for the gateway's log (#718: a built-in whose service rate limited calls repeatedly). The agent does not see it |
+| `warning` | A built-in only: one line for the gateway's log (#718: its service rate limited calls repeatedly). The agent does not see it |
 
 Report calls even when the command failed. Leaving one out hides nothing: the connection still
 crossed the gateway's 443 passthrough, which logs it.
@@ -295,7 +295,7 @@ crossed the gateway's 443 passthrough, which logs it.
 | 400 | An argument is unknown, missing or of the wrong kind (the sidecar is not called) |
 | 403 | The project does not grant the command's permission, or the named target does not (the sidecar is not called); or an item the command would act on is outside its target (nothing is done) |
 | 404 | No such sidecar, or no such command after re-reading the describe |
-| 429 | `error.status` 429: rate limited (a built-in: `rate limited by <service>; retry after N s`). The gateway audits it as `rate_limited` |
+| 429 | `error.status` 429 from a built-in: rate limited (`rate limited by <service>; retry after N s`, or `too many calls to <service> at once …` when the sidecar paces), audited as `rate_limited` |
 | 501 | The reply was `unsupported`: the command is not done |
 | 502 | The reply is not readable JSON |
 | 503 | The sidecar does not answer, answered non-2xx, did not reply in time, its describe was refused (another protocol version included), or a credential is missing or the secret store is locked |
@@ -534,10 +534,11 @@ The framework (`relay/src/forge/builtin`) gives each kind:
   host: an item moved elsewhere would come back under the place asked for. A 3xx is returned;
 - the pace (#718): one token bucket in the sidecar process, counting every request a command
   makes, at `rate` (default 10 a second, 20 at once). A request waits for its turn up to 2 s
-  (60 s once the command has written, so it is not left half done), else the command is
-  refused with the wait. The service's rate headers (Data Center:
-  `X-RateLimit-Limit`, `-Remaining`, `-FillRate`, `-Interval-Seconds`) lower the rate, never
-  raise it. A 429, or a 503 with `Retry-After` (seconds or an HTTP date, held to an hour at
+  (60 s once the command has written, so it is not left half done, and never past 100 s from
+  the command's start), else the command is refused with the wait. A call already waiting is
+  held by a 429 another call gets. A search Jira takes as a POST is a read. The service's rate headers (Data Center:
+  `X-RateLimit-Limit`, `-Remaining`, `-FillRate`, `-Interval-Seconds`) lower the rate (not
+  below 0.1 a second), never raise it, and are forgotten after ten minutes without them. A 429, or a 503 with `Retry-After` (seconds or an HTTP date, held to an hour at
   most), holds every call back until then, and the agent reads `rate limited by <service>; retry
   after N s` (status 429). The gateway audits each such refusal as `rate_limited` (sidecar,
   command, wait; the 429 itself is an `api_call` with what the service's headers said). Three
