@@ -35,6 +35,8 @@ pub const MAX_COMPILED: usize = 1 << 20;
 const MAX_NAME: usize = 64;
 /// A longer name is a sentence, not the name of a field.
 const MAX_KEY_CHARS: usize = 48;
+/// How far before a `:` / `=` a key is looked for, in bytes.
+const KEY_WINDOW: usize = 256;
 
 /// `redact:` — `secrets` or `off`, or a map with the mode and the operator's own rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -783,17 +785,29 @@ impl Redactor {
                 if c == ':' && prev == Some(':') {
                     continue;
                 }
+                // The key is looked for in the text just before the separator only: storage XHTML
+                // is often one long line with a `=` in every attribute, and looking back to the
+                // line's start each time would be quadratic in it. Markup is taken out first, so
+                // `<strong>Password</strong>:` is the key `Password`; a cut-off tag at the
+                // window's start ends at its `>`.
+                let mut from = i.saturating_sub(KEY_WINDOW);
+                while !body.is_char_boundary(from) {
+                    from += 1;
+                }
+                let text = strip_tags(&body[from..i]);
                 // a note in brackets at the end of the key is the key's: `Password (admin):`
-                let head = body[..i].trim_end();
+                let head = text.trim_end();
                 let before_note = match head.chars().next_back() {
                     Some(')' | '）') => head.rfind(['(', '（']).unwrap_or(head.len()),
                     _ => head.len(),
                 };
-                let key_from = body[..before_note]
-                    .rfind([',', ';', '{', '(', '（', '、', '。', '|', '\t', '&', '?'])
-                    .map(|j| j + body[j..].chars().next().map_or(1, char::len_utf8))
+                let key_from = text[..before_note]
+                    .rfind([
+                        ',', ';', '{', '(', '（', '、', '。', '|', '\t', '&', '?', '>',
+                    ])
+                    .map(|j| j + text[j..].chars().next().map_or(1, char::len_utf8))
                     .unwrap_or(0);
-                let key = &body[key_from..i];
+                let key = &text[key_from..];
                 // a URL's `scheme://user:` is not a key
                 if key.contains("://") || !self.is_secret_name(key) {
                     continue;
@@ -1301,6 +1315,26 @@ mod tests {
         assert_eq!(v["next"], "c0123456789abcdef01234567");
         assert_eq!(c.total(), 4, "{c:?}");
         assert_eq!(c.0.get("field"), Some(&2));
+    }
+
+    /// Storage XHTML is often one line with a separator in every attribute: masking it is
+    /// linear, not a look back to the line's start at each one.
+    #[test]
+    fn a_long_line_of_markup_is_masked_in_linear_time() {
+        let unit = r#"<ac:parameter ac:name="language">rust</ac:parameter>"#;
+        let text = format!(
+            "{}<p><strong>Password</strong>: Hunter22x</p>",
+            unit.repeat(20_000)
+        );
+        let started = std::time::Instant::now();
+        let (out, c) = masked(&text);
+        assert!(!out.contains("Hunter22x"));
+        assert_eq!(c.total(), 1, "{c:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
