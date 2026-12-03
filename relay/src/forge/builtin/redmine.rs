@@ -89,6 +89,7 @@ fn command(name: &str, about: &str, permission: &str, args: Vec<ArgSpec>) -> Com
         args,
         target: true,
         locate: true,
+        file: false,
     }
 }
 

@@ -1137,6 +1137,7 @@ impl Builtin for Confluence {
                 args,
                 target: true,
                 locate,
+                file: false,
             };
         vec![
             target(

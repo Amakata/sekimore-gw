@@ -6,7 +6,10 @@
 //! the project may not run, and a sidecar that is not connected, are left out unless
 //! `--show-unavailable` asks for them; the gateway refuses them anyway.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+use base64::Engine;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde_json::{Map, Value};
@@ -15,7 +18,9 @@ use super::client::AgentClient;
 use super::print::print_response;
 use crate::api::types::ApiRequest;
 use crate::config::{AGENT_COMMANDS, AGENT_COMMANDS_SINCE_SIDECARS};
-use crate::forge::command::{is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList};
+use crate::forge::command::{
+    is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList, FILE_ARGS,
+};
 use crate::forge::target::{TARGETS_WORD, TARGET_ARG};
 
 pub const DEFAULT_RELAYS_FILE: &str = "/etc/sekimore-agent/relays.json";
@@ -189,6 +194,23 @@ fn add(parent: Command, words: &[&str], c: &GrantedCommand) -> Command {
                 );
             }
         }
+        // #685: the CLI's own, never sent: where a file the command returns is written
+        if c.spec.file && c.spec.target {
+            leaf = leaf
+                .arg(
+                    Arg::new(OUT_ARG)
+                        .long(OUT_ARG)
+                        .help("Write the file here (needed for one that is not text); not over an existing file without --force")
+                        .value_parser(clap::value_parser!(PathBuf)),
+                )
+                .arg(
+                    Arg::new(FORCE_ARG)
+                        .long(FORCE_ARG)
+                        .help("Replace the file --out names if it exists")
+                        .requires(OUT_ARG)
+                        .action(ArgAction::SetTrue),
+                );
+        }
         for a in &c.spec.args {
             let mut arg = Arg::new(a.name.clone())
                 .long(a.name.clone())
@@ -227,10 +249,24 @@ pub struct Call {
     pub local: Option<String>,
     /// #670: `--json`: the reply as JSON, never as lines
     pub json: bool,
+    /// #685: the command returns a file; where to write it, and whether over one that exists
+    pub file: Option<FileOut>,
 }
 
 /// #670: the CLI's flag for a reply as JSON
 const JSON_ARG: &str = "json";
+/// #685: the CLI's flags for where a file goes ([`FILE_ARGS`])
+const OUT_ARG: &str = FILE_ARGS[0];
+const FORCE_ARG: &str = FILE_ARGS[1];
+
+/// #685: what to do with the file a command returns.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FileOut {
+    /// `--out`
+    pub out: Option<PathBuf>,
+    /// `--force`
+    pub force: bool,
+}
 
 /// #595: `sgw-agent <sidecar> targets`: each target with the commands it allows, from the saved
 /// relays. The gateway decides each call again.
@@ -277,6 +313,7 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
             target: String::new(),
             local: Some(targets_text(r)),
             json: false,
+            file: None,
         });
     }
     let c = r.commands.iter().find(|c| c.spec.name == joined)?;
@@ -302,6 +339,10 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
     // the CLI's own --json, where it added one (a declared --json is the sidecar's, in `args`)
     let json =
         c.spec.target && !c.spec.args.iter().any(|a| a.name == JSON_ARG) && m.get_flag(JSON_ARG);
+    let file = (c.spec.file && c.spec.target).then(|| FileOut {
+        out: m.get_one::<PathBuf>(OUT_ARG).cloned(),
+        force: m.get_flag(FORCE_ARG),
+    });
     Some(Call {
         sidecar: name.to_string(),
         words,
@@ -309,6 +350,7 @@ pub fn matched(matches: &ArgMatches, list: &RelayList) -> Option<Call> {
         target,
         local: None,
         json,
+        file,
     })
 }
 
@@ -317,6 +359,10 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
     if let Some(text) = call.local {
         print!("{text}");
         return Ok(0);
+    }
+    // #685: a place the file cannot go is refused before anything is fetched
+    if let Some(out) = call.file.as_ref().and_then(|f| f.out.as_deref()) {
+        check_out(out, call.file.as_ref().is_some_and(|f| f.force))?;
     }
     let client = AgentClient::from_env()?;
     let path = format!("/x/{}/{}", call.sidecar, call.words.join("/"));
@@ -332,6 +378,10 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
         .await?;
     if !resp.ok {
         anyhow::bail!("{}", resp.error.unwrap_or_else(|| "failed".into()));
+    }
+    if let Some(f) = &call.file {
+        println!("{}", deliver_file(&resp, f, call.json)?);
+        return Ok(0);
     }
     match render_target_reply(&resp, call.json) {
         Some(text) => println!("{text}"),
@@ -427,6 +477,154 @@ fn json_reply(raw: &Value, message: Option<&str>) -> String {
         o.insert("message".into(), Value::from(m));
     }
     serde_json::to_string_pretty(&doc).unwrap_or_default()
+}
+
+/// #685: directories a file is never written under, whatever `--out` says.
+const SYSTEM_DIRS: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/run", "/sbin", "/sys",
+    "/usr",
+];
+
+/// #685: whether `--out` names a place a file may be written: a file name at the end, no `..`
+/// anywhere, not under a system directory, not a directory, its directory there, and — without
+/// `--force` — nothing there yet. Checked before the call and again when writing.
+pub fn check_out(path: &Path, force: bool) -> anyhow::Result<()> {
+    let shown = path.display();
+    if path.as_os_str().is_empty() {
+        anyhow::bail!("--out is empty");
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        anyhow::bail!("--out {shown}: no `..` in the path");
+    }
+    if path.is_absolute() && SYSTEM_DIRS.iter().any(|d| path.starts_with(d)) {
+        anyhow::bail!("--out {shown}: not under a system directory");
+    }
+    if path.file_name().is_none() || path.to_string_lossy().ends_with('/') {
+        anyhow::bail!("--out {shown}: a file name, not a directory");
+    }
+    if let Ok(m) = std::fs::symlink_metadata(path) {
+        if m.is_dir() {
+            anyhow::bail!("--out {shown} is a directory; name a file");
+        }
+        if !force {
+            anyhow::bail!("--out {shown} exists; nothing was written (--force replaces it)");
+        }
+    }
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if dir.is_some_and(|d| !d.is_dir()) {
+        anyhow::bail!("--out {shown}: its directory does not exist");
+    }
+    Ok(())
+}
+
+/// #685: `bytes` at `path`, checked by [`check_out`]: a new file, or with `force` one that
+/// replaces what is there (written beside it, then renamed over it: a link there is replaced,
+/// not followed).
+pub fn write_out(path: &Path, bytes: &[u8], force: bool) -> anyhow::Result<()> {
+    check_out(path, force)?;
+    let shown = path.display();
+    let new = |p: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+    };
+    if !force {
+        let mut f = new(path).map_err(|e| anyhow::anyhow!("--out {shown}: {e}"))?;
+        return f
+            .write_all(bytes)
+            .map_err(|e| anyhow::anyhow!("--out {shown}: {e}"));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.sgw-{}", std::process::id()));
+    let written = new(&tmp)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::bail!("--out {shown}: {e}");
+    }
+    Ok(())
+}
+
+/// #685: the reply of a command that returns a file ([`crate::forge::command::CommandSpec::file`]),
+/// as `sgw-agent` prints it — and, with `--out`, the file written. Text without `--out` prints
+/// as any item's text does; anything else without `--out` is refused (an error, exit 1), as is a
+/// reply with no file. `--json` prints one JSON document: with the content in it, or with `--out`
+/// in its place the path written.
+pub fn deliver_file(
+    resp: &crate::api::types::ApiResponse,
+    f: &FileOut,
+    json: bool,
+) -> anyhow::Result<String> {
+    let raw = resp
+        .raw
+        .as_ref()
+        .filter(|r| r.get("target").is_some())
+        .ok_or_else(|| anyhow::anyhow!("the reply carries no file"))?;
+    let items = raw["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let [item] = items else {
+        anyhow::bail!(
+            "{}",
+            if items.is_empty() {
+                "nothing came back: it is not in the target, or not there".to_string()
+            } else {
+                format!("{} files came back where one was asked for", items.len())
+            }
+        );
+    };
+    let name = plain(item["name"].as_str().unwrap_or("the attachment"));
+    let bytes: Vec<u8> = match (item["text"].as_str(), item["content_base64"].as_str()) {
+        (Some(t), _) => t.as_bytes().to_vec(),
+        (None, Some(b)) => base64::engine::general_purpose::STANDARD
+            .decode(b)
+            .map_err(|e| anyhow::anyhow!("{name}: its content is not base64: {e}"))?,
+        (None, None) => anyhow::bail!("{name}: the reply carries no content"),
+    };
+    let Some(out) = &f.out else {
+        if json {
+            return Ok(json_reply(raw, resp.message.as_deref()));
+        }
+        if item.get("text").is_some() {
+            return Ok(render_target_reply(resp, false).unwrap_or_default());
+        }
+        anyhow::bail!(
+            "{name} is {}, {} bytes, not text: write it to a file with --out <path>",
+            plain(item["media_type"].as_str().unwrap_or("of no media type")),
+            bytes.len()
+        );
+    };
+    write_out(out, &bytes, f.force)?;
+    let mut doc = item.clone();
+    if let Some(o) = doc.as_object_mut() {
+        o.remove("text");
+        o.remove("content_base64");
+        o.insert("out".into(), Value::from(out.display().to_string()));
+        o.insert("written".into(), Value::from(bytes.len()));
+    }
+    if json {
+        let mut whole = raw.clone();
+        whole["items"] = Value::Array(vec![doc]);
+        return Ok(json_reply(&whole, resp.message.as_deref()));
+    }
+    let mut text = format!(
+        "wrote {} ({} bytes, {}){}",
+        out.display(),
+        bytes.len(),
+        plain(item["media_type"].as_str().unwrap_or("no media type")),
+        match item["drawio"].as_str() {
+            Some("expanded") => ": the draw.io XML, its diagrams expanded".to_string(),
+            _ => String::new(),
+        }
+    );
+    if let Some(m) = &resp.message {
+        text.push('\n');
+        text.push_str(m);
+    }
+    Ok(text)
 }
 
 /// The connected command sidecars' guides, for `sgw-agent guide` and the agent's skill file.
@@ -626,6 +824,7 @@ mod tests {
                     args,
                     target: false,
                     locate: false,
+                    file: false,
                 },
                 granted,
                 targets: Vec::new(),
@@ -724,6 +923,7 @@ mod tests {
                 target: String::new(),
                 local: None,
                 json: false,
+                file: None,
             })
         );
         // a required argument is required on the command line too, and an int is an int
@@ -859,6 +1059,7 @@ mod tests {
                 args: vec![],
                 target: true,
                 locate: false,
+                file: false,
             },
             granted: true,
             targets: vec!["ops".into(), "docs".into()],
