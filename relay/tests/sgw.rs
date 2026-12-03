@@ -43,6 +43,16 @@ if [ "$1" = exec ]; then
   sleep "${{FAKE_EXEC_DELAY:-0}}"
   case "$*" in *"sekimore-relay config"*|*"sekimore-relay check"*) sleep "${{FAKE_GW_DELAY:-0}}" ;; esac
 fi
+# #739: a gateway with a 443 target and a built-in sidecar, a project that may read pull
+# requests, and the bridge's address: what verify's later items read off the earlier ones
+if [ -n "${{FAKE_FULL:-}}" ]; then
+  case "$*" in
+    *"sekimore-relay config"*) echo "  443 target: api.github.com (passthrough)"; exit 0 ;;
+    *"sekimore-relay check"*) echo "  sidecar jira: ok — signed in"; exit 0 ;;
+    *"sekimore whoami"*) echo "permissions: pr:read"; exit 0 ;;
+  esac
+  case "$1 $2" in "network inspect") echo 172.18.0.1; exit 0 ;; esac
+fi
 # #739: verify's dev-side scripts in one exec: each answered between the runner's markers,
 # dev's version as below and the rest with nothing
 case "$*" in *sgw-begin*)
@@ -3575,4 +3585,60 @@ fn verify_lists_the_containers_once_and_runs_devs_scripts_in_one_exec() {
     ] {
         assert!(!log.lines().any(|l| l.starts_with(alone)), "{alone}: {log}");
     }
+}
+
+/// #739: an item that reads what an earlier one found runs after it, however late that one
+/// finishes: the HTTPS probe goes to the relay config's 443 target, the built-ins are read off
+/// check, the API probe follows whoami's permissions, and the host is pinged at the bridge's
+/// address the route item found.
+#[test]
+fn verify_runs_what_an_item_needs_before_it() {
+    let f = fixture();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_FULL", "1")
+        .env("FAKE_GW_DELAY", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for gone in [
+        "no 443 target configured",
+        "no built-in sidecar is configured",
+        "the project grants no read permission",
+        "no bridge address",
+    ] {
+        assert!(!stdout.contains(gone), "{gone}: {stdout}");
+    }
+    assert!(
+        stdout.lines().any(|l| l
+            == "OK   gateway: each built-in sidecar's service takes its credential (sgw check)"),
+        "{stdout}"
+    );
+    let log = std::fs::read_to_string(&f.log).unwrap();
+    for asked in [
+        "curl -sS --connect-timeout 5 -m 10 -o /dev/null -w %{http_code} %header{x-squid-error} https://api.github.com/",
+        "exec -i -u vscode cid123 sekimore pr list --limit 1",
+        "exec -i -u vscode cid123 ping -c1 -W2 172.18.0.1",
+    ] {
+        assert!(log.contains(asked), "{asked}: {log}");
+    }
+}
+
+/// #739: dev's static scripts run in one exec; when it hangs, each item that reads it fails
+/// with what hung, by name rather than by the script's text.
+#[test]
+fn a_hung_dev_batch_fails_the_items_that_read_it() {
+    let f = fixture();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_HANG", "sgw-begin")
+        .env("SGW_TEST_EXEC_LIMIT_MS", "500")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1));
+    let said = "❌ FAIL: dev's static checks (one sh -c) did not finish within 500ms";
+    let n = stdout.lines().filter(|l| *l == said).count();
+    // signing_key_only, no_host_credentials, ai_tools, git_signs (dev_dns stops before it
+    // here: the fake docker gives the gateway no address)
+    assert_eq!(n, 4, "{stdout}");
+    assert!(!stdout.contains("sgw-begin"), "{stdout}");
 }

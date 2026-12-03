@@ -580,13 +580,15 @@ impl Docker {
 
     /// #739: [`Docker::exec_capture`] given at most `limit`: a command still running then is
     /// killed (the `docker exec` client; the process in the container may outlive it) and the
-    /// answer is an error, never an exit status, since some probes pass on a failing one.
+    /// answer is an error, never an exit status, since some probes pass on a failing one. `what`
+    /// names the command in that error.
     pub fn exec_capture_within(
         &self,
         cid: &str,
         user: Option<&str>,
         argv: &[String],
         limit: std::time::Duration,
+        what: &str,
     ) -> anyhow::Result<Captured> {
         use std::io::Read;
         use std::time::Instant;
@@ -639,8 +641,7 @@ impl Docker {
                 let _ = child.kill();
                 let _ = child.wait();
                 bail!(
-                    "{} did not finish within {}",
-                    argv.join(" ").chars().take(80).collect::<String>(),
+                    "{what} did not finish within {}",
                     humantime::format_duration(limit)
                 );
             }

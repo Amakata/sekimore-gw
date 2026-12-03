@@ -317,10 +317,14 @@ struct Shared<'a> {
 impl Shared<'_> {
     /// A command in dev, as the user the AI runs as
     fn dev(&self, argv: &[&str]) -> anyhow::Result<Captured> {
+        self.dev_as(argv, &shown(argv))
+    }
+    /// [`Shared::dev`], named `what` if it does not finish
+    fn dev_as(&self, argv: &[&str], what: &str) -> anyhow::Result<Captured> {
         let cid = self.find(DEV)?;
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         self.docker
-            .exec_capture_within(&cid, Some("vscode"), &argv, exec_limit())
+            .exec_capture_within(&cid, Some("vscode"), &argv, exec_limit(), what)
     }
     fn find(&self, service: &str) -> anyhow::Result<String> {
         match self
@@ -331,6 +335,17 @@ impl Shared<'_> {
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     }
+}
+
+/// #739: a command as an error names it: its first line, cut short (a script is long).
+fn shown(argv: &[&str]) -> String {
+    let all = argv.join(" ");
+    let first = all.lines().next().unwrap_or_default();
+    let mut s: String = first.chars().take(80).collect();
+    if s.len() < all.len() {
+        s.push('…');
+    }
+    s
 }
 
 /// #739: the scripts dev runs that depend on nothing else, run in one `docker exec`: each in a
@@ -478,8 +493,9 @@ impl<'a> Ctx<'a> {
     }
     fn gw_within(&mut self, argv: &[&str], limit: std::time::Duration) -> anyhow::Result<Captured> {
         let cid = self.gateway_cid()?;
-        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        self.docker.exec_capture_within(&cid, None, &argv, limit)
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        self.docker
+            .exec_capture_within(&cid, None, &owned, limit, &shown(argv))
     }
     fn gw(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
         self.gw_within(argv, exec_limit())
@@ -504,7 +520,7 @@ impl<'a> Ctx<'a> {
             let mut argv = vec!["sh", "-c", DEV_BATCH_RUNNER, "sh"];
             argv.extend_from_slice(DEV_BATCH);
             shared
-                .dev(&argv)
+                .dev_as(&argv, "dev's static checks (one sh -c)")
                 .map(|whole| split_batch(&whole, DEV_BATCH.len()))
                 .map_err(|e| format!("{e:#}"))
         });
@@ -806,7 +822,13 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
         let argv = ["sekimore-relay".to_string(), "--version".to_string()];
         let v = ctx
             .docker
-            .exec_capture_within(&cid, None, &argv, exec_limit())
+            .exec_capture_within(
+                &cid,
+                None,
+                &argv,
+                exec_limit(),
+                &format!("sekimore-relay --version in {name}"),
+            )
             .ok()
             .and_then(ask);
         found.push(version_finding(

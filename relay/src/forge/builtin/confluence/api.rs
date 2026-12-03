@@ -145,8 +145,8 @@ pub struct Api<'a> {
     pub deployment: Deployment,
     auth: String,
     /// #714: Cloud's space ids by key, as read in this call: a page that names many pages by
-    /// title looks each up in the same space
-    space_ids: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// title looks each up in the same space. #739: read once, however many ask at once
+    space_ids: Once<String, String>,
     /// #739: within one call, the title lookups and the page reads of resolving titles
     /// ([`super::titles`]): `/verify` resolves every target's with one `Api`, side by side, and
     /// their paths often share pages. One read each: a second asker waits for the first
@@ -599,20 +599,10 @@ impl<'a> Api<'a> {
 
     /// A Cloud space's id, from its key.
     async fn cloud_space_id(&self, key: &str) -> Result<String, WireError> {
-        if let Some(id) = self
-            .space_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-        {
-            return Ok(id.clone());
-        }
-        let id = self.cloud_space_id_read(key).await?;
-        self.space_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string(), id.clone());
-        Ok(id)
+        cell(&self.space_ids, key.to_string())
+            .get_or_try_init(|| self.cloud_space_id_read(key))
+            .await
+            .cloned()
     }
 
     async fn cloud_space_id_read(&self, key: &str) -> Result<String, WireError> {

@@ -602,21 +602,21 @@ async fn a_file_over_the_sidecar_s_cap_is_refused() {
 
 /// #739: `check` asks the upstream's token and each built-in's `/verify` at once and says them
 /// in the order it always did; how long each took goes to stderr, never stdout (`sgw verify`
-/// reads it). Here the store and the sidecar each take a second to fail: one after the other
-/// that was two seconds.
+/// reads it). Here the store and the sidecar each take two seconds to fail: one after the other
+/// that was four.
 #[test]
 fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     use std::os::unix::net::UnixListener;
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    // a store and a sidecar that answer nothing for a second, then hang up
+    // a store and a sidecar that answer nothing for two seconds, then hang up
     for sock in [state.join("control.sock"), dir.path().join("echo.sock")] {
         let l = UnixListener::bind(&sock).unwrap();
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    std::thread::sleep(std::time::Duration::from_secs(2));
                     drop(s);
                 });
             }
@@ -646,7 +646,7 @@ fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
-    assert!(took < std::time::Duration::from_millis(1900), "{took:?}");
+    assert!(took < std::time::Duration::from_millis(3500), "{took:?}");
     let at = |s: &str| stdout.find(s).unwrap_or_else(|| panic!("{s} in {stdout}"));
     assert!(at("upstream token:") < at("authorized_keys:"));
     assert!(at("project tokens:") < at("sidecar echo:"));
