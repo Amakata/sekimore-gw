@@ -63,6 +63,10 @@ pub async fn mock_github() -> (Url, Recorder) {
                             .iter()
                             .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
                             .collect();
+                        // #462: a commit asked for in the `sha` media type is its SHA alone
+                        let wants_sha = headers
+                            .iter()
+                            .any(|(k, v)| k == "accept" && v == "application/vnd.github.sha");
                         let revoked = headers.iter().any(|(k, v)| {
                             k == "authorization" && v == &format!("Bearer {REVOKED_TOKEN}")
                         });
@@ -93,6 +97,8 @@ pub async fn mock_github() -> (Url, Recorder) {
                         // answers it (pretty-printed, so the error spans lines)
                         let (status, text) = if revoked {
                             (StatusCode::UNAUTHORIZED, BAD_CREDENTIALS.to_string())
+                        } else if wants_sha && path.contains("/commits/") {
+                            (StatusCode::OK, RESOLVED_SHA.to_string())
                         } else {
                             let (status, json) = canned(&method, &path, &body);
                             (status, json.to_string())
@@ -114,6 +120,9 @@ pub async fn mock_github() -> (Url, Recorder) {
     });
     (Url::parse(&format!("http://{addr}/api/v3")).unwrap(), rec)
 }
+
+/// #462: the SHA every ref resolves to.
+pub const RESOLVED_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// #479: an upstream token the mock answers `401 Bad credentials` to, on every endpoint.
 pub const REVOKED_TOKEN: &str = "gho_revoked";
@@ -585,6 +594,46 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         );
     }
     // #652: sorted by update, the listing carries what 0.3.1 did not show: a milestone, and when
+    // #730: 70 issues (`paged`) or 120 (`many`), served page by page as GitHub does, for a listing read in pages
+    if method == "GET"
+        && p.ends_with("/issues")
+        && (decoded.contains("labels=paged") || decoded.contains("labels=many"))
+    {
+        let count = if decoded.contains("labels=many") {
+            120
+        } else {
+            70
+        };
+        let q = |k: &str| {
+            decoded
+                .split(['?', '&'])
+                .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
+                .and_then(|v| v.parse::<usize>().ok())
+        };
+        let (per, page) = (q("per_page").unwrap_or(30), q("page").unwrap_or(1));
+        let all: Vec<serde_json::Value> = (0..count)
+            .map(|i| {
+                serde_json::json!({"number": 1100 - i, "title": format!("issue {i}"),
+                "state": "open", "user": {"login": "alice"}, "labels": [{"name": "paged"}],
+                "comments": 0, "html_url": "https://github.example/issues/x"})
+            })
+            .collect();
+        let from = (per * (page - 1)).min(all.len());
+        let to = (from + per).min(all.len());
+        return (
+            StatusCode::OK,
+            serde_json::Value::Array(all[from..to].to_vec()),
+        );
+    }
+    // #462: the runs on a commit
+    if method == "GET" && p.ends_with("/actions/runs") {
+        return (
+            StatusCode::OK,
+            serde_json::json!({"workflow_runs": [{"id": 77, "name": "relay", "event": "push",
+                "status": "completed", "conclusion": "success", "head_sha": RESOLVED_SHA,
+                "created_at": "2026-12-01T09:00:00Z", "html_url": "https://github.example/runs/77"}]}),
+        );
+    }
     if method == "GET" && p.ends_with("/issues") && decoded.contains("sort=updated") {
         return (
             StatusCode::OK,
@@ -637,33 +686,12 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
             ]),
         );
     }
-    // #652: a filtered `pr list` reads page by page, and only it asks for a `page`. Its pages hold
-    // what the filters pick from; the unfiltered listing below stays as 0.3.1 saw it.
-    if method == "GET" && p.ends_with("/pulls") && decoded.contains("&page=") {
-        let first = decoded.contains("&page=1") && !decoded.contains("&page=10");
-        let page = if first {
-            serde_json::json!([
-                {"number": 45, "html_url": "https://github.example/pr/45", "title": "Newest", "state": "open",
-                 "draft": false, "user": {"login": "dave"}, "labels": [{"name": "bug"}],
-                 "milestone": {"number": 3, "title": "0.3.2"},
-                 "requested_teams": [{"slug": "core", "id": 9}],
-                 "head": {"ref": "sekimore/newest"}, "base": {"ref": "main"},
-                 "updated_at": "2026-12-01T09:00:00Z"},
-                {"number": 43, "html_url": "https://github.example/pr/43", "title": "Tidy the parser",
-                 "state": "open", "draft": true, "user": {"login": "alice"},
-                 "assignees": [{"login": "bob"}], "requested_reviewers": [{"login": "carol"}],
-                 "milestone": {"number": 3, "title": "0.3.2"},
-                 "head": {"ref": "sekimore/parser"}, "base": {"ref": "main"},
-                 "updated_at": "2026-11-20T09:00:00Z"},
-                {"number": 41, "html_url": "https://github.example/pr/41", "title": "Older change",
-                 "state": "open", "draft": false, "user": {"login": "alice"},
-                 "head": {"ref": "sekimore/topic"}, "base": {"ref": "main"},
-                 "updated_at": "2026-10-01T09:00:00Z"}
-            ])
-        } else {
-            serde_json::json!([])
-        };
-        return (StatusCode::OK, page);
+    // #730: whom #45 waits on, as REST names it
+    if method == "GET" && p.ends_with("/pulls/45/requested_reviewers") {
+        return (
+            StatusCode::OK,
+            serde_json::json!({"users": [], "teams": [{"slug": "core", "id": 9, "name": "Core"}]}),
+        );
     }
     if method == "GET" && p.ends_with("/pulls") {
         return (
@@ -757,15 +785,112 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         // 0.2.15: the items query now asks for `fieldValues(`, which must not be read as the
         // fields query — the two answers have different shapes.
         let query = body.get("query").and_then(|q| q.as_str()).unwrap_or("");
-        // #652: the review decision of the pull requests a listing holds. #41 has none yet.
-        if query.contains("reviewDecision") {
+        // #730: `pr list`, over GraphQL. The base `main` is the listing 0.3.1 saw; no base is
+        // what the filters pick from; the base `oversized` is an answer past the response cap.
+        // At most two to a page, so a listing follows the cursor as a long one does on GitHub.
+        // #41 has no review decision yet.
+        if query.contains("pullRequests(") {
+            let v = |k: &str| body.pointer(&format!("/variables/{k}")).cloned();
+            // A team's fields need `read:org`, which the relay's token does not carry
+            if query.contains("on Team") {
+                return (
+                    StatusCode::OK,
+                    serde_json::json!({"errors": [{"type": "INSUFFICIENT_SCOPES",
+                        "message": "Your token has not been granted the required scopes to execute this query. The 'slug' field requires one of the following scopes: ['read:org']"}]}),
+                );
+            }
+            // Only a repository of a project: the authorized one, never another
+            let repo = format!(
+                "{}/{}",
+                v("owner")
+                    .and_then(|o| o.as_str().map(str::to_string))
+                    .unwrap_or_default(),
+                v("name")
+                    .and_then(|n| n.as_str().map(str::to_string))
+                    .unwrap_or_default()
+            );
+            if !["LibOrg/awesome-lib", "VendorOrg/reference-impl", "Org/Repo"]
+                .contains(&repo.as_str())
+            {
+                return (
+                    StatusCode::OK,
+                    serde_json::json!({"data": {"repository": null}, "errors": [
+                        {"type": "NOT_FOUND", "message": format!("Could not resolve to a Repository with the name '{repo}'.")}]}),
+                );
+            }
+            let base = v("base").and_then(|b| b.as_str().map(str::to_string));
+            if base.as_deref() == Some("oversized") {
+                return (StatusCode::OK, serde_json::json!({"data": oversized()}));
+            }
+            let pr41 = serde_json::json!({"number": 41, "url": "https://github.example/pr/41",
+                "title": "Older change", "state": "OPEN", "isDraft": false,
+                "author": {"__typename": "User", "login": "alice"},
+                "headRefName": "sekimore/topic", "baseRefName": "main", "reviewDecision": null,
+                "assignees": {"nodes": []}, "labels": {"nodes": []}, "milestone": null,
+                "reviewRequests": {"nodes": []}, "updatedAt": "2026-10-01T09:00:00Z"});
+            let pr43 = serde_json::json!({"number": 43, "url": "https://github.example/pr/43",
+                "title": "Tidy the parser", "state": "OPEN", "isDraft": true,
+                "author": {"__typename": "User", "login": "alice"},
+                "headRefName": "sekimore/parser", "baseRefName": "main", "reviewDecision": "APPROVED",
+                "assignees": {"nodes": [{"login": "bob"}]}, "labels": {"nodes": []},
+                "milestone": {"title": "0.3.2"},
+                "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "User", "login": "carol"}}]},
+                "updatedAt": "2026-11-20T09:00:00Z"});
+            let pr45 = serde_json::json!({"number": 45, "url": "https://github.example/pr/45",
+                "title": "Newest", "state": "OPEN", "isDraft": false,
+                "author": {"__typename": "User", "login": "dave"},
+                "headRefName": "sekimore/newest", "baseRefName": "main",
+                "reviewDecision": "CHANGES_REQUESTED",
+                "assignees": {"nodes": []}, "labels": {"nodes": [{"name": "bug"}]},
+                "milestone": {"title": "0.3.2"},
+                // a team, whose name this query cannot have: REST gives it
+                "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "Team"}}]},
+                "updatedAt": "2026-12-01T09:00:00Z"});
+            // #730: opened long ago and updated lately, and the other way round, for --since
+            let rebased = |n: u64, updated: &str| {
+                serde_json::json!({"number": n, "url": format!("https://github.example/pr/{n}"),
+                "title": format!("pr {n}"), "state": "OPEN", "isDraft": false,
+                "author": {"__typename": "User", "login": "alice"},
+                "headRefName": format!("sekimore/{n}"), "baseRefName": "rebased",
+                "reviewDecision": null, "assignees": {"nodes": []}, "labels": {"nodes": []},
+                "milestone": null, "reviewRequests": {"nodes": []}, "updatedAt": updated})
+            };
+            let mut all = match base.as_deref() {
+                Some("main") => {
+                    let mut pr43 = pr43;
+                    // 0.3.1's listing: no milestone on #43
+                    pr43["milestone"] = serde_json::Value::Null;
+                    vec![pr41, pr43]
+                }
+                Some("rebased") => vec![
+                    rebased(50, "2026-10-01T09:00:00Z"),
+                    rebased(44, "2026-11-20T09:00:00Z"),
+                    rebased(39, "2026-12-02T09:00:00Z"),
+                ],
+                _ => vec![pr45, pr43, pr41],
+            };
+            // As GitHub orders them: by the field asked for, newest first
+            if v("order")
+                .and_then(|o| o.as_str().map(str::to_string))
+                .as_deref()
+                == Some("UPDATED_AT")
+            {
+                all.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
+            }
+            let first = v("first").and_then(|f| f.as_u64()).unwrap_or(0) as usize;
+            let from: usize = v("after")
+                .and_then(|a| {
+                    a.as_str()
+                        .and_then(|c| c.strip_prefix("PRC_")?.parse().ok())
+                })
+                .unwrap_or(0);
+            let to = (from + first.min(2)).min(all.len());
+            let nodes = all.get(from..to).unwrap_or_default().to_vec();
             return (
                 StatusCode::OK,
-                serde_json::json!({"data": {"repository": {
-                    "p41": {"reviewDecision": null},
-                    "p43": {"reviewDecision": "APPROVED"},
-                    "p45": {"reviewDecision": "CHANGES_REQUESTED"}
-                }}}),
+                serde_json::json!({"data": {"repository": {"pullRequests": {
+                    "pageInfo": {"hasNextPage": to < all.len(), "endCursor": format!("PRC_{to}")},
+                    "nodes": nodes}}}}),
             );
         }
         // 0.2.21: resolving a declared board to its node id. Asked on the first Projects request
@@ -1326,7 +1451,8 @@ pub async fn start_api_with_commands(
     let gh_api = (api_base.clone(), graphql.clone());
     let gh = Arc::new(
         GitHub::new(api_base, graphql, client(), store.clone(), audit.clone())
-            .with_fetcher(fetcher.clone()),
+            .with_fetcher(fetcher.clone())
+            .with_response_cap(UPSTREAM_CAP),
     );
     // #291: a second upstream, so a board declared on it can be seen to be asked there
     let (ghe_base, ghe_recorder) = mock_github().await;
@@ -1344,7 +1470,8 @@ pub async fn start_api_with_commands(
             store.clone(),
             audit.clone(),
         )
-        .with_fetcher(fetcher.clone()),
+        .with_fetcher(fetcher.clone())
+        .with_response_cap(UPSTREAM_CAP),
     );
     let audit_for_commands = audit.clone();
     let tokens = TokenStore::new(&dir.path().join("tokens.json"));
@@ -1504,6 +1631,7 @@ pub fn relays_for(
                 sidecar::UpstreamApi {
                     api_base,
                     graphql_base,
+                    response_cap: Some(UPSTREAM_CAP),
                 },
                 tokens.clone(),
                 audit.clone(),
@@ -1566,5 +1694,19 @@ pub async fn sgw_agent(cli: &AgentCli, args: &[&str]) -> (i32, String, String) {
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// #730: the fixture's `relay.limits.api_body_max_bytes`, as the gateway hands it to its own
+/// client and to a forge sidecar. Not the 1 MiB default, so a test can tell it is the one applied.
+pub const UPSTREAM_CAP: usize = 512 * 1024;
+
+/// #730: an answer past [`UPSTREAM_CAP`] and the 1 MiB default, as a listing of long bodies is.
+pub fn oversized() -> serde_json::Value {
+    let body = "あい".repeat(700);
+    serde_json::Value::Array(
+        (1..=400)
+            .map(|n| serde_json::json!({"number": n, "title": "t", "body": body}))
+            .collect(),
     )
 }

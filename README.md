@@ -116,6 +116,7 @@ The settings are in `.devcontainer/config/config.yml`; [config.sample.yml](confi
 | Check the setup | `sgw verify` |
 | See what the configuration resolves to / the current state | `sgw config` / `sgw check` |
 | Apply a change to `config.yml` | `sgw restart`. When you added or changed an upstream, then `sgw refresh` (it rewrites the agent's ssh config) |
+| Restart or recreate one side only (both do the gateway, then every sidecar) | `sgw restart --sidecars` / `sgw recreate --gateway` |
 | Move to a newer release | `sgw update --apply`: the newest of the project's line, `X.Y` (it installs that `sgw` first when needed). A newer line is offered, and taken with `sgw update --apply --to X.Y` |
 | See allowed and blocked access in the Web UI | `sgw web` |
 | See what the agent did | `sgw audit` |

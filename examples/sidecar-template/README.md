@@ -55,8 +55,8 @@ sgw var set notes/api_key --secret
 
 Copy this directory to `.devcontainer/sidecars/notes/`. Then add the service
 to `.devcontainer/docker-compose.relay.yml`, next to `sekimore-github`. Name it `sekimore-<name>`,
-`<name>` being its key under `relay.sidecars`: that is how `sgw recreate` finds it. It shares the
-`sekimore-sidecars` volume with the gateway, and never with dev.
+`<name>` being its key under `relay.sidecars`. It shares the `sekimore-sidecars` volume with the
+gateway, and never with dev: that volume is how `sgw recreate` and `sgw restart` find it.
 
 ```yaml
 services:
@@ -93,8 +93,9 @@ sgw recreate      # the gateway reads config.yml again, and sekimore-notes is bu
 sgw refresh       # only if `sgw-agent notes --help` in dev does not list the commands yet
 ```
 
-`sgw recreate` recreates `sekimore-<name>` for every name under `relay.sidecars` that the
-compose declares, running or not, and nothing else of the stack (not dev). The template keeps
+`sgw recreate` recreates, after the gateway, every sidecar service the compose declares
+(`sekimore-<name>` for each name under `relay.sidecars`, a service on the gateway's image, one
+that mounts `sekimore-sidecars`), running or not, and nothing else of the stack (not dev). The template keeps
 its notes in memory, so `sgw recreate` empties them. A configured sidecar with no such
 service is named in one line. It then runs the agent's setup in dev, which reads the commands;
 a sidecar still starting at that moment is listed as not available, and `sgw refresh` reads them

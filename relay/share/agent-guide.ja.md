@@ -196,6 +196,7 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `--<arg> holds [masked secret: see it in the service] …` | プレースホルダを送り返した（監査は `masked_value_refused`）。何もしていない | コメントなら伏せた部分を外す。ページや説明の全体は書けないので、サービスでの変更を人間に頼む |
 | `rate limited by <service>; retry after N s` | サービス（Jira、Confluence、Redmine）が呼び出しを制限している | N 秒待ってからやり直す。繰り返し試すより、一度に呼ぶ数を減らす |
 | `too many calls to <service> at once (…); retry after N s` | サイドカーがサービスへの呼び出しの間隔を空けていて、ほかの呼び出しが使っている | N 秒待ってからやり直す。一度に呼ぶ数を減らす |
+| `the answer from GitHub to … is larger than relay.limits.upstream_body_max_bytes …` | GitHub の応答がゲートウェイの読む上限を超えた | 一覧なら `--limit` で件数を減らす。それ以外はメッセージを人間に伝える。上限は運用者がゲートウェイの config.yml で決める |
 | `known_hosts … has no entry for X` | ゲートウェイに上流のホスト鍵がない | **自分では解決できない。** 対処は Docker を動かしているホストでの `sgw login`。メッセージ全体を人間に伝える |
 | `no upstream token for …` | 運用者がゲートウェイにログインしていない | これも自分では解決できない。対処はホストでの `sgw login` |
 | `the secret store is locked …` | ゲートウェイはトークンを保持しているが、誰もストアを解錠していない | これも自分では解決できない。対処はホストでの `sgw unlock`。ログインでは解決しない |
