@@ -115,8 +115,9 @@ component 30001 API
 - Only what the target reads: not an issue type its reading narrowing leaves out, nor a status
   only such a type has. Priorities are the site's; versions and components the project's.
 - Every name filter takes the id it prints (`--type 10001`), and a target's settings may name
-  types and transitions by id, so a localized instance needs no localized names.
-- `--json` adds `kind`, `id`, `name`, `untranslated`. A bad `--kind` is refused before Jira is
+  types by id and transitions by the id of the status they lead to, so a localized instance
+  needs no localized names.
+- `--json` adds `kind`, `id` (a string, as Redmine's), `name`, `untranslated`. A bad `--kind` is refused before Jira is
   asked.
 
 ## Recent change and people
@@ -190,8 +191,9 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
   types such as Story and Epic, #710), a name not found is sent quoted — Jira takes an untranslated
   name — and Jira's 400 for it becomes that same refusal; with other free-form values in the query
   (`--jql`, `--label`, `--updated-by`, a person's id), Jira's 400 is said as any refused query, with
-  that refusal as one possible cause. An id not found (all digits) is
-  refused before the search, never sent: the excluded type's id, a status only it has, another
+  that refusal as one possible cause. A value that reads as a number
+  (`10002`, `+10002`, `10002.0`, `-5`) is looked up as an id (`+10002` and `10002.0` name 10002)
+  and, not found, refused before the search, never sent: the excluded type's id, a status only it has, another
   project's version. An issue type the target does not read is refused like a name
   Jira does not have, by its shown or untranslated name. A name Jira knows but the project does not
   use, or the English name of a type the target does not read that Jira gives no untranslated name,
@@ -212,7 +214,7 @@ Each value is sent as a quoted JQL string, ANDed after the target's condition an
 | `read_types`, `read_labels` | Read only issues of these types / with one of these labels | any |
 | `read_exclude_types`, `read_exclude_labels` | Never read these | none |
 | `write_types`, `write_labels`, `write_exclude_types`, `write_exclude_labels` | The same, for comment, transition, update and create | any / none |
-| `transitions` | The transitions allowed, by name or id | any the workflow offers |
+| `transitions` | The transitions allowed: by name, or by the id of the status a transition leads to (`meta --kind status`; a transition's own id is its workflow's, and means another move in another workflow) | any the workflow offers |
 | `fields` | The fields `update` may change (`summary`, `description`, `labels`, `priority`, `assignee`, `customfield_…`) | `update` refused |
 | `create_types` | The issue types `create` may make; `create --type` takes the name, the shown name or the id of one | `create` refused |
 
@@ -228,8 +230,8 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   (by name, or Cloud's untranslated name), without case, or by id (`read_exclude_types: [10002]`,
   #716), on each call that needs them. A name the
   project does not have — misspelt, renamed, in another language than the sidecar's account — refuses
-  every such call instead of excluding nothing; `sgw check` says which, with the ids the project
-  has. The query and `create` use the id. A type named once by name and once by id is compared as
+  every such call instead of excluding nothing; `sgw check` says which, with each type the project
+  has and its id (`Task (10001)`). The query and `create` use the id. A type named once by name and once by id is compared as
   written where two lists must have one in common (`read_types` and `write_types`): write it the
   same way in both, or the configuration is refused when loaded. Across the other lists (say
   `read_types: [Task]` and `create_types: [10001]`) `sgw check` refuses it as one type named twice.

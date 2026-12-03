@@ -292,7 +292,7 @@ impl<'a> Redmine_<'a> {
     /// by an id the list has. Nothing outside the list is taken, so an id of another project's
     /// version or category is not.
     async fn pick_id(
-        &self,
+        &mut self,
         path: &str,
         key: &str,
         flag: &str,
@@ -300,23 +300,87 @@ impl<'a> Redmine_<'a> {
         wanted: &str,
     ) -> Result<u64, WireError> {
         let v = self.get(path, what).await?;
-        let list: Vec<(u64, String)> = v
+        let xs = v
             .pointer(key)
             .and_then(Value::as_array)
-            .map(|xs| {
-                xs.iter()
-                    .filter_map(|x| Some((int(&x["id"])?, x["name"].as_str()?.to_string())))
-                    .collect()
-            })
+            .cloned()
             .unwrap_or_default();
-        if let Some((id, _)) = list.iter().find(|(_, n)| n == wanted) {
-            return Ok(*id);
+        pick_in(&xs, flag, what, wanted)
+    }
+
+    /// #716: what `GET path` lists at the JSON pointer `key`; for the project's versions, only
+    /// those the target lets the agent see ([`Redmine_::usable_versions`]).
+    async fn list_of(
+        &mut self,
+        path: &str,
+        key: &str,
+        what: &str,
+        versions_of: Option<u64>,
+    ) -> Result<Vec<Value>, WireError> {
+        let v = self.get(path, what).await?;
+        let xs = v
+            .pointer(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        match versions_of {
+            Some(p) => self.usable_versions(p, xs).await,
+            None => Ok(xs),
         }
-        let folded: Vec<&(u64, String)> = list
-            .iter()
-            .filter(|(_, n)| n.to_lowercase() == wanted.to_lowercase())
-            .collect();
-        match folded.as_slice() {
+    }
+
+    /// #716: of the versions Redmine lists for `project`, those the target lets the agent see:
+    /// the project's own; one shared from a project in the target; one shared system-wide from
+    /// outside the target's tree. Not one owned by an excluded subproject, nor one shared from
+    /// outside the tree to a part of it (its project, `hierarchy`, `tree`), whose project the
+    /// target does not take.
+    async fn usable_versions(
+        &mut self,
+        project: u64,
+        xs: Vec<Value>,
+    ) -> Result<Vec<Value>, WireError> {
+        let root = required_string(&self.call.target()?.settings, "project").unwrap_or_default();
+        let mut out = Vec::new();
+        for x in xs {
+            let keep = match int(&x["project"]["id"]) {
+                None => true,
+                Some(p) if p == project => true,
+                Some(p) => {
+                    let path = self.path(p).await?;
+                    if path.contains(&root) {
+                        let scope = ItemScope {
+                            path,
+                            ..ItemScope::default()
+                        };
+                        self.admit(&scope, "").is_ok()
+                    } else {
+                        x["sharing"] == "system"
+                    }
+                }
+            };
+            if keep {
+                out.push(x);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// #676: the id of `wanted` among `xs` (`[{id, name}]`): by name as Redmine has it, the same
+/// case first, then any case if that is only one; else by an id the list has.
+fn pick_in(xs: &[Value], flag: &str, what: &str, wanted: &str) -> Result<u64, WireError> {
+    let list: Vec<(u64, String)> = xs
+        .iter()
+        .filter_map(|x| Some((int(&x["id"])?, x["name"].as_str()?.to_string())))
+        .collect();
+    if let Some((id, _)) = list.iter().find(|(_, n)| n == wanted) {
+        return Ok(*id);
+    }
+    let folded: Vec<&(u64, String)> = list
+        .iter()
+        .filter(|(_, n)| n.to_lowercase() == wanted.to_lowercase())
+        .collect();
+    match folded.as_slice() {
             [(id, _)] => return Ok(*id),
             [] => {}
             _ => {
@@ -328,25 +392,26 @@ impl<'a> Redmine_<'a> {
                 ))
             }
         }
-        if let Some((id, _)) = list.iter().find(|(id, _)| id.to_string() == wanted) {
-            return Ok(*id);
-        }
-        Err(fail(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "--{flag} {wanted:?}: not one of {what}; Redmine has: {}",
-                if list.is_empty() {
-                    "none".to_string()
-                } else {
-                    list.iter()
-                        .map(|(_, n)| n.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            ),
-        ))
+    if let Some((id, _)) = list.iter().find(|(id, _)| id.to_string() == wanted) {
+        return Ok(*id);
     }
+    Err(fail(
+        StatusCode::BAD_REQUEST,
+        format!(
+            "--{flag} {wanted:?}: not one of {what}; Redmine has: {}",
+            if list.is_empty() {
+                "none".to_string()
+            } else {
+                list.iter()
+                    .map(|(_, n)| n.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        ),
+    ))
+}
 
+impl<'a> Redmine_<'a> {
     /// A project by id, read once per call. `None`: Redmine does not show it to the account.
     async fn project(&mut self, id: u64) -> Result<Option<Project>, WireError> {
         if let Some(p) = self.projects.get(&id) {
@@ -566,9 +631,9 @@ fn name_arg(flag: &str, s: &str) -> Result<String, WireError> {
     Ok(t.to_string())
 }
 
-/// #716: the kinds of value `meta` lists (and the filters look names up in), and where Redmine
-/// has each. Trackers, versions and categories are the project's: its trackers as it enables
-/// them, its versions with those shared with it.
+/// #716: the kinds of value `meta` lists, and where Redmine has each. `meta` lists the trackers
+/// the project enables, though `--type` looks in the site's; versions (with those shared with
+/// the project that the target lets it see) and categories are the project's, for both.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum MetaKind {
     Tracker,
@@ -1072,7 +1137,9 @@ impl Redmine {
                 ),
             };
             if let Some(w) = wanted {
-                let id = r.pick_id(&path, key, flag, &what, w).await?;
+                let versions = (kind == Some(MetaKind::Version)).then_some(project.id);
+                let xs = r.list_of(&path, key, &what, versions).await?;
+                let id = pick_in(&xs, flag, &what, w)?;
                 picked.push((field, id.to_string()));
             }
         }
@@ -1177,20 +1244,16 @@ impl Redmine {
         let mut items = Vec::new();
         for kind in &kinds {
             let (path, key, what) = kind.source(project.id);
-            let v = r.get(&path, &what).await?;
-            for x in v
-                .pointer(key)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            let versions = (*kind == MetaKind::Version).then_some(project.id);
+            for x in &r.list_of(&path, key, &what, versions).await? {
                 let (Some(id), Some(name)) = (int(&x["id"]), x["name"].as_str()) else {
                     continue;
                 };
                 let name: String = name.chars().filter(|c| !c.is_control()).take(255).collect();
                 let word = kind.word();
                 let mut line = format!("{word} {id} {name}");
-                let mut data = json!({"kind": word, "id": id, "name": name});
+                // a string, as Jira's: one shape for both
+                let mut data = json!({"kind": word, "id": id.to_string(), "name": name});
                 if *kind == MetaKind::Status && x["is_closed"] == true {
                     line.push_str(" (closed)");
                     data["closed"] = Value::Bool(true);
@@ -1668,7 +1731,7 @@ impl Builtin for Redmine {
         format!(
             "## {name}\n\n\
              Redmine issues and wiki pages. Each command acts on one target, a Redmine project the configuration names (with its subprojects only where the target says so). In brackets after each command: the name a target allows it by.\n\n\
-             - `sgw-agent {name} meta --target <t> [--kind tracker|status|priority|version|category] [--project <id>]` lists the values the filters take, one a line: kind, id, name; the project's own trackers, versions (with those shared with it) and categories (read)\n\
+             - `sgw-agent {name} meta --target <t> [--kind tracker|status|priority|version|category] [--project <id>]` lists the values the filters take, one a line: kind, id, name; the trackers the project enables (`--type` takes any of the site's), the project's versions (with those shared with it that the target lets you see) and categories (read)\n\
              - `sgw-agent {name} issue list --target <t> [--project <id>] [<filters>] [--mine] [--since <when>] [--sort updated] [--assignee <who>] [--author <who>] [--limit n] [--offset n]` lists issues, newest first, one short item each; with `--json` the next-page cursor and any note are in the `message` field (read)\n\
              - `sgw-agent {name} issue search --target <t> --query <text> [same options]` finds issues by subject, description and notes; a Redmine without the any_searchable filter answers the plain listing instead, so check what comes back (read)\n\
              - `sgw-agent {name} issue show --target <t> --id <n>` shows an issue with its notes (read)\n\

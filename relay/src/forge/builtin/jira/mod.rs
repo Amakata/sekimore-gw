@@ -297,13 +297,14 @@ impl Types {
             }
         }
         if !missing.is_empty() {
-            let has: Vec<&str> = issue_types.iter().map(|t| s(t, &["name"])).collect();
-            let ids: Vec<&str> = issue_types.iter().map(|t| s(t, &["id"])).collect();
+            let has: Vec<String> = issue_types
+                .iter()
+                .map(|t| format!("{} ({})", s(t, &["name"]), s(t, &["id"])))
+                .collect();
             return Err(format!(
-                "the project has no issue type {} (misspelt, renamed, or in another language than the sidecar's account?); it has {} (ids {})",
+                "the project has no issue type {} (misspelt, renamed, or in another language than the sidecar's account?); it has {}",
                 missing.join(", "),
-                has.join(", "),
-                ids.join(", ")
+                has.join(", ")
             ));
         }
         for (i, (a, ai)) in out.iter().enumerate() {
@@ -596,8 +597,8 @@ impl<'a> Api<'a> {
     /// gives no untranslated name for some of them (Data Center's statuses, priorities, versions,
     /// and its Jira Software issue types), where the name may be an untranslated one: it is then
     /// sent quoted, and a 400 for it is that refusal ([`Named::Quoted`]). An id not found (any
-    /// value of digits only) is refused here: never sent, as Jira may read a quoted number as an
-    /// id.
+    /// value that reads as a number, [`id_like`]) is refused here: never sent, as Jira may read a
+    /// quoted number as an id.
     async fn named(
         &self,
         t: &Target,
@@ -623,8 +624,7 @@ impl<'a> Api<'a> {
         }
         // #710: Data Center gives Jira Software's issue types (Story, Epic) no untranslated
         // name beside the others: refused here only where every entry has one
-        let digits = name.trim().bytes().all(|b| b.is_ascii_digit());
-        if digits
+        if id_like(name)
             || (!list.is_empty() && list.iter().all(|x| !s(x, &["untranslatedName"]).is_empty()))
         {
             return Err(err(StatusCode::BAD_REQUEST, refusal));
@@ -813,11 +813,33 @@ fn ids_named(list: &[Value], name: &str) -> Vec<String> {
         return untranslated;
     }
     // #716: an id, only one the list has
-    let id = name.trim();
-    if valid_id(id) && list.iter().any(|x| s(x, &["id"]) == id) {
-        return vec![id.to_string()];
+    match id_of_value(name) {
+        Some(id) if list.iter().any(|x| s(x, &["id"]) == id) => vec![id],
+        _ => Vec::new(),
     }
-    Vec::new()
+}
+
+/// #716: whether a filter's value reads as a number (`10002`, `+10002`, `-5`, `10002.0`): Jira
+/// may take such a value, quoted or not, as an id, so it is looked up as one and never sent.
+fn id_like(v: &str) -> bool {
+    let v = v.trim();
+    let v = v.strip_prefix(['+', '-']).unwrap_or(v);
+    let (int, frac) = v.split_once('.').unwrap_or((v, "0"));
+    !int.is_empty()
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && !frac.is_empty()
+        && frac.bytes().all(|b| b == b'0')
+}
+
+/// #716: the id a number-like value names (`+10002`, `10002.0` → `10002`); none for a negative
+/// one, or one too long to be an id.
+fn id_of_value(v: &str) -> Option<String> {
+    if !id_like(v) || v.trim().starts_with('-') {
+        return None;
+    }
+    let v = v.trim().trim_start_matches('+');
+    let int = v.split_once('.').map_or(v, |(i, _)| i);
+    valid_id(int).then(|| int.to_string())
 }
 
 /// The names of the entries as Jira shows them, once each, for a refusal: at most 50, one line.
@@ -1807,19 +1829,21 @@ impl Jira {
             .as_array()
             .map(|xs| {
                 xs.iter()
+                    // by its name, or (#716) by the id of the status it leads to: a transition's
+                    // own id is its workflow's, and means another move in another workflow
+                    .filter(|x| {
+                        let (name, to) = (s(x, &["name"]), s(x, &["to", "id"]));
+                        t.transitions.is_empty()
+                            || t.transitions.iter().any(|a| {
+                                a.eq_ignore_ascii_case(name) || (!to.is_empty() && a.trim() == to)
+                            })
+                    })
                     .map(|x| {
                         (
                             s(x, &["id"]).to_string(),
                             s(x, &["name"]).to_string(),
                             s(x, &["to", "name"]).to_string(),
                         )
-                    })
-                    // #716: a transition the target names by name or by id
-                    .filter(|(id, name, _)| {
-                        t.transitions.is_empty()
-                            || t.transitions
-                                .iter()
-                                .any(|a| a.eq_ignore_ascii_case(name) || a.trim() == id)
                     })
                     .collect()
             })

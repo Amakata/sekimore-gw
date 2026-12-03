@@ -137,21 +137,37 @@ const PROJECT_TRACKERS: &[(u64, &[u64])] =
     &[(1, &[1, 2]), (2, &[1, 2]), (5, &[1, 2, 4]), (6, &[9])];
 /// #716: trackers only some projects enable
 const MORE_TRACKERS: &[(u64, &str)] = &[(9, "障害")];
-/// #676: (project, list, id, name): versions and categories are a project's own. #716: 31 is
-/// other's (6), shared with every project (Redmine lists it under each, with its own `project`)
+/// #676: (project, list, id, name): versions and categories are a project's own. #716: shared
+/// versions ([`SHARED_VERSIONS`]) are listed under the projects they are shared with too, each
+/// with its own `project`
 const PROJECT_NAMES: &[(u64, &str, u64, &str)] = &[
     (5, "versions", 10, "1.0"),
     (5, "versions", 11, "2.0"),
     (1, "versions", 20, "2026-Q1"),
     (6, "versions", 30, "9.9"),
     (6, "versions", 31, "共有版"),
+    (3, "versions", 25, "secret-1.0"),
+    (2, "versions", 27, "api-1.0"),
     (5, "issue_categories", 40, "backend"),
     (5, "issue_categories", 41, "frontend"),
     (5, "issue_categories", 42, "画面"),
     (6, "issue_categories", 50, "secret-cat"),
 ];
-/// #716: versions shared with every project
-const SHARED_VERSIONS: &[u64] = &[31];
+/// #716: (version, its `sharing`, the projects it is listed under besides its own; none: every
+/// one). 31 is other's, shared system-wide; 25 is platform-secret's and 27 platform-api's, each
+/// shared with the platform tree.
+const SHARED_VERSIONS: &[(u64, &str, &[u64])] = &[
+    (31, "system", &[]),
+    (25, "tree", &[1, 2, 3, 4]),
+    (27, "tree", &[1, 2, 3, 4]),
+];
+
+fn shared_with(version: u64, project: u64) -> Option<&'static str> {
+    SHARED_VERSIONS
+        .iter()
+        .find(|(v, _, to)| *v == version && (to.is_empty() || to.contains(&project)))
+        .map(|(_, sharing, _)| *sharing)
+}
 
 const STATUSES: &[(u64, &str)] = &[
     (1, "New"),
@@ -350,12 +366,13 @@ impl Mock {
                 let named: Vec<Value> = PROJECT_NAMES
                     .iter()
                     .filter(|(pr, k, i, _)| {
-                        *k == key && (*pr == pid || (key == "versions" && SHARED_VERSIONS.contains(i)))
+                        *k == key
+                            && (*pr == pid || (key == "versions" && shared_with(*i, pid).is_some()))
                     })
                     .map(|(pr, _, i, n)| {
                         let mut x = json!({"id": i, "name": n, "project": {"id": pr, "name": format!("P{pr}")}});
-                        if SHARED_VERSIONS.contains(i) {
-                            x["sharing"] = json!("system");
+                        if let Some(sharing) = shared_with(*i, pid) {
+                            x["sharing"] = json!(sharing);
                         }
                         x
                     })
@@ -2490,7 +2507,7 @@ async fn meta_prints_the_project_s_values_one_a_line() {
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
         v["items"][2],
-        json!({"kind": "category", "id": 42, "name": "画面", "line": "category 42 画面"})
+        json!({"kind": "category", "id": "42", "name": "画面", "line": "category 42 画面"})
     );
     assert_eq!(v["items"].as_array().unwrap().len(), 3, "{out}");
 
@@ -2694,5 +2711,80 @@ async fn transitions_take_status_ids_and_sgw_check_names_an_unknown_one() {
             "{bad}: {}",
             e.message
         );
+    }
+}
+
+/// #716: a version shared with the listed project is listed and taken only where the target lets
+/// the agent see it: not one owned by an excluded subproject (by name or id), while one of a
+/// subproject in the target and one shared system-wide from outside are; the refusal does not
+/// name the excluded one.
+#[tokio::test]
+async fn shared_versions_are_those_the_target_sees() {
+    let r = start().await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine", "meta", "--target", "platform", "--kind", "version",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "version 20 2026-Q1",
+            "version 31 共有版 (shared)",
+            "version 27 api-1.0 (shared)",
+        ],
+        "{out}"
+    );
+    // a target without subprojects does not see platform-api's either
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &[
+            "redmine",
+            "meta",
+            "--target",
+            "plat-only",
+            "--kind",
+            "version",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["version 20 2026-Q1", "version 31 共有版 (shared)"],
+        "{out}"
+    );
+    let listed = listing_queries(&r).len();
+    for v in ["secret-1.0", "25"] {
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/list",
+            json!({"version": v}),
+            "platform",
+        )
+        .await;
+        assert_eq!(code, 400, "{v}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(
+            e.ends_with("Redmine has: 2026-Q1, 共有版, api-1.0"),
+            "{v}: {e}"
+        );
+    }
+    assert_eq!(listing_queries(&r).len(), listed);
+    for (v, id) in [("27", "27"), ("共有版", "31")] {
+        let (code, resp) = call(
+            &r,
+            "/x/redmine/issue/list",
+            json!({"version": v}),
+            "platform",
+        )
+        .await;
+        assert_eq!(code, 200, "{v}: {:?}", resp.error);
+        let q = listing_queries(&r).pop().unwrap();
+        assert!(q.contains(&format!("fixed_version_id={id}")), "{q}");
     }
 }

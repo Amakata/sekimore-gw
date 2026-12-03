@@ -124,9 +124,13 @@ With `--json` a reply is one JSON document; the next-page cursor and any note ar
 
 ### Values the filters take (`meta`)
 
-`meta` (#716) prints one value a line: kind, id, name. Trackers, versions and categories are the
-listed project's (`--project`, else the target's); versions include those shared with it,
-marked `(shared)` without saying whose. A closed status is marked `(closed)`.
+`meta` (#716) prints one value a line: kind, id, name. Trackers are those the listed project
+(`--project`, else the target's) enables (`--type` takes any of the site's); versions and
+categories are the project's. Versions include those shared with it that the target lets the
+agent see, marked `(shared)` without saying whose: one shared from a project the target takes,
+or system-wide from outside its tree; not one owned by an excluded subproject, nor one shared
+from outside the tree otherwise. `--version` takes the same versions. A closed status is marked
+`(closed)`.
 
 ```
 tracker 1 Bug
@@ -136,7 +140,7 @@ version 31 2.0 (shared)
 category 42 画面
 ```
 
-`--json` gives `kind`, `id`, `name`, `closed`, `shared`. A bad `--kind` is refused before Redmine
+`--json` gives `kind`, `id` (a string, as Jira's), `name`, `closed`, `shared`. A bad `--kind` is refused before Redmine
 is asked.
 
 ### Recent change and people
