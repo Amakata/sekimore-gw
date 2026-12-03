@@ -4596,3 +4596,85 @@ async fn a_secret_column_is_masked_in_text_too() {
         }
     }
 }
+
+/// #727: with `relay.redact`, a page shown in parts is masked whole first, in every format: a
+/// secret across a cut is masked in both parts, the parts join to the masked whole, and the
+/// outline's offsets are of the masked text.
+#[tokio::test]
+async fn a_page_in_parts_is_masked_whole_and_the_parts_join() {
+    let gh = format!("ghp_{}", "a1B2".repeat(9));
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = format!(
+            "<h1>Access</h1><p>password: Hunter22x and the token {gh} here</p><h2>Keys</h2><pre>-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----</pre><h2>End</h2><p>last words</p>"
+        );
+        for format in ["markdown", "text", "raw"] {
+            let show = |more: Value| {
+                let mut a = json!({"page": "40", "format": format});
+                for (k, v) in more.as_object().unwrap() {
+                    a[k] = v.clone();
+                }
+                a
+            };
+            let (code, resp) = call(&r, "/x/confluence/page/show", show(json!({})), "hb").await;
+            assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
+            let key = if format == "raw" { "storage" } else { "text" };
+            let whole = resp.raw.unwrap()["items"][0][key]
+                .as_str()
+                .unwrap()
+                .to_string();
+            for s in ["Hunter22x", &gh[..], "MIIEvQ"] {
+                assert!(!whole.contains(s), "{dep:?} {format}: {s} in {whole}");
+            }
+            for max in [9, 23, 40] {
+                let (mut joined, mut offset) = (String::new(), 0usize);
+                loop {
+                    let (code, resp) = call(
+                        &r,
+                        "/x/confluence/page/show",
+                        show(json!({"offset": offset, "max": max})),
+                        "hb",
+                    )
+                    .await;
+                    assert_eq!(code, 200, "{dep:?} {format} {max}: {:?}", resp.error);
+                    let shown = render_target_reply(&resp, false).unwrap();
+                    for s in ["Hunter", "22x", &gh[..12], "MIIEvQ", "BADANB"] {
+                        assert!(
+                            !shown.contains(s),
+                            "{dep:?} {format} {max} at {offset}: {s} in {shown}"
+                        );
+                    }
+                    let it = &resp.raw.unwrap()["items"][0];
+                    let part = it[key].as_str().unwrap();
+                    joined.push_str(part);
+                    offset += part.chars().count();
+                    if it["complete"] == true {
+                        break;
+                    }
+                    assert_eq!(it["part"], true);
+                }
+                assert_eq!(joined, whole, "{dep:?} {format} {max}");
+            }
+            // the outline: each offset is where its heading starts in the masked text
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/show",
+                show(json!({"outline": true})),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
+            let outline = resp.raw.unwrap()["items"][0]["outline"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(outline.len(), 3, "{dep:?} {format}: {outline:?}");
+            for o in &outline {
+                let at = o["offset"].as_u64().unwrap() as usize;
+                let rest: String = whole.chars().skip(at).take(3).collect();
+                let want = if format == "raw" { "<h" } else { "#" };
+                assert!(rest.starts_with(want), "{dep:?} {format}: {o} → {rest:?}");
+            }
+        }
+    }
+}

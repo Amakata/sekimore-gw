@@ -220,6 +220,40 @@ pub struct CommandReply {
     pub warning: Option<String>,
 }
 
+/// #727: a text file a built-in returns as base64 (its text would have escaped larger) is
+/// masked as text is: decoded, masked, and encoded again. A file that is not text, or not UTF-8,
+/// is left as it is.
+fn mask_text_file(
+    r: &crate::redact::Redactor,
+    item: &mut Value,
+    counts: &mut crate::redact::Counts,
+) {
+    use base64::Engine;
+    let Some(o) = item.as_object_mut() else {
+        return;
+    };
+    let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
+    let media = o.get("media_type").and_then(Value::as_str);
+    if !super::builtin::attachment::is_text_type(media, name) {
+        return;
+    }
+    let Some(b64) = o.get("content_base64").and_then(Value::as_str) else {
+        return;
+    };
+    let engine = base64::engine::general_purpose::STANDARD;
+    let Some(text) = engine
+        .decode(b64)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    else {
+        return;
+    };
+    let masked = r.mask(&text, counts);
+    if masked != text {
+        o.insert("content_base64".into(), Value::from(engine.encode(masked)));
+    }
+}
+
 /// Holds a sidecar's `/describe` to the configuration. A failure says what is wrong, for the
 /// operator: the sidecar is then not connected.
 pub fn check_describe(d: &Describe, name: &str, declared: &[String]) -> Result<(), String> {
@@ -720,6 +754,7 @@ impl CommandSidecar {
                 let held = done
                     .as_ref()
                     .and_then(|x| Some((x.key.clone(), d.as_object_mut()?.remove(&x.key)?)));
+                mask_text_file(r, d, &mut counts);
                 r.mask_json(d, &mut counts);
                 if let (Some((k, v)), Some(o)) = (held, d.as_object_mut()) {
                     o.insert(k, v);

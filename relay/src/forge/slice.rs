@@ -9,9 +9,11 @@
 //! With masking off it is the same path, and the reply is what the built-in made before.
 //!
 //! An outline (`outline: true`) is the headings with the offsets they start at. The built-in
-//! knows which lines are headings (a `#` in a paragraph is not one) and gives their offsets in
-//! the text it sent; the gateway moves each by what masking before it added or took away. A
-//! heading inside a masked span starts where the mask does.
+//! knows which are headings (a `#` in a paragraph is not one; in storage XHTML a heading is an
+//! `<h1>`) and gives each with its offset in the text it sent and its words; the gateway moves
+//! each offset by what masking before it added or took away (a heading inside a masked span
+//! starts where the mask does) and masks the words. Recomputing headings in the gateway would
+//! need each kind's markup rules.
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -28,9 +30,9 @@ pub const HEADING_MAX: usize = 200;
 pub struct Slice {
     /// The item's field that holds the whole text (`text`, `storage`)
     pub key: String,
-    /// The part asked for, in characters of the masked text
+    /// The part asked for, in characters of the masked text, as the agent gave it
     #[serde(default)]
-    pub offset: Option<u64>,
+    pub offset: Option<i64>,
     pub max: u64,
     /// What the text is, in the reply's words: `page 12`
     pub label: String,
@@ -45,9 +47,19 @@ pub struct Slice {
     /// The headings only, not a part
     #[serde(default)]
     pub outline: bool,
-    /// Where each heading starts, in characters of the text sent, ascending
+    /// After `--offset <offset>` in an outline's message: ` --format text`
     #[serde(default)]
-    pub headings: Vec<u64>,
+    pub outline_next: String,
+    /// Each heading: where it starts, in characters of the text sent (ascending), and its words
+    #[serde(default)]
+    pub headings: Vec<Heading>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Heading {
+    pub offset: u64,
+    pub heading: String,
 }
 
 /// A text, masked or not, with each mask as (start, end) in characters of the original and the
@@ -190,11 +202,11 @@ fn cut(
     let size = m.text.chars().count();
     obj.insert("size".into(), json!(size));
     if s.outline {
-        return Ok(Some(outline(obj, &m, s, size, counts)));
+        return Ok(Some(outline(obj, &m, s, size, redactor, counts)));
     }
     let offset = match s.offset {
         None => 0,
-        Some(n) if n as usize <= size => n as usize,
+        Some(n) if n >= 0 && n as usize <= size => n as usize,
         Some(_) => {
             return Err(Error::Agent(format!(
                 "--offset: 0 to {size}, the {}'s size in characters",
@@ -207,11 +219,13 @@ fn cut(
     obj.insert(s.key.clone(), json!(chars(&m.text, offset, end)));
     obj.insert("offset".into(), json!(offset));
     let part = end < size || offset > 0;
+    // #709: whether this reaches the end: true for the whole text and for the last part. `part`:
+    // not the whole text, whichever part it is: never a body to send back on its own
+    obj.insert("complete".into(), json!(end >= size));
     if !part {
         return Ok(None);
     }
-    // not the whole text: not a body to send back as it is
-    obj.insert("complete".into(), json!(false));
+    obj.insert("part".into(), json!(true));
     let mut msg = format!(
         "{} is {size} characters; this is {offset} to {end}",
         s.label
@@ -228,36 +242,27 @@ fn outline(
     m: &Mapped,
     s: &Slice,
     size: usize,
+    redactor: Option<&Redactor>,
     counts: &mut Counts,
 ) -> String {
-    let starts: Vec<usize> = s.headings.iter().map(|&h| m.place(h as usize)).collect();
-    let mut listed = Vec::new();
-    let mut want = starts.iter().take(OUTLINE_MAX).peekable();
-    for (n, (b, _)) in m.text.char_indices().enumerate() {
-        let Some(&&o) = want.peek() else { break };
-        if o < n {
-            // two headings placed at one mask: the first is listed
-            want.next();
-            continue;
-        }
-        if o == n {
-            want.next();
-            let line: String = m.text[b..]
-                .split('\n')
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(HEADING_MAX)
-                .collect();
-            let end = n + line.chars().count();
-            m.count_in(n, end, counts);
-            listed.push(json!({"offset": n, "heading": line}));
-        }
-    }
+    let listed: Vec<Value> = s
+        .headings
+        .iter()
+        .take(OUTLINE_MAX)
+        .map(|h| {
+            let words: String = h.heading.chars().take(HEADING_MAX).collect();
+            let words = match redactor {
+                Some(r) => r.mask(&words, counts),
+                None => words,
+            };
+            json!({"offset": m.place(h.offset as usize), "heading": words})
+        })
+        .collect();
     let mut message = format!(
-        "{} is {size} characters, {} headings; show a part from one with --offset <offset>",
+        "{} is {size} characters, {} headings; show a part from one with --offset <offset>{}",
         s.label,
-        s.headings.len()
+        s.headings.len(),
+        s.outline_next
     );
     if listed.len() < s.headings.len() {
         message.push_str(&format!(
@@ -273,7 +278,7 @@ fn outline(
 mod tests {
     use super::*;
 
-    fn slice(text: &str, offset: Option<u64>, max: u64) -> Value {
+    fn slice(text: &str, offset: Option<i64>, max: u64) -> Value {
         json!({"id": "1", "text": text, "slice": {
             "key": "text", "offset": offset, "max": max, "label": "page 1", "noun": "page",
             "next": " (--outline for its headings)"
@@ -292,9 +297,9 @@ mod tests {
             let mut v = slice(text, Some(offset), max);
             apply(&mut v, r, &mut Counts::default()).unwrap();
             let size = v["size"].as_u64().unwrap();
-            offset += v["text"].as_str().unwrap().chars().count() as u64;
+            offset += v["text"].as_str().unwrap().chars().count() as i64;
             out.push(v);
-            if offset >= size {
+            if offset as u64 >= size {
                 return out;
             }
         }
@@ -310,7 +315,7 @@ mod tests {
             .message;
         assert_eq!(
             v,
-            json!({"id": "1", "text": "lo wo", "size": 21, "offset": 3, "complete": false})
+            json!({"id": "1", "text": "lo wo", "size": 21, "offset": 3, "complete": false, "part": true})
         );
         assert_eq!(
             m.unwrap(),
@@ -325,8 +330,13 @@ mod tests {
                 message: None
             })
         );
-        assert_eq!(v, json!({"id": "1", "text": text, "size": 21, "offset": 0}));
+        assert_eq!(
+            v,
+            json!({"id": "1", "text": text, "size": 21, "offset": 0, "complete": true})
+        );
         // past the end
+        let mut v = slice(text, Some(-1), 5);
+        assert!(apply(&mut v, None, &mut Counts::default()).is_err());
         let mut v = slice(text, Some(22), 5);
         assert_eq!(
             apply(&mut v, None, &mut Counts::default()).unwrap_err(),
@@ -371,7 +381,12 @@ mod tests {
     fn the_outline_points_at_headings_in_the_masked_text() {
         let text = "# One\npassword: Hunter22x and AKIAIOSFODNN7EXAMPLE\n# Two\ntext\n# Three";
         let two = text.find("# Two").unwrap() as u64;
-        let heads = [0u64, two, text.find("# Three").unwrap() as u64];
+        let three = text.find("# Three").unwrap() as u64;
+        let heads = json!([
+            {"offset": 0, "heading": "# One"},
+            {"offset": two, "heading": "# Two"},
+            {"offset": three, "heading": "# Three"}
+        ]);
         let mut v = json!({"text": text, "slice": {
             "key": "text", "max": 10, "label": "page 1", "noun": "page", "outline": true,
             "headings": heads
@@ -397,6 +412,19 @@ mod tests {
         assert_eq!(v["size"], masked.chars().count());
         assert!(msg.starts_with("page 1 is "), "{msg}");
         assert!(msg.contains("3 headings"));
+        // a heading's words are masked too
+        let mut v = json!({"text": "# token ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2\nx", "slice": {
+            "key": "text", "max": 10, "label": "page 1", "noun": "page", "outline": true,
+            "outline_next": " --format text",
+            "headings": [{"offset": 0, "heading": "# token ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2"}]
+        }});
+        let msg = apply(&mut v, Some(&r), &mut Counts::default())
+            .unwrap()
+            .unwrap()
+            .message
+            .unwrap();
+        assert_eq!(v["outline"][0]["heading"], format!("# token {PLACEHOLDER}"));
+        assert!(msg.ends_with("--offset <offset> --format text"), "{msg}");
         // off: the offsets as sent
         let mut v = json!({"text": text, "slice": {
             "key": "text", "max": 10, "label": "page 1", "noun": "page", "outline": true,

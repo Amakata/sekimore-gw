@@ -44,7 +44,7 @@ relay:
     permissions:
       allow: [pr:create, echo:ping]
       echo:
-        ops: {{ space: ops, subtree: true, allow: [read, write] }}
+        ops: {{ space: ops, subtree: true, allow: [read, write, attachment] }}
 "#,
         sock.display()
     )
@@ -588,7 +588,7 @@ async fn with_masking_off_a_part_is_what_it_was() {
     let part: String = text.chars().skip(a).take(b - a).collect();
     assert_eq!(
         doc,
-        json!({"target": "ops", "items": [{"path": "ops/a", "text": part, "size": size, "offset": a, "complete": false}],
+        json!({"target": "ops", "items": [{"path": "ops/a", "text": part, "size": size, "offset": a, "complete": false, "part": true}],
                "message": format!("item ops/a is {size} characters; this is {a} to {b}; the next part: --offset {b} (--outline for its headings)")})
     );
     // without --json: the item, then the message, as before
@@ -609,6 +609,8 @@ async fn with_masking_off_a_part_is_what_it_was() {
     // the whole text: no part, no message; an offset past the end is refused with the size
     let doc = text_part(&cli, &text, &[]).await;
     assert_eq!(doc["items"][0]["text"], text);
+    assert_eq!(doc["items"][0]["complete"], true);
+    assert!(doc["items"][0].get("part").is_none());
     assert!(doc.get("message").is_none());
     let (code, _, err) = sgw_agent(
         &cli,
@@ -622,5 +624,57 @@ async fn with_masking_off_a_part_is_what_it_was() {
     assert!(
         err.contains("--offset: 0 to 3, the item's size in characters"),
         "{err}"
+    );
+}
+
+/// #727: a text file is masked whether it comes as text or (escaping it would be larger) as
+/// base64, in what is printed and in what is written; a binary file is left as it is.
+#[tokio::test]
+async fn a_text_file_is_masked_as_text_or_as_base64_and_a_binary_one_is_not() {
+    use base64::Engine;
+    use sekimore_relay::cli::agent::sidecars::{deliver_file, FileOut};
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    // a small cap, so a text file of a few hundred bytes takes the base64 path
+    let r = start("", "redact: secrets\n      attachment_max: 230").await;
+    let plain = format!("password: {SECRET}\n");
+    // many control characters: escaped for JSON it is larger than its base64
+    let noisy = format!("password: {SECRET}\n{}", "\u{1}".repeat(200));
+    for (body, as_b64) in [(plain.clone(), false), (noisy.clone(), true)] {
+        let (code, resp) = call(
+            &r,
+            "/x/echo/item/file",
+            json!({"path": "ops/a", "name": "notes.txt", "base64": b64(body.as_bytes()), "type": "text/plain"}),
+            "ops",
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        let item = &resp.raw.as_ref().unwrap()["items"][0];
+        assert_eq!(item.get("content_base64").is_some(), as_b64, "{item}");
+        let dir = tempfile::tempdir().unwrap();
+        let f = FileOut {
+            out: Some("n.txt".into()),
+            force: false,
+            base: Some(dir.path().to_path_buf()),
+        };
+        deliver_file(&resp, &f, false).unwrap();
+        let written = std::fs::read_to_string(dir.path().join("n.txt")).unwrap();
+        assert!(!written.contains(SECRET), "{written:?}");
+        assert!(
+            written.starts_with(&format!("password: {PLACEHOLDER}")),
+            "{written:?}"
+        );
+    }
+    // not text: as it was, byte for byte
+    let bin = format!("\u{89}PNG password: {SECRET}");
+    let (_, resp) = call(
+        &r,
+        "/x/echo/item/file",
+        json!({"path": "ops/a", "name": "a.png", "base64": b64(bin.as_bytes()), "type": "image/png"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(
+        resp.raw.unwrap()["items"][0]["content_base64"],
+        b64(bin.as_bytes())
     );
 }

@@ -124,6 +124,7 @@ impl Builtin for Echo {
                 ],
                 target: true,
                 locate: true,
+                file: false,
             },
             CommandSpec {
                 name: "item add".into(),
@@ -209,7 +210,7 @@ impl Builtin for Echo {
                 let mut at = 0usize;
                 for line in text.split_inclusive('\n') {
                     if line.starts_with("# ") {
-                        headings.push(at);
+                        headings.push(json!({"offset": at, "heading": line.trim_end()}));
                     }
                     at += line.chars().count();
                 }

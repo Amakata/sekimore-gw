@@ -606,9 +606,9 @@ Read from built-ins only (they ship with the gateway); an item without `slice` i
 | `offset`, `max` | `max` yes | The part asked for. An offset past the end is refused: `--offset: 0 to <size>, the <noun>'s size in characters` |
 | `label`, `noun` | yes | `page 12`, `page`: the message's words |
 | `next`, `note` | | After `--offset <end>` in the message (` --storage`), and at its end |
-| `outline`, `headings` | | The headings only: `headings` are where each starts in the text sent (the kind knows which lines are headings); the gateway moves each past what masking changed before it and lists `outline: [{offset, heading}]` of the masked text |
+| `outline`, `outline_next`, `headings` | | The headings only: `headings: [{offset, heading}]`, where each starts in the text sent and its words (the kind knows what a heading is); the gateway moves each offset past what masking changed before it, masks the words, and lists the first 500 as `outline`. `outline_next` follows `--offset <offset>` in its message |
 
-The gateway fills `size`, `offset`, `complete: false` (a part) and the message:
+The gateway fills `size`, `offset`, `complete` (the part reaches the end), `part: true` (not the whole text) and the message:
 `<label> is <size> characters; this is <a> to <b>; the next part: --offset <b><next><note>`.
 
 ## What the agent sees
