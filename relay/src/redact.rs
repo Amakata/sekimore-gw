@@ -443,6 +443,20 @@ fn numeric_or_date(v: &str) -> bool {
         .all(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '.' | ':' | ',' | ' ' | 'T' | 'Z'))
 }
 
+/// Whether a table cell under a secret's name is one to mask. A cell of several paragraphs
+/// shows them joined by ` / ` (or by spaces), its headings with `#` marks: each part is judged
+/// as a value, so `### Prod / Hunter22x` is not taken for a sentence.
+fn cell_value_ok(cell: &str, strength: Strength) -> bool {
+    let unmark = |p: &str| p.trim().trim_start_matches('#').trim().to_string();
+    let whole = unmark(cell);
+    value_ok(&whole, strength)
+        || cell.split(" / ").map(unmark).any(|p| {
+            value_ok(&p, strength)
+                || p.split_whitespace()
+                    .any(|w| value_ok(w, strength) && token_like(w))
+        })
+}
+
 /// Whether a value found by a name of `strength` is one to mask.
 fn value_ok(raw: &str, strength: Strength) -> bool {
     let v = raw.trim().trim_matches(['"', '\'', '`']).trim();
@@ -1075,8 +1089,10 @@ impl Redactor {
             let body = line.trim_end_matches(['\n', '\r']);
             let t = body.trim();
             if let Some(last) = pending.take() {
-                if !t.is_empty() && !t.contains('|') {
-                    pairs.push((last, (offset, offset + body.len())));
+                // the cell below is the line's text up to its next `|`: more cells may follow
+                if !t.is_empty() && !t.starts_with('|') {
+                    let end = body.find('|').unwrap_or(body.len());
+                    pairs.push((last, (offset, offset + end)));
                 }
             }
             if t == "|" {
@@ -1097,7 +1113,7 @@ impl Redactor {
             let (a, b) = w[0];
             if let Some(st) = self.secret_name(&text[a..b]) {
                 let (c, d) = trimmed_range(text, w[1].0, w[1].1);
-                if c < d && value_ok(&text[c..d], st) {
+                if c < d && cell_value_ok(&text[c..d], st) {
                     out.push(Span {
                         start: c,
                         end: d,
@@ -1125,7 +1141,7 @@ impl Redactor {
         let cell_text = |&(a, b): &(usize, usize)| strip_tags(&text[a..b]);
         let mask_cell = |cell: &(usize, usize), st: Strength, out: &mut Vec<Span>| {
             let (a, b) = trimmed_range(text, cell.0, cell.1);
-            if a < b && value_ok(&strip_tags(&text[a..b]), st) {
+            if a < b && cell_value_ok(&strip_tags(&text[a..b]), st) {
                 out.push(Span {
                     start: a,
                     end: b,
@@ -1760,6 +1776,21 @@ mod tests {
         assert!(!out.contains("t0k3n-9876") && out.contains("db1"), "{out}");
         assert_eq!(c.total(), 1);
 
+        // three columns: the cell below is the text up to its `|`
+        let (out, c) = masked(" | Password |\n### Hunter22x | x");
+        assert!(!out.contains("Hunter22x") && out.ends_with("| x"), "{out}");
+        assert_eq!(c.total(), 1, "{c:?}");
+        // cells of several paragraphs, a heading among them
+        for t in [
+            " | Password |\n### Prod / Hunter22x",
+            " | Password | Prod db / Hunter22x",
+            "| Password | ### Prod Hunter22x |\n| --- | --- |",
+        ] {
+            let (out, _) = masked(t);
+            assert!(!out.contains("Hunter22x"), "{t:?} → {out}");
+        }
+        // still a sentence: words with no credential among them
+        keeps(" | Password | ask the team lead for it");
         // a row's line that ends at a pipe, the next cell's heading on the line below
         let (out, c) = masked("# Access\n | Password |\n### Hunter22x\n## End");
         assert!(

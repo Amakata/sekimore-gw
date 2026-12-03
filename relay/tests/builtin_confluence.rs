@@ -4689,7 +4689,11 @@ async fn an_outline_heading_is_masked_as_the_page_shows_it() {
         r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
             "<h1>Access</h1>",
             "<table><tbody><tr><th>Password</th><td><h3>Hunter22x</h3></td></tr></tbody></table>",
-            "<h2>Password: Tr0ub4dor9</h2><h2>End</h2>"
+            "<h2>Password: Tr0ub4dor9</h2>",
+            // three columns: the heading's cell is followed by another
+            "<table><tbody><tr><th>Password</th><td><h3>Sw0rdf1sh9</h3></td><td>x</td></tr></tbody></table>",
+            "<table><tbody><tr><th>Password</th><td><h3>Prod</h3><p>Pl0ugh5x9</p></td></tr></tbody></table>",
+            "<h2>End</h2>"
         )
         .into();
         for format in ["markdown", "text", "raw"] {
@@ -4714,8 +4718,12 @@ async fn an_outline_heading_is_masked_as_the_page_shows_it() {
             .await;
             assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
             let shown = render_target_reply(&resp, false).unwrap();
-            for s in ["Hunter22x", "Tr0ub4dor9"] {
+            for s in ["Hunter22x", "Tr0ub4dor9", "Sw0rdf1sh9", "Pl0ugh5x9"] {
                 assert!(!shown.contains(s), "{dep:?} {format}: {s} in {shown}");
+                assert!(
+                    !whole.contains(s),
+                    "{dep:?} {format}: {s} in the body {whole}"
+                );
             }
             for o in resp.raw.unwrap()["items"][0]["outline"].as_array().unwrap() {
                 let at = o["offset"].as_u64().unwrap() as usize;
