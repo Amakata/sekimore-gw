@@ -92,7 +92,7 @@ Data Center; the agent's commands are the same for both.
    sgw-agent confluence page show --target handbook --page 123
    sgw-agent confluence page comment --target handbook --page 778 --text "Checked: still accurate."
    sgw-agent confluence page create --target handbook --parent 777 --title "Notes" --body "<p>Hello</p>"
-   sgw-agent confluence page show --target handbook --page 778 --storage     # its storage form and version
+   sgw-agent confluence page show --target handbook --page 778 --format raw  # its storage form and version
    sgw-agent confluence page update --target handbook --page 778 --version 3 --body "<p>New text</p>"
    sgw-agent confluence page attachments --target handbook --page 123
    sgw-agent confluence attachment get --target handbook --page 123 --name "Login flow"     # a draw.io diagram, as XML
@@ -103,12 +103,12 @@ Data Center; the agent's commands are the same for both.
 
 | Command | Permission |
 |---|---|
-| `page show --page <id> [--offset <n>] [--max <n>] [--outline]` — a page as text, 30000 characters at a time (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. `complete` is `false` while more remains, `true` on the whole page and on the last part (whose `offset` is above 0: still a part); compare `version` across parts. `--storage` is cut the same way: join every part before sending it back as `--body` | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — a page as Markdown (the default), plain text, or raw storage format ([Formats](#formats)), 30000 characters at a time, offsets in the format shown (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. `complete` is `false` while more remains, `true` on the whole page and on the last part (whose `offset` is above 0: still a part); compare `version` across parts. `raw` is cut the same way: join every part before sending it back as `--body` | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` right after a Japanese, Chinese or Korean word matches nothing (Confluence's search splits such text into characters): search for the word, or a phrase; an empty result says so | `read` |
 | `page children --under <id>` — the direct children, each with how many it has; a line each, `id title (N children)` | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`); with `--json` the next-page cursor and any note are in the `message` field | `read` |
-| `page show --page <id> --storage` — its storage form, to edit | `read` |
+| `page show --page <id> --format raw` — its storage form, to edit (`--storage` is the same) | `read` |
 | `page attachments --page <id> [--limit <n>] [--cursor <c>]` — a page's attachments, a line each: `id \| media type \| size \| updated <when> by <who> \| file name`; 50 at a time (at most 100) | `read` |
 | `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — one attachment of that page: text is printed, anything else needs `--out` ([Attachments](#attachments)) | `attachment` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
@@ -186,7 +186,7 @@ names it.
   `page show` is `attachment get --name "Login flow"`.
 - Content is whatever was uploaded: untrusted, like page text.
 
-`page show` (text) ends with what is attached:
+`page show` (Markdown and text) ends with what is attached:
 
 ```text
 Attachments: 4
@@ -200,7 +200,7 @@ The first 20, `referenced` where the page's own text uses it (an image, a link, 
 When the list cannot be read, one line says so, and the page is still shown. The item carries the
 same as `attachments` (`count`, `more`, `shown`).
 
-The text also shows where things point: a link as `[text](page: <title>)`,
+Markdown also shows where things point: a link as `[text](page: <title>)`,
 `[text](attachment: <file>)` (`… on page: <title>` for another page's) or `[text](<address>)`; an
 image as `![name](attachment: <file>)` or `![image](<address>)`; a diagram macro with its own
 parameters: draw.io's `diagramName` (`[drawio: <name>]`), and of `mermaid`, `mermaid-cloud`,
@@ -210,6 +210,22 @@ No other macro's parameters, and none of `inc-drawio` (a diagram of another page
 A Mermaid app that keeps its source in an attachment shows the file in its parameters; fetch it
 with `attachment get`. Reading the source in place of the macro (`body.mermaid` for reading) is
 not done yet: where an app keeps it has to be checked on a real instance.
+
+## Formats
+
+#714. `page show --format`:
+
+| Format | |
+|---|---|
+| `markdown` (default) | GitHub-flavoured Markdown: headings; nested and numbered lists, task lists as `- [ ]` / `- [x]`; `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``; links and images as above; tables as GFM tables, the first row the header (merged cells noted under the table); `code` / `noformat` fenced, with its language; `info`, `note`, `tip`, `warning`, `panel`, `expand` as quotes, their kind and title first; a Mermaid macro with its source as a `mermaid` block; `[drawio: <name>]`; any other macro as `[name]` and what it holds |
+| `text` | plain text: headings as `#`, list items as `- `, cells between `\|`, a macro as `[name]` |
+| `raw` | the storage format, as `storage` in the reply, to edit and send back (`--storage` is the same) |
+
+All are made from the storage format only, never the rendered (export) view: that would bring an
+included page in, an excluded one too. An include is the other page's title, never its text.
+`--offset`, `--max`, `complete`, `--outline` (the headings and where each starts) and `--json` work
+with every format; offsets count characters of the format shown. Markdown and text end with the
+attachments; raw does not.
 
 ## Page bodies
 

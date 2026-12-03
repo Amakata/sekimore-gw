@@ -35,6 +35,8 @@ pub mod api;
 pub mod body;
 mod cursor;
 mod entities;
+/// #714: `page show --format markdown`
+pub mod markdown;
 pub mod storage;
 /// #670: `page children`, `page tree`
 pub mod tree;
@@ -347,11 +349,29 @@ const SHOW_MAX_MAX: i64 = 200_000;
 const OUTLINE_MAX: usize = 500;
 const HEADING_MAX: usize = 200;
 
-/// #699: the lines of `text` that start at the character offsets `at` (ascending, the page's
-/// own headings), each with its offset; the first [`OUTLINE_MAX`].
-fn outline(text: &str, at: &[usize]) -> Vec<Value> {
+/// #714: what `page show` shows a page as
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Format {
+    Markdown,
+    Text,
+    Raw,
+}
+
+impl Format {
+    fn word(self) -> &'static str {
+        match self {
+            Format::Markdown => "markdown",
+            Format::Text => "text",
+            Format::Raw => "raw",
+        }
+    }
+}
+
+/// #699: each of the character offsets `at` (ascending, the page's own headings) with the line
+/// of `text` that starts there, [`HEADING_MAX`] characters of it.
+fn line_headings(text: &str, at: &[usize]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let mut want = at.iter().take(OUTLINE_MAX).peekable();
+    let mut want = at.iter().peekable();
     for (n, (b, _)) in text.char_indices().enumerate() {
         let Some(&&o) = want.peek() else { break };
         if o == n {
@@ -363,8 +383,42 @@ fn outline(text: &str, at: &[usize]) -> Vec<Value> {
                 .chars()
                 .take(HEADING_MAX)
                 .collect();
-            out.push(json!({"offset": n, "heading": line}));
+            out.push((n, line));
         }
+    }
+    out
+}
+
+/// #714: the headings of a storage-format body: where each `<h1>`–`<h6>` starts, in characters,
+/// and its text.
+fn raw_headings(raw: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut chars = 0usize;
+    let mut last = 0usize;
+    for (b, _) in raw.match_indices("<h") {
+        let rest = &raw[b + 2..];
+        let Some(level) = rest.chars().next().filter(|c| ('1'..='6').contains(c)) else {
+            continue;
+        };
+        if !rest[1..].starts_with(['>', ' ', '\t', '\n', '\r']) {
+            continue;
+        }
+        chars += raw[last..b].chars().count();
+        last = b;
+        let close = format!("</h{level}>");
+        let inner = rest
+            .find('>')
+            .and_then(|g| rest[g + 1..].find(&close).map(|e| &rest[g + 1..g + 1 + e]))
+            .unwrap_or_default();
+        let text: String = format!(
+            "{} {}",
+            "#".repeat(level.to_digit(10).unwrap_or(1) as usize),
+            storage::to_text(inner)
+        )
+        .chars()
+        .take(HEADING_MAX)
+        .collect();
+        out.push((chars, text.trim_end().to_string()));
     }
     out
 }
@@ -775,21 +829,35 @@ impl Confluence {
             }),
         );
         let flag = |k: &str| call.args.get(k).and_then(Value::as_bool) == Some(true);
-        // the storage form, for an update; an include in it is a title, not the other page
-        if flag("outline") {
-            if flag("storage") {
-                return Err(bad("--outline is of the text: without --storage"));
+        // #714: what the page is shown as; `--storage` is `--format raw`
+        let format = match (call.arg_str("format"), flag("storage")) {
+            (None, false) => Format::Markdown,
+            (None, true) | (Some("raw"), _) => Format::Raw,
+            (Some(_), true) => {
+                return Err(bad("--storage is --format raw: give one of them"));
             }
-            if call.args.contains_key("offset") || call.args.contains_key("max") {
-                return Err(bad(
-                    "--outline lists every heading: without --offset or --max",
-                ));
+            (Some("markdown"), false) => Format::Markdown,
+            (Some("text"), false) => Format::Text,
+            (Some(f), false) => {
+                return Err(bad(format!(
+                    "--format {f:?}: markdown (the default), text or raw"
+                )))
             }
+        };
+        if flag("outline") && (call.args.contains_key("offset") || call.args.contains_key("max")) {
+            return Err(bad(
+                "--outline lists every heading: without --offset or --max",
+            ));
         }
-        let (key, content, heads) = if flag("storage") {
-            ("storage", raw.to_string(), Vec::new())
+        // the storage form, for an update; an include in it is a title, not the other page
+        let (key, content, heads) = if format == Format::Raw {
+            let heads = raw_headings(raw);
+            ("storage", raw.to_string(), heads)
         } else {
-            let (mut text, heads) = storage::text_and_headings(raw);
+            let (mut text, at) = match format {
+                Format::Text => storage::text_and_headings(raw),
+                _ => markdown::to_markdown(raw),
+            };
             // #685: what is attached to it, at the end of its text: metadata, under `read`,
             // of this page only, which the target admits
             let found = api.attachments(&id, ATT_LIMIT_MAX as u64, None).await;
@@ -815,13 +883,19 @@ impl Confluence {
             }
             text.push_str(&section);
             data["attachments"] = v;
+            let heads = line_headings(&text, &at);
             ("text", text, heads)
         };
+        data["format"] = json!(format.word());
         let size = content.chars().count();
         data["size"] = json!(size);
         // #699: the headings only, each where it starts, to show a part from
         if flag("outline") {
-            let listed = outline(&content, &heads);
+            let listed: Vec<Value> = heads
+                .iter()
+                .take(OUTLINE_MAX)
+                .map(|(o, h)| json!({"offset": o, "heading": h}))
+                .collect();
             let mut message = format!(
                 "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>",
                 heads.len()
@@ -868,10 +942,10 @@ impl Confluence {
             if end < size {
                 m.push_str(&format!(
                     "; the next part: --offset {end}{}",
-                    if key == "storage" {
-                        " --storage"
-                    } else {
-                        " (--outline for its headings)"
+                    match format {
+                        Format::Raw => " --format raw",
+                        Format::Text => " --format text (--outline for its headings)",
+                        Format::Markdown => " (--outline for its headings)",
                     }
                 ));
             }
@@ -1216,7 +1290,7 @@ impl Confluence {
                 return Err(fail(
                     StatusCode::CONFLICT,
                     format!(
-                        "page {id} is at version {now}, not {seen}: read it again (page show --storage); nothing was done"
+                        "page {id} is at version {now}, not {seen}: read it again (page show --format raw); nothing was done"
                     ),
                 ));
             }
@@ -1249,7 +1323,7 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `complete: false` while more remains, and the last one (or the whole page) `complete: true`; compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max`. The text shows a link as `[text](page: <title>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, and ends with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `complete: false` while more remains, and the last one (or the whole page) `complete: true`; compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max`. Markdown shows a link as `[text](page: <title>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`; Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
              - `sgw-agent {name} page attachments --target <t> --page <id> [--limit <n>] [--cursor <c>]` lists a page's attachments, a line each: id | media type | size | updated <when> by <who> | file name (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed, anything else needs `--out`; a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
@@ -1261,7 +1335,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
-             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with an `offset` above 0 or `complete: false` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
+             `--body` is Confluence storage format (XHTML). Get a page's with `page show --format raw`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with an `offset` above 0 or `complete: false` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
 
@@ -1353,12 +1427,14 @@ impl Builtin for Confluence {
                 READ,
                 vec![
                     page(),
+                    // #714
                     arg(
-                        "storage",
-                        "Its storage format instead of text, to edit",
-                        ArgKind::Bool,
+                        "format",
+                        "markdown (the default), text, or raw: its storage format, to edit",
+                        ArgKind::String,
                         false,
                     ),
+                    arg("storage", "The same as --format raw", ArgKind::Bool, false),
                     // #699
                     arg(
                         "offset",
