@@ -749,6 +749,7 @@ pub fn refused(status: u16, what: &str) -> WireError {
             StatusCode::CONFLICT,
             "it changed meanwhile (409); read it again".to_string(),
         ),
+        // a paced sidecar answers a 429 in Upstream::send (#718); this is for an unpaced client
         429 => (
             StatusCode::TOO_MANY_REQUESTS,
             "Confluence asks to slow down (429); try again later".to_string(),

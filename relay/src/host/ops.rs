@@ -4,7 +4,7 @@
 //! passed through with its arguments as they are; the only thing decided here is whether it
 //! reads from the terminal (`Tty::Interactive`).
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 
 use crate::i18n::{t, tf};
 
@@ -56,6 +56,33 @@ pub fn relay(docker: &Docker, argv: &[String], no_tty: bool) -> anyhow::Result<i
     let mut full = vec!["sekimore-relay".to_string()];
     full.extend(argv);
     docker.exec(&cid, None, tty, &colours(), &full)
+}
+
+/// #715: `sgw redact-test <file>`: the file is on the host, so it is read here and handed to the
+/// gateway's `redact-test -` on stdin. Nothing leaves the gateway.
+pub fn redact_test(
+    docker: &Docker,
+    sidecar: Option<&str>,
+    file: &std::path::Path,
+) -> anyhow::Result<i32> {
+    let input = if file == std::path::Path::new("-") {
+        let mut b = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut b)?;
+        b
+    } else {
+        std::fs::read(file).with_context(|| format!("read {}", file.display()))?
+    };
+    let cid = docker.find_container(GATEWAY)?;
+    docker.exec_with_stdin(&cid, &redact_test_argv(sidecar), &input)
+}
+
+fn redact_test_argv(sidecar: Option<&str>) -> Vec<String> {
+    let mut argv = vec!["sekimore-relay".to_string(), "redact-test".to_string()];
+    if let Some(s) = sidecar {
+        argv.extend(["--sidecar".to_string(), s.to_string()]);
+    }
+    argv.push("-".to_string());
+    argv
 }
 
 /// Any command in the gateway, as root (`sgw shell`, the maintenance scripts, the audit log).
@@ -316,6 +343,19 @@ grep -E "^export (HTTP_PROXY|NO_PROXY)=" /etc/profile.d/sekimore-proxy.sh || tru
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #715: the file is sent on stdin (`-`); the gateway cannot see a host path.
+    #[test]
+    fn redact_test_hands_the_text_to_the_gateway_on_stdin() {
+        assert_eq!(
+            redact_test_argv(None),
+            ["sekimore-relay", "redact-test", "-"]
+        );
+        assert_eq!(
+            redact_test_argv(Some("wiki")),
+            ["sekimore-relay", "redact-test", "--sidecar", "wiki", "-"]
+        );
+    }
 
     #[test]
     fn maint_runs_in_the_relay_when_the_gateway_has_it_and_in_python_otherwise() {

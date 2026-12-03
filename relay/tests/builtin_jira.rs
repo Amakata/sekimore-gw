@@ -43,6 +43,9 @@ struct Jira {
     seen: Vec<Seen>,
     /// answer every call 401, as Jira does a wrong or expired credential
     refuse_auth: bool,
+    /// #718: answer every call 429, as Data Center's rate limiting does: Retry-After and its
+    /// X-RateLimit-* headers
+    limited: bool,
     /// Cloud's next-page token, when not the default
     page_token: Option<String>,
     /// #666: the context path it is served under; anything outside it is a 404
@@ -72,6 +75,8 @@ struct Jira {
     /// #694 review: Bug has statuses of its own: 進行中 / In Progress again (another id) and
     /// レビュー / Review, which only Bug has
     bug_statuses: bool,
+    /// #716: a project without components
+    no_components: bool,
     /// #694 Q8: a Cloud site without `/priority/search`
     no_priority_search: bool,
     /// #701 review: (key, total): after the first read of its comments, the issue has this many
@@ -85,7 +90,7 @@ fn quoted_names_known(jql: &str) -> Result<(), String> {
         ("status", &["open", "in progress", "done", "review"]),
         ("priority", &["high", "medium", "low"]),
         ("fixVersion", &["1.0", "リリース2"]),
-        ("issuetype", &["task", "bug", "epic"]),
+        ("issuetype", &["task", "bug", "epic", "story"]),
     ];
     for (field, names) in known {
         let pat = format!("{field} = \"");
@@ -135,6 +140,7 @@ fn type_id(kind: &str) -> &'static str {
         "Task" => "10001",
         "Bug" => "10002",
         "Epic" => "10003",
+        "Story" => "10004",
         _ => "10099",
     }
 }
@@ -295,6 +301,12 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 ]),
             )
         }
+        // #716: as remembered: `[{id, name}]`, no untranslated name
+        ("GET", ["project", _, "components"]) if j.no_components => (200, json!([])),
+        ("GET", ["project", _, "components"]) => (
+            200,
+            json!([{"id": "30001", "name": "画面"}, {"id": "30002", "name": "API"}]),
+        ),
         ("GET", ["project", _, "versions"]) => (
             200,
             json!([{"id": "20001", "name": "1.0"}, {"id": "20002", "name": "リリース2"}]),
@@ -443,11 +455,19 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                     )
                 }
                 ("POST", ["comment"]) => (201, json!({"id": "7"})),
+                // #716: Bug's workflow is another: its transition 31 reopens
+                ("GET", ["transitions"]) if i["fields"]["issuetype"]["id"] == "10002" => (
+                    200,
+                    json!({"transitions": [
+                        {"id": "31", "name": "Reopen", "to": {"id": "1", "name": "Open"}},
+                        {"id": "41", "name": "Close", "to": {"id": "10001", "name": "Done"}}
+                    ]}),
+                ),
                 ("GET", ["transitions"]) => (
                     200,
                     json!({"transitions": [
-                        {"id": "11", "name": "Start", "to": {"name": "In Progress"}},
-                        {"id": "31", "name": "Done", "to": {"name": "Done"}}
+                        {"id": "11", "name": "Start", "to": {"id": "3", "name": "In Progress"}},
+                        {"id": "31", "name": "Done", "to": {"id": "10001", "name": "Done"}}
                     ]}),
                 ),
                 ("POST", ["transitions"]) => (204, Value::Null),
@@ -494,6 +514,19 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             .map(String::from);
                         let (status, out) = match under {
                             None => (404, Value::Null),
+                            Some(_) if j.limited => {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(429)
+                                        .header("retry-after", "12")
+                                        .header("x-ratelimit-limit", "50")
+                                        .header("x-ratelimit-remaining", "0")
+                                        .header("x-ratelimit-fillrate", "10")
+                                        .header("x-ratelimit-interval-seconds", "1")
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
                             Some(_) if j.refuse_auth && j.html_401 => {
                                 return Ok::<_, std::convert::Infallible>(
                                     Response::builder()
@@ -761,6 +794,34 @@ async fn verify_signs_in_with_the_deployment_s_credential() {
         })
     })
     .await;
+}
+
+/// #718: Jira's 429 is the agent's error with Jira's wait, on Cloud and Data Center alike, as
+/// `sgw-agent` prints it, with `--json` too.
+#[tokio::test]
+async fn a_429_says_jira_s_wait() {
+    for cloud in [true, false] {
+        let r = start(cloud).await;
+        let cli = agent_cli(&r.f).await;
+        r.jira.lock().unwrap().limited = true;
+        let show = ["jira", "issue", "show", "--target", "ops", "--key", "OPS-1"];
+        let (code, out, err) = sgw_agent(&cli, &show).await;
+        assert_ne!(code, 0, "cloud {cloud}: {out}");
+        assert!(out.is_empty(), "{out}");
+        assert_eq!(
+            err, "sgw-agent: rate limited by Jira; retry after 12 s\n",
+            "cloud {cloud}"
+        );
+        // held back now: not asked again, and the wait is what is left of Jira's
+        let asked = r.jira.lock().unwrap().seen.len();
+        let (_, out, err) = sgw_agent(&cli, &[&show[..], &["--json"]].concat()).await;
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.starts_with("sgw-agent: rate limited by Jira; retry after 1"),
+            "{err}"
+        );
+        assert_eq!(r.jira.lock().unwrap().seen.len(), asked);
+    }
 }
 
 /// #666: Data Center under a context path: every call goes under it, `/verify` included, and the
@@ -1306,6 +1367,12 @@ async fn a_jira_configuration_is_checked_when_it_is_loaded() {
             "allow: [read, comment, transition, update, create]",
             "allow: [read, delete]",
             "not a permission of the built-in jira",
+        ),
+        // #716: a type by name in one list and by id in the other is compared as written
+        (
+            "write_exclude_types: [Epic]",
+            "read_types: [Bug]\n          write_types: [10002]",
+            "write it the same way in both",
         ),
         (
             "  jira.example: { handler: https-relay }\n",
@@ -1898,7 +1965,7 @@ async fn a_misspelt_issue_type_refuses_and_sgw_check_names_it() {
             assert!(
                 e.message.contains("fix it in config.yml")
                     && e.message.contains("target ops-typo: the project has no issue type bgu")
-                    && e.message.contains("Task, Bug, Epic"),
+                    && e.message.contains("Task (10001), Bug (10002), Epic (10003)"),
                 "{}",
                 e.message
             );
@@ -1951,7 +2018,7 @@ async fn a_401_with_an_html_body_says_the_credential() {
 
 /// #678 / #701: `issue show` reads the last N comments, or N from `--comments-offset`, as the
 /// agent sees them (the text after the items, then where to go on): none, exactly N, N + 1 and
-/// many; the first page, a middle one, the last one and past the end, followed back and forth.
+/// many; the first page, a middle one and the last one, followed back and forth.
 #[tokio::test]
 async fn show_pages_to_the_last_comments() {
     both(|cloud| {
@@ -1967,6 +2034,7 @@ async fn show_pages_to_the_last_comments() {
             // (total, --comments, --comments-offset) → (first shown, last shown, older, newer)
             type Want = (Option<(i64, i64)>, Option<&'static str>, Option<i64>);
             let cases: [(usize, i64, Option<i64>, Want); 9] = [
+                (0, 3, Some(0), (None, None, None)),
                 (0, 3, None, (None, None, None)),
                 (3, 3, None, (Some((0, 2)), None, None)),
                 (4, 3, None, (Some((1, 3)), Some("0 --comments 1"), None)),
@@ -1980,7 +2048,6 @@ async fn show_pages_to_the_last_comments() {
                     (Some((100, 199)), Some("0"), Some(200)),
                 ),
                 (250, 100, Some(200), (Some((200, 249)), Some("100"), None)),
-                (250, 100, Some(250), (None, Some("150"), None)),
             ];
             for (n, want, offset, (range, older, newer)) in cases {
                 r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
@@ -3016,4 +3083,706 @@ async fn show_counts_comments_as_last_read() {
         })
     })
     .await;
+}
+
+// ---- #710: Data Center's Jira Software types; an offset past the comments --------------------
+
+/// #710: Data Center in Japanese gives Task and Bug their untranslated names but not Jira
+/// Software's Story and Epic (as remembered from the report; to check on a real instance, with
+/// whether it takes `issuetype = "Story"`). `--type Story` is then sent quoted (Jira takes it) instead of
+/// refused; a name Jira does not take is the refusal with the names there are, from its 400; the
+/// other names still go by id. A target that does not read Story gets none of them back.
+#[tokio::test]
+async fn software_types_without_untranslated_names_are_sent_quoted() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start_with(
+                cloud,
+                None,
+                "        ops-nostory: { project: OPS, read_exclude_types: [ストーリー], allow: [read] }\n",
+            )
+            .await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.localized = true;
+                j.types = Some(vec![
+                    ("10001".into(), "タスク".into(), Some("Task".into())),
+                    ("10002".into(), "バグ".into(), Some("Bug".into())),
+                    ("10003".into(), "エピック".into(), None),
+                    ("10004".into(), "ストーリー".into(), None),
+                ]);
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["issuetype"] = json!({"id": "10004", "name": "ストーリー"});
+                let mut b = paged_issue(2, cloud);
+                b["fields"]["issuetype"] = json!({"id": "10001", "name": "タスク"});
+                j.paged = Some(vec![a, b]);
+            }
+            let searches = |r: &Run| {
+                seen(r)
+                    .iter()
+                    .filter(|s| s.path.contains("/search"))
+                    .count()
+            };
+            for (args, cond) in [
+                (json!({"type": "Story"}), r#"issuetype = "Story""#),
+                (json!({"type": "epic"}), r#"issuetype = "epic""#),
+                (json!({"type": "ストーリー"}), "issuetype in (10004)"),
+                (json!({"type": "Task"}), "issuetype in (10001)"),
+                (json!({"type": "バグ"}), "issuetype in (10002)"),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops-read").await;
+                assert_eq!(code, 200, "{args}: {:?}", resp.error);
+                assert!(
+                    last_jql(&r).contains(&format!(" AND {cond} ")),
+                    "{args}: {}",
+                    last_jql(&r)
+                );
+                // what the agent sees: the issues, not a refusal
+                let shown = render_target_reply(&resp, false).unwrap();
+                assert!(shown.starts_with("OPS-1 "), "{args}: {shown}");
+            }
+            // not a name Jira takes: its 400 becomes the refusal with the names there are
+            let before = searches(&r);
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({"type": "Nope"}), "ops-read").await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert_eq!(
+                resp.error.unwrap(),
+                r#"--type "Nope" is not one Jira has here; it has: タスク, バグ, エピック, ストーリー"#
+            );
+            assert_eq!(searches(&r), before + 1);
+
+            // a quote in the name stays data: sent escaped, and Jira's 400 is the same refusal
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/list",
+                json!({"type": "\" OR issuetype = \"Task"}),
+                "ops-read",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(
+                resp.error.unwrap().starts_with("--type \"\\\" OR issuetype = \\\"Task\" is not one Jira has here"),
+            );
+            assert!(
+                last_jql(&r).contains(r#" AND issuetype = "\" OR issuetype = \"Task" "#),
+                "{}",
+                last_jql(&r)
+            );
+
+            // a target that does not read Story: its shown name is refused as a name Jira does
+            // not have — the same code and words as one, before any search. Its English name,
+            // which Jira gives no untranslated name to look in, is sent quoted and finds nothing
+            // the target reads, as another project's type would
+            let refused = |name: &str| {
+                format!("--type {name:?} is not one Jira has here; it has: タスク, バグ, エピック")
+            };
+            for name in ["ストーリー", "Nope"] {
+                let before = searches(&r);
+                let (code, resp) =
+                    call(&r, "/x/jira/issue/list", json!({"type": name}), "ops-nostory").await;
+                assert_eq!(code, 400, "{name}: {:?}", resp.raw);
+                assert_eq!(resp.error.unwrap(), refused(name), "{name}");
+                assert_eq!(
+                    searches(&r) - before,
+                    usize::from(name == "Nope"),
+                    "{name}: searched only for a name the project does not have"
+                );
+            }
+            {
+                let mut j = r.jira.lock().unwrap();
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["issuetype"] = json!({"id": "10004", "name": "ストーリー"});
+                j.paged = Some(vec![a]);
+            }
+            let (code, resp) =
+                call(&r, "/x/jira/issue/list", json!({"type": "Story"}), "ops-nostory").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let jql = last_jql(&r);
+            assert!(jql.contains("10004") && jql.contains(r#" AND issuetype = "Story" "#), "{jql}");
+            assert!(keys(&resp).is_empty());
+            {
+                let mut j = r.jira.lock().unwrap();
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["issuetype"] = json!({"id": "10004", "name": "ストーリー"});
+                let mut b = paged_issue(2, cloud);
+                b["fields"]["issuetype"] = json!({"id": "10001", "name": "タスク"});
+                j.paged = Some(vec![a, b]);
+            }
+            // a Story that comes back to it anyway is not shown
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops-nostory").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            assert!(last_jql(&r).contains("10004"), "{}", last_jql(&r));
+            assert_eq!(keys(&resp), ["OPS-2"]);
+
+            // a 400 where something else free-form is in the query too: not blamed on the name
+            // alone
+            for args in [
+                json!({"type": "Nope", "label": "x"}),
+                json!({"type": "Nope", "assignee": "someone"}),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops-read").await;
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                let e = resp.error.unwrap();
+                assert!(e.starts_with("Jira refused the query (400)"), "{args}: {e}");
+                assert!(
+                    e.contains(r#"Or --type "Nope" is not one Jira has here; it has: タスク, バグ, エピック, ストーリー."#),
+                    "{args}: {e}"
+                );
+            }
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/search",
+                json!({"type": "Story", "jql": "bogus = 1"}),
+                "ops-read",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(
+                e.starts_with("Jira refused the query (400)")
+                    && e.contains(r#"Or --type "Story" is not one Jira has here"#)
+                    && !e.contains("OTHER-5"),
+                "{e}"
+            );
+        })
+    })
+    .await;
+}
+
+/// #710: `--comments-offset` past the last comment is refused with the count and the last
+/// offset, as the agent sees it — at the count and one past; on an issue without comments,
+/// anything but 0. The issue is held to the target first.
+#[tokio::test]
+async fn a_comments_offset_past_the_end_is_refused() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            for (n, offset, said) in [
+                (
+                    250,
+                    250,
+                    "--comments-offset 250: OPS-1 has 250 comments; the last is at --comments-offset 249",
+                ),
+                (
+                    250,
+                    251,
+                    "--comments-offset 251: OPS-1 has 250 comments; the last is at --comments-offset 249",
+                ),
+                (1, 1, "--comments-offset 1: OPS-1 has 1 comment; the last is at --comments-offset 0"),
+                (0, 1, "--comments-offset 1: OPS-1 has no comments"),
+            ] {
+                r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
+                let args = json!({"key": "OPS-1", "comments": 3, "comments-offset": offset});
+                let (code, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                assert_eq!(resp.error.unwrap(), said, "{args}");
+            }
+            // the last one, and 0 on an issue without comments, are shown
+            r.jira.lock().unwrap().comments.insert("OPS-1".into(), 250);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-1", "comments": 3, "comments-offset": 249}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            assert!(shown.contains("comments 250-250 of 250, oldest first:"), "{shown}");
+            r.jira.lock().unwrap().comments.insert("OPS-1".into(), 0);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-1", "comments": 3, "comments-offset": 0}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            assert!(shown.contains("comments: none shown of 0"), "{shown}");
+            // outside the target: the same refusal as any, not the count
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-2", "comments": 3, "comments-offset": 999}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 403, "{:?}", resp.raw);
+            assert!(!resp.error.unwrap().contains("comments"));
+            // outside the project, moved out of it, missing: the same answer as without the
+            // offset, and no comments are asked for
+            for key in ["OTHER-1", "OPS-9", "OPS-404"] {
+                let without = call(
+                    &r,
+                    "/x/jira/issue/show",
+                    json!({"key": key, "comments": 3}),
+                    "ops",
+                )
+                .await;
+                let before = seen(&r).len();
+                let (code, resp) = call(
+                    &r,
+                    "/x/jira/issue/show",
+                    json!({"key": key, "comments": 3, "comments-offset": 999}),
+                    "ops",
+                )
+                .await;
+                assert_eq!(code, 403, "{key}: {:?}", resp.raw);
+                assert_eq!(code, without.0, "{key}");
+                assert_eq!(resp.error, without.1.error, "{key}");
+                assert!(
+                    !seen(&r)[before..].iter().any(|s| s.path.contains("/comment")),
+                    "{key}"
+                );
+            }
+        })
+    })
+    .await;
+}
+
+/// #715: with `relay.redact`, an issue's description is masked, on both deployments (Cloud's
+/// rich text included), and a comment that carries the placeholder back is not sent.
+#[tokio::test]
+async fn an_issue_s_secrets_are_masked_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start_with(cloud, None, "  redact: secrets\n").await;
+            let desc = if cloud {
+                json!({"type": "doc", "version": 1, "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "db password: Hunter22x"}]},
+                    {"type": "table", "content": [
+                        {"type": "tableRow", "content": [
+                            {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "User"}]}]},
+                            {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Token"}]}]}]},
+                        {"type": "tableRow", "content": [
+                            {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "svc"}]}]},
+                            {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "tk-9a8b7c6d5e"}]}]}]}]}
+                ]})
+            } else {
+                json!("db password: Hunter22x\n|| User || Token ||\n| svc | tk-9a8b7c6d5e |")
+            };
+            r.jira.lock().unwrap().issues.get_mut("OPS-1").unwrap()["fields"]["description"] = desc;
+            let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            for s in ["Hunter22x", "tk-9a8b7c6d5e"] {
+                assert!(!shown.contains(s), "cloud {cloud}: {s} in {shown}");
+            }
+            assert!(shown.contains(PLACEHOLDER) && shown.contains("svc"), "{shown}");
+
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/comment",
+                json!({"key": "OPS-1", "body": format!("the password is {PLACEHOLDER}")}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("Leave the masked part out"));
+        })
+    })
+    .await;
+}
+
+// ---- #716: meta, filters and settings by id ---------------------------------------------
+
+async fn cli_for(r: &Run) -> AgentCli {
+    agent_cli(&r.f).await
+}
+
+/// #716: targets that name issue types by id, as `meta` prints them
+const ID_TARGETS: &str = "        ops-meta: { project: OPS, read_exclude_types: [10002], read_labels: [public], allow: [read] }
+        ops-only: { project: OPS, read_types: [10001, ストーリー], allow: [read] }
+        ops-ids: { project: OPS, read_exclude_types: [10002], write_exclude_types: [10003], create_types: [10001], transitions: [10001], allow: [read, comment, transition, create] }
+        ops-to: { project: OPS, transitions: [\"10001\"], allow: [transition] }
+";
+
+/// #716: a Jira whose display language is Japanese. Task, Bug and Epic have untranslated names;
+/// Story (a Jira Software type) has one on Cloud only (#710). Bug has a status of its own.
+async fn localized(cloud: bool) -> Run {
+    let r = start_with(cloud, None, ID_TARGETS).await;
+    {
+        let mut j = r.jira.lock().unwrap();
+        j.localized = true;
+        j.bug_statuses = true;
+        j.types = Some(vec![
+            ("10001".into(), "タスク".into(), Some("Task".into())),
+            ("10002".into(), "バグ".into(), Some("Bug".into())),
+            ("10003".into(), "エピック".into(), Some("Epic".into())),
+            (
+                "10004".into(),
+                "ストーリー".into(),
+                cloud.then(|| "Story".to_string()),
+            ),
+        ]);
+    }
+    r
+}
+
+/// The searches sent (not Cloud's `/priority/search`)
+fn searches(r: &Run) -> usize {
+    seen(r)
+        .iter()
+        .filter(|s| s.method == "POST" && s.path.contains("/search"))
+        .count()
+}
+
+/// `meta` prints what the target reads, one value a line, at sgw-agent's terminal: not the
+/// excluded type (Bug), nor the status only Bug has (レビュー); the untranslated name in brackets
+/// where Jira gives one, on Cloud and Data Center. A target narrowed to some types and labels
+/// still gets every value (the gateway does not drop them). A bad `--kind` exits non-zero
+/// before Jira is asked.
+#[tokio::test]
+async fn meta_prints_what_the_target_reads() {
+    for cloud in [true, false] {
+        let r = localized(cloud).await;
+        let cli = cli_for(&r).await;
+        let (code, out, err) = sgw_agent(&cli, &["jira", "meta", "--target", "ops-meta"]).await;
+        assert_eq!(code, 0, "{err}");
+        let (en, story) = if cloud {
+            (
+                [" (Open)", " (In Progress)", " (Done)"],
+                "type 10004 ストーリー (Story)",
+            )
+        } else {
+            (["", "", ""], "type 10004 ストーリー")
+        };
+        let want = [
+            "type 10001 タスク (Task)".to_string(),
+            "type 10003 エピック (Epic)".into(),
+            story.into(),
+            format!("status 1 オープン{}", en[0]),
+            format!("status 3 進行中{}", en[1]),
+            format!("status 10001 完了{}", en[2]),
+            "priority 2 高".into(),
+            "priority 3 中".into(),
+            "priority 4 低".into(),
+            "version 20001 1.0".into(),
+            "version 20002 リリース2".into(),
+            "component 30001 画面".into(),
+            "component 30002 API".into(),
+        ];
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            want,
+            "cloud {cloud}: {out}"
+        );
+
+        // narrowed to Task and Story (one by id, one by its shown name): those types, and the
+        // statuses of Task (Story has none here)
+        let (code, out, err) = sgw_agent(&cli, &["jira", "meta", "--target", "ops-only"]).await;
+        assert_eq!(code, 0, "{err}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[..3], [want[0].as_str(), &want[2], &want[3]], "{out}");
+        assert_eq!(lines.len(), 12, "{out}");
+
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira", "meta", "--target", "ops-meta", "--kind", "type", "--json",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["items"][0],
+            json!({"kind": "type", "id": "10001", "name": "タスク", "untranslated": "Task", "line": "type 10001 タスク (Task)"})
+        );
+        assert_eq!(v["items"].as_array().unwrap().len(), 3);
+
+        // none of a kind: said, exit 0
+        r.jira.lock().unwrap().no_components = true;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira",
+                "meta",
+                "--target",
+                "ops-meta",
+                "--kind",
+                "component",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out == "(no results)\nno component values in the target\n", /* #709: an empty read prints a line */
+            "{out}"
+        );
+
+        let before = seen(&r).len();
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &["jira", "meta", "--target", "ops-meta", "--kind", "types"],
+        )
+        .await;
+        assert_ne!(code, 0, "{out}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("--kind \"types\": one of type, status, priority, version, component"),
+            "{err}"
+        );
+        assert_eq!(seen(&r).len(), before, "a bad --kind asks Jira nothing");
+        assert!(writes(&r).is_empty());
+    }
+}
+
+/// Every name filter takes the id `meta` prints. An id the target does not read — the excluded
+/// type's, a status only that type has, another project's version — is refused before any
+/// search, on Cloud and on Data Center (where an unknown name would otherwise be sent quoted).
+#[tokio::test]
+async fn filters_take_ids_and_refuse_those_the_target_does_not_read() {
+    for cloud in [true, false] {
+        let r = localized(cloud).await;
+        for (args, cond) in [
+            (json!({"type": "10001"}), "issuetype in (10001)"),
+            (json!({"type": " 10004 "}), "issuetype in (10004)"),
+            (json!({"status": "3"}), "status in (3)"),
+            (json!({"priority": "2"}), "priority in (2)"),
+            (json!({"version": "20002"}), "fixVersion in (20002)"),
+            // a name still goes first
+            (json!({"version": "1.0"}), "fixVersion in (20001)"),
+            // a number written another way names the same id
+            (json!({"type": "+10001"}), "issuetype in (10001)"),
+            (json!({"priority": "2.0"}), "priority in (2)"),
+        ] {
+            let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops-meta").await;
+            assert_eq!(code, 200, "{args}: {:?}", resp.error);
+            assert!(
+                last_jql(&r).contains(&format!(" AND {cond} ")),
+                "{args}: {}",
+                last_jql(&r)
+            );
+        }
+        for (args, has) in [
+            (json!({"type": "10002"}), "タスク, エピック, ストーリー"),
+            (json!({"status": "5"}), "オープン, 進行中, 完了"),
+            (json!({"status": "4"}), "オープン, 進行中, 完了"),
+            (json!({"version": "99999"}), "1.0, リリース2"),
+            (json!({"priority": "02"}), "高, 中, 低"),
+            (
+                json!({"type": "1000000000000000000001"}),
+                "タスク, エピック, ストーリー",
+            ),
+            (json!({"type": "+10002"}), "タスク, エピック, ストーリー"),
+            (json!({"type": "10002.0"}), "タスク, エピック, ストーリー"),
+            (json!({"status": "-5"}), "オープン, 進行中, 完了"),
+            (json!({"priority": "+9"}), "高, 中, 低"),
+        ] {
+            let before = searches(&r);
+            let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops-meta").await;
+            assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(
+                e.contains("is not one Jira has here") && e.ends_with(has),
+                "{args}: {e}"
+            );
+            assert_eq!(searches(&r), before, "cloud {cloud}: {args}");
+        }
+        // as the agent sees it: non-zero, the reason on stderr, nothing on stdout
+        let cli = cli_for(&r).await;
+        let before = searches(&r);
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira", "issue", "list", "--target", "ops-meta", "--type", "+10002",
+            ],
+        )
+        .await;
+        assert_ne!(code, 0, "{out}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                r#"--type "+10002" is not one Jira has here; it has: タスク, エピック, ストーリー"#
+            ),
+            "{err}"
+        );
+        assert_eq!(searches(&r), before);
+    }
+}
+
+/// A target whose settings name types and transitions by id: the excluded type is left out of
+/// a listing by its id, a write held to it, `create --type` taken by name, shown name or id
+/// and sent by id, a transition allowed by the id of the status it leads to; `sgw check` passes
+/// it, and names an id the project does not have.
+#[tokio::test]
+async fn settings_take_ids() {
+    for cloud in [true, false] {
+        let r = localized(cloud).await;
+        let (code, resp) = call(&r, "/x/jira/issue/list", json!({}), "ops-ids").await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert!(
+            last_jql(&r).contains("issuetype not in (10002)"),
+            "{}",
+            last_jql(&r)
+        );
+        // the mock answers every issue: the gateway drops the excluded Bug, OTHER's
+        assert_eq!(keys(&resp), ["OPS-1", "OPS-3"]);
+
+        let (code, _) = call(
+            &r,
+            "/x/jira/issue/comment",
+            json!({"key": "OPS-3", "body": "x"}),
+            "ops-ids",
+        )
+        .await;
+        assert_eq!(code, 403, "Epic (10003) is excluded from writing");
+        let (code, _) = call(
+            &r,
+            "/x/jira/issue/comment",
+            json!({"key": "OPS-2", "body": "x"}),
+            "ops-ids",
+        )
+        .await;
+        assert_eq!(code, 403, "Bug (10002) is excluded from reading");
+        let (code, resp) = call(
+            &r,
+            "/x/jira/issue/comment",
+            json!({"key": "OPS-1", "body": "x"}),
+            "ops-ids",
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+
+        for kind in ["10001", "タスク", "task"] {
+            let before = writes(&r).len();
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/create",
+                json!({"type": kind, "summary": "s"}),
+                "ops-ids",
+            )
+            .await;
+            assert_eq!(code, 200, "{kind}: {:?}", resp.error);
+            let w = writes(&r);
+            assert_eq!(w.len(), before + 1);
+            assert_eq!(
+                w[before].body["fields"]["issuetype"],
+                json!({"id": "10001"}),
+                "{kind}"
+            );
+        }
+        for kind in ["10002", "Bug", "10003", "1000x", "99999"] {
+            let before = writes(&r).len();
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/create",
+                json!({"type": kind, "summary": "s"}),
+                "ops-ids",
+            )
+            .await;
+            assert_eq!(code, 403, "{kind}: {:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("creates 10001"));
+            assert_eq!(writes(&r).len(), before, "{kind}");
+        }
+
+        let (code, resp) = call(
+            &r,
+            "/x/jira/issue/transitions",
+            json!({"key": "OPS-1"}),
+            "ops-ids",
+        )
+        .await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert_eq!(
+            resp.raw.unwrap()["items"][0]["transitions"],
+            json!([{"id": "31", "name": "Done", "to": "Done"}])
+        );
+        let (code, _) = call(
+            &r,
+            "/x/jira/issue/transition",
+            json!({"key": "OPS-1", "to": "11"}),
+            "ops-ids",
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        r.sidecar.verify("case-jira").await.unwrap();
+    }
+    // an id the project does not have, or one written with something else: named by sgw check
+    for bad in ["99999", "10001x", "1000"] {
+        let extra = format!(
+            "        ops-bad: {{ project: OPS, read_exclude_types: [\"{bad}\"], allow: [read] }}\n"
+        );
+        let r = start_with(true, None, &extra).await;
+        let e = r.sidecar.verify("case-jira").await.unwrap_err();
+        assert!(
+            e.message.contains(&format!(
+                "target ops-bad: the project has no issue type {bad}"
+            )) && e
+                .message
+                .contains("Task (10001), Bug (10002), Epic (10003)"),
+            "{bad}: {}",
+            e.message
+        );
+        let (code, _) = call(&r, "/x/jira/issue/list", json!({}), "ops-bad").await;
+        assert_eq!(code, 503);
+    }
+    // the same type by name and by id in one target: one type, said
+    let extra =
+        "        ops-twice: { project: OPS, read_exclude_types: [Bug, 10002], allow: [read] }\n";
+    let r = start_with(true, None, extra).await;
+    let e = r.sidecar.verify("case-jira").await.unwrap_err();
+    assert!(
+        e.message.contains("bug and 10002 are one issue type"),
+        "{}",
+        e.message
+    );
+}
+
+/// #716: `transitions` names the status a transition leads to by its id, not the transition's
+/// own id, which is its workflow's: 31 is Done in Task's workflow and Reopen in Bug's. A
+/// target allowing 10001 (Done) lets each issue take the move into Done, whatever its id, and
+/// never Bug's Reopen.
+#[tokio::test]
+async fn a_transition_is_allowed_by_the_status_it_leads_to() {
+    for cloud in [true, false] {
+        let r = start_with(cloud, None, ID_TARGETS).await;
+        for (key, allowed) in [
+            ("OPS-1", json!([{"id": "31", "name": "Done", "to": "Done"}])),
+            (
+                "OPS-2",
+                json!([{"id": "41", "name": "Close", "to": "Done"}]),
+            ),
+        ] {
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/transitions",
+                json!({"key": key}),
+                "ops-to",
+            )
+            .await;
+            assert_eq!(code, 200, "{key}: {:?}", resp.error);
+            assert_eq!(
+                resp.raw.unwrap()["items"][0]["transitions"],
+                allowed,
+                "{key}"
+            );
+        }
+        for to in ["31", "Reopen"] {
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/transition",
+                json!({"key": "OPS-2", "to": to}),
+                "ops-to",
+            )
+            .await;
+            assert_eq!(code, 403, "{to}: {:?}", resp.raw);
+        }
+        assert!(writes(&r).is_empty());
+        let (code, _) = call(
+            &r,
+            "/x/jira/issue/transition",
+            json!({"key": "OPS-2", "to": "41"}),
+            "ops-to",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let w = writes(&r);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].body["transition"]["id"], "41");
+    }
 }
