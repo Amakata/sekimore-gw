@@ -108,4 +108,8 @@ a description): the agent cannot write it; a person makes the change in the serv
   invisible characters, escaped (`&#x70;assword`), or a value encoded (Base64, URL encoding of the
   name) is not recognised.
 - A text whose checking would take more than its size allows is shown whole as the placeholder.
+- A fetched attachment (#685) is masked when it comes back as text (`text`: a text type, valid
+  UTF-8). A binary, and text that is not UTF-8, is returned and written unmasked; its
+  `content_base64` is never masked, which would corrupt the file. A text file sent as base64 is
+  masked only once the gateway decodes it (#729).
 - Masking is a heuristic. It is a second line, not a reason to keep secrets in pages.
