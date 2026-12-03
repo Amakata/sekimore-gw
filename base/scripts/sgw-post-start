@@ -2,7 +2,8 @@
 # sgw-post-start — what the dev container runs at every start (devcontainer.json's
 # postStartCommand, one line). Five steps, in this order:
 #   0. the named volumes handed to this user, when they belong to another uid (#339)
-#   1. sudo -E sgw-agent setup     DNS and the route to the gateway, the proxy environment, the
+#   1. sudo -E sgw-agent setup     DNS and the route to the gateway, the gateway's own sgw-agent
+#                                  (#742, which then does the rest), the proxy environment, the
 #                                  keys, the project token, known_hosts, ~/.ssh/config, git's
 #                                  signing settings, the agent guide, the credential helper taken
 #                                  out. -E hands every SEKIMORE_* variable of .env through sudo

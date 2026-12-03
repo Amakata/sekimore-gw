@@ -500,6 +500,43 @@ fn the_ui_reports_the_release_and_serves_the_dashboard_unchanged() {
     assert_eq!(html, file);
 }
 
+/// #742: the gateway serves the sgw-agent beside it, with the version, hash and size dev checks.
+#[test]
+fn the_ui_serves_the_sgw_agent_beside_it() {
+    use sha2::Digest;
+    let gw = start("allow_domains: []\n", &[]);
+    let file = std::fs::read(env!("CARGO_BIN_EXE_sgw-agent")).unwrap();
+    let (status, body) = get(gw.ui, "/api/agent");
+    assert_eq!(status, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["sha256"], hex::encode(sha2::Sha256::digest(&file)));
+    assert_eq!(v["size"], file.len());
+    assert_eq!(v["arch"], std::env::consts::ARCH);
+    // the bytes, as sent
+    let mut s = TcpStream::connect_timeout(&gw.ui, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    write!(
+        s,
+        "GET /api/agent/sgw-agent HTTP/1.1\r\nhost: testserver\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let at = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    assert!(buf.starts_with(b"HTTP/1.1 200"));
+    assert!(
+        &buf[at + 4..] == file.as_slice(),
+        "the body is not the file"
+    );
+    // read-only: nothing else is taken
+    assert_eq!(
+        request(gw.ui, "POST", "/api/agent/sgw-agent").unwrap().0,
+        405
+    );
+    assert_eq!(request(gw.ui, "PUT", "/api/agent").unwrap().0, 405);
+}
+
 // ---- scripts/start-relay.sh --------------------------------------------------------------------
 
 fn script() -> PathBuf {

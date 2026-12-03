@@ -369,10 +369,10 @@ edges:
     proto: http/8080
     resolves: gateway.dns
     verifies_peer: none
-    presents: none (GET is open by design; no write endpoints since #217)
+    presents: none (GET is open by design; no write endpoints since #217; #742 serves the gateway's own sgw-agent, which setup checks and installs)
     audit: none (uvicorn's access log until 0.3.0-alpha.4; serve logs each request at debug)
-    impl: [relay/src/webui/mod.rs]
-    tests: [relay/tests/webui.rs, relay/tests/equivalence/webui.rs]
+    impl: [relay/src/webui/mod.rs, relay/src/webui/agent_bin.rs, relay/src/agent_setup/from_gateway.rs]
+    tests: [relay/tests/webui.rs, relay/tests/equivalence/webui.rs, relay/tests/agent_setup.rs]
     verify: "the gateway's API must not hand out the upstream proxy password"
 
   - id: operator.webui

@@ -37,6 +37,7 @@
     clippy::unimplemented
 )]
 
+pub mod agent_bin;
 pub mod cfg;
 pub mod config_api;
 pub mod db;
@@ -439,6 +440,17 @@ async fn handle(
         } else {
             to_hyper(Resp::forbidden())
         };
+    }
+    // #742: the gateway's own sgw-agent, for dev's setup; outside `dispatch`, which builds every
+    // answer in memory on one thread
+    if let Some(r) = agent_bin::serve(req.method().as_str(), &path).await {
+        log::debug!(
+            "{} {peer} \"{} {path}\" {}",
+            crate::paths::DEV_WEBUI,
+            req.method(),
+            r.status().as_u16()
+        );
+        return r;
     }
     let r = Req::new(
         &path,

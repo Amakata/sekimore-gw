@@ -185,6 +185,22 @@ path=$(docker run --rm --user root --entrypoint /bin/sh "$IMAGE" -c '
   fail "a login shell does not keep the shims ahead of the system and an /etc/profile.d entry after them: $path"
 echo "== the user's shims, then /opt/mise/shims, lead PATH with and without a login shell; a profile.d entry appends after them"
 
+# ---- #742: the gateway's sgw-agent, ahead of the image's ----
+# setup installs the gateway's own sgw-agent in /opt/sekimore/bin; root's, so the agent user cannot
+# swap it, and ahead of /usr/local/bin with and without a login shell. One planted there (as setup
+# would) is what `sgw-agent` and the `sekimore` alias run.
+# shellcheck disable=SC2016 # expanded in the image, not here
+in_image /bin/sh -c '[ "$(stat -c %u:%g:%a /opt/sekimore /opt/sekimore/bin)" = "$(printf "0:0:755\n0:0:755")" ] && [ ! -w /opt/sekimore/bin ]' ||
+  fail "/opt/sekimore/bin is not root's 0755, or the user can write it"
+planted=$(docker run --rm --user root --entrypoint /bin/sh "$IMAGE" -c '
+  printf "#!/bin/sh\necho sgw-agent 9.9.9-planted\n" > /opt/sekimore/bin/sgw-agent
+  chmod 0755 /opt/sekimore/bin/sgw-agent
+  sgw-agent --version; sekimore --version
+  su - vscode -c "sgw-agent --version; sekimore --version"' 2>&1) || true
+[ "$planted" = "$(printf 'sgw-agent 9.9.9-planted\n%.0s' 1 2 3 4)" ] ||
+  fail "sgw-agent and sekimore do not run the one in /opt/sekimore/bin first (ENV PATH, then a login shell): $planted"
+echo "== /opt/sekimore/bin is root's and leads PATH: sgw-agent and sekimore run the gateway's copy when setup installed one"
+
 # The recipe docs/languages.md gives a project, end to end: root installs into the system directory
 # and reshims, and the user then selects that version without installing anything of its own.
 # Needs the network for node's download; SGW_TEST_OFFLINE=1 skips it.

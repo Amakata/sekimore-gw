@@ -47,6 +47,8 @@ struct Bench {
     env_file: PathBuf,
     root: PathBuf,
     keyscan: PathBuf,
+    /// #742: where the gateway's sgw-agent is installed
+    bin: PathBuf,
 }
 
 fn bench() -> Bench {
@@ -66,6 +68,7 @@ fn bench() -> Bench {
     std::fs::set_permissions(&keyscan, std::fs::Permissions::from_mode(0o755)).unwrap();
     Bench {
         env_file: dir.path().join("etc/env"),
+        bin: dir.path().join("opt/bin"),
         dir,
         home,
         root,
@@ -102,6 +105,8 @@ async fn setup(b: &Bench, api_port: u16, webui_port: u16) -> (i32, String, Strin
         .env("SEKIMORE_SSH_KEYSCAN", &b.keyscan)
         .env("SEKIMORE_PROJECT", "case-a")
         .env("SEKIMORE_ALLOW_CREDENTIAL_HELPER", "1")
+        .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
         .env("GIT_COMMITTER_EMAIL", "agent@example.invalid")
         .args(["setup", "--gateway", "127.0.0.1"]);
     let out = tokio::task::spawn_blocking(move || c.output().unwrap())
@@ -434,4 +439,224 @@ fn the_env_files_sekimore_ip_is_not_taken_as_the_gateway() {
         stderr.contains("setup has to run as root"),
         "went past the scan with a gateway it was never given: {stdout}\n{stderr}"
     );
+}
+
+/// #742: what the fake gateway serves at `/api/agent` and `/api/agent/sgw-agent`; `None`, a 404
+/// for both, as a gateway before #742 answers.
+type Answer = Option<(String, Vec<u8>)>;
+type Served = Arc<std::sync::Mutex<Answer>>;
+
+/// The Web UI routed by path: `/api/proxy-env` (no proxy) and the two agent routes.
+async fn fake_gateway(served: Served) -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                break;
+            };
+            let served = served.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let agent = served.lock().unwrap().clone();
+                let (status, body): (&str, Vec<u8>) = match (path.as_str(), agent) {
+                    ("/api/proxy-env", _) => (
+                        "200 OK",
+                        br#"{"configured":false,"port":0,"no_proxy":[],"direct_egress":"allow"}"#
+                            .to_vec(),
+                    ),
+                    ("/api/agent", Some((meta, _))) => ("200 OK", meta.into_bytes()),
+                    ("/api/agent/sgw-agent", Some((_, bin))) => ("200 OK", bin),
+                    _ => ("404 Not Found", b"not found".to_vec()),
+                };
+                let mut resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                )
+                .into_bytes();
+                resp.extend(body);
+                let _ = s.write_all(&resp).await;
+            });
+        }
+    });
+    port
+}
+
+/// A stand-in for the gateway's sgw-agent: `--version` says `says`, and `setup` leaves its
+/// arguments and the hand-over mark in `$HOME/handed-over`, then exits with `code`.
+fn fake_agent(says: &str, code: i32) -> Vec<u8> {
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo \"sgw-agent {says}\"; exit 0; fi\necho \"$* $SGW_AGENT_SETUP_HANDED_OVER\" > \"$HOME/handed-over\"\nexit {code}\n"
+    )
+    .into_bytes()
+}
+
+fn meta_for(bin: &[u8], version: &str) -> String {
+    use sha2::Digest;
+    format!(
+        r#"{{"version":"{version}","sha256":"{}","size":{},"arch":"{}"}}"#,
+        hex::encode(sha2::Sha256::digest(bin)),
+        bin.len(),
+        std::env::consts::ARCH
+    )
+}
+
+fn installed_version(b: &Bench) -> Option<String> {
+    let out = Command::new(b.bin.join("sgw-agent"))
+        .arg("--version")
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// #742: setup installs the gateway's sgw-agent ahead of the image's and hands the rest of the
+/// setup to it; the next start finds it in place and downloads nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_installs_the_gateways_sgw_agent_and_hands_over_to_it() {
+    let bin = fake_agent("9.9.9", 0);
+    let served: Served = Arc::new(std::sync::Mutex::new(Some((meta_for(&bin, "9.9.9"), bin))));
+    let webui = fake_gateway(served).await;
+    let b = bench();
+    let (code, out, err) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    let own = env!("CARGO_PKG_VERSION");
+    assert!(
+        out.contains(&format!(
+            "[agent] sgw-agent: installed the gateway's 9.9.9 ({}); this image has {own}",
+            b.bin.join("sgw-agent").display()
+        )),
+        "{out}"
+    );
+    assert_eq!(installed_version(&b).as_deref(), Some("sgw-agent 9.9.9"));
+    assert_eq!(mode(&b.bin.join("sgw-agent")), 0o755);
+    assert_eq!(mode(&b.bin), 0o755);
+    // the rest of the setup is the gateway's: its own setup ran, told not to fetch again
+    assert_eq!(
+        text(&b.home.join("handed-over")),
+        "setup --gateway 127.0.0.1 1\n"
+    );
+    assert!(
+        !out.contains("Setup complete"),
+        "this image's setup went on: {out}"
+    );
+
+    std::fs::remove_file(b.home.join("handed-over")).unwrap();
+    let (code, out, _) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("the gateway's 9.9.9 is in place"), "{out}");
+    assert!(b.home.join("handed-over").exists(), "{out}");
+}
+
+/// #742: what does not match what the gateway published is refused, an earlier install goes, and
+/// this image's own setup runs to the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_corrupt_or_mismatched_sgw_agent_is_refused_and_the_images_own_is_kept() {
+    let good = fake_agent("9.9.9", 0);
+    let mut altered = good.clone();
+    altered.extend(b"# altered\n");
+    let wrong_arch = meta_for(&good, "9.9.9").replace(std::env::consts::ARCH, "sparc");
+    let cases: Vec<(&str, Answer, &str)> = vec![
+        (
+            "altered in transit",
+            Some((meta_for(&good, "9.9.9"), altered.clone())),
+            "received",
+        ),
+        (
+            "says another version",
+            Some((
+                meta_for(&fake_agent("9.9.8", 0), "9.9.9"),
+                fake_agent("9.9.8", 0),
+            )),
+            "not sgw-agent 9.9.9",
+        ),
+        (
+            "same length, other bytes",
+            Some((meta_for(&good, "9.9.9"), fake_agent("9.9.7", 0))),
+            "does not match the published",
+        ),
+        (
+            "another arch",
+            Some((wrong_arch, good.clone())),
+            "is for sparc",
+        ),
+        ("an older gateway", None, "HTTP 404"),
+        (
+            "not the answer",
+            Some(("{\"configured\":false}".into(), good.clone())),
+            "not the answer expected",
+        ),
+    ];
+    for (what, answer, why) in cases {
+        let b = bench();
+        // an install from an earlier start, which no longer matches the gateway
+        std::fs::create_dir_all(&b.bin).unwrap();
+        std::fs::write(b.bin.join("sgw-agent"), fake_agent("9.9.1", 0)).unwrap();
+        let webui = fake_gateway(Arc::new(std::sync::Mutex::new(answer))).await;
+        let (code, out, err) = setup(&b, 1, webui).await;
+        assert_eq!(code, 0, "{what}: stdout: {out}\nstderr: {err}");
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("[agent] sgw-agent: keeping this image's"))
+            .unwrap_or_else(|| panic!("{what}: {out}"));
+        assert!(
+            line.contains("and removed the one installed before"),
+            "{what}: {line}"
+        );
+        assert!(line.contains(why), "{what}: {line}");
+        assert!(!b.bin.join("sgw-agent").exists(), "{what}");
+        assert!(!b.home.join("handed-over").exists(), "{what}: handed over");
+        assert!(out.contains("[agent] Setup complete"), "{what}: {out}");
+        let left: Vec<_> = std::fs::read_dir(&b.bin).unwrap().collect();
+        assert!(left.is_empty(), "{what}: {left:?}");
+    }
+}
+
+/// #742: a gateway on this image's version: nothing to install, and an earlier install goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_on_this_version_leaves_the_images_own() {
+    let own = env!("CARGO_PKG_VERSION");
+    let bin = fake_agent(own, 0);
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+        meta_for(&bin, own),
+        bin,
+    )))))
+    .await;
+    let b = bench();
+    std::fs::create_dir_all(&b.bin).unwrap();
+    std::fs::write(b.bin.join("sgw-agent"), fake_agent("9.9.1", 0)).unwrap();
+    let (code, out, _) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(&format!(
+            "[agent] sgw-agent: the gateway runs {own}, as this image does"
+        )),
+        "{out}"
+    );
+    assert!(!b.bin.join("sgw-agent").exists());
+    assert!(out.contains("[agent] Setup complete"), "{out}");
+}
+
+/// #742: the gateway's sgw-agent installs but its setup fails: it is removed, and this image's
+/// setup runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_sgw_agent_whose_setup_fails_is_removed() {
+    let bin = fake_agent("9.9.9", 3);
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+        meta_for(&bin, "9.9.9"),
+        bin,
+    )))))
+    .await;
+    let b = bench();
+    let (code, out, _) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("the gateway's sgw-agent failed the setup (exit 3)"),
+        "{out}"
+    );
+    assert!(b.home.join("handed-over").exists(), "{out}");
+    assert!(!b.bin.join("sgw-agent").exists());
+    assert!(out.contains("[agent] Setup complete"), "{out}");
 }
