@@ -89,7 +89,17 @@ pub struct CommandSpec {
     /// (`POST /locate`), and refuses it when one is outside the target. For a command with a target
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locate: bool,
+    /// #685: what it returns is a file (an attachment): one item with `name`, `media_type`,
+    /// `size` and either `text` or `content_base64` ([`super::builtin::attachment`]). The CLI
+    /// then takes `--out <path>` and `--force` of its own, never sent. For a command with a
+    /// target
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file: bool,
 }
+
+/// #685: the CLI's own arguments of a command that returns a file ([`CommandSpec::file`]): never
+/// sent, so a command may not declare them.
+pub const FILE_ARGS: &[&str] = &["out", "force"];
 
 /// One argument: `--<name> <value>` on the command line, `"<name>": value` on the wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -231,6 +241,23 @@ pub fn check_describe_for(
         return Err(format!(
             "command {:?} locates its items and declares no target",
             c.name
+        ));
+    }
+    if let Some(c) = d.commands.iter().find(|c| c.file && !c.target) {
+        return Err(format!(
+            "command {:?} returns a file and declares no target",
+            c.name
+        ));
+    }
+    if let Some(c) = d
+        .commands
+        .iter()
+        .find(|c| c.file && c.args.iter().any(|a| FILE_ARGS.contains(&a.name.as_str())))
+    {
+        return Err(format!(
+            "command {:?} returns a file and declares --{}; the CLI names the file with them",
+            c.name,
+            FILE_ARGS.join(" or --")
         ));
     }
     let Some(first) = targeted.first() else {
@@ -414,6 +441,14 @@ fn bracketed_permissions(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// #595 / #685: the one refusal of what is outside a target — or not there at all, which a
+/// built-in answers in the same words, so that neither tells the two apart.
+pub fn not_in_target(sidecar: &str, command: &str, target: &str) -> String {
+    format!(
+        "{sidecar} {command} is refused: what it would act on is not in the target {target}; nothing was done"
+    )
 }
 
 /// The arguments a call may carry: each declared, every required one present, each of its kind.
@@ -777,6 +812,7 @@ impl CommandSidecar {
             for c in &mut d.commands {
                 c.target = false;
                 c.locate = false;
+                c.file = false;
             }
         }
         check_describe_for(
@@ -1168,10 +1204,7 @@ impl CommandSidecar {
         );
         ApiError {
             status: StatusCode::FORBIDDEN,
-            message: format!(
-                "{} {} is refused: what it would act on is not in the target {}; nothing was done",
-                self.name, spec.name, t.name
-            ),
+            message: not_in_target(&self.name, &spec.name, &t.name),
         }
     }
 }
@@ -1207,6 +1240,7 @@ mod tests {
             ],
             target: false,
             locate: false,
+            file: false,
         }
     }
 
@@ -1401,6 +1435,7 @@ mod tests {
             permission: permission.into(),
             target: true,
             locate: true,
+            file: false,
             args: vec![],
             ..spec()
         };
@@ -1410,6 +1445,12 @@ mod tests {
         };
         let ok = with(vec![spec(), on_target("read")]);
         assert!(check_describe_for(&ok, "notes", &declared, Some("echo")).is_ok());
+        // #685: a file of a target's, its own --out left to the CLI
+        let file = CommandSpec {
+            file: true,
+            ..on_target("attachment")
+        };
+        assert!(check_describe_for(&with(vec![file]), "notes", &declared, Some("echo")).is_ok());
         assert!(check_describe_for(
             &with(vec![on_target("notes:read")]),
             "notes",
@@ -1455,10 +1496,46 @@ mod tests {
             (
                 with(vec![CommandSpec {
                     locate: true,
+                    file: false,
                     ..spec()
                 }]),
                 Some("echo"),
                 "locates its items and declares no target",
+            ),
+            // #685: a file is a target's, and --out / --force are the CLI's
+            (
+                with(vec![CommandSpec {
+                    file: true,
+                    ..spec()
+                }]),
+                Some("echo"),
+                "returns a file and declares no target",
+            ),
+            (
+                with(vec![CommandSpec {
+                    file: true,
+                    args: vec![ArgSpec {
+                        name: "out".into(),
+                        ..spec().args[0].clone()
+                    }],
+                    ..on_target("read")
+                }]),
+                Some("echo"),
+                "declares --out or --force",
+            ),
+            (
+                with(vec![CommandSpec {
+                    file: true,
+                    args: vec![ArgSpec {
+                        name: "force".into(),
+                        kind: ArgKind::Bool,
+                        required: false,
+                        ..spec().args[0].clone()
+                    }],
+                    ..on_target("read")
+                }]),
+                Some("echo"),
+                "declares --out or --force",
             ),
             // a command without a target keeps the resource:action rule
             (

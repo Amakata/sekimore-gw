@@ -946,6 +946,10 @@ pub struct SidecarConfig {
     /// IANA name (`Asia/Tokyo`) or a fixed offset (`+09:00`). Absent: UTC
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// #685: the largest attachment a built-in returns, in bytes (1 to
+    /// [`crate::forge::builtin::attachment::MAX_MAX`]). Absent: 20 MiB
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_max: Option<u64>,
     /// #718: how fast a built-in calls its service: `{per_second, burst}`. Absent: about 10 a
     /// second, 20 at once
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1030,11 +1034,12 @@ impl SidecarConfig {
             || self.path.is_some()
             || self.deployment.is_some()
             || self.timezone.is_some()
+            || self.attachment_max.is_some()
             || self.rate.is_some()
             || self.redact.is_some()
         {
             return Err(bad(
-                "builtin, host, path, deployment, timezone, rate and redact are for a built-in command sidecar; a forge relay is built in already"
+                "builtin, host, path, deployment, timezone, attachment_max, rate and redact are for a built-in command sidecar; a forge relay is built in already"
                     .to_string(),
             ));
         }
@@ -1086,11 +1091,12 @@ impl SidecarConfig {
                 || self.path.is_some()
                 || self.deployment.is_some()
                 || self.timezone.is_some()
+                || self.attachment_max.is_some()
                 || self.rate.is_some()
                 || self.redact.is_some())
         {
             return Err(bad(
-                "host, path, deployment, timezone, rate and redact are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
+                "host, path, deployment, timezone, attachment_max, rate and redact are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
                     .to_string(),
             ));
         }
@@ -1188,6 +1194,15 @@ impl SidecarConfig {
             crate::forge::builtin::since::Zone::parse(z)
                 .map_err(|e| bad(format!("timezone {e}")))?;
         }
+        // #685: an attachment, as base64 in the reply, has to fit in what the gateway reads
+        if let Some(n) = self.attachment_max {
+            let max = crate::forge::builtin::attachment::MAX_MAX;
+            if !(1..=max).contains(&n) {
+                return Err(bad(format!(
+                    "attachment_max {n}: 1 to {max} bytes (23 MiB), what a reply can carry"
+                )));
+            }
+        }
         // #666: the context path narrows where on the host the calls go, never which host: the
         // gateway's passthrough is still by host
         if let Some(p) = &self.path {
@@ -1251,6 +1266,7 @@ impl SidecarConfig {
                 .and_then(|p| crate::forge::builtin::context_path(p).ok().flatten()),
             deployment: self.deployment.clone(),
             timezone: self.timezone.clone(),
+            attachment_max: self.attachment_max,
             rate: self.rate,
         }
     }

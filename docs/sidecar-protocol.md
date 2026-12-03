@@ -163,6 +163,7 @@ Who the sidecar is and what it offers.
 | `commands[].permission` | yes | `<resource>:<action>`, the resource one of its own. With `target`: the name a target grants it by, a word (`read`) or `<resource>:<action>` |
 | `commands[].target` | no | `true`: the command acts on one target ([Targets](#targets)). Read only with the feature `targets` |
 | `commands[].locate` | no | `true`: before the call the gateway asks where its items are (`POST /locate`). Only with `target` |
+| `commands[].file` | no | `true`: it returns a file, one item with `name`, `media_type`, `size` and `text` or `content_base64` ([Files](#files)). Only with `target` |
 | `commands[].args` | no | The arguments |
 | `args[].name` | yes | `--<name>` on the command line, `"<name>"` on the wire |
 | `args[].help` | no | One line |
@@ -220,6 +221,7 @@ With the feature `targets` ([Targets](#targets)):
 | it has no argument `target` (the CLI's `--target`) | `{"name": "target"}` |
 | no command starts with `targets` (the CLI's `sgw-agent <name> targets`) | `targets show` |
 | `locate` only with `target` | |
+| `file` only with `target`, and no argument `out` or `force` (the CLI's) | `{"name": "out"}` |
 | every name the project's targets allow or deny is one of its commands' (a built-in) | `deny: [wirte]` |
 
 ### When it is read
@@ -452,6 +454,44 @@ exclusion wins.** The gateway applies it, at locate and on every reply item.
 A third party's sidecar is not trusted with these in 0.3.x; that is why only a built-in may
 declare a target.
 
+### Files
+
+A command with `file` (0.3.2+, #685) returns a file, such as an attachment of a page or an
+issue: one item, held to the target where the item that owns it is.
+
+| field | |
+|---|---|
+| `id`, `name`, `media_type`, `size` | as the service has them; `size` in bytes |
+| `text` | the file as text: a text type, valid UTF-8 |
+| `content_base64` | otherwise, its bytes |
+| `drawio` | `expanded` (its compressed diagrams expanded), `plain`, or `not expanded: <why>` |
+
+`sgw-agent` adds `--out <path>` and `--force` of its own, never sent. Files are written under
+one directory only: `~/sekimore-files` (made 0700), or `SEKIMORE_FILES_DIR` set in the image;
+never the workspace, never where an argument points outside it. A files directory that is a link
+is refused. (The variable is read from the environment: the agent's own shell can set it too, so
+it keeps files out of the workspace by default, not against an agent that means otherwise.)
+
+- text without `--out` prints as an item's text does (control characters, bidirectional
+  overrides and invisible marks left out, line breaks and tabs kept);
+- anything else is written there under the attachment's name made safe (its last part; letters,
+  digits, `.` `-` `_` and spaces; no leading `.` or `-`), or at `--out`, and the full path is
+  printed. Its bytes never go to the terminal, `--json` or not;
+- `--out` is a path inside that directory: plain names only (no `..`, `.`, or absolute path),
+  subdirectories made 0700; a link on the way, or a place that resolves outside it, is refused.
+  An existing file is kept without `--force` (checked before the call when `--out` names it);
+  `--force` writes beside it and renames over it: a link there is replaced, not followed;
+- `--json` prints one JSON document: the text in it, or where the file was written (`out`, the
+  full path) and how many bytes (`written`);
+- a command that returns a file waits 250 s for the gateway, which waits up to 120 s for each of
+  `/locate` and `/command`; a download has until 110 s after its call started.
+
+A built-in returns at most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at
+most 23 MiB, so the base64 fits the 32 MiB the gateway reads from a sidecar); one larger is
+refused with 413. The shared parts are in `relay/src/forge/builtin/attachment.rs`: the
+permission name `attachment`, the cap, how a listing line and an item's `show` name
+attachments, picking one by `--name` / `--id` among the item's own, and the item above.
+
 ## Built-in sidecars
 
 Command sidecars in the gateway's image, written in Rust like the forge relay: Confluence
@@ -471,6 +511,7 @@ relay:
       path: /redmine                        # optional: the context path on host
       deployment: cloud                     # Atlassian kinds: cloud | datacenter
       timezone: Asia/Tokyo                  # optional: the zone a date is read in (UTC)
+      attachment_max: 20971520              # optional: the largest attachment returned, bytes
       rate: { per_second: 10, burst: 20 }   # optional: how fast it calls the service (#718)
       credentials:
         api_key: "{redmine/api_key}"        # exactly the kind's names
@@ -480,9 +521,10 @@ relay:
 `host` is missing or not under `domain_handlers` with `handler: https-relay`, `path` is not a plain
 path (it starts with `/`; no query, fragment, empty, `.` or `..` segment; a trailing `/` is
 dropped) or is set with `deployment: cloud`, `deployment` is not one of the kind's, `timezone` is
-not an IANA name, `UTC` or `±HH:MM` (#676), `rate` is outside 0.1–1000 a second or a burst of
-1–10000 (#718), or a target names a permission or a setting the kind does not have. `host`,
-`path`, `deployment`, `timezone` and `rate` are refused on a sidecar of one's own.
+not an IANA name, `UTC` or `±HH:MM` (#676), `attachment_max` is not 1 to 24117248 (#685), `rate`
+is outside 0.1–1000 a second or a burst of 1–10000 (#718), or a target names a permission or a
+setting the kind does not have. `host`, `path`, `deployment`, `timezone`, `attachment_max` and
+`rate` are refused on a sidecar of one's own.
 
 `path` (#666) puts every call under the context path, `/verify` included:
 `https://<host><path>/rest/api/…`. The sidecar still reaches only `host`; a call that would climb
@@ -544,6 +586,9 @@ The framework (`relay/src/forge/builtin`) gives each kind:
   command, wait; the 429 itself is an `api_call` with what the service's headers said). Three
   in ten minutes: one warning line in the gateway's log per ten minutes, and on the sidecar's
   `sgw check` line.
+- `Upstream::get_bytes` (#685): the same client for a file: its bytes up to a cap (413 over it,
+  without reading the rest), its `content-type`, and for a 3xx only the host it points at (the
+  rest of a redirect can carry a token). A 3xx is not followed. Paced as a read.
 
 A kind writes its commands, how a target's settings become a rule, and the calls.
 
