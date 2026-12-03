@@ -21,6 +21,9 @@ use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::Value;
 
+#[path = "redact_json.rs"]
+mod json;
+
 /// What a masked value becomes. Free of `< > & |` and of a newline, so it reads the same in
 /// text, in a table and in storage XHTML, and cannot pass for markup.
 pub const PLACEHOLDER: &str = "[masked secret: see it in the service]";
@@ -764,22 +767,67 @@ impl Redactor {
 
     /// [`Self::mask`] with the work the name rules may take.
     fn mask_within(&self, text: &str, mut budget: usize, counts: &mut Counts) -> String {
-        let mut spans = Vec::new();
-        self.pattern_spans(text, &mut spans);
-        if self.key_value_spans(text, &mut spans, &mut budget).is_err() {
+        match self.spans_within(text, &mut budget) {
+            Ok(spans) => self.apply(text, spans, counts),
             // more work than a text of this size should take: shown as nothing rather than
             // shown unchecked
-            if text.contains(PLACEHOLDER) && text.trim() == PLACEHOLDER {
-                return text.to_string();
+            Err(()) if text.trim() == PLACEHOLDER => text.to_string(),
+            Err(()) => {
+                counts.add("unchecked");
+                PLACEHOLDER.to_string()
             }
-            counts.add("unchecked");
-            return PLACEHOLDER.to_string();
         }
-        self.macro_parameter_spans(text, &mut spans);
-        self.pipe_table_spans(text, &mut spans);
-        self.bare_pipe_cell_spans(text, &mut spans);
-        self.xhtml_table_spans(text, &mut spans);
-        self.apply(text, spans, counts)
+    }
+
+    /// Every span to mask in `text`. A JSON document in it (Jira Cloud's raw ADF) is masked by
+    /// its structure: the text rules on each string's content alone, never across a quote, so
+    /// it stays valid JSON, and the structural rules on the document.
+    fn spans_within(&self, text: &str, budget: &mut usize) -> Result<Vec<Span>, ()> {
+        let mut spans = Vec::new();
+        for seg in json::segments(text, budget)? {
+            match seg {
+                json::Segment::Plain(a, b) => self.text_spans(text, a, b, &mut spans, budget)?,
+                json::Segment::Json(node) => {
+                    let mut strs = Vec::new();
+                    json::values(&node, &mut strs);
+                    for st in strs {
+                        let mut local = Vec::new();
+                        self.text_spans(text, st.start, st.end, &mut local, budget)?;
+                        for mut sp in local {
+                            json::off_escapes(text, st, &mut sp);
+                            spans.push(sp);
+                        }
+                    }
+                    self.json_spans(text, &node, &mut spans);
+                }
+            }
+        }
+        Ok(spans)
+    }
+
+    /// The text rules on `text[a..b]`, as spans of `text`.
+    fn text_spans(
+        &self,
+        text: &str,
+        a: usize,
+        b: usize,
+        out: &mut Vec<Span>,
+        budget: &mut usize,
+    ) -> Result<(), ()> {
+        let sub = &text[a..b];
+        let mut spans = Vec::new();
+        self.pattern_spans(sub, &mut spans);
+        self.key_value_spans(sub, &mut spans, budget)?;
+        self.macro_parameter_spans(sub, &mut spans);
+        self.pipe_table_spans(sub, &mut spans);
+        self.bare_pipe_cell_spans(sub, &mut spans);
+        self.xhtml_table_spans(sub, &mut spans);
+        out.extend(spans.into_iter().map(|s| Span {
+            start: s.start + a,
+            end: s.end + a,
+            rule: s.rule,
+        }));
+        Ok(())
     }
 
     /// Every string in `v` masked; a string under a key that names a secret masked whole, and so
@@ -1533,10 +1581,11 @@ mod tests {
         hides("クライアントID: 0oa1b2c3d4", "0oa1b2c3d4", "key-value");
         hides("接続情報: db01/app", "db01/app", "key-value");
         hides("Password (admin): hunter22", "hunter22", "key-value");
+        // a JSON line is masked by its structure
         hides(
             r#"{"user":"svc","token":"t0k3n-abc"}"#,
             "t0k3n-abc",
-            "key-value",
+            "field",
         );
         hides(
             "user: svc, password: hunter22, host: db1",
@@ -1812,6 +1861,67 @@ mod tests {
         // not a custom field: an attribute that has the same id
         assert_eq!(d[2]["old_value"], "x1y2z3w4");
         assert_eq!(c.total(), 5, "{c:?}");
+    }
+
+    /// Jira Cloud's raw body: ADF as JSON in the text. Masked by its structure, it stays JSON;
+    /// a `Password` column's cells and a key/value line in a paragraph are masked.
+    #[test]
+    fn raw_adf_in_a_text_stays_json_and_its_table_is_paired() {
+        let cell = |t: &str, kind: &str| serde_json::json!({"type": kind, "content": [{"type": "paragraph", "content": [{"type": "text", "text": t}]}]});
+        let adf = serde_json::json!({"type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "db password: Hunter22x"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "quote \" and token: \"Sw0rdf1sh9\" end"}]},
+            {"type": "table", "content": [
+                {"type": "tableRow", "content": [cell("User", "tableHeader"), cell("Password", "tableHeader")]},
+                {"type": "tableRow", "content": [cell("svc", "tableCell"), cell("Tr0ub4dor9", "tableCell")]},
+                {"type": "tableRow", "content": [cell("API key", "tableCell"), cell("k-1234-5678", "tableCell")]}
+            ]},
+            {"type": "codeBlock", "attrs": {"password": "attrS3cret9"}, "content": [{"type": "text", "text": "x"}]}
+        ]});
+        let pretty = serde_json::to_string_pretty(&adf).unwrap();
+        let text = format!("OPS-1  [Task] s\ndescription:\n{pretty}\n\nsub-tasks:\n- none\n");
+        let (out, c) = masked(&text);
+        let body = out
+            .split("\ndescription:\n")
+            .nth(1)
+            .unwrap()
+            .split("\n\nsub-tasks:")
+            .next()
+            .unwrap();
+        let v: serde_json::Value =
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));
+        let all = v.to_string();
+        for s in [
+            "Hunter22x",
+            "Sw0rdf1sh9",
+            "Tr0ub4dor9",
+            "k-1234-5678",
+            "attrS3cret9",
+        ] {
+            assert!(!all.contains(s), "{s} in {all}");
+        }
+        for s in ["db password: ", "svc", "User", "Password", "API key"] {
+            assert!(all.contains(s), "{s} gone: {all}");
+        }
+        assert_eq!(
+            v["content"][2]["content"][1]["content"][1]["content"][0]["content"][0]["text"],
+            PLACEHOLDER
+        );
+        assert!(
+            c.0.contains_key("table") && c.0.contains_key("field"),
+            "{c:?}"
+        );
+        // the text around the document as before
+        assert!(
+            out.starts_with("OPS-1  [Task] s\ndescription:\n{")
+                && out.ends_with("sub-tasks:\n- none\n")
+        );
+        // masking it again changes nothing
+        let mut again = Counts::default();
+        assert_eq!(on().mask(&out, &mut again), out);
+        // not JSON after all: a line that starts like it is text
+        keeps("[1] see the note\n{not json: here}");
+        hides("[x] password: Hunter22x", "Hunter22x", "key-value");
     }
 
     #[test]

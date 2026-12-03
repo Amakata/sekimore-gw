@@ -4246,3 +4246,50 @@ async fn the_related_issues_lookup_is_the_target_s_and_bounded() {
         );
     }
 }
+
+/// #715: Cloud's raw body with `relay.redact`: masked by its structure, it still parses as JSON,
+/// and a `Password` column's cells are masked, as `sgw-agent` prints it.
+#[tokio::test]
+async fn raw_adf_is_masked_and_stays_json() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    let r = start_with(true, None, "  redact: secrets\n").await;
+    let cell = |t: &str, kind: &str| json!({"type": kind, "content": [{"type": "paragraph", "content": [{"type": "text", "text": t}]}]});
+    r.jira.lock().unwrap().issues.get_mut("OPS-1").unwrap()["fields"]["description"] = json!({
+        "type": "doc", "version": 1, "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "db password: Hunter22x"}]},
+            {"type": "table", "content": [
+                {"type": "tableRow", "content": [cell("User", "tableHeader"), cell("Password", "tableHeader")]},
+                {"type": "tableRow", "content": [cell("svc", "tableCell"), cell("Tr0ub4dor9", "tableCell")]}
+            ]}
+        ]
+    });
+    let cli = cli_for(&r).await;
+    let (code, raw, err) = sgw_agent(
+        &cli,
+        &[
+            "jira", "issue", "show", "--target", "ops", "--key", "OPS-1", "--format", "raw",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    for s in ["Hunter22x", "Tr0ub4dor9"] {
+        assert!(!raw.contains(s), "{s} in {raw}");
+    }
+    let body = raw
+        .split("\ndescription:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    let v: Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));
+    assert_eq!(
+        v["content"][1]["content"][1]["content"][1]["content"][0]["content"][0]["text"],
+        PLACEHOLDER
+    );
+    assert_eq!(
+        v["content"][1]["content"][1]["content"][0]["content"][0]["content"][0]["text"],
+        "svc"
+    );
+    assert!(raw.contains("value(s) that look like secrets"), "{raw}");
+}
