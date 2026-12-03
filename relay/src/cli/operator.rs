@@ -1825,7 +1825,14 @@ pub fn timing_lines(steps: &[(String, Duration)], total: Duration, all: bool) ->
     out
 }
 
+/// `check`'s: the slow steps unasked only to a person at a terminal. `sgw verify` captures
+/// check's stderr and shows it when the state needs attention, and an sgw from before #739 does
+/// not know these lines to leave them out.
 fn print_timings(steps: &[(String, Duration)], total: Duration, all: bool) {
+    use std::io::IsTerminal;
+    if !all && !std::io::stderr().is_terminal() {
+        return;
+    }
     for l in timing_lines(steps, total, all) {
         eprintln!("{l}");
     }

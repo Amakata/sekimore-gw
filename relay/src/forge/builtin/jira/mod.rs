@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::attachment as att;
 use super::since::{self, Who};
-use super::{in_order, Builtin, Call, Outcome};
+use super::{paced_in_order, Boxed, Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
 use crate::forge::target::{
@@ -2988,9 +2988,10 @@ impl Builtin for Jira {
         let api = Api::new(call)?;
         // #739: the targets' projects are read side by side; what is said, in their order
         let api = &api;
-        let mut each: Vec<BoxedCheck<'_>> = Vec::new();
-        for wt in targets {
-            each.push(Box::pin(async move {
+        let make = || {
+            let mut each: Vec<Boxed<'_, Option<String>>> = Vec::new();
+            for wt in targets {
+                each.push(Box::pin(async move {
                 let t = match Target::read(&wt.settings) {
                     Ok(t) => t,
                     Err(e) => return Ok(Some(format!("target {}: {e}", wt.name))),
@@ -3016,9 +3017,11 @@ impl Builtin for Jira {
                     .err()
                     .map(|e| format!("target {}: {e}", wt.name)))
             }));
-        }
+            }
+            each
+        };
         let mut wrong: Vec<String> = Vec::new();
-        for said in in_order(call.upstream.at_once(), each).await {
+        for said in paced_in_order(call.upstream, make).await {
             wrong.extend(said?);
         }
         if wrong.is_empty() {
@@ -3036,12 +3039,6 @@ impl Builtin for Jira {
         ))
     }
 }
-
-/// #739: one target's check in `/verify`: what is wrong with it, if anything; an error stops
-/// the check.
-type BoxedCheck<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<Option<String>, WireError>> + Send + 'a>,
->;
 
 #[cfg(test)]
 mod tests {

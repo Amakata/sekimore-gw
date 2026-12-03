@@ -21,7 +21,7 @@
   "cli.whoami": "関所がどの上流 identity として動くか",
   "cli.check": "状態（agent / 署名鍵 / known_hosts / 上流トークン / proxy 到達 / 鍵）を表示する",
   "cli.redact_test": "組み込みサイドカーの秘密マスク（relay.redact）を当てた結果を表示する。どこにも送らない",
-  "cli.check.timing": "各手順にかかった時間を stderr に出す（1 秒を超えた手順は指定しなくても出る）",
+  "cli.check.timing": "各手順にかかった時間を stderr に出す（端末では、1 秒を超えた手順は指定しなくても出る）",
   "cli.redact_test.sidecar": "独自の redact を足す組み込みサイドカー（relay.sidecars.<name>.redact）",
   "cli.redact_test.file": "マスクするテキスト。- で標準入力",
   "cli.unlock": "秘密ストアを解錠する (プロンプト。初回はパスフレーズの設定)",

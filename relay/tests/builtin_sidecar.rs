@@ -601,9 +601,9 @@ async fn a_file_over_the_sidecar_s_cap_is_refused() {
 }
 
 /// #739: `check` asks the upstream's token and each built-in's `/verify` at once and says them
-/// in the order it always did; how long each took goes to stderr, never stdout (`sgw verify`
-/// reads it). Here the store and the sidecar each take two seconds to fail: one after the other
-/// that was four.
+/// in the order it always did; how long each took goes to stderr when asked (`--timing`),
+/// never stdout (`sgw verify` reads it). Here the store and the sidecar each take two
+/// seconds to fail: one after the other that was four.
 #[test]
 fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     use std::os::unix::net::UnixListener;
@@ -652,7 +652,12 @@ fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     assert!(at("project tokens:") < at("sidecar echo:"));
     assert!(at("sidecar echo:") < at("redact echo:"));
     assert!(!stdout.contains("timing:"), "{stdout}");
-    // the slow steps are said unasked, on stderr
+    // unasked, not to a pipe: `sgw verify` reads check's stderr, and an older sgw would show
+    // the lines in its report
+    assert!(!stderr.contains("timing:"), "{stderr}");
+    let (out, _) = run(&["check", "--timing"]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     for l in [
         "timing: upstream github.com token ",
         "timing: sidecar echo /verify ",
@@ -660,6 +665,4 @@ fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     ] {
         assert!(stderr.lines().any(|x| x.starts_with(l)), "{l}: {stderr}");
     }
-    let (out, _) = run(&["check", "--timing"]);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), stdout);
 }

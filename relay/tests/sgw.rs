@@ -55,12 +55,13 @@ if [ -n "${{FAKE_FULL:-}}" ]; then
 fi
 # #739: verify's dev-side scripts in one exec: each answered between the runner's markers,
 # dev's version as below and the rest with nothing
-case "$*" in *sgw-begin*)
-  shift 9; n=0
+case "$*" in *"od -An -tx1"*)
+  while [ $# -gt 0 ]; do case "$1" in *"od -An -tx1"*) shift 2; break ;; esac; shift; done
+  n=0
   for s do
-    printf '\036sgw-begin %s\n' "$n"
-    case "$s" in "sekimore-relay --version") echo "sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}" ;; esac
-    printf '\n\036sgw-end %s 0\n' "$n"; n=$((n+1))
+    o=; case "$s" in "sekimore-relay --version") o="sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}\n" ;; esac
+    printf '%s %s\n' "$n" "$(printf "$o\n0" | od -An -tx1 -v | tr -d ' \n')"
+    n=$((n+1))
   done; exit 0 ;; esac
 # #521: each part's own version; dev is exec'd as vscode
 case "$*" in *"-u vscode cid123 sekimore-relay --version"*) echo "sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}"; exit 0 ;;
@@ -3574,17 +3575,20 @@ fn verify_lists_the_containers_once_and_runs_devs_scripts_in_one_exec() {
     let ps = log.lines().filter(|l| l.starts_with("ps ")).count();
     assert_eq!(ps, 1, "{log}");
     // the runner's first line, as the fake logs the exec's argv
-    let batches = log
-        .lines()
-        .filter(|l| l.starts_with("exec -i -u vscode cid123 sh -c n=0"))
-        .count();
+    let batches = log.lines().filter(|l| l.contains("od -An -tx1")).count();
     assert_eq!(batches, 1, "{log}");
     for alone in [
-        "exec -i -u vscode cid123 cat /etc/resolv.conf",
-        "exec -i -u vscode cid123 sekimore-relay --version",
+        " -k 5 \"$0\" \"$@\"; fi; exec \"$@\" 65 cat /etc/resolv.conf",
+        "-u vscode cid123 sekimore-relay --version",
     ] {
-        assert!(!log.lines().any(|l| l.starts_with(alone)), "{alone}: {log}");
+        assert!(!log.lines().any(|l| l.contains(alone)), "{alone}: {log}");
     }
+    // every exec under the container's own timeout too
+    assert!(
+        log.lines()
+            .any(|l| l.contains("exec \"$@\" 65 sekimore whoami")),
+        "{log}"
+    );
 }
 
 /// #739: an item that reads what an earlier one found runs after it, however late that one
@@ -3616,8 +3620,8 @@ fn verify_runs_what_an_item_needs_before_it() {
     let log = std::fs::read_to_string(&f.log).unwrap();
     for asked in [
         "curl -sS --connect-timeout 5 -m 10 -o /dev/null -w %{http_code} %header{x-squid-error} https://api.github.com/",
-        "exec -i -u vscode cid123 sekimore pr list --limit 1",
-        "exec -i -u vscode cid123 ping -c1 -W2 172.18.0.1",
+        "exec \"$@\" 65 sekimore pr list --limit 1",
+        "exec \"$@\" 65 ping -c1 -W2 172.18.0.1",
     ] {
         assert!(log.contains(asked), "{asked}: {log}");
     }
@@ -3629,7 +3633,7 @@ fn verify_runs_what_an_item_needs_before_it() {
 fn a_hung_dev_batch_fails_the_items_that_read_it() {
     let f = fixture();
     let out = sgw(&f, &["verify"])
-        .env("FAKE_HANG", "sgw-begin")
+        .env("FAKE_HANG", "od -An -tx1")
         .env("SGW_TEST_EXEC_LIMIT_MS", "500")
         .output()
         .unwrap();
@@ -3640,5 +3644,5 @@ fn a_hung_dev_batch_fails_the_items_that_read_it() {
     // signing_key_only, no_host_credentials, ai_tools, git_signs (dev_dns stops before it
     // here: the fake docker gives the gateway no address)
     assert_eq!(n, 4, "{stdout}");
-    assert!(!stdout.contains("sgw-begin"), "{stdout}");
+    assert!(!stdout.contains("od -An"), "{stdout}");
 }

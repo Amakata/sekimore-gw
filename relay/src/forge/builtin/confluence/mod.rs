@@ -1881,11 +1881,14 @@ impl Builtin for Confluence {
             Err(e) => return targets.iter().map(|_| Err(e.clone())).collect(),
         };
         let api = &api;
-        let mut each: Vec<crate::forge::builtin::BoxedResolve<'_>> = Vec::new();
-        for &t in targets {
-            each.push(Box::pin(titles::resolve(api, &t.settings)));
-        }
-        super::in_order(call.upstream.at_once(), each).await
+        super::paced_in_order(call.upstream, || {
+            let mut each: Vec<crate::forge::builtin::BoxedResolve<'_>> = Vec::new();
+            for &t in targets {
+                each.push(Box::pin(titles::resolve(api, &t.settings)));
+            }
+            each
+        })
+        .await
     }
 
     async fn verify(&self, call: &Call<'_>) -> Result<String, WireError> {

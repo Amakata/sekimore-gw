@@ -21,7 +21,7 @@
   "cli.whoami": "Show which upstream identity the relay acts as",
   "cli.check": "Show the state: agent / signing key / known_hosts / upstream token / proxy reach / keys",
   "cli.redact_test": "Show what a text would become with the built-in sidecars' secret masking (relay.redact), sending nothing",
-  "cli.check.timing": "Say how long each step took, on stderr (a step over 1 s is said without it)",
+  "cli.check.timing": "Say how long each step took, on stderr (at a terminal, a step over 1 s is said without it)",
   "cli.redact_test.sidecar": "A built-in sidecar whose own redact rules are added (relay.sidecars.<name>.redact)",
   "cli.redact_test.file": "The text to mask; - reads stdin",
   "cli.unlock": "Unlock the secret store (prompts; sets the passphrase the first time)",

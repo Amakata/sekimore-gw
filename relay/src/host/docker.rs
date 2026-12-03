@@ -315,6 +315,11 @@ pub fn readiness(code: Option<i32>) -> Readiness {
     }
 }
 
+/// #739: `sh -c` this, the seconds and a command: the command under the container's `timeout`
+/// when it has one.
+pub const IN_CONTAINER_LIMIT: &str =
+    r#"if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 "$0" "$@"; fi; exec "$@""#;
+
 /// #739: every container `docker ps -a` listed, at one moment ([`Docker::containers`]).
 pub struct Containers {
     /// `ID\tState\tworking_dir\tName\tStatus\tservice`, one container a line
@@ -598,6 +603,16 @@ impl Docker {
             args.push(u.into());
         }
         args.push(cid.into());
+        // the container's own `timeout`, a little past ours: killing the docker CLI leaves
+        // the command running in the container, and this ends it there. Without `timeout` in
+        // the image the command runs as it is: a missing one must not read as a failing probe
+        let secs = limit.as_secs() + 5;
+        args.extend([
+            "sh".into(),
+            "-c".into(),
+            IN_CONTAINER_LIMIT.into(),
+            secs.to_string(),
+        ]);
         args.extend(argv.iter().cloned());
         let mut child = self
             .cmd()

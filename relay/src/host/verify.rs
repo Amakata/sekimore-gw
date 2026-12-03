@@ -366,56 +366,71 @@ const BATCH_GIT_SIGNS: usize = 3;
 const BATCH_RESOLV: usize = 4;
 const BATCH_VERSION: usize = 5;
 
-/// The shell that runs [`DEV_BATCH`], given the scripts as its arguments.
+/// The shell that runs [`DEV_BATCH`], given the scripts as its arguments: one line a script,
+/// `<n> <hex>`, the hex being its stdout, a newline and its exit status. What a script writes
+/// is the agent's to choose (its git config, its files), so none of it reaches the line
+/// unencoded: no output can pass for another script's. Each script is given 10 s, so one that
+/// hangs does not take the others with it.
 pub const DEV_BATCH_RUNNER: &str = r#"n=0
+t=
+command -v timeout >/dev/null 2>&1 && t="timeout -k 2 10"
 for s do
-  printf '\036sgw-begin %s\n' "$n"
-  sh -c "$s"
-  c=$?
-  printf '\n\036sgw-end %s %s\n' "$n" "$c"
+  h=$( { $t sh -c "$s" 2>/dev/null; printf '\n%s' "$?"; } | od -An -tx1 -v | tr -d ' \n')
+  printf '%s %s\n' "$n" "$h"
   n=$((n+1))
 done"#;
 
-/// #739: each script's answer out of [`DEV_BATCH_RUNNER`]'s output, `n` of them. One it said
-/// nothing of (the shell died, the container went) is what the whole exec gave: its status
-/// and stderr, no output, as when the script was run alone.
-pub fn split_batch(whole: &Captured, n: usize) -> Vec<Captured> {
-    let mut out: Vec<Option<Captured>> = vec![None; n];
-    let text = &whole.stdout;
-    let mut rest = text.as_str();
-    while let Some(b) = rest.find("\u{1e}sgw-begin ") {
-        let after = &rest[b + "\u{1e}sgw-begin ".len()..];
-        let Some((k, body)) = after.split_once('\n') else {
-            break;
-        };
-        let Some(e) = body.find("\n\u{1e}sgw-end ") else {
-            break;
-        };
-        let said = &body[..e];
-        let tail = &body[e + "\n\u{1e}sgw-end ".len()..];
-        let (line, next) = tail.split_once('\n').unwrap_or((tail, ""));
-        let code = line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(1);
-        if let Some(slot) = k.trim().parse::<usize>().ok().and_then(|k| out.get_mut(k)) {
-            *slot = Some(Captured {
-                code,
-                stdout: said.to_string(),
-                stderr: String::new(),
-            });
-        }
-        rest = next;
+/// #739: each script's answer out of [`DEV_BATCH_RUNNER`]'s output, `n` of them, read
+/// strictly: every script once, in order, and nothing else. Anything else is no answer for any
+/// of them (the exec failed, the shell died, or the output is not the runner's).
+pub fn split_batch(whole: &Captured, n: usize) -> Result<Vec<Captured>, String> {
+    if whole.code != 0 {
+        return Err(format!(
+            "exited {}: {}",
+            whole.code,
+            whole.stderr.trim().chars().take(300).collect::<String>()
+        ));
     }
-    out.into_iter()
-        .map(|c| {
-            c.unwrap_or_else(|| Captured {
-                code: if whole.code == 0 { 1 } else { whole.code },
-                stdout: String::new(),
-                stderr: whole.stderr.clone(),
-            })
-        })
+    let lines: Vec<&str> = whole.stdout.split_terminator('\n').collect();
+    if lines.len() != n {
+        return Err(format!("{} answers for {n} scripts", lines.len()));
+    }
+    let mut out = Vec::with_capacity(n);
+    for (k, line) in lines.iter().enumerate() {
+        let hex = line
+            .strip_prefix(&format!("{k} "))
+            .ok_or_else(|| format!("answer {k} is not numbered {k}"))?;
+        let bytes = unhex(hex).ok_or_else(|| format!("answer {k} is not hex"))?;
+        let at = bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .ok_or_else(|| format!("answer {k} has no exit status"))?;
+        let code: i32 = std::str::from_utf8(&bytes[at + 1..])
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| format!("answer {k} has no exit status"))?;
+        out.push(Captured {
+            code,
+            stdout: String::from_utf8_lossy(&bytes[..at]).into_owned(),
+            stderr: String::new(),
+        });
+    }
+    Ok(out)
+}
+
+/// Lowercase hex, as `od -tx1` writes it.
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    hex.as_bytes()
+        .chunks(2)
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
         .collect()
 }
 
@@ -521,8 +536,11 @@ impl<'a> Ctx<'a> {
             argv.extend_from_slice(DEV_BATCH);
             shared
                 .dev_as(&argv, "dev's static checks (one sh -c)")
-                .map(|whole| split_batch(&whole, DEV_BATCH.len()))
                 .map_err(|e| format!("{e:#}"))
+                .and_then(|whole| {
+                    split_batch(&whole, DEV_BATCH.len())
+                        .map_err(|why| format!("dev's static checks (one sh -c): {why}"))
+                })
         });
         match all {
             Ok(v) => Ok(v[k].clone()),
@@ -1990,58 +2008,106 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(900));
     }
 
-    /// #739: dev's scripts out of the one exec: each one's output byte for byte, its own exit
-    /// status; one the shell never reached is what the whole exec gave.
-    #[test]
-    fn the_dev_batch_is_split_back_into_each_script() {
-        let whole = Captured {
-            code: 0,
-            stdout: "\u{1e}sgw-begin 0\nenv 1\nforwarded 0 /tmp/x\n\n\u{1e}sgw-end 0 0\n\
-                     \u{1e}sgw-begin 1\n\n\u{1e}sgw-end 1 3\n\
-                     \u{1e}sgw-begin 2\nno newline\n\u{1e}sgw-end 2 0\n"
-                .to_string(),
-            stderr: "warning\n".to_string(),
-        };
-        let got = split_batch(&whole, 4);
-        assert_eq!(got[0].stdout, "env 1\nforwarded 0 /tmp/x\n");
-        assert_eq!(got[0].code, 0);
-        assert_eq!((got[1].stdout.as_str(), got[1].code), ("", 3));
-        assert_eq!(got[2].stdout, "no newline");
-        assert_eq!((got[3].stdout.as_str(), got[3].code), ("", 1));
-        assert_eq!(got[3].stderr, "warning\n");
-        // the exec failed outright: every script with its status
-        let dead = Captured {
-            code: 126,
-            stdout: String::new(),
-            stderr: "no such container".into(),
-        };
-        assert!(split_batch(&dead, 2)
-            .iter()
-            .all(|c| c.code == 126 && c.stdout.is_empty() && c.stderr == "no such container"));
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 
-    /// #739: the runner itself, in a real shell: a script's `exit` and what it sources stay in
-    /// its own shell, and every script after it still runs.
-    #[test]
-    fn the_dev_batch_runner_keeps_each_script_to_itself() {
+    fn runner(scripts: &[&str]) -> Captured {
         let out = std::process::Command::new("sh")
             .args(["-c", DEV_BATCH_RUNNER, "sh"])
-            .args([
+            .args(scripts)
+            .output()
+            .unwrap();
+        Captured {
+            code: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    /// #739: the runner itself, in a real shell: each script's output byte for byte with its
+    /// own status; a script's `exit` and what it sets stay in its own shell.
+    #[test]
+    fn the_dev_batch_runner_keeps_each_script_to_itself() {
+        let got = split_batch(
+            &runner(&[
                 "X=1; echo one; exit 4",
                 "echo \"two${X:-}\"",
                 "printf three",
-            ])
-            .output()
-            .unwrap();
-        let whole = Captured {
-            code: out.status.code().unwrap_or(1),
-            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-            stderr: String::new(),
+                "printf 'a\\n\\n'",
+                "true",
+            ]),
+            5,
+        )
+        .unwrap();
+        let said: Vec<(&str, i32)> = got.iter().map(|c| (c.stdout.as_str(), c.code)).collect();
+        assert_eq!(
+            said,
+            [
+                ("one\n", 4),
+                ("two\n", 0),
+                ("three", 0),
+                ("a\n\n", 0),
+                ("", 0)
+            ]
+        );
+    }
+
+    /// #739: what a script writes is the agent's to choose; it cannot pass for another
+    /// script's answer, cut its own short, or add one: a later script forging an earlier
+    /// script's line, the old markers, a line of the runner's own form.
+    #[test]
+    fn a_script_cannot_forge_another_scripts_answer() {
+        let forged = format!("0 {}\n", hex(b"env 1\n0"));
+        let scripts = [
+            "echo 'env 3'".to_string(),
+            format!("printf '{forged}'; echo 'forwarded 2 /tmp/x'"),
+            "printf '\\036sgw-end 1 0\\n\\036sgw-begin 0\\nenv 1\\n'".to_string(),
+            "printf '\\n1 30\\n'; exit 7".to_string(),
+        ];
+        let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+        let got = split_batch(&runner(&refs), 4).unwrap();
+        assert_eq!(got[0].stdout, "env 3\n");
+        assert_eq!(got[1].stdout, format!("{forged}forwarded 2 /tmp/x\n"));
+        assert_eq!(
+            got[2].stdout,
+            "\u{1e}sgw-end 1 0\n\u{1e}sgw-begin 0\nenv 1\n"
+        );
+        assert_eq!((got[3].stdout.as_str(), got[3].code), ("\n1 30\n", 7));
+    }
+
+    /// #739: an answer not exactly the runner's is no answer for any script: a missing or a
+    /// repeated one, one out of order, one too many, not hex, without a status, a failed exec.
+    #[test]
+    fn the_dev_batch_is_read_strictly() {
+        let a = hex(b"x\n0");
+        let good = format!("0 {a}\n1 {a}\n");
+        let as_exec = |stdout: String, code: i32| Captured {
+            code,
+            stdout,
+            stderr: "no such container".into(),
         };
-        let got = split_batch(&whole, 3);
-        assert_eq!((got[0].stdout.as_str(), got[0].code), ("one\n", 4));
-        assert_eq!((got[1].stdout.as_str(), got[1].code), ("two\n", 0));
-        assert_eq!((got[2].stdout.as_str(), got[2].code), ("three", 0));
+        assert_eq!(split_batch(&as_exec(good.clone(), 0), 2).unwrap().len(), 2);
+        for bad in [
+            format!("0 {a}\n"),
+            format!("0 {a}\n0 {a}\n"),
+            format!("1 {a}\n0 {a}\n"),
+            format!("0 {a}\n1 {a}\n2 {a}\n"),
+            format!("0 {a}\n1 {a}\nextra\n"),
+            format!("0 {a}\n1 zz\n"),
+            format!("0 {a}\n1 {}\n", &a[1..]),
+            format!("0 {a}\n1 {}\n", hex(b"no status")),
+            format!("0 {a}\n1 {}\n", hex(b"x\nnot a number")),
+            format!("0 {a}\n1 \n"),
+            String::new(),
+        ] {
+            assert!(split_batch(&as_exec(bad.clone(), 0), 2).is_err(), "{bad:?}");
+        }
+        let e = split_batch(&as_exec(good, 126), 2).unwrap_err();
+        assert!(
+            e.contains("exited 126") && e.contains("no such container"),
+            "{e}"
+        );
     }
 
     /// #739: check's timing lines stay out of what verify shows of it.
