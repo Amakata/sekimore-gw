@@ -16,7 +16,8 @@
 //!    configuration types not serializable (`tests::the_config_types_are_not_serializable`)
 //! 4. **Every answer built field by field** in this module's own [`json::Json`]; nothing here
 //!    derives `Serialize`, and `config.yml` is projected to the keys the endpoints read the moment
-//!    it is parsed ([`cfg`])
+//!    it is parsed ([`cfg`]). One answer is not JSON: `/api/agent/sgw-agent`, the public
+//!    `sgw-agent` file of the image (#742, [`agent_bin`])
 //! 5. **A sentinel secret** put everywhere a secret can be, with every route and `/ws` searched
 //!    for it (`relay/tests/webui.rs`)
 //!
@@ -206,7 +207,7 @@ fn now() -> f64 {
 }
 
 /// The routes, all `GET`. Their own table: none is the API's.
-pub const ROUTES: [&str; 22] = [
+pub const ROUTES: [&str; 24] = [
     "/",
     "/api/gateway-info",
     "/api/proxy-env",
@@ -229,6 +230,9 @@ pub const ROUTES: [&str; 22] = [
     "/api/relay/stats",
     "/api/relay/tokens",
     "/api/relay/audit",
+    // #742: the gateway's own sgw-agent, for dev's setup
+    agent_bin::META_ROUTE,
+    agent_bin::BINARY_ROUTE,
 ];
 
 /// The WebSocket route.
@@ -288,6 +292,7 @@ pub fn route(view: &UiView, req: &Req, now: f64) -> Resp {
         "/api/relay/config" => answer(relay_view::config(view)),
         "/api/relay/stats" => answer(relay_view::stats(view, now)),
         "/api/relay/tokens" => answer(relay_view::tokens(view, now)),
+        agent_bin::META_ROUTE | agent_bin::BINARY_ROUTE => agent_bin::route(&req.path),
         "/api/relay/audit" => match limit() {
             Ok(l) => answer(relay_view::audit(view, l, req.param("kind"))),
             Err(r) => r,
@@ -343,7 +348,7 @@ fn to_hyper(r: Resp) -> Response<Full<Bytes>> {
     b = b
         .header("x-content-type-options", "nosniff")
         .header("referrer-policy", "no-referrer");
-    b.body(Full::new(Bytes::from(r.body)))
+    b.body(Full::new(r.body))
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::from_static(b"Internal Server Error"))))
 }
 
@@ -366,7 +371,7 @@ fn websocket(
             status: 400,
             content_type: Some("text/plain"),
             headers: vec![],
-            body: format!("Failed to open a WebSocket connection: {msg}.\n").into_bytes(),
+            body: format!("Failed to open a WebSocket connection: {msg}.\n").into(),
         })
     };
     if req.method() != hyper::Method::GET {
@@ -390,7 +395,7 @@ fn websocket(
             status: 503,
             content_type: Some("text/plain"),
             headers: vec![],
-            body: b"too many WebSocket connections\n".to_vec(),
+            body: Bytes::from_static(b"too many WebSocket connections\n"),
         });
     };
     let on_upgrade = hyper::upgrade::on(&mut req);
@@ -440,17 +445,6 @@ async fn handle(
         } else {
             to_hyper(Resp::forbidden())
         };
-    }
-    // #742: the gateway's own sgw-agent, for dev's setup; outside `dispatch`, which builds every
-    // answer in memory on one thread
-    if let Some(r) = agent_bin::serve(req.method().as_str(), &path).await {
-        log::debug!(
-            "{} {peer} \"{} {path}\" {}",
-            crate::paths::DEV_WEBUI,
-            req.method(),
-            r.status().as_u16()
-        );
-        return r;
     }
     let r = Req::new(
         &path,

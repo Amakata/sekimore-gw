@@ -27,6 +27,10 @@ pub const HANDED_OVER: &str = "SGW_AGENT_SETUP_HANDED_OVER";
 pub const NAME: &str = "sgw-agent";
 /// No sgw-agent is near this; anything larger is not one.
 const MAX_SIZE: u64 = 256 << 20;
+/// How long `--version` may take.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+/// The prefix of a staged file; one left by an interrupted start is removed by the next.
+const STAGED: &str = ".sgw-agent.new.";
 
 /// What the gateway publishes about the binary it serves.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -90,8 +94,15 @@ pub fn check_bytes(m: &Meta, bytes: &[u8]) -> anyhow::Result<()> {
 pub fn check_runs_as(file: &Path, version: &str) -> anyhow::Result<()> {
     // ETXTBSY: another thread's fork can still hold the file open for writing for a moment
     let mut tries = 0;
-    let out = loop {
-        match Command::new(file).arg("--version").env_clear().output() {
+    let mut child = loop {
+        match Command::new(file)
+            .arg("--version")
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
             Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 20 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(50));
@@ -99,9 +110,26 @@ pub fn check_runs_as(file: &Path, version: &str) -> anyhow::Result<()> {
             r => break r.with_context(|| format!("could not run {}", file.display()))?,
         }
     };
-    let said = String::from_utf8_lossy(&out.stdout);
-    let said = said.trim();
-    if !out.status.success() || said != format!("sgw-agent {version}") {
+    // a binary that hangs must not hold postStart
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if started.elapsed() > VERSION_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("--version did not answer in {}s", VERSION_TIMEOUT.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut out = String::new();
+    if let Some(o) = child.stdout.take() {
+        use std::io::Read as _;
+        let _ = o.take(4096).read_to_string(&mut out);
+    }
+    let said = out.trim();
+    if !status.success() || said != format!("sgw-agent {version}") {
         bail!("it answers --version with {said:?}, not sgw-agent {version}");
     }
     Ok(())
@@ -150,7 +178,7 @@ pub fn remove(dir: &Path) -> bool {
 /// Write `bytes` beside the target, check that they run as `version`, then rename into place.
 pub fn install(dir: &Path, version: &str, bytes: &[u8]) -> anyhow::Result<PathBuf> {
     let target = dir.join(NAME);
-    let tmp = dir.join(format!(".{NAME}.new.{}", std::process::id()));
+    let tmp = dir.join(format!("{STAGED}{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let staged = (|| {
         let mut f = std::fs::OpenOptions::new()
@@ -172,19 +200,22 @@ pub fn install(dir: &Path, version: &str, bytes: &[u8]) -> anyhow::Result<PathBu
     staged.map(|_| target)
 }
 
-async fn fetch(gw: &str, port: u16, own: &str, dir: &Path) -> anyhow::Result<Done> {
-    let http = reqwest::Client::builder()
+fn client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .no_proxy()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(60))
-        .build()?;
-    let base = format!("http://{gw}:{port}/api/agent");
+        .build()?)
+}
+
+/// What the gateway publishes, checked.
+async fn fetch_meta(http: &reqwest::Client, base: &str) -> anyhow::Result<Meta> {
     // postStart can run before the Web UI listens: retried for about ten seconds, as
     // /api/proxy-env is. A 404 (an older gateway) is an answer and is not retried
     let mut tries = 0;
     let r = loop {
         let last = tries >= 5;
-        match http.get(&base).send().await {
+        match http.get(base).send().await {
             Ok(r) if r.status().is_server_error() && !last => {}
             Ok(r) => break r,
             Err(e) if last => return Err(e).context("GET /api/agent"),
@@ -204,17 +235,29 @@ async fn fetch(gw: &str, port: u16, own: &str, dir: &Path) -> anyhow::Result<Don
         .await
         .context("the gateway's /api/agent is not the answer expected")?;
     check_meta(&meta)?;
+    Ok(meta)
+}
+
+async fn fetch(gw: &str, port: u16, own: &str, dir: &Path) -> anyhow::Result<Done> {
+    let http = client()?;
+    let base = format!("http://{gw}:{port}/api/agent");
+    let meta = fetch_meta(&http, &base).await?;
     if meta.version == own {
         return Ok(Done::Same(meta.version));
     }
     check_dir(dir)?;
+    for e in std::fs::read_dir(dir)?.flatten() {
+        if e.file_name().to_string_lossy().starts_with(STAGED) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
     let installed = dir.join(NAME);
     if sha256_of(&installed).is_some_and(|h| h.eq_ignore_ascii_case(&meta.sha256))
         && check_runs_as(&installed, &meta.version).is_ok()
     {
         return Ok(Done::Kept(meta.version));
     }
-    let r = http
+    let mut r = http
         .get(format!("{base}/{NAME}"))
         .send()
         .await
@@ -225,31 +268,37 @@ async fn fetch(gw: &str, port: u16, own: &str, dir: &Path) -> anyhow::Result<Don
             r.status().as_u16()
         );
     }
-    if r.content_length().is_some_and(|n| n > MAX_SIZE) {
-        bail!("the gateway sent more than {MAX_SIZE} bytes");
+    // no more than the published size (itself at most MAX_SIZE) is ever held, chunked or not
+    let mut bytes = Vec::new();
+    while let Some(c) = r.chunk().await.context("GET /api/agent/sgw-agent")? {
+        if (bytes.len() + c.len()) as u64 > meta.size {
+            bail!(
+                "the gateway sent more than the {} bytes it published",
+                meta.size
+            );
+        }
+        bytes.extend_from_slice(&c);
     }
-    let bytes = r.bytes().await.context("GET /api/agent/sgw-agent")?;
     check_bytes(&meta, &bytes)?;
     install(dir, &meta.version, &bytes)?;
     Ok(Done::Installed(meta.version))
 }
 
 /// Make `dir/sgw-agent` the gateway's, or remove it. `Some(path)` when the gateway's is there to
-/// hand over to; `None` when this image's own is the one to use. Every outcome is one line.
+/// hand over to; `None` when this image's own is the one to use. Every outcome is one line, and
+/// a gateway on another version than this image says so on every start (#521).
 pub async fn ensure(dir: &Path, gw: &str, port: u16, own: &str) -> Option<PathBuf> {
-    // the installed copy run as `setup` by hand (it is first on PATH): it is the gateway's
-    // already, and would otherwise see its own version and remove itself
     let me = std::env::current_exe().and_then(|p| p.canonicalize());
     let installed = dir.join(NAME).canonicalize();
-    if let (Ok(me), Ok(installed)) = (me, installed) {
-        if me == installed {
-            println!(
-                "[agent] sgw-agent: this is the gateway's {own}, installed in {}",
-                dir.display()
-            );
-            return None;
-        }
+    if matches!((&me, &installed), (Ok(m), Ok(i)) if m == i) {
+        self_run(gw, port, own).await;
+        return None;
     }
+    let notice = |v: &str| {
+        if let Some(l) = super::relay::version_notice(v, own) {
+            println!("{l}");
+        }
+    };
     match fetch(gw, port, own, dir).await {
         Ok(Done::Same(v)) => {
             remove(dir);
@@ -257,6 +306,7 @@ pub async fn ensure(dir: &Path, gw: &str, port: u16, own: &str) -> Option<PathBu
             None
         }
         Ok(Done::Kept(v)) => {
+            notice(&v);
             println!(
                 "[agent] sgw-agent: the gateway's {v} is in place ({})",
                 dir.join(NAME).display()
@@ -264,6 +314,7 @@ pub async fn ensure(dir: &Path, gw: &str, port: u16, own: &str) -> Option<PathBu
             Some(dir.join(NAME))
         }
         Ok(Done::Installed(v)) => {
+            notice(&v);
             println!(
                 "[agent] sgw-agent: installed the gateway's {v} ({}); this image has {own}",
                 dir.join(NAME).display()
@@ -282,13 +333,35 @@ pub async fn ensure(dir: &Path, gw: &str, port: u16, own: &str) -> Option<PathBu
     }
 }
 
-/// Run the rest of the setup with the gateway's sgw-agent; its exit code.
-pub fn hand_over(bin: &Path, gateway: Option<std::net::Ipv4Addr>) -> anyhow::Result<i32> {
-    let mut c = Command::new(bin);
-    c.arg("setup").env(HANDED_OVER, "1");
-    if let Some(ip) = gateway {
-        c.args(["--gateway", &ip.to_string()]);
+/// The installed copy run as `setup` by hand (it is first on PATH, `sudo -i`): it neither
+/// replaces nor removes itself, and points at the image's copy when the gateway has moved on.
+async fn self_run(gw: &str, port: u16, own: &str) {
+    let base = format!("http://{gw}:{port}/api/agent");
+    let meta = match client() {
+        Ok(http) => fetch_meta(&http, &base).await,
+        Err(e) => Err(e),
+    };
+    match meta {
+        Ok(m) if m.version == own => {
+            println!("[agent] sgw-agent: this is the gateway's {own}, installed by setup")
+        }
+        Ok(m) => println!(
+            "[agent] sgw-agent: this copy is {own}, the gateway runs {}: run /usr/local/bin/sgw-agent setup to install the gateway's",
+            m.version
+        ),
+        Err(e) => println!(
+            "[agent] sgw-agent: this copy is {own}; could not ask the gateway for its version: {e:#}"
+        ),
     }
+}
+
+/// Run the rest of the setup with the gateway's sgw-agent; its exit code.
+/// `gateway` is the address this setup found and already pointed DNS and the route at.
+pub fn hand_over(bin: &Path, gateway: std::net::Ipv4Addr) -> anyhow::Result<i32> {
+    let mut c = Command::new(bin);
+    c.arg("setup")
+        .env(HANDED_OVER, "1")
+        .args(["--gateway", &gateway.to_string()]);
     let st = c
         .status()
         .with_context(|| format!("could not run {}", bin.display()))?;

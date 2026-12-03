@@ -142,11 +142,18 @@ pub async fn run(opts: Options) -> anyhow::Result<i32> {
     // #742: the gateway's own sgw-agent, and the rest of the setup by it, so the guide and the
     // commands it saves are its version's too. This image's copy goes on when that fails
     if std::env::var_os(from_gateway::HANDED_OVER).is_none() {
+        #[cfg(not(feature = "test-hooks"))]
         let own = env!("CARGO_PKG_VERSION");
+        // a test runs the real binary as if this image were on another version
+        #[cfg(feature = "test-hooks")]
+        let own = std::env::var("SEKIMORE_TEST_AGENT_OWN_VERSION")
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string());
+        #[cfg(feature = "test-hooks")]
+        let own = own.as_str();
         if let Some(bin) =
             from_gateway::ensure(&s.agent_bin_dir, &gw.to_string(), s.webui_port, own).await
         {
-            match from_gateway::hand_over(&bin, opts.gateway) {
+            match from_gateway::hand_over(&bin, gw) {
                 Ok(0) => return Ok(0),
                 r => {
                     let why = match r {

@@ -266,8 +266,11 @@ fn hostile_requests_get_an_answer() {
                 0.0,
                 "x",
             );
+            // #742: no sgw-agent beside a unit test's binary, so its routes answer 404 here
+            // (relay/tests/webui.rs has them answer 200)
+            let missing = agent_bin::AGENT_ROUTES.contains(&route) && r.status == 404;
             assert!(
-                [200, 422, 500].contains(&r.status),
+                [200, 422, 500].contains(&r.status) || missing,
                 "{route}?{}: {}",
                 &q[..q.len().min(40)],
                 r.status
@@ -323,8 +326,9 @@ fn hostile_configs_get_an_answer() {
                 0.0,
                 "x",
             );
+            let missing = agent_bin::AGENT_ROUTES.contains(&route) && r.status == 404;
             assert!(
-                [200, 500].contains(&r.status),
+                [200, 500].contains(&r.status) || missing,
                 "{t:?} {route}: {}",
                 r.status
             );
@@ -597,7 +601,7 @@ fn a_hostile_proxy_line_is_served_inertly() {
         !r.body.iter().any(|&b| b < 0x20),
         "a raw control character in the answer"
     );
-    let body = String::from_utf8(r.body.clone()).unwrap();
+    let body = String::from_utf8(r.body.to_vec()).unwrap();
     assert!(
         body.contains("\\u001b]0;t\\u0007\\u0000\\b</script>"),
         "{}",

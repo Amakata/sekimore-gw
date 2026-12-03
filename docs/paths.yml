@@ -368,7 +368,7 @@ edges:
     to: gateway.webui
     proto: http/8080
     resolves: gateway.dns
-    verifies_peer: none
+    verifies_peer: "none: setup trusts the address it discovered, assuming no other container on the same L2 network can impersonate the gateway; #742 installs and runs the sgw-agent it serves on that assumption (checked for size, sha256 and --version, not a release signature)"
     presents: none (GET is open by design; no write endpoints since #217; #742 serves the gateway's own sgw-agent, which setup checks and installs)
     audit: none (uvicorn's access log until 0.3.0-alpha.4; serve logs each request at debug)
     impl: [relay/src/webui/mod.rs, relay/src/webui/agent_bin.rs, relay/src/agent_setup/from_gateway.rs]

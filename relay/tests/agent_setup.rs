@@ -524,9 +524,16 @@ async fn setup_installs_the_gateways_sgw_agent_and_hands_over_to_it() {
     let served: Served = Arc::new(std::sync::Mutex::new(Some((meta_for(&bin, "9.9.9"), bin))));
     let webui = fake_gateway(served).await;
     let b = bench();
+    // what an interrupted start left
+    std::fs::create_dir_all(&b.bin).unwrap();
+    std::fs::write(b.bin.join(".sgw-agent.new.999"), b"half").unwrap();
     let (code, out, err) = setup(&b, 1, webui).await;
     assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
     let own = env!("CARGO_PKG_VERSION");
+    assert!(!b.bin.join(".sgw-agent.new.999").exists());
+    // #521: the base's own version is still named, on this start and every one after
+    let notice = format!("[agent] WARNING: the gateway runs 9.9.9, this dev container {own}");
+    assert!(out.contains(&notice), "{out}");
     assert!(
         out.contains(&format!(
             "[agent] sgw-agent: installed the gateway's 9.9.9 ({}); this image has {own}",
@@ -551,6 +558,7 @@ async fn setup_installs_the_gateways_sgw_agent_and_hands_over_to_it() {
     let (code, out, _) = setup(&b, 1, webui).await;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("the gateway's 9.9.9 is in place"), "{out}");
+    assert!(out.contains(&notice), "{out}");
     assert!(b.home.join("handed-over").exists(), "{out}");
 }
 
@@ -566,7 +574,7 @@ async fn a_corrupt_or_mismatched_sgw_agent_is_refused_and_the_images_own_is_kept
         (
             "altered in transit",
             Some((meta_for(&good, "9.9.9"), altered.clone())),
-            "received",
+            "more than the",
         ),
         (
             "says another version",
@@ -671,11 +679,11 @@ async fn a_gateway_sgw_agent_whose_setup_fails_is_removed() {
 async fn the_installed_copy_run_by_hand_keeps_itself() {
     let own = env!("CARGO_PKG_VERSION");
     let real = std::fs::read(env!("CARGO_BIN_EXE_sgw-agent")).unwrap();
-    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+    let served: Served = Arc::new(std::sync::Mutex::new(Some((
         meta_for(&real, own),
         real.clone(),
-    )))))
-    .await;
+    ))));
+    let webui = fake_gateway(served.clone()).await;
     let b = bench();
     std::fs::create_dir_all(&b.bin).unwrap();
     let copy = b.bin.join("sgw-agent");
@@ -699,6 +707,78 @@ async fn the_installed_copy_run_by_hand_keeps_itself() {
     assert_eq!(out.status.code(), Some(0), "{stdout}");
     assert!(stdout.contains("this is the gateway's"), "{stdout}");
     assert!(copy.exists(), "removed itself: {stdout}");
+
+    // the gateway has moved on: the copy stays, and names the command that installs the new one
+    let other = fake_agent("9.9.9", 0);
+    *served.lock().unwrap() = Some((meta_for(&other, "9.9.9"), other));
+    let out = Command::new(&copy)
+        .env("HOME", &b.home)
+        .env("SEKIMORE_LANG", "en")
+        .env("SEKIMORE_AGENT_HOME", &b.home)
+        .env("SEKIMORE_AGENT_ENV_FILE", &b.env_file)
+        .env("SEKIMORE_PROXY_ENV_ROOT", &b.root)
+        .env("SEKIMORE_RELAY_API_PORT", "1")
+        .env("SEKIMORE_WEBUI_PORT", webui.to_string())
+        .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
+        .args(["setup", "--gateway", "127.0.0.1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "this copy is {own}, the gateway runs 9.9.9: run /usr/local/bin/sgw-agent setup"
+        )),
+        "{stdout}"
+    );
+    assert!(copy.exists(), "{stdout}");
+}
+
+/// #742 end to end with the real binary: this image "on" 0.0.1, the gateway serving the real
+/// sgw-agent of this build. It is installed, answers --version as published, and the setup it is
+/// handed runs to the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_real_sgw_agent_is_installed_and_runs_the_setup() {
+    let own = env!("CARGO_PKG_VERSION");
+    let real = std::fs::read(env!("CARGO_BIN_EXE_sgw-agent")).unwrap();
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+        meta_for(&real, own),
+        real.clone(),
+    )))))
+    .await;
+    let b = bench();
+    let me = sekimore_relay::agent_setup::files::current_user().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sgw-agent"))
+        .env("HOME", &b.home)
+        .env("SEKIMORE_LANG", "en")
+        .env("SEKIMORE_AGENT_USER", &me.name)
+        .env("SEKIMORE_AGENT_HOME", &b.home)
+        .env("SEKIMORE_AGENT_ENV_FILE", &b.env_file)
+        .env("SEKIMORE_PROXY_ENV_ROOT", &b.root)
+        .env("SEKIMORE_RELAY_API_PORT", "1")
+        .env("SEKIMORE_WEBUI_PORT", webui.to_string())
+        .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env("SEKIMORE_TEST_AGENT_OWN_VERSION", "0.0.1")
+        .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
+        .args(["setup", "--gateway", "127.0.0.1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains(&format!("installed the gateway's {own}")),
+        "{stdout}"
+    );
+    assert_eq!(std::fs::read(b.bin.join("sgw-agent")).unwrap(), real);
+    assert_eq!(installed_version(&b), Some(format!("sgw-agent {own}")));
+    // the handed-over setup is the real one, and it does not fetch again
+    assert_eq!(
+        stdout.matches("[agent] Starting agent setup...").count(),
+        2,
+        "{stdout}"
+    );
+    assert_eq!(stdout.matches("[agent] sgw-agent:").count(), 1, "{stdout}");
+    assert!(stdout.contains("[agent] Setup complete"), "{stdout}");
 }
 
 /// #742: a Web UI that starts listening a few seconds after setup asks is waited for; the install
