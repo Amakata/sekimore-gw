@@ -79,6 +79,8 @@ struct Jira {
     no_components: bool,
     /// #714: the related issues' lookup is refused (400)
     refuse_lookup: bool,
+    /// #714 review: the lookup answers every issue, whatever ids it asks for
+    lookup_all: bool,
     /// #694 Q8: a Cloud site without `/priority/search`
     no_priority_search: bool,
     /// #701 review: (key, total): after the first read of its comments, the issue has this many
@@ -424,7 +426,7 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             let issues: Vec<Value> = j
                 .issues
                 .values()
-                .filter(|i| ids.contains(&i["id"].as_str().unwrap()))
+                .filter(|i| j.lookup_all || ids.contains(&i["id"].as_str().unwrap()))
                 .cloned()
                 .collect();
             if cloud {
@@ -4689,5 +4691,150 @@ async fn a_custom_field_s_secret_is_masked() {
                 "{out}"
             );
         }
+    }
+}
+
+/// The related issues' lookups sent: their query and body.
+fn lookups(r: &Run) -> Vec<Seen> {
+    seen(r)
+        .into_iter()
+        .filter(|s| {
+            s.method == "POST"
+                && s.body["jql"]
+                    .as_str()
+                    .is_some_and(|q| q.contains("id in ("))
+        })
+        .collect()
+}
+
+/// #714 review: the lookup is the target's condition first (by type id where the target
+/// narrows by type), then the ids, each once; Cloud asks for them reconciled. A Jira that
+/// answers more than was asked adds nothing; more than 100 related issues count the rest; a
+/// target narrowed by type counts the other types. Cloud's raw body is the ADF, as JSON.
+#[tokio::test]
+async fn the_related_issues_lookup_is_the_target_s_and_bounded() {
+    for cloud in [true, false] {
+        let r = start_with(
+            cloud,
+            None,
+            "        ops-t: { project: OPS, read_types: [Task], allow: [read] }\n",
+        )
+        .await;
+        related_issue(&r, cloud);
+        let cli = agent_cli(&r.f).await;
+        let show = |t: &'static str, k: &'static str| {
+            [
+                "jira", "issue", "show", "--target", t, "--key", k, "--format", "text",
+            ]
+        };
+        let (code, out, err) = sgw_agent(&cli, &show("ops", "OPS-1")).await;
+        assert_eq!(code, 0, "{err}");
+        let l = lookups(&r);
+        assert_eq!(l.len(), 1);
+        let q = l[0].body["jql"].as_str().unwrap();
+        assert!(
+            q.starts_with(
+                "project = \"OPS\" AND (labels is EMPTY OR labels not in (\"secret\")) AND "
+            ),
+            "{q}"
+        );
+        // OPS-3 the parent, OPS-4 and OPS-2 sub-tasks and links (once each), OTHER-1
+        let ids = q
+            .split("id in (")
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap();
+        assert_eq!(ids, "3, 6, 2, 4", "{q}");
+        assert_eq!(
+            l[0].body.get("reconcileIssues"),
+            cloud.then(|| json!([3, 6, 2, 4])).as_ref(),
+            "{}",
+            l[0].body
+        );
+
+        // a Jira answering every issue: the same, nothing more
+        r.jira.lock().unwrap().lookup_all = true;
+        let (_, all, _) = sgw_agent(&cli, &show("ops", "OPS-1")).await;
+        assert_eq!(all, out);
+        assert_eq!(outside_named(&all), None, "{all}");
+        r.jira.lock().unwrap().lookup_all = false;
+
+        // narrowed to Task: the Epic parent and the Bug are outside, by type id in the query
+        let (code, out, err) = sgw_agent(&cli, &show("ops-t", "OPS-1")).await;
+        assert_eq!(code, 0, "{err}");
+        let q = lookups(&r).pop().unwrap().body["jql"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            q.starts_with("project = \"OPS\" AND issuetype in (10001) AND "),
+            "{q}"
+        );
+        assert!(
+            out.contains("\nparent: an issue outside the target\n")
+                && out.contains(
+                    "\n- OPS-4 [In Progress] summary of OPS-4\n- 1 sub-task outside the target\n"
+                )
+                && !out.contains("OPS-3 ["),
+            "{out}"
+        );
+
+        // Cloud's raw body: the ADF, which parses back
+        if cloud {
+            let (_, raw, _) = sgw_agent(
+                &cli,
+                &[
+                    "jira", "issue", "show", "--target", "ops", "--key", "OPS-1", "--format", "raw",
+                ],
+            )
+            .await;
+            let body = raw
+                .split("\ndescription:\n")
+                .nth(1)
+                .unwrap()
+                .split("\n\nsub-tasks:")
+                .next()
+                .unwrap();
+            let v: Value = serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {body}"));
+            assert_eq!(v["type"], "doc");
+        }
+
+        // 101 sub-tasks in the target: 100 looked up, one counted
+        {
+            let mut j = r.jira.lock().unwrap();
+            let mut subs = Vec::new();
+            for n in 100..201 {
+                let key = format!("OPS-{n}");
+                let i = issue(1000 + n, &key, "Task", &[]);
+                subs.push(json!({"id": i["id"], "key": key, "fields": {"summary": i["fields"]["summary"]}}));
+                j.issues.insert(key, i);
+            }
+            let f = &mut j.issues.get_mut("OPS-3").unwrap()["fields"];
+            f["subtasks"] = json!(subs);
+        }
+        let (code, out, err) = sgw_agent(&cli, &show("ops", "OPS-3")).await;
+        assert_eq!(code, 0, "{err}");
+        let q = lookups(&r).pop().unwrap().body["jql"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ids = q
+            .split("id in (")
+            .nth(1)
+            .unwrap()
+            .split(')')
+            .next()
+            .unwrap();
+        assert_eq!(ids.split(", ").count(), 100, "{q}");
+        assert!(q.contains("id in (1100, ") && !q.contains("1200"), "{q}");
+        assert_eq!(out.matches("\n- OPS-").count(), 100, "{out}");
+        assert!(
+            out.contains(
+                "\n- OPS-199 [Open] summary of OPS-199\n- 1 sub-task outside the target\n"
+            ),
+            "{out}"
+        );
     }
 }

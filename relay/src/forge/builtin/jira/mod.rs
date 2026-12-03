@@ -1402,9 +1402,13 @@ fn related_line(v: &Value) -> String {
     )
 }
 
-/// A value on one line: control characters (a newline too) as spaces.
+/// A value on one line: control characters (a newline too) as spaces; the characters a body
+/// drops ([`markdown::hidden`]) dropped.
 fn one_line(v: &str) -> String {
-    v.replace(|c: char| c.is_control(), " ")
+    v.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| !markdown::hidden(*c))
+        .collect()
 }
 
 fn limit(call: &Call<'_>) -> Result<i64, WireError> {
@@ -2432,20 +2436,29 @@ impl Jira {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
         };
-        let Ok(jql) = jql::wrap_with(
+        let jql = match jql::wrap_with(
             &constraint,
             "",
             &[format!("id in ({})", ids.join(", "))],
             false,
-        ) else {
-            return Ok(Vec::new());
+        ) {
+            Ok(q) => q,
+            Err(e) => {
+                // counted, not named: the audit has why
+                api.call
+                    .upstream
+                    .note(&format!("the related issues' query: {e}"));
+                return Ok(Vec::new());
+            }
         };
         let fields: Vec<&str> = BASE_FIELDS.to_vec();
         let max = ids.len();
         let (path, body) = if api.cloud {
+            // Cloud's search can lag a change; these ids are read as they are now
+            let reconcile: Vec<u64> = ids.iter().filter_map(|i| i.parse().ok()).collect();
             (
                 "/search/jql",
-                json!({"jql": jql, "maxResults": max, "fields": fields}),
+                json!({"jql": jql, "maxResults": max, "fields": fields, "reconcileIssues": reconcile}),
             )
         } else {
             (
@@ -2632,14 +2645,16 @@ impl Jira {
             match allowed.as_slice() {
                 [] => return Err(not_allowed()?),
                 [id] if found.len() == 1 => pairs.push((id.to_string(), value)),
-                ids => return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    format!(
+                ids => {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        format!(
                         "--set {name:?}: Jira has {} custom fields by that name; write the id ({})",
                         found.len(),
                         ids.join(", ")
                     ),
-                )),
+                    ))
+                }
             }
         }
         // #678: Cloud takes a paragraph (multi-line text) custom field in ADF only
