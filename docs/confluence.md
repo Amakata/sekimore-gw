@@ -33,6 +33,7 @@ Data Center; the agent's commands are the same for both.
          deployment: cloud                 # or datacenter
          # attachment_max: 20971520        # the largest attachment returned, bytes (20 MiB)
          # path: /confluence               # Data Center under a context path
+         # rate: { per_second: 10, burst: 20 }  # calls to Confluence (default; 429s: docs/sidecar-protocol.md)
          credentials:                      # Cloud
            email: "{confluence/email}"
            api_token: "{confluence/api_token}"

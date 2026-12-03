@@ -32,6 +32,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
          deployment: cloud                 # または datacenter
          # attachment_max: 20971520        # 返す添付ファイルの上限（バイト、既定 20 MiB）
          # path: /confluence               # コンテキストパスの下にある Data Center
+         # rate: { per_second: 10, burst: 20 }  # Confluence を呼ぶ速さ（既定値。429 は docs/sidecar-protocol.md）
          credentials:                      # Cloud
            email: "{confluence/email}"
            api_token: "{confluence/api_token}"
