@@ -362,10 +362,12 @@ fn cjk_wildcard(t: &str) -> bool {
 /// #699: what `page show` returns at a time, in characters, by default and at most
 const SHOW_MAX: usize = 30_000;
 const SHOW_MAX_MAX: i64 = 200_000;
+/// #727: what a reply to the gateway keeps free beside the page's whole text
+const REPLY_MARGIN: usize = 1024 * 1024;
 
-/// #699: the most headings an outline lists, and the characters of each it shows
-const OUTLINE_MAX: usize = 500;
-const HEADING_MAX: usize = 200;
+/// #699: the characters of each heading an outline shows (the gateway lists at most
+/// [`crate::forge::slice::OUTLINE_MAX`])
+const HEADING_MAX: usize = crate::forge::slice::HEADING_MAX;
 
 /// #714: what `page show` shows a page as
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -385,31 +387,27 @@ impl Format {
     }
 }
 
-/// #699: each of the character offsets `at` (ascending, the page's own headings) with the line
-/// of `text` that starts there, [`HEADING_MAX`] characters of it.
-fn line_headings(text: &str, at: &[usize]) -> Vec<(usize, String)> {
+/// #699: each of the character offsets `at` (ascending, the page's own headings) with where its
+/// line ends (#727) and the line, [`HEADING_MAX`] characters of it.
+fn line_headings(text: &str, at: &[usize]) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut want = at.iter().peekable();
     for (n, (b, _)) in text.char_indices().enumerate() {
         let Some(&&o) = want.peek() else { break };
         if o == n {
             want.next();
-            let line: String = text[b..]
-                .split('\n')
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(HEADING_MAX)
-                .collect();
-            out.push((n, line));
+            let whole = text[b..].split('\n').next().unwrap_or_default();
+            let line: String = whole.chars().take(HEADING_MAX).collect();
+            out.push((n, n + whole.chars().count(), line));
         }
     }
     out
 }
 
-/// #714: the headings of a storage-format body: where each `<h1>`–`<h6>` starts, in characters,
-/// and its text. One pass over the body; what is in a CDATA section or a comment is not markup.
-fn raw_headings(raw: &str) -> Vec<(usize, String)> {
+/// #714: the headings of a storage-format body: where each `<h1>`–`<h6>` starts and (#727) where
+/// its closing tag ends, in characters, and its text. One pass over the body; what is in a CDATA
+/// section or a comment is not markup.
+fn raw_headings(raw: &str) -> Vec<(usize, usize, String)> {
     let b = raw.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut chars, mut last) = (0usize, 0usize, 0usize);
@@ -439,7 +437,9 @@ fn raw_headings(raw: &str) -> Vec<(usize, String)> {
                 .chars()
                 .take(HEADING_MAX)
                 .collect();
-                out.push((at, text.trim_end().to_string()));
+                let close = rest.find('>').map_or(rest.len(), |g| g + 1);
+                let end = chars + raw[last..i + close].chars().count();
+                out.push((at, end, text.trim_end().to_string()));
                 open = None;
             }
             i += 1;
@@ -948,86 +948,63 @@ impl Confluence {
             ("text", text, heads)
         };
         data["format"] = json!(format.word());
-        let size = content.chars().count();
-        data["size"] = json!(size);
-        // #699: the headings only, each where it starts, to show a part from
-        if flag("outline") {
-            let listed: Vec<Value> = heads
-                .iter()
-                .take(OUTLINE_MAX)
-                .map(|(o, h)| json!({"offset": o, "heading": h}))
-                .collect();
-            // #714: the offsets are of this format
-            let again = match format {
-                Format::Markdown => String::new(),
-                f => format!(" --format {}", f.word()),
-            };
-            let mut message = format!(
-                "page {id} is {size} characters, {} headings; show a part from one with --offset <offset>{again}",
-                heads.len()
-            );
-            if listed.len() < heads.len() {
-                message.push_str(&format!(
-                    "; the first {} are listed: show the rest a part at a time",
-                    listed.len()
-                ));
-            }
-            let heads = listed;
-            data["outline"] = json!(heads);
-            return Ok(Outcome {
-                message: Some(message),
-                items: vec![item(&p, data)],
-                data: None,
-            });
-        }
-        // #699: a part at a time, `--max` characters from `--offset`
-        let offset = match call.args.get("offset").and_then(Value::as_i64) {
-            None => 0,
-            Some(n) if n >= 0 && (n as usize) <= size => n as usize,
-            Some(_) => {
-                return Err(bad(format!(
-                    "--offset: 0 to {size}, the page's size in characters"
-                )))
-            }
-        };
+        // #727: the whole text goes to the gateway, which masks it (when on) and only then cuts
+        // the part or lists the outline, offsets of the masked text
         let max = match call.args.get("max").and_then(Value::as_i64) {
             None => SHOW_MAX,
             Some(n) if (1..=SHOW_MAX_MAX).contains(&n) => n as usize,
             Some(_) => return Err(bad(format!("--max: 1 to {SHOW_MAX_MAX} characters"))),
         };
-        let shown: String = content.chars().skip(offset).take(max).collect();
-        let end = offset + shown.chars().count();
-        data[key] = json!(shown);
-        data["offset"] = json!(offset);
-        let part = end < size || offset > 0;
-        // #709: whether this reaches the page's end: true for the whole page and for the last
-        // part, false while more remains. `part`: not the whole page, whichever part it is: never
-        // a body to send back on its own
-        data["complete"] = json!(end >= size);
-        if part {
-            data["part"] = json!(true);
-        }
-        let message = part.then(|| {
-            let mut m = format!("page {id} is {size} characters; this is {offset} to {end}");
-            if end < size {
-                m.push_str(&format!(
-                    "; the next part: --offset {end}{}",
-                    match format {
-                        Format::Raw => " --format raw",
-                        Format::Text => " --format text (--outline for its headings)",
-                        Format::Markdown => " (--outline for its headings)",
-                    }
-                ));
-            }
-            if key == "storage" {
-                m.push_str(
-                    "; a part of the storage form is not a body to send back: join every part, each of the same version, first",
-                );
-            }
-            m
+        data[key] = json!(content);
+        // #727: the outline's first headings only; the gateway is told how many there are
+        let listed: Vec<Value> = if flag("outline") {
+            heads
+                .iter()
+                .take(crate::forge::slice::OUTLINE_MAX)
+                .map(|(o, e, h)| json!({"offset": o, "end": e, "heading": h}))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        data["slice"] = json!({
+            "key": key,
+            "offset": call.args.get("offset").and_then(Value::as_i64),
+            "max": max,
+            "label": format!("page {id}"),
+            "noun": "page",
+            "next": match format {
+                Format::Raw => " --format raw",
+                Format::Text => " --format text (--outline for its headings)",
+                Format::Markdown => " (--outline for its headings)",
+            },
+            "note": if key == "storage" {
+                "; a part of the storage form is not a body to send back: join every part, each of the same version, first"
+            } else {
+                ""
+            },
+            "outline": flag("outline"),
+            // #714: the offsets are of this format
+            "outline_next": match format {
+                Format::Markdown => String::new(),
+                f => format!(" --format {}", f.word()),
+            },
+            "headings": listed,
+            "heading_count": heads.len(),
         });
+        // the whole text has to fit in one reply to the gateway, with room for the rest
+        let bytes = serde_json::to_vec(&data).map_or(usize::MAX, |b| b.len());
+        if bytes > crate::forge::sidecar::REPLY_CAP - REPLY_MARGIN {
+            return Err(fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "page {id} is too large to show: {bytes} bytes as {}, more than the {} a reply may hold",
+                    format.word(),
+                    crate::forge::sidecar::REPLY_CAP - REPLY_MARGIN
+                ),
+            ));
+        }
         Ok(Outcome {
-            message,
+            message: None,
             items: vec![item(&p, data)],
             data: None,
         })
