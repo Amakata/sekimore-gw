@@ -156,7 +156,8 @@ pub fn target_permissions(b: &dyn Builtin) -> Vec<String> {
 }
 
 /// `relay.sidecars.<name>`'s settings for a built-in, sent with every call: which host, under
-/// which path, which deployment. Held by the gateway; the sidecar keeps none of it between calls.
+/// which path, which deployment. Held by the gateway; the sidecar keeps none of it between calls
+/// but the rate its pace runs at (#718).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ServiceSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]

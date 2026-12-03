@@ -2092,13 +2092,15 @@ async fn a_rate_limit_is_said_with_its_wait_and_audited() {
     let asked = seen_count(&r);
     let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--json"]].concat()).await;
     assert_ne!(code, 0, "{out}");
-    // with --json too: an error is the same line on stderr, nothing on stdout
+    // with --json too: an error is the same line on stderr, nothing on stdout. The clock is the
+    // real one: some of the 30 s may have passed
     assert!(out.is_empty(), "{out}");
-    assert!(
-        err == "sgw-agent: rate limited by Redmine; retry after 30 s\n"
-            || err == "sgw-agent: rate limited by Redmine; retry after 29 s\n",
-        "{err}"
-    );
+    let n: u64 = err
+        .strip_prefix("sgw-agent: rate limited by Redmine; retry after ")
+        .and_then(|e| e.strip_suffix(" s\n"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{err}"));
+    assert!((20..=30).contains(&n), "{err}");
     assert_eq!(seen_count(&r), asked, "nothing sent while the wait lasts");
 }
 

@@ -192,7 +192,8 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `head X is not allowed` | The PR's head is outside `push`, or it refers to a fork. | Push the branch through the relay first, then open the PR from that branch. |
 | `merging #N is not allowed: its base branch X …` | The pull request targets a base outside `bases`. | Do not retarget it to get it merged. Ask a human to merge it. |
 | `merging #N is not allowed: its head X …` | The pull request was not opened from a branch you can push (someone else's branch, a bot's, or a fork). | Ask a human to merge it, or to set `merge_any_head` if you are meant to merge such pull requests. |
-| `rate limited by <service>; retry after N s` | The service (Jira, Confluence, Redmine) is rate limiting, or the sidecar is pacing calls to it. | Wait N seconds, then run it again. Make fewer calls at once rather than retrying in a loop. |
+| `rate limited by <service>; retry after N s` | The service (Jira, Confluence, Redmine) is rate limiting. | Wait N seconds, then run it again. Make fewer calls at once rather than retrying in a loop. |
+| `too many calls to <service> at once (…); retry after N s` | The sidecar is pacing calls to the service, which other calls are using now. | Wait N seconds, then run it again. Make fewer calls at once. |
 | `known_hosts … has no entry for X` | The gateway has no host key for the upstream. | **You cannot fix this.** The fix is `sgw login` on the host that runs Docker. Pass the whole message to a human. |
 | `no upstream token for …` | The operator has not logged the gateway in. | You cannot fix this either. The fix is `sgw login` on the host. |
 | `the secret store is locked …` | The gateway holds the token, but nobody has unlocked the store. | You cannot fix this either. The fix is `sgw unlock` on the host. A login does not help. |

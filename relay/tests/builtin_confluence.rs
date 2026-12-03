@@ -67,6 +67,8 @@ struct Mock {
     log: Vec<String>,
     /// The same, with the query
     full: Vec<String>,
+    /// #718: answer every request 429 with this Retry-After (an HTTP date)
+    limited: Option<String>,
     /// After this many requests to this path, move the page under the parent
     move_after: Option<(String, usize, String, String)>,
     comments: Vec<(String, String)>,
@@ -731,6 +733,15 @@ async fn mock_confluence(dep: Dep, state: Arc<Mutex<Mock>>) -> SocketAddr {
                             .strip_prefix(m.prefix.as_str())
                             .filter(|p| p.starts_with('/'))
                             .map(String::from);
+                        if let Some(at) = m.limited.clone() {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(429)
+                                    .header("retry-after", at)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
                         let (status, v) = match under {
                             None => (404, json!({"message": "not under the context path"})),
                             Some(_) if auth != want => (401, json!({"message": "unauthorized"})),
@@ -976,6 +987,29 @@ fn audit(r: &Run) -> String {
 }
 
 const BOTH: [Dep; 2] = [Dep::Cloud, Dep::DataCenter];
+
+/// #718: Confluence's 429 with Retry-After as an HTTP date is the agent's error with the wait.
+#[tokio::test]
+async fn a_429_says_confluence_s_wait() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(90);
+        r.mock.lock().unwrap().limited = Some(
+            jiff::fmt::rfc2822::DateTimePrinter::new()
+                .timestamp_to_rfc9110_string(&at)
+                .unwrap(),
+        );
+        let (code, resp) = call(&r, "/x/confluence/page/show", json!({"page": "10"}), "hb").await;
+        assert_eq!(code, 429, "{dep:?} {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        // the date is to the second, so the wait is 89 or 90 s
+        assert!(
+            e == "rate limited by Confluence; retry after 90 s"
+                || e == "rate limited by Confluence; retry after 89 s",
+            "{dep:?} {e}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn a_page_in_the_space_reads_as_text_and_an_include_brings_nothing_in() {

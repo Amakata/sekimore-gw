@@ -261,7 +261,7 @@ impl Pacer {
             format!(
                 "too many calls to {} at once (the sidecar paces them to {}/s); retry after {} s",
                 self.service,
-                per_second,
+                (per_second * 100.0).round() / 100.0,
                 seconds(wait)
             )
         }))
@@ -842,6 +842,66 @@ mod tests {
             }
         });
         (addr, seen)
+    }
+
+    /// Through the upstream client: once a command has written, its next request waits its turn
+    /// where a command that has not would be refused.
+    #[tokio::test]
+    async fn the_upstream_client_waits_after_a_write() {
+        let (addr, _) = limited_service(1000, "1").await;
+        let c = Manual::new();
+        let p = pacer(
+            &c,
+            Some(Rate {
+                per_second: 1.0,
+                burst: 1,
+            }),
+        );
+        let call = || async {
+            Upstream::new(Some("svc.example"), None, Some(&addr))
+                .await
+                .unwrap()
+                .plain_http()
+                .paced(p.clone())
+        };
+        let writer = call().await;
+        writer.send(Method::PUT, "/x", &[], None).await.unwrap();
+        // two waiting ahead: 3 s
+        for _ in 0..2 {
+            p.admit(MAX_WAIT).unwrap();
+        }
+        let e = call()
+            .await
+            .send(Method::GET, "/x", &[], None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "too many calls to Jira at once (the sidecar paces them to 1/s); retry after 3 s"
+        );
+        assert!(c.slept().is_empty());
+        writer.send(Method::GET, "/x", &[], None).await.unwrap();
+        assert_eq!(c.slept(), [Duration::from_secs(3)]);
+    }
+
+    /// The rate in a refusal is rounded: a header-derived rate is any fraction.
+    #[test]
+    fn a_refusal_rounds_the_rate() {
+        let c = Manual::new();
+        let p = pacer(&c, None);
+        p.observe(
+            200,
+            &headers(&[
+                ("x-ratelimit-fillrate", "10"),
+                ("x-ratelimit-interval-seconds", "60"),
+                ("x-ratelimit-remaining", "0"),
+            ]),
+        );
+        let e = p.admit(MAX_WAIT).unwrap_err();
+        assert_eq!(
+            e.message,
+            "too many calls to Jira at once (the sidecar paces them to 0.17/s); retry after 6 s"
+        );
     }
 
     /// Through the upstream client: a service that 429s after a burst. Its headers slow the
