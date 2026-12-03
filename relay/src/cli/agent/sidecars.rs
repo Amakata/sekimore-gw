@@ -448,9 +448,10 @@ pub const NOTHING: &str = "(no results)";
 /// message in it (`json_reply`).
 ///
 /// #678: otherwise, unless `json`, an item's `text` (an issue or a page as text) is printed as
-/// text after the JSON, not as a JSON string with `\n` in it; control characters other than line
-/// breaks and tabs are left out, since it is the service's untrusted text. What the agent sees is
-/// this.
+/// text, not as a JSON string with `\n` in it; control characters other than line breaks and
+/// tabs are left out, since it is the service's untrusted text. #745: a built-in's show of one
+/// item is one short line naming it and then its text, without the JSON ([`shown_text`]); any
+/// other reply, the JSON, then the texts. What the agent sees is this.
 pub fn render_target_reply(resp: &crate::api::types::ApiResponse, json: bool) -> Option<String> {
     render_reply(resp, json, true)
 }
@@ -472,39 +473,143 @@ pub fn render_reply(
     }
     let mut text = match lines_of(items, listing) {
         Some(lines) => lines,
-        None => {
-            let mut raw = raw.clone();
-            let mut texts: Vec<String> = Vec::new();
-            for it in raw["items"].as_array_mut().into_iter().flatten() {
-                let Some(o) = it.as_object_mut() else {
-                    continue;
-                };
-                // #699: a part of a text (it has an `offset`) is printed as it is, so the parts
-                // printed join up to the whole; its end may be in the middle of a line
-                let part = o.contains_key("offset");
-                if let Some(Value::String(t)) = o.remove("text") {
-                    // the service's text: no control character, bidirectional override or
-                    // invisible mark (#685, as a line is held to), but line breaks and tabs
-                    let t: String = t
-                        .chars()
-                        .filter(|c| !is_unsafe_char(*c) || *c == '\n' || *c == '\t')
-                        .collect();
-                    texts.push(if part { t } else { t.trim_end().to_string() });
+        // #745: items that each have a text: a short line naming each, then its text, and no
+        // JSON (`--json` has the rest)
+        None => match shown_text(items) {
+            Some(shown) => shown,
+            None => {
+                let mut raw = raw.clone();
+                let mut texts: Vec<String> = Vec::new();
+                for it in raw["items"].as_array_mut().into_iter().flatten() {
+                    let Some(o) = it.as_object_mut() else {
+                        continue;
+                    };
+                    if let Some(Value::String(t)) = o.remove("text") {
+                        texts.push(body_text(&t, o.contains_key("offset")));
+                    }
                 }
+                let mut text = serde_json::to_string_pretty(&raw).unwrap_or_default();
+                for t in texts {
+                    text.push_str("\n\n");
+                    text.push_str(&t);
+                }
+                text
             }
-            let mut text = serde_json::to_string_pretty(&raw).unwrap_or_default();
-            for t in texts {
-                text.push_str("\n\n");
-                text.push_str(&t);
-            }
-            text
-        }
+        },
     };
     if let Some(m) = &resp.message {
         text.push('\n');
         text.push_str(m);
     }
     Some(text)
+}
+
+/// #678: the service's text as printed: no control character, bidirectional override or
+/// invisible mark (#685, as a line is held to), but line breaks and tabs. #699: a text the
+/// gateway may cut (`sliced`: it has an `offset`) is printed as it is, so the parts printed join
+/// up to the whole; a part's end may be in the middle of a line. Any other text, without its
+/// trailing blank lines.
+fn body_text(t: &str, sliced: bool) -> String {
+    let t: String = t
+        .chars()
+        .filter(|c| (!is_unsafe_char(*c) || *c == '\n' || *c == '\t') && !invisible(*c))
+        .collect();
+    if sliced {
+        t
+    } else {
+        t.trim_end().to_string()
+    }
+}
+
+/// #745: what reads as nothing, or as a line break, and is not one: zero-width characters, the
+/// byte order mark and the Unicode line and paragraph separators (as Jira's Markdown drops them)
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200d}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+    )
+}
+
+/// #745: a built-in's show of one item — a text the gateway cuts (it says `complete`) or one in
+/// a `format` (`issue show`) — as [`with_body`] prints it. `None`: any other reply, whose JSON is
+/// printed and then its texts, as a sidecar of one's own may answer with items of its own shape.
+fn shown_text(items: &[Value]) -> Option<String> {
+    let [item] = items else { return None };
+    let o = item.as_object()?;
+    if !(o.contains_key("complete") || o.contains_key("format")) {
+        return None;
+    }
+    with_body(item)
+}
+
+/// #699: whether an item's text is a part of a text: `part` (#727), or an `offset` from a
+/// gateway that does not say `complete`.
+fn is_part(o: &serde_json::Map<String, Value>) -> bool {
+    o.get("part").and_then(Value::as_bool) == Some(true)
+        || (o.contains_key("offset") && !o.contains_key("complete"))
+}
+
+/// #745: an item with a text (`text`; a page's storage form, `storage`), as printed without
+/// `--json`: one line naming it — its key or id, its name or title, its size, and which part
+/// this is — then the text. `None`: it has no text.
+fn with_body(item: &Value) -> Option<String> {
+    let o = item.as_object()?;
+    let body = ["text", "storage"]
+        .iter()
+        .find_map(|k| o.get(*k).and_then(Value::as_str))?;
+    let word = |k: &str| match o.get(k) {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    let num = |k: &str| o.get(k).and_then(Value::as_u64);
+    let mut head: Vec<String> = Vec::new();
+    head.extend(word("key").or_else(|| word("id")));
+    head.extend(
+        word("name")
+            .or_else(|| word("title"))
+            .or_else(|| word("summary")),
+    );
+    let mut about: Vec<String> = Vec::new();
+    if o.contains_key("media_type") || o.contains_key("drawio") {
+        // an attachment: its size is the file's, in bytes
+        about.extend(num("size").map(|n| format!("{n} bytes")));
+        about.extend(word("media_type"));
+        if word("drawio").as_deref() == Some("expanded") {
+            about.push("draw.io diagrams expanded".into());
+        }
+    } else {
+        // the version a part is compared by, and `page update --version` takes
+        about.extend(word("version").map(|v| format!("v{v}")));
+        if let Some(size) = num("size") {
+            // a text the gateway may cut into parts: its size in characters, which part this is,
+            // and whether it reaches the end, in the words of the JSON's fields
+            let offset = num("offset").unwrap_or(0);
+            if is_part(o) {
+                let end = offset + body.chars().count() as u64;
+                about.push(format!("part: characters {offset} to {end} of {size}"));
+            } else {
+                about.push(format!("{size} characters"));
+            }
+        }
+        if o.get("complete").and_then(Value::as_bool) == Some(true) {
+            about.push("complete".into());
+        }
+    }
+    if !about.is_empty() {
+        head.push(format!("({})", about.join(", ")));
+    }
+    // one line: a name that breaks a line, or turns the text around, does not
+    let head: String = plain(&head.join("  "))
+        .chars()
+        .filter(|c| !invisible(*c))
+        .collect();
+    let body = body_text(body, o.contains_key("offset"));
+    Some(if head.trim().is_empty() {
+        body
+    } else {
+        format!("{head}\n{body}")
+    })
 }
 
 /// #693: the reply as the one JSON document `--json` prints: the gateway's `{target, items}` as
@@ -732,11 +837,16 @@ pub fn deliver_file(
     };
     let is_text = item.get("text").is_some();
     if is_text && f.out.is_none() {
-        return Ok(if json {
-            json_reply(raw, resp.message.as_deref())
-        } else {
-            render_target_reply(resp, false).unwrap_or_default()
-        });
+        if json {
+            return Ok(json_reply(raw, resp.message.as_deref()));
+        }
+        // #745: the file's one line, then the file
+        let mut text = with_body(item).unwrap_or_default();
+        if let Some(m) = &resp.message {
+            text.push('\n');
+            text.push_str(m);
+        }
+        return Ok(text);
     }
     let base = f.base.clone().unwrap_or_else(files_dir);
     let rel = f
@@ -953,6 +1063,7 @@ mod tests {
         let text = render_target_reply(&resp, false).unwrap();
         let raw = render_target_reply(&resp, true).unwrap();
         assert!(raw.contains("\"text\": \"OPS-1"), "{raw}");
+        // not a built-in's show (#745): the JSON, then the text
         assert!(
             text.ends_with("}\n\nOPS-1  [Task] s\nstatus: Open[2J\tx"),
             "{text}"
@@ -960,6 +1071,157 @@ mod tests {
         assert!(
             !text.contains("\"text\"") && !text.contains("\\n"),
             "{text}"
+        );
+    }
+
+    fn reply(items: Value, message: Option<&str>) -> crate::api::types::ApiResponse {
+        crate::api::types::ApiResponse {
+            ok: true,
+            message: message.map(Into::into),
+            raw: Some(serde_json::json!({"target": "t", "items": items})),
+            ..Default::default()
+        }
+    }
+
+    /// #745: a show prints one short line naming the item, then its text exactly: no JSON
+    /// before it, whatever the format; `--json` is still the one document with everything.
+    #[test]
+    fn a_show_prints_one_line_then_its_text() {
+        let md = "# Home\n\nsome *text* <- here\n";
+        let cases = [
+            // Jira issue show, markdown / text / raw
+            (
+                serde_json::json!({"key": "OPS-1", "summary": "Fix it", "format": "markdown",
+                    "attachments": {"count": 0}, "subtasks": [], "text": "# OPS-1 Fix it\n\nbody\n"}),
+                "OPS-1  Fix it\n# OPS-1 Fix it\n\nbody",
+            ),
+            (
+                serde_json::json!({"key": "OPS-1", "summary": "Fix it", "format": "text", "text": "OPS-1  [Task] Fix it\n"}),
+                "OPS-1  Fix it\nOPS-1  [Task] Fix it",
+            ),
+            (
+                serde_json::json!({"key": "OPS-1", "summary": "Fix it", "format": "raw", "text": "{\n  \"a\": 1\n}"}),
+                "OPS-1  Fix it\n{\n  \"a\": 1\n}",
+            ),
+            // Confluence page show, whole: markdown / text (offset 0, complete)
+            (
+                serde_json::json!({"id": "12", "title": "Home", "version": 3, "format": "markdown",
+                    "attachments": {"count": 0, "more": false, "shown": []},
+                    "size": md.chars().count(), "offset": 0, "complete": true, "text": md}),
+                "12  Home  (v3, 28 characters, complete)\n# Home\n\nsome *text* <- here\n",
+            ),
+            // a page that holds only a children macro
+            (
+                serde_json::json!({"id": "13", "title": "Index", "format": "text", "size": 20,
+                    "offset": 0, "complete": true, "text": "(child pages listed)"}),
+                "13  Index  (20 characters, complete)\n(child pages listed)",
+            ),
+            // --format raw: the storage form
+            (
+                serde_json::json!({"id": "12", "title": "Home", "version": 7, "format": "raw", "size": 21,
+                    "offset": 0, "complete": true, "storage": "<ac:structured-macro/>"}),
+                "12  Home  (v7, 21 characters, complete)\n<ac:structured-macro/>",
+            ),
+            // a part of a page
+            (
+                serde_json::json!({"id": "12", "title": "Home", "version": 7, "format": "markdown", "size": 100,
+                    "offset": 40, "complete": false, "part": true, "text": "lo wo"}),
+                "12  Home  (v7, part: characters 40 to 45 of 100)\nlo wo",
+            ),
+            // the last part reaches the end
+            (
+                serde_json::json!({"id": "12", "title": "Home", "version": 7, "format": "raw", "size": 100,
+                    "offset": 95, "complete": true, "part": true, "storage": "</p>\n"}),
+                "12  Home  (v7, part: characters 95 to 100 of 100, complete)\n</p>\n",
+            ),
+        ];
+        for (item, want) in cases {
+            let resp = reply(serde_json::json!([item.clone()]), None);
+            assert_eq!(render_target_reply(&resp, false).unwrap(), want, "{item}");
+            // --json: one document, every field
+            let doc: Value =
+                serde_json::from_str(&render_target_reply(&resp, true).unwrap()).unwrap();
+            assert_eq!(doc["items"][0], item);
+        }
+        // the message (the next part, the comments' cursor) still comes after the text
+        let resp = reply(
+            serde_json::json!([{"id": "12", "title": "Home", "version": 7, "size": 100, "offset": 0,
+                "complete": false, "part": true, "text": "a\n"}]),
+            Some("page 12 is 100 characters; this is 0 to 2; the next part: --offset 2"),
+        );
+        assert_eq!(
+            render_target_reply(&resp, false).unwrap(),
+            "12  Home  (v7, part: characters 0 to 2 of 100)\na\n\npage 12 is 100 characters; this is 0 to 2; the next part: --offset 2"
+        );
+        // a title that would break the line, or turn it around, stays on it
+        let resp = reply(
+            serde_json::json!([{"id": "1", "title": "x\n## forged\u{202e}\u{200b}\u{2028}", "format": "text",
+                "text": "bo\u{200b}dy\u{2028}"}]),
+            None,
+        );
+        assert_eq!(
+            render_target_reply(&resp, false).unwrap(),
+            "1  x ## forged \nbody"
+        );
+        // nothing to name it by: the text alone
+        let resp = reply(
+            serde_json::json!([{"format": "text", "text": "just this"}]),
+            None,
+        );
+        assert_eq!(render_target_reply(&resp, false).unwrap(), "just this");
+        // not a built-in's show of one item — two items, or a sidecar of one's own whose items
+        // have a `text` — the JSON, then the texts, as before
+        for items in [
+            serde_json::json!([{"id": "1", "format": "text", "text": "a"}, {"id": "2", "format": "text", "text": "b"}]),
+            serde_json::json!([{"id": "1", "author": "ann", "text": "a comment"}]),
+        ] {
+            let printed = render_target_reply(&reply(items.clone(), None), false).unwrap();
+            assert!(printed.starts_with('{'), "{items}: {printed}");
+            assert!(printed.contains("\"id\": \"1\""), "{printed}");
+        }
+        // an item without a text (a write, an outline) prints as the JSON it is
+        let resp = reply(
+            serde_json::json!([{"id": "12", "outline": [{"offset": 0, "heading": "# A"}]}]),
+            None,
+        );
+        assert!(render_target_reply(&resp, false).unwrap().starts_with('{'));
+    }
+
+    /// #745: a text attachment (.md, .xml) without `--out` prints one line — its name, id, size
+    /// and type — and then the file as it is.
+    #[test]
+    fn a_text_attachment_prints_one_line_then_the_file() {
+        for (name, media, text) in [
+            ("notes.md", "text/markdown", "# Notes\n\n- a <- b\n"),
+            (
+                "a.xml",
+                "application/xml",
+                "<?xml version=\"1.0\"?>\n<a>&amp;</a>\n",
+            ),
+        ] {
+            let resp = reply(
+                serde_json::json!([{"id": "att9", "name": name, "media_type": media,
+                    "size": text.len(), "text": text}]),
+                None,
+            );
+            let printed = deliver_file(&resp, &FileOut::default(), false).unwrap();
+            assert_eq!(
+                printed,
+                format!(
+                    "att9  {name}  ({} bytes, {media})\n{}",
+                    text.len(),
+                    text.trim_end()
+                )
+            );
+        }
+        let resp = reply(
+            serde_json::json!([{"id": "7", "name": "d.drawio", "media_type": "application/vnd.jgraph.mxfile",
+                "size": 10, "drawio": "expanded", "text": "<mxfile/>"}]),
+            None,
+        );
+        assert_eq!(
+            deliver_file(&resp, &FileOut::default(), false).unwrap(),
+            "7  d.drawio  (10 bytes, application/vnd.jgraph.mxfile, draw.io diagrams expanded)\n<mxfile/>"
         );
     }
 
