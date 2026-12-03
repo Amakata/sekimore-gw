@@ -567,6 +567,19 @@ fn all_left_out(n: usize, next: Option<&str>, more: bool) -> String {
     }
 }
 
+/// #685 / #697: a page or an attachment outside the target, or not there: one answer, the
+/// gateway's own refusal at `/locate`, so neither the status nor the words tell them apart.
+fn not_in_target(call: &Call<'_>) -> WireError {
+    fail(
+        StatusCode::FORBIDDEN,
+        crate::forge::command::not_in_target(
+            call.sidecar,
+            call.command,
+            call.target().map(|t| t.name.as_str()).unwrap_or_default(),
+        ),
+    )
+}
+
 impl Confluence {
     fn settings(call: &Call<'_>) -> Result<Settings, WireError> {
         Settings::parse(&call.target()?.settings).map_err(|e| {
@@ -778,7 +791,8 @@ impl Confluence {
             .await?
             .filter(|p| p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()))
         else {
-            return Err(fail(StatusCode::NOT_FOUND, format!("page {id}: not found")));
+            // #685: as `/locate` refuses one outside the target, or not there
+            return Err(not_in_target(call));
         };
         let raw = p.body.as_deref().unwrap_or_default();
         let mut data = place(
@@ -916,7 +930,7 @@ impl Confluence {
         api.page(id, false)
             .await?
             .filter(|p| p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()))
-            .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("page {id}: not found")))
+            .ok_or_else(|| not_in_target(call))
     }
 
     /// #685: `page attachments`: one page of a page's attachments, a line each.
@@ -938,7 +952,7 @@ impl Confluence {
         let found = api
             .attachments(&id, limit as u64, cursor.as_deref())
             .await?
-            .ok_or_else(|| fail(StatusCode::NOT_FOUND, format!("page {id}: not found")))?;
+            .ok_or_else(|| not_in_target(call))?;
         let more = found.next.is_some();
         let next = found.next.and_then(|c| cursor::give(&key, c, ""));
         let message = match next {
@@ -998,12 +1012,8 @@ impl Confluence {
         let pick = att::pick(call)?;
         let api = Api::new(call)?;
         let p = self.readable(call, &api, &id).await?;
-        let missing = || {
-            fail(
-                StatusCode::NOT_FOUND,
-                format!("page {id} has no such attachment; page attachments lists them"),
-            )
-        };
+        // an attachment that is not this page's, or not there: as a page outside the target
+        let missing = || not_in_target(call);
         let a = self
             .find_attachment(&api, &id, &pick)
             .await?
@@ -1021,6 +1031,15 @@ impl Confluence {
         })?;
         match d.status {
             200..=299 => {}
+            300..=399 if d.relative => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Confluence redirected the download of {:?} to a page of its own (a sign-in page, as a rule): ask a human to check the credential with sgw check",
+                        a.name
+                    ),
+                ))
+            }
             300..=399 => {
                 return Err(fail(
                     StatusCode::BAD_GATEWAY,

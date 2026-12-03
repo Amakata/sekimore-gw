@@ -163,9 +163,10 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 #685。一覧は `read`、取得は `attachment` が要る。`attachment` は対象の `allow` に書かない限り無効。
 
-- `attachment get` はそのページ自身の添付ファイルの中から探し（`--id`、または `--name` に完全一致、無ければ `--name` に `.drawio` を付けた名前）、ページと名前からダウンロードする。ほかのページの添付ファイルの id は見つからない。対象の外のページは、存在しないページと同じく拒否する
+- `attachment get` はそのページ自身の添付ファイルの中から探し（`--id`、または `--name` に完全一致、無ければ `--name` に `.drawio` を付けた名前）、ページと名前からダウンロードする。ほかのページの添付ファイル、存在しない添付ファイル、対象の外のページや存在しないページの添付ファイルは、どれも同じ答え（対象の拒否、403、同じ文言）になる。対象の外へ移されたページの `page show` も同じ（以前は 404）
 - 上限は `relay.sidecars.<name>.attachment_max` バイト（既定 20 MiB、最大 23 MiB）。超えるものは拒否する（413）。一覧が大きさを示していればダウンロードの前に断る
-- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを表示し、ファイルは `--out` の場所にだけ書く。既存のファイルは `--force` なしでは上書きせず、`..` を含むパスとシステムのディレクトリの下には書かない
+- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを表示し、それ以外は `~/sekimore-files` の下に保存する（名前を安全にしたもの、または `--out <path>` でそのディレクトリの中）。既存のファイルは `--force` なしでは上書きしない。書いた場所はフルパスで示す。ほかの場所（ワークスペースも）には書かない
+- Confluence がダウンロードをリダイレクトしたときはたどらない。別のホストならそのホスト名を、Confluence 自身のページ（サインイン画面）なら認証情報の確認を促す
 - draw.io のファイル（`application/vnd.jgraph.mxfile`、`.drawio`、中身が `<mxfile`）は、圧縮された図を展開した XML で返す（`drawio: expanded`）。図形、線、ラベルを読める。draw.io マクロは図の名前を拡張子なしで持つ: `page show` の `[drawio: Login flow]` は `attachment get --name "Login flow"`
 - 中身はアップロードした人のもの。ページの本文と同じく信用しない
 
@@ -179,7 +180,7 @@ Attachments: 4
 5 more: page attachments --target handbook --page 123
 ```
 
-最初の 20 個まで。本文が使っているもの（画像、リンク、draw.io マクロ）には `referenced` を付ける。一覧を読めないときは 1 行でそう伝え、ページは表示する。項目の `attachments`（`count`、`more`、`shown`）にも同じものが入る。
+最初の 20 個まで。本文が使っているもの（画像、リンク、draw.io マクロ）には `referenced` を付ける。一覧を読めないときは 1 行でそう伝え、ページは表示する。部分ごとに表示するときは部分ごとに一覧を読み直すので、その間に添付ファイルが変わると `size` も変わる。部分どうしの `size` と `version` を比べる。項目の `attachments`（`count`、`more`、`shown`）にも同じものが入る。
 
 本文のテキストはリンク先も示す: リンクは `[text](page: <タイトル>)`、`[text](attachment: <ファイル>)`（ほかのページのものは `… on page: <タイトル>`）、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。図のマクロは自身のパラメータを付ける: draw.io の `diagramName`（`[drawio: <name>]`）、`mermaid`、`mermaid-cloud`、`mermaid-macro`、`mermaid-diagram` のうちファイルを指すもの（`filename`、`attachment`、`name`）。ほかのマクロのパラメータと、`inc-drawio`（ほかのページの図）のものは出さない。
 

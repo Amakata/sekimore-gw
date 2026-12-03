@@ -172,14 +172,19 @@ A target is one space. Its keys:
 names it.
 
 - `attachment get` looks for the attachment among that page's own (by `--id`, or `--name`
-  exactly, else `--name` with `.drawio` after it) and downloads it by the page and its name. An
-  id of another page's attachment is not found; a page outside the target is refused as a missing
-  one.
+  exactly, else `--name` with `.drawio` after it) and downloads it by the page and its name.
+  Another page's attachment, one not there, and any attachment of a page outside the target or
+  not there get one answer: the target's refusal (403), in the same words. `page show` of a page
+  that moved out of the target since it was located answers the same (it was a 404 before).
 - At most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at most 23 MiB); one
   larger is refused (413), before the download when the listing says its size.
 - Text (a text media type or extension, valid UTF-8) comes as `text`; anything else as
-  `content_base64`. `sgw-agent` prints text, and writes a file only where `--out` says: not over
-  an existing file without `--force`, never with `..` or under a system directory.
+  `content_base64`. `sgw-agent` prints text; anything else it saves under `~/sekimore-files`, by
+  its name made safe or at `--out <path>` inside that directory, never over an existing file
+  without `--force`, and prints the full path. Nothing is written elsewhere, the workspace
+  included.
+- A download Confluence redirects is not followed: to another host, the error names the host;
+  to a page of its own (a sign-in page), it says to check the credential.
 - A draw.io file (`application/vnd.jgraph.mxfile`, `.drawio`, or `<mxfile` content) comes as its
   XML with compressed diagrams expanded (`drawio: expanded`), so shapes, edges and labels can be
   read. The draw.io macro names its diagram without the extension: `[drawio: Login flow]` in
@@ -197,7 +202,9 @@ Attachments: 4
 ```
 
 The first 20, `referenced` where the page's own text uses it (an image, a link, a draw.io macro).
-When the list cannot be read, one line says so, and the page is still shown. The item carries the
+When the list cannot be read, one line says so, and the page is still shown. The list is read
+again with each part of a page shown in parts: if attachments changed meanwhile, the `size` does
+too; compare `size` and `version` across parts. The item carries the
 same as `attachments` (`count`, `more`, `shown`).
 
 The text also shows where things point: a link as `[text](page: <title>)`,

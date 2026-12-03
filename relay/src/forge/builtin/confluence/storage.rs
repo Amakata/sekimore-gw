@@ -551,8 +551,8 @@ pub fn referenced_attachments(src: &str) -> Vec<String> {
                         open = Some(f);
                     }
                 }
-                // inside `ri:attachment`: the file is that page's
-                "ri:page" | "ri:blog-post" => open = None,
+                // inside `ri:attachment`: the file is that page's (or that content's)
+                "ri:page" | "ri:blog-post" | "ri:content-entity" => open = None,
                 "ac:structured-macro" if !closed => {
                     drawio = matches!(t.attr("ac:name"), Some("drawio" | "drawio-sketch"));
                 }
@@ -721,6 +721,7 @@ mod tests {
             r#"<p><ac:image><ri:attachment ri:filename="theirs.png"><ri:page ri:content-title="Secret"/></ri:attachment></ac:image></p>"#,
             r#"<p><ac:image><ri:url ri:value="https://img.example/i.png"/></ac:image></p>"#,
             r#"<p><ac:link><ri:attachment ri:filename="spec.pdf"/></ac:link> and <ac:link><ri:attachment ri:filename="o.txt"><ri:page ri:content-title="Other"/></ri:attachment><ac:plain-text-link-body><![CDATA[that]]></ac:plain-text-link-body></ac:link></p>"#,
+            r#"<p><ac:link><ri:attachment ri:filename="else.pdf"><ri:content-entity ri:content-id="77"/></ri:attachment></ac:link></p>"#,
             r#"<ac:structured-macro ac:name="drawio"><ac:parameter ac:name="diagramName">Login flow</ac:parameter><ac:parameter ac:name="width">600</ac:parameter><ac:parameter ac:name="revision">3</ac:parameter></ac:structured-macro>"#,
             r#"<ac:structured-macro ac:name="inc-drawio"><ac:parameter ac:name="diagramName">Secret flow</ac:parameter><ac:parameter ac:name="pageId">21</ac:parameter></ac:structured-macro>"#,
             r#"<ac:structured-macro ac:name="mermaid-cloud"><ac:parameter ac:name="filename">seq.mmd</ac:parameter><ac:parameter ac:name="theme">dark</ac:parameter></ac:structured-macro>"#,
