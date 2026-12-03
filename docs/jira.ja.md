@@ -116,6 +116,31 @@ component 30001 API
   種別を id で、トランジションをその行き先のステータスの id で書ける。翻訳されたインスタンスでも設定に翻訳後の名前は要らない。
 - `--json` では `kind`、`id`（Redmine と同じく文字列）、`name`、`untranslated`。誤った `--kind` は Jira に問い合わせる前に拒否する。
 
+## 課題の表示（`issue show`）
+
+`issue show --format markdown|text|raw`（#714。既定は Markdown）:
+
+- `markdown`: フィールドの一覧（`- status: …`）、続いて `## Description`、`## Sub-tasks`、`## Links`、
+  `## Attachments`、`## Comments`（各コメントは `### 作成者 — 時刻`）。Cloud の ADF と Data Center の
+  wiki 記法を変換する: 見出し、リスト、タスクリスト、強調、リンク、言語付きのコード、パネルと引用、
+  表（結合セルは注記）、画像は `![名前](attachment: 名前)`（名前の無い Cloud の画像は
+  `![image](attachment)`）。本文の見出しは `####` から始める。本文で `#`〜`###`（後ろが空白かタブ）、
+  フェンス、文の下の `---` / `===` に読める行はエスケープするか離して、節を偽装できないようにする。
+  リンク先と画像名は区切りになる文字をエンコードするか除き、`<` は `&lt;` で出し、双方向・ゼロ幅・
+  行区切りの文字は除く。表は 64 列まで、本文は Markdown で 200,000 文字までで、切ったときはそう書く
+  （`--format raw` なら全体）。本文に書かれた課題キー、URL、メンションは書かれたまま出す（課題自身の本文のため）。
+- `text`: これまでどおりのプレーンテキストに、下のフィールドを加えたもの。
+- `raw`: Jira が保存している本文。Data Center は wiki 記法、Cloud は ADF の JSON。
+- どの形式でも Jira の標準フィールドを出す: 解決状況とその日時、コンポーネント、修正バージョンと
+  影響バージョン、期限、親、サブタスク、リンク（向きに合わせたリンク種別と相手の課題）、添付
+  （名前、大きさ、作成者、作成日時）。親・サブタスク・リンク先は、ターゲットの条件の下で 1 回の検索
+  （`id in (…)`）で引き、ルールに照らす。ターゲット内のものはキー、ステータス、要約で示し、それ以外は
+  数だけ（`2 links to issues outside the target`）。Jira がこの検索を拒んだら、すべて数える。
+- `--json` ではフィールドとして: `resolution`、`resolved`、`components`、`fix_versions`、
+  `affects_versions`、`due`、`parent`、`subtasks`、`links`、`outside_target`（数）、`attachments`、`format`。
+- コメントのページ送り（`--comments`、`--comments-offset`）はどの形式でも使える。`older:` / `newer:` の
+  行は、既定でない形式なら `--format` を含む。部分取得とアウトラインは無い。
+
 ## 最近の変更と人
 
 `issue list` と `issue search` は次を取る。組み合わせてよい（#673）。
@@ -238,7 +263,7 @@ component 30001 API
   聞く前に拒否する（#700）。JQL に文字列として入れる値はすべて引用し、引用符とバックスラッシュを
   エスケープする。
 - `issue show` は、ターゲット外の課題、Jira が見せない課題、存在しない課題を同じ答えで拒否する（`OPS-9 is not in the target ops`、#697）。`sgw-agent` はエラーで終わる。
-- `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクト（課題リンク、親）は `(not shown)`。ターゲット外の課題を名指しうるため。
+- `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクトは `(not shown)`。ターゲット外の課題を名指しうるため。`fields` の `parent`、`subtasks`、`issuelinks` はこの形では出さず、上のとおりターゲットに照らして出す。
 - `sgw check` はサインインのあと各ターゲットを確かめる。プロジェクトがあってサイドカーのアカウントから見えること、挙げた種別（名前か id）がすべてプロジェクトにあること。`transitions` は確かめない
   （Jira はトランジションを課題ごとに出し、ワークフローの API には管理者権限が要る）。
 - Jira が返すものは信頼できないテキスト。エージェントのガイドにそう書いてある。
@@ -272,6 +297,7 @@ component 30001 API
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components`（`id`、`name`） | `/2` で同じ |
 | リッチテキストのカスタムフィールド（`customfield_…` の `update`） | `GET /rest/api/3/field`（`schema.custom` が `…:textarea` なら ADF で送る） | 使わない |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
+| 表示: ターゲット内の関連課題 | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
 | 検索・一覧 | `POST /rest/api/3/search/jql`（`jql`、`maxResults`、`fields`、`nextPageToken`） | `POST /rest/api/2/search`（`jql`、`startAt`、`maxResults`、`fields`） |
 | コメント追加 | `POST /rest/api/3/issue/{id}/comment`（本文は ADF） | `POST /rest/api/2/issue/{id}/comment`（テキスト） |

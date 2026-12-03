@@ -121,6 +121,36 @@ component 30001 API
 - `--json` adds `kind`, `id` (a string, as Redmine's), `name`, `untranslated`. A bad `--kind` is refused before Jira is
   asked.
 
+## Showing an issue (`issue show`)
+
+`issue show --format markdown|text|raw` (#714; Markdown by default):
+
+- `markdown`: a head of fields (`- status: …`), then `## Description`, `## Sub-tasks`, `## Links`,
+  `## Attachments` and `## Comments` (`### author — time` each). Cloud's ADF and Data Center's
+  wiki markup are converted: headings, lists, task lists, emphasis, links, code with its
+  language, panels and quotes, tables (merged cells noted), images as
+  `![name](attachment: name)` (a Cloud image without a name as `![image](attachment)`). A body's
+  headings start at `####`; a body line that reads as `#` to `###` (a space or a tab after it),
+  as a fence, or as a `---` / `===` line under text is escaped or set apart, so a body cannot
+  forge a section. Link targets and image names are percent-encoded or stripped of what would
+  end them, `<` is printed as `&lt;`, and bidirectional, zero-width and line-separator
+  characters are dropped. A table shows at most 64 columns, and a body at most 200,000
+  characters as Markdown, each cut said (`--format raw` has it whole). Issue keys, URLs and
+  mentions written in a body are shown as written: they are the issue's own text.
+- `text`: plain text, as before, with the fields below.
+- `raw`: the bodies as Jira stores them: Data Center's wiki markup, Cloud's ADF as JSON.
+- Every format shows Jira's standard fields: resolution and its date, components, fix and
+  affects versions, due date, parent, sub-tasks, links (the link type in its direction, then the
+  other issue) and attachments (name, size, author, created). A parent, sub-task or linked issue
+  is looked up under the target's condition (one search, `id in (…)`) and held to its rule:
+  one in the target is shown with its key, status and summary; any other only counted
+  (`2 links to issues outside the target`). If Jira refuses the lookup, all are counted.
+- `--json` has them as fields: `resolution`, `resolved`, `components`, `fix_versions`,
+  `affects_versions`, `due`, `parent`, `subtasks`, `links`, `outside_target` (counts),
+  `attachments`, and `format`.
+- Comment paging (`--comments`, `--comments-offset`) works in every format; the `older:` /
+  `newer:` lines carry `--format` when it is not the default. There are no parts or outline.
+
 ## Recent change and people
 
 `issue list` and `issue search` take these, in any combination (#673):
@@ -261,8 +291,10 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   quotes and backslashes escaped.
 - `issue show` refuses an issue outside the target, one Jira does not show, and a missing one with
   the same answer (`OPS-9 is not in the target ops`, #697); `sgw-agent` exits with an error.
-- `issue show` prints a field the target names by its name or value; an object without one
-  (issue links, a parent) is `(not shown)`, since it can name issues outside the target.
+- `issue show` prints a field the target names by its name or value; an object without one is
+  `(not shown)`, since it can name issues outside the target. `parent`, `subtasks` and
+  `issuelinks` in `fields` are not printed that way: they are shown as above, held to the
+  target.
 - `sgw check` signs in, then checks each target: its project exists and the sidecar's account sees
   it, and every issue type it names (by name or id) is in the project. `transitions` is not
   checked: Jira lists transitions per issue, and its workflow API needs an administrator.
@@ -299,6 +331,7 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components` (`id`, `name`) | the same on `/2` |
 | Rich-text custom fields (`update` of a `customfield_…`) | `GET /rest/api/3/field` (`schema.custom` `…:textarea`: sent in ADF) | not used |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
+| Show: the related issues in the target | `POST /rest/api/3/search/jql` (`<target> AND id in (…)`) | `POST /rest/api/2/search` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |
 | Search, list | `POST /rest/api/3/search/jql` (`jql`, `maxResults`, `fields`, `nextPageToken`) | `POST /rest/api/2/search` (`jql`, `startAt`, `maxResults`, `fields`) |
 | Comment | `POST /rest/api/3/issue/{id}/comment` (body in ADF) | `POST /rest/api/2/issue/{id}/comment` (text) |
