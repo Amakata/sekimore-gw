@@ -41,6 +41,8 @@ pub struct Jira;
 pub const KIND: &str = "jira";
 const CLOUD: &str = "cloud";
 const DATACENTER: &str = "datacenter";
+/// #718: the POSTs that only read (`issue list` / `issue search`)
+const SEARCHES: &[&str] = &["/search", "/search/jql"];
 
 /// The settings of a target.
 const SETTINGS: &[&str] = &[
@@ -183,7 +185,7 @@ impl Target {
         ] {
             if !r.is_empty() && !w.is_empty() && both(folded(r), folded(w)).is_empty() {
                 return Err(format!(
-                    "read_{what} and write_{what} have none in common: a write needs an issue the target lets the agent read, so nothing could be written"
+                    "read_{what} and write_{what} have none in common: a write needs an issue the target lets the agent read, so nothing could be written (a type written by name in one and by id in the other is compared as written: write it the same way in both)"
                 ));
             }
         }
@@ -268,7 +270,7 @@ fn valid_id(id: &str) -> bool {
 
 impl Types {
     /// `names` (folded) looked up in a project's `issueTypes`, by name or by the untranslated
-    /// name Cloud gives, without case. A name the project does not have, or two names for one
+    /// name Cloud gives, without case, or (#716) by id. A name the project does not have, or two names for one
     /// type, is the operator's to fix: said for them (`sgw check`), never guessed at.
     fn resolve(names: &[String], issue_types: &[Value]) -> Result<Types, String> {
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
@@ -284,6 +286,10 @@ impl Types {
                 .map(|t| s(t, &["id"]).to_string())
                 .filter(|id| valid_id(id))
                 .collect();
+            // #716: a type written by its id, where no type has it for a name
+            if ids.is_empty() && valid_id(n) && issue_types.iter().any(|t| s(t, &["id"]) == n) {
+                ids.push(n.clone());
+            }
             ids.sort();
             ids.dedup();
             if ids.is_empty() {
@@ -293,7 +299,10 @@ impl Types {
             }
         }
         if !missing.is_empty() {
-            let has: Vec<&str> = issue_types.iter().map(|t| s(t, &["name"])).collect();
+            let has: Vec<String> = issue_types
+                .iter()
+                .map(|t| format!("{} ({})", s(t, &["name"]), s(t, &["id"])))
+                .collect();
             return Err(format!(
                 "the project has no issue type {} (misspelt, renamed, or in another language than the sidecar's account?); it has {}",
                 missing.join(", "),
@@ -306,7 +315,7 @@ impl Types {
                 .find(|(_, bi)| ai.iter().any(|x| bi.contains(x)))
             {
                 return Err(format!(
-                    "{a} and {b} are one issue type in the project; write one name for it"
+                    "{a} and {b} are one issue type in the project; write one name (or id) for it"
                 ));
             }
         }
@@ -372,6 +381,9 @@ fn valid_issue_key(k: &str) -> bool {
         None => false,
     }
 }
+
+/// #716: what `meta --kind` takes, in the order `meta` lists them
+const META_KINDS: &[&str] = &["type", "status", "priority", "version", "component"];
 
 const READ: &str = "read";
 const COMMENT: &str = "comment";
@@ -473,20 +485,19 @@ impl<'a> Api<'a> {
         body: Option<&Value>,
     ) -> Result<(u16, Value), WireError> {
         let path = format!("{}{path}", self.base());
-        self.call
-            .upstream
-            .send(
-                method,
-                &path,
-                &[
-                    ("Authorization", self.auth.as_str()),
-                    ("Accept", "application/json"),
-                    // DC refuses a write without it when XSRF checks are on
-                    ("X-Atlassian-Token", "no-check"),
-                ],
-                body,
-            )
-            .await
+        let headers = [
+            ("Authorization", self.auth.as_str()),
+            ("Accept", "application/json"),
+            // DC refuses a write without it when XSRF checks are on
+            ("X-Atlassian-Token", "no-check"),
+        ];
+        // #718: a search is a POST that reads; it is not the command's write
+        let up = &self.call.upstream;
+        if method == Method::POST && SEARCHES.iter().any(|s| path.ends_with(s)) {
+            up.send_read(method, &path, &headers, body).await
+        } else {
+            up.send(method, &path, &headers, body).await
+        }
     }
 
     /// A call that must succeed; any other answer is the agent's error, said in Jira's terms.
@@ -582,12 +593,13 @@ impl<'a> Api<'a> {
 
     /// #676 / #694: `--type`, `--status`, `--priority` or `--version` as the ids Jira has for the
     /// name: the name as Jira shows it (in the account's language), else the untranslated one,
-    /// without case. Only what the target can show is looked in: not an issue type its reading
-    /// narrowing leaves out, nor a status only such a type has. A name not found is refused with
-    /// the names there are — unless Jira gives no untranslated name for some of them (Data
-    /// Center's statuses, priorities, versions, and its Jira Software issue types), where the
-    /// name may be an untranslated one: it is then sent quoted, and a 400 for it is that refusal
-    /// ([`Named::Quoted`]).
+    /// without case, else (#716) an id among them. Only what the target can show is looked in
+    /// ([`Api::values`]). A name not found is refused with the names there are — unless Jira
+    /// gives no untranslated name for some of them (Data Center's statuses, priorities, versions,
+    /// and its Jira Software issue types), where the name may be an untranslated one: it is then
+    /// sent quoted, and a 400 for it is that refusal ([`Named::Quoted`]). An id not found (any
+    /// value that reads as a number, [`id_like`]) is refused here: never sent, as Jira may read a
+    /// quoted number as an id.
     async fn named(
         &self,
         t: &Target,
@@ -595,66 +607,8 @@ impl<'a> Api<'a> {
         flag: &str,
         name: &str,
     ) -> Result<Named, WireError> {
-        // an issue type the target reads, by its id
-        let only = types.map(|ty| ty.ids(&t.read.types)).unwrap_or_default();
-        let excluded = types
-            .map(|ty| ty.ids(&t.read.exclude_types))
-            .unwrap_or_default();
-        let readable = |id: &str| {
-            (t.read.types.is_empty() || only.iter().any(|x| x == id))
-                && !excluded.iter().any(|x| x == id)
-        };
-        // #710: the project's issue types the target does not read
-        let mut hidden: Vec<Value> = Vec::new();
-        let list: Vec<Value> = match flag {
-            "type" => {
-                let v = self
-                    .ok(
-                        Method::GET,
-                        &format!("/project/{}", t.project),
-                        None,
-                        "the project's issue types",
-                    )
-                    .await?;
-                let (shown, not): (Vec<Value>, Vec<Value>) = v["issueTypes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .partition(|x| readable(s(x, &["id"])));
-                hidden = not;
-                shown
-            }
-            // per issue type, each with its statuses
-            "status" => {
-                let v = self
-                    .ok(
-                        Method::GET,
-                        &format!("/project/{}/statuses", t.project),
-                        None,
-                        "the project's statuses",
-                    )
-                    .await?;
-                v.as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|x| readable(s(x, &["id"])))
-                    .flat_map(|x| x["statuses"].as_array().cloned().unwrap_or_default())
-                    .collect()
-            }
-            "version" => {
-                let v = self
-                    .ok(
-                        Method::GET,
-                        &format!("/project/{}/versions", t.project),
-                        None,
-                        "the project's versions",
-                    )
-                    .await?;
-                v.as_array().cloned().unwrap_or_default()
-            }
-            _ => self.priorities().await?,
-        };
+        // #710: with the project's issue types the target does not read
+        let (list, hidden) = self.values_and_hidden(t, types, flag).await?;
         let ids = ids_named(&list, name);
         if !ids.is_empty() {
             return Ok(Named::Ids(ids));
@@ -671,10 +625,117 @@ impl<'a> Api<'a> {
         }
         // #710: Data Center gives Jira Software's issue types (Story, Epic) no untranslated
         // name beside the others: refused here only where every entry has one
-        if !list.is_empty() && list.iter().all(|x| !s(x, &["untranslatedName"]).is_empty()) {
+        if id_like(name)
+            || (!list.is_empty() && list.iter().all(|x| !s(x, &["untranslatedName"]).is_empty()))
+        {
             return Err(err(StatusCode::BAD_REQUEST, refusal));
         }
         Ok(Named::Quoted(refusal))
+    }
+
+    /// #716: the values of one kind (`type`, `status`, `priority`, `version`, `component`) the
+    /// target can show, each `{id, name, untranslatedName?}` as Jira gives it: not an issue type
+    /// its reading narrowing leaves out, nor a status only such a type has. A status shared by
+    /// two types comes once per type.
+    async fn values(
+        &self,
+        t: &Target,
+        types: Option<&Types>,
+        kind: &str,
+    ) -> Result<Vec<Value>, WireError> {
+        Ok(self.values_and_hidden(t, types, kind).await?.0)
+    }
+
+    /// [`Api::values`], and for `type` the project's issue types the target does not read.
+    async fn values_and_hidden(
+        &self,
+        t: &Target,
+        types: Option<&Types>,
+        kind: &str,
+    ) -> Result<(Vec<Value>, Vec<Value>), WireError> {
+        // an issue type the target reads, by its id
+        let only = types.map(|ty| ty.ids(&t.read.types)).unwrap_or_default();
+        let excluded = types
+            .map(|ty| ty.ids(&t.read.exclude_types))
+            .unwrap_or_default();
+        let readable = |id: &str| {
+            (t.read.types.is_empty() || only.iter().any(|x| x == id))
+                && !excluded.iter().any(|x| x == id)
+        };
+        let project = |what: &str, desc: &str| {
+            let path = format!("/project/{}{what}", t.project);
+            let desc = format!("the project's {desc}");
+            async move { self.ok(Method::GET, &path, None, &desc).await }
+        };
+        if kind == "type" {
+            return Ok(project("", "issue types").await?["issueTypes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .partition(|x| readable(s(x, &["id"]))));
+        }
+        let list = match kind {
+            // per issue type, each with its statuses
+            "status" => project("/statuses", "statuses")
+                .await?
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| readable(s(x, &["id"])))
+                .flat_map(|x| x["statuses"].as_array().cloned().unwrap_or_default())
+                .collect(),
+            "version" => project("/versions", "versions")
+                .await?
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            "component" => project("/components", "components")
+                .await?
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            _ => self.priorities().await?,
+        };
+        Ok((list, Vec::new()))
+    }
+
+    /// #716: `create`'s `--type` as the target's `create_types` writes it: as given when it is
+    /// one of them (without case); else the entry that is the same issue type in the project, so
+    /// `--type 10001` is `create_types: [Task]`'s Task and `--type タスク` is `[10001]`'s. As
+    /// given when none is: [`Jira::to_create`] refuses it.
+    async fn create_kind(&self, t: &Target, given: &str) -> Result<String, WireError> {
+        let given = given.trim().to_string();
+        if t.create_types.is_empty()
+            || t.create_types
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&given))
+        {
+            return Ok(given);
+        }
+        let v = self
+            .ok(
+                Method::GET,
+                &format!("/project/{}", t.project),
+                None,
+                "the project's issue types",
+            )
+            .await?;
+        let list = v["issueTypes"].as_array().cloned().unwrap_or_default();
+        let want = ids_named(&list, &given);
+        // a target whose types are not all there is refused by `types`, with `sgw check`
+        let Ok(ty) = Types::resolve(&folded(&t.create_types), &list) else {
+            return Ok(given);
+        };
+        Ok(t.create_types
+            .iter()
+            .find(|c| {
+                ty.ids(std::slice::from_ref(c))
+                    .iter()
+                    .any(|i| want.contains(i))
+            })
+            .cloned()
+            .unwrap_or(given))
     }
 
     /// #678 Q8: the priorities. Cloud pages them (`/priority/search`); a site without it, and Data
@@ -726,7 +787,8 @@ enum Named {
 }
 
 /// The ids of the entries (issue types, statuses, priorities, versions) whose name is `name`,
-/// without case; only if none, those whose untranslated name is.
+/// without case; only if none, those whose untranslated name is; only if none, `name` itself
+/// when it is the id of one of them (#716).
 fn ids_named(list: &[Value], name: &str) -> Vec<String> {
     let want = fold(name.trim());
     let by = |field: &str| {
@@ -744,11 +806,41 @@ fn ids_named(list: &[Value], name: &str) -> Vec<String> {
         ids
     };
     let shown = by("name");
-    if shown.is_empty() {
-        by("untranslatedName")
-    } else {
-        shown
+    if !shown.is_empty() {
+        return shown;
     }
+    let untranslated = by("untranslatedName");
+    if !untranslated.is_empty() {
+        return untranslated;
+    }
+    // #716: an id, only one the list has
+    match id_of_value(name) {
+        Some(id) if list.iter().any(|x| s(x, &["id"]) == id) => vec![id],
+        _ => Vec::new(),
+    }
+}
+
+/// #716: whether a filter's value reads as a number (`10002`, `+10002`, `-5`, `10002.0`): Jira
+/// may take such a value, quoted or not, as an id, so it is looked up as one and never sent.
+fn id_like(v: &str) -> bool {
+    let v = v.trim();
+    let v = v.strip_prefix(['+', '-']).unwrap_or(v);
+    let (int, frac) = v.split_once('.').unwrap_or((v, "0"));
+    !int.is_empty()
+        && int.bytes().all(|b| b.is_ascii_digit())
+        && !frac.is_empty()
+        && frac.bytes().all(|b| b == b'0')
+}
+
+/// #716: the id a number-like value names (`+10002`, `10002.0` → `10002`); none for a negative
+/// one, or one too long to be an id.
+fn id_of_value(v: &str) -> Option<String> {
+    if !id_like(v) || v.trim().starts_with('-') {
+        return None;
+    }
+    let v = v.trim().trim_start_matches('+');
+    let int = v.split_once('.').map_or(v, |(i, _)| i);
+    valid_id(int).then(|| int.to_string())
 }
 
 /// The names of the entries as Jira shows them, once each, for a refusal: at most 50, one line.
@@ -790,6 +882,7 @@ fn upstream_error(status: u16, v: &Value, what: &str) -> WireError {
             format!("{what} does not exist, or the sidecar's account cannot see it (404)"),
         ),
         400 => err(StatusCode::BAD_REQUEST, format!("Jira refused the request for {what} (400){said}")),
+        // a paced sidecar answers a 429 in Upstream::send (#718); this is for an unpaced client
         429 => err(StatusCode::TOO_MANY_REQUESTS, "Jira is rate limiting; wait and try again (429)"),
         s => err(StatusCode::BAD_GATEWAY, format!("Jira answered {s} for {what}{said}")),
     }
@@ -1738,16 +1831,21 @@ impl Jira {
             .as_array()
             .map(|xs| {
                 xs.iter()
+                    // by its name, or (#716) by the id of the status it leads to: a transition's
+                    // own id is its workflow's, and means another move in another workflow
+                    .filter(|x| {
+                        let (name, to) = (s(x, &["name"]), s(x, &["to", "id"]));
+                        t.transitions.is_empty()
+                            || t.transitions.iter().any(|a| {
+                                a.eq_ignore_ascii_case(name) || (!to.is_empty() && a.trim() == to)
+                            })
+                    })
                     .map(|x| {
                         (
                             s(x, &["id"]).to_string(),
                             s(x, &["name"]).to_string(),
                             s(x, &["to", "name"]).to_string(),
                         )
-                    })
-                    .filter(|(_, name, _)| {
-                        t.transitions.is_empty()
-                            || t.transitions.iter().any(|a| a.eq_ignore_ascii_case(name))
                     })
                     .collect()
             })
@@ -1863,8 +1961,8 @@ impl Jira {
     fn to_create(
         call: &Call<'_>,
         t: &Target,
+        kind: String,
     ) -> Result<(ItemScope, String, Vec<String>), WireError> {
-        let kind = call.arg_str("type").unwrap_or_default().to_string();
         let labels = call
             .arg_list("label")
             .iter()
@@ -1902,6 +2000,86 @@ impl Jira {
         ))
     }
 
+    /// #716: `meta`: the values the target's filters take — its issue types (not those its
+    /// reading narrowing leaves out), the statuses of those, the priorities, the project's
+    /// versions and components — one line each: kind, id, the name as Jira shows it, and the
+    /// untranslated name where Jira gives one that differs.
+    async fn meta(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let kinds: Vec<&str> = match call.arg_str("kind").map(str::trim) {
+            None => META_KINDS.to_vec(),
+            Some(k) if META_KINDS.contains(&k) => vec![k],
+            Some(k) => {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!("--kind {k:?}: one of {}", META_KINDS.join(", ")),
+                ))
+            }
+        };
+        let api = Api::new(call)?;
+        let t = Self::target(call)?;
+        let types = api.types(&t, READ).await?;
+        let rule = t.rule(READ);
+        // the gateway holds every item to the target's rule for issues: a value is no issue, so
+        // it is placed where such an issue would be admitted — an issue type at its own kind,
+        // which the gateway checks again; any other at a kind and a label the target reads
+        let first =
+            |only: &[String], out: &[String]| only.iter().find(|x| !out.contains(x)).cloned();
+        let admitted_label = first(&rule.labels_only, &rule.labels_exclude);
+        let admitted_kind = first(&rule.kinds_only, &rule.kinds_exclude).unwrap_or_default();
+        let mut items: Vec<ScopedItem> = Vec::new();
+        for kind in &kinds {
+            let mut seen: Vec<String> = Vec::new();
+            for v in api.values(&t, types.as_ref(), kind).await? {
+                let id = s(&v, &["id"]);
+                if !valid_id(id) || seen.iter().any(|x| x == id) {
+                    continue;
+                }
+                seen.push(id.to_string());
+                let clean = |x: &str| -> String {
+                    x.chars().filter(|c| !c.is_control()).take(255).collect()
+                };
+                let name = clean(s(&v, &["name"]));
+                let untranslated = clean(s(&v, &["untranslatedName"]));
+                let item_kind = if *kind == "type" {
+                    let issue = json!({"fields": {"issuetype": {"id": id, "name": name}}});
+                    match types.as_ref() {
+                        Some(ty) => match ty.kind(&issue) {
+                            Some(k) => k,
+                            None => continue,
+                        },
+                        None => fold(&name),
+                    }
+                } else {
+                    admitted_kind.clone()
+                };
+                let mut line = format!("{kind} {id} {name}");
+                if !untranslated.is_empty() && untranslated != name {
+                    line.push_str(&format!(" ({untranslated})"));
+                }
+                let mut data = json!({"kind": kind, "id": id, "name": name, "line": line});
+                if !untranslated.is_empty() {
+                    data["untranslated"] = Value::from(untranslated);
+                }
+                items.push(ScopedItem {
+                    scope: Some(ItemScope {
+                        path: vec![t.project.clone()],
+                        labels: admitted_label.iter().cloned().collect(),
+                        kind: item_kind,
+                        ..ItemScope::default()
+                    }),
+                    data,
+                });
+            }
+        }
+        Ok(Outcome {
+            message: items
+                .is_empty()
+                .then(|| format!("no {} values in the target", kinds.join(", "))),
+            items,
+            data: None,
+        })
+    }
+
     /// The item a write answers with: the key and what was done, nothing of the issue's text.
     fn done(scope: ItemScope, key: &str, what: &str) -> Outcome {
         Outcome {
@@ -1933,6 +2111,7 @@ impl Builtin for Jira {
         format!(
             "## {name}\n\n\
              Jira issues, in the Jira projects this project's configuration names as targets. Each command acts on one target (`--target <name>`); each needs its own permission on that target.\n\n\
+             - `sgw-agent {name} meta --target <t> [--kind type|status|priority|version|component]` lists the values the filters take, one a line: kind, id, the name as Jira shows it, and its untranslated name in brackets where Jira gives one; only what the target reads (target, read)\n\
              - `sgw-agent {name} issue show --target <t> --key <KEY-1> [--comments <n>] [--comments-offset <n>]` shows an issue: fields, description and the last comments, as text; `--comments-offset` (from the oldest, 0) reads others, as the reply's `older:` / `newer:` lines say; an offset past the last comment is refused with the count (target, read)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
              - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
@@ -1940,9 +2119,9 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\
              - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels (target, update)\n\
-             - `sgw-agent {name} issue create --target <t> --type <type> --summary <text> [--description <text>] [--label <l>]...` creates an issue of a type the target allows (target, create)\n\n\
+             - `sgw-agent {name} issue create --target <t> --type <type or id> --summary <text> [--description <text>] [--label <l>]...` creates an issue of a type the target allows (target, create)\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Jira's listing does not say who made the last change.\n\n\
-             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name, as a listing shows it or untranslated), `--type <name>` (as a listing shows it or untranslated), `--priority <name>`, `--version <name>` (fix version), `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field (the next-page cursor and the zone note are then in the `message` field of the document).\n\n\
+             `<filters>`, any of: `--status open|closed|all|<name>` (open and closed are Jira's status categories; any other value is a status by name, as a listing shows it or untranslated), `--type <name>` (as a listing shows it or untranslated), `--priority <name>`, `--version <name>` (fix version); each of these four also takes an id, as `meta` prints it, `--parent <KEY-1>` (its children; on Cloud also an epic's issues; refused unless the parent is in the target), `--due overdue|before:<date>` (due before today in `--tz`, or before that day), `--label <name>`, `--created-since <when>`, `--tz <zone>` (the zone dates are read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's, else UTC; the message says it when not UTC). Each issue prints as one line: key, status, priority, assignee (assignee_id), due, updated, [type] summary; `--json` for every field (the next-page cursor and the zone note are then in the `message` field of the document).\n\n\
              `--next` takes the token the previous page printed (`more: --next <token>`); give the same options again with it. An issue that is not in the target is refused or left out, wherever it was before: an issue moved to another project follows its new project. Text is plain; Jira Cloud's rich text is shown as plain text.\n"
         )
     }
@@ -1964,6 +2143,18 @@ impl Builtin for Jira {
             a
         };
         vec![
+            command(
+                "meta",
+                "List the values the target's filters take: types, statuses, priorities, versions, components, with their ids",
+                READ,
+                false,
+                vec![arg(
+                    "kind",
+                    "Only one kind: type, status, priority, version or component",
+                    ArgKind::String,
+                    false,
+                )],
+            ),
             command(
                 "issue show",
                 "Show an issue: fields, description and comments",
@@ -2090,7 +2281,10 @@ impl Builtin for Jira {
         let api = Api::new(call)?;
         let t = Self::target(call)?;
         if call.command == "issue create" {
-            return Ok(vec![Self::to_create(call, &t)?.0]);
+            let kind = api
+                .create_kind(&t, call.arg_str("type").unwrap_or_default())
+                .await?;
+            return Ok(vec![Self::to_create(call, &t, kind)?.0]);
         }
         let key = Self::key(call)?;
         let types = api.types(&t, call.permission).await?;
@@ -2114,6 +2308,7 @@ impl Builtin for Jira {
     async fn run(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
         match call.command {
             "issue show" => return self.show(call).await,
+            "meta" => return self.meta(call).await,
             "issue list" => return self.search(call, "").await,
             "issue search" => {
                 let q = call.arg_str("jql").unwrap_or_default();
@@ -2132,7 +2327,10 @@ impl Builtin for Jira {
         let permission = call.permission;
         let types = api.types(&t, permission).await?;
         if call.command == "issue create" {
-            let (scope, kind, labels) = Self::to_create(call, &t)?;
+            let kind = api
+                .create_kind(&t, call.arg_str("type").unwrap_or_default())
+                .await?;
+            let (scope, kind, labels) = Self::to_create(call, &t, kind)?;
             if t.rule(CREATE).admits(&scope).is_err() {
                 return Err(err(
                     StatusCode::FORBIDDEN,

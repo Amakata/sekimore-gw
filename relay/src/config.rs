@@ -946,6 +946,10 @@ pub struct SidecarConfig {
     /// IANA name (`Asia/Tokyo`) or a fixed offset (`+09:00`). Absent: UTC
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// #718: how fast a built-in calls its service: `{per_second, burst}`. Absent: about 10 a
+    /// second, 20 at once
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate: Option<crate::forge::builtin::pace::Rate>,
     /// #715: a built-in's secrets masked in what it returns: `secrets`, `off`, or a map with the
     /// mode and own rules. Over `relay.redact`
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1026,10 +1030,11 @@ impl SidecarConfig {
             || self.path.is_some()
             || self.deployment.is_some()
             || self.timezone.is_some()
+            || self.rate.is_some()
             || self.redact.is_some()
         {
             return Err(bad(
-                "builtin, host, path, deployment, timezone and redact are for a built-in command sidecar; a forge relay is built in already"
+                "builtin, host, path, deployment, timezone, rate and redact are for a built-in command sidecar; a forge relay is built in already"
                     .to_string(),
             ));
         }
@@ -1081,10 +1086,11 @@ impl SidecarConfig {
                 || self.path.is_some()
                 || self.deployment.is_some()
                 || self.timezone.is_some()
+                || self.rate.is_some()
                 || self.redact.is_some())
         {
             return Err(bad(
-                "host, path, deployment, timezone and redact are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
+                "host, path, deployment, timezone, rate and redact are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
                     .to_string(),
             ));
         }
@@ -1173,6 +1179,10 @@ impl SidecarConfig {
             }
             _ => {}
         }
+        // #718
+        if let Some(rate) = &self.rate {
+            rate.check().map_err(bad)?;
+        }
         // #676: a zone the sidecar could not read would refuse every listing with a date
         if let Some(z) = &self.timezone {
             crate::forge::builtin::since::Zone::parse(z)
@@ -1241,6 +1251,7 @@ impl SidecarConfig {
                 .and_then(|p| crate::forge::builtin::context_path(p).ok().flatten()),
             deployment: self.deployment.clone(),
             timezone: self.timezone.clone(),
+            rate: self.rate,
         }
     }
 }
