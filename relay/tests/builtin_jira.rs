@@ -85,7 +85,7 @@ fn quoted_names_known(jql: &str) -> Result<(), String> {
         ("status", &["open", "in progress", "done", "review"]),
         ("priority", &["high", "medium", "low"]),
         ("fixVersion", &["1.0", "リリース2"]),
-        ("issuetype", &["task", "bug", "epic"]),
+        ("issuetype", &["task", "bug", "epic", "story"]),
     ];
     for (field, names) in known {
         let pat = format!("{field} = \"");
@@ -135,6 +135,7 @@ fn type_id(kind: &str) -> &'static str {
         "Task" => "10001",
         "Bug" => "10002",
         "Epic" => "10003",
+        "Story" => "10004",
         _ => "10099",
     }
 }
@@ -1950,7 +1951,7 @@ async fn a_401_with_an_html_body_says_the_credential() {
 
 /// #678 / #701: `issue show` reads the last N comments, or N from `--comments-offset`, as the
 /// agent sees them (the text after the items, then where to go on): none, exactly N, N + 1 and
-/// many; the first page, a middle one, the last one and past the end, followed back and forth.
+/// many; the first page, a middle one and the last one, followed back and forth.
 #[tokio::test]
 async fn show_pages_to_the_last_comments() {
     both(|cloud| {
@@ -1966,6 +1967,7 @@ async fn show_pages_to_the_last_comments() {
             // (total, --comments, --comments-offset) → (first shown, last shown, older, newer)
             type Want = (Option<(i64, i64)>, Option<&'static str>, Option<i64>);
             let cases: [(usize, i64, Option<i64>, Want); 9] = [
+                (0, 3, Some(0), (None, None, None)),
                 (0, 3, None, (None, None, None)),
                 (3, 3, None, (Some((0, 2)), None, None)),
                 (4, 3, None, (Some((1, 3)), Some("0 --comments 1"), None)),
@@ -1979,7 +1981,6 @@ async fn show_pages_to_the_last_comments() {
                     (Some((100, 199)), Some("0"), Some(200)),
                 ),
                 (250, 100, Some(200), (Some((200, 249)), Some("100"), None)),
-                (250, 100, Some(250), (None, Some("150"), None)),
             ];
             for (n, want, offset, (range, older, newer)) in cases {
                 r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
@@ -3012,6 +3013,149 @@ async fn show_counts_comments_as_last_read() {
             assert_eq!(code, 400, "{:?}", resp.raw);
             assert!(resp.error.unwrap().contains("--comments 1 or more"));
             assert_eq!(seen(&r).len(), before);
+        })
+    })
+    .await;
+}
+
+// ---- #710: Data Center's Jira Software types; an offset past the comments --------------------
+
+/// #710: Data Center in Japanese gives Task and Bug their untranslated names but not Jira
+/// Software's Story and Epic. `--type Story` is then sent quoted (Jira takes it) instead of
+/// refused; a name Jira does not take is the refusal with the names there are, from its 400; the
+/// other names still go by id. A target that does not read Story gets none of them back.
+#[tokio::test]
+async fn software_types_without_untranslated_names_are_sent_quoted() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start_with(
+                cloud,
+                None,
+                "        ops-nostory: { project: OPS, read_exclude_types: [ストーリー], allow: [read] }\n",
+            )
+            .await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.localized = true;
+                j.types = Some(vec![
+                    ("10001".into(), "タスク".into(), Some("Task".into())),
+                    ("10002".into(), "バグ".into(), Some("Bug".into())),
+                    ("10003".into(), "エピック".into(), None),
+                    ("10004".into(), "ストーリー".into(), None),
+                ]);
+                let mut a = paged_issue(1, cloud);
+                a["fields"]["issuetype"] = json!({"id": "10004", "name": "ストーリー"});
+                let mut b = paged_issue(2, cloud);
+                b["fields"]["issuetype"] = json!({"id": "10001", "name": "タスク"});
+                j.paged = Some(vec![a, b]);
+            }
+            let searches = |r: &Run| {
+                seen(r)
+                    .iter()
+                    .filter(|s| s.path.contains("/search"))
+                    .count()
+            };
+            for (args, cond) in [
+                (json!({"type": "Story"}), r#"issuetype = "Story""#),
+                (json!({"type": "epic"}), r#"issuetype = "epic""#),
+                (json!({"type": "ストーリー"}), "issuetype in (10004)"),
+                (json!({"type": "Task"}), "issuetype in (10001)"),
+                (json!({"type": "バグ"}), "issuetype in (10002)"),
+            ] {
+                let (code, resp) = call(&r, "/x/jira/issue/list", args.clone(), "ops-read").await;
+                assert_eq!(code, 200, "{args}: {:?}", resp.error);
+                assert!(
+                    last_jql(&r).contains(&format!(" AND {cond} ")),
+                    "{args}: {}",
+                    last_jql(&r)
+                );
+                // what the agent sees: the issues, not a refusal
+                let shown = render_target_reply(&resp, false).unwrap();
+                assert!(shown.starts_with("OPS-1 "), "{args}: {shown}");
+            }
+            // not a name Jira takes: its 400 becomes the refusal with the names there are
+            let before = searches(&r);
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({"type": "Nope"}), "ops-read").await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert_eq!(
+                resp.error.unwrap(),
+                r#"--type "Nope" is not one Jira has here; it has: タスク, バグ, エピック, ストーリー"#
+            );
+            assert_eq!(searches(&r), before + 1);
+
+            // a target that does not read Story: its condition holds the quoted name in, and a
+            // Story that comes back is not shown
+            let (code, resp) = call(&r, "/x/jira/issue/list", json!({"type": "Story"}), "ops-nostory").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let jql = last_jql(&r);
+            assert!(jql.contains("10004") && jql.contains(r#" AND issuetype = "Story" "#), "{jql}");
+            assert_eq!(keys(&resp), ["OPS-2"]);
+        })
+    })
+    .await;
+}
+
+/// #710: `--comments-offset` past the last comment is refused with the count and the last
+/// offset, as the agent sees it — at the count and one past; on an issue without comments,
+/// anything but 0. The issue is held to the target first.
+#[tokio::test]
+async fn a_comments_offset_past_the_end_is_refused() {
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start(cloud).await;
+            for (n, offset, said) in [
+                (
+                    250,
+                    250,
+                    "--comments-offset 250: OPS-1 has 250 comments; the last is at --comments-offset 249",
+                ),
+                (
+                    250,
+                    251,
+                    "--comments-offset 251: OPS-1 has 250 comments; the last is at --comments-offset 249",
+                ),
+                (1, 1, "--comments-offset 1: OPS-1 has 1 comment; the last is at --comments-offset 0"),
+                (0, 1, "--comments-offset 1: OPS-1 has no comments"),
+            ] {
+                r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
+                let args = json!({"key": "OPS-1", "comments": 3, "comments-offset": offset});
+                let (code, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                assert_eq!(resp.error.unwrap(), said, "{args}");
+            }
+            // the last one, and 0 on an issue without comments, are shown
+            r.jira.lock().unwrap().comments.insert("OPS-1".into(), 250);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-1", "comments": 3, "comments-offset": 249}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            assert!(shown.contains("comments 250-250 of 250, oldest first:"), "{shown}");
+            r.jira.lock().unwrap().comments.insert("OPS-1".into(), 0);
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-1", "comments": 3, "comments-offset": 0}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            assert!(shown.contains("comments: none shown of 0"), "{shown}");
+            // outside the target: the same refusal as any, not the count
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"key": "OPS-2", "comments": 3, "comments-offset": 999}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 403, "{:?}", resp.raw);
+            assert!(!resp.error.unwrap().contains("comments"));
         })
     })
     .await;
