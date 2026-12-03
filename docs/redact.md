@@ -41,6 +41,8 @@ A masked value becomes `[masked secret: see it in the service]`. The reply's mes
 | `table` | table rows and columns (pipe tables, storage `<table>`) named so |
 | `field` | JSON fields named so |
 
+JSON in a text (Jira Cloud's `--format raw`) is masked by its structure and stays JSON: each string decoded, a value under a secret's key whole (a number is quoted), ADF table headers paired with their cells.
+
 Secret names: password, passwd, passphrase, secret, token, credential, api key, access key,
 private key, secret key, and pwd / pw / pin as whole words; 認証情報, 認証キー, パスワード, 暗証, 鍵,
 シークレット, トークン, アクセスキー, アカウント情報, ログイン情報, 接続情報. Weaker names
@@ -100,12 +102,19 @@ a description): the agent cannot write it; a person makes the change in the serv
 
 ## Limits
 
-- A long page is shown in parts, cut where the agent asks (`--offset`, `--max`). A secret cut in two
-  (a token, or a name and its value) is not matched; only a private key block is masked when cut.
+- A long page (Confluence `page show`, every format) is masked whole, then cut into the part
+  asked for (#727): a secret across a cut is masked in both parts, and offsets (`--offset`,
+  `--outline`, `size`) count characters of the masked text. Jira `issue show` parts: not yet.
+- A text file is masked whether it comes as text or as base64; a file that is not text, or a
+  text file that is not UTF-8, is not. Its `size` stays the file's size in the service.
 - Confluence text of a table whose cells hold paragraphs loses its rows: a value next to its name
   is masked, a column of secrets is not. `--storage` keeps the table and is masked by column.
 - Text is matched as written: a secret name in full-width letters (`ＰＡＳＳＷＯＲＤ`), split by
   invisible characters, escaped (`&#x70;assword`), or a value encoded (Base64, URL encoding of the
   name) is not recognised.
 - A text whose checking would take more than its size allows is shown whole as the placeholder.
+- A fetched attachment (#685) is masked when it comes back as text (`text`: a text type, valid
+  UTF-8). A binary, and text that is not UTF-8, is returned and written unmasked; its
+  `content_base64` is never masked, which would corrupt the file. A text file sent as base64 is
+  masked only once the gateway decodes it (#729).
 - Masking is a heuristic. It is a second line, not a reason to keep secrets in pages.

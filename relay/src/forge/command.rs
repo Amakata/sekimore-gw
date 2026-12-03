@@ -223,6 +223,40 @@ pub struct CommandReply {
     pub warning: Option<String>,
 }
 
+/// #727: a text file a built-in returns as base64 (its text would have escaped larger) is
+/// masked as text is: decoded, masked, and encoded again. A file that is not text, or not UTF-8,
+/// is left as it is.
+fn mask_text_file(
+    r: &crate::redact::Redactor,
+    item: &mut Value,
+    counts: &mut crate::redact::Counts,
+) {
+    use base64::Engine;
+    let Some(o) = item.as_object_mut() else {
+        return;
+    };
+    let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
+    let media = o.get("media_type").and_then(Value::as_str);
+    if !super::builtin::attachment::is_text_type(media, name) {
+        return;
+    }
+    let Some(b64) = o.get("content_base64").and_then(Value::as_str) else {
+        return;
+    };
+    let engine = base64::engine::general_purpose::STANDARD;
+    let Some(text) = engine
+        .decode(b64)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    else {
+        return;
+    };
+    let masked = r.mask(&text, counts);
+    if masked != text {
+        o.insert("content_base64".into(), Value::from(engine.encode(masked)));
+    }
+}
+
 /// Holds a sidecar's `/describe` to the configuration. A failure says what is wrong, for the
 /// operator: the sidecar is then not connected.
 pub fn check_describe(d: &Describe, name: &str, declared: &[String]) -> Result<(), String> {
@@ -624,10 +658,13 @@ impl CommandSidecar {
 
     /// #715: an error's text masked, as a reply's is, counted and audited the same way.
     async fn masked_error(&self, spec: &CommandSpec, mut e: ApiError) -> ApiError {
-        let (message, _) = self
-            .mask_reply(spec, None, Some(e.message), Vec::new())
-            .await;
-        e.message = message.unwrap_or_default();
+        // with no data there is nothing to cut, so no error of its own
+        if let Ok((Some(m), _)) = self
+            .mask_reply(spec, None, Some(e.message.clone()), Vec::new())
+            .await
+        {
+            e.message = m;
+        }
         e
     }
 
@@ -690,23 +727,67 @@ impl CommandSidecar {
         target: Option<&str>,
         message: Option<String>,
         data: Vec<Value>,
-    ) -> (Option<String>, Vec<Value>) {
-        let Ok(Some(r)) = &self.redact else {
-            return (message, data);
+    ) -> Result<(Option<String>, Vec<Value>), ApiError> {
+        // #727: a built-in's long text is cut here, after masking, whether masking is on or not
+        let sliced = self.builtin.is_some()
+            && data
+                .iter()
+                .any(|d| d.as_object().is_some_and(|o| o.contains_key("slice")));
+        let r = match &self.redact {
+            Ok(Some(r)) => Some(r.clone()),
+            _ if !sliced => return Ok((message, data)),
+            _ => None,
         };
-        let r = r.clone();
         let (message, data, counts) = match tokio::task::spawn_blocking(move || {
             let mut counts = crate::redact::Counts::default();
-            let message = message.map(|m| r.mask(&m, &mut counts));
+            let mut message = message.map(|m| match &r {
+                Some(r) => r.mask(&m, &mut counts),
+                None => m,
+            });
             let mut data = data;
+            let mut parts: Vec<String> = Vec::new();
             for d in data.iter_mut() {
+                let done = if sliced {
+                    crate::forge::slice::apply(d, r.as_deref(), &mut counts)?
+                } else {
+                    None
+                };
+                let Some(r) = &r else {
+                    parts.extend(done.and_then(|x| x.message));
+                    continue;
+                };
+                // the part is masked already: masked again, a cut piece could read otherwise
+                let held = done
+                    .as_ref()
+                    .and_then(|x| Some((x.key.clone(), d.as_object_mut()?.remove(&x.key)?)));
+                mask_text_file(r, d, &mut counts);
                 r.mask_json(d, &mut counts);
+                if let (Some((k, v)), Some(o)) = (held, d.as_object_mut()) {
+                    o.insert(k, v);
+                }
+                parts.extend(done.and_then(|x| x.message));
             }
-            (message, data, counts)
+            if !parts.is_empty() {
+                let mut all: Vec<String> = message
+                    .take()
+                    .into_iter()
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                all.extend(parts);
+                message = Some(all.join("\n"));
+            }
+            Ok::<_, crate::forge::slice::Error>((message, data, counts))
         })
         .await
         {
-            Ok(done) => done,
+            Ok(Ok(done)) => done,
+            Ok(Err(crate::forge::slice::Error::Agent(e))) => return Err(ApiError::bad_request(e)),
+            Ok(Err(crate::forge::slice::Error::BuiltIn(e))) => {
+                return Err(ApiError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("the {} sidecar's reply: {e}", self.name),
+                })
+            }
             // the masking panicked: nothing of the reply is shown
             Err(e) => {
                 log::error!("{} sidecar: masking a reply failed: {e}", self.name);
@@ -721,7 +802,7 @@ impl CommandSidecar {
         };
         let n = counts.total();
         if n == 0 {
-            return (message, data);
+            return Ok((message, data));
         }
         let n_text = n.to_string();
         let rules = counts.summary();
@@ -745,7 +826,7 @@ impl CommandSidecar {
             Some(m) if !m.is_empty() => format!("{notice}\n{m}"),
             _ => notice,
         });
-        (message, data)
+        Ok((message, data))
     }
 
     /// #595: the sidecar is the built-in `kind`, configured with `service`; its targets (from
@@ -1128,7 +1209,7 @@ impl CommandSidecar {
         let Some((t, rule)) = rule else {
             let (message, mut data) = self
                 .mask_reply(spec, None, reply.message, reply.data.into_iter().collect())
-                .await;
+                .await?;
             return Ok(ApiResponse {
                 ok: true,
                 message,
@@ -1171,7 +1252,7 @@ impl CommandSidecar {
         }
         let (message, kept) = self
             .mask_reply(spec, Some(&t.name), reply.message, kept)
-            .await;
+            .await?;
         let mut raw = Map::new();
         raw.insert("target".into(), Value::from(t.name.clone()));
         // what was left out is not counted to the agent: an excluded item is one it does not see

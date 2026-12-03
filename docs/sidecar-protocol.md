@@ -617,6 +617,25 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 
 A kind writes its commands, how a target's settings become a rule, and the calls.
 
+### A long text in parts (#727)
+
+A built-in that shows a long text a part at a time returns the whole text and says which part
+was asked for, in the item's `slice`. The gateway masks the whole text ([redact.md](redact.md)),
+then cuts the part, so a secret across a cut is masked in every part; with masking off it cuts
+the same way. Offsets count characters of the masked text; a cut never splits a placeholder.
+Read from built-ins only (they ship with the gateway); an item without `slice` is as before.
+
+| Field | | |
+|---|---|---|
+| `key` | yes | The item's field with the whole text (`text`, `storage`); it becomes the part |
+| `offset`, `max` | `max` yes | The part asked for. An offset past the end is refused: `--offset: 0 to <size>, the <noun>'s size in characters` |
+| `label`, `noun` | yes | `page 12`, `page`: the message's words |
+| `next`, `note` | | After `--offset <end>` in the message (` --storage`), and at its end |
+| `outline`, `outline_next`, `headings` | | The headings only: `headings: [{offset, heading}]`, where each starts in the text sent and its words (the kind knows what a heading is); the gateway moves each offset past what masking changed before it, masks the words, and lists the first 500 as `outline`. `outline_next` follows `--offset <offset>` in its message |
+
+The gateway fills `size`, `offset`, `complete` (the part reaches the end), `part: true` (not the whole text) and the message:
+`<label> is <size> characters; this is <a> to <b>; the next part: --offset <b><next><note>`.
+
 ## What the agent sees
 
 1. Agent setup asks the gateway's `GET /relays` (agent token). It lists each relay: connected or
