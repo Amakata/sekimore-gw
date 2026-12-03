@@ -1783,9 +1783,12 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         if docker.find_container(GATEWAY).is_ok() {
             let go = opts.yes || ask(&tf("sgw.update.ask_recreate", &[("version", &new_gw)]));
             if go {
-                let rc = super::ops::recreate(docker, &project.name(), false, false).unwrap_or(1);
-                if rc != 0 {
-                    remain.push(t("sgw.update.r_unlock"));
+                let both = super::docker::Sides::from_flags(false, false);
+                match super::ops::recreate(docker, &project.name(), false, false, both) {
+                    Ok(0) => {}
+                    // #731: the gateway is up; a sidecar is not, and was named
+                    Ok(_) => remain.push(t("sgw.update.r_sidecars")),
+                    Err(_) => remain.push(t("sgw.update.r_unlock")),
                 }
             } else {
                 remain.push(t("sgw.update.r_recreate"));

@@ -44,11 +44,21 @@ case "$*" in *"sekimore-relay store-status"*) echo "${{FAKE_STORE:-unlocked}}"; 
 # #480: the gateway's config.yml, and the services the compose declares
 case "$*" in *SEKIMORE_CONFIG_PATH*) printf '%b' "${{FAKE_CONFIG:-}}"; exit 0 ;; esac
 case "$*" in *"config --services"*) printf '%b' "${{FAKE_SERVICES:-}}"; exit 0 ;; esac
+# #731: the compose as JSON; a sidecar's restart that fails
+case "$*" in *"config --format json"*) printf '%b' "${{FAKE_COMPOSE_JSON:-}}"; exit 0 ;; esac
+case "$1 $2" in "restart sc-"*) case " ${{FAKE_FAIL_RESTART:-}} " in *" ${{2#sc-}} "*) exit 1 ;; esac ;; esac
 case "$1 $2" in
   "ps -q") echo cid123 ;;
   "ps -a")
     # find_container: this stack's gateway, and another project's running beside it
-    if [ "$5" = "--format" ]; then
+    svc="${{4#label=com.docker.compose.service=}}"
+    if [ "$5" = "--format" ] && [ -n "${{FAKE_PER_SERVICE:-}}" ] && [ "$svc" != sekimore-gw ] && [ "$svc" != dev ]; then
+      # #731: each sidecar its own container, stopped when FAKE_DOWN names it
+      case " ${{FAKE_DOWN:-}} " in
+        *" $svc "*) printf 'sc-%s\texited\t%s\tproj-%s-1\tExited (1) 2 seconds ago\n' "$svc" "{wd}" "$svc" ;;
+        *) printf 'sc-%s\trunning\t%s\tproj-%s-1\tUp 1 second\n' "$svc" "{wd}" "$svc" ;;
+      esac
+    elif [ "$5" = "--format" ]; then
       printf 'other9\trunning\t/elsewhere/.devcontainer\tother-sekimore-gw-1\tUp 3 days\n'
       printf 'cid123\trunning\t%s\tproj-sekimore-gw-1\tUp 2 hours\n' "${{FAKE_WD:-{wd}}}"
     elif [ "$3" = "-q" ]; then [ -n "${{FAKE_EMPTY_STACK:-}}" ] || echo cid123
@@ -61,6 +71,7 @@ case "$1 $2" in
       *"compose.project\""*) echo "proj_devcontainer" ;;
       "{{{{.Config.Image}}}}") echo "ghcr.io/amakata/sekimore-gw:0.2.46" ;;
       "{{{{.Image}}}}") echo "sha256:abc" ;;
+      "{{{{.Name}}}}") case "$4" in sc-*) echo "/proj-${{4#sc-}}-1" ;; *) echo "/proj-sekimore-gw-1" ;; esac ;;
       *) echo "" ;;
     esac ;;
   "port cid123") echo "0.0.0.0:8091"; echo "[::]:8091" ;;
@@ -335,10 +346,8 @@ fn recreate_brings_up_the_command_sidecars_the_config_lists() {
     let lines: Vec<&str> = log.lines().collect();
     let gw = lines
         .iter()
-        .position(|l| {
-            l.ends_with(" up -d --force-recreate --remove-orphans sekimore-gw sekimore-github")
-        })
-        .unwrap_or_else(|| panic!("the gateway and the forge relay first: {log}"));
+        .position(|l| l.ends_with(" up -d --force-recreate --remove-orphans sekimore-gw"))
+        .unwrap_or_else(|| panic!("the gateway first, alone: {log}"));
     let side = lines
         .iter()
         .position(|l| l.contains(" --no-deps "))
@@ -347,15 +356,311 @@ fn recreate_brings_up_the_command_sidecars_the_config_lists() {
     // #632: the gateway's up removes this project's orphans; the sidecars' up touches nothing else
     assert!(lines[gw].starts_with("compose -p "), "{}", lines[gw]);
     assert!(
-        lines[side].ends_with(" up -d --force-recreate --no-deps sekimore-notes"),
-        "only the command sidecar, recreated, never dev: {}",
+        lines[side].ends_with(" up -d --force-recreate --no-deps sekimore-github sekimore-notes"),
+        "the forge relay and the command sidecar, recreated, never dev: {}",
         lines[side]
     );
-    assert!(stdout.contains("sidecars: sekimore-notes"), "{stdout}");
+    assert!(
+        stdout.contains("sidecars: sekimore-github sekimore-notes"),
+        "{stdout}"
+    );
     assert!(
         stdout.contains("relay.sidecars.s3: the compose declares no service sekimore-s3"),
         "{stdout}"
     );
+}
+
+/// #731: a project's compose as `docker compose config --format json` gives it. The sidecars:
+/// the forge relay and a built-in on the gateway's image, and `notes` on an image of its own with
+/// the sockets' volume. Not dev (which shares the signing volume with the gateway), not `db`.
+const STACK_JSON: &str = r#"{"services":{
+ "sekimore-gw":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2","volumes":[
+   {"type":"volume","source":"sekimore-signing","target":"/run/sekimore"},
+   {"type":"volume","source":"sekimore-sidecars","target":"/run/sekimore-sidecars"}]},
+ "dev":{"build":{"context":"."},"volumes":[
+   {"type":"volume","source":"sekimore-signing","target":"/run/sekimore"}]},
+ "sekimore-github":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2","volumes":[
+   {"type":"volume","source":"sekimore-sidecars","target":"/run/sekimore-sidecars"}]},
+ "sekimore-confluence":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2"},
+ "notes":{"image":"example/notes:1","volumes":[
+   {"type":"volume","source":"sekimore-sidecars","target":"/run/sekimore-sidecars"}]},
+ "db":{"image":"postgres:16","volumes":[{"type":"bind","source":"/x","target":"/run/sekimore-sidecars"}]}
+}}"#;
+
+/// The line of `log` that contains `needle`, by its index.
+fn line_of(log: &str, needle: &str) -> usize {
+    log.lines()
+        .position(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("no {needle:?} in {log}"))
+}
+
+/// #731: `sgw recreate` recreates the gateway, then every sidecar the compose declares, naming
+/// each container, then points dev at the new gateway; the sidecars' images are pulled once.
+#[test]
+fn recreate_takes_the_gateway_then_every_sidecar_then_dev() {
+    let f = fixture();
+    let out = sgw(&f, &["recreate", "--no-unlock"])
+        .env("FAKE_COMPOSE_JSON", STACK_JSON)
+        .env("FAKE_PER_SERVICE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let log = log(&f);
+    let gw = line_of(&log, " up -d --force-recreate --remove-orphans sekimore-gw");
+    let side = line_of(&log, " up -d --force-recreate --no-deps ");
+    let dev = line_of(&log, "exec -i -u vscode cid123 sh -c set -e");
+    assert!(gw < side && side < dev, "{log}");
+    let side_line = log.lines().nth(side).unwrap();
+    assert!(
+        side_line.ends_with(" --no-deps notes sekimore-confluence sekimore-github"),
+        "{side_line}"
+    );
+    assert!(
+        !side_line.contains(" dev") && !side_line.contains(" db"),
+        "{side_line}"
+    );
+    // the gateway's image once, the own image once, nothing compose builds
+    assert_eq!(
+        log.matches("pull ghcr.io/amakata/sekimore-gw:0.3.2\n")
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(log.contains("pull example/notes:1\n"), "{log}");
+    assert!(!log.contains("pull postgres"), "{log}");
+    for name in [
+        "sekimore-gw",
+        "notes",
+        "sekimore-confluence",
+        "sekimore-github",
+    ] {
+        assert!(
+            stdout.contains(&format!("recreated: {name} (proj-{name}-1)")),
+            "{name}: {stdout}"
+        );
+    }
+    assert!(
+        stdout.contains("sidecars: notes sekimore-confluence sekimore-github"),
+        "{stdout}"
+    );
+    // the lines that were there stay
+    for line in [
+        "gateway: ghcr.io/amakata/sekimore-gw:0.2.46 (project=proj_devcontainer)",
+        "before:  ",
+        "after:   ",
+    ] {
+        assert!(stdout.contains(line), "{line}: {stdout}");
+    }
+}
+
+/// #731: `--sidecars` recreates the sidecars alone: the gateway, dev and the store are not
+/// touched, and nothing waits for the gateway.
+#[test]
+fn recreate_sidecars_leaves_the_gateway_dev_and_the_store_alone() {
+    let f = fixture();
+    let out = sgw(&f, &["recreate", "--sidecars"])
+        .env("FAKE_COMPOSE_JSON", STACK_JSON)
+        .env("FAKE_PER_SERVICE", "1")
+        .env("FAKE_STORE", "locked")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = log(&f);
+    assert!(
+        log.contains(
+            " up -d --force-recreate --no-deps notes sekimore-confluence sekimore-github\n"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains("--remove-orphans"), "{log}");
+    assert!(!log.contains("sekimore-relay ready"), "{log}");
+    assert!(!log.contains("store-status"), "{log}");
+    assert!(!log.contains("sgw-agent setup"), "{log}");
+    assert!(
+        stdout.contains("recreated: notes (proj-notes-1)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("recreated: sekimore-gw"), "{stdout}");
+    assert!(!stdout.contains("gateway: "), "{stdout}");
+}
+
+/// #731: `--gateway` is the recreate before: no sidecar.
+#[test]
+fn recreate_gateway_leaves_the_sidecars_alone() {
+    let f = fixture();
+    let out = sgw(&f, &["recreate", "--gateway", "--no-unlock"])
+        .env("FAKE_COMPOSE_JSON", STACK_JSON)
+        .env("FAKE_PER_SERVICE", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    let log = log(&f);
+    assert!(log.contains(" --remove-orphans sekimore-gw\n"), "{log}");
+    assert!(!log.contains("--no-deps"), "{log}");
+    assert!(!log.contains("pull example/notes"), "{log}");
+    assert!(log.contains("sgw-agent setup"), "{log}");
+    assert!(
+        stdout.contains("recreated: sekimore-gw (proj-sekimore-gw-1)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("recreated: notes"), "{stdout}");
+}
+
+/// #731: a sidecar that is not running after the recreate is named, the others still are, dev's
+/// setup and the unlock still run, and the exit status says so.
+#[test]
+fn recreate_names_a_sidecar_that_did_not_start_and_finishes_the_rest() {
+    let f = fixture();
+    let out = sgw(&f, &["recreate"])
+        .env("FAKE_COMPOSE_JSON", STACK_JSON)
+        .env("FAKE_PER_SERVICE", "1")
+        .env("FAKE_DOWN", "sekimore-confluence")
+        .env("FAKE_STORE", "locked")
+        .env("SGW_PASSPHRASE_DIR", stored_passphrase(&f))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("the sidecar sekimore-confluence is not running")
+            && stderr.contains("proj-sekimore-confluence-1  Exited (1)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("a sidecar is not running: sekimore-confluence."),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("recreated: sekimore-github (proj-sekimore-github-1)"),
+        "{stdout}"
+    );
+    let log = log(&f);
+    assert!(log.contains("sgw-agent setup"), "{log}");
+    assert!(log.contains(" sekimore-relay unlock --stdin\n"), "{log}");
+}
+
+/// #731: `sgw restart` restarts the gateway, then each sidecar's container, naming each, then
+/// opens the store.
+#[test]
+fn restart_takes_the_gateway_then_every_sidecar() {
+    let f = fixture();
+    let out = sgw(&f, &["restart"])
+        .env("FAKE_COMPOSE_JSON", STACK_JSON)
+        .env("FAKE_PER_SERVICE", "1")
+        .env("FAKE_STORE", "locked")
+        .env("SGW_PASSPHRASE_DIR", stored_passphrase(&f))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = log(&f);
+    let gw = position(&log, "restart cid123\n");
+    let notes = position(&log, "restart sc-notes\n");
+    let github = position(&log, "restart sc-sekimore-github\n");
+    let unlocked = position(&log, " sekimore-relay unlock --stdin\n");
+    assert!(gw < notes && notes < github && github < unlocked, "{log}");
+    assert!(
+        !log.contains("restart sc-dev") && !log.contains("restart sc-db"),
+        "{log}"
+    );
+    for name in [
+        "sekimore-gw",
+        "notes",
+        "sekimore-confluence",
+        "sekimore-github",
+    ] {
+        assert!(
+            stdout.contains(&format!("restarted: {name} (proj-{name}-1)")),
+            "{name}: {stdout}"
+        );
+    }
+}
+
+/// #731: `--sidecars` and `--gateway` restart one side; a sidecar that does not restart, or is
+/// not running, is named and the exit status says so.
+#[test]
+fn restart_one_side_and_name_a_sidecar_that_failed() {
+    let f = fixture();
+    let out = sgw(&f, &["restart", "--sidecars"])
+        .env("FAKE_COMPOSE_JSON", STACK_JSON)
+        .env("FAKE_PER_SERVICE", "1")
+        .env("FAKE_FAIL_RESTART", "notes")
+        .env("FAKE_DOWN", "sekimore-confluence")
+        .env("FAKE_STORE", "locked")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let first = log(&f);
+    assert!(!first.contains("restart cid123"), "{first}");
+    assert!(!first.contains("store-status"), "{first}");
+    assert!(first.contains("restart sc-sekimore-github\n"), "{first}");
+    assert!(
+        stderr.contains("the sidecar notes (proj-notes-1) did not restart"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("the sidecar sekimore-confluence is not running"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("a sidecar is not running: notes sekimore-confluence."),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("restarted: sekimore-github (proj-sekimore-github-1)"),
+        "{stdout}"
+    );
+
+    let f = fixture();
+    let out = sgw(&f, &["restart", "--gateway"])
+        .env("FAKE_COMPOSE_JSON", STACK_JSON)
+        .env("FAKE_PER_SERVICE", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let log = log(&f);
+    assert!(log.contains("restart cid123\n"), "{log}");
+    assert!(!log.contains("restart sc-"), "{log}");
+    assert!(!log.contains("config --format json"), "{log}");
+}
+
+/// #731: a project whose compose has no sidecar gets the output it had: nothing more is started,
+/// restarted or said.
+#[test]
+fn a_stack_without_sidecars_is_restarted_and_recreated_as_before() {
+    let json = r#"{"services":{"sekimore-gw":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2"},"dev":{"build":{}}}}"#;
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let f = fixture();
+        let out = sgw(&f, cmd)
+            .env("FAKE_COMPOSE_JSON", json)
+            .env("FAKE_PER_SERVICE", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{cmd:?}: {stdout}");
+        let log = log(&f);
+        assert!(
+            !log.contains("--no-deps") && !log.contains("restart sc-"),
+            "{log}"
+        );
+        assert!(!stdout.contains("sidecars:"), "{stdout}");
+        assert!(!stdout.contains("no sidecar service"), "{stdout}");
+    }
 }
 
 /// 0.3.0-alpha.5: the wait after a recreate asks the relay (`ready`); Python, which the gateway is
