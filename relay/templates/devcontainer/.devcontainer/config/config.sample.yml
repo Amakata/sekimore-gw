@@ -209,6 +209,7 @@ relay:
   #   cmd_max_bytes: 1048576            # longest SSH command line accepted from dev
   #   adv_max_bytes: 16777216           # largest ref advertisement read from the upstream
   #   api_body_max_bytes: 1048576       # largest API response body
+  #   upstream_body_max_bytes: 8388608  # largest answer read from the GitHub API (at least 65536)
   #   session_timeout: 1h               # lifetime of one relayed session
   #   idle_timeout: 5m                  # silence before a session is dropped
   #   adv_timeout: 1m                   # waiting for the upstream's advertisement

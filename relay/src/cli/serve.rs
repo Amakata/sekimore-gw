@@ -472,6 +472,7 @@ async fn relay(
                     crate::forge::sidecar::UpstreamApi {
                         api_base: up.api_base.clone(),
                         graphql_base: up.graphql_base.clone(),
+                        response_cap: Some(r.relay.limits.upstream_body_max_bytes),
                     },
                     upstream_tokens.clone(),
                     audit.clone(),
