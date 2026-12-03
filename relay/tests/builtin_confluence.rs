@@ -4188,3 +4188,29 @@ async fn a_page_shows_what_is_attached_to_it() {
         );
     }
 }
+
+/// The largest file the cap takes reaches the agent whole, through the sidecar's reply and the
+/// gateway, on both deployments.
+#[tokio::test]
+async fn the_largest_attachment_reaches_the_agent_whole() {
+    use sekimore_relay::cli::agent::sidecars::{deliver_file, FileOut};
+    let max = builtin::attachment::MAX_MAX;
+    let bytes: Vec<u8> = (0..max).map(|i| (i % 251) as u8).collect();
+    for dep in BOTH {
+        let r = start_full(dep, &att_targets(), true, None, None, Some(max)).await;
+        r.mock
+            .lock()
+            .unwrap()
+            .attach("11", "big.bin", "application/octet-stream", &bytes);
+        let (code, resp) = get_att(&r, json!({"page": "11", "name": "big.bin"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("big.bin");
+        let f = FileOut {
+            out: Some(out.clone()),
+            force: false,
+        };
+        deliver_file(&resp, &f, false).unwrap();
+        assert!(std::fs::read(&out).unwrap() == bytes, "{dep:?}");
+    }
+}
