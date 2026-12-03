@@ -37,6 +37,7 @@ pub const TOP: &[Leaf] = &[
     leaf("verify", "verify", "sgw.cmd.verify"),
     leaf("config", "config", "sgw.cmd.config"),
     leaf("check", "check", "sgw.cmd.check"),
+    leaf("redact-test", "redact-test", "sgw.cmd.redact_test"),
 ];
 
 pub const GROUPS: &[Group] = &[

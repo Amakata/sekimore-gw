@@ -488,6 +488,10 @@ pub struct CommandSidecar {
     target_names: Vec<String>,
     /// #675: a built-in's targets in this project, sent with `/verify`
     targets: Vec<WireTarget>,
+    /// #715: a built-in's redact rules; `None` when off. An error (rules that did not compile,
+    /// which the configuration check refuses first) refuses every call rather than pass text
+    /// through unmasked
+    redact: Result<Option<Arc<crate::redact::Redactor>>, String>,
 }
 
 impl CommandSidecar {
@@ -511,6 +515,7 @@ impl CommandSidecar {
             service: None,
             target_names: Vec::new(),
             targets: Vec::new(),
+            redact: Ok(None),
         }
     }
 
@@ -558,7 +563,109 @@ impl CommandSidecar {
                 settings: t.settings.clone(),
             })
             .collect();
+        sidecar.redact =
+            crate::redact::Redactor::build(s.inherited_redact.as_ref(), s.redact.as_ref())
+                .map(|r| r.map(Arc::new))
+                .map_err(|e| format!("relay.sidecars.{name}.redact: {e}"));
         sidecar
+    }
+
+    /// #715: the redact rules this sidecar's replies are masked with, `None` when off.
+    pub fn redactor(&self) -> Result<Option<&crate::redact::Redactor>, String> {
+        self.redact
+            .as_ref()
+            .map(|r| r.as_deref())
+            .map_err(Clone::clone)
+    }
+
+    /// #715: an error's text masked, as a reply's is.
+    fn masked_error(&self, mut e: ApiError) -> ApiError {
+        if let Ok(Some(r)) = &self.redact {
+            let mut counts = crate::redact::Counts::default();
+            e.message = r.mask(&e.message, &mut counts);
+        }
+        e
+    }
+
+    /// #715: an argument that carries the placeholder back would write it over the value it
+    /// stands for. Refused, whatever the mode: a reply read while it was on may come back after
+    /// it is turned off.
+    fn refuse_placeholder(
+        &self,
+        spec: &CommandSpec,
+        args: &Map<String, Value>,
+    ) -> Result<(), ApiError> {
+        let holds = |v: &Value| match v {
+            Value::String(s) => s.contains(crate::redact::PLACEHOLDER),
+            Value::Array(xs) => xs.iter().any(|x| {
+                x.as_str()
+                    .is_some_and(|s| s.contains(crate::redact::PLACEHOLDER))
+            }),
+            _ => false,
+        };
+        let Some((arg, _)) = args.iter().find(|(_, v)| holds(v)) else {
+            return Ok(());
+        };
+        self.audit.deny_edge(
+            paths::RELAY_SIDECAR,
+            "masked_value_refused",
+            Actor::System,
+            "an argument carries the redact placeholder",
+            &[
+                ("sidecar", &self.name),
+                ("command", &spec.name),
+                ("arg", arg),
+            ],
+        );
+        Err(ApiError::bad_request(format!(
+            "--{arg} holds {}, which stands for a value the gateway masked; nothing was done. Leave that part out, or ask a human to write the value in the service itself",
+            crate::redact::PLACEHOLDER
+        )))
+    }
+
+    /// #715: what a built-in returns, masked: the message, and each string of `data`. The agent
+    /// is told how many; the audit how many by rule.
+    fn mask_reply(
+        &self,
+        spec: &CommandSpec,
+        target: Option<&str>,
+        message: Option<String>,
+        data: &mut [&mut Value],
+    ) -> Option<String> {
+        let Ok(Some(r)) = &self.redact else {
+            return message;
+        };
+        let mut counts = crate::redact::Counts::default();
+        let message = message.map(|m| r.mask(&m, &mut counts));
+        for d in data.iter_mut() {
+            r.mask_json(d, &mut counts);
+        }
+        let n = counts.total();
+        if n == 0 {
+            return message;
+        }
+        let n_text = n.to_string();
+        let rules = counts.summary();
+        let mut fields: Vec<(&str, &str)> = vec![
+            ("sidecar", &self.name),
+            ("command", &spec.name),
+            ("count", &n_text),
+            ("rules", &rules),
+        ];
+        if let Some(t) = target {
+            fields.push(("target", t));
+        }
+        self.audit.log_edge(
+            paths::RELAY_SIDECAR,
+            "secrets_masked",
+            Actor::System,
+            &fields,
+        );
+        let notice = crate::redact::notice(n);
+        Some(match message {
+            Some(m) if !m.is_empty() => format!("{notice}\n{m}"),
+            _ => notice,
+        })
     }
 
     /// #595: the sidecar is the built-in `kind`, configured with `service`; its targets (from
@@ -857,6 +964,15 @@ impl CommandSidecar {
             .map(|t| self.rule(t, &spec.permission).map(|r| (t, r)))
             .transpose()?;
         let args = check_args(spec, args).map_err(ApiError::bad_request)?;
+        if self.builtin.is_some() {
+            if let Err(e) = &self.redact {
+                return Err(ApiError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    message: format!("the {} sidecar's redact rules: {e}", self.name),
+                });
+            }
+            self.refuse_placeholder(spec, &args)?;
+        }
         let body = CommandRequest {
             command: spec.name.clone(),
             permission: spec.permission.clone(),
@@ -875,7 +991,10 @@ impl CommandSidecar {
             message: format!("encode a request for the {} sidecar: {e}", self.name),
         })?;
         if let (Some((t, rule)), true) = (&rule, spec.locate) {
-            let located = self.post("/locate", &bytes, &spec.name).await?;
+            let located = self
+                .post("/locate", &bytes, &spec.name)
+                .await
+                .map_err(|e| self.masked_error(e))?;
             // a locate that does not answer `items` has not located anything: refused, rather
             // than taken as "nothing to check". An empty list is an answer
             let Some(items) = located.items else {
@@ -897,12 +1016,22 @@ impl CommandSidecar {
                 }
             }
         }
-        let reply = self.post("/command", &bytes, &spec.name).await?;
+        let reply = self
+            .post("/command", &bytes, &spec.name)
+            .await
+            .map_err(|e| self.masked_error(e))?;
         let Some((t, rule)) = rule else {
+            let mut data = reply.data;
+            let message = self.mask_reply(
+                spec,
+                None,
+                reply.message,
+                &mut data.iter_mut().collect::<Vec<_>>(),
+            );
             return Ok(ApiResponse {
                 ok: true,
-                message: reply.message,
-                raw: reply.data,
+                message,
+                raw: data,
                 ..ApiResponse::default()
             });
         };
@@ -939,13 +1068,19 @@ impl CommandSidecar {
                 ],
             );
         }
+        let message = self.mask_reply(
+            spec,
+            Some(&t.name),
+            reply.message,
+            &mut kept.iter_mut().collect::<Vec<_>>(),
+        );
         let mut raw = Map::new();
         raw.insert("target".into(), Value::from(t.name.clone()));
         // what was left out is not counted to the agent: an excluded item is one it does not see
         raw.insert("items".into(), Value::Array(kept));
         Ok(ApiResponse {
             ok: true,
-            message: reply.message,
+            message,
             raw: Some(Value::Object(raw)),
             ..ApiResponse::default()
         })
@@ -1307,6 +1442,35 @@ mod tests {
 
     /// #595: a built-in whose describe does not have a name its targets use is not connected:
     /// a misspelt or newer deny would otherwise deny nothing.
+    /// #715: an error a built-in answers with reaches the agent masked, as a reply does; with
+    /// redact off it is as the sidecar said it.
+    #[test]
+    fn a_built_in_s_error_is_masked() {
+        let mut s = CommandSidecar::new(
+            "echo",
+            Path::new("/x"),
+            vec!["echo".into()],
+            BTreeMap::new(),
+            Vars::new(),
+            Arc::new(Audit::disabled()),
+        );
+        let e = || ApiError::bad_request("the service said: password: Hunter22x");
+        assert_eq!(s.masked_error(e()).message, e().message);
+        s.redact = crate::redact::Redactor::build(
+            Some(&crate::redact::Settings {
+                mode: Some(crate::redact::Mode::Secrets),
+                ..Default::default()
+            }),
+            None,
+        )
+        .map(|r| r.map(Arc::new));
+        let m = s.masked_error(e()).message;
+        assert_eq!(
+            m,
+            format!("the service said: password: {}", crate::redact::PLACEHOLDER)
+        );
+    }
+
     #[test]
     fn a_built_in_is_held_to_the_names_its_targets_use() {
         let echo = super::super::builtin::kind("echo").unwrap();

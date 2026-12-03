@@ -1,0 +1,78 @@
+# 組み込みサイドカーの応答で秘密をマスクする
+
+*[English](redact.md)*
+
+ページや課題にはパスワード・トークン・鍵が書かれていることが多い。`redact` を有効にすると、
+組み込みサイドカー（Confluence、Jira、Redmine）が返すものを、エージェントが読む前にゲートウェイがマスクする。
+対象はどの形式の本文（`--storage` も）、コメント、一覧の行、メッセージ、エラー（#715）。
+ゲートウェイで行うので、サイドカーは飛ばせない。**設定しなければ無効**（0.3.x と同じ）。
+
+## 有効にする
+
+```yaml
+relay:
+  redact: secrets                 # すべての組み込み
+  sidecars:
+    wiki:
+      builtin: confluence
+      redact: off                 # これだけ無効
+```
+
+- `secrets` か `off`、または `mode` と独自ルールの map（後述）。
+- サイドカーの `mode` が `relay.redact` より優先。`mode` を書かない節は `secrets`。
+
+## マスクされるもの
+
+マスクした値は `[masked secret: see it in the service]` になる。件数は応答のメッセージに出る。
+
+ルールの一覧は [redact.md](redact.md#what-is-masked) を参照。名前で判定するもの（`key-value`、`table`、`field`）は、
+password・token・api key などと、認証情報・認証キー・パスワード・暗証・鍵・シークレット・トークン・
+アクセスキー・クライアントID・アカウント情報・ログイン情報・接続情報。
+
+名前で判定するときにマスクしない値: 日本語を含む、4 語以上、4 文字未満、`<password>` `${TOKEN}` `****` のようなプレースホルダ。
+
+## 独自ルール
+
+```yaml
+relay:
+  redact:
+    rules:
+      - name: internal host
+        pattern: "\\b[a-z0-9-]+\\.corp\\.example\\b"
+      - name: employee id
+        pattern: "\\bE([0-9]{6})\\b"    # キャプチャグループがあればそこだけ
+    keys: [社員番号, 内線]              # 秘密を表す名前を追加
+    allow: ["dummy-.*"]                # マスクしない値（値全体が一致）
+  sidecars:
+    wiki:
+      redact: { mode: secrets, rules: [...] }   # relay.redact に追加
+```
+
+- パターンは Rust の `regex` クレート。照合はテキスト長に線形で、バックトラックしない。先読み・後読み・後方参照は使えない。
+- 設定の読み込み時に検査する。不正なもの、1000 文字超、コンパイル後 1 MiB 超、空文字に一致するものは理由つきで拒否。
+- ルール名は設定。エージェントには見えない。
+
+## 確かめる
+
+```
+sgw check                              # 組み込みごとのモードと独自ルール
+sgw redact-test page.txt               # テキストがどうなるか（relay.redact）。どこにも送らない
+sgw redact-test --sidecar wiki page.txt
+```
+
+`redact-test` はモードに関わらず、マスク後のテキストを stdout に、ルールごとの件数を stderr に出す。
+
+## 書き戻し
+
+プレースホルダを含む引数は、モードに関わらず拒否する。マスクした値で本物を上書きしないため。
+その部分を外すか、サービスで直接書く。
+
+## 監査
+
+- `secrets_masked`: サイドカー、コマンド、ターゲット、件数、ルールごとの件数。値は記録しない。
+- `masked_value_refused`: プレースホルダを含んでいた引数。
+
+## 制限
+
+- 長いページは分割して返す。名前と値が別の分割に分かれると一致しない。
+- マスクは推定。ページに秘密を置かないことの代わりにはならない。

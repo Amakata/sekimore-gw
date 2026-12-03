@@ -1,0 +1,98 @@
+# Masking secrets in what a built-in sidecar returns
+
+*[日本語版](redact.ja.md)*
+
+Pages and issues often hold passwords, tokens and keys. With `redact` on, the gateway masks them
+in everything a built-in sidecar (Confluence, Jira, Redmine) returns, before the agent reads it:
+items in any format (`--storage` too), comments, list lines, messages and errors (#715).
+It runs in the gateway, so a sidecar cannot skip it. **Off unless configured** (0.3.x behaviour).
+
+## Turn it on
+
+```yaml
+relay:
+  redact: secrets                 # every built-in
+  sidecars:
+    wiki:
+      builtin: confluence
+      redact: off                 # this one not
+```
+
+- `secrets` or `off`, or a map with `mode` and own rules (below).
+- The sidecar's `mode` wins over `relay.redact`'s. A section written without `mode` is `secrets`.
+
+## What is masked
+
+A masked value becomes `[masked secret: see it in the service]`. The reply's message says how many.
+
+| Rule | What |
+|---|---|
+| `private-key` | `-----BEGIN … PRIVATE KEY-----` blocks |
+| `aws-access-key` | `AKIA…` / `ASIA…` |
+| `github-token` | `ghp_` `gho_` `ghu_` `ghs_` `ghr_` `github_pat_` |
+| `slack-token` | `xox…-` |
+| `google-api-key` | `AIza…` |
+| `jwt` | `eyJ….eyJ….…` |
+| `url-password` | `scheme://user:password@` |
+| `authorization` | `Authorization: Bearer …` / `Basic …` |
+| `connection-string` | `Password=…;` |
+| `url-parameter` | `?token=` `&password=` `&sig=` … |
+| `key-value` | `name: value` / `name = value` where the name means a secret |
+| `table` | table rows and columns (pipe tables, storage `<table>`) named so |
+| `field` | JSON fields named so |
+
+Secret names: password, passwd, passphrase, secret, token, credential, api key, access key,
+private key, secret key, client id, and pwd / pw / pass / pin as whole words; 認証情報, 認証キー,
+パスワード, 暗証, 鍵, シークレット, トークン, アクセスキー, クライアントID, アカウント情報,
+ログイン情報, 接続情報.
+
+Not masked by name: a value with Japanese text, of 4 words or more, shorter than 4 characters,
+or a placeholder (`<password>`, `${TOKEN}`, `****`).
+
+## Own rules
+
+```yaml
+relay:
+  redact:
+    rules:
+      - name: internal host
+        pattern: "\\b[a-z0-9-]+\\.corp\\.example\\b"
+      - name: employee id
+        pattern: "\\bE([0-9]{6})\\b"    # a capture group: only it is masked
+    keys: [社員番号, 内線]              # more secret names
+    allow: ["dummy-.*"]                # values never masked (the whole value matches)
+  sidecars:
+    wiki:
+      redact: { mode: secrets, rules: [...] }   # added to relay.redact's
+```
+
+- Patterns are the Rust `regex` crate's: matching is linear in the text, no backtracking.
+  Look-around and back-references are not supported.
+- Checked when the configuration is loaded: an invalid pattern, one over 1000 characters or
+  1 MiB compiled, or one that matches the empty text is refused with the reason.
+- Rule names are config: the agent never sees them.
+
+## Check
+
+```
+sgw check                              # the mode and the own rules of each built-in
+sgw redact-test page.txt               # what a text becomes (relay.redact); nothing is sent
+sgw redact-test --sidecar wiki page.txt
+```
+
+`redact-test` prints the masked text on stdout and the counts by rule on stderr, whatever the mode.
+
+## Writing back
+
+An argument that holds the placeholder is refused, whatever the mode, so a masked value is
+never written over the real one. Leave that part out, or write the value in the service.
+
+## Audit
+
+- `secrets_masked`: sidecar, command, target, count, and the count by rule. Never a value.
+- `masked_value_refused`: the argument that carried the placeholder.
+
+## Limits
+
+- A long page is shown in parts. A name and its value split across two parts are not matched.
+- Masking is a heuristic. It is a second line, not a reason to keep secrets in pages.

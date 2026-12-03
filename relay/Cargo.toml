@@ -41,6 +41,8 @@ log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 url = { version = "2.5", features = ["serde"] }
 libc = "0.2"
+# #715: own redact patterns; linear-time matching, no backtracking. In the tree already
+regex = { version = "1.13", default-features = false, features = ["std", "unicode", "perf"] }
 async-trait = "0.1"
 # 0.2.15: the secret store. All pure Rust — the musl build and the CI check that neither
 # aws-lc-rs nor openssl-sys is in the tree both depend on that.

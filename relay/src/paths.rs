@@ -146,6 +146,10 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     // of a reply left out for the same reason
     (RELAY_SIDECAR, "target_refused"),
     (RELAY_SIDECAR, "item_left_out"),
+    // #715: secrets masked in a built-in's reply (counts by rule, never a value), and an argument
+    // that carried the placeholder back
+    (RELAY_SIDECAR, "secrets_masked"),
+    (RELAY_SIDECAR, "masked_value_refused"),
     (SIDECAR_API, "api_call"),
     // what a push made of the API, on the logical edge: the hop is on the api_call entries
     (RELAY_GITHUB_API, "pr_created"),
