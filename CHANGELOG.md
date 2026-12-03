@@ -12,6 +12,28 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.5 (2026-12-03)
+
+A prerelease of the 0.3 line: nothing in it asks anything of a project. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.
+
+### Fix
+
+- **Behaviour change** (Confluence): `page children` and an empty result print lines (`(no results)`); the last part says `complete: true`; a CJK wildcard query gets a hint (#711)
+- Jira: type names that match nothing are sent quoted; a comments offset past the end is refused (#712)
+- **Behaviour change**: `pr list` reads only what it shows, over GraphQL; new `relay.limits.upstream_body_max_bytes` (8 MiB) caps GitHub answers and is refused with one line; a panic is one line, exit 1 (#733)
+- **Behaviour change**: `sgw recreate` and `sgw restart` act on the sidecars too, after the gateway, and exit 1 when a sidecar fails; `--gateway` and `--sidecars` act on one side (#734)
+
+### Enhancement
+
+- **Behaviour change** (Confluence): `page show --format markdown|text|raw`, markdown by default. Page and attachment names outside the target are answered alike, so `page show` of one gives 403 where it gave 404 (#721)
+- **Behaviour change** (Jira): `issue show --format markdown|text|raw`, markdown by default, with Jira's standard fields; related issues are held to the target (#728)
+- **Behaviour change** (Confluence): `page attachments` and `attachment get`; `--json` gives attachments a new shape. Files are written only under `~/sekimore-files` (#719)
+- Jira `issue attachments` and `attachment get`, with the shared attachment limit `attachment_max` and the `attachment` permission (#735)
+- Jira and Redmine `meta` list the values a target filters by; filters and settings take ids (#722)
+- Built-in sidecars pace calls to the service and report `Retry-After` (#725)
+- `relay.redact` masks secrets in what a built-in returns, before a long text is cut into parts and in JSON and ADF; off by default (#723)
+- Confluence targets name page trees by title as well as by id: `/` separates, `\/` is a literal slash (#724)
+
 ## 0.3.2-beta.4 (2026-12-02)
 
 A prerelease of the 0.3 line: nothing in it asks anything of a project. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.

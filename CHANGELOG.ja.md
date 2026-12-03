@@ -11,6 +11,28 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.5（2026-12-03）
+
+0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
+
+### Fix
+
+- **挙動の変更**（Confluence）: `page children` と空の結果は行を出す（`(no results)`）。最後の部分は `complete: true` を持つ。CJK のワイルドカード検索にヒントを出す (#711)
+- Jira: どれにも合わない種類名は引用符つきで送る。末尾を過ぎたコメントの offset は断る (#712)
+- **挙動の変更**: `pr list` は GraphQL で表示する項目だけを読む。新設定 `relay.limits.upstream_body_max_bytes`（8 MiB）が GitHub の応答の上限で、超えたら 1 行で断る。panic は 1 行と終了コード 1 (#733)
+- **挙動の変更**: `sgw recreate` と `sgw restart` はゲートウェイのあとサイドカーにも作用し、サイドカーが失敗すると終了コード 1。`--gateway` と `--sidecars` で片側だけ (#734)
+
+### Enhancement
+
+- **挙動の変更**（Confluence）: `page show --format markdown|text|raw`、既定は markdown。対象の外のページと添付は同じ答えで、`page show` は 404 でなく 403 になる (#721)
+- **挙動の変更**（Jira）: `issue show --format markdown|text|raw`、既定は markdown。Jira の標準フィールドを出し、関連する課題は対象に絞る (#728)
+- **挙動の変更**（Confluence）: `page attachments` と `attachment get`。`--json` の添付は新しい形。ファイルは `~/sekimore-files` の下にだけ書く (#719)
+- Jira の `issue attachments` と `attachment get`。共通の上限 `attachment_max` と `attachment` 権限 (#735)
+- Jira と Redmine の `meta` は対象が絞る値を列挙する。フィルタと設定は ID を取る (#722)
+- 組み込みサイドカーはサービスへの呼び出しの間隔を保ち、`Retry-After` を伝える (#725)
+- `relay.redact` は組み込みが返す文の秘密をマスクする。長い文は部分に切る前に、JSON と ADF も。既定はオフ (#723)
+- Confluence の対象はページの木を ID のほかタイトルでも指せる。`/` は区切り、`\/` は文字としての `/` (#724)
+
 ## 0.3.2-beta.4（2026-12-02）
 
 0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
