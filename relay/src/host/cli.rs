@@ -115,7 +115,11 @@ macro_rules! passthrough {
             #[command(hide = true, about = t("sgw.cmd.refresh"))]
             Refresh,
             #[command(hide = true, about = t("sgw.cmd.verify"))]
-            Verify,
+            Verify {
+                /// #739: how long each item took, on stderr
+                #[arg(long, help = t("sgw.cmd.verify.timing"))]
+                timing: bool,
+            },
             #[command(hide = true, name = "redact-test", about = t("sgw.cmd.redact_test"))]
             RedactTest {
                 #[arg(long, help = t("cli.redact_test.sidecar"))]
@@ -391,7 +395,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             true,
         ),
         Refresh => ops::refresh(&docker),
-        Verify => super::verify::run(&docker, &proj, super::target::Target::DEFAULT),
+        Verify { timing } => {
+            super::verify::run(&docker, &proj, super::target::Target::DEFAULT, timing)
+        }
         Web => ops::web(&docker),
         Ps => docker.ps(),
         Port {

@@ -315,7 +315,14 @@ pub fn readiness(code: Option<i32>) -> Readiness {
     }
 }
 
+/// #739: every container `docker ps -a` listed, at one moment ([`Docker::containers`]).
+pub struct Containers {
+    /// `ID\tState\tworking_dir\tName\tStatus\tservice`, one container a line
+    rows: String,
+}
+
 /// What a captured `docker exec` gave back.
+#[derive(Debug, Clone)]
 pub struct Captured {
     pub code: i32,
     pub stdout: String,
@@ -440,8 +447,13 @@ impl Docker {
             "--format",
             "{{.ID}}\t{{.State}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Names}}\t{{.Status}}",
         ])?;
+        self.picked(service, &rows)
+    }
+
+    /// `find_container`'s answer from its `docker ps -a` rows.
+    fn picked(&self, service: &str, rows: &str) -> anyhow::Result<String> {
         let ours = |wd: &str| same_dir(Path::new(wd), &self.compose_dir);
-        match pick_container(&rows, ours) {
+        match pick_container(rows, ours) {
             Picked::One(id) => Ok(id),
             Picked::None(listing) => bail!(
                 "{}{}",
@@ -458,6 +470,31 @@ impl Docker {
                 bail!("{}{}", tf("sgw.several", &[("service", service)]), listing)
             }
         }
+    }
+
+    /// #739: every container, once (`docker ps -a`), for [`Docker::find_in`]: `verify` looks up
+    /// several services and would run `docker ps` for each. Taken at one moment: a command that
+    /// recreates containers asks [`Docker::find_container`] instead.
+    pub fn containers(&self) -> anyhow::Result<Containers> {
+        let rows = self.out(&[
+            "ps",
+            "-a",
+            "--format",
+            "{{.ID}}\t{{.State}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Names}}\t{{.Status}}\t{{.Label \"com.docker.compose.service\"}}",
+        ])?;
+        Ok(Containers { rows })
+    }
+
+    /// #739: [`Docker::find_container`], out of [`Docker::containers`]: the same answer, the same
+    /// errors.
+    pub fn find_in(&self, all: &Containers, service: &str) -> anyhow::Result<String> {
+        let rows: String = all
+            .rows
+            .lines()
+            .filter(|l| l.split('\t').nth(5).map(str::trim) == Some(service))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        self.picked(service, &rows)
     }
 
     /// `docker exec` with the terminal decided here. `env` is handed in as `-e`.
@@ -538,6 +575,86 @@ impl Docker {
             code: o.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        })
+    }
+
+    /// #739: [`Docker::exec_capture`] given at most `limit`: a command still running then is
+    /// killed (the `docker exec` client; the process in the container may outlive it) and the
+    /// answer is an error, never an exit status, since some probes pass on a failing one.
+    pub fn exec_capture_within(
+        &self,
+        cid: &str,
+        user: Option<&str>,
+        argv: &[String],
+        limit: std::time::Duration,
+    ) -> anyhow::Result<Captured> {
+        use std::io::Read;
+        use std::time::Instant;
+        let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
+        if let Some(u) = user {
+            args.push("-u".into());
+            args.push(u.into());
+        }
+        args.push(cid.into());
+        args.extend(argv.iter().cloned());
+        let mut child = self
+            .cmd()
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("run {} exec", self.bin))?;
+        // read on threads of their own, so a full pipe never stops the command; detached, so a
+        // process that keeps the pipe open past a kill cannot hold this one
+        let drain = |r: Option<Box<dyn Read + Send>>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Some(mut r) = r {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = r.read_to_end(&mut buf);
+                    let _ = tx.send(buf);
+                });
+            }
+            rx
+        };
+        let out = drain(
+            child
+                .stdout
+                .take()
+                .map(|r| Box::new(r) as Box<dyn Read + Send>),
+        );
+        let err = drain(
+            child
+                .stderr
+                .take()
+                .map(|r| Box::new(r) as Box<dyn Read + Send>),
+        );
+        let started = Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if started.elapsed() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "{} did not finish within {}",
+                    argv.join(" ").chars().take(80).collect::<String>(),
+                    humantime::format_duration(limit)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        // what it wrote, once its pipes close; a child of it that holds them is not waited for
+        let grace = std::time::Duration::from_secs(5);
+        let text = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+            String::from_utf8_lossy(&rx.recv_timeout(grace).unwrap_or_default()).into_owned()
+        };
+        Ok(Captured {
+            code: status.code().unwrap_or(1),
+            stdout: text(out),
+            stderr: text(err),
         })
     }
 

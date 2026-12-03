@@ -1870,6 +1870,24 @@ impl Builtin for Confluence {
         titles::resolve(&api, &call.target()?.settings).await
     }
 
+    /// #739: one `Api` for every target, so the pages their titles pass through are read once
+    async fn resolve_each(
+        &self,
+        call: &Call<'_>,
+        targets: &[&crate::forge::target::WireTarget],
+    ) -> Vec<Result<crate::forge::builtin::Resolved, WireError>> {
+        let api = match Api::new(call) {
+            Ok(a) => a,
+            Err(e) => return targets.iter().map(|_| Err(e.clone())).collect(),
+        };
+        let api = &api;
+        let mut each: Vec<crate::forge::builtin::BoxedResolve<'_>> = Vec::new();
+        for &t in targets {
+            each.push(Box::pin(titles::resolve(api, &t.settings)));
+        }
+        super::in_order(call.upstream.at_once(), each).await
+    }
+
     async fn verify(&self, call: &Call<'_>) -> Result<String, WireError> {
         let api = Api::new(call)?;
         let (name, _) = api.whoami().await?;

@@ -12,7 +12,9 @@
 use crate::cli::color::{paint, Tone};
 use crate::paths;
 
-use super::docker::{Captured, Docker, DEV, GATEWAY};
+use std::sync::OnceLock;
+
+use super::docker::{Captured, Containers, Docker, DEV, GATEWAY};
 use super::project::Project;
 use super::target::Target;
 
@@ -195,13 +197,218 @@ pub fn applicable(target: &Target) -> Vec<&'static Item> {
     ITEMS.iter().filter(|i| (i.applies)(target)).collect()
 }
 
+/// #739: the items that read what an earlier one found, each chain run in its order. Every
+/// other item stands alone, and the chains and the lone items all run side by side.
+/// `gateway_check` reads the relay's configuration and check, which the next two read;
+/// `whoami`'s permissions pick `api_call`'s probe; `route_past_gateway` finds the bridge's
+/// address `host_input` pings.
+pub const CHAINS: &[&[&str]] = &[
+    &["gateway_check", "builtin_sidecars", "https_passthrough"],
+    &["whoami", "api_call"],
+    &["route_past_gateway", "host_input"],
+];
+
+/// #739: the chains started first: they wait the longest (the relay's own check, and the
+/// probes that pass only by timing out).
+const SLOW_FIRST: &[&str] = &["gateway_check", "upstream_proxy_used", "route_past_gateway"];
+
+/// #739: how many items run at once: each is a `docker exec` or two.
+pub const AT_ONCE: usize = 8;
+
+/// #739: the longest a `docker exec` of an item may take; past it, the item fails.
+fn exec_limit() -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SGW_TEST_EXEC_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(60)
+}
+
+/// #739: the relay's `check`, which waits for each built-in sidecar's `/verify` (the gateway
+/// gives a sidecar [`crate::forge::sidecar::CALL_TIMEOUT`]), is given that and more.
+fn check_limit() -> std::time::Duration {
+    exec_limit().max(crate::forge::sidecar::CALL_TIMEOUT + std::time::Duration::from_secs(30))
+}
+
+/// #739: the chains of `items` (indices into it), in the order they are started: every item in
+/// exactly one, a chain's items in its order.
+pub fn chains_of(items: &[&Item]) -> Vec<Vec<usize>> {
+    let at = |name: &str| items.iter().position(|i| i.name == name);
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut taken = vec![false; items.len()];
+    for (k, item) in items.iter().enumerate() {
+        if taken[k] {
+            continue;
+        }
+        let chain: Vec<usize> = match CHAINS.iter().find(|c| c.contains(&item.name)) {
+            Some(c) => c.iter().filter_map(|n| at(n)).collect(),
+            None => vec![k],
+        };
+        for &c in &chain {
+            taken[c] = true;
+        }
+        out.push(chain);
+    }
+    // stable: the slow ones first, the rest in the table's order
+    out.sort_by_key(|c| !c.iter().any(|&k| SLOW_FIRST.contains(&items[k].name)));
+    out
+}
+
+/// #739: `chains` run on at most `at_once` threads, each chain's steps in its order with a
+/// state of its own (`start`); `each` is given every step's answer in index order (0, 1, …),
+/// as soon as it and those before it are in.
+pub fn in_chains<S, T: Send>(
+    chains: &[Vec<usize>],
+    at_once: usize,
+    start: impl Fn() -> S + Sync,
+    step: impl Fn(&mut S, usize) -> T + Sync,
+    mut each: impl FnMut(usize, T),
+) {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{mpsc, Mutex};
+    let total: usize = chains.iter().map(Vec::len).sum();
+    let queue = Mutex::new(chains.iter().collect::<VecDeque<_>>());
+    let (tx, rx) = mpsc::channel::<(usize, T)>();
+    std::thread::scope(|scope| {
+        for _ in 0..at_once.max(1).min(chains.len()) {
+            let tx = tx.clone();
+            let (queue, start, step) = (&queue, &start, &step);
+            scope.spawn(move || loop {
+                let Some(chain) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                else {
+                    break;
+                };
+                let mut state = start();
+                for &k in chain {
+                    if tx.send((k, step(&mut state, k))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut held = BTreeMap::new();
+        let mut next = 0;
+        for (k, v) in rx.iter() {
+            held.insert(k, v);
+            while let Some(v) = held.remove(&next) {
+                each(next, v);
+                next += 1;
+            }
+        }
+        debug_assert_eq!(next, total);
+    });
+}
+
+/// #739: what the items share, each asked of Docker once a run.
+struct Shared<'a> {
+    docker: &'a Docker,
+    /// `docker ps -a`, once
+    containers: OnceLock<Result<Containers, String>>,
+    /// the static dev-side scripts, in one `docker exec`
+    dev_batch: OnceLock<Result<Vec<Captured>, String>>,
+    /// dev's `curl` of the gateway's `/api/config`
+    api_config: OnceLock<Result<Captured, String>>,
+}
+
+impl Shared<'_> {
+    /// A command in dev, as the user the AI runs as
+    fn dev(&self, argv: &[&str]) -> anyhow::Result<Captured> {
+        let cid = self.find(DEV)?;
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        self.docker
+            .exec_capture_within(&cid, Some("vscode"), &argv, exec_limit())
+    }
+    fn find(&self, service: &str) -> anyhow::Result<String> {
+        match self
+            .containers
+            .get_or_init(|| self.docker.containers().map_err(|e| format!("{e:#}")))
+        {
+            Ok(all) => self.docker.find_in(all, service),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+}
+
+/// #739: the scripts dev runs that depend on nothing else, run in one `docker exec`: each in a
+/// shell of its own (they `exit`, and source files), its output between markers with its exit
+/// status. What `dev_batch` answers is in this order.
+const DEV_BATCH: &[&str] = &[
+    AGENTS_SCRIPT,
+    HOST_CREDENTIALS_SCRIPT,
+    AI_TOOLS_SCRIPT,
+    GIT_SIGNS_SCRIPT,
+    "cat /etc/resolv.conf",
+    "sekimore-relay --version",
+];
+const BATCH_AGENTS: usize = 0;
+const BATCH_HOST_CREDENTIALS: usize = 1;
+const BATCH_AI_TOOLS: usize = 2;
+const BATCH_GIT_SIGNS: usize = 3;
+const BATCH_RESOLV: usize = 4;
+const BATCH_VERSION: usize = 5;
+
+/// The shell that runs [`DEV_BATCH`], given the scripts as its arguments.
+pub const DEV_BATCH_RUNNER: &str = r#"n=0
+for s do
+  printf '\036sgw-begin %s\n' "$n"
+  sh -c "$s"
+  c=$?
+  printf '\n\036sgw-end %s %s\n' "$n" "$c"
+  n=$((n+1))
+done"#;
+
+/// #739: each script's answer out of [`DEV_BATCH_RUNNER`]'s output, `n` of them. One it said
+/// nothing of (the shell died, the container went) is what the whole exec gave: its status
+/// and stderr, no output, as when the script was run alone.
+pub fn split_batch(whole: &Captured, n: usize) -> Vec<Captured> {
+    let mut out: Vec<Option<Captured>> = vec![None; n];
+    let text = &whole.stdout;
+    let mut rest = text.as_str();
+    while let Some(b) = rest.find("\u{1e}sgw-begin ") {
+        let after = &rest[b + "\u{1e}sgw-begin ".len()..];
+        let Some((k, body)) = after.split_once('\n') else {
+            break;
+        };
+        let Some(e) = body.find("\n\u{1e}sgw-end ") else {
+            break;
+        };
+        let said = &body[..e];
+        let tail = &body[e + "\n\u{1e}sgw-end ".len()..];
+        let (line, next) = tail.split_once('\n').unwrap_or((tail, ""));
+        let code = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(1);
+        if let Some(slot) = k.trim().parse::<usize>().ok().and_then(|k| out.get_mut(k)) {
+            *slot = Some(Captured {
+                code,
+                stdout: said.to_string(),
+                stderr: String::new(),
+            });
+        }
+        rest = next;
+    }
+    out.into_iter()
+        .map(|c| {
+            c.unwrap_or_else(|| Captured {
+                code: if whole.code == 0 { 1 } else { whole.code },
+                stdout: String::new(),
+                stderr: whole.stderr.clone(),
+            })
+        })
+        .collect()
+}
+
 pub struct Ctx<'a> {
     docker: &'a Docker,
     project: &'a Project,
+    shared: &'a Shared<'a>,
     colour: bool,
-    failed: bool,
-    gateway: Option<String>,
-    dev: Option<String>,
     /// `sekimore-relay config`, kept whole: the `443 target:` lines pick the HTTPS probe's domain
     gwconfig: String,
     /// #595: `sekimore-relay check`, kept whole: its `sidecar <name>:` lines are the built-ins'
@@ -218,6 +425,8 @@ pub struct Ctx<'a> {
 struct Item_ {
     lines: Vec<String>,
     bad: bool,
+    /// #739: a FAIL among them: verify fails
+    failed: bool,
     passed: bool,
     note: Option<String>,
     skip: Option<String>,
@@ -233,7 +442,7 @@ impl<'a> Ctx<'a> {
         let l = format!("{} {s}", self.paint(Tone::Bad, "❌ FAIL:"));
         self.item.lines.push(l);
         self.item.bad = true;
-        self.failed = true;
+        self.item.failed = true;
     }
     fn skip(&mut self, s: &str) {
         self.item.lines.push(format!("SKIP: {s}"));
@@ -265,30 +474,18 @@ impl<'a> Ctx<'a> {
     }
 
     fn gateway_cid(&mut self) -> anyhow::Result<String> {
-        if let Some(c) = &self.gateway {
-            return Ok(c.clone());
-        }
-        let c = self.docker.find_container(GATEWAY)?;
-        self.gateway = Some(c.clone());
-        Ok(c)
+        self.shared.find(GATEWAY)
     }
-    fn dev_cid(&mut self) -> anyhow::Result<String> {
-        if let Some(c) = &self.dev {
-            return Ok(c.clone());
-        }
-        let c = self.docker.find_container(DEV)?;
-        self.dev = Some(c.clone());
-        Ok(c)
-    }
-    fn gw(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
+    fn gw_within(&mut self, argv: &[&str], limit: std::time::Duration) -> anyhow::Result<Captured> {
         let cid = self.gateway_cid()?;
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        self.docker.exec_capture(&cid, None, &argv)
+        self.docker.exec_capture_within(&cid, None, &argv, limit)
+    }
+    fn gw(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
+        self.gw_within(argv, exec_limit())
     }
     fn dev(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
-        let cid = self.dev_cid()?;
-        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        self.docker.exec_capture(&cid, Some("vscode"), &argv)
+        self.shared.dev(argv)
     }
     fn dev_sh(&mut self, script: &str) -> anyhow::Result<Captured> {
         self.dev(&["sh", "-c", script])
@@ -299,31 +496,94 @@ impl<'a> Ctx<'a> {
         argv.extend_from_slice(args);
         self.dev(&argv)
     }
+    /// #739: one of [`DEV_BATCH`]'s answers; the batch runs once, for whichever item asks first,
+    /// and the others wait for it.
+    fn dev_batch(&mut self, k: usize) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        let all = shared.dev_batch.get_or_init(|| {
+            let mut argv = vec!["sh", "-c", DEV_BATCH_RUNNER, "sh"];
+            argv.extend_from_slice(DEV_BATCH);
+            shared
+                .dev(&argv)
+                .map(|whole| split_batch(&whole, DEV_BATCH.len()))
+                .map_err(|e| format!("{e:#}"))
+        });
+        match all {
+            Ok(v) => Ok(v[k].clone()),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+    /// #739: dev's `curl` of the gateway's `/api/config`, once a run.
+    fn api_config(&mut self) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        shared
+            .api_config
+            .get_or_init(|| {
+                shared
+                    .dev(&[
+                        "curl",
+                        "-sS",
+                        "-m",
+                        "5",
+                        "http://sekimore-gw:8080/api/config",
+                    ])
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .clone()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
 }
 
-pub fn run(docker: &Docker, project: &Project, target: Target) -> anyhow::Result<i32> {
+pub fn run(
+    docker: &Docker,
+    project: &Project,
+    target: Target,
+    timing: bool,
+) -> anyhow::Result<i32> {
+    let started = std::time::Instant::now();
     // colour on a terminal; NO_COLOR wins; SEKIMORE_COLOR=always|never forces (color::enabled)
     let colour = crate::cli::color::enabled();
-    let mut ctx = Ctx {
+    let shared = Shared {
+        docker,
+        containers: OnceLock::new(),
+        dev_batch: OnceLock::new(),
+        api_config: OnceLock::new(),
+    };
+    let items = applicable(&target);
+    let chains = chains_of(&items);
+    let new_ctx = || Ctx {
         docker,
         project,
+        shared: &shared,
         colour,
-        failed: false,
-        gateway: None,
-        dev: None,
         gwconfig: String::new(),
         gwcheck: String::new(),
         who: String::new(),
         bridge_gw: None,
         item: Item_::default(),
     };
-    let items = applicable(&target);
-    for item in items {
+    let step = |ctx: &mut Ctx, k: usize| {
+        let item = items[k];
+        let at = std::time::Instant::now();
         ctx.item = Item_::default();
-        if let Err(e) = (item.run)(&mut ctx) {
+        if let Err(e) = (item.run)(ctx) {
             ctx.fail(&format!("{e:#}"));
         }
-        let said = std::mem::take(&mut ctx.item);
+        (std::mem::take(&mut ctx.item), at.elapsed())
+    };
+    let paint_with = |tone: Tone, s: &str| {
+        if colour {
+            paint(tone, s)
+        } else {
+            s.to_string()
+        }
+    };
+    let mut failed = false;
+    let mut took: Vec<(String, std::time::Duration)> = Vec::new();
+    in_chains(&chains, AT_ONCE, new_ctx, step, |k, (said, d)| {
+        let item = items[k];
+        took.push((item.name.to_string(), d));
+        failed |= said.failed;
         let ids = if item.edges.is_empty() {
             String::new()
         } else {
@@ -340,17 +600,22 @@ pub fn run(docker: &Docker, project: &Project, target: Target) -> anyhow::Result
         } else if let Some(s) = said.skip.filter(|_| !said.passed) {
             println!("SKIP {}{ids}: {s}", item.title);
         } else {
-            println!("{}   {}{ids}", ctx.paint(Tone::Good, "OK"), item.title);
+            println!("{}   {}{ids}", paint_with(Tone::Good, "OK"), item.title);
         }
-    }
+    });
     println!();
-    if ctx.failed {
-        println!("{}", ctx.paint(Tone::Bad, "verify: FAILED"));
-        Ok(1)
+    let code = if failed {
+        println!("{}", paint_with(Tone::Bad, "verify: FAILED"));
+        1
     } else {
-        println!("{}", ctx.paint(Tone::Good, "verify: all checks passed"));
-        Ok(0)
+        println!("{}", paint_with(Tone::Good, "verify: all checks passed"));
+        0
+    };
+    // #739: how long each item took, on stderr: stdout is the report
+    for l in crate::cli::operator::timing_lines(&took, started.elapsed(), timing) {
+        eprintln!("{l}");
     }
+    Ok(code)
 }
 
 // ---- the items ---------------------------------------------------------------------------
@@ -368,10 +633,11 @@ fn gateway_check(ctx: &mut Ctx) -> anyhow::Result<()> {
         ));
         return Ok(());
     }
-    let out = ctx.gw(&["sekimore-relay", "check"])?;
+    let out = ctx.gw_within(&["sekimore-relay", "check"], check_limit())?;
     ctx.gwcheck = out.stdout.clone();
     ctx.detail(&out.stdout);
-    ctx.detail(&out.stderr);
+    // #739: check's own timings are for a person at a terminal, not this report
+    ctx.detail(&without_timing(&out.stderr));
     match out.code {
         0 => ctx.ok("configuration loads; the relay's state is good"),
         // check says exit 1 when a state it printed is red (#355)
@@ -379,6 +645,15 @@ fn gateway_check(ctx: &mut Ctx) -> anyhow::Result<()> {
         n => ctx.fail(&format!("sekimore-relay check exited {n}")),
     }
     Ok(())
+}
+
+/// #739: a text without the `timing:` lines `sekimore-relay check` writes on stderr.
+pub fn without_timing(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|l| !l.starts_with("timing: "))
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 /// #595: the `sidecar <name>: <state> — <what>` lines of `sekimore-relay check`, as (name,
@@ -525,13 +800,13 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     ));
     for name in SIDECARS {
         // a sidecar the project does not run is not looked for
-        let Ok(cid) = ctx.docker.find_container(name) else {
+        let Ok(cid) = ctx.shared.find(name) else {
             continue;
         };
         let argv = ["sekimore-relay".to_string(), "--version".to_string()];
         let v = ctx
             .docker
-            .exec_capture(&cid, None, &argv)
+            .exec_capture_within(&cid, None, &argv, exec_limit())
             .ok()
             .and_then(ask);
         found.push(version_finding(
@@ -542,7 +817,7 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
             recreate,
         ));
     }
-    let dev = ctx.dev(&["sekimore-relay", "--version"]).ok().and_then(ask);
+    let dev = ctx.dev_batch(BATCH_VERSION).ok().and_then(ask);
     found.push(version_finding(
         "dev's base",
         dev.as_deref(),
@@ -610,7 +885,7 @@ fn dev_dns(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.fail("could not read the gateway container's addresses (docker inspect)");
         return Ok(());
     }
-    let out = ctx.dev(&["cat", "/etc/resolv.conf"])?;
+    let out = ctx.dev_batch(BATCH_RESOLV)?;
     if out.code != 0 {
         ctx.fail("could not read /etc/resolv.conf in dev");
         return Ok(());
@@ -776,7 +1051,7 @@ for s in /tmp/vscode-ssh-auth-*.sock /tmp/ssh-*/agent.*; do
 done"#;
 
 fn signing_key_only(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(AGENTS_SCRIPT)?;
+    let out = ctx.dev_batch(BATCH_AGENTS)?;
     let said = out.stdout;
     let n: usize = said
         .lines()
@@ -818,7 +1093,7 @@ true"#;
 pub const NO_HOST_CREDENTIALS: &str = r#""dev.containers.dockerCredentialHelper": false, "dev.containers.gitCredentialHelperConfigLocation": "none", "git.terminalAuthentication": false, "github.gitAuthentication": false"#;
 
 fn no_host_credentials(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(HOST_CREDENTIALS_SCRIPT)?;
+    let out = ctx.dev_batch(BATCH_HOST_CREDENTIALS)?;
     if out.code != 0 {
         ctx.skip("dev unavailable");
         return Ok(());
@@ -971,7 +1246,7 @@ fn ai_tools(ctx: &mut Ctx) -> anyhow::Result<()> {
     // before 0.2.67 still holds the codex that base put in the user's node, and the volume wins,
     // so that old copy keeps answering `codex` until someone removes it. Said, not removed: a
     // person may have installed a newer one on purpose.
-    let out = ctx.dev_sh(AI_TOOLS_SCRIPT)?;
+    let out = ctx.dev_batch(BATCH_AI_TOOLS)?;
     if out.code != 0 {
         ctx.skip("dev unavailable");
         return Ok(());
@@ -1001,7 +1276,7 @@ fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
     // The Dev Containers extension copies the host's user.signingkey over the container's on
     // every start; from gateway 0.2.31 agent-setup's own setting wins. An inline key:: value, or
     // a key the signing socket does not offer, makes every commit fail with "Couldn't find key"
-    let out = ctx.dev_sh(GIT_SIGNS_SCRIPT)?;
+    let out = ctx.dev_batch(BATCH_GIT_SIGNS)?;
     let sig = if out.code == 0 {
         out.stdout.trim().to_string()
     } else {
@@ -1178,6 +1453,8 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
     // store holding the credential, not the upstream answering
     let out = ctx.dev_curl(&[
         "-sS",
+        "--connect-timeout",
+        "5",
         "-m",
         "10",
         "-o",
@@ -1345,7 +1622,7 @@ pub fn leaked_login(body: &str) -> Option<String> {
 }
 
 fn no_credential_in_api(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/config"])?;
+    let out = ctx.api_config()?;
     if out.stdout.trim().is_empty() {
         ctx.skip("the gateway's API is not reachable from dev");
         return Ok(());
@@ -1359,7 +1636,7 @@ fn no_credential_in_api(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn squid_generated(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/config"])?;
+    let out = ctx.api_config()?;
     match squid_config_verdict(&out.stdout) {
         SquidConfig::Unknown => ctx.skip("the gateway's API is not reachable from dev"),
         SquidConfig::ProxyOff => ctx.skip("proxy.enabled is false: Squid is not in use"),
@@ -1468,9 +1745,7 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
     // With upstream_proxy set, everything dev sends ought to go through the gateway's Squid and
     // out through that proxy. This checks both halves: dev has the variables, and the way around
     // them is closed (base #89)
-    let cfg = ctx
-        .dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/config"])?
-        .stdout;
+    let cfg = ctx.api_config()?.stdout;
     let penv = ctx
         .dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/proxy-env"])?
         .stdout;
@@ -1557,7 +1832,8 @@ fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
     // The bridge's .1 is Docker's own router. Without the gateway's rules in the host's
     // DOCKER-USER chain, a host route through it reaches the internet by Docker's NAT, around
     // every filter
-    let proj = ctx.docker.compose_project()?;
+    let gw = ctx.gateway_cid()?;
+    let proj = ctx.docker.label(&gw, "com.docker.compose.project")?;
     let gw = ctx.docker.network_gateway(&format!("{proj}_internal-net"));
     ctx.bridge_gw = gw.clone();
     let Some(gw) = gw else {
@@ -1605,6 +1881,157 @@ fn host_input(ctx: &mut Ctx) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// #739: every applicable item in exactly one chain, a chain's items in the table's order,
+    /// the slow chains started first; a chain whose later items do not apply is the rest.
+    #[test]
+    fn the_chains_hold_every_item_once_in_order() {
+        for target in [Target::DEFAULT, Target::parse("sbx").unwrap()] {
+            let items = applicable(&target);
+            let chains = chains_of(&items);
+            let mut seen: Vec<usize> = chains.iter().flatten().copied().collect();
+            seen.sort();
+            assert_eq!(seen, (0..items.len()).collect::<Vec<_>>());
+            for c in &chains {
+                assert!(c.windows(2).all(|w| w[0] < w[1]), "{c:?}");
+            }
+            let first = items[chains[0][0]].name;
+            assert_eq!(first, "gateway_check");
+        }
+        let items = applicable(&Target::DEFAULT);
+        let names = |c: &Vec<usize>| c.iter().map(|&k| items[k].name).collect::<Vec<_>>();
+        let chains: Vec<Vec<&str>> = chains_of(&items).iter().map(names).collect();
+        for c in CHAINS {
+            assert!(chains.contains(&c.to_vec()), "{c:?} in {chains:?}");
+        }
+        // every name a chain gives is an item's
+        for n in CHAINS.iter().flat_map(|c| c.iter()) {
+            assert!(ITEMS.iter().any(|i| i.name == *n), "{n}");
+        }
+    }
+
+    /// #739: the answers come in index order whatever order they finish in; a chain's steps
+    /// run in its order with its own state; side by side, three steps of a second take about
+    /// one, at most `at_once` at a time.
+    #[test]
+    fn chains_run_side_by_side_and_answer_in_order() {
+        // the first finishes last
+        let chains = vec![vec![0], vec![1, 2], vec![3]];
+        let delays = [300u64, 0, 0, 100];
+        let mut got = Vec::new();
+        in_chains(
+            &chains,
+            8,
+            Vec::new,
+            |seen: &mut Vec<usize>, k| {
+                std::thread::sleep(Duration::from_millis(delays[k]));
+                seen.push(k);
+                seen.clone()
+            },
+            |k, v| got.push((k, v)),
+        );
+        assert_eq!(
+            got,
+            vec![
+                (0, vec![0]),
+                (1, vec![1]),
+                // the chain's own state: 2 sees 1 before it
+                (2, vec![1, 2]),
+                (3, vec![3])
+            ]
+        );
+
+        let chains = vec![vec![0], vec![1], vec![2]];
+        let started = Instant::now();
+        let mut n = 0;
+        in_chains(
+            &chains,
+            8,
+            || (),
+            |_, _| std::thread::sleep(Duration::from_secs(1)),
+            |_, _| n += 1,
+        );
+        let took = started.elapsed();
+        assert_eq!(n, 3);
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+
+        // one at a time: the old way, for the comparison
+        let started = Instant::now();
+        in_chains(
+            &chains,
+            1,
+            || (),
+            |_, _| std::thread::sleep(Duration::from_millis(300)),
+            |_, _| {},
+        );
+        assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    /// #739: dev's scripts out of the one exec: each one's output byte for byte, its own exit
+    /// status; one the shell never reached is what the whole exec gave.
+    #[test]
+    fn the_dev_batch_is_split_back_into_each_script() {
+        let whole = Captured {
+            code: 0,
+            stdout: "\u{1e}sgw-begin 0\nenv 1\nforwarded 0 /tmp/x\n\n\u{1e}sgw-end 0 0\n\
+                     \u{1e}sgw-begin 1\n\n\u{1e}sgw-end 1 3\n\
+                     \u{1e}sgw-begin 2\nno newline\n\u{1e}sgw-end 2 0\n"
+                .to_string(),
+            stderr: "warning\n".to_string(),
+        };
+        let got = split_batch(&whole, 4);
+        assert_eq!(got[0].stdout, "env 1\nforwarded 0 /tmp/x\n");
+        assert_eq!(got[0].code, 0);
+        assert_eq!((got[1].stdout.as_str(), got[1].code), ("", 3));
+        assert_eq!(got[2].stdout, "no newline");
+        assert_eq!((got[3].stdout.as_str(), got[3].code), ("", 1));
+        assert_eq!(got[3].stderr, "warning\n");
+        // the exec failed outright: every script with its status
+        let dead = Captured {
+            code: 126,
+            stdout: String::new(),
+            stderr: "no such container".into(),
+        };
+        assert!(split_batch(&dead, 2)
+            .iter()
+            .all(|c| c.code == 126 && c.stdout.is_empty() && c.stderr == "no such container"));
+    }
+
+    /// #739: the runner itself, in a real shell: a script's `exit` and what it sources stay in
+    /// its own shell, and every script after it still runs.
+    #[test]
+    fn the_dev_batch_runner_keeps_each_script_to_itself() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", DEV_BATCH_RUNNER, "sh"])
+            .args([
+                "X=1; echo one; exit 4",
+                "echo \"two${X:-}\"",
+                "printf three",
+            ])
+            .output()
+            .unwrap();
+        let whole = Captured {
+            code: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::new(),
+        };
+        let got = split_batch(&whole, 3);
+        assert_eq!((got[0].stdout.as_str(), got[0].code), ("one\n", 4));
+        assert_eq!((got[1].stdout.as_str(), got[1].code), ("two\n", 0));
+        assert_eq!((got[2].stdout.as_str(), got[2].code), ("three", 0));
+    }
+
+    /// #739: check's timing lines stay out of what verify shows of it.
+    #[test]
+    fn checks_timings_are_not_part_of_its_detail() {
+        assert_eq!(
+            without_timing(
+                "timing: proxy reach 1.2 s\nsomething went wrong\ntiming: total 1.3 s\n"
+            ),
+            "something went wrong\n"
+        );
+    }
 
     /// #595: the built-ins' lines of `sekimore-relay check`, coloured or not, in either language.
     #[test]

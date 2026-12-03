@@ -36,6 +36,22 @@ printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
 # 0.3.0-alpha.5: the relay's maint and ready; a gateway from before has neither (clap's 2)
 case "$*" in *"sekimore-relay maint --help"*|*"sekimore-relay ready"*)
   [ -n "${{FAKE_OLD_GATEWAY:-}}" ] && exit 2; exit 0 ;; esac
+# #739: an exec that hangs (FAKE_HANG names a word of it), and every exec slowed by
+# FAKE_EXEC_DELAY seconds, the gateway's config and check by FAKE_GW_DELAY more
+if [ "$1" = exec ]; then
+  [ -n "${{FAKE_HANG:-}}" ] && case "$*" in *"$FAKE_HANG"*) exec sleep 30 ;; esac
+  sleep "${{FAKE_EXEC_DELAY:-0}}"
+  case "$*" in *"sekimore-relay config"*|*"sekimore-relay check"*) sleep "${{FAKE_GW_DELAY:-0}}" ;; esac
+fi
+# #739: verify's dev-side scripts in one exec: each answered between the runner's markers,
+# dev's version as below and the rest with nothing
+case "$*" in *sgw-begin*)
+  shift 9; n=0
+  for s do
+    printf '\036sgw-begin %s\n' "$n"
+    case "$s" in "sekimore-relay --version") echo "sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}" ;; esac
+    printf '\n\036sgw-end %s 0\n' "$n"; n=$((n+1))
+  done; exit 0 ;; esac
 # #521: each part's own version; dev is exec'd as vscode
 case "$*" in *"-u vscode cid123 sekimore-relay --version"*) echo "sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}"; exit 0 ;;
   *"sekimore-relay --version"*) echo "sekimore-relay ${{FAKE_GW_VERSION:-0.3.0-alpha.8}}"; exit 0 ;; esac
@@ -69,6 +85,12 @@ case "$1 $2" in
       # a second replica when FAKE_REPLICAS names it
       case " ${{FAKE_REPLICAS:-}} " in *" $svc "*)
         printf '%s-%s\trunning\t%s\tproj-%s-2\tUp 1 second\n' "r$p" "$svc" "{wd}" "$svc" ;; esac
+    elif [ "$3" = "--format" ]; then
+      # #739: every container at once, the service in the sixth column (verify)
+      printf 'other9\trunning\t/elsewhere/.devcontainer\tother-sekimore-gw-1\tUp 3 days\tsekimore-gw\n'
+      for svc in sekimore-gw dev sekimore-github; do
+        printf 'cid123\trunning\t%s\tproj-%s-1\tUp 2 hours\t%s\n' "${{FAKE_WD:-{wd}}}" "$svc" "$svc"
+      done
     elif [ "$5" = "--format" ]; then
       printf 'other9\trunning\t/elsewhere/.devcontainer\tother-sekimore-gw-1\tUp 3 days\n'
       printf 'cid123\trunning\t%s\tproj-sekimore-gw-1\tUp 2 hours\n' "${{FAKE_WD:-{wd}}}"
@@ -3444,4 +3466,113 @@ fn an_sgw_of_a_newer_line_writes_nothing_in_an_older_project() {
         std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap(),
         compose
     );
+}
+
+/// #739: the items run side by side, and the report is the same: the first item made slowest
+/// (the gateway's check, two seconds), every exec slowed by a second, or neither, the same
+/// stdout byte for byte and the same exit. The times go to stderr only: an item over a second
+/// unasked, every item and the total with `--timing`.
+#[test]
+fn verify_says_the_same_in_the_same_order_however_long_each_item_takes() {
+    // the host's VS Code servers come and go while this runs: that item is not compared
+    let report = |o: &std::process::Output| {
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.lines()
+            .filter(|l| !l.contains("VS Code server") && !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let f = fixture();
+    let plain = sgw(&f, &["verify"]).output().unwrap();
+    let stdout = report(&plain);
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("timing:"));
+    for (k, v) in [("FAKE_GW_DELAY", "2"), ("FAKE_EXEC_DELAY", "1")] {
+        let started = std::time::Instant::now();
+        let out = sgw(&f, &["verify"]).env(k, v).output().unwrap();
+        let took = started.elapsed();
+        assert_eq!(report(&out), stdout, "{k}");
+        assert_eq!(out.status.code(), plain.status.code(), "{k}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("timing:"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.starts_with("timing: gateway_check ")),
+            "{k}: {stderr}"
+        );
+        assert!(
+            stderr.lines().any(|l| l.starts_with("timing: total ")),
+            "{stderr}"
+        );
+        if k == "FAKE_EXEC_DELAY" {
+            // one item after another, the 17 execs took 17 s; side by side, the longest
+            // chain (the gateway's config, then its check) takes about 2
+            assert!(took < std::time::Duration::from_secs(8), "{took:?}");
+        }
+    }
+    let out = sgw(&f, &["verify", "--timing"]).output().unwrap();
+    assert_eq!(report(&out), stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for name in ["gateway_check", "whoami", "host_input", "total"] {
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l.starts_with(&format!("timing: {name} "))),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+/// #739: a `docker exec` that does not finish is a failed item, not a verify that hangs; the
+/// items after it still report, and verify fails.
+#[test]
+fn an_exec_that_hangs_fails_its_item() {
+    let f = fixture();
+    let started = std::time::Instant::now();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_HANG", "sekimore whoami")
+        .env("SGW_TEST_EXEC_LIMIT_MS", "500")
+        .output()
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l == "❌ FAIL: sekimore whoami did not finish within 500ms"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("== dev: relay token (sekimore whoami) [dev.relay.api]"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("verify: FAILED"), "{stdout}");
+}
+
+/// #739: verify asks Docker for the containers once, and the dev-side scripts that read
+/// nothing else in one exec.
+#[test]
+fn verify_lists_the_containers_once_and_runs_devs_scripts_in_one_exec() {
+    let f = fixture();
+    sgw(&f, &["verify"]).output().unwrap();
+    let log = std::fs::read_to_string(&f.log).unwrap();
+    let ps = log.lines().filter(|l| l.starts_with("ps ")).count();
+    assert_eq!(ps, 1, "{log}");
+    // the runner's first line, as the fake logs the exec's argv
+    let batches = log
+        .lines()
+        .filter(|l| l.starts_with("exec -i -u vscode cid123 sh -c n=0"))
+        .count();
+    assert_eq!(batches, 1, "{log}");
+    for alone in [
+        "exec -i -u vscode cid123 cat /etc/resolv.conf",
+        "exec -i -u vscode cid123 sekimore-relay --version",
+    ] {
+        assert!(!log.lines().any(|l| l.starts_with(alone)), "{alone}: {log}");
+    }
 }

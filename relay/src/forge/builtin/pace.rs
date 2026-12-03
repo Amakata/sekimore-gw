@@ -255,6 +255,18 @@ impl Pacer {
         Ok(())
     }
 
+    /// #739: how many requests may wait for their turns at once, at most `most`, so that none
+    /// waits past [`MAX_WAIT`] at the rate in force: at a slow rate, one at a time.
+    pub fn at_once(&self, most: usize) -> usize {
+        let (per_second, _) = self.lock().effective();
+        let n = (per_second * MAX_WAIT.as_secs_f64()).floor();
+        if n.is_finite() && n >= 1.0 {
+            (n as usize).clamp(1, most.max(1))
+        } else {
+            1
+        }
+    }
+
     fn held(&self, wait: Duration) -> WireError {
         too_many(format!(
             "rate limited by {}; retry after {} s",
@@ -453,6 +465,11 @@ impl Paced {
     pub fn observe(&self, status: u16, headers: &HeaderMap) -> Option<(WireError, String)> {
         self.pacer.observe(status, headers)
     }
+
+    /// #739: [`Pacer::at_once`]
+    pub fn at_once(&self, most: usize) -> usize {
+        self.pacer.at_once(most)
+    }
 }
 
 /// The gateway's side, for a command sidecar's reply: a refusal as rate limited is audited
@@ -572,6 +589,33 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// #739: as many requests at once as can each have their turn within [`MAX_WAIT`]: four at
+    /// the default rate, one at a slow one, and what the service says lowers it. Four at once
+    /// at one a second would refuse the third.
+    #[test]
+    fn verify_asks_only_as_many_at_once_as_the_rate_allows() {
+        let c = Manual::new();
+        assert_eq!(pacer(&c, None).at_once(4), 4);
+        let slow = |per_second: f64| {
+            pacer(
+                &c,
+                Some(Rate {
+                    per_second,
+                    burst: 1,
+                }),
+            )
+        };
+        assert_eq!(slow(1.0).at_once(4), 2);
+        assert_eq!(slow(0.5).at_once(4), 1);
+        assert_eq!(slow(0.1).at_once(4), 1);
+        let p = slow(1.0);
+        for _ in 0..2 {
+            p.admit(MAX_WAIT).unwrap();
+        }
+        assert!(p.admit(MAX_WAIT).is_ok(), "the third waits two seconds");
+        assert!(p.admit(MAX_WAIT).is_err(), "a fourth would wait three");
     }
 
     /// The default bucket: 20 at once, then a turn every 100 ms; a wait over the budget is

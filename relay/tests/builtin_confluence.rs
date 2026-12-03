@@ -4735,6 +4735,39 @@ async fn a_tree_by_title_or_title_path_is_held_as_its_id() {
     }
 }
 
+/// #739: `/verify` resolves every target's titles side by side with what it read shared: two
+/// targets naming the same pages look each title up once, and each says what it resolved.
+#[tokio::test]
+async fn targets_naming_the_same_titles_share_the_lookups() {
+    for dep in BOTH {
+        let one = r#"{ trees: [Guide], exclude: { trees: ["Guide/Labelled secret"] } }"#;
+        let targets = format!(
+            r#"
+      confluence:
+        t:
+          space: HB
+          read: {one}
+          allow: [read]
+        u:
+          space: HB
+          read: {one}
+          allow: [read]
+"#
+        );
+        let r = start_with(dep, &targets, true).await;
+        let before = title_reads(&r);
+        let said = r.sidecar.verify("case-confluence").await.unwrap();
+        // "Guide", then "Labelled secret": once each, not once per target
+        assert_eq!(title_reads(&r) - before, 2, "{dep:?}: {said}");
+        for t in ["t", "u"] {
+            assert!(
+                said.contains(&format!("target {t}: read.trees \"Guide\" → 10")),
+                "{dep:?} {t}: {said}"
+            );
+        }
+    }
+}
+
 /// #717: a string of digits is a title, never the page with that id.
 #[tokio::test]
 async fn an_all_digit_title_is_a_title() {

@@ -45,6 +45,8 @@ struct Jira {
     seen: Vec<Seen>,
     /// answer every call 401, as Jira does a wrong or expired credential
     refuse_auth: bool,
+    /// #739: `/project/{key}` answered this late, as a slow Jira does
+    project_delay: Option<std::time::Duration>,
     /// #718: answer every call 429, as Data Center's rate limiting does: Retry-After and its
     /// X-RateLimit-* headers
     limited: bool,
@@ -548,6 +550,10 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             .to_string();
                         let bytes = req.into_body().collect().await.unwrap().to_bytes();
                         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                        let delay = m.lock().unwrap().project_delay;
+                        if let Some(d) = delay.filter(|_| path.contains("/project/")) {
+                            tokio::time::sleep(d).await;
+                        }
                         let mut j = m.lock().unwrap();
                         j.seen.push(Seen {
                             method: method.to_string(),
@@ -2060,6 +2066,35 @@ async fn a_misspelt_issue_type_refuses_and_sgw_check_names_it() {
         })
     })
     .await;
+}
+
+/// #739: `/verify` reads the targets' projects side by side, four at a time: nine targets whose
+/// project takes a second each are checked in about three seconds, not nine; and what it says is
+/// what it said one at a time (the wrong targets in their order).
+#[tokio::test]
+async fn verify_checks_the_targets_side_by_side() {
+    let extra = "        gone: { project: GONE, allow: [read] }\n        lost: { project: LOST, allow: [read] }\n";
+    let r = start_with(true, None, extra).await;
+    let targets = 7 + 2; // TARGETS' seven and the two above
+    r.jira.lock().unwrap().project_delay = Some(std::time::Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let e = r.sidecar.verify("case-jira").await.unwrap_err();
+    let took = started.elapsed();
+    let asked = seen(&r)
+        .iter()
+        .filter(|s| s.path.contains("/project/"))
+        .count();
+    assert_eq!(asked, targets, "{:?}", seen(&r));
+    // one at a time it took nine seconds; four at a time, three rounds
+    assert!(took < std::time::Duration::from_secs(6), "{took:?}");
+    assert!(
+        e.message.contains(
+            "target gone: project GONE does not exist, or the sidecar's account cannot see it (404); \
+             target lost: project LOST does not exist, or the sidecar's account cannot see it (404)"
+        ),
+        "{}",
+        e.message
+    );
 }
 
 /// #678: `sgw check` says when a target's project does not exist or cannot be seen.

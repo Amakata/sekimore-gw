@@ -74,6 +74,26 @@ pub fn kinds_named() -> String {
 pub const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(110);
 const _: () = assert!(CALL_DEADLINE.as_secs() + 5 <= super::sidecar::CALL_TIMEOUT.as_secs());
 
+/// #739: the most requests one `/verify` has in flight: its targets are checked side by side,
+/// within the rate the sidecar shares with the agent's commands.
+pub const VERIFY_AT_ONCE: usize = 4;
+
+/// #739: `futs` run `at_once` at a time, the answers in their order.
+pub async fn in_order<F: std::future::Future>(
+    at_once: usize,
+    futs: impl IntoIterator<Item = F>,
+) -> Vec<F::Output> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(futs)
+        .buffered(at_once.max(1))
+        .collect()
+        .await
+}
+
+/// #739: one target's resolution, boxed for [`Builtin::resolve_each`].
+pub type BoxedResolve<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Resolved, WireError>> + Send + 'a>>;
+
 /// The largest upstream answer a built-in reads.
 pub const UPSTREAM_CAP: usize = 16 * 1024 * 1024;
 
@@ -153,6 +173,26 @@ pub trait Builtin: Send + Sync + 'static {
             ..Resolved::default()
         })
     }
+    /// #739: on `/verify`, [`Builtin::resolve`] for each of `targets`, in their order: a few at
+    /// once ([`Upstream::at_once`]). A kind may share what it reads between them
+    async fn resolve_each(
+        &self,
+        call: &Call<'_>,
+        targets: &[&WireTarget],
+    ) -> Vec<Result<Resolved, WireError>> {
+        // boxed: async_trait's `Send` bound and a closure's lifetimes do not meet otherwise
+        let mut futs: Vec<BoxedResolve<'_>> = Vec::new();
+        for &t in targets {
+            futs.push(Box::pin(async move {
+                let one = Call {
+                    target: Some(t),
+                    ..*call
+                };
+                self.resolve(&one).await
+            }));
+        }
+        in_order(call.upstream.at_once(), futs).await
+    }
 }
 
 /// #717: a target's settings, resolved: the `/resolve` reply's data.
@@ -206,15 +246,16 @@ async fn resolve_targets(
     call: &Call<'_>,
     targets: &[WireTarget],
 ) -> Result<Vec<TargetNames>, WireError> {
+    let named: Vec<&WireTarget> = targets
+        .iter()
+        .filter(|t| kind.resolves(&t.settings))
+        .collect();
+    // #739: side by side; the first target that fails, in their order, is the answer
     let mut out = Vec::new();
-    for t in targets.iter().filter(|t| kind.resolves(&t.settings)) {
-        let one = Call {
-            target: Some(t),
-            ..*call
-        };
+    for (t, resolved) in named.iter().zip(kind.resolve_each(call, &named).await) {
         out.push(TargetNames {
             name: t.name.clone(),
-            resolved: kind.resolve(&one).await?,
+            resolved: resolved?,
         });
     }
     Ok(out)
@@ -452,6 +493,14 @@ impl Upstream {
             started: std::time::Instant::now(),
             pace: None,
         })
+    }
+
+    /// #739: how many of a `/verify`'s checks may be asked at once: [`VERIFY_AT_ONCE`], fewer
+    /// at a rate that would make the last of them wait past its turn.
+    pub fn at_once(&self) -> usize {
+        self.pace
+            .as_ref()
+            .map_or(VERIFY_AT_ONCE, |p| p.at_once(VERIFY_AT_ONCE))
     }
 
     /// #718: every request paced by the sidecar's bucket.
