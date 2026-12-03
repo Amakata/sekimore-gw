@@ -3393,3 +3393,67 @@ async fn a_page_moved_out_before_it_is_shown_answers_as_not_found() {
             .is_none_or(|v| !v.to_string().contains("Writable child")));
     }
 }
+
+/// #715: with `relay.redact`, a page's secrets are masked in its text and its storage form,
+/// the reply counts them, and a body that carries the placeholder back is not written.
+#[tokio::test]
+async fn a_page_s_secrets_are_masked_in_text_and_storage_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
+            "<p><strong>Password:</strong> Hunter22x</p>",
+            "<p>key <code>AKIAIOSFODNN7EXAMPLE</code></p>",
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Value</p></th></tr>",
+            "<tr><td><p>API token</p></td><td><p>tk-9a8b7c6d5e</p></td></tr></tbody></table>",
+            "<table><tbody><tr><th>User</th><th>Secret</th></tr><tr><td>svc</td><td>sv-4c3b2a19</td></tr></tbody></table>",
+        )
+        .into();
+        for (args, form) in [
+            (json!({"page": "40"}), "text"),
+            (json!({"page": "40", "storage": true}), "storage"),
+        ] {
+            let (code, resp) = call(&r, "/x/confluence/page/show", args, "hb").await;
+            assert_eq!(code, 200, "{dep:?} {form}: {:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            let raw = resp.raw.as_ref().unwrap().to_string();
+            for s in ["Hunter22x", "AKIAIOSFODNN7EXAMPLE", "tk-9a8b7c6d5e"] {
+                assert!(
+                    !shown.contains(s) && !raw.contains(s),
+                    "{dep:?} {form}: {s} in {shown}"
+                );
+            }
+            // a column of secrets: storage keeps the table (the text loses its rows: docs)
+            if form == "storage" {
+                assert!(!raw.contains("sv-4c3b2a19"), "{dep:?}: {raw}");
+            }
+            assert!(shown.contains(PLACEHOLDER), "{dep:?} {form}: {shown}");
+            assert!(
+                resp.message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("value(s) that look like secrets"),
+                "{dep:?} {form}: {:?}",
+                resp.message
+            );
+        }
+        assert!(audit(&r).contains("secrets_masked"));
+
+        // the storage form sent back as it was shown: refused, nothing written
+        let body = format!("<p><strong>Password:</strong> {PLACEHOLDER}</p>");
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/update",
+            json!({"page": "41", "body": body}),
+            "hb",
+        )
+        .await;
+        assert_eq!(code, 400, "{dep:?}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(
+            e.contains("cannot write it whole") && e.contains("ask a person"),
+            "{e}"
+        );
+        assert!(writes(&r).is_empty(), "{dep:?}: {:?}", writes(&r));
+    }
+}

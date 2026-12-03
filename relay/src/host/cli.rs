@@ -107,6 +107,13 @@ macro_rules! passthrough {
             Refresh,
             #[command(hide = true, about = t("sgw.cmd.verify"))]
             Verify,
+            #[command(hide = true, name = "redact-test", about = t("sgw.cmd.redact_test"))]
+            RedactTest {
+                #[arg(long, help = t("cli.redact_test.sidecar"))]
+                sidecar: Option<String>,
+                #[arg(help = t("sgw.cmd.redact_test.file"))]
+                file: PathBuf,
+            },
             #[command(hide = true, about = t("sgw.cmd.web"))]
             Web,
             #[command(hide = true, about = t("sgw.cmd.ps"))]
@@ -319,6 +326,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Bootstrap { args } => ops::relay(&docker, &relay_sub("bootstrap", &args), no_tty),
         Keyscan { args } => ops::relay(&docker, &relay_sub("keyscan", &args), no_tty),
         Relay { args } => ops::relay(&docker, &args, no_tty),
+        RedactTest { sidecar, file } => ops::redact_test(&docker, sidecar.as_deref(), &file),
         UnlockAuto => passphrase::unlock_auto(&docker, &proj.name()),
         KeychainSet => passphrase::keychain_set(&proj.name()),
         Recreate { no_unlock } => {

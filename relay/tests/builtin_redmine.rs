@@ -2505,6 +2505,37 @@ async fn the_sidecar_s_zone_is_the_default() {
         .contains("updated_on=%3E%3D2026-12-01T00%3A00%3A00Z"));
 }
 
+/// #715: with `relay.redact`, an issue's notes are masked as the agent reads them, and an
+/// update that carries the placeholder back is not sent.
+#[tokio::test]
+async fn an_issue_s_secrets_are_masked_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    // the sidecar's own section this time
+    let r = start_with(SECRET, None, TARGETS, "      redact: secrets\n").await;
+    r.mock.lock().unwrap().issues.get_mut(&14).unwrap()["notes"] = json!([
+        "*Password:* Hunter22x",
+        "|_. Name |_. Token |\n| svc | tk-9a8b7c6d5e |"
+    ]);
+    let (code, resp) = call(&r, "/x/redmine/issue/show", json!({"id": 14}), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let raw = resp.raw.as_ref().unwrap().to_string();
+    for s in ["Hunter22x", "tk-9a8b7c6d5e"] {
+        assert!(!raw.contains(s), "{s} in {raw}");
+    }
+    assert!(raw.contains("svc"), "{raw}");
+    assert!(resp.message.unwrap().contains("2 value(s)"));
+
+    let (code, resp) = call(
+        &r,
+        "/x/redmine/issue/update",
+        json!({"id": 14, "set": [format!("description=pw {PLACEHOLDER}")]}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 400, "{:?}", resp.raw);
+    assert!(resp.error.unwrap().contains("ask a person"));
+}
+
 // ---- #716: meta, filters and transitions by id --------------------------------------------
 
 /// `meta` as the agent runs it: one line a value, the project's own trackers, versions (one

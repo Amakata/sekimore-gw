@@ -3340,63 +3340,55 @@ async fn a_comments_offset_past_the_end_is_refused() {
     .await;
 }
 
+/// #715: with `relay.redact`, an issue's description is masked, on both deployments (Cloud's
+/// rich text included), and a comment that carries the placeholder back is not sent.
+#[tokio::test]
+async fn an_issue_s_secrets_are_masked_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start_with(cloud, None, "  redact: secrets\n").await;
+            let desc = if cloud {
+                json!({"type": "doc", "version": 1, "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "db password: Hunter22x"}]},
+                    {"type": "table", "content": [
+                        {"type": "tableRow", "content": [
+                            {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "User"}]}]},
+                            {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Token"}]}]}]},
+                        {"type": "tableRow", "content": [
+                            {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "svc"}]}]},
+                            {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "tk-9a8b7c6d5e"}]}]}]}]}
+                ]})
+            } else {
+                json!("db password: Hunter22x\n|| User || Token ||\n| svc | tk-9a8b7c6d5e |")
+            };
+            r.jira.lock().unwrap().issues.get_mut("OPS-1").unwrap()["fields"]["description"] = desc;
+            let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            for s in ["Hunter22x", "tk-9a8b7c6d5e"] {
+                assert!(!shown.contains(s), "cloud {cloud}: {s} in {shown}");
+            }
+            assert!(shown.contains(PLACEHOLDER) && shown.contains("svc"), "{shown}");
+
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/comment",
+                json!({"key": "OPS-1", "body": format!("the password is {PLACEHOLDER}")}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("Leave the masked part out"));
+        })
+    })
+    .await;
+}
+
 // ---- #716: meta, filters and settings by id ---------------------------------------------
 
-/// `sgw-agent jira …` as the agent runs it: the process, its stdout, stderr and exit code,
-/// against the gateway's API, with the relays file `sgw-agent setup` would save.
-struct Cli {
-    _dir: tempfile::TempDir,
-    env_file: PathBuf,
-    relays: PathBuf,
-}
-
-async fn cli_for(r: &Run) -> Cli {
-    let dir = tempfile::tempdir().unwrap();
-    let (code, resp) = post(
-        r.f.addr,
-        "/relays",
-        Some(&r.f.token),
-        &ApiRequest::default(),
-    )
-    .await;
-    assert_eq!(code, 200, "{:?}", resp.error);
-    let relays = dir.path().join("relays.json");
-    std::fs::write(&relays, resp.raw.unwrap().to_string()).unwrap();
-    let env_file = dir.path().join("env");
-    std::fs::write(
-        &env_file,
-        format!(
-            "SEKIMORE_ENDPOINT=http://{}\nSEKIMORE_TOKEN={}\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n",
-            r.f.addr, r.f.token
-        ),
-    )
-    .unwrap();
-    Cli {
-        _dir: dir,
-        env_file,
-        relays,
-    }
-}
-
-async fn sgw_agent(cli: &Cli, args: &[&str]) -> (i32, String, String) {
-    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
-    c.env_remove("SEKIMORE_TOKEN")
-        .env_remove("SEKIMORE_TOKEN_EXPIRES")
-        .env_remove("SEKIMORE_ENDPOINT")
-        .env_remove("SEKIMORE_ENV_OVERRIDE")
-        .env_remove("SEKIMORE_REPO")
-        .env("SEKIMORE_AGENT_ENV_FILE", &cli.env_file)
-        .env("SEKIMORE_RELAYS_FILE", &cli.relays)
-        .env("SEKIMORE_LANG", "en")
-        .args(args);
-    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
-        .await
-        .unwrap();
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+async fn cli_for(r: &Run) -> AgentCli {
+    agent_cli(&r.f).await
 }
 
 /// #716: targets that name issue types by id, as `meta` prints them

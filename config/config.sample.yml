@@ -229,6 +229,9 @@ database_path: "/data/security_gateway.db"
 #     socket: /run/sekimore/signing-agent.sock   # on a volume the dev container mounts at the same path
 #     socket_uid: 1000            # unset (the default): follows the dev user's uid, which setup reports
 #                                 # on every start. Set it to fix the owner. The socket is 0600
+#   # 0.3.2+ (#715) mask secrets in what the built-in sidecars return (docs/redact.md). Off unless written.
+#   # redact: secrets             # or off, or { mode, rules: [{name, pattern}], keys: [...], allow: [...] }
+#   #                             # relay.sidecars.<name>.redact adds to it; its mode wins
 #   project:
 #     name: case-a
 #     repos:
