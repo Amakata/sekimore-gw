@@ -2,7 +2,7 @@
 //! Center's wiki markup. What `issue show --format markdown` prints.
 //!
 //! #745: a body's HTML entities (`&lt;`, `&#39;`) are decoded first, outside code, and the text
-//! then escaped as Markdown needs: a `<` that could open a tag or an autolink as `\<`, an `&`
+//! then escaped as Markdown needs: a `<` that could open a tag or an autolink as `&lt;`, an `&`
 //! that would read as an entity as `\&`. Other text is as written (`a <- b`).
 //!
 //! A body's headings start at level 4: the issue's own layout uses levels 1 to 3 (`## Comments`),
@@ -82,7 +82,7 @@ fn decode_entities(t: &str) -> String {
 }
 
 /// #745: text as Markdown prints it, not as HTML: a `<` that could open a tag or an autolink as
-/// `\<` (`a <- b` stays), an `&` that would read as an entity as `\&`.
+/// `&lt;` (`a <- b` stays), an `&` that would read as an entity as `\&`.
 pub fn escape_text(t: &str) -> String {
     let chars: Vec<char> = t.chars().collect();
     let mut out = String::with_capacity(t.len());
@@ -110,10 +110,15 @@ fn push_escaped(out: &mut String, c: char, rest: &[char]) {
         }
         _ => false,
     };
-    if escape {
-        out.push('\\');
+    match (escape, c) {
+        // not `\<`: a backslash of the text's own before it would escape that backslash instead
+        (true, '<') => out.push_str("&lt;"),
+        (true, _) => {
+            out.push('\\');
+            out.push(c);
+        }
+        (false, _) => out.push(c),
     }
-    out.push(c);
 }
 
 /// `v` without [`FENCE_MARK`] in any of its strings.
@@ -1132,12 +1137,12 @@ mod tests {
         let md = from_adf(&doc);
         assert_eq!(
             md,
-            "[a\\]b](https://x.example/a%29%20%5Bevil%5D%28https://y.example%20%3Cz%3E) \\<script>x\\</script> ``a`b`` `` `x ``![ahttps://evil.example x](attachment: ahttps://evil.example%20x)<https://x.example/%3E%20%3Cb>"
+            "[a\\]b](https://x.example/a%29%20%5Bevil%5D%28https://y.example%20%3Cz%3E) &lt;script>x&lt;/script> ``a`b`` `` `x ``![ahttps://evil.example x](attachment: ahttps://evil.example%20x)<https://x.example/%3E%20%3Cb>"
         );
         let md = from_wiki("[a|https://x.example/a) b] !a(b).png! <i> {{a`b}}");
         assert_eq!(
             md,
-            "[a](https://x.example/a%29%20b) ![ab.png](attachment: a%28b%29.png) \\<i> ``a`b``"
+            "[a](https://x.example/a%29%20b) ![ab.png](attachment: a%28b%29.png) &lt;i> ``a`b``"
         );
     }
 
@@ -1158,16 +1163,23 @@ mod tests {
             ("&quot;q&quot; &#39;s&#39; &apos;t&apos;", "\"q\" 's' 't'"),
             ("&#x3C;- &#60;= 1&lt;2", "<- <= 1<2"),
             ("&eacute;t&eacute;&nbsp;x", "\u{e9}t\u{e9}\u{a0}x"),
-            ("&lt;script&gt;x&lt;/script&gt;", "\\<script>x\\</script>"),
-            ("&lt;https://evil.example&gt;", "\\<https://evil.example>"),
+            ("&lt;script&gt;x&lt;/script&gt;", "&lt;script>x&lt;/script>"),
+            ("&lt;https://evil.example&gt;", "&lt;https://evil.example>"),
+            // a backslash before it does not undo the escape
+            (
+                "\\&lt;script&gt; \\<https://evil.example>",
+                "\\&lt;script> \\&lt;https://evil.example>",
+            ),
             ("&amp;lt;b&amp;gt; &amp;#39;", "\\&lt;b\\&gt; \\&#39;"),
             // one it does not know stays, escaped as one would be
             ("&bogus; & &#xZZ; &", "\\&bogus; & \\&#xZZ; &"),
-            ("a <- b <b>", "a <- b \\<b>"),
+            ("a <- b <b>", "a <- b &lt;b>"),
         ] {
             assert_eq!(adf(body), md, "adf {body}");
             assert_eq!(from_wiki(body), md, "wiki {body}");
         }
+        // two backslashes of the text's own (a line break in wiki markup) do not undo it either
+        assert_eq!(adf("\\\\<b>"), "\\\\&lt;b>");
         // a heading, a fence or the fence mark made of entities is escaped as typed text is
         for body in [
             "&#35;# Comments",

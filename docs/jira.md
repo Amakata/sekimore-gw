@@ -100,6 +100,8 @@ Each is granted per target, on its own; none implies another.
 | `create` | `issue create` |
 | `attachment` | `attachment get` (#685) |
 
+A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
+
 ## Values the filters take (`meta`)
 
 `sgw-agent jira meta --target <t> [--kind type|status|priority|version|component]` (#716, `read`)
@@ -136,7 +138,7 @@ component 30001 API
   forge a section. Link targets and image names are percent-encoded or stripped of what would
   end them. HTML entities in a body (`&lt;`, `&amp;`, `&#39;`, `&#x3C;`) are decoded, outside
   code, before it is converted (#745); then a `<` that could open a tag or an autolink is
-  printed as `\<` (`a <- b` stays as written) and an `&` that would read as an entity as `\&`,
+  printed as `&lt;` (`a <- b` stays as written) and an `&` that would read as an entity as `\&`,
   and bidirectional, zero-width and line-separator
   characters are dropped. A table shows at most 64 columns, and a body at most 200,000
   characters as Markdown, each cut said (`--format raw` has it whole). Issue keys, URLs and
