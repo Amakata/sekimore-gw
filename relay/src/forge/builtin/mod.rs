@@ -67,6 +67,10 @@ pub fn kinds_named() -> String {
     }
 }
 
+/// #685: how long a download may take, whole: under the gateway's wait for a sidecar
+/// ([`super::sidecar::CALL_TIMEOUT`], 120 s), the listing before it included.
+pub const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// The largest upstream answer a built-in reads.
 pub const UPSTREAM_CAP: usize = 16 * 1024 * 1024;
 
@@ -359,7 +363,7 @@ impl Upstream {
         headers: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<(u16, Value), WireError> {
-        let (resp, host) = self.request(method, path, headers, body).await?;
+        let (resp, host) = self.request(method, path, headers, body, None).await?;
         let status = resp.status().as_u16();
         let buf = read_capped(resp, &host, UPSTREAM_CAP)
             .await?
@@ -393,7 +397,11 @@ impl Upstream {
         headers: &[(&str, &str)],
         cap: usize,
     ) -> Result<Download, WireError> {
-        let (resp, host) = self.request(Method::GET, path, headers, None).await?;
+        // a file of 20 MiB takes longer than the client's 30 s on a slow link; within the
+        // gateway's wait for the sidecar all the same
+        let (resp, host) = self
+            .request(Method::GET, path, headers, None, Some(DOWNLOAD_TIMEOUT))
+            .await?;
         let status = resp.status().as_u16();
         let header = |k: &str| {
             resp.headers()
@@ -438,6 +446,7 @@ impl Upstream {
         path: &str,
         headers: &[(&str, &str)],
         body: Option<&Value>,
+        timeout: Option<std::time::Duration>,
     ) -> Result<(reqwest::Response, String), WireError> {
         let fail = |status: StatusCode, m: String| WireError {
             status: status.as_u16(),
@@ -490,6 +499,9 @@ impl Upstream {
         }
         if let Some(b) = body {
             req = req.json(b);
+        }
+        if let Some(t) = timeout {
+            req = req.timeout(t);
         }
         // the path without the query string is what the audit gets, the context path with it: a
         // query can carry what the agent searched for
