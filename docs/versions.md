@@ -51,14 +51,20 @@ sgw update --apply              # the newest release of the project's line
 sgw update --apply --to 0.3.3   # that version
 ```
 
-Or edit `[sekimore] version`, then `sgw update --apply`. The files are moved to the version
-written there, as `--to <version>` would: that release's `sgw` is installed first when it is
-not the one running.
+Or edit `[sekimore] version` (no comment on that line: an older `sgw` reads it whole), then
+`sgw update --apply`. Files older than it, on its line, are moved to it, as `--to <version>`
+would: that release's `sgw` is installed first when it is not the one running.
 
-- A version older than the running `sgw` is not moved to: the plain update moves every pin up
-  instead. Going down is `--to <version>`
-- A line down is refused, as with `--to` (#630)
-- Gateway and base always get the same version
+Nothing moves down or changes lines on its own. `update` stops and asks for `--to` when:
+
+- a file pins a newer version than `[sekimore] version` (named, file and tag)
+- `[sekimore] version` is on another line than the files (with the UPGRADING link)
+- the base is on a newer line than the gateway
+
+A version older than the running `sgw` is not moved to: `update` says so, and moves every pin up.
+
+Gateway and base always get the same version. A base on an older line moves up with the
+gateway, as before.
 
 ## Drift
 
@@ -66,7 +72,8 @@ A file that pins another version than `[sekimore] version`:
 
 - `sgw check`, `sgw recreate`: a line on stderr each, then they go on
 - `sgw verify`: a failed item
-- `sgw update`: says so first, and `--apply` moves the file to the version
+- `sgw update`: says so first; `--apply` moves the file to the version, or stops (above)
+- A version line that is not `X.Y.Z` is said too, in all of them
 
 ```
 docker-compose.relay.yml pins 0.3.1, sgw.toml's [sekimore] version is 0.3.3: run sgw update --apply
@@ -81,7 +88,8 @@ This replaces the #645 line (sidecars against the gateway) in a project that has
 - works as before: no new line in `check`, `recreate`, `verify`
 - `sgw update` lists `sgw.toml: [sekimore] version records the project's version …`;
   `sgw update --apply` writes it. Commit `sgw.toml`
-- An `sgw` from before reads `[sekimore] version` as its `version`
+- An `sgw` from before reads `[sekimore] version` as its `version`; when it writes `sgw.toml`, it
+  drops `[sekimore]` and `[plugins]`
 
 ## What comes next
 

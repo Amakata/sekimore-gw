@@ -50,12 +50,19 @@ sgw update --apply              # プロジェクトの系列の最新リリー�
 sgw update --apply --to 0.3.3   # その版
 ```
 
-または `[sekimore] version` を書き換えて `sgw update --apply`。ファイルはそこに書いた版に合わせる
-（`--to <版>` と同じ）。動いている `sgw` がその版でなければ、先にその版の `sgw` を入れる。
+または `[sekimore] version` を書き換えて `sgw update --apply`（その行にコメントを付けない。古い `sgw` は
+行をそのまま読む）。同じ系列でそれより古いファイルは、その版に合わせる（`--to <版>` と同じ）。動いている
+`sgw` がその版でなければ、先にその版の `sgw` を入れる。
 
-- 動いている `sgw` より古い版には合わせない: 通常の更新ですべてを上げる。下げるのは `--to <版>`
-- 系列を下げるのは `--to` と同じく断る（#630）
-- ゲートウェイと base は常に同じ版
+勝手に下げたり系列を変えたりはしない。次のときは止めて `--to` を求める:
+
+- `[sekimore] version` より新しい版を固定しているファイルがある（ファイルとタグを示す）
+- `[sekimore] version` の系列がファイルと違う（UPGRADING へのリンク付き）
+- base の系列がゲートウェイより新しい
+
+動いている `sgw` より古い版には合わせない: そう言って、すべてを上げる。
+
+ゲートウェイと base は常に同じ版。古い系列の base は、これまでどおりゲートウェイと一緒に上がる。
 
 ## ずれ
 
@@ -63,7 +70,8 @@ sgw update --apply --to 0.3.3   # その版
 
 - `sgw check`・`sgw recreate`: 標準エラーに 1 行ずつ出して続ける
 - `sgw verify`: 失敗の項目
-- `sgw update`: 最初にそう言い、`--apply` でファイルをその版に合わせる
+- `sgw update`: 最初にそう言い、`--apply` でファイルをその版に合わせるか、止める（上記）
+- 版の行が `X.Y.Z` でないときも、どれもそう出す
 
 ```
 docker-compose.relay.yml が 0.3.1 に固定し、sgw.toml の [sekimore] version 0.3.3 と違う: sgw update --apply を実行してください
@@ -78,7 +86,8 @@ docker-compose.relay.yml が 0.3.1 に固定し、sgw.toml の [sekimore] versio
 - これまでどおり動く: `check`・`recreate`・`verify` に新しい行は出ない
 - `sgw update` が `sgw.toml: [sekimore] version にプロジェクトの版を記録する …` を出し、
   `sgw update --apply` が書く。`sgw.toml` をコミットする
-- 以前の `sgw` は `[sekimore] version` を自分の `version` として読む
+- 以前の `sgw` は `[sekimore] version` を自分の `version` として読む。`sgw.toml` を書くと
+  `[sekimore]` と `[plugins]` は消える
 
 ## この先
 

@@ -115,7 +115,8 @@ impl SgwToml {
         let mut s = String::from(
             "# The project's version (#740): the gateway, the sidecars, the base image and sgw are all\n\
              # [sekimore] version. Change it here or with `sgw update --to X.Y.Z`; the tags in\n\
-             # .devcontainer/ follow on `sgw update --apply`. The rest is sgw's record: do not edit it.\n",
+             # .devcontainer/ follow on `sgw update --apply`. No comment on the version line: an older\n\
+             # sgw reads the line whole. The rest is sgw's record: do not edit it.\n",
         );
         s.push_str(&format!("template = \"{}\"\n\n", self.template));
         s.push_str(&format!("[sekimore]\nversion = \"{}\"\n\n", self.version));

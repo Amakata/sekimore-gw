@@ -1426,8 +1426,10 @@ fn update_reports_and_applies_against_the_embedded_template() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Everything is up to date."), "{stdout}");
 
-    // an older project: pins behind, and three template files in three states
+    // an older project: pins behind, and three template files in three states; sgw.toml in the
+    // shape from before #740 (a pinned one asks for --to when the files are a line below it)
     let version = env!("CARGO_PKG_VERSION");
+    legacy_toml(&dir, version);
     let compose = dir.join(".devcontainer/docker-compose.yml");
     let text = std::fs::read_to_string(&compose).unwrap();
     std::fs::write(
@@ -3602,9 +3604,17 @@ fn a_file_pinned_off_the_project_s_version_says_so() {
             == "sgw.toml's [sekimore] version is not X.Y.Z (\"latest\"), so the files are not checked against it: write a version there"),
         "{stderr}"
     );
+    let out = sgw(&f, &["verify"]).current_dir(&dir).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.lines().any(|l| l
+            == "❌ FAIL: sgw.toml's [sekimore] version is not X.Y.Z (\"latest\"), so the files are not checked against it: write a version there on the host"),
+        "{stdout}"
+    );
 }
 
-/// #740: sgw.toml's version is the source. Files pinned off it (older, or ahead) are moved to it
+/// #740: sgw.toml's version is the source. Files pinned below it on its line are moved to it
 /// by `--apply`, on the Debian they name, and the plugins sgw.toml lists stay; the project is then
 /// current and nothing is said by `check`.
 #[test]
@@ -3620,21 +3630,23 @@ fn the_files_follow_the_project_s_version() {
             .success()
     );
     let dc = dir.join(".devcontainer");
+    // older, on the version's line
+    let old = format!("{}.0-alpha.1", releases().own_line);
     for (file, from, to) in [
         (
             "docker-compose.yml",
             format!("sekimore-gw:{own}"),
-            format!("sekimore-gw:{}.99", releases().own_line),
+            format!("sekimore-gw:{old}"),
         ),
         (
             "docker-compose.relay.yml",
             format!("sekimore-gw:{own}"),
-            "sekimore-gw:0.0.1".to_string(),
+            format!("sekimore-gw:{old}"),
         ),
         (
             "Dockerfile",
             format!("sgw-devcontainer-base:{own}-trixie"),
-            "sgw-devcontainer-base:0.0.1-trixie".to_string(),
+            format!("sgw-devcontainer-base:{old}-trixie"),
         ),
     ] {
         let p = dc.join(file);
@@ -3757,45 +3769,172 @@ fn a_version_changed_in_sgw_toml_is_moved_to_with_its_sgw() {
     );
 }
 
-/// #740: a version in sgw.toml older than this sgw (edited down, a line down included) is not
-/// moved to: no older sgw is installed, which may predate #740 and drop [sekimore]. The plain
-/// update moves every pin, sgw.toml's too, up to one version; going down is `--to`, named.
+/// The fixture's own project at this sgw's version, pinned, with each file's tags of the
+/// gateway's image and the base moved to `gw` and `base` (and the relay's sidecar to `gw`).
+fn pinned_project_with(f: &Fixture, gw: &str, base: &str) -> PathBuf {
+    let own = env!("CARGO_PKG_VERSION");
+    let dir = f.project.clone();
+    assert!(sgw(f, &["init", "--force", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let dc = dir.join(".devcontainer");
+    for (file, from, to) in [
+        (
+            "docker-compose.yml",
+            format!("sekimore-gw:{own}"),
+            format!("sekimore-gw:{gw}"),
+        ),
+        (
+            "docker-compose.relay.yml",
+            format!("sekimore-gw:{own}"),
+            format!("sekimore-gw:{gw}"),
+        ),
+        (
+            "Dockerfile",
+            format!("sgw-devcontainer-base:{own}"),
+            format!("sgw-devcontainer-base:{base}"),
+        ),
+    ] {
+        let p = dc.join(file);
+        let text = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, text.replace(&from, &to)).unwrap();
+    }
+    dir
+}
+
+/// sgw.toml's `[sekimore] version` set to `v`.
+fn set_pin(dir: &Path, v: &str) {
+    let toml = dir.join("sgw.toml");
+    let body = std::fs::read_to_string(&toml).unwrap();
+    let key = "[sekimore]\nversion = \"";
+    let at = body.find(key).expect("[sekimore] version") + key.len();
+    let end = at + body[at..].find('"').unwrap();
+    std::fs::write(&toml, format!("{}{v}{}", &body[..at], &body[end..])).unwrap();
+}
+
+/// What a refused `update` leaves: exit 1, `said` on stderr, and the files as they were.
+fn refused(f: &Fixture, dir: &Path, args: &[&str], said: &str) {
+    let before: Vec<(String, String)> = every_pin(dir);
+    let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    let out = sgw(f, args).current_dir(dir).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {stdout}{stderr}");
+    assert!(
+        stderr.lines().any(|l| l == said),
+        "{args:?}: missing {said} in {stderr}"
+    );
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert_eq!(every_pin(dir), before);
+    assert_eq!(std::fs::read_to_string(dir.join("sgw.toml")).unwrap(), toml);
+}
+
+/// #740: a file newer than sgw.toml's version is never moved down on its own, whether the version
+/// was edited down within the line or a line down: `update` stops, naming each file and tag, and
+/// asks for `--to`.
 #[test]
-fn a_version_edited_below_this_sgw_is_moved_up_not_down() {
+fn files_newer_than_the_version_are_not_moved_down() {
     let r = releases();
     let own = env!("CARGO_PKG_VERSION");
     let f = fixture();
-    let dir = project_at(&f, "down", own);
-    let toml = dir.join("sgw.toml");
-    let body = std::fs::read_to_string(&toml).unwrap();
-    std::fs::write(
-        &toml,
-        body.replace(
-            &format!("[sekimore]\nversion = \"{own}\""),
-            &format!("[sekimore]\nversion = \"{}\"", r.prev),
-        ),
-    )
-    .unwrap();
-    let out = sgw(&f, &["check"]).current_dir(&dir).output().unwrap();
-    let (_, stderr) = text(&out);
-    assert!(
-        stderr.contains(&format!(
-            "docker-compose.yml pins {own}, sgw.toml's [sekimore] version is {}",
-            r.prev
-        )),
-        "{stderr}"
+    let dir = pinned_project_with(&f, own, own);
+    let below = format!("{}.0-alpha.1", r.own_line);
+    for pin in [below.as_str(), r.prev.as_str()] {
+        set_pin(&dir, pin);
+        let said = format!(
+            "Pinned newer than sgw.toml's [sekimore] version {pin}: docker-compose.yml {own}, docker-compose.relay.yml {own}, Dockerfile {own}. Nothing is moved down on its own: name the version, sgw update --apply --to X.Y.Z (or write the files' version in sgw.toml)"
+        );
+        refused(&f, &dir, &["update", "--offline"], &said);
+        refused(
+            &f,
+            &dir,
+            &["update", "--apply", "--yes", "--offline"],
+            &said,
+        );
+    }
+}
+
+/// #740: a version edited to a newer line than the files is moved to only when named, after its
+/// UPGRADING.
+#[test]
+fn a_version_edited_to_a_newer_line_asks_for_to() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = pinned_project_with(&f, own, own);
+    set_pin(&dir, &r.next_0);
+    let said = format!(
+        "sgw.toml's [sekimore] version {} is on {}, the files on {}: moving a line is named, after its UPGRADING (https://github.com/Amakata/sekimore-gw/blob/v{}/UPGRADING.md): sgw update --apply --to {}",
+        r.next_0, r.next_line, r.own_line, r.next_0, r.next_0
     );
+    refused(
+        &f,
+        &dir,
+        &["update", "--apply", "--yes", "--offline"],
+        &said,
+    );
+}
+
+/// #740: a base on a newer line than the gateway moves only to a version named, in a project from
+/// before #740 and in a pinned one: the gateway would otherwise change lines unasked. A base on
+/// an older line moves up with the gateway, as it always did.
+#[test]
+fn a_base_on_another_line_than_the_gateway_asks_for_to() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = pinned_project_with(&f, own, &r.next_0);
+    let said = format!(
+        "The gateway is on {own} and the base on {}, a newer line: name the version both move to, sgw update --apply --to X.Y.Z",
+        r.next_0
+    );
+    refused(&f, &dir, &["update", "--offline"], &said);
+    legacy_toml(&dir, own);
+    refused(
+        &f,
+        &dir,
+        &["update", "--apply", "--yes", "--offline"],
+        &said,
+    );
+    // a base on an older line moves up with the gateway, as it always did
+    let dir = pinned_project_with(&f, own, &r.prev);
     let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
         .current_dir(&dir)
         .output()
         .unwrap();
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stdout}{stderr}");
-    assert!(!stdout.contains("the files are moved to"), "{stdout}");
     for (file, tag) in every_pin(&dir) {
         assert_eq!(tag, own, "{file}");
     }
-    let body = std::fs::read_to_string(&toml).unwrap();
+}
+
+/// #740: a version older than this sgw, with the files older still on its line, is not moved down
+/// to: said, and the update moves every pin, sgw.toml's too, up to one version.
+#[test]
+fn a_version_below_this_sgw_is_not_moved_to() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let files = format!("{}.0-alpha.1", r.own_line);
+    let pin = format!("{}.0-alpha.2", r.own_line);
+    let dir = pinned_project_with(&f, &files, &files);
+    set_pin(&dir, &pin);
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let said = format!(
+        "sgw.toml's [sekimore] version {pin} is older than this sgw {own}; not moving down to it (that is sgw update --apply --to {pin}): the update moves every pin up"
+    );
+    assert!(stdout.lines().any(|l| l == said), "{stdout}");
+    for (file, tag) in every_pin(&dir) {
+        assert_eq!(tag, own, "{file}");
+    }
+    let body = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
     assert!(
         body.contains(&format!("[sekimore]\nversion = \"{own}\"\n")),
         "{body}"

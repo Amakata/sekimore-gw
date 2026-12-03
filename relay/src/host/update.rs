@@ -166,6 +166,16 @@ pub fn pin_drift(project: &Project) -> Option<(String, Vec<PinOff>)> {
     Some((toml.version, off))
 }
 
+/// #740: sgw.toml's `[sekimore] version` when it is there and not a version: such a project is
+/// not checked against it, and is said to be.
+pub fn pin_unreadable(project: &Project) -> Option<String> {
+    std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
+        .ok()
+        .map(|t| SgwToml::parse(&t))
+        .filter(|t| t.pinned && ver_key(&t.version).is_none())
+        .map(|t| t.version)
+}
+
 /// #598: `sgw recreate` and `sgw check` say, on stderr, when the project pins a newer version
 /// than this sgw, and go on. #740: and each file pinned off sgw.toml's version; #645: in a
 /// project from before #740, the sidecars pinned off the gateway.
@@ -182,12 +192,7 @@ pub fn warn_on_pins(project: &Project) {
             &[("sgw", VERSION), ("pin", &pin), ("file", file)],
         ));
     }
-    if let Some(v) = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
-        .ok()
-        .map(|t| SgwToml::parse(&t))
-        .filter(|t| t.pinned && ver_key(&t.version).is_none())
-        .map(|t| t.version)
-    {
+    if let Some(v) = pin_unreadable(project) {
         warn(tf("sgw.pin_unreadable", &[("version", &v)]));
     }
     if let Some((pin, off)) = pin_drift(project) {
@@ -1196,26 +1201,80 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         .as_ref()
         .filter(|r| r.pinned && ver_key(&r.version).is_some())
         .map(|r| r.version.clone());
-    // #619: the line is the project's, read off its pins — the newer of sgw.toml's version and
-    // the gateway's — never this sgw's: one sgw serves every project on the host
-    // (#740: sgw.toml's version is read the same way: a pin edited down a line is still refused
-    // by #630, below, rather than taken)
-    let project_ver = match recorded.as_ref().map(|r| r.version.as_str()) {
-        Some(v) if ver_key(v).is_some() && semver::ver_lt(&cur_gw, v) => v.to_string(),
-        _ => cur_gw.clone(),
+    // #619: the line is the project's, read off its pins — the newest of sgw.toml's version, the
+    // gateway's and the base's — never this sgw's: one sgw serves every project on the host
+    let mut project_ver = cur_gw.clone();
+    for v in [
+        recorded.as_ref().map(|r| r.version.clone()),
+        Some(cur_base.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if ver_key(&v).is_some() && semver::ver_lt(&project_ver, &v) {
+            project_ver = v;
+        }
+    }
+    // a refusal for the operator: nothing is written, and the next step is named
+    let refuse = |line: String| -> anyhow::Result<i32> {
+        eprintln!("{line}");
+        eprintln!("{}", t("sgw.update.unchanged"));
+        Ok(1)
     };
+    let not_notes = opts.mode != Mode::Notes;
+    // #740: the gateway and the base go to one version, so a base on a newer line than the
+    // gateway is moved only to a version named: the gateway would otherwise change lines without
+    // its UPGRADING (#619). A base on an older line moves up with the gateway, as it always did
+    if opts.to.is_none() && not_notes && line_of(&cur_gw) < line_of(&cur_base) {
+        return refuse(tf(
+            "sgw.update.lines_apart",
+            &[("gw", &cur_gw), ("base", &base_tag(&cur_base, debian))],
+        ));
+    }
     // #740: files that pin another version than sgw.toml's are moved to it, as `--to <version>`
     // would: the version is changed in sgw.toml (by hand or by `--to`), and the files follow.
-    // Not to a version older than this sgw: that sgw may be one from before #740, which writes
-    // sgw.toml without [sekimore] and [plugins]; the plain update below moves every pin up to one
-    // version instead, and going down is `--to`, named
+    // Only up, and within the line: a file newer than the version, or a version on another line
+    // than the files, is moved only with `--to` named. Not to a version older than this sgw
+    // either: that sgw may be one from before #740, which writes sgw.toml without [sekimore] and
+    // [plugins]; the plain update moves every pin up to one version instead
     let drift = pin_drift(project).map(|(_, off)| off).unwrap_or_default();
-    let implied: Option<(String, To)> = match (&pinned, &opts.to) {
-        (Some(p), None) if !drift.is_empty() && !ver_lt(p, VERSION) => {
-            Some((p.clone(), To::Version(p.clone())))
+    let mut implied: Option<(String, To)> = None;
+    if let (Some(p), None, false, true) = (&pinned, &opts.to, drift.is_empty(), not_notes) {
+        let newer: Vec<String> = drift
+            .iter()
+            .flat_map(|o| {
+                o.tags
+                    .iter()
+                    .filter(|t| ver_lt(p, split_debian(t).0))
+                    .map(move |t| format!("{} {t}", o.file))
+            })
+            .collect();
+        if !newer.is_empty() {
+            return refuse(tf(
+                "sgw.update.files_newer",
+                &[("files", &newer.join(", ")), ("pin", p)],
+            ));
         }
-        _ => None,
-    };
+        if line_of(p) != line_of(&cur_gw) {
+            return refuse(tf(
+                "sgw.update.pin_other_line",
+                &[
+                    ("pin", p),
+                    ("line", &line_str(line_of(p).unwrap_or_default())),
+                    ("files", &line_str(line_of(&cur_gw).unwrap_or_default())),
+                    ("upgrading", &upgrading_url(p, l)),
+                ],
+            ));
+        }
+        if ver_lt(p, VERSION) {
+            println!(
+                "{}",
+                tf("sgw.update.pin_below_sgw", &[("pin", p), ("sgw", VERSION)])
+            );
+        } else {
+            implied = Some((p.clone(), To::Version(p.clone())));
+        }
+    }
     let to_arg = opts.to.as_ref().or(implied.as_ref());
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -2801,6 +2860,11 @@ mod tests {
             strings(&["0.3.1", "0.3.2-beta.1-bookworm"])
         );
         assert!(pins_off("", "0.3.2").is_empty());
+        // a prerelease version on another Debian is on it; the release of it is not
+        let pre = "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.1-trixie\n\
+                   image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.1\n\
+                   image: ghcr.io/amakata/sekimore-gw:0.3.2\n";
+        assert_eq!(pins_off(pre, "0.3.2-beta.1"), strings(&["0.3.2"]));
     }
 
     #[test]
