@@ -78,6 +78,13 @@ pub enum Command {
     Config,
     #[command(about = t("cli.check"))]
     Check,
+    #[command(name = "redact-test", about = t("cli.redact_test"))]
+    RedactTest {
+        #[arg(long, help = t("cli.redact_test.sidecar"))]
+        sidecar: Option<String>,
+        #[arg(help = t("cli.redact_test.file"))]
+        file: PathBuf,
+    },
     #[command(about = t("cli.unlock"))]
     Unlock {
         #[arg(long, help = t("cli.unlock.stdin"))]
@@ -250,6 +257,9 @@ pub async fn run(cli: Cli) -> i32 {
             .map(|_| 0),
         Command::Config => operator::config(&cli.config).await.map(|_| 0),
         Command::Check => operator::check(&cli.config).await,
+        Command::RedactTest { sidecar, file } => {
+            operator::redact_test(&cli.config, sidecar.as_deref(), &file)
+        }
         Command::Unlock { stdin } => operator::unlock(&cli.config, stdin).await.map(|_| 0),
         Command::Lock => operator::store_control(&cli.config, "lock")
             .await

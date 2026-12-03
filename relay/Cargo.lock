@@ -2276,6 +2276,7 @@ dependencies = [
  "jiff",
  "libc",
  "log",
+ "regex",
  "reqwest",
  "rusqlite",
  "russh",

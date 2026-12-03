@@ -192,6 +192,10 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `head X is not allowed` | PR の head が `push` の範囲外か、fork を指している | 先に関所経由でブランチを push し、そのブランチから PR を作成する |
 | `merging #N is not allowed: its base branch X …` | pull request の base が `bases` の範囲外 | マージのために base を変えない。人間にマージを頼む |
 | `merging #N is not allowed: its head X …` | 自分で push できるブランチから開かれた pull request ではない（他人やボットのブランチ、fork） | 人間にマージを頼む。こうした pull request をマージする役目なら、`merge_any_head` の設定を頼む |
+| サイドカーの出力に `[masked secret: see it in the service]` | 秘密らしい値をゲートウェイが伏せた | 推測しない。書き戻さない。作業に要るなら人間に頼む |
+| `--<arg> holds [masked secret: see it in the service] …` | プレースホルダを送り返した（監査は `masked_value_refused`）。何もしていない | コメントなら伏せた部分を外す。ページや説明の全体は書けないので、サービスでの変更を人間に頼む |
+| `rate limited by <service>; retry after N s` | サービス（Jira、Confluence、Redmine）が呼び出しを制限している | N 秒待ってからやり直す。繰り返し試すより、一度に呼ぶ数を減らす |
+| `too many calls to <service> at once (…); retry after N s` | サイドカーがサービスへの呼び出しの間隔を空けていて、ほかの呼び出しが使っている | N 秒待ってからやり直す。一度に呼ぶ数を減らす |
 | `known_hosts … has no entry for X` | ゲートウェイに上流のホスト鍵がない | **自分では解決できない。** 対処は Docker を動かしているホストでの `sgw login`。メッセージ全体を人間に伝える |
 | `no upstream token for …` | 運用者がゲートウェイにログインしていない | これも自分では解決できない。対処はホストでの `sgw login` |
 | `the secret store is locked …` | ゲートウェイはトークンを保持しているが、誰もストアを解錠していない | これも自分では解決できない。対処はホストでの `sgw unlock`。ログインでは解決しない |
