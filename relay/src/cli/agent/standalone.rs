@@ -343,6 +343,21 @@ async fn run_once(argv: &[String]) -> i32 {
     }
 }
 
+/// #730: a bug ends the command with a line and exit 1, as an error does. The release profile
+/// has `panic = "abort"`, so without this a panic is SIGABRT and a core file in the agent's
+/// working directory. The hook runs before the abort; `exit` keeps it from coming.
+fn exit_on_panic() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        // not eprintln!: it panics when stderr is gone, and a panic in the hook aborts
+        let _ = writeln!(
+            std::io::stderr(),
+            "{NAME}: internal error (a bug in sgw-agent; please report it): {info}"
+        );
+        std::process::exit(1);
+    }));
+}
+
 pub fn main() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     // --help / --version / a parse error: before anything touches the network or the env file
@@ -369,6 +384,7 @@ pub fn main() -> i32 {
         crate::cli::sigpipe::end_quietly_on_broken_pipe();
     }
     crate::cli::sigpipe::probe();
+    exit_on_panic();
 
     let env_file = std::env::var("SEKIMORE_AGENT_ENV_FILE")
         .ok()
@@ -389,6 +405,10 @@ pub fn main() -> i32 {
         }
     };
     rt.block_on(async {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("SEKIMORE_TEST_AGENT_PANIC").is_some() {
+            panic!("the test asked for a panic");
+        }
         // a refresh that already failed once is not tried again after the command fails
         let mut refresh_failed = false;
         if let Ok(exp) = std::env::var("SEKIMORE_TOKEN_EXPIRES") {

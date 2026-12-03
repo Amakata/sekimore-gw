@@ -2383,11 +2383,14 @@ async fn pr_list_shows_the_branches_and_honours_base() {
     assert_eq!(raw[1]["assignees"], serde_json::json!(["bob"]));
     assert_eq!(raw[1]["requested_reviewers"], serde_json::json!(["carol"]));
     assert!(!raw.to_string().contains("avatar"), "{raw}");
-    let path = &recorded(&f.recorder)[0].path;
-    assert!(
-        path.contains("state=open") && path.contains("base=main"),
-        "{path}"
+    // #730: over GraphQL, with the state and the base as variables
+    let call = &recorded(&f.recorder)[0];
+    assert!(call.path.ends_with("/graphql"), "{call:?}");
+    assert_eq!(
+        call.body["variables"]["states"],
+        serde_json::json!(["OPEN"])
     );
+    assert_eq!(call.body["variables"]["base"], "main");
 }
 
 #[tokio::test]
@@ -2399,11 +2402,9 @@ async fn a_limit_is_clamped_rather_than_passed_on() {
     };
     let (code, _) = post(f.addr, "/issue/list", Some(&f.token), &r).await;
     assert_eq!(code, 200);
+    // #730: read 30 at a time, however many are asked for
     let path = &recorded(&f.recorder)[0].path;
-    assert!(
-        path.contains("per_page=100"),
-        "the limit tops out at 100: {path}"
-    );
+    assert!(path.contains("per_page=30"), "{path}");
 }
 
 #[tokio::test]

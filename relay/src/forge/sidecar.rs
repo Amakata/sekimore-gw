@@ -148,6 +148,11 @@ fn check_protocol(d: &Handshake, name: &str) -> Result<(), String> {
 pub struct UpstreamApi {
     pub api_base: Url,
     pub graphql_base: Url,
+    /// #730: the gateway's `relay.limits.api_body_max_bytes`, the largest JSON answer the
+    /// sidecar reads from the upstream. A gateway before it sends none, and the sidecar keeps
+    /// its own 1 MiB
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_cap: Option<usize>,
 }
 
 /// A grant on the wire: the repository and either the permission (`pr:create`) or `git`.
@@ -786,13 +791,16 @@ impl Sidecar {
         })?;
         let calls = Arc::new(Collected::default());
         let key = token_key(&token);
-        let gh = GitHub::with_sources(
+        let mut gh = GitHub::with_sources(
             up.api_base.clone(),
             up.graphql_base.clone(),
             http,
             Arc::new(CallToken(token)),
             calls.clone(),
         );
+        if let Some(cap) = up.response_cap {
+            gh = gh.with_response_cap(cap);
+        }
         if let Some(v) = self
             .viewers
             .lock()
