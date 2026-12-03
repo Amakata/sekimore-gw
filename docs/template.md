@@ -11,7 +11,7 @@ carries the same files, byte for byte. Do not copy them by hand.
 
 ```
 <your project>/
-├── sgw.toml                        # sgw's record: the sha of each file as it wrote it (do not edit)
+├── sgw.toml                        # the project's version ([sekimore] version) and sgw's record of each file (docs/versions.md)
 └── .devcontainer/
     ├── devcontainer.json           # also turns off the host credentials VS Code would hand dev (#392)
     ├── docker-compose.yml          # two services, dev and sekimore-gw
@@ -46,8 +46,9 @@ carries the same files, byte for byte. Do not copy them by hand.
 
 ## Keeping up to date
 
-Everything `sgw init` wrote is yours to edit. `sgw.toml` is sgw's record of what it wrote (the
-sha of each file), so `sgw update` can tell a file you edited from one a new version changes. The
+Everything `sgw init` wrote is yours to edit. `sgw.toml` holds the project's version, which every
+image tag follows ([versions.md](versions.md)), and sgw's record of what it wrote (the sha of each
+file), so `sgw update` can tell a file you edited from one a new version changes. The
 sha is of the file without the base tag's Debian suffix, so choosing a Debian is not an edit.
 
 ```bash

@@ -10,7 +10,7 @@
 
 ```
 <あなたのプロジェクト>/
-├── sgw.toml                        # sgw の記録: 各ファイルを書いたときの sha（編集しない）
+├── sgw.toml                        # プロジェクトの版（[sekimore] version）と、sgw が書いた各ファイルの記録（docs/versions.ja.md）
 └── .devcontainer/
     ├── devcontainer.json           # VS Code が dev に渡すホストの資格情報も止める（#392）
     ├── docker-compose.yml          # dev と sekimore-gw の 2 サービス
@@ -45,8 +45,9 @@
 
 ## 最新への追従
 
-`sgw init` が書いたものはすべてあなたのもので、編集してよい。`sgw.toml` は sgw が書いたものの記録
-（各ファイルの sha）で、`sgw update` はこれで「あなたが編集したファイル」と「新しい版が変えるファイル」を見分ける。
+`sgw init` が書いたものはすべてあなたのもので、編集してよい。`sgw.toml` にはプロジェクトの版（イメージの
+タグはすべてこれに従う。[versions.ja.md](versions.ja.md)）と、sgw が書いたものの記録（各ファイルの sha）がある。
+`sgw update` は記録で「あなたが編集したファイル」と「新しい版が変えるファイル」を見分ける。
 sha はベースのタグの Debian の接尾辞を除いたファイルのものなので、Debian を選ぶことは編集とみなされない。
 
 ```bash
