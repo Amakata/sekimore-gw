@@ -3548,6 +3548,42 @@ async fn a_title_not_found_narrows_an_allow_list_and_closes_an_exclusion() {
             e.message
         );
 
+        // write trees, none resolved: writing is closed, not read.trees in their place
+        let r = start_with(
+            dep,
+            &titled("{ trees: [Guide] }", "{ trees: [Nowhere] }"),
+            true,
+        )
+        .await;
+        assert_eq!(show(&r, "11").await.0, 200, "{dep:?}");
+        for id in ["11", "41"] {
+            let (code, _) = call(
+                &r,
+                "/x/confluence/page/comment",
+                json!({"page": id, "text": "x"}),
+                "t",
+            )
+            .await;
+            assert_eq!(code, 403, "{dep:?} {id}");
+        }
+        assert!(writes(&r).is_empty());
+
+        // could not ask: the call's error, not a closed target, and nothing kept
+        let r = start_with(
+            dep,
+            &titled("{ exclude: { trees: [Secret tree] } }", "{}"),
+            false,
+        )
+        .await;
+        let (code, resp) = show(&r, "11").await;
+        assert_eq!(code, 503, "{dep:?} {:?}", resp.error);
+        assert!(!resp.error.unwrap_or_default().contains("closed"));
+        let a = audit(&r);
+        assert!(
+            !a.contains("target_unresolved") && !a.contains("target_closed"),
+            "{a}"
+        );
+
         // write's own exclusion: reading goes on, writing stops
         let r = start_with(
             dep,
@@ -3608,6 +3644,35 @@ async fn a_renamed_or_moved_page_keeps_its_id_until_resolved_again() {
             m.pages.get_mut("20").unwrap().title = "Renamed".into();
         }
         assert_eq!(show(&again, "41").await.0, 403, "{dep:?}");
+        // moved before a start: an excluded path that no longer holds closes the target
+        let moved = start_with(dep, &targets, true).await;
+        moved
+            .mock
+            .lock()
+            .unwrap()
+            .pages
+            .get_mut("41")
+            .unwrap()
+            .parent = Some("11".into());
+        assert_eq!(show(&moved, "11").await.0, 403, "{dep:?}");
+        assert!(audit(&moved).contains("target_closed"));
+        // an allow path that no longer holds narrows: the other tree is still read
+        let narrowed = start_with(
+            dep,
+            &titled("{ trees: [Guide/Writable, Home/Secret tree] }", "{}"),
+            true,
+        )
+        .await;
+        narrowed
+            .mock
+            .lock()
+            .unwrap()
+            .pages
+            .get_mut("40")
+            .unwrap()
+            .parent = Some("1".into());
+        assert_eq!(show(&narrowed, "21").await.0, 200, "{dep:?}");
+        assert_eq!(show(&narrowed, "41").await.0, 403, "{dep:?}");
         // an allow title that does not resolve narrows: Writable's tree is still read
         let narrowed = start_with(dep, &titled("{ trees: [Guide, Writable] }", "{}"), true).await;
         narrowed
@@ -3757,6 +3822,29 @@ fn a_tree_s_yaml_number_is_an_id_and_a_string_a_title() {
     ] {
         assert!(with(ok).is_ok(), "{ok}: {:?}", with(ok));
     }
+    // what each spelling becomes, through the YAML the gateway reads
+    let tree = |trees: &str| {
+        let r = sekimore_relay::config::parse(
+            Path::new("t.yml"),
+            &config(
+                sock,
+                Dep::Cloud,
+                &titled(&format!("{{ trees: {trees} }}"), "{}"),
+            ),
+        )
+        .unwrap()
+        .resolve()
+        .unwrap();
+        let t = r.project.targets.iter().find(|t| t.name == "t").unwrap();
+        let s = sekimore_relay::forge::builtin::confluence::Settings::parse(&t.settings).unwrap();
+        s.read.trees
+    };
+    use sekimore_relay::forge::builtin::confluence::Tree;
+    assert_eq!(tree("[10]"), [Tree::Id("10".into())]);
+    // YAML reads a leading zero as a string: a title, which `sgw check` shows does not resolve
+    assert_eq!(tree("[0123]"), [Tree::Title("0123".into())]);
+    assert_eq!(tree("[\"10\"]"), [Tree::Title("10".into())]);
+    assert_eq!(tree("Guide/Team"), [Tree::Title("Guide/Team".into())]);
     for (bad, says) in [
         ("[1e3]", "is not a page id"),
         ("[-1]", "is not a page id"),

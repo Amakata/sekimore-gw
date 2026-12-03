@@ -160,8 +160,11 @@ A target is one space. Its keys:
   - `sgw-agent confluence page tree --json` gives each page's `path`, to copy
 - Titles are resolved to page ids on a target's first call after the gateway starts, and on each
   `sgw check`, which shows each title → id and fails when one does not resolve. The rules hold
-  the ids: a page renamed or moved after that keeps its tree until the gateway restarts, when its
-  title is resolved again.
+  the ids. When every title resolved, the answer is kept until the gateway restarts: a page
+  renamed or moved meanwhile keeps its tree by its id. While one does not resolve, the target's
+  titles are resolved again on each call.
+- A page the credential's account cannot see does not resolve: excluding a restricted page by
+  title closes the target. Write such a page by id.
 - A title that does not resolve:
   - in `read.trees` or `write.trees`: the target is narrowed without it; when it names no other
     tree, nothing is read (or written)
@@ -170,6 +173,7 @@ A target is one space. Its keys:
   - in `write.exclude.trees`: nothing on the target is written until it is fixed
   - the agent is told the target is closed, not which title; the audit (`target_closed`,
     `target_unresolved`) and `sgw check` say which
+- YAML reads `0123` (a leading zero) as a string: a title, not page 123
 - A page is checked where it is at the time of the call: a page moved under an excluded tree is
   excluded.
 - An excluded page is refused by id (the same refusal as a page that does not exist), left out of
