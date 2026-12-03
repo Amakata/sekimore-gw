@@ -1100,7 +1100,16 @@ async fn start_full(
 
 /// #717: the gateway keeps what names resolved to under `state`, and asks again after `ttl`
 async fn start_kept(dep: Dep, targets: &str, state: &Path, ttl: Option<Duration>) -> Run {
-    start_any(dep, targets, true, None, None, None, Some((state, ttl))).await
+    start_any(
+        dep,
+        targets,
+        true,
+        None,
+        None,
+        None,
+        Some((state, ttl, true)),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1111,9 +1120,10 @@ async fn start_any(
     under: Option<(&str, &str)>,
     tz: Option<&str>,
     att_max: Option<u64>,
-    kept: Option<(&Path, Option<Duration>)>,
+    kept: Option<(&Path, Option<Duration>, bool)>,
 ) -> Run {
-    let kept = kept.map(|(p, t)| (p.to_path_buf(), t));
+    let kept = kept.map(|(p, t, at_start)| (p.to_path_buf(), t, at_start));
+    let at_start = kept.as_ref().is_some_and(|k| k.2);
     let tmp = tempfile::tempdir().unwrap();
     let sock: PathBuf = tmp.path().join("confluence.sock");
     let mut site = site();
@@ -1153,7 +1163,7 @@ async fn start_any(
         Forge::BuiltIn,
         move |audit| {
             let mut c = CommandSidecar::configured("confluence", &s, &for_sidecar, v, audit);
-            if let Some((state, ttl)) = &kept {
+            if let Some((state, ttl, _)) = &kept {
                 c = c.remember_at(state);
                 if let Some(t) = ttl {
                     c = c.resolve_every(*t);
@@ -1167,6 +1177,11 @@ async fn start_any(
     .await;
     std::mem::forget(tmp);
     let sidecar = held.lock().unwrap().take().unwrap();
+    // #717: as the gateway starts: every target resolved before the first call
+    if at_start {
+        sidecar.gate();
+        sidecar.resolve_all("case-confluence").await;
+    }
     Run { f, sidecar, mock }
 }
 
@@ -5192,8 +5207,8 @@ async fn a_decoy_that_takes_an_excluded_title_does_not_open_the_page_it_named() 
         let r = start_kept(dep, &targets, state.path(), None).await;
         assert_eq!(show(&r, "41").await.0, 403, "{dep:?}");
         assert_eq!(show(&r, "11").await.0, 200, "{dep:?}");
-        // started again, the decoy in place
-        let again = start_kept(dep, &targets, state.path(), None).await;
+        // started again, the decoy in place, asked again (as 10 minutes on)
+        let again = start_kept(dep, &targets, state.path(), Some(Duration::ZERO)).await;
         decoy(&again);
         for id in ["41", "91"] {
             let (code, resp) = show(&again, id).await;
@@ -5242,7 +5257,7 @@ async fn a_decoy_that_takes_an_excluded_title_does_not_open_the_page_it_named() 
         )
         .await;
         assert_eq!(code, 200, "{dep:?}");
-        let second = start_kept(dep, &w, state.path(), None).await;
+        let second = start_kept(dep, &w, state.path(), Some(Duration::ZERO)).await;
         decoy(&second);
         for id in ["41", "91"] {
             let (code, _) = call(
@@ -5447,6 +5462,301 @@ async fn an_outline_heading_is_masked_as_the_page_shows_it() {
                     assert!(there.starts_with(h), "{dep:?} {format}: {o} at {there:.60}");
                 }
             }
+        }
+    }
+}
+
+/// #717: a decoy at the excluded title's place, every way a page is read
+fn decoy(r: &Run) {
+    let mut m = r.mock.lock().unwrap();
+    m.pages.get_mut("40").unwrap().title = "Writable old".into();
+    m.pages
+        .insert("90".into(), page("HB", Some("1"), "Writable", &["public"]));
+    m.pages.insert(
+        "91".into(),
+        page("HB", Some("90"), "Writable child", &["public"]),
+    );
+}
+
+fn item_ids(resp: &ApiResponse) -> Vec<String> {
+    resp.raw
+        .as_ref()
+        .and_then(|r| r["items"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// #717: after a restart with a decoy in place, the page an exclusion named is left out of every
+/// way to read it, and `sekimore-relay check` is red.
+#[tokio::test]
+async fn a_decoy_opens_the_excluded_page_through_no_command() {
+    let targets = titled("{ exclude: { trees: [Writable/Writable child] } }", "{}");
+    for dep in BOTH {
+        let state = tempfile::tempdir().unwrap();
+        let r = start_kept(dep, &targets, state.path(), None).await;
+        assert_eq!(show(&r, "41").await.0, 403);
+        let again = start_kept(dep, &targets, state.path(), Some(Duration::ZERO)).await;
+        decoy(&again);
+        assert_eq!(show(&again, "41").await.0, 403, "{dep:?} show");
+        for (path, args) in [
+            ("page/list", json!({})),
+            ("page/search", json!({"text": "Writable"})),
+            ("page/tree", json!({})),
+            ("page/children", json!({"under": "40"})),
+        ] {
+            let (code, resp) = call(&again, &format!("/x/confluence/{path}"), args, "t").await;
+            assert_eq!(code, 200, "{dep:?} {path} {:?}", resp.error);
+            let ids = item_ids(&resp);
+            assert!(
+                !ids.contains(&"41".to_string()) && !ids.contains(&"91".to_string()),
+                "{dep:?} {path} {ids:?}"
+            );
+        }
+        let (line, bad) = sekimore_relay::cli::operator::sidecar_line(
+            "confluence",
+            &again.sidecar,
+            "case-confluence",
+        )
+        .await;
+        assert!(bad, "{line}");
+    }
+}
+
+/// #717: a renamed exclusion closes the target; a newcomer that takes its title is excluded
+/// with the page it named, while running and after a restart.
+#[tokio::test]
+async fn a_renamed_exclusion_and_a_newcomer_with_its_title_are_both_excluded() {
+    let targets = titled("{ exclude: { trees: [Secret tree] } }", "{}");
+    for dep in BOTH {
+        let state = tempfile::tempdir().unwrap();
+        let r = start_kept(dep, &targets, state.path(), Some(Duration::ZERO)).await;
+        assert_eq!(show(&r, "21").await.0, 403);
+        assert_eq!(show(&r, "11").await.0, 200);
+        r.mock.lock().unwrap().pages.get_mut("20").unwrap().title = "Renamed".into();
+        assert_eq!(
+            show(&r, "11").await.0,
+            403,
+            "{dep:?} closed while unresolved"
+        );
+        add(&r, "95", "1", "Secret tree");
+        add(&r, "96", "95", "New child");
+        for id in ["21", "20", "95", "96"] {
+            assert_eq!(show(&r, id).await.0, 403, "{dep:?} {id}");
+        }
+        assert_eq!(show(&r, "11").await.0, 200, "{dep:?}");
+        let (line, bad) = sekimore_relay::cli::operator::sidecar_line(
+            "confluence",
+            &r.sidecar,
+            "case-confluence",
+        )
+        .await;
+        assert!(bad, "{line}");
+        // started again; the rename and the newcomer seen when it asks again
+        let again = start_kept(dep, &targets, state.path(), Some(Duration::ZERO)).await;
+        {
+            let mut m = again.mock.lock().unwrap();
+            m.pages.get_mut("20").unwrap().title = "Renamed".into();
+        }
+        add(&again, "95", "1", "Secret tree");
+        for id in ["21", "20", "95"] {
+            assert_eq!(show(&again, id).await.0, 403, "{dep:?} restart {id}");
+        }
+        let (_, bad) = sekimore_relay::cli::operator::sidecar_line(
+            "confluence",
+            &again.sidecar,
+            "case-confluence",
+        )
+        .await;
+        assert!(bad);
+    }
+}
+
+/// #717: what a name named is recorded when the gateway starts, so a decoy made before the
+/// target's first call does not take it.
+#[tokio::test]
+async fn a_decoy_before_the_first_call_does_not_take_the_exclusion() {
+    let targets = titled("{ exclude: { trees: [Writable/Writable child] } }", "{}");
+    for dep in BOTH {
+        let state = tempfile::tempdir().unwrap();
+        // the start binds the exclusion; a decoy made before the first call, seen when the
+        // gateway asks again, is excluded with it
+        let r = start_kept(dep, &targets, state.path(), Some(Duration::ZERO)).await;
+        decoy(&r);
+        for id in ["41", "91"] {
+            assert_eq!(show(&r, id).await.0, 403, "{dep:?} {id}");
+        }
+        // `sgw check` records too: a check before the gateway's first round binds the same
+        let state = tempfile::tempdir().unwrap();
+        let checked = start_any(
+            dep,
+            &targets,
+            true,
+            None,
+            None,
+            None,
+            Some((state.path(), None, false)),
+        )
+        .await;
+        checked.sidecar.verify("case-confluence").await.unwrap();
+        let later = start_any(
+            dep,
+            &targets,
+            true,
+            None,
+            None,
+            None,
+            Some((state.path(), None, false)),
+        )
+        .await;
+        decoy(&later);
+        for id in ["41", "91"] {
+            assert_eq!(show(&later, id).await.0, 403, "{dep:?} {id}");
+        }
+    }
+}
+
+/// #717: until the gateway has resolved a target, its calls are refused
+#[tokio::test]
+async fn a_target_not_yet_resolved_is_closed() {
+    let targets = titled("{ exclude: { trees: [Secret tree] } }", "{}");
+    let state = tempfile::tempdir().unwrap();
+    let r = start_any(
+        Dep::Cloud,
+        &targets,
+        false,
+        None,
+        None,
+        None,
+        Some((state.path(), None, true)),
+    )
+    .await;
+    let (code, resp) = show(&r, "11").await;
+    assert_eq!(code, 503, "{:?}", resp.error);
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("the target t is closed until the gateway has resolved"),
+        "{e}"
+    );
+    assert!(!e.contains("Secret"), "{e}");
+}
+
+/// #717: a record that cannot be read, holds anything but page ids, or cannot be written closes
+/// the target, and `sgw check` says why.
+#[tokio::test]
+async fn a_record_that_cannot_be_kept_closes_the_target() {
+    let targets = titled("{ exclude: { trees: [Writable/Writable child] } }", "{}");
+    for dep in BOTH {
+        for bad in [
+            "{",
+            "[1,2]",
+            r#"{"confluence\tt\tread.exclude.trees\tWritable/Writable child": ["abc"]}"#,
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            std::fs::write(state.path().join("resolved-names.json"), bad).unwrap();
+            let r = start_kept(dep, &targets, state.path(), None).await;
+            let (code, resp) = show(&r, "11").await;
+            assert_eq!(code, 503, "{dep:?} {bad} {:?}", resp.error);
+            let (line, red) = sekimore_relay::cli::operator::sidecar_line(
+                "confluence",
+                &r.sidecar,
+                "case-confluence",
+            )
+            .await;
+            assert!(
+                red && line.contains("record of what its titles resolved to"),
+                "{line}"
+            );
+        }
+        // a state directory that is not there: nothing can be written
+        let state = tempfile::tempdir().unwrap();
+        let r = start_kept(dep, &targets, &state.path().join("gone"), None).await;
+        assert_eq!(show(&r, "11").await.0, 503, "{dep:?}");
+    }
+}
+
+/// #717: without `write`, writing goes where `read.trees` names: that is held to what it named
+/// before too.
+#[tokio::test]
+async fn read_trees_that_writing_uses_are_held_too() {
+    let w = titled("{ trees: [Writable] }", "{}");
+    for dep in BOTH {
+        let state = tempfile::tempdir().unwrap();
+        let first = start_kept(dep, &w, state.path(), None).await;
+        let (c, _) = call(
+            &first,
+            "/x/confluence/page/comment",
+            json!({"page": "41", "text": "x"}),
+            "t",
+        )
+        .await;
+        assert_eq!(c, 200);
+        let second = start_kept(dep, &w, state.path(), Some(Duration::ZERO)).await;
+        decoy(&second);
+        for id in ["41", "91"] {
+            let (c, _) = call(
+                &second,
+                "/x/confluence/page/comment",
+                json!({"page": id, "text": "x"}),
+                "t",
+            )
+            .await;
+            assert_eq!(c, 403, "{dep:?} {id}");
+        }
+    }
+}
+
+/// #717: a `page tree` path, copied into an exclusion, names that page: odd titles included
+#[tokio::test]
+async fn a_tree_path_copied_into_an_exclusion_names_that_page() {
+    use sekimore_relay::forge::builtin::confluence::titles::{escape, split};
+    let odd = [
+        ("80", "Q1/Q2"),
+        ("81", r"a\b"),
+        ("82", r"x\"),
+        ("83", "/"),
+        ("84", " pad "),
+        ("85", "a\tb"),
+        ("86", "é\\/漢"),
+        ("87", "😀/😀"),
+    ];
+    for dep in BOTH {
+        let r = start(dep).await;
+        for (id, t) in odd {
+            add(&r, id, "11", t);
+        }
+        let (code, resp) = call(&r, "/x/confluence/page/tree", json!({"under": "11"}), "hb").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let items = resp.raw.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(items.len(), odd.len() + 1);
+        for i in &items[1..] {
+            let id = i["id"].as_str().unwrap();
+            let title = odd.iter().find(|(x, _)| *x == id).unwrap().1;
+            let path = i["path"].as_str().unwrap();
+            assert_eq!(
+                split(path).unwrap(),
+                ["Guide child", title],
+                "{dep:?} {path:?}"
+            );
+        }
+        for (id, t) in odd {
+            let path = format!("Guide/Guide child/{}", escape(t));
+            let yaml = serde_json::to_string(&path).unwrap();
+            let r = start_with(
+                dep,
+                &titled(&format!("{{ exclude: {{ trees: [{yaml}] }} }}"), "{}"),
+                true,
+            )
+            .await;
+            for (i2, t2) in odd {
+                add(&r, i2, "11", t2);
+            }
+            assert_eq!(show(&r, id).await.0, 403, "{dep:?} {path:?}");
+            assert_eq!(show(&r, "11").await.0, 200, "{dep:?} {path:?}");
         }
     }
 }

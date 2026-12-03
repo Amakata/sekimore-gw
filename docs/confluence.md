@@ -163,17 +163,20 @@ A target is one space. Its keys:
     space and each next one a child of the one before. All digits in quotes is a title: `"2026"`
   - `/` always separates. A title holding `/` is written `\/`, and `\` as `\\`:
     `"Plans/Q1\\/Q2"` in YAML's double quotes (`'Plans/Q1\/Q2'` in single quotes)
-  - a title is matched exactly as written (case included). Two pages with the title at the same
-    place do not resolve
+  - a title is matched exactly as written: case, and spaces too (write no space around `/`). Two
+    pages with the title at the same place do not resolve
   - `sgw-agent confluence page tree --json` gives each page's `path`, escaped, to copy
-- Titles are resolved to page ids on a target's first call after the gateway starts, then on a
-  call every 10 minutes (every minute while one does not resolve), and on each `sgw check`,
-  which shows each title → id and fails when one does not resolve. The rules hold the ids.
-- What an exclusion, or a `write.trees`, resolved to is kept in the gateway's `/data`
-  (`resolved-names.json`). When it later names another page (renamed, moved, or another page
-  given its title):
+- Titles are resolved to page ids when the gateway starts — a target is closed until it has
+  been — then on a call every 10 minutes (every minute while one does not resolve), and on each
+  `sgw check`, which shows each title → id and fails when one does not resolve. The rules hold
+  the ids.
+- What an exclusion, or where writing may go (`write.trees`, or `read.trees` without it),
+  resolved to is kept in the gateway's `/data` (`resolved-names.json`), from the start and from
+  `sgw check`. A record that cannot be read or written closes the target; `sgw check` says why
+  (move the file aside to start it again). When a title later names another page (renamed,
+  moved, or another page given its title):
   - an exclusion excludes the page it named before as well as the new one
-  - a `write.trees` is not written to (the target is narrowed without it)
+  - a tree writing goes to is not written to (the target is narrowed without it)
   - `sgw check` fails and says which, and the audit has `target_changed`, until `config.yml`
     names it another way (its id, or another title)
 - A page the credential's account cannot see does not resolve: excluding a restricted page by

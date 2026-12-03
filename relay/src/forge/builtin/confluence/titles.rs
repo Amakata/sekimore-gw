@@ -29,7 +29,8 @@ const KEYS: [(&[&str], bool); 4] = [
 
 /// A title path as written: its titles. `\/` is a `/` in a title, `\\` a `\`.
 pub fn split(text: &str) -> Result<Vec<String>, String> {
-    if text.chars().any(char::is_control) {
+    // a tab is a title's own; another control character is not one a title holds
+    if text.chars().any(|c| c.is_control() && c != '\t') {
         return Err("is not a title: it has a control character".into());
     }
     let mut parts = Vec::new();
@@ -50,7 +51,10 @@ pub fn split(text: &str) -> Result<Vec<String>, String> {
         }
     }
     parts.push(part);
-    let parts: Vec<String> = parts.iter().map(|p| p.trim().to_string()).collect();
+    // a title is matched as written, spaces too: what `page tree` gives is copied as it is
+    if text.trim().is_empty() {
+        return Err("is not a title: it is empty".into());
+    }
     if parts.iter().any(String::is_empty) {
         return Err(if parts.len() == 1 {
             "is not a title: it is empty".into()
@@ -167,7 +171,7 @@ pub async fn resolve(api: &Api<'_>, settings: &Map<String, Value>) -> Result<Res
                 id: None,
                 excludes,
                 // what writing may reach, and what is excluded, is held to what it named before
-                remember: excludes || keys[0] == "write",
+                remember: excludes || keys[0] == "write" || s.write.trees.is_empty(),
             };
             let found = match split(&text) {
                 Ok(parts) => one(api, &s.space, &parts).await?,
@@ -225,7 +229,9 @@ mod tests {
         assert_eq!(ok("Guide"), ["Guide"]);
         assert_eq!(ok("2026"), ["2026"]);
         assert_eq!(ok("Guides/Onboarding"), ["Guides", "Onboarding"]);
-        assert_eq!(ok("Q1 / Q2"), ["Q1", "Q2"]);
+        // spaces are the title's: a path is written without spaces around `/`
+        assert_eq!(ok("Q1 / Q2"), ["Q1 ", " Q2"]);
+        assert_eq!(ok(" pad \ttab"), [" pad \ttab"]);
         assert_eq!(ok(r"Q1\/Q2"), [r"Q1/Q2"]);
         assert_eq!(ok(r"Guide/a\\b"), ["Guide", r"a\b"]);
         for title in ["Q1/Q2", r"a\b", r"\/", "plain"] {

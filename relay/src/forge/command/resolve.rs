@@ -50,6 +50,12 @@ pub(super) struct Resolving {
     memory: Option<PathBuf>,
     /// Test builds: how long answers are used, in place of [`FRESH`] / [`RETRY`]
     ttl: Option<Duration>,
+    /// The gateway resolves every target when it starts ([`CommandSidecar::keep_resolving`]):
+    /// until a target has been, its calls are refused, so what its names named is recorded
+    /// before the agent can act
+    gated: std::sync::atomic::AtomicBool,
+    /// The targets resolved since the gateway started
+    ready: std::sync::Mutex<BTreeSet<String>>,
 }
 
 /// What the ids named before say of one resolution.
@@ -66,17 +72,43 @@ fn memory_key(sidecar: &str, target: &str, n: &Named) -> String {
     format!("{sidecar}\t{target}\t{}\t{}", n.key.join("."), n.text)
 }
 
-fn read_memory(path: &Path) -> Memory {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+/// The record; none yet is empty. One that cannot be read, or holds anything but page ids, is an
+/// error: what it held is not known, so nothing is resolved against it.
+fn read_memory(path: &Path) -> Result<Memory, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Memory::new()),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    let m: Memory = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("{} is not a record of resolved names: {e}", path.display()))?;
+    match m
+        .values()
+        .flatten()
+        .find(|id| id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()))
+    {
+        Some(id) => Err(format!(
+            "{} holds {id:?}, which is not a page id",
+            path.display()
+        )),
+        None => Ok(m),
+    }
 }
 
-fn write_memory(path: &Path, m: &Memory) -> std::io::Result<()> {
+fn write_memory(path: &Path, m: &Memory) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(m).unwrap_or_default())?;
-    std::fs::rename(&tmp, path)
+    std::fs::write(&tmp, serde_json::to_vec_pretty(m).unwrap_or_default())
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|e| format!("{} cannot be written: {e}", path.display()))
+}
+
+/// Hold `r` to the record at `path` and add what it names now.
+fn record(path: &Path, sidecar: &str, target: &str, r: &mut Resolved) -> Result<Held, String> {
+    let _w = MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = read_memory(path)?;
+    let held = hold(sidecar, target, r, &mut m, true);
+    write_memory(path, &m)?;
+    Ok(held)
 }
 
 /// One process writes the memory at a time.
@@ -157,14 +189,91 @@ impl CommandSidecar {
         self
     }
 
+    /// #717: the gateway resolves every target before its first call: until a target has been
+    /// ([`Self::keep_resolving`]), its calls are refused.
+    pub fn gate(&self) {
+        self.resolved
+            .gated
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// #717: resolve each target whose names need it, once; whether all were.
+    pub async fn resolve_all(&self, project: &str) -> bool {
+        let mut all = true;
+        for t in &self.targets {
+            let done = self
+                .resolved
+                .ready
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&t.name);
+            if !done
+                && self
+                    .resolve_named(&t.name, &t.settings, project, true)
+                    .await
+                    .is_err()
+            {
+                all = false;
+            }
+        }
+        all
+    }
+
+    /// #717: when the gateway starts: [`Self::gate`], then resolve every target, again until
+    /// each has been (the sidecar may not be up yet, or the store not unlocked).
+    pub fn keep_resolving(self: Arc<Self>, project: String) {
+        self.gate();
+        tokio::spawn(async move {
+            let mut wait = Duration::from_secs(2);
+            while !self.resolve_all(&project).await {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(60));
+            }
+        });
+    }
+
     /// The settings `t`'s rule and calls are made from: as written, or resolved.
     pub(super) async fn settings_of(
         &self,
         t: &ServiceTarget,
         project: &str,
     ) -> Result<Map<String, Value>, ApiError> {
-        if !self.builtin.is_some_and(|k| k.resolves(&t.settings)) {
-            return Ok(t.settings.clone());
+        self.resolve_named(&t.name, &t.settings, project, false)
+            .await
+    }
+
+    /// A target's settings resolved, from the answer kept or the sidecar's. `at_start`: the
+    /// gateway's own round, which a gated target waits for.
+    async fn resolve_named(
+        &self,
+        name: &str,
+        settings: &Map<String, Value>,
+        project: &str,
+        at_start: bool,
+    ) -> Result<Map<String, Value>, ApiError> {
+        if !self.builtin.is_some_and(|k| k.resolves(settings)) {
+            return Ok(settings.clone());
+        }
+        let ready = || {
+            self.resolved
+                .ready
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(name)
+        };
+        if !at_start
+            && self
+                .resolved
+                .gated
+                .load(std::sync::atomic::Ordering::SeqCst)
+            && !ready()
+        {
+            return Err(ApiError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: format!(
+                    "the target {name} is closed until the gateway has resolved the page trees it names by title, which it does when it starts; try again shortly, and if it stays closed ask a human to run `sgw check`; nothing was done"
+                ),
+            });
         }
         let cell = {
             let mut entries = self
@@ -172,34 +281,39 @@ impl CommandSidecar {
                 .entries
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            entries.entry(t.name.clone()).or_default().clone()
+            entries.entry(name.to_string()).or_default().clone()
         };
         // held while asking: calls that arrive together wait for the one answer
         let mut entry = cell.lock().await;
         if let Some(e) = entry.as_ref().filter(|e| e.at.elapsed() < e.ttl) {
             return Ok(e.settings.clone());
         }
-        let mut r = self.ask_resolve(t, project).await?;
+        let mut r = self.ask_resolve(name, settings, project).await?;
         let held = match &self.resolved.memory {
-            Some(path) => {
-                let _w = MEMORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let mut m = read_memory(path);
-                let held = hold(&self.name, &t.name, &mut r, &mut m, true);
-                if let Err(e) = write_memory(path, &m) {
-                    log::warn!(
-                        "#717: could not keep resolved names in {}: {e}",
-                        path.display()
-                    );
+            // a record that cannot be kept closes the target: an exclusion would otherwise be
+            // held to nothing it named before
+            Some(path) => record(path, &self.name, name, &mut r).map_err(|e| {
+                self.audit.deny_edge(
+                    paths::RELAY_SIDECAR,
+                    "target_unresolved",
+                    Actor::System,
+                    &e,
+                    &[("sidecar", self.name.as_str()), ("target", name)],
+                );
+                ApiError {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: format!(
+                        "the target {name} is closed: the gateway cannot keep what its page trees named by title resolved to; ask a human to run `sgw check`; nothing was done"
+                    ),
                 }
-                held
-            }
+            })?,
             None => Held::default(),
         };
         let said = r.said.join(", ");
         let wrong = [r.unresolved.clone(), held.changed.clone()]
             .concat()
             .join("; ");
-        let mut fields = vec![("sidecar", self.name.as_str()), ("target", &t.name)];
+        let mut fields = vec![("sidecar", self.name.as_str()), ("target", name)];
         if !said.is_empty() {
             fields.push(("resolved", &said));
         }
@@ -229,10 +343,20 @@ impl CommandSidecar {
             at: Instant::now(),
             ttl,
         });
+        self.resolved
+            .ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(name.to_string());
         Ok(r.settings)
     }
 
-    async fn ask_resolve(&self, t: &ServiceTarget, project: &str) -> Result<Resolved, ApiError> {
+    async fn ask_resolve(
+        &self,
+        name: &str,
+        settings: &Map<String, Value>,
+        project: &str,
+    ) -> Result<Resolved, ApiError> {
         let body = CommandRequest {
             command: String::new(),
             permission: String::new(),
@@ -240,8 +364,8 @@ impl CommandSidecar {
             args: Map::new(),
             credentials: self.credentials()?,
             target: Some(WireTarget {
-                name: t.name.clone(),
-                settings: t.settings.clone(),
+                name: name.to_string(),
+                settings: settings.clone(),
             }),
             service: self.service.clone(),
             targets: Vec::new(),
@@ -256,20 +380,21 @@ impl CommandSidecar {
             .and_then(|d| serde_json::from_value(d).ok())
             .filter(|r: &Resolved| {
                 let keys = self.builtin.map(|k| k.resolved_keys()).unwrap_or_default();
-                only_resolved(&t.settings, &r.settings, keys)
+                only_resolved(settings, &r.settings, keys)
             })
             .ok_or_else(|| ApiError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!(
                     "the {} sidecar's answer to /resolve for the target {} is not the target's settings with names resolved, so nothing was done",
-                    self.name, t.name
+                    self.name, name
                 ),
             })
     }
 
     /// `sgw check`: the sidecar's `/verify` line, with each target's names resolved. A name that
     /// does not resolve, or names another page than before, fails it — those first, so a long
-    /// line is never cut there. Nothing is remembered here.
+    /// line is never cut there. What a name named the first time is recorded here too, so a
+    /// check before the gateway's first call binds it as the gateway would.
     pub(super) fn verified(&self, reply: CommandReply) -> Result<String, ApiError> {
         let message = reply.message.unwrap_or_default();
         let named: Vec<TargetNames> = reply
@@ -281,12 +406,6 @@ impl CommandSidecar {
         if named.is_empty() {
             return Ok(message);
         }
-        let mut memory = self
-            .resolved
-            .memory
-            .as_deref()
-            .map(read_memory)
-            .unwrap_or_default();
         let mut wrong = Vec::new();
         let mut said = Vec::new();
         for mut t in named {
@@ -296,7 +415,15 @@ impl CommandSidecar {
                     .iter()
                     .map(|u| format!("target {}: {u}", t.name)),
             );
-            wrong.extend(hold(&self.name, &t.name, &mut t.resolved, &mut memory, false).changed);
+            if let Some(path) = &self.resolved.memory {
+                match record(path, &self.name, &t.name, &mut t.resolved) {
+                    Ok(held) => wrong.extend(held.changed),
+                    Err(e) => wrong.push(format!(
+                        "target {}: the gateway's record of what its titles resolved to: {e}, so the target is closed (move the file aside to start the record again)",
+                        t.name
+                    )),
+                }
+            }
             if !t.resolved.said.is_empty() {
                 said.push(format!("target {}: {}", t.name, t.resolved.said.join(", ")));
             }

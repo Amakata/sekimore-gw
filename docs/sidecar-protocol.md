@@ -443,12 +443,14 @@ nothing else names one.
    `Builtin::resolved_keys` names, nothing else changes; the gateway refuses any other answer,
    502), what each resolved to, what did not resolve and why, and each name's place and id
    (audited `target_resolved` / `target_unresolved`). The gateway makes the rule and sends
-   `/locate` and `/command` from these settings. It asks again on a call 10 minutes later (1
+   `/locate` and `/command` from these settings. It resolves every target when it starts and
+   refuses a target's calls (503) until it has; then it asks again on a call 10 minutes later (1
    minute while a name did not resolve); calls that arrive together wait for one answer. What a
    name marked `remember` resolved to is kept in the gateway's state directory
    (`resolved-names.json`); one that resolves to another id later is held to both — an exclusion
    excludes both, anything else is put back unresolved — audited `target_changed` and failing
-   `sgw check` until `config.yml` changes. A rule left with a name it could not
+   `sgw check` until `config.yml` changes. `sgw check` records too. A record that cannot be read
+   or written closes the target (503). A rule left with a name it could not
    resolve is **closed** where the name excludes, or where a narrowing names nothing else: the
    command is refused (403, audited `target_closed`) before anything is sent, and the agent is
    told the target is closed, not which name.
