@@ -1464,6 +1464,10 @@ impl Builtin for Confluence {
         Settings::parse(settings).is_ok_and(|s| s.has_titles())
     }
 
+    fn resolved_keys(&self) -> &'static [&'static str] {
+        &["trees"]
+    }
+
     async fn resolve(&self, call: &Call<'_>) -> Result<crate::forge::builtin::Resolved, WireError> {
         let api = Api::new(call)?;
         titles::resolve(&api, &call.target()?.settings).await

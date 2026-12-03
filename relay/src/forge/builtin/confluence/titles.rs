@@ -12,6 +12,9 @@ use serde_json::{Map, Value};
 
 use super::api::Api;
 use super::{valid_id, Settings, TITLE_MAX};
+
+/// The most parts a title path may have
+const PATH_PARTS: usize = 16;
 use crate::forge::builtin::Resolved;
 use crate::forge::sidecar::WireError;
 
@@ -28,7 +31,7 @@ pub fn check(t: &str) -> Result<(), String> {
     if t.chars().any(char::is_control) {
         return Err("is not a title: it has a control character".into());
     }
-    if t.chars().count() > (TITLE_MAX + 1) * 8 {
+    if t.chars().count() > (TITLE_MAX + 1) * PATH_PARTS {
         return Err("is not a title: it is too long".into());
     }
     if t.trim().is_empty() {

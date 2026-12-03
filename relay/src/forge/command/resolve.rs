@@ -51,7 +51,10 @@ impl CommandSidecar {
         let r: Resolved = reply
             .data
             .and_then(|d| serde_json::from_value(d).ok())
-            .filter(|r: &Resolved| only_resolved(&t.settings, &r.settings))
+            .filter(|r: &Resolved| {
+                let keys = self.builtin.map(|k| k.resolved_keys()).unwrap_or_default();
+                only_resolved(&t.settings, &r.settings, keys)
+            })
             .ok_or_else(|| ApiError {
                 status: StatusCode::BAD_GATEWAY,
                 message: format!(
@@ -90,24 +93,28 @@ impl CommandSidecar {
 }
 
 /// Whether `got` is `written` with names replaced by ids, and nothing else changed: a string
-/// below the top level may become a number, nothing else may differ.
-pub(super) fn only_resolved(written: &Map<String, Value>, got: &Map<String, Value>) -> bool {
-    fn same(w: &Value, g: &Value, deep: bool) -> bool {
+/// under one of `keys` (or in a list there) may become a number, nothing else may differ — a
+/// label exclusion turned into a number would exclude nothing.
+pub(super) fn only_resolved(
+    written: &Map<String, Value>,
+    got: &Map<String, Value>,
+    keys: &[&str],
+) -> bool {
+    fn same(w: &Value, g: &Value, keys: &[&str], here: bool) -> bool {
         match (w, g) {
-            (Value::String(_), Value::Number(_)) => deep,
+            (Value::String(_), Value::Number(_)) => here,
             (Value::Array(a), Value::Array(b)) => {
-                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y, deep))
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y, keys, here))
             }
-            (Value::Object(a), Value::Object(b)) => map(a, b, true),
+            (Value::Object(a), Value::Object(b)) => only_resolved(a, b, keys),
             _ => w == g,
         }
     }
-    fn map(w: &Map<String, Value>, g: &Map<String, Value>, deep: bool) -> bool {
-        w.len() == g.len()
-            && w.iter()
-                .all(|(k, x)| g.get(k).is_some_and(|y| same(x, y, deep)))
-    }
-    map(written, got, false)
+    written.len() == got.len()
+        && written.iter().all(|(k, x)| {
+            got.get(k)
+                .is_some_and(|y| same(x, y, keys, keys.contains(&k.as_str())))
+        })
 }
 
 #[cfg(test)]
@@ -123,10 +130,24 @@ mod tests {
     fn a_resolution_only_turns_names_into_ids() {
         let w =
             m(json!({"space": "HB", "read": {"trees": [1, "Guide"], "exclude": {"trees": "X"}}}));
-        assert!(only_resolved(&w, &w));
+        let keys = &["trees"];
+        assert!(only_resolved(&w, &w, keys));
         assert!(only_resolved(
             &w,
-            &m(json!({"space": "HB", "read": {"trees": [1, 10], "exclude": {"trees": 20}}}))
+            &m(json!({"space": "HB", "read": {"trees": [1, 10], "exclude": {"trees": 20}}})),
+            keys
+        ));
+        // a kind that resolves nothing
+        assert!(!only_resolved(
+            &w,
+            &m(json!({"space": "HB", "read": {"trees": [1, 10], "exclude": {"trees": 20}}})),
+            &[]
+        ));
+        let labelled = m(json!({"space": "HB", "read": {"exclude": {"labels": ["secret"]}}}));
+        assert!(!only_resolved(
+            &labelled,
+            &m(json!({"space": "HB", "read": {"exclude": {"labels": [5]}}})),
+            keys
         ));
         for bad in [
             // an exclusion dropped, a tree added, a key dropped, an id changed, a key added
@@ -138,7 +159,7 @@ mod tests {
             json!({"space": "XX", "read": {"trees": [1, 10], "exclude": {"trees": 20}}}),
             json!({"space": 5, "read": {"trees": [1, 10], "exclude": {"trees": 20}}}),
         ] {
-            assert!(!only_resolved(&w, &m(bad.clone())), "{bad}");
+            assert!(!only_resolved(&w, &m(bad.clone()), keys), "{bad}");
         }
     }
 }

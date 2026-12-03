@@ -131,6 +131,11 @@ pub trait Builtin: Send + Sync + 'static {
         let _ = settings;
         false
     }
+    /// #717: the settings keys whose names [`Builtin::resolve`] may replace by ids: the gateway
+    /// refuses a resolution that changes anything else
+    fn resolved_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// #717: `POST /resolve`: the call's target's settings with each such name replaced by the
     /// id it names now. A name that does not resolve is left as written, and said why
     async fn resolve(&self, call: &Call<'_>) -> Result<Resolved, WireError> {
