@@ -8,7 +8,7 @@ use anyhow::{bail, Context};
 
 use crate::i18n::{t, tf};
 
-use super::docker::{color_env, Docker, Sides, Tty, DEV, GATEWAY};
+use super::docker::{color_env, Docker, SidecarReport, Sides, Tty, DEV, GATEWAY};
 
 /// The relay's subcommands that read from the person's terminal — a passphrase, a yes/no —
 /// and so need `-t` whenever stdin is a terminal and refuse a pipe (#230). Everything else
@@ -183,7 +183,7 @@ pub fn restart(docker: &Docker, project: &str, no_tty: bool, sides: Sides) -> an
     let mut rc = 0;
     if sides.sidecars {
         match docker.restart_sidecars(sides.gateway) {
-            Ok(failed) => rc = sidecars_outcome(&failed),
+            Ok(report) => rc = sidecars_outcome(&report, sides),
             // the gateway was restarted: its unlock still follows
             Err(e) if sides.gateway => {
                 eprintln!("{e:#}");
@@ -200,16 +200,23 @@ pub fn restart(docker: &Docker, project: &str, no_tty: bool, sides: Sides) -> an
 }
 
 /// #731: the exit status once the sidecars are done: 1, with one line naming them, when any is
-/// not running.
-fn sidecars_outcome(failed: &[String]) -> i32 {
-    if failed.is_empty() {
-        return 0;
+/// not running; 1 too when only the sidecars were asked for and compose could not say which
+/// they are (said already).
+fn sidecars_outcome(report: &SidecarReport, sides: Sides) -> i32 {
+    let mut failed: Vec<&str> = Vec::new();
+    for f in &report.failed {
+        if !failed.contains(&f.as_str()) {
+            failed.push(f);
+        }
     }
-    eprintln!(
-        "{}",
-        tf("sgw.sidecars.failed", &[("services", &failed.join(" "))])
-    );
-    1
+    if !failed.is_empty() {
+        eprintln!(
+            "{}",
+            tf("sgw.sidecars.failed", &[("services", &failed.join(" "))])
+        );
+        return 1;
+    }
+    i32::from(report.compose_unread && !sides.gateway)
 }
 
 /// The store's state word (`unlocked` / `locked` / `not initialised`), waiting a little for a
@@ -290,9 +297,9 @@ pub fn recreate(
     no_tty: bool,
     sides: Sides,
 ) -> anyhow::Result<i32> {
-    let failed = docker.recreate(sides)?;
+    let report = docker.recreate(sides)?;
     if !sides.gateway {
-        return Ok(sidecars_outcome(&failed));
+        return Ok(sidecars_outcome(&report, sides));
     }
     // #274: a dev container already up keeps the old gateway's address in /etc/resolv.conf and
     // its default route; Docker may hand the new container another one. The setup points dev
@@ -311,7 +318,7 @@ pub fn recreate(
         // #362: the keychain, else this terminal, else the command to run
         unlock_if_locked(docker, project, no_tty);
     }
-    Ok(sidecars_outcome(&failed))
+    Ok(sidecars_outcome(&report, sides))
 }
 
 /// The whole stack, dev container included, gone; the volumes stay. Also the way out of a start

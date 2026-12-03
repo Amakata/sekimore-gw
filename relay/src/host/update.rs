@@ -1788,7 +1788,10 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                     Ok(0) => {}
                     // #731: the gateway is up; a sidecar is not, and was named
                     Ok(_) => remain.push(t("sgw.update.r_sidecars")),
-                    Err(_) => remain.push(t("sgw.update.r_unlock")),
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        remain.push(t("sgw.update.r_recreate"));
+                    }
                 }
             } else {
                 remain.push(t("sgw.update.r_recreate"));

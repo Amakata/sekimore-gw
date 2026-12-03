@@ -122,8 +122,10 @@ pub struct DeclaredSidecar {
 /// A service is one when it runs the gateway's image (the forge relay, the built-ins) or mounts
 /// the volume the gateway keeps the sidecars' sockets in (a sidecar of one's own, on its own
 /// image: the protocol has its socket there). Never the gateway or dev, whatever they mount: dev
-/// shares the signing volume with the gateway, and the sockets' volume never. Anything that is not
-/// that JSON gives nothing, and the caller goes on with what the other rules find.
+/// shares the signing volume with the gateway, and the sockets' volume never. A one-shot service on
+/// the gateway's image (no `restart:` policy, or `no`), a job rather than a sidecar, is not one
+/// unless it mounts the sockets' volume. Anything that is not that JSON gives nothing, and the
+/// caller goes on with what the other rules find.
 pub fn compose_sidecars(config_json: &str, running_gateway_image: &str) -> Vec<DeclaredSidecar> {
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(config_json) else {
         return Vec::new();
@@ -156,7 +158,11 @@ pub fn compose_sidecars(config_json: &str, running_gateway_image: &str) -> Vec<D
         let mounts_sockets = sockets
             .as_deref()
             .is_some_and(|s| volumes_of(svc).any(|(source, _)| source == s));
-        if same_image || mounts_sockets {
+        let one_shot = matches!(
+            svc.get("restart").and_then(|r| r.as_str()),
+            None | Some("no")
+        );
+        if mounts_sockets || (same_image && !one_shot) {
             out.push(DeclaredSidecar {
                 service: name.clone(),
                 image,
@@ -314,6 +320,36 @@ pub struct Captured {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// #731: what became of the sidecars: those not running afterwards (each said on stderr), and
+/// whether compose could not read the files to find them all.
+#[derive(Debug, Default)]
+pub struct SidecarReport {
+    pub failed: Vec<String>,
+    pub compose_unread: bool,
+}
+
+/// #731: how long a sidecar is given, after it was started, to show it does not stay up.
+fn settle_time() -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SGW_TEST_SETTLE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(3)
+}
+
+/// #731: the running containers among `docker ps -a` rows (`ID\tState\tworking_dir\t…`) whose
+/// working directory is this stack's.
+fn running_in(rows: &str, ours: impl Fn(&str) -> bool) -> Vec<String> {
+    rows.lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|f| f.len() >= 5 && !f[0].trim().is_empty() && f[1] == "running" && ours(f[2]))
+        .map(|f| f[0].trim().to_string())
+        .collect()
 }
 
 /// #731: the running stack, as `recreate` and `restart` run compose against it.
@@ -661,13 +697,31 @@ impl Docker {
     /// cannot be read (an older compose without `--format json`, a config.yml that does not
     /// parse). Never dev or the gateway. A configured sidecar the compose has no service for is
     /// named in one line.
-    fn sidecars(&self, st: &Stack) -> Vec<DeclaredSidecar> {
-        let services = self
-            .compose_out(st, &["config", "--services"])
-            .unwrap_or_default();
-        let json = self
-            .compose_out(st, &["config", "--format", "json"])
-            .unwrap_or_default();
+    ///
+    /// The flag is true (said on stderr) when compose could not read the files at all: what was
+    /// found then comes from the gateway's config.yml alone, and may not be the lot.
+    fn sidecars(&self, st: &Stack) -> (Vec<DeclaredSidecar>, bool) {
+        let mut unread = false;
+        let services = match self.compose_out(st, &["config", "--services"]) {
+            Ok(s) => s,
+            Err(e) => {
+                let e = format!("{e:#}");
+                eprintln!("{}", tf("sgw.sidecars.compose_unread", &[("error", &e)]));
+                unread = true;
+                String::new()
+            }
+        };
+        let json = match self.compose_out(st, &["config", "--format", "json"]) {
+            Ok(j) => j,
+            Err(e) => {
+                // an older compose without JSON: the sidecars by name only
+                if !unread {
+                    let e = format!("{e:#}");
+                    eprintln!("{}", tf("sgw.sidecars.json_unread", &[("error", &e)]));
+                }
+                String::new()
+            }
+        };
         let mut found = compose_sidecars(&json, &st.running);
         let mut declared: Vec<String> = services.lines().map(|l| l.trim().to_string()).collect();
         if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&json) {
@@ -714,7 +768,7 @@ impl Docker {
             }
         }
         found.sort_by(|a, b| a.service.cmp(&b.service));
-        found
+        (found, unread)
     }
 
     /// #731: `sgw recreate`. The gateway (unless `sides` leaves it out): pull the image compose
@@ -722,8 +776,8 @@ impl Docker {
     /// Then the sidecars (unless left out): pull what they declare, recreate them, and name each
     /// one's container. Then, when the gateway was recreated, wait until the Web UI answers.
     /// Errors only when the gateway could not be recreated; the sidecars that are not running
-    /// afterwards are named on stderr and returned.
-    pub fn recreate(&self, sides: Sides) -> anyhow::Result<Vec<String>> {
+    /// afterwards are named on stderr and reported.
+    pub fn recreate(&self, sides: Sides) -> anyhow::Result<SidecarReport> {
         let mut st = self.stack()?;
         // What is pulled is the image compose declares: right after a tag bump it is newer than
         // the running container's. Where compose config is unavailable, the running image
@@ -769,45 +823,58 @@ impl Docker {
                 "recreated: {GATEWAY} ({})",
                 self.container_name(&st.gateway)
             );
+        } else if sides.sidecars && image != st.running {
+            // the sidecars on the gateway's image would move to a version the gateway is not on
+            eprintln!(
+                "{}",
+                tf(
+                    "sgw.recreate.sidecars_ahead",
+                    &[("running", &st.running), ("declared", &image)]
+                )
+            );
         }
-        let mut sidecars = Vec::new();
+        let mut report = SidecarReport::default();
+        let mut acted = Vec::new();
         if sides.sidecars {
             // read after the gateway's recreate: the config.yml it now serves names them
-            sidecars = self.sidecars(&st);
-            if sidecars.is_empty() && !sides.gateway {
+            let (sidecars, unread) = self.sidecars(&st);
+            report.compose_unread = unread;
+            if sidecars.is_empty() && !sides.gateway && !unread {
                 println!("{}", crate::i18n::t("sgw.sidecars.none"));
             }
             if !sidecars.is_empty() {
-                self.recreate_sidecars(&st, &sidecars, &image, &mut pulled);
+                acted = self.recreate_sidecars(&st, &sidecars, &image, &mut pulled, &mut report);
             }
         }
         if sides.gateway {
             self.wait_ready(&st.gateway);
         }
-        // named after the wait: one that exits at once has had the time to
-        let failed = self.name_sidecars(&sidecars, "recreated", None);
+        self.check_sidecars(&acted, "recreated", true, &mut report);
         println!("{}", crate::i18n::t("sgw.recreated"));
-        Ok(failed)
+        Ok(report)
     }
 
     /// #731: pull each sidecar's image (the gateway's for one whose image the compose did not
     /// tell), once, and not one compose builds; then `up -d --force-recreate --no-deps` them
     /// together. A sidecar holds no state (the protocol says so), and one left running would keep
     /// serving its old code beside a gateway that has just re-read its config. `--no-deps`: the
-    /// gateway, dev and every other service stay as they are. A failed pull or `up` is said and
-    /// the recreate goes on: the gateway is up, and each sidecar is named afterwards.
+    /// gateway, dev and every other service stay as they are. A failed pull is said and the
+    /// recreate goes on. A failed `up`, or a container that is the one from before, puts the
+    /// service in `report`; the containers that are new are returned, to be checked.
     fn recreate_sidecars(
         &self,
         st: &Stack,
         sidecars: &[DeclaredSidecar],
         gateway_image: &str,
         pulled: &mut Vec<String>,
-    ) {
+        report: &mut SidecarReport,
+    ) -> Vec<(String, String)> {
         let names: Vec<String> = sidecars.iter().map(|d| d.service.clone()).collect();
         println!("sidecars: {}", names.join(" "));
         for d in sidecars.iter().filter(|d| !d.build) {
             let image = d.image.as_deref().unwrap_or(gateway_image);
-            if pulled.iter().any(|p| p == image) {
+            // an image that reads as an option never becomes an argument to docker
+            if image.starts_with('-') || pulled.iter().any(|p| p == image) {
                 continue;
             }
             pulled.push(image.to_string());
@@ -821,6 +888,10 @@ impl Docker {
                 );
             }
         }
+        let before: Vec<(String, Vec<String>)> = names
+            .iter()
+            .map(|n| (n.clone(), self.running_containers(n)))
+            .collect();
         let mut up = st.compose.clone();
         up.extend([
             "up".into(),
@@ -830,6 +901,7 @@ impl Docker {
         ]);
         up.extend(names.iter().cloned());
         if !matches!(self.run(&up), Ok(0)) {
+            // what compose did of each is not known: none is taken for recreated
             eprintln!(
                 "{}",
                 tf(
@@ -837,67 +909,152 @@ impl Docker {
                     &[("services", &names.join(" "))]
                 )
             );
+            report.failed.extend(names);
+            return Vec::new();
         }
+        let mut acted = Vec::new();
+        for (service, old) in before {
+            let now = self.running_containers(&service);
+            if now.is_empty() {
+                self.not_running(&service, report);
+            }
+            for cid in now {
+                if old.contains(&cid) {
+                    eprintln!(
+                        "{}",
+                        tf(
+                            "sgw.sidecar.not_recreated",
+                            &[
+                                ("service", &service),
+                                ("container", &self.container_name(&cid))
+                            ]
+                        )
+                    );
+                    report.failed.push(service.clone());
+                } else {
+                    acted.push((service.clone(), cid));
+                }
+            }
+        }
+        acted
     }
 
-    /// #731: `sgw restart` for the sidecars: `docker restart` each one's running container, in
-    /// turn, naming it. One that is not running, or does not come back, is named on stderr and
-    /// returned; the others are restarted all the same.
-    pub fn restart_sidecars(&self, gateway_too: bool) -> anyhow::Result<Vec<String>> {
+    /// #731: `sgw restart` for the sidecars: `docker restart` each one's running containers, in
+    /// turn, then check and name them. One that is not running, or does not come back, is named
+    /// on stderr and put in the report; the others are restarted all the same.
+    pub fn restart_sidecars(&self, gateway_too: bool) -> anyhow::Result<SidecarReport> {
         let st = self.stack()?;
-        let sidecars = self.sidecars(&st);
-        if sidecars.is_empty() && !gateway_too {
+        let (sidecars, unread) = self.sidecars(&st);
+        let mut report = SidecarReport {
+            compose_unread: unread,
+            ..Default::default()
+        };
+        if sidecars.is_empty() && !gateway_too && !unread {
             println!("{}", crate::i18n::t("sgw.sidecars.none"));
         }
-        Ok(self.name_sidecars(
-            &sidecars,
-            "restarted",
-            Some(&|cid: &str| matches!(self.run(&["restart".into(), cid.to_string()]), Ok(0))),
-        ))
-    }
-
-    /// Each sidecar's running container, named on a line of its own (`<verb>: <service>
-    /// (<container>)`), after `act` on it when there is one. The services with no running
-    /// container, or on which `act` failed, are said on stderr and returned.
-    fn name_sidecars(
-        &self,
-        sidecars: &[DeclaredSidecar],
-        verb: &str,
-        act: Option<&dyn Fn(&str) -> bool>,
-    ) -> Vec<String> {
-        let mut failed = Vec::new();
-        for d in sidecars {
-            let service = d.service.as_str();
-            match self.find_container(service) {
-                Ok(cid) if act.is_none_or(|a| a(&cid)) => {
-                    println!("{verb}: {service} ({})", self.container_name(&cid));
-                }
-                Ok(cid) => {
+        let mut acted = Vec::new();
+        for d in &sidecars {
+            let running = self.running_containers(&d.service);
+            if running.is_empty() {
+                self.not_running(&d.service, &mut report);
+            }
+            for cid in running {
+                if matches!(self.run(&["restart".into(), cid.clone()]), Ok(0)) {
+                    acted.push((d.service.clone(), cid));
+                } else {
                     eprintln!(
                         "{}",
                         tf(
                             "sgw.sidecar.restart_failed",
                             &[
-                                ("service", service),
+                                ("service", &d.service),
                                 ("container", &self.container_name(&cid))
                             ]
                         )
                     );
-                    failed.push(service.to_string());
-                }
-                Err(e) => {
-                    eprintln!(
-                        "{}",
-                        tf(
-                            "sgw.sidecar.not_running",
-                            &[("service", service), ("error", &format!("{e:#}"))]
-                        )
-                    );
-                    failed.push(service.to_string());
+                    report.failed.push(d.service.clone());
                 }
             }
         }
-        failed
+        self.check_sidecars(&acted, "restarted", false, &mut report);
+        Ok(report)
+    }
+
+    /// The service has no running container: said with the stopped ones `find_container` lists.
+    fn not_running(&self, service: &str, report: &mut SidecarReport) {
+        let why = match self.find_container(service) {
+            Err(e) => format!("{e:#}"),
+            Ok(_) => String::new(),
+        };
+        eprintln!(
+            "{}",
+            tf(
+                "sgw.sidecar.not_running",
+                &[("service", service), ("error", &why)]
+            )
+        );
+        report.failed.push(service.to_string());
+    }
+
+    /// #731: a few seconds after acting on them, each container is named (`<verb>: <service>
+    /// (<container>)`) when it is still running; one that is not, or (`fresh`, a container just
+    /// created) that Docker has already restarted, crash-looping, is said on stderr and put in
+    /// the report. The wait is what lets a sidecar that exits at start be seen exiting.
+    fn check_sidecars(
+        &self,
+        acted: &[(String, String)],
+        verb: &str,
+        fresh: bool,
+        report: &mut SidecarReport,
+    ) {
+        if acted.is_empty() {
+            return;
+        }
+        std::thread::sleep(settle_time());
+        for (service, cid) in acted {
+            let name = self.container_name(cid);
+            let status = self.inspect(cid, "{{.State.Status}}").unwrap_or_default();
+            let restarts: u32 = self
+                .inspect(cid, "{{.RestartCount}}")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            if status != "running" || (fresh && restarts > 0) {
+                eprintln!(
+                    "{}",
+                    tf(
+                        "sgw.sidecar.down_after",
+                        &[
+                            ("service", service),
+                            ("container", &name),
+                            ("status", &status),
+                            ("restarts", &restarts.to_string())
+                        ]
+                    )
+                );
+                report.failed.push(service.clone());
+            } else {
+                println!("{verb}: {service} ({name})");
+            }
+        }
+    }
+
+    /// The running containers of `service` in this project's stack (several when it has
+    /// replicas), by the working-directory label as `find_container` finds them. None when docker
+    /// does not answer.
+    fn running_containers(&self, service: &str) -> Vec<String> {
+        let svc = format!("label=com.docker.compose.service={service}");
+        let rows = self
+            .out(&[
+                "ps",
+                "-a",
+                "--filter",
+                &svc,
+                "--format",
+                "{{.ID}}\t{{.State}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Names}}\t{{.Status}}",
+            ])
+            .unwrap_or_default();
+        running_in(&rows, |wd| same_dir(Path::new(wd), &self.compose_dir))
     }
 
     /// Waits, up to 30 seconds, until the gateway's Web UI answers.
@@ -1074,19 +1231,21 @@ mod tests {
           "dev":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2","build":{"context":"."},"volumes":[
             {"type":"volume","source":"signing","target":"/run/sekimore"},
             {"type":"volume","source":"socks","target":"/x"}]},
-          "github":{"image":"ghcr.io/amakata/sekimore-gw@sha256:aa"},
+          "github":{"image":"ghcr.io/amakata/sekimore-gw@sha256:aa","restart":"always"},
+          "job":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2"},
+          "job2":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2","restart":"no"},
           "mine":{"build":{"context":"s"},"volumes":[{"type":"volume","source":"socks","target":"/s"}]},
           "signer":{"image":"other","volumes":[{"type":"volume","source":"signing","target":"/run/sekimore"}]},
           "db":{"image":"postgres:16","volumes":[{"type":"bind","source":"socks","target":"/run/sekimore-sidecars"}]},
           "near":{"image":"ghcr.io/amakata/sekimore-gw-other:0.3.2"},
-          "--build":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2"}
+          "--build":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2","restart":"always"}
         }}"#;
         let found = compose_sidecars(json, "unused:1");
         let names: Vec<&str> = found.iter().map(|d| d.service.as_str()).collect();
         assert_eq!(names, ["github", "mine"]);
         assert!(found[1].build && found[1].image.is_none());
         // no image on the gateway's service: the running one's
-        let json = r#"{"services":{"sekimore-gw":{},"s":{"image":"r/gw:2"}}}"#;
+        let json = r#"{"services":{"sekimore-gw":{},"s":{"image":"r/gw:2","restart":"always"}}}"#;
         assert_eq!(compose_sidecars(json, "r/gw:1").len(), 1);
         for bad in ["", "not json", "{}", r#"{"services":[]}"#] {
             assert!(compose_sidecars(bad, "r/gw:1").is_empty(), "{bad}");
