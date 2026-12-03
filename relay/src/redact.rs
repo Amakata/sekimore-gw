@@ -1065,21 +1065,35 @@ impl Redactor {
     /// cell masked (a key/value table); a column of secrets cannot be told here.
     fn bare_pipe_cell_spans(&self, text: &str, out: &mut Vec<Span>) {
         let mut cells: Vec<(usize, usize)> = Vec::new();
+        // pairs of a cell and the next, where a row's line ends at a pipe and the next cell's
+        // text (a heading, a paragraph) is on the line below: ` | Password |` / `### X`
+        let mut pairs: Vec<((usize, usize), (usize, usize))> = Vec::new();
         let mut offset = 0;
         let mut in_cell = false;
+        let mut pending: Option<(usize, usize)> = None;
         for line in text.split_inclusive('\n') {
             let body = line.trim_end_matches(['\n', '\r']);
-            if body.trim() == "|" {
+            let t = body.trim();
+            if let Some(last) = pending.take() {
+                if !t.is_empty() && !t.contains('|') {
+                    pairs.push((last, (offset, offset + body.len())));
+                }
+            }
+            if t == "|" {
                 in_cell = true;
-            } else if in_cell && !body.trim().is_empty() {
+            } else if in_cell && !t.is_empty() {
                 cells.push((offset, offset + body.len()));
                 in_cell = false;
             } else {
                 in_cell = false;
+                if t.len() > 1 && t.starts_with('|') && t.ends_with('|') {
+                    pending = pipe_cells(body, offset).last().copied();
+                }
             }
             offset += line.len();
         }
-        for w in cells.windows(2) {
+        pairs.extend(cells.windows(2).map(|w| (w[0], w[1])));
+        for w in pairs.iter().map(|(a, b)| [*a, *b]) {
             let (a, b) = w[0];
             if let Some(st) = self.secret_name(&text[a..b]) {
                 let (c, d) = trimmed_range(text, w[1].0, w[1].1);
@@ -1746,6 +1760,14 @@ mod tests {
         assert!(!out.contains("t0k3n-9876") && out.contains("db1"), "{out}");
         assert_eq!(c.total(), 1);
 
+        // a row's line that ends at a pipe, the next cell's heading on the line below
+        let (out, c) = masked("# Access\n | Password |\n### Hunter22x\n## End");
+        assert!(
+            !out.contains("Hunter22x") && out.contains("## End"),
+            "{out}"
+        );
+        assert_eq!(c.total(), 1, "{c:?}");
+        keeps("| Host | Port |\nsome text below");
         // Jira's wiki markup: `||` header cells
         let (out, _) = masked("|| User || Token ||\n| svc | tk-9a8b7c6d5e |");
         assert!(

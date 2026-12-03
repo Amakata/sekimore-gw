@@ -4678,3 +4678,60 @@ async fn a_page_in_parts_is_masked_whole_and_the_parts_join() {
         }
     }
 }
+
+/// #727: an outline's heading is what the masked page shows at its offset: a heading in a table
+/// cell under `Password`, or inside a key block, is masked as the body is, in every format.
+#[tokio::test]
+async fn an_outline_heading_is_masked_as_the_page_shows_it() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
+            "<h1>Access</h1>",
+            "<table><tbody><tr><th>Password</th><td><h3>Hunter22x</h3></td></tr></tbody></table>",
+            "<h2>Password: Tr0ub4dor9</h2><h2>End</h2>"
+        )
+        .into();
+        for format in ["markdown", "text", "raw"] {
+            let key = if format == "raw" { "storage" } else { "text" };
+            let (_, resp) = call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "40", "format": format}),
+                "hb",
+            )
+            .await;
+            let whole = resp.raw.unwrap()["items"][0][key]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "40", "format": format, "outline": true}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            for s in ["Hunter22x", "Tr0ub4dor9"] {
+                assert!(!shown.contains(s), "{dep:?} {format}: {s} in {shown}");
+            }
+            for o in resp.raw.unwrap()["items"][0]["outline"].as_array().unwrap() {
+                let at = o["offset"].as_u64().unwrap() as usize;
+                let h = o["heading"].as_str().unwrap();
+                let there: String = whole.chars().skip(at).collect();
+                if format == "raw" {
+                    // words made from the markup: the placeholder where the page is masked
+                    assert!(
+                        there.starts_with("<h")
+                            || (h == PLACEHOLDER && there.starts_with(PLACEHOLDER)),
+                        "{dep:?}: {o} at {there:.40}"
+                    );
+                } else {
+                    assert!(there.starts_with(h), "{dep:?} {format}: {o} at {there:.60}");
+                }
+            }
+        }
+    }
+}

@@ -678,3 +678,23 @@ async fn a_text_file_is_masked_as_text_or_as_base64_and_a_binary_one_is_not() {
         b64(bin.as_bytes())
     );
 }
+
+/// #727: what a part shows is what is counted: a part with no mask in it has no notice and
+/// writes no audit line; the part with one has both, counted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_counts_only_the_masks_it_shows() {
+    let r = start("redact: secrets", "").await;
+    let cli = agent_cli(&r.f).await;
+    let text = format!("{}\npassword: {SECRET}\n", "plain words ".repeat(10));
+    let first = text_part(&cli, &text, &["--offset", "0", "--max", "40"]).await;
+    assert!(!first.to_string().contains("value(s)"), "{first}");
+    assert_eq!(audit(&r).matches("secrets_masked").count(), 0);
+    let last = text_part(&cli, &text, &["--offset", "100", "--max", "200"]).await;
+    assert!(
+        last["message"].as_str().unwrap().starts_with("1 value(s)"),
+        "{last}"
+    );
+    let a = audit(&r);
+    assert_eq!(a.matches("secrets_masked").count(), 1, "{a}");
+    assert!(a.contains("key-value 1"), "{a}");
+}

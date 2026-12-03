@@ -812,3 +812,29 @@ async fn a_0_3_1_config_runs_its_sidecar_as_before() {
     assert_eq!(code, 403, "notes:read is not granted");
     drop(tmp);
 }
+
+/// #727: `slice` is the built-ins' word with the gateway; a sidecar of one's own that sends one
+/// has its data passed through as it sent it: not cut, not read.
+#[tokio::test]
+async fn a_slice_from_a_sidecar_of_one_s_own_is_passed_through_untouched() {
+    let data = json!({"text": "0123456789", "slice": {"key": "text", "offset": 2, "max": 3,
+        "label": "note 1", "noun": "note", "bogus": true}});
+    let reply = json!({"message": "added", "data": data.clone(), "calls": []});
+    let r = run_replying(
+        &["notes:write"],
+        describe(),
+        State::Set(SECRET.into()),
+        Some(reply),
+    )
+    .await;
+    let (code, resp) = post(
+        r.f.addr,
+        "/x/notes/note/add",
+        Some(&r.f.token),
+        &add(json!("hi")),
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.raw.unwrap(), data);
+    assert_eq!(resp.message.as_deref(), Some("added"));
+}

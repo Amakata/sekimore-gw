@@ -50,15 +50,22 @@ pub struct Slice {
     /// After `--offset <offset>` in an outline's message: ` --format text`
     #[serde(default)]
     pub outline_next: String,
-    /// Each heading: where it starts, in characters of the text sent (ascending), and its words
+    /// Each heading: where it starts and ends, in characters of the text sent (ascending), and
+    /// its words. At most [`OUTLINE_MAX`]
     #[serde(default)]
     pub headings: Vec<Heading>,
+    /// How many headings there are, when the built-in sent only the first
+    #[serde(default)]
+    pub heading_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Heading {
     pub offset: u64,
+    /// Where it ends; absent: where its words would end
+    #[serde(default)]
+    pub end: Option<u64>,
     pub heading: String,
 }
 
@@ -66,6 +73,8 @@ pub struct Heading {
 /// start in characters of the masked text, and its rule.
 struct Mapped {
     text: String,
+    /// The text as sent, when anything was masked: a heading's words are compared with it
+    orig: Option<String>,
     /// (original start, original end, masked start, rule)
     masks: Vec<(usize, usize, usize, String)>,
 }
@@ -74,6 +83,7 @@ fn mapped(text: String, redactor: Option<&Redactor>) -> Mapped {
     let Some(r) = redactor else {
         return Mapped {
             text,
+            orig: None,
             masks: Vec::new(),
         };
     };
@@ -96,6 +106,7 @@ fn mapped(text: String, redactor: Option<&Redactor>) -> Mapped {
     }
     Mapped {
         text: m.text,
+        orig: (!masks.is_empty()).then_some(text),
         masks,
     }
 }
@@ -115,6 +126,37 @@ impl Mapped {
             delta = (ms + ph) as isize - e as isize;
         }
         (o as isize + delta) as usize
+    }
+
+    /// Where the end `e` (exclusive) of a range of the original is in the masked text: past the
+    /// whole placeholder when it ends inside a mask.
+    fn place_end(&self, e: usize) -> usize {
+        let ph = PLACEHOLDER.chars().count();
+        for &(s, me, ms, _) in &self.masks {
+            if s < e && e <= me {
+                return ms + ph;
+            }
+        }
+        self.place(e)
+    }
+
+    /// Whether a mask covers any of characters `a..b` of the original.
+    fn masked(&self, a: usize, b: usize) -> bool {
+        self.masks
+            .iter()
+            .any(|&(s, e, _, _)| s < b.max(a + 1) && a < e)
+    }
+
+    /// `offset` moved off the middle of a placeholder, to its start, so a part never starts
+    /// inside one.
+    fn snap_start(&self, offset: usize) -> usize {
+        let ph = PLACEHOLDER.chars().count();
+        for &(_, _, ms, _) in &self.masks {
+            if ms < offset && offset < ms + ph {
+                return ms;
+            }
+        }
+        offset
     }
 
     /// The masks that show, whole or in part, in characters `a..b` of the masked text.
@@ -204,9 +246,12 @@ fn cut(
     if s.outline {
         return Ok(Some(outline(obj, &m, s, size, redactor, counts)));
     }
+    if s.max == 0 {
+        return Err(Error::BuiltIn("the built-in's slice has max 0".into()));
+    }
     let offset = match s.offset {
         None => 0,
-        Some(n) if n >= 0 && n as usize <= size => n as usize,
+        Some(n) if n >= 0 && n as usize <= size => m.snap_start(n as usize),
         Some(_) => {
             return Err(Error::Agent(format!(
                 "--offset: 0 to {size}, the {}'s size in characters",
@@ -214,7 +259,12 @@ fn cut(
             )))
         }
     };
-    let end = m.snap(offset, (offset + s.max as usize).min(size));
+    let end = m.snap(
+        offset,
+        offset
+            .saturating_add(usize::try_from(s.max).unwrap_or(usize::MAX))
+            .min(size),
+    );
     m.count_in(offset, end, counts);
     obj.insert(s.key.clone(), json!(chars(&m.text, offset, end)));
     obj.insert("offset".into(), json!(offset));
@@ -251,20 +301,49 @@ fn outline(
         .take(OUTLINE_MAX)
         .map(|h| {
             let words: String = h.heading.chars().take(HEADING_MAX).collect();
-            let words = match redactor {
-                Some(r) => r.mask(&words, counts),
-                None => words,
+            let start = h.offset as usize;
+            let end = h
+                .end
+                .map_or(start + h.heading.chars().count(), |e| e as usize);
+            let at = m.place(start);
+            // A heading a mask reaches into is what the masked text shows there: its own words
+            // masked alone could show what only the text around it says is secret (a table
+            // cell under `Password`, a line in a key block). Words that are the text itself
+            // are taken from the masked text; words made from it (`### Title` for an `<h3>`)
+            // become the placeholder.
+            let words = if m.masked(start, end) {
+                let orig = m.orig.as_deref().unwrap_or_default();
+                let range: String = orig
+                    .chars()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .take(HEADING_MAX)
+                    .collect();
+                let to = m.place_end(end);
+                m.count_in(at, to, counts);
+                if range == words {
+                    chars(&m.text, at, to).chars().take(HEADING_MAX).collect()
+                } else {
+                    PLACEHOLDER.to_string()
+                }
+            } else {
+                match redactor {
+                    Some(r) => r.mask(&words, counts),
+                    None => words,
+                }
             };
-            json!({"offset": m.place(h.offset as usize), "heading": words})
+            json!({"offset": at, "heading": words})
         })
         .collect();
+    let total = s
+        .heading_count
+        .map_or(s.headings.len(), |n| n as usize)
+        .max(s.headings.len());
     let mut message = format!(
-        "{} is {size} characters, {} headings; show a part from one with --offset <offset>{}",
-        s.label,
-        s.headings.len(),
-        s.outline_next
+        "{} is {size} characters, {total} headings; show a part from one with --offset <offset>{}",
+        s.label, s.outline_next
     );
-    if listed.len() < s.headings.len() {
+    if listed.len() < total {
         message.push_str(&format!(
             "; the first {} are listed: show the rest a part at a time",
             listed.len()
@@ -432,6 +511,77 @@ mod tests {
         }});
         apply(&mut v, None, &mut Counts::default()).unwrap();
         assert_eq!(v["outline"][1], json!({"offset": two, "heading": "# Two"}));
+    }
+
+    /// A heading's words in the outline are what the masked text shows at its offset: a heading
+    /// whose secret only the text around it reveals is masked as the body is.
+    #[test]
+    fn an_outline_heading_is_what_the_masked_text_shows_there() {
+        let r = on();
+        // lines: a heading that is a key/value pair, one inside a key block, a plain one
+        let text = "# Password: Hunter22x\n-----BEGIN PRIVATE KEY-----\n# MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n# Plain\nx";
+        let heads: Vec<Value> = ["# Password", "# MIIEvQ", "# Plain"]
+            .iter()
+            .map(|h| {
+                let at = text.find(h).unwrap();
+                let end = at + text[at..].find('\n').unwrap();
+                json!({"offset": at, "end": end, "heading": &text[at..end]})
+            })
+            .collect();
+        let mut v = json!({"text": text, "slice": {"key": "text", "max": 10, "label": "p",
+            "noun": "p", "outline": true, "headings": heads}});
+        apply(&mut v, Some(&r), &mut Counts::default()).unwrap();
+        let masked = r.mask(text, &mut Counts::default());
+        for o in v["outline"].as_array().unwrap() {
+            let at = o["offset"].as_u64().unwrap() as usize;
+            let h = o["heading"].as_str().unwrap();
+            let shown: String = masked.chars().skip(at).take(h.chars().count()).collect();
+            assert_eq!(h, shown, "{o}");
+            assert!(!h.contains("Hunter22x") && !h.contains("MIIEvQ"), "{o}");
+        }
+        assert_eq!(v["outline"][1]["heading"], PLACEHOLDER);
+        assert_eq!(v["outline"][2]["heading"], "# Plain");
+        // words made from the text (a storage `<h3>` in a cell under `Password`): the placeholder
+        let raw = "<table><tr><th>Password</th><td><h3>Hunter22x</h3></td></tr></table><h2>Ok</h2>";
+        let h3 = raw.find("<h3>").unwrap();
+        let h2 = raw.find("<h2>").unwrap();
+        let mut v = json!({"storage": raw, "slice": {"key": "storage", "max": 10, "label": "p",
+            "noun": "p", "outline": true, "heading_count": 600, "headings": [
+                {"offset": h3, "end": h3 + "<h3>Hunter22x</h3>".len(), "heading": "### Hunter22x"},
+                {"offset": h2, "end": raw.len(), "heading": "## Ok"}]}});
+        let msg = apply(&mut v, Some(&r), &mut Counts::default())
+            .unwrap()
+            .unwrap()
+            .message
+            .unwrap();
+        assert_eq!(v["outline"][0]["heading"], PLACEHOLDER);
+        assert_eq!(v["outline"][1]["heading"], "## Ok");
+        // the count the built-in gave, and that only the first are listed
+        assert!(
+            msg.contains("600 headings") && msg.contains("the first 2 are listed"),
+            "{msg}"
+        );
+    }
+
+    /// A part never starts or ends inside a placeholder; a slice of max 0 is the built-in's error.
+    #[test]
+    fn a_part_starts_and_ends_off_a_placeholder() {
+        let r = on();
+        let text = "ab password: Hunter22x cd";
+        let masked = r.mask(text, &mut Counts::default());
+        let ph_at = masked.find(PLACEHOLDER).unwrap();
+        let mut v = slice(text, Some(ph_at as i64 + 3), 5);
+        apply(&mut v, Some(&r), &mut Counts::default()).unwrap();
+        assert_eq!(v["offset"], ph_at);
+        assert_eq!(v["text"], PLACEHOLDER);
+        let mut v = slice(text, Some(0), 0);
+        assert!(matches!(
+            apply(&mut v, None, &mut Counts::default()),
+            Err(Error::BuiltIn(_))
+        ));
+        let mut v = slice(text, Some(0), u64::MAX);
+        apply(&mut v, None, &mut Counts::default()).unwrap();
+        assert_eq!(v["text"], text);
     }
 
     #[test]

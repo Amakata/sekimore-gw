@@ -362,6 +362,8 @@ fn cjk_wildcard(t: &str) -> bool {
 /// #699: what `page show` returns at a time, in characters, by default and at most
 const SHOW_MAX: usize = 30_000;
 const SHOW_MAX_MAX: i64 = 200_000;
+/// #727: what a reply to the gateway keeps free beside the page's whole text
+const REPLY_MARGIN: usize = 1024 * 1024;
 
 /// #699: the characters of each heading an outline shows (the gateway lists at most
 /// [`crate::forge::slice::OUTLINE_MAX`])
@@ -385,31 +387,27 @@ impl Format {
     }
 }
 
-/// #699: each of the character offsets `at` (ascending, the page's own headings) with the line
-/// of `text` that starts there, [`HEADING_MAX`] characters of it.
-fn line_headings(text: &str, at: &[usize]) -> Vec<(usize, String)> {
+/// #699: each of the character offsets `at` (ascending, the page's own headings) with where its
+/// line ends (#727) and the line, [`HEADING_MAX`] characters of it.
+fn line_headings(text: &str, at: &[usize]) -> Vec<(usize, usize, String)> {
     let mut out = Vec::new();
     let mut want = at.iter().peekable();
     for (n, (b, _)) in text.char_indices().enumerate() {
         let Some(&&o) = want.peek() else { break };
         if o == n {
             want.next();
-            let line: String = text[b..]
-                .split('\n')
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(HEADING_MAX)
-                .collect();
-            out.push((n, line));
+            let whole = text[b..].split('\n').next().unwrap_or_default();
+            let line: String = whole.chars().take(HEADING_MAX).collect();
+            out.push((n, n + whole.chars().count(), line));
         }
     }
     out
 }
 
-/// #714: the headings of a storage-format body: where each `<h1>`–`<h6>` starts, in characters,
-/// and its text. One pass over the body; what is in a CDATA section or a comment is not markup.
-fn raw_headings(raw: &str) -> Vec<(usize, String)> {
+/// #714: the headings of a storage-format body: where each `<h1>`–`<h6>` starts and (#727) where
+/// its closing tag ends, in characters, and its text. One pass over the body; what is in a CDATA
+/// section or a comment is not markup.
+fn raw_headings(raw: &str) -> Vec<(usize, usize, String)> {
     let b = raw.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut chars, mut last) = (0usize, 0usize, 0usize);
@@ -439,7 +437,9 @@ fn raw_headings(raw: &str) -> Vec<(usize, String)> {
                 .chars()
                 .take(HEADING_MAX)
                 .collect();
-                out.push((at, text.trim_end().to_string()));
+                let close = rest.find('>').map_or(rest.len(), |g| g + 1);
+                let end = chars + raw[last..i + close].chars().count();
+                out.push((at, end, text.trim_end().to_string()));
                 open = None;
             }
             i += 1;
@@ -956,6 +956,16 @@ impl Confluence {
             Some(_) => return Err(bad(format!("--max: 1 to {SHOW_MAX_MAX} characters"))),
         };
         data[key] = json!(content);
+        // #727: the outline's first headings only; the gateway is told how many there are
+        let listed: Vec<Value> = if flag("outline") {
+            heads
+                .iter()
+                .take(crate::forge::slice::OUTLINE_MAX)
+                .map(|(o, e, h)| json!({"offset": o, "end": e, "heading": h}))
+                .collect()
+        } else {
+            Vec::new()
+        };
         data["slice"] = json!({
             "key": key,
             "offset": call.args.get("offset").and_then(Value::as_i64),
@@ -978,15 +988,21 @@ impl Confluence {
                 Format::Markdown => String::new(),
                 f => format!(" --format {}", f.word()),
             },
-            "headings": if flag("outline") {
-                heads
-                    .iter()
-                    .map(|(o, h)| json!({"offset": o, "heading": h}))
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            },
+            "headings": listed,
+            "heading_count": heads.len(),
         });
+        // the whole text has to fit in one reply to the gateway, with room for the rest
+        let bytes = serde_json::to_vec(&data).map_or(usize::MAX, |b| b.len());
+        if bytes > crate::forge::sidecar::REPLY_CAP - REPLY_MARGIN {
+            return Err(fail(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "page {id} is too large to show: {bytes} bytes as {}, more than the {} a reply may hold",
+                    format.word(),
+                    crate::forge::sidecar::REPLY_CAP - REPLY_MARGIN
+                ),
+            ));
+        }
         Ok(Outcome {
             message: None,
             items: vec![item(&p, data)],

@@ -103,7 +103,8 @@ a description): the agent cannot write it; a person makes the change in the serv
 - A long page (Confluence `page show`, every format) is masked whole, then cut into the part
   asked for (#727): a secret across a cut is masked in both parts, and offsets (`--offset`,
   `--outline`, `size`) count characters of the masked text. Jira `issue show` parts: not yet.
-- A text file is masked whether it comes as text or as base64; a file that is not text is not.
+- A text file is masked whether it comes as text or as base64; a file that is not text, or a
+  text file that is not UTF-8, is not. Its `size` stays the file's size in the service.
 - Confluence text of a table whose cells hold paragraphs loses its rows: a value next to its name
   is masked, a column of secrets is not. `--storage` keeps the table and is masked by column.
 - Text is matched as written: a secret name in full-width letters (`ＰＡＳＳＷＯＲＤ`), split by
