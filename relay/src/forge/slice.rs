@@ -76,7 +76,7 @@ struct Mapped {
     /// The text as sent, when anything was masked: a heading's words are compared with it
     orig: Option<String>,
     /// (original start, original end, masked start, rule)
-    masks: Vec<(usize, usize, usize, String)>,
+    masks: Vec<(usize, usize, usize, usize, String)>,
 }
 
 fn mapped(text: String, redactor: Option<&Redactor>) -> Mapped {
@@ -101,8 +101,16 @@ fn mapped(text: String, redactor: Option<&Redactor>) -> Mapped {
         chars += len;
         at = s.end;
         let masked_start = (start as isize + delta) as usize;
-        masks.push((start, start + len, masked_start, s.rule.clone()));
-        delta += ph as isize - len as isize;
+        // a JSON value masked is the placeholder in quotes
+        let with = ph + if s.quote { 2 } else { 0 };
+        masks.push((
+            start,
+            start + len,
+            masked_start,
+            masked_start + with,
+            s.rule.clone(),
+        ));
+        delta += with as isize - len as isize;
     }
     Mapped {
         text: m.text,
@@ -114,16 +122,15 @@ fn mapped(text: String, redactor: Option<&Redactor>) -> Mapped {
 impl Mapped {
     /// Where character `o` of the original is in the masked text.
     fn place(&self, o: usize) -> usize {
-        let ph = PLACEHOLDER.chars().count();
         let mut delta: isize = 0;
-        for &(s, e, ms, _) in &self.masks {
+        for &(s, e, ms, me, _) in &self.masks {
             if o < s {
                 break;
             }
             if o < e {
                 return ms;
             }
-            delta = (ms + ph) as isize - e as isize;
+            delta = me as isize - e as isize;
         }
         (o as isize + delta) as usize
     }
@@ -131,10 +138,9 @@ impl Mapped {
     /// Where the end `e` (exclusive) of a range of the original is in the masked text: past the
     /// whole placeholder when it ends inside a mask.
     fn place_end(&self, e: usize) -> usize {
-        let ph = PLACEHOLDER.chars().count();
-        for &(s, me, ms, _) in &self.masks {
-            if s < e && e <= me {
-                return ms + ph;
+        for &(s, oe, _, me, _) in &self.masks {
+            if s < e && e <= oe {
+                return me;
             }
         }
         self.place(e)
@@ -144,15 +150,14 @@ impl Mapped {
     fn masked(&self, a: usize, b: usize) -> bool {
         self.masks
             .iter()
-            .any(|&(s, e, _, _)| s < b.max(a + 1) && a < e)
+            .any(|&(s, e, _, _, _)| s < b.max(a + 1) && a < e)
     }
 
     /// `offset` moved off the middle of a placeholder, to its start, so a part never starts
     /// inside one.
     fn snap_start(&self, offset: usize) -> usize {
-        let ph = PLACEHOLDER.chars().count();
-        for &(_, _, ms, _) in &self.masks {
-            if ms < offset && offset < ms + ph {
+        for &(_, _, ms, me, _) in &self.masks {
+            if ms < offset && offset < me {
                 return ms;
             }
         }
@@ -161,9 +166,8 @@ impl Mapped {
 
     /// The masks that show, whole or in part, in characters `a..b` of the masked text.
     fn count_in(&self, a: usize, b: usize, counts: &mut Counts) {
-        let ph = PLACEHOLDER.chars().count();
-        for (_, _, ms, rule) in &self.masks {
-            if *ms < b && a < ms + ph {
+        for (_, _, ms, me, rule) in &self.masks {
+            if *ms < b && a < *me {
                 *counts.0.entry(rule.clone()).or_default() += 1;
             }
         }
@@ -172,10 +176,9 @@ impl Mapped {
     /// `end` moved off the middle of a placeholder: back to its start, or on past its end when
     /// that would leave the part empty.
     fn snap(&self, offset: usize, end: usize) -> usize {
-        let ph = PLACEHOLDER.chars().count();
-        for &(_, _, ms, _) in &self.masks {
-            if ms < end && end < ms + ph {
-                return if ms > offset { ms } else { ms + ph };
+        for &(_, _, ms, me, _) in &self.masks {
+            if ms < end && end < me {
+                return if ms > offset { ms } else { me };
             }
         }
         end

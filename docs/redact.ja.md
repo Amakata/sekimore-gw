@@ -33,6 +33,8 @@ tokens・pass・client id・クライアントID は弱い名前で、資格情�
 
 値は名前の後の最初の語（引用符があればその中）。マークアップは飛ばす（`<strong>Password:</strong> X`、`Password: <code>X</code>`）。名前で行が終わるときは次の行を見る。
 
+テキスト中の JSON（Jira Cloud の `--format raw`）は構造に沿ってマスクし、JSON のまま保つ。文字列はデコードしてから見る。秘密を表すキーの値は丸ごと隠す（数値は引用符付きにする）。ADF の表は見出しとセルを対にする。
+
 名前で判定するときにマスクしない値: 日本語を含む、文になっている、4 文字未満、`<password>` `${TOKEN}` `****` のようなプレースホルダ、値を読むコード（`getToken()`、`process.env.PASSWORD`、`os.environ['API_KEY']`）。
 
 ## 独自ルール

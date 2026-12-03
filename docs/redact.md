@@ -41,6 +41,8 @@ A masked value becomes `[masked secret: see it in the service]`. The reply's mes
 | `table` | table rows and columns (pipe tables, storage `<table>`) named so |
 | `field` | JSON fields named so |
 
+JSON in a text (Jira Cloud's `--format raw`) is masked by its structure and stays JSON: each string decoded, a value under a secret's key whole (a number is quoted), ADF table headers paired with their cells.
+
 Secret names: password, passwd, passphrase, secret, token, credential, api key, access key,
 private key, secret key, and pwd / pw / pin as whole words; 認証情報, 認証キー, パスワード, 暗証, 鍵,
 シークレット, トークン, アクセスキー, アカウント情報, ログイン情報, 接続情報. Weaker names
