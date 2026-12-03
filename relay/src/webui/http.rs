@@ -3,6 +3,7 @@
 //! that is not an integer (422), a handler that raised (500), and a trailing slash (307).
 
 use super::json::{obj, Json};
+use bytes::Bytes;
 
 /// What a handler is given: nothing but the request line and the three headers the UI reads.
 #[derive(Debug, Clone, Default)]
@@ -144,7 +145,8 @@ pub struct Resp {
     pub status: u16,
     pub content_type: Option<&'static str>,
     pub headers: Vec<(&'static str, String)>,
-    pub body: Vec<u8>,
+    /// `Bytes`: the binary of `/api/agent/sgw-agent` is sent without a copy per request (#742)
+    pub body: Bytes,
 }
 
 impl Resp {
@@ -153,7 +155,7 @@ impl Resp {
             status: 200,
             content_type: Some("application/json"),
             headers: vec![],
-            body: v.to_text().into_bytes(),
+            body: v.to_text().into(),
         }
     }
 
@@ -162,7 +164,7 @@ impl Resp {
             status: 200,
             content_type: Some("text/html; charset=utf-8"),
             headers: vec![],
-            body: text.as_bytes().to_vec(),
+            body: Bytes::copy_from_slice(text.as_bytes()),
         }
     }
 
@@ -211,7 +213,7 @@ impl Resp {
             status: 500,
             content_type: Some("text/plain; charset=utf-8"),
             headers: vec![],
-            body: b"Internal Server Error".to_vec(),
+            body: Bytes::from_static(b"Internal Server Error"),
         }
     }
 
@@ -227,7 +229,7 @@ impl Resp {
             status: 307,
             content_type: None,
             headers: vec![("location", location)],
-            body: vec![],
+            body: Bytes::new(),
         }
     }
 
@@ -237,7 +239,7 @@ impl Resp {
             status: 403,
             content_type: None,
             headers: vec![],
-            body: vec![],
+            body: Bytes::new(),
         }
     }
 }

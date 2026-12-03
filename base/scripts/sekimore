@@ -2,4 +2,6 @@
 # sekimore — the former name of sgw-agent, the AI's command for the relay (#257). It stays for a
 # few releases so that guides and habits have time to move; everything it did (the env file,
 # the token refresh) is in the binary now.
+# #742: the gateway's own sgw-agent, which setup installs in /opt/sekimore/bin, when it is there
+[ -x /opt/sekimore/bin/sgw-agent ] && exec /opt/sekimore/bin/sgw-agent "$@"
 exec /usr/local/bin/sgw-agent "$@"
