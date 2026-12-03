@@ -200,14 +200,17 @@ async fn a_031_pr_list_prints_what_031_printed() {
     assert_eq!(raw[0]["review_decision"], "none");
     assert_eq!(raw[1]["review_decision"], "approved");
     assert_eq!(raw[1]["requested_reviewers"], serde_json::json!(["carol"]));
-    // the same listing request upstream as 0.3.1 sent, then the one review-decision read
+    // #730: one GraphQL read, the review decision with it, asking for no body
     let rec = recorded(&f.recorder);
+    assert_eq!(rec.len(), 1, "{rec:?}");
+    assert!(rec[0].path.ends_with("/graphql"), "{rec:?}");
+    let v = &rec[0].body["variables"];
     assert_eq!(
-        rec[0].path,
-        "/api/v3/repos/LibOrg/awesome-lib/pulls?state=open&per_page=20&base=main"
+        (v["first"].as_u64(), v["base"].as_str(), v["order"].as_str()),
+        (Some(20), Some("main"), Some("CREATED_AT"))
     );
-    assert_eq!(rec.len(), 2, "{rec:?}");
-    assert!(rec[1].path.ends_with("/graphql"), "{rec:?}");
+    let query = rec[0].body["query"].as_str().unwrap_or_default();
+    assert!(!query.contains("body"), "{query}");
 }
 
 #[tokio::test]
@@ -515,11 +518,23 @@ async fn pr_list_narrows_in_the_relay() {
         let (got, _) = pr_list(&f, r.clone()).await;
         assert_eq!(got, want, "{r:?}");
     }
-    // filtered, it reads pages of 100 from the first
+    // #730: filtered, it reads pages of 50 and follows the cursor (the mock gives two a page)
     let rec = recorded(&f.recorder);
-    let listing = rec.iter().find(|x| x.path.contains("/pulls?")).unwrap();
+    let listing: Vec<_> = rec
+        .iter()
+        .filter(|x| {
+            x.path.ends_with("/graphql") && x.body["query"].to_string().contains("pullRequests(")
+        })
+        .collect();
+    assert_eq!(listing[0].body["variables"]["first"], 50, "{listing:?}");
     assert!(
-        listing.path.contains("per_page=100") && listing.path.contains("&page=1"),
+        listing[0].body["variables"]["after"].is_null(),
+        "{listing:?}"
+    );
+    assert!(
+        listing
+            .iter()
+            .any(|x| x.body["variables"]["after"] == "PRC_2"),
         "{listing:?}"
     );
 }
@@ -546,9 +561,12 @@ async fn pr_list_says_who_it_waits_on_and_what_was_decided() {
         ]
     );
     let rec = recorded(&f.recorder);
-    let listing = rec.iter().find(|x| x.path.contains("/pulls?")).unwrap();
-    assert!(
-        listing.path.contains("&sort=updated&direction=desc"),
+    let listing = rec
+        .iter()
+        .find(|x| x.body["query"].to_string().contains("pullRequests("))
+        .unwrap();
+    assert_eq!(
+        listing.body["variables"]["order"], "UPDATED_AT",
         "{listing:?}"
     );
 }
@@ -894,4 +912,229 @@ async fn the_milestone_permissions_are_refused_at_every_layer_unless_granted() {
             assert!(patches(&f).is_empty(), "{yaml}");
         }
     }
+}
+
+// ---- #730: an answer past the response cap ----
+
+/// The project of case A, with a repository on the second upstream (GitHub Enterprise).
+fn project_with_ghe(grants: &[&str]) -> Project {
+    let mut p = project_case_a(grants);
+    let mut ghe =
+        sekimore_relay::policy::RepoPolicy::new("Org/Repo", sekimore_relay::policy::Mode::ReadOnly);
+    ghe.host = "ghe.example.com".into();
+    p.repos.push(ghe);
+    p
+}
+
+/// An upstream answer past the cap reaches the agent as one line naming the cap and what to do:
+/// not a parse of the cut JSON, not a panic, and exit 1 — on github.com and on GitHub Enterprise.
+#[tokio::test]
+async fn a_pr_list_past_the_cap_is_an_error_naming_it_and_exits_1() {
+    let f = start_api(project_with_ghe(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let cli = agent_cli(&f).await;
+    for repo in ["LibOrg/awesome-lib", "ghe.example.com/Org/Repo"] {
+        let (code, out, err) =
+            sgw_agent(&cli, &["pr", "list", "--repo", repo, "--base", "oversized"]).await;
+        assert_eq!(code, 1, "{repo}: {err}");
+        assert!(out.is_empty(), "{repo}: {out}");
+        assert!(
+            // the configured cap, not the default, in both transports; a list can ask for fewer
+            err.contains(
+                "is larger than relay.limits.upstream_body_max_bytes (524288 bytes), which the \
+                 operator sets in the gateway's config.yml; ask for fewer with --limit"
+            ),
+            "{repo}: {err}"
+        );
+        assert!(!err.contains("EOF while parsing"), "{repo}: {err}");
+        assert!(!err.contains("panicked"), "{repo}: {err}");
+        assert_eq!(err.lines().count(), 1, "{repo}: {err}");
+    }
+    // each upstream was asked once, over GraphQL, for the repository the agent named
+    for (rec, owner, name) in [
+        (&f.recorder, "LibOrg", "awesome-lib"),
+        (&f.ghe_recorder, "Org", "Repo"),
+    ] {
+        let asked: Vec<_> = recorded(rec)
+            .into_iter()
+            .filter(|c| c.body["query"].to_string().contains("pullRequests("))
+            .collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let v = &asked[0].body["variables"];
+        assert_eq!(
+            (v["owner"].as_str(), v["name"].as_str()),
+            (Some(owner), Some(name))
+        );
+    }
+}
+
+/// `--since` reads newest-updated first and stops at the first one older, instead of reading
+/// every pull request ever opened; the lines still come in the order asked for (created).
+#[tokio::test]
+async fn pr_list_since_stops_reading_at_the_first_older_one() {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let (got, _) = pr_list(
+        &f,
+        ApiRequest {
+            since: "2026-11-25".into(),
+            ..req("LibOrg/awesome-lib")
+        },
+    )
+    .await;
+    assert_eq!(got, [45]);
+    let asked: Vec<_> = recorded(&f.recorder)
+        .into_iter()
+        .filter(|c| c.body["query"].to_string().contains("pullRequests("))
+        .collect();
+    // #43 on the first page is older: the second page is never asked for
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_eq!(asked[0].body["variables"]["order"], "UPDATED_AT");
+    // and with more than one passing, newest-created first, as without --since
+    let (got, _) = pr_list(
+        &f,
+        ApiRequest {
+            since: "2026-01-01".into(),
+            ..req("LibOrg/awesome-lib")
+        },
+    )
+    .await;
+    assert_eq!(got, [45, 43, 41]);
+}
+
+/// #730: `--since` reads by update but shows by creation: #39 was opened first and updated
+/// last, #50 opened last and not touched since October.
+#[tokio::test]
+async fn pr_list_since_shows_newest_opened_first_whatever_the_update_order() {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let since = |sort: &str| ApiRequest {
+        base: "rebased".into(),
+        since: "2026-11-15".into(),
+        sort: sort.into(),
+        ..req("LibOrg/awesome-lib")
+    };
+    assert_eq!(pr_list(&f, since("")).await.0, [44, 39]);
+    assert_eq!(pr_list(&f, since("updated")).await.0, [39, 44]);
+    // and a limit keeps the newest opened, not the newest updated
+    let (got, _) = pr_list(
+        &f,
+        ApiRequest {
+            first: 1,
+            ..since("")
+        },
+    )
+    .await;
+    assert_eq!(got, [44]);
+}
+
+/// A bug in sgw-agent is a line and exit 1, not SIGABRT and a core file (`panic = "abort"`).
+#[tokio::test]
+async fn a_panic_in_sgw_agent_is_a_line_and_exit_1() {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let cli = agent_cli(&f).await;
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
+    c.env_remove("SEKIMORE_TOKEN")
+        .env_remove("SEKIMORE_ENDPOINT")
+        .env("SEKIMORE_AGENT_ENV_FILE", &cli.env_file)
+        .env("SEKIMORE_RELAYS_FILE", &cli.relays)
+        .env_remove("RUST_BACKTRACE")
+        .env("SEKIMORE_TEST_AGENT_PANIC", "1")
+        .args(["pr", "list", "--repo", "LibOrg/awesome-lib"]);
+    let out = tokio::task::spawn_blocking(move || c.output().unwrap())
+        .await
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    // a signal has no code
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    // where, and what, on one line
+    assert!(
+        err.starts_with("sgw-agent: internal error at src/cli/agent/standalone.rs:"),
+        "{err}"
+    );
+    assert!(err.contains(": the test asked for a panic"), "{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+}
+
+/// #730: `issue list` reads 30 at a time — the same issues one page of `--limit` held, without
+/// one answer of a hundred bodies.
+#[tokio::test]
+async fn issue_list_reads_a_long_listing_in_pages() {
+    let f = start_api(project_case_a(&["issue:read"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        labels: vec!["paged".into()],
+        first: 50,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/issue/list", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let got = numbers(&resp.raw.unwrap());
+    assert_eq!(got, (1051..=1100).rev().collect::<Vec<u64>>());
+    let paths: Vec<String> = recorded(&f.recorder).into_iter().map(|c| c.path).collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(paths[0].ends_with("per_page=30&labels=paged"), "{paths:?}");
+    assert!(paths[1].ends_with("&page=2"), "{paths:?}");
+    // past the last page: what there is, and no page after the short one
+    let (code, resp) = post(
+        f.addr,
+        "/issue/list",
+        Some(&f.token),
+        &ApiRequest { first: 100, ..r },
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(numbers(&resp.raw.unwrap()).len(), 70);
+    assert_eq!(recorded(&f.recorder).len(), 2 + 3);
+}
+
+/// #730: a page exactly as long as the limit is the last one asked for, and a limit past 100 is
+/// read as 100.
+#[tokio::test]
+async fn issue_list_stops_at_the_limit_and_tops_out_at_100() {
+    let f = start_api(project_case_a(&["issue:read"]), BootstrapMode::Auto, true).await;
+    let r = |first| ApiRequest {
+        labels: vec!["many".into()],
+        first,
+        ..req("LibOrg/awesome-lib")
+    };
+    for (first, items, calls) in [(30, 30, 1), (101, 100, 4)] {
+        let before = recorded(&f.recorder).len();
+        let (code, resp) = post(f.addr, "/issue/list", Some(&f.token), &r(first)).await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert_eq!(numbers(&resp.raw.unwrap()).len(), items, "--limit {first}");
+        let paths: Vec<String> = recorded(&f.recorder)[before..]
+            .iter()
+            .map(|c| c.path.clone())
+            .collect();
+        assert_eq!(paths.len(), calls, "--limit {first}: {paths:?}");
+        assert!(paths.iter().all(|p| p.contains("per_page=30")), "{paths:?}");
+    }
+}
+
+/// #462: a ref is resolved in the `sha` media type, which answers the SHA alone; the JSON commit
+/// carries every patch and a large merge went past the cap.
+#[tokio::test]
+async fn ci_runs_resolves_a_ref_without_reading_the_commit() {
+    let f = start_api(project_case_a(&["ci:read"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        git_ref: "main".into(),
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/ci/runs", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let rec = recorded(&f.recorder);
+    let commit = rec
+        .iter()
+        .find(|c| c.path.contains("/commits/main"))
+        .unwrap();
+    assert!(
+        commit
+            .headers
+            .iter()
+            .any(|(k, v)| k == "accept" && v == "application/vnd.github.sha"),
+        "{commit:?}"
+    );
+    assert!(
+        rec.iter().any(|c| c
+            .path
+            .contains(&format!("/actions/runs?head_sha={RESOLVED_SHA}"))),
+        "{rec:?}"
+    );
 }
