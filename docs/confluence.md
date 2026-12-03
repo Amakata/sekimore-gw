@@ -42,9 +42,9 @@ Data Center; the agent's commands are the same for both.
            handbook:                       # what the agent calls it: --target handbook
              space: HB
              read:
-               exclude: { trees: ["123456"], labels: [secret] }
+               exclude: { trees: [123456, Archive/HR], labels: [secret] }
              write:
-               trees: ["777"]
+               trees: [777]
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # what the instance draws Mermaid with
@@ -103,7 +103,7 @@ Data Center; the agent's commands are the same for both.
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused | `read` |
 | `page children --under <id>` — the direct children, each with how many it has | `read` |
-| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`); with `--json` the next-page cursor and any note are in the `message` field | `read` |
+| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`, and `path`: the titles from the top of the tree joined by `/`, which a target's `trees` takes); with `--json` the next-page cursor and any note are in the `message` field | `read` |
 | `page show --page <id> --storage` — its storage form, to edit | `read` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
@@ -150,7 +150,26 @@ A target is one space. Its keys:
 | `body.allow` | What a created or updated page may contain, below |
 | `body.mermaid.macro` | The macro Mermaid is written as: an app's (`mermaid-cloud`, …), or `code` for a code block |
 
-- A page id is the number in the page's URL. Page ids are written as strings: `["123456"]`.
+- A tree is a page id or a title:
+  - a number is a page id, the number in the page's URL: `123456`
+  - a string is a title, `Onboarding`, or a title path, `Guides/Onboarding`: each part the
+    parent of the next, the last the page. All digits in quotes is a title too: `"2026"`
+  - a title holding `/` is read both as a title and as a path; when both name a page and not the
+    same one, it is ambiguous and does not resolve. A title written twice in the space does not
+    resolve either
+  - `sgw-agent confluence page tree --json` gives each page's `path`, to copy
+- Titles are resolved to page ids on a target's first call after the gateway starts, and on each
+  `sgw check`, which shows each title → id and fails when one does not resolve. The rules hold
+  the ids: a page renamed or moved after that keeps its tree until the gateway restarts, when its
+  title is resolved again.
+- A title that does not resolve:
+  - in `read.trees` or `write.trees`: the target is narrowed without it; when it names no other
+    tree, nothing is read (or written)
+  - in `read.exclude.trees`: nothing on the target is read or written until it is fixed. An
+    exclusion never lapses
+  - in `write.exclude.trees`: nothing on the target is written until it is fixed
+  - the agent is told the target is closed, not which title; the audit (`target_closed`,
+    `target_unresolved`) and `sgw check` say which
 - A page is checked where it is at the time of the call: a page moved under an excluded tree is
   excluded.
 - An excluded page is refused by id (the same refusal as a page that does not exist), left out of
@@ -206,6 +225,7 @@ exactly what was checked.
 | An include's page | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | Own pages | `authorId` against `accountId` of the current user | `history.createdBy.userKey` against `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| A tree by title | `GET /wiki/api/v2/pages?space-id=…&title=…`, a path's page by id | `GET /rest/api/content?spaceKey=…&title=…`, a path's page by id |
 
 Data Center is reached at the root of `host` (`https://<host>/rest/api/…`), or under `path` when
 it is set (`path: /confluence`: `https://<host>/confluence/rest/api/…`, `sgw check` included).

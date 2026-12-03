@@ -610,6 +610,34 @@ impl<'a> Api<'a> {
             .and_then(|x| id_of(&x["id"])))
     }
 
+    /// #717: the ids of the current pages titled `title` in the space `key` — more than one
+    /// where the space allows a title twice (the first page of results, enough to tell).
+    pub async fn page_ids_by_title(
+        &self,
+        key: &str,
+        title: &str,
+    ) -> Result<Vec<String>, WireError> {
+        let path = match self.deployment {
+            Deployment::Cloud => format!(
+                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit=2",
+                self.cloud_space_id(key).await?,
+                enc(title)
+            ),
+            Deployment::DataCenter => format!(
+                "/rest/api/content?type=page&spaceKey={}&title={}&limit=2",
+                enc(key),
+                enc(title)
+            ),
+        };
+        let v = self.get_ok(&path, "a page by its title").await?;
+        Ok(v["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| id_of(&x["id"]))
+            .collect())
+    }
+
     /// Create a page in the space `key`, under `parent` or at the top. Its id.
     pub async fn create(
         &self,

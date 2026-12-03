@@ -34,6 +34,9 @@ use crate::paths;
 use crate::policy::{CommandAuthorized, ServiceTarget};
 use crate::vars::{State, VarError, Vars};
 
+/// #717
+mod resolve;
+
 /// The most words a command name may have (`note tag add`).
 pub const MAX_WORDS: usize = 3;
 
@@ -488,6 +491,8 @@ pub struct CommandSidecar {
     target_names: Vec<String>,
     /// #675: a built-in's targets in this project, sent with `/verify`
     targets: Vec<WireTarget>,
+    /// #717: targets' settings with every name resolved, by target, since the gateway started
+    resolved: tokio::sync::Mutex<BTreeMap<String, Map<String, Value>>>,
 }
 
 impl CommandSidecar {
@@ -511,6 +516,7 @@ impl CommandSidecar {
             service: None,
             target_names: Vec::new(),
             targets: Vec::new(),
+            resolved: tokio::sync::Mutex::default(),
         }
     }
 
@@ -739,7 +745,12 @@ impl CommandSidecar {
     }
 
     /// #595: the rule a target's items are held to for `permission`, from the built-in's kind.
-    fn rule(&self, t: &ServiceTarget, permission: &str) -> Result<ScopeRule, ApiError> {
+    fn rule(
+        &self,
+        t: &ServiceTarget,
+        settings: &Map<String, Value>,
+        permission: &str,
+    ) -> Result<ScopeRule, ApiError> {
         let Some(b) = self.builtin else {
             return Err(ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -749,7 +760,7 @@ impl CommandSidecar {
                 ),
             });
         };
-        b.scope_rule(&t.settings, permission).map_err(|e| ApiError {
+        b.scope_rule(settings, permission).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("relay.project.permissions.{}.{}: {e}", self.name, t.name),
         })
@@ -852,10 +863,25 @@ impl CommandSidecar {
                 ),
             });
         }
+        // #717: the target's settings with what it names by title resolved
+        let settings = match auth.target() {
+            Some(t) => Some(self.settings_of(t, auth.project()).await?),
+            None => None,
+        };
         let rule = auth
             .target()
-            .map(|t| self.rule(t, &spec.permission).map(|r| (t, r)))
+            .zip(settings.as_ref())
+            .map(|(t, s)| self.rule(t, s, &spec.permission).map(|r| (t, r)))
             .transpose()?;
+        if let Some((
+            t,
+            ScopeRule {
+                closed: Some(why), ..
+            },
+        )) = &rule
+        {
+            return Err(self.refuse_closed(t, spec, why));
+        }
         let args = check_args(spec, args).map_err(ApiError::bad_request)?;
         let body = CommandRequest {
             command: spec.name.clone(),
@@ -863,9 +889,9 @@ impl CommandSidecar {
             project: auth.project().to_string(),
             args,
             credentials: self.credentials()?,
-            target: auth.target().map(|t| WireTarget {
+            target: auth.target().zip(settings).map(|(t, settings)| WireTarget {
                 name: t.name.clone(),
-                settings: t.settings.clone(),
+                settings,
             }),
             service: self.service.clone(),
             targets: Vec::new(),
@@ -978,6 +1004,30 @@ impl CommandSidecar {
         })?;
         let reply = self.post("/verify", &bytes, "verify").await?;
         Ok(reply.message.unwrap_or_default())
+    }
+
+    /// #717: a command refused because its target is closed: an exclusion it names did not
+    /// resolve, or a narrowing names nothing resolved. The agent is not told which name: an
+    /// excluded title is the operator's; the audit and `sgw check` have it.
+    fn refuse_closed(&self, t: &ServiceTarget, spec: &CommandSpec, why: &str) -> ApiError {
+        self.audit.deny_edge(
+            paths::RELAY_SIDECAR,
+            "target_closed",
+            Actor::System,
+            why,
+            &[
+                ("sidecar", &self.name),
+                ("command", &spec.name),
+                ("target", &t.name),
+            ],
+        );
+        ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: format!(
+                "{} {} is refused: the target {} names a page tree that could not be found, so it is closed until a human fixes it (`sgw check` says which); nothing was done",
+                self.name, spec.name, t.name
+            ),
+        }
     }
 
     /// #595: a command refused because what it would act on is outside its target. Nothing was

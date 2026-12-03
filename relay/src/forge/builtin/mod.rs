@@ -124,6 +124,76 @@ pub trait Builtin: Send + Sync + 'static {
         let _ = (call, targets);
         Ok(())
     }
+    /// #717: whether a target's settings name something by other than its id (a Confluence page
+    /// by its title), for the gateway to have it resolved ([`Builtin::resolve`]) before it
+    /// makes a rule from them
+    fn resolves(&self, settings: &Map<String, Value>) -> bool {
+        let _ = settings;
+        false
+    }
+    /// #717: `POST /resolve`: the call's target's settings with each such name replaced by the
+    /// id it names now. A name that does not resolve is left as written, and said why
+    async fn resolve(&self, call: &Call<'_>) -> Result<Resolved, WireError> {
+        Ok(Resolved {
+            settings: call.target.map(|t| t.settings.clone()).unwrap_or_default(),
+            ..Resolved::default()
+        })
+    }
+}
+
+/// #717: a target's settings, resolved: the `/resolve` reply's data.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Resolved {
+    pub settings: Map<String, Value>,
+    /// What each name resolved to (`read.trees "Guide" → 10`), for the audit and `sgw check`
+    #[serde(default)]
+    pub said: Vec<String>,
+    /// Each name not resolved, and why: the target is narrowed or closed for it
+    #[serde(default)]
+    pub unresolved: Vec<String>,
+}
+
+/// #717: on `/verify`, each target's names resolved: one part per target that has any, and an
+/// error naming every one that does not resolve.
+async fn resolve_targets(
+    kind: &dyn Builtin,
+    call: &Call<'_>,
+    targets: &[WireTarget],
+) -> Result<Vec<String>, WireError> {
+    let mut said = Vec::new();
+    let mut wrong = Vec::new();
+    for t in targets.iter().filter(|t| kind.resolves(&t.settings)) {
+        let one = Call {
+            target: Some(t),
+            ..*call
+        };
+        let r = kind.resolve(&one).await?;
+        if !r.said.is_empty() {
+            said.push(format!("target {}: {}", t.name, r.said.join(", ")));
+        }
+        wrong.extend(
+            r.unresolved
+                .iter()
+                .map(|u| format!("target {}: {u}", t.name)),
+        );
+    }
+    if wrong.is_empty() {
+        return Ok(said);
+    }
+    let all: String = said
+        .iter()
+        .chain(&wrong)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("; ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(4000)
+        .collect();
+    Err(WireError {
+        status: StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+        message: format!("{all}; fix it in config.yml"),
+    })
 }
 
 /// The kind `relay.sidecars.<name>.builtin` names.
@@ -560,6 +630,8 @@ enum Endpoint {
     Command,
     Locate,
     Verify,
+    /// #717
+    Resolve,
 }
 
 impl Server {
@@ -606,6 +678,9 @@ impl Server {
         // `/verify` is about the sidecar, not a command: it names none and no target
         let wants_target = if at == Endpoint::Verify {
             false
+        } else if at == Endpoint::Resolve {
+            // #717: about a target, not a command
+            true
         } else {
             let declared = self
                 .kind
@@ -667,15 +742,30 @@ impl Server {
                 },
             },
             Endpoint::Verify => match self.kind.verify(&call).await {
-                Ok(m) => match self.kind.check_targets(&call, &r.targets).await {
-                    Ok(()) => CommandReply {
-                        message: Some(m),
+                Ok(m) => match async {
+                    self.kind.check_targets(&call, &r.targets).await?;
+                    resolve_targets(self.kind, &call, &r.targets).await
+                }
+                .await
+                {
+                    Ok(said) => CommandReply {
+                        message: Some([vec![m], said].concat().join("; ")),
                         ..CommandReply::default()
                     },
                     Err(e) => CommandReply {
                         error: Some(e),
                         ..CommandReply::default()
                     },
+                },
+                Err(e) => CommandReply {
+                    error: Some(e),
+                    ..CommandReply::default()
+                },
+            },
+            Endpoint::Resolve => match self.kind.resolve(&call).await {
+                Ok(r) => CommandReply {
+                    data: serde_json::to_value(r).ok(),
+                    ..CommandReply::default()
                 },
                 Err(e) => CommandReply {
                     error: Some(e),
@@ -710,6 +800,7 @@ impl Server {
             (Method::POST, "/command") => Endpoint::Command,
             (Method::POST, "/locate") => Endpoint::Locate,
             (Method::POST, "/verify") => Endpoint::Verify,
+            (Method::POST, "/resolve") => Endpoint::Resolve,
             _ => return plain(StatusCode::NOT_FOUND, "not found\n"),
         };
         let body = match Limited::new(req.into_body(), REQUEST_CAP).collect().await {

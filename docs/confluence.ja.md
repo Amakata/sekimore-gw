@@ -41,9 +41,9 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
            handbook:                       # AI が指定する名前: --target handbook
              space: HB
              read:
-               exclude: { trees: ["123456"], labels: [secret] }
+               exclude: { trees: [123456, Archive/HR], labels: [secret] }
              write:
-               trees: ["777"]
+               trees: [777]
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # インスタンスで Mermaid を描くマクロ
@@ -102,7 +102,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つき | `read` |
-| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
+| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`、`path`: ツリーの上からのタイトルを `/` でつないだもの。対象の `trees` にそのまま書ける）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
 | `page show --page <id> --storage` — 編集用のストレージ形式 | `read` |
 | `page comment --page <id> --text <text>` — プレーンテキスト。1 行が 1 段落 | `comment` |
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
@@ -147,7 +147,17 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `body.allow` | 作成・更新するページに入れてよいもの（下記） |
 | `body.mermaid.macro` | Mermaid を書くマクロ。アプリのもの（`mermaid-cloud` など）か、コードブロックにする `code` |
 
-- ページ id はページの URL にある数字。文字列で書く: `["123456"]`
+- ツリーはページ id かタイトルで書く:
+  - 数値はページ id（ページの URL にある数字）: `123456`
+  - 文字列はタイトル `Onboarding`、またはタイトルのパス `Guides/Onboarding`。前の部分が次の親で、最後がそのページ。引用符で囲んだ数字もタイトル: `"2026"`
+  - `/` を含むタイトルは、タイトルとしてもパスとしても引く。両方がページを指し、別のページなら曖昧として解決しない。スペース内に同じタイトルが 2 つあるときも解決しない
+  - `sgw-agent confluence page tree --json` は各ページの `path` を出す。そのまま写せる
+- タイトルは、gateway の起動後に対象を最初に使うときと、`sgw check` のたびにページ id に解決する。`sgw check` はタイトル → id を表示し、解決しないものがあれば失敗する。規則は id で判断する: その後に名前の変わったページ・移されたページも、gateway を再起動してタイトルを解決し直すまでは id のまま効く
+- 解決しないタイトルは:
+  - `read.trees`・`write.trees` では、それを除いて絞る。ほかのツリーが無ければ何も読まない（書かない）
+  - `read.exclude.trees` では、直すまでその対象は何も読まず、何も書かない。除外が黙って外れることはない
+  - `write.exclude.trees` では、直すまでその対象には何も書かない
+  - エージェントには対象が閉じていることだけを伝え、どのタイトルかは伝えない。監査ログ（`target_closed`、`target_unresolved`）と `sgw check` が示す
 - ページの場所は呼び出しの時点で確かめる。除外したツリーの下へ移されたページは除外される
 - 除外したページは、id で指定すれば拒否し（存在しないページと同じ拒否）、一覧と検索からは除く。
   ほかのページ経由でも読めない。本文はストレージ形式でだけ読み、インクルードはそこでは相手のタイトルで、本文ではない。エクスポートと添付ファイルのコマンドはない
@@ -186,6 +196,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | インクルード先のページ | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | 自分のページ | `authorId` と現在のユーザーの `accountId` | `history.createdBy.userKey` と `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| タイトルで書いたツリー | `GET /wiki/api/v2/pages?space-id=…&title=…`、パスはページを id でも読む | `GET /rest/api/content?spaceKey=…&title=…`、パスはページを id でも読む |
 
 Data Center は `host` のルートにあるものとして呼ぶ（`https://<host>/rest/api/…`）。`path` を
 書くとその下を呼ぶ（`path: /confluence` なら `https://<host>/confluence/rest/api/…`。`sgw check` も）。

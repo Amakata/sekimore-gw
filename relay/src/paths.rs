@@ -146,6 +146,11 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     // of a reply left out for the same reason
     (RELAY_SIDECAR, "target_refused"),
     (RELAY_SIDECAR, "item_left_out"),
+    // #717: a target's names resolved to ids (Confluence trees by title), one left unresolved,
+    // and a command refused because the target is closed for one
+    (RELAY_SIDECAR, "target_resolved"),
+    (RELAY_SIDECAR, "target_unresolved"),
+    (RELAY_SIDECAR, "target_closed"),
     (SIDECAR_API, "api_call"),
     // what a push made of the API, on the logical edge: the hop is on the api_call entries
     (RELAY_GITHUB_API, "pr_created"),
