@@ -319,15 +319,31 @@ fn search_text(t: &str) -> Result<String, WireError> {
 }
 
 /// #709: what an empty search says when a wildcard follows a word not in Latin letters
-const CJK_HINT: &str = "nothing found; a * after a word in Japanese, Chinese or Korean matches nothing in Confluence's search: search for the word itself, or a \"phrase\"";
+const CJK_HINT: &str = "nothing found; a * after a word in Japanese, Chinese or Korean matches nothing in Confluence's search (and a full-width ＊ is not a wildcard): search for the word itself, or a \"phrase\"";
 
-/// #709: whether `--text` has a `*` or `?` right after a character that is not ASCII
-/// (`テスト*`): Confluence's search splits such text into single characters, and the wildcard
-/// then matches nothing.
+/// #709: a character of Japanese (hiragana, katakana, kanji), Chinese or Korean (hangul) text
+fn is_cjk(c: char) -> bool {
+    matches!(c,
+        '\u{3040}'..='\u{30ff}'      // hiragana, katakana
+        | '\u{31f0}'..='\u{31ff}'    // katakana extensions
+        | '\u{ff66}'..='\u{ff9f}'    // half-width katakana
+        | '\u{3400}'..='\u{4dbf}'    // CJK extension A
+        | '\u{4e00}'..='\u{9fff}'    // CJK unified ideographs
+        | '\u{f900}'..='\u{faff}'    // CJK compatibility ideographs
+        | '\u{20000}'..='\u{2ffff}'  // CJK extensions B and on
+        | '\u{1100}'..='\u{11ff}'    // hangul jamo
+        | '\u{3130}'..='\u{318f}'    // hangul compatibility jamo
+        | '\u{ac00}'..='\u{d7af}' // hangul syllables
+    )
+}
+
+/// #709: whether `--text` has a wildcard (`*` `?`, or the full-width `＊` `？` that is none)
+/// right after a CJK character (`テスト*`): Confluence's search splits such text into single
+/// characters, and the wildcard then matches nothing.
 fn cjk_wildcard(t: &str) -> bool {
     let cs: Vec<char> = t.chars().collect();
     cs.windows(2)
-        .any(|w| matches!(w[1], '*' | '?') && !w[0].is_ascii() && w[0].is_alphanumeric())
+        .any(|w| matches!(w[1], '*' | '?' | '＊' | '？') && is_cjk(w[0]))
 }
 
 /// #699: what `page show` returns at a time, in characters, by default and at most
@@ -827,8 +843,12 @@ impl Confluence {
         data["offset"] = json!(offset);
         let part = end < size || offset > 0;
         // #709: whether this reaches the page's end: true for the whole page and for the last
-        // part, false while more remains (a last part is still a part: see `offset`)
+        // part, false while more remains. `part`: not the whole page, whichever part it is: never
+        // a body to send back on its own
         data["complete"] = json!(end >= size);
+        if part {
+            data["part"] = json!(true);
+        }
         let message = part.then(|| {
             let mut m = format!("page {id} is {size} characters; this is {offset} to {end}");
             if end < size {
@@ -1076,7 +1096,7 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `complete: false` while more remains, and the last one (or the whole page) `complete: true`; compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max` (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max` (target, read)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`; with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
@@ -1086,7 +1106,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
-             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with an `offset` above 0 or `complete: false` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
+             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with `part: true` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole (nothing can tell a body joined wrongly from one meant so: check it). The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
 
@@ -1489,6 +1509,35 @@ mod tests {
             "space = \"HB\" and type = page and (id in (1, 4) or ancestor in (1, 4)) and id not in (2) and ancestor not in (2) and label in (\"a\") and label not in (\"b\")"
         );
         assert_eq!(quote(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    }
+
+    /// #709: the hint is for a wildcard after Japanese, Chinese or Korean text only
+    #[test]
+    fn a_wildcard_after_cjk_text_is_told_apart() {
+        for t in [
+            "テスト*",
+            "てすと?",
+            "設計*",
+            "한국*",
+            "ﾃｽﾄ*",
+            "テスト＊",
+            "设计？",
+            "𠀋*",
+        ] {
+            assert!(cjk_wildcard(t), "{t}");
+        }
+        for t in [
+            "test*",
+            "café*",
+            "Ωmega*",
+            "テスト",
+            "* テスト",
+            "テスト *",
+            "１２３*",
+            "ä?",
+        ] {
+            assert!(!cjk_wildcard(t), "{t}");
+        }
     }
 
     #[test]
