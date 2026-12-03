@@ -329,6 +329,24 @@ fn out_stays_inside_the_files_directory() {
     assert_eq!(std::fs::read(base.join("new/deeper/x.png")).unwrap(), BYTES);
 }
 
+/// A files directory that is a link (to the workspace, say) is not written through.
+#[test]
+fn a_files_directory_that_is_a_link_is_refused() {
+    let cwd = tempfile::tempdir().unwrap();
+    let workspace = cwd.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    std::os::unix::fs::symlink(&workspace, cwd.path().join("files")).unwrap();
+    let o = run(cwd.path(), binary_item("x.png"), None, &[]);
+    assert_eq!(o.code, Some(1), "{}", o.stdout);
+    assert!(
+        o.stderr
+            .contains("is not a directory (a link is not taken)"),
+        "{}",
+        o.stderr
+    );
+    assert!(files(&workspace).is_empty());
+}
+
 #[test]
 fn no_file_in_the_reply_is_an_error() {
     let cwd = tempfile::tempdir().unwrap();
