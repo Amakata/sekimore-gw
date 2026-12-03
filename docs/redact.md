@@ -19,7 +19,7 @@ relay:
 ```
 
 - `secrets` or `off`, or a map with `mode` and own rules (below).
-- The sidecar's `mode` wins over `relay.redact`'s. A section written without `mode` is `secrets`.
+- The sidecar's `mode` wins over `relay.redact`'s. Without `mode` in either, a written section means `secrets`.
 
 ## What is masked
 
@@ -94,5 +94,8 @@ never written over the real one. Leave that part out, or write the value in the 
 
 ## Limits
 
-- A long page is shown in parts. A name and its value split across two parts are not matched.
+- A long page is shown in parts, cut where the agent asks (`--offset`, `--max`). A secret cut in two
+  (a token, or a name and its value) is not matched; only a private key block is masked when cut.
+- Confluence text of a table whose cells hold paragraphs loses its rows: a value next to its name
+  is masked, a column of secrets is not. `--storage` keeps the table and is masked by column.
 - Masking is a heuristic. It is a second line, not a reason to keep secrets in pages.

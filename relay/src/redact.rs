@@ -492,17 +492,22 @@ fn normalize_key(k: &str) -> String {
 }
 
 /// Text with markup taken out: `<strong>Password</strong>` → `Password`.
+/// A `<` that no `>` closes (before another `<`) is text: `x < 3, password: …`.
 fn strip_tags(s: &str) -> String {
     let mut out = String::new();
-    let mut inside = false;
-    for c in s.chars() {
-        match c {
-            '<' => inside = true,
-            '>' if inside => inside = false,
-            _ if !inside => out.push(c),
-            _ => {}
+    let mut rest = s;
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find(['<', '>']) {
+            Some(j) if after.as_bytes()[j] == b'>' => rest = &after[j + 1..],
+            _ => {
+                out.push('<');
+                rest = after;
+            }
         }
     }
+    out.push_str(rest);
     out.replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -697,6 +702,7 @@ impl Redactor {
         self.pattern_spans(text, &mut spans);
         self.key_value_spans(text, &mut spans);
         self.pipe_table_spans(text, &mut spans);
+        self.bare_pipe_cell_spans(text, &mut spans);
         self.xhtml_table_spans(text, &mut spans);
         self.apply(text, spans, counts)
     }
@@ -857,6 +863,40 @@ impl Redactor {
         flush(&mut block, out);
     }
 
+    /// Confluence's text of a table whose cells hold paragraphs: each cell is a line ` |` and
+    /// then its text, and where a row ends is lost. A cell that names a secret has the next
+    /// cell masked (a key/value table); a column of secrets cannot be told here.
+    fn bare_pipe_cell_spans(&self, text: &str, out: &mut Vec<Span>) {
+        let mut cells: Vec<(usize, usize)> = Vec::new();
+        let mut offset = 0;
+        let mut in_cell = false;
+        for line in text.split_inclusive('\n') {
+            let body = line.trim_end_matches(['\n', '\r']);
+            if body.trim() == "|" {
+                in_cell = true;
+            } else if in_cell && !body.trim().is_empty() {
+                cells.push((offset, offset + body.len()));
+                in_cell = false;
+            } else {
+                in_cell = false;
+            }
+            offset += line.len();
+        }
+        for w in cells.windows(2) {
+            let (a, b) = w[0];
+            if self.is_secret_name(&text[a..b]) {
+                let (c, d) = trimmed_range(text, w[1].0, w[1].1);
+                if c < d && value_to_mask(&text[c..d]) {
+                    out.push(Span {
+                        start: c,
+                        end: d,
+                        rule: "table".into(),
+                    });
+                }
+            }
+        }
+    }
+
     /// `<table>` in storage XHTML: the same, by `<th>` / `<td>`.
     fn xhtml_table_spans(&self, text: &str, out: &mut Vec<Span>) {
         static TABLE: LazyLock<Regex> =
@@ -972,8 +1012,27 @@ fn value_end(body: &str, from: usize) -> usize {
             return start + 1 + j + 1;
         }
     }
+    // A value may hold `;`, `,` or `<` itself: it ends at one only when another pair or a tag
+    // follows, so `password: Tr0ub;dor9` is masked whole
+    static NEXT_PAIR: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^\s*["']?[^\s:=,;"'<>]{1,48}["']?\s*[:=：]"#).unwrap());
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^</?[A-Za-z][^<>]*>").unwrap());
     let mut end = body.len();
-    for stop in [", ", "; ", ";", "、", "。", " |", "\t", "<"] {
+    for stop in [",", ";", "<"] {
+        for (j, _) in r.match_indices(stop) {
+            let next = &r[j + stop.len()..];
+            let ends = if stop == "<" {
+                TAG.is_match(&r[j..])
+            } else {
+                NEXT_PAIR.is_match(next)
+            };
+            if ends {
+                end = end.min(start + j);
+                break;
+            }
+        }
+    }
+    for stop in ["、", "。", " |", "\t"] {
         if let Some(j) = r.find(stop) {
             end = end.min(start + j);
         }
@@ -1170,8 +1229,16 @@ mod tests {
         keeps("The bearer authentication scheme");
         keeps("Authorization: required");
 
+        // found by its name too (key-value): one mask either way
+        let (out, c) = masked("Server=db1;Database=app;User Id=svc;Password=Hunter22x;");
+        assert!(
+            !out.contains("Hunter22x") && out.contains("User Id=svc"),
+            "{out}"
+        );
+        assert_eq!(c.total(), 1);
+        // by its shape alone, where the name rule reads the rest as a sentence
         hides(
-            "Server=db1;Database=app;User Id=svc;Password=Hunter22x;",
+            "Password=Hunter22x is set by ops today",
             "Hunter22x",
             "connection-string",
         );
@@ -1217,6 +1284,15 @@ mod tests {
             "hunter22",
             "key-value",
         );
+        // a value holding a separator is masked whole; one before a tag stops at it
+        hides("password: ab;cdefgh12", "cdefgh12", "key-value");
+        let (out, _) = masked("password: Tr0ub;dor9");
+        assert_eq!(out, format!("password: {PLACEHOLDER}"));
+        let (out, _) = masked("password: Tr0ub,dor9 <b>x</b>");
+        assert_eq!(out, format!("password: {PLACEHOLDER} <b>x</b>"));
+        hides("password: a<bc defgh12", "defgh12", "key-value");
+        // a stray `<` is text, not the start of a tag that hides the key
+        hides("if x < 3, password: hunter22x", "hunter22x", "key-value");
         let (out, _) = masked("user: svc, password: hunter22, host: db1");
         assert_eq!(
             out,
@@ -1250,6 +1326,19 @@ mod tests {
 
     #[test]
     fn tables_by_row_and_by_column() {
+        // Confluence's text when each cell holds a <p>: a ` |` line, then the cell's text
+        // (storage::to_text). The row is not in the text; the cell after a name is masked
+        let text = " |\nUser\n |\nsvc\n |\nPassword\n |\nHunter22x\n |\nHost\n |\ndb1";
+        let (out, c) = masked(text);
+        assert!(
+            !out.contains("Hunter22x") && out.contains("db1") && out.contains("svc"),
+            "{out}"
+        );
+        assert_eq!(c.total(), 1, "{c:?}");
+        // Jira's ADF tables (adf::to_text): `| a | b ` rows
+        let (out, _) = masked("| User | Password \n| svc | Hunter22x ");
+        assert!(!out.contains("Hunter22x") && out.contains("svc"), "{out}");
+
         // a page's text: ` | ` before each cell, a row a line
         let text = " | Host | User | Password\n | db1 | svc | Hunter22x\n | db2 | ops | Tr0ub4dor";
         let (out, c) = masked(text);
