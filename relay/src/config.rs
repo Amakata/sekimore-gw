@@ -4397,8 +4397,8 @@ relay:
           space: HB
           allow: [read, comment, update]
           deny: [update]
-          read: { exclude: { trees: ["123456"], labels: [secret] } }
-          write: { trees: ["777"], own_pages_only: true }
+          read: { exclude: { trees: [123456], labels: [secret] } }
+          write: { trees: [777], own_pages_only: true }
 "#
         );
         let r = resolved(&text).unwrap();

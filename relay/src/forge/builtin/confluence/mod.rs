@@ -12,7 +12,7 @@
 //!         handbook:
 //!           space: HB                     # the space key
 //!           read:
-//!             trees: [1001]               # only these trees
+//!             trees: [1001, Guides/Onboarding]   # only these trees: an id, a title, a title path
 //!             labels: [public]            # only pages with one of these labels
 //!             exclude: { trees: [1002], labels: [secret] }   # never these; an exclusion wins
 //!           write:
@@ -30,6 +30,12 @@
 //! its own, and its narrowing in place of the read's — and, by this sidecar just before the
 //! write, to the read rule as well: a page is written only where it may also be read. A created
 //! page is held there by its parent (or the space's top, for one without).
+//!
+//! #717: a tree is a page id (a YAML number) or a title path (a string, `"2026"` too):
+//! `Parent/Child`, each part a child of the one before. The gateway has titles resolved to ids
+//! ([`titles`]) on a target's first use after it starts, every 10 minutes after, and on
+//! `sgw check`; the rules hold ids only. A title left unresolved narrows an allow list, and
+//! closes the target where it is an exclusion.
 
 pub mod api;
 pub mod body;
@@ -40,6 +46,8 @@ pub mod links;
 /// #714: `page show --format markdown`
 pub mod markdown;
 pub mod storage;
+/// #717: trees by title
+pub mod titles;
 /// #670: `page children`, `page tree`
 pub mod tree;
 
@@ -84,14 +92,41 @@ const TITLE_MAX: usize = 255;
 
 pub struct Confluence;
 
+/// #717: a page tree as a target names it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tree {
+    /// A YAML number: the page id
+    Id(String),
+    /// A string: a title, or a title path `Parent/Child`, until it is resolved to an id
+    Title(String),
+}
+
+impl Tree {
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Tree::Id(id) => Some(id),
+            Tree::Title(_) => None,
+        }
+    }
+}
+
+/// The ids of `trees`; a title not resolved is none.
+pub fn tree_ids(trees: &[Tree]) -> Vec<String> {
+    trees
+        .iter()
+        .filter_map(Tree::id)
+        .map(String::from)
+        .collect()
+}
+
 /// Where in a space: page trees and labels, and what is excluded from them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Narrowing {
     /// Only these page trees; empty: the whole space
-    pub trees: Vec<String>,
+    pub trees: Vec<Tree>,
     /// Only pages with one of these labels; empty: any
     pub labels: Vec<String>,
-    pub exclude_trees: Vec<String>,
+    pub exclude_trees: Vec<Tree>,
     pub exclude_labels: Vec<String>,
 }
 
@@ -132,13 +167,27 @@ pub fn valid_label(s: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || "\"'\\,()".contains(c))
 }
 
-fn ids(m: &Map<String, Value>, key: &str, at: &str) -> Result<Vec<String>, String> {
-    let xs = string_list(m, key).map_err(|e| format!("{at}{e}"))?;
-    match xs.iter().find(|x| !valid_id(x)) {
-        Some(x) => Err(format!(
-            "{at}{key}: {x:?} is not a page id (the number in its URL)"
+/// #717: page trees: a number is an id, a string a title or a title path. A one-element list
+/// may be written bare.
+fn trees(m: &Map<String, Value>, key: &str, at: &str) -> Result<Vec<Tree>, String> {
+    let one = |v: &Value| match v {
+        Value::Number(n) => match n.as_u64().map(|n| n.to_string()) {
+            Some(id) if valid_id(&id) => Ok(Tree::Id(id)),
+            _ => Err(format!(
+                "{at}{key}: {n} is not a page id (the number in its URL)"
+            )),
+        },
+        Value::String(t) => titles::check(t)
+            .map(|()| Tree::Title(t.clone()))
+            .map_err(|e| format!("{at}{key}: {t:?} {e}")),
+        _ => Err(format!(
+            "{at}{key}: a list of page ids (numbers) and titles (strings)"
         )),
-        None => Ok(xs),
+    };
+    match m.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(xs)) => xs.iter().map(one).collect(),
+        Some(v) => Ok(vec![one(v)?]),
     }
 }
 
@@ -172,9 +221,9 @@ impl Narrowing {
         let ex = section(m, "exclude", at, &["trees", "labels"])?;
         let exat = format!("{at}exclude.");
         Ok(Narrowing {
-            trees: ids(m, "trees", at)?,
+            trees: trees(m, "trees", at)?,
             labels: labels(m, "labels", at)?,
-            exclude_trees: ids(&ex, "trees", &exat)?,
+            exclude_trees: trees(&ex, "trees", &exat)?,
             exclude_labels: labels(&ex, "labels", &exat)?,
         })
     }
@@ -204,39 +253,91 @@ impl Settings {
         })
     }
 
+    /// #717: whether a tree is written as a title (resolved or not, the gateway asks).
+    pub fn has_titles(&self) -> bool {
+        [&self.read, &self.write].iter().any(|n| {
+            n.trees
+                .iter()
+                .chain(&n.exclude_trees)
+                .any(|t| matches!(t, Tree::Title(_)))
+        })
+    }
+
     /// What reading is held to.
     pub fn read_rule(&self) -> ScopeRule {
-        ScopeRule {
-            root: self.space.clone(),
-            subtree: true,
-            root_first: true,
-            exclude: self.read.exclude_trees.clone(),
-            only_under: self.read.trees.clone(),
-            labels_exclude: self.read.exclude_labels.clone(),
-            labels_only: self.read.labels.clone(),
-            ..ScopeRule::default()
-        }
+        Self::rule(
+            &self.space,
+            &[("read.exclude.trees", &self.read.exclude_trees)],
+            ("read.trees", &self.read.trees),
+            &self.read.exclude_labels,
+            &self.read.labels,
+        )
     }
 
     /// What writing is held to: the read exclusions and its own, its narrowing in place of the
     /// read's.
     pub fn write_rule(&self) -> ScopeRule {
-        let or = |w: &Vec<String>, r: &Vec<String>| {
-            if w.is_empty() {
-                r.clone()
-            } else {
-                w.clone()
-            }
+        let only = if self.write.trees.is_empty() {
+            ("read.trees", &self.read.trees)
+        } else {
+            ("write.trees", &self.write.trees)
         };
-        let both = |r: &Vec<String>, w: &Vec<String>| [r.clone(), w.clone()].concat();
+        let labels_only = if self.write.labels.is_empty() {
+            &self.read.labels
+        } else {
+            &self.write.labels
+        };
+        Self::rule(
+            &self.space,
+            &[
+                ("read.exclude.trees", &self.read.exclude_trees),
+                ("write.exclude.trees", &self.write.exclude_trees),
+            ],
+            only,
+            &[
+                self.read.exclude_labels.clone(),
+                self.write.exclude_labels.clone(),
+            ]
+            .concat(),
+            labels_only,
+        )
+    }
+
+    /// #717: a rule holds ids only. A title not resolved to one closes it where it excludes (an
+    /// exclusion never lapses); where it narrows it names nothing, and a narrowing that names
+    /// nothing closes it too — empty would be the whole space.
+    fn rule(
+        space: &str,
+        exclude: &[(&str, &Vec<Tree>)],
+        only: (&str, &Vec<Tree>),
+        labels_exclude: &[String],
+        labels_only: &[String],
+    ) -> ScopeRule {
+        let mut closed = None;
+        for (key, trees) in exclude {
+            if let Some(Tree::Title(t)) = trees.iter().find(|t| t.id().is_none()) {
+                closed = Some(format!(
+                    "{key} names {t:?}, which is not resolved to a page: the target is closed until it is"
+                ));
+                break;
+            }
+        }
+        let only_under = tree_ids(only.1);
+        if closed.is_none() && !only.1.is_empty() && only_under.is_empty() {
+            closed = Some(format!(
+                "{} names no page resolved: the target is closed until one is",
+                only.0
+            ));
+        }
         ScopeRule {
-            root: self.space.clone(),
+            root: space.to_string(),
             subtree: true,
             root_first: true,
-            exclude: both(&self.read.exclude_trees, &self.write.exclude_trees),
-            only_under: or(&self.write.trees, &self.read.trees),
-            labels_exclude: both(&self.read.exclude_labels, &self.write.exclude_labels),
-            labels_only: or(&self.write.labels, &self.read.labels),
+            exclude: exclude.iter().flat_map(|(_, t)| tree_ids(t)).collect(),
+            only_under,
+            labels_exclude: labels_exclude.to_vec(),
+            labels_only: labels_only.to_vec(),
+            closed,
             ..ScopeRule::default()
         }
     }
@@ -256,12 +357,13 @@ impl Settings {
     pub fn cql(&self) -> String {
         let r = &self.read;
         let mut q = format!("space = {} and type = page", quote(&self.space));
-        if !r.trees.is_empty() {
-            let xs = r.trees.join(", ");
+        let (only, exclude) = (tree_ids(&r.trees), tree_ids(&r.exclude_trees));
+        if !only.is_empty() {
+            let xs = only.join(", ");
             q.push_str(&format!(" and (id in ({xs}) or ancestor in ({xs}))"));
         }
-        if !r.exclude_trees.is_empty() {
-            let xs = r.exclude_trees.join(", ");
+        if !exclude.is_empty() {
+            let xs = exclude.join(", ");
             q.push_str(&format!(" and id not in ({xs}) and ancestor not in ({xs})"));
         }
         let quoted = |xs: &[String]| xs.iter().map(|x| quote(x)).collect::<Vec<_>>().join(", ");
@@ -668,9 +770,22 @@ impl Confluence {
         })
     }
 
+    /// #717: the settings, for a call that reads: refused when the read rule is closed (the
+    /// gateway refuses such a call first; this is the sidecar's own check)
+    fn read_settings(call: &Call<'_>) -> Result<Settings, WireError> {
+        let s = Self::settings(call)?;
+        match s.read_rule().closed {
+            Some(_) => Err(fail(
+                StatusCode::FORBIDDEN,
+                "the target is closed: a page tree it names is not resolved; nothing was done",
+            )),
+            None => Ok(s),
+        }
+    }
+
     /// A listing or a search: the target's CQL, the agent's narrowing, one page of results.
     async fn find(&self, call: &Call<'_>, text: Option<&str>) -> Result<Outcome, WireError> {
-        let s = Self::settings(call)?;
+        let s = Self::read_settings(call)?;
         let mut cql = s.cql();
         if let Some(u) = call.arg_str("under") {
             if !valid_id(u) {
@@ -794,7 +909,7 @@ impl Confluence {
 
     /// #670: `page children` (`children`) and `page tree`.
     async fn tree(&self, call: &Call<'_>, children: bool) -> Result<Outcome, WireError> {
-        let s = Self::settings(call)?;
+        let s = Self::read_settings(call)?;
         let under = match call.arg_str("under").map(str::trim) {
             None if children => return Err(bad("--under is required")),
             None => None,
@@ -813,7 +928,7 @@ impl Confluence {
         let start = match under {
             Some(u) if children => tree::Start::Below(u),
             Some(u) => tree::Start::Pages(vec![u]),
-            None if !s.read.trees.is_empty() => tree::Start::Pages(s.read.trees.clone()),
+            None if !s.read.trees.is_empty() => tree::Start::Pages(tree_ids(&s.read.trees)),
             None => tree::Start::Top,
         };
         let api = Api::new(call)?;
@@ -826,10 +941,14 @@ impl Confluence {
             depth as usize,
         )
         .await?;
+        // #717: each page's title path from the top of what is shown, to copy into `trees`
+        let mut above: Vec<String> = Vec::new();
         let items = t
             .nodes
             .iter()
             .map(|n| {
+                above.truncate(n.depth);
+                above.push(titles::escape(&n.page.title));
                 let data = if children {
                     // #709: a line a child, as a listing prints
                     let line = match n.children {
@@ -846,7 +965,9 @@ impl Confluence {
                         "line": line.replace(|c: char| c.is_control(), " "),
                     })
                 } else {
-                    tree::data(n)
+                    let mut d = tree::data(n);
+                    d["path"] = json!(above.join("/"));
+                    d
                 };
                 item(&n.page, data)
             })
@@ -1418,12 +1539,12 @@ impl Builtin for Confluence {
              - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed, anything else is saved under ~/sekimore-files (by its name, or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
-             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`; with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
+             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth`, `children` and `path`, the titles from the top of the tree joined by `/` (a `/` in a title as `\\/`); with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
              - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` after a Japanese, Chinese or Korean word matches nothing: search for the word or a phrase (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
-             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
+             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. A target that names a page tree that could not be found is closed: every call on it is refused until a human fixes it (`sgw check` on the host says which). When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --format raw`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with `part: true` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole (nothing can tell a body joined wrongly from one meant so: check it). The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
@@ -1736,6 +1857,19 @@ impl Builtin for Confluence {
         }
     }
 
+    fn resolves(&self, settings: &Map<String, Value>) -> bool {
+        Settings::parse(settings).is_ok_and(|s| s.has_titles())
+    }
+
+    fn resolved_keys(&self) -> &'static [&'static str] {
+        &["trees"]
+    }
+
+    async fn resolve(&self, call: &Call<'_>) -> Result<crate::forge::builtin::Resolved, WireError> {
+        let api = Api::new(call)?;
+        titles::resolve(&api, &call.target()?.settings).await
+    }
+
     async fn verify(&self, call: &Call<'_>) -> Result<String, WireError> {
         let api = Api::new(call)?;
         let (name, _) = api.whoami().await?;
@@ -1768,13 +1902,16 @@ mod tests {
     fn a_target_s_settings_are_read_strictly() {
         let ok = settings(json!({
             "space": "HB",
-            "read": {"trees": [1001], "labels": ["public"], "exclude": {"trees": ["7"]}},
-            "write": {"trees": ["1003"]}
+            "read": {"trees": [1001], "labels": ["public"], "exclude": {"trees": 7}},
+            "write": {"trees": ["Guide/Team", "2026"]}
         }));
         let s = Settings::parse(&ok).unwrap();
-        assert_eq!(s.read.trees, ["1001"]);
-        assert_eq!(s.read.exclude_trees, ["7"]);
-        assert_eq!(s.write.trees, ["1003"]);
+        let id = |x: &str| Tree::Id(x.into());
+        let title = |x: &str| Tree::Title(x.into());
+        assert_eq!(s.read.trees, [id("1001")]);
+        assert_eq!(s.read.exclude_trees, [id("7")]);
+        // #717: a string is a title, all digits too
+        assert_eq!(s.write.trees, [title("Guide/Team"), title("2026")]);
         for (bad, says) in [
             (json!({"space": "HB", "exclude": ["1"]}), "not a setting"),
             (
@@ -1788,12 +1925,24 @@ mod tests {
             (json!({"space": "HB", "write": ["1"]}), "write: a map"),
             (json!({"space": "H\"B"}), "not a space key"),
             (
-                json!({"space": "HB", "read": {"exclude": {"trees": ["abc"]}}}),
-                "read.exclude.trees: \"abc\" is not a page id",
+                json!({"space": "HB", "read": {"exclude": {"trees": [-1]}}}),
+                "read.exclude.trees: -1 is not a page id",
             ),
             (
-                json!({"space": "HB", "write": {"trees": ["1 or 1=1"]}}),
-                "not a page id",
+                json!({"space": "HB", "read": {"trees": [1.5]}}),
+                "read.trees: 1.5 is not a page id",
+            ),
+            (
+                json!({"space": "HB", "write": {"trees": [true]}}),
+                "write.trees: a list of page ids (numbers) and titles (strings)",
+            ),
+            (
+                json!({"space": "HB", "write": {"trees": ["Guide//Team"]}}),
+                "write.trees: \"Guide//Team\" is not a title path",
+            ),
+            (
+                json!({"space": "HB", "read": {"trees": [" "]}}),
+                "is not a title",
             ),
             (
                 json!({"space": "HB", "read": {"labels": ["a\" or x"]}}),
@@ -1805,13 +1954,8 @@ mod tests {
             assert!(e.contains(says), "{says}: {e}");
         }
         assert!(Confluence.scope_rule(&ok, "delete").is_err());
-        // an id with a leading zero is another spelling of one: refused, not left unmatched
+        // an id with a leading zero is another spelling of one: not an id (`--under`, a page)
         assert!(!valid_id("0123") && valid_id("123") && !valid_id("") && !valid_id("1a"));
-        let e = Settings::parse(&settings(
-            json!({"space": "HB", "read": {"exclude": {"trees": ["0123"]}}}),
-        ))
-        .unwrap_err();
-        assert!(e.contains("not a page id"), "{e}");
         // a label is matched in lower case, as Confluence keeps it
         let s = Settings::parse(&settings(
             json!({"space": "HB", "read": {"exclude": {"labels": ["Secret"]}}}),
@@ -1831,8 +1975,8 @@ mod tests {
     fn writing_keeps_the_exclusions_and_takes_its_own_narrowing() {
         let s = Settings::parse(&settings(json!({
             "space": "HB",
-            "read": {"trees": ["1"], "exclude": {"trees": ["2"], "labels": ["secret"]}},
-            "write": {"trees": ["3"], "exclude": {"trees": ["4"]}}
+            "read": {"trees": [1], "exclude": {"trees": [2], "labels": ["secret"]}},
+            "write": {"trees": [3], "exclude": {"trees": [4]}}
         })))
         .unwrap();
         let (r, w) = (s.read_rule(), s.write_rule());
@@ -1856,14 +2000,74 @@ mod tests {
     fn the_cql_asks_within_the_target() {
         let s = Settings::parse(&settings(json!({
             "space": "HB",
-            "read": {"trees": ["1", "4"], "labels": ["a"], "exclude": {"trees": ["2"], "labels": ["b"]}}
+            "read": {"trees": [1, 4, "Guide"], "labels": ["a"], "exclude": {"trees": [2], "labels": ["b"]}}
         })))
         .unwrap();
+        // a title not resolved is not in the CQL
         assert_eq!(
             s.cql(),
             "space = \"HB\" and type = page and (id in (1, 4) or ancestor in (1, 4)) and id not in (2) and ancestor not in (2) and label in (\"a\") and label not in (\"b\")"
         );
         assert_eq!(quote(r#"a "b" \c"#), r#""a \"b\" \\c""#);
+    }
+
+    /// #717: a rule holds ids only. A title left unresolved closes it where it excludes, and
+    /// where it narrows names nothing — a narrowing that names nothing closes it too.
+    #[test]
+    fn a_title_not_resolved_closes_an_exclusion_and_narrows_an_allow_list() {
+        let rules = |v: Value| {
+            let s = Settings::parse(&settings(v)).unwrap();
+            (s.read_rule(), s.write_rule(), s.has_titles())
+        };
+        let page = |path: &[&str]| at(path, &[]);
+        // an all-digit title never matches the page with that id
+        let (r, w, titled) =
+            rules(json!({"space": "HB", "read": {"exclude": {"trees": ["2026"]}}}));
+        assert!(titled);
+        assert!(r
+            .closed
+            .as_deref()
+            .unwrap()
+            .contains("read.exclude.trees names \"2026\""));
+        assert!(r.exclude.is_empty() && w.exclude.is_empty());
+        assert!(r.admits(&page(&["HB", "1"])).is_err());
+        assert!(w.closed.is_some(), "a read exclusion holds writing too");
+        // write's own exclusion closes writing only
+        let (r, w, _) = rules(json!({"space": "HB", "write": {"exclude": {"trees": ["Old"]}}}));
+        assert!(r.closed.is_none() && r.admits(&page(&["HB", "1"])).is_ok());
+        assert!(w.closed.is_some());
+        // an allow title: narrowed without it
+        let (r, _, _) = rules(json!({"space": "HB", "read": {"trees": [10, "Gone"]}}));
+        assert!(r.closed.is_none());
+        assert_eq!(r.only_under, ["10"]);
+        assert!(r.admits(&page(&["HB", "10", "11"])).is_ok());
+        assert!(r.admits(&page(&["HB", "20"])).is_err());
+        // none resolved: closed, never the whole space
+        let (r, w, _) = rules(json!({"space": "HB", "read": {"trees": ["Gone"]}}));
+        assert!(r
+            .closed
+            .as_deref()
+            .unwrap()
+            .contains("read.trees names no page"));
+        assert!(w.closed.is_some());
+        // write trees none resolved: closed for writing, not read.trees in their place
+        let (r, w, _) = rules(json!({
+            "space": "HB", "read": {"trees": [10]}, "write": {"trees": ["Gone"]}
+        }));
+        assert!(r.closed.is_none());
+        assert!(w
+            .closed
+            .as_deref()
+            .unwrap()
+            .contains("write.trees names no page"));
+        // ids alone have nothing to resolve
+        let (r, _, titled) =
+            rules(json!({"space": "HB", "read": {"trees": [10], "exclude": {"trees": 20}}}));
+        assert!(!titled && r.closed.is_none());
+        assert!(!Confluence.resolves(&settings(json!({"space": "HB", "read": {"trees": 10}}))));
+        assert!(Confluence.resolves(&settings(
+            json!({"space": "HB", "write": {"exclude": {"trees": "X"}}})
+        )));
     }
 
     /// #709: the hint is for a wildcard after Japanese, Chinese or Korean text only

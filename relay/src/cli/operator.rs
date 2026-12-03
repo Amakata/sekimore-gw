@@ -1722,28 +1722,13 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             &r.project,
             vars.clone(),
             Arc::new(crate::audit::Audit::disabled()),
-        );
-        // #595: what the sidecar says may carry the service's text (a login): no control
-        // character reaches the terminal
-        let clean = |m: &str| m.chars().filter(|c| !c.is_control()).collect::<String>();
-        let line = match sidecar.verify(&r.project.name).await {
-            Ok(m) => tf(
-                "op.check.sidecar_ok",
-                &[
-                    ("name", name),
-                    ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
-                    ("message", &clean(&m)),
-                ],
-            ),
-            Err(e) => tf(
-                "op.check.sidecar_bad",
-                &[
-                    ("name", name),
-                    ("state", &bad_word(&t("op.check.word.error"))),
-                    ("error", &clean(&e.message)),
-                ],
-            ),
-        };
+        )
+        // #717: what the gateway remembers its targets' names resolved to (read only here)
+        .remember_at(&r.paths.state_dir);
+        let (line, bad) = sidecar_line(name, &sidecar, &r.project.name).await;
+        if bad {
+            CHECK_BAD.store(true, Ordering::Relaxed);
+        }
         println!("{line}");
         // #715: the masking it runs with: the mode, and the own rules by name (rules are config,
         // shown to the operator; values never)
@@ -1834,6 +1819,42 @@ pub fn redact_test(path: &Path, sidecar: Option<&str>, file: &Path) -> anyhow::R
         )
     );
     Ok(0)
+}
+
+/// `check`'s line for a built-in sidecar, from its `/verify`, and whether it is red (`check`
+/// exits 1).
+pub async fn sidecar_line(
+    name: &str,
+    sidecar: &crate::forge::command::CommandSidecar,
+    project: &str,
+) -> (String, bool) {
+    // #595: what the sidecar says may carry the service's text (a login): no control
+    // character reaches the terminal
+    let clean = |m: &str| m.chars().filter(|c| !c.is_control()).collect::<String>();
+    match sidecar.verify(project).await {
+        Ok(m) => (
+            tf(
+                "op.check.sidecar_ok",
+                &[
+                    ("name", name),
+                    ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
+                    ("message", &clean(&m)),
+                ],
+            ),
+            false,
+        ),
+        Err(e) => (
+            tf(
+                "op.check.sidecar_bad",
+                &[
+                    ("name", name),
+                    ("state", &paint(Tone::Bad, &t("op.check.word.error"))),
+                    ("error", &clean(&e.message)),
+                ],
+            ),
+            true,
+        ),
+    }
 }
 
 pub fn token(path: &Path, ttl: Option<&str>) -> anyhow::Result<()> {

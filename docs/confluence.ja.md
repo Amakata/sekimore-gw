@@ -43,9 +43,9 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
            handbook:                       # AI が指定する名前: --target handbook
              space: HB
              read:
-               exclude: { trees: ["123456"], labels: [secret] }
+               exclude: { trees: [123456, Archive/HR], labels: [secret] }
              write:
-               trees: ["777"]
+               trees: [777]
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # インスタンスで Mermaid を描くマクロ
@@ -107,7 +107,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る。日本語・中国語・韓国語の語の直後の `*` は何にも一致しない（Confluence の検索はその文字列を 1 文字ずつに分ける）。全角の `＊` はワイルドカードではない。語そのものかフレーズで探す。結果が空ならそう伝える | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`） | `read` |
-| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
+| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`、`path`: ツリーの上からのタイトルを `/` でつないだもの。対象の `trees` にそのまま書ける）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
 | `page show --page <id> --format raw` — 編集用のストレージ形式（`--storage` も同じ） | `read` |
 | `page attachments --page <id> [--limit <n>] [--cursor <c>]` — ページの添付ファイルを 1 行ずつ: `id \| メディアタイプ \| 大きさ \| updated <日時> by <人> \| ファイル名`。一度に 50（最大 100） | `read` |
 | `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — そのページの添付ファイル 1 つ。テキストは表示し、それ以外は `--out` が要る（[添付ファイル](#添付ファイル)） | `attachment` |
@@ -154,7 +154,24 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `body.allow` | 作成・更新するページに入れてよいもの（下記） |
 | `body.mermaid.macro` | Mermaid を書くマクロ。アプリのもの（`mermaid-cloud` など）か、コードブロックにする `code` |
 
-- ページ id はページの URL にある数字。文字列で書く: `["123456"]`
+- ツリーはページ id かタイトルのパスで書く:
+  - 数値はページ id（ページの URL にある数字）: `123456`
+  - 文字列はタイトルのパス: `Onboarding`、`Guides/Onboarding`。最初の部分はスペース内のページ、次の部分はその前のページの子。引用符で囲んだ数字もタイトル: `"2026"`
+  - `/` は常に区切り。`/` を含むタイトルは `\/`、`\` は `\\` と書く: YAML の二重引用符なら `"Plans/Q1\\/Q2"`（一重引用符なら `'Plans/Q1\/Q2'`）
+  - タイトルは書いたとおりに（大文字・小文字も、空白も）一致させる。`/` の前後に空白を入れない。同じ場所に同じタイトルのページが 2 つあれば解決しない
+  - `sgw-agent confluence page tree --json` は各ページの `path` をエスケープ済みで出す。そのまま写せる
+- タイトルは、ゲートウェイの起動時（解決するまでその対象は閉じる）、その後は 10 分ごと（解決しないものがある間は 1 分ごと）の呼び出しのとき、それと `sgw check` のたびにページ id に解決する。`sgw check` はタイトル → id を表示し、解決しないものがあれば失敗する。規則は id で判断する
+- 除外と書き込み先（`write.trees`、それが無ければ `read.trees`）が解決した id は、起動時と `sgw check` からゲートウェイの `/data`（`resolved-names.json`）に残す。この記録を読めない・書けないときは対象を閉じ、`sgw check` が理由を示す（ファイルを退避すると記録をやり直す）。後で別のページを指すようになったら（名前の変更、移動、別のページが同じタイトルになった）:
+  - 除外は、前に指したページも新しいページも除く
+  - 書き込み先のツリーには書かない（それを除いて絞る）
+  - `config.yml` が別の書き方（id や別のタイトル）にするまで、`sgw check` は失敗してそれを示し、監査ログには `target_changed` が残る
+- 認証情報のアカウントから見えないページは解決しない。閲覧制限のあるページをタイトルで除外すると、その対象は閉じる。そうしたページは id で書く
+- 解決しないタイトルは:
+  - `read.trees`・`write.trees` では、それを除いて絞る。ほかのツリーが無ければ何も読まない（書かない）
+  - `read.exclude.trees` では、直すまでその対象は何も読まず、何も書かない。除外が黙って外れることはない
+  - `write.exclude.trees` では、直すまでその対象には何も書かない
+  - エージェントには対象が閉じていることだけを伝え、どのタイトルかは伝えない。監査ログ（`target_closed`、`target_unresolved`）と `sgw check` が示す
+- YAML は `0123`（先頭が 0）を文字列として読む。ページ 123 ではなくタイトルになる
 - ページの場所は呼び出しの時点で確かめる。除外したツリーの下へ移されたページは除外される
 - 除外したページは、id で指定すれば拒否し（存在しないページと同じ拒否）、一覧と検索からは除く。
   ほかのページ経由でも読めない。本文はストレージ形式でだけ読み、インクルードはそこでは相手のタイトルで、本文ではない。その添付ファイルも、id でも名前でも、一覧にも取得にも出さない（拒否は同じ）。エクスポートのコマンドはない
@@ -238,6 +255,7 @@ Markdown ではページの文字をマークアップとして読まれない�
 | インクルード先のページ | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | 自分のページ | `authorId` と現在のユーザーの `accountId` | `history.createdBy.userKey` と `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| タイトルで書いたツリー | `GET /wiki/api/v2/pages?space-id=…&title=…`、一致したページを id で読み直す | `GET /rest/api/content?spaceKey=…&title=…`、一致したページを id で読み直す |
 | 添付ファイル（#685） | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
 | 添付ファイルの中身 | `GET /wiki/download/attachments/{page}/{name}`（リダイレクトはたどらない） | `GET /download/attachments/{page}/{name}` |
 

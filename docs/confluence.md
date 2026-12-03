@@ -44,9 +44,9 @@ Data Center; the agent's commands are the same for both.
            handbook:                       # what the agent calls it: --target handbook
              space: HB
              read:
-               exclude: { trees: ["123456"], labels: [secret] }
+               exclude: { trees: [123456, Archive/HR], labels: [secret] }
              write:
-               trees: ["777"]
+               trees: [777]
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # what the instance draws Mermaid with
@@ -108,7 +108,7 @@ Data Center; the agent's commands are the same for both.
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` right after a Japanese, Chinese or Korean word matches nothing (Confluence's search splits such text into characters), and a full-width `＊` is no wildcard: search for the word, or a phrase; an empty result says so | `read` |
 | `page children --under <id>` — the direct children, each with how many it has; a line each, `id title (N children)` | `read` |
-| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`); with `--json` the next-page cursor and any note are in the `message` field | `read` |
+| `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`, and `path`: the titles from the top of the tree joined by `/`, which a target's `trees` takes); with `--json` the next-page cursor and any note are in the `message` field | `read` |
 | `page show --page <id> --format raw` — its storage form, to edit (`--storage` is the same) | `read` |
 | `page attachments --page <id> [--limit <n>] [--cursor <c>]` — a page's attachments, a line each: `id \| media type \| size \| updated <when> by <who> \| file name`; 50 at a time (at most 100) | `read` |
 | `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — one attachment of that page: text is printed, anything else needs `--out` ([Attachments](#attachments)) | `attachment` |
@@ -157,7 +157,39 @@ A target is one space. Its keys:
 | `body.allow` | What a created or updated page may contain, below |
 | `body.mermaid.macro` | The macro Mermaid is written as: an app's (`mermaid-cloud`, …), or `code` for a code block |
 
-- A page id is the number in the page's URL. Page ids are written as strings: `["123456"]`.
+- A tree is a page id or a title path:
+  - a number is a page id, the number in the page's URL: `123456`
+  - a string is a title path: `Onboarding`, or `Guides/Onboarding`, the first a page in the
+    space and each next one a child of the one before. All digits in quotes is a title: `"2026"`
+  - `/` always separates. A title holding `/` is written `\/`, and `\` as `\\`:
+    `"Plans/Q1\\/Q2"` in YAML's double quotes (`'Plans/Q1\/Q2'` in single quotes)
+  - a title is matched exactly as written: case, and spaces too (write no space around `/`). Two
+    pages with the title at the same place do not resolve
+  - `sgw-agent confluence page tree --json` gives each page's `path`, escaped, to copy
+- Titles are resolved to page ids when the gateway starts — a target is closed until it has
+  been — then on a call every 10 minutes (every minute while one does not resolve), and on each
+  `sgw check`, which shows each title → id and fails when one does not resolve. The rules hold
+  the ids.
+- What an exclusion, or where writing may go (`write.trees`, or `read.trees` without it),
+  resolved to is kept in the gateway's `/data` (`resolved-names.json`), from the start and from
+  `sgw check`. A record that cannot be read or written closes the target; `sgw check` says why
+  (move the file aside to start it again). When a title later names another page (renamed,
+  moved, or another page given its title):
+  - an exclusion excludes the page it named before as well as the new one
+  - a tree writing goes to is not written to (the target is narrowed without it)
+  - `sgw check` fails and says which, and the audit has `target_changed`, until `config.yml`
+    names it another way (its id, or another title)
+- A page the credential's account cannot see does not resolve: excluding a restricted page by
+  title closes the target. Write such a page by id.
+- A title that does not resolve:
+  - in `read.trees` or `write.trees`: the target is narrowed without it; when it names no other
+    tree, nothing is read (or written)
+  - in `read.exclude.trees`: nothing on the target is read or written until it is fixed. An
+    exclusion never lapses
+  - in `write.exclude.trees`: nothing on the target is written until it is fixed
+  - the agent is told the target is closed, not which title; the audit (`target_closed`,
+    `target_unresolved`) and `sgw check` say which
+- YAML reads `0123` (a leading zero) as a string: a title, not page 123
 - A page is checked where it is at the time of the call: a page moved under an excluded tree is
   excluded.
 - An excluded page is refused by id (the same refusal as a page that does not exist), left out of
@@ -306,6 +338,7 @@ exactly what was checked.
 | An include's page | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | Own pages | `authorId` against `accountId` of the current user | `history.createdBy.userKey` against `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| A tree by title | `GET /wiki/api/v2/pages?space-id=…&title=…`, each match read back by id | `GET /rest/api/content?spaceKey=…&title=…`, each match read back by id |
 | Attachments (#685) | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
 | An attachment's bytes | `GET /wiki/download/attachments/{page}/{name}` (no redirect followed) | `GET /download/attachments/{page}/{name}` |
 

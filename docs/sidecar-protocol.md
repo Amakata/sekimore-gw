@@ -436,6 +436,24 @@ nothing else names one.
    The agent gets `{"target": "ops", "items": [<data>…]}`, without a count of what was left out.
    A refusal at locate tells it the item is not in the target, not why. A reply with `data` is
    refused (502): it could not be held to the target.
+4. #717: a target whose settings name something by other than its id (a Confluence page tree by
+   title; `Builtin::resolves`) is resolved first: the gateway sends the target to `POST /resolve`,
+   and the built-in answers `data: {"settings", "said", "unresolved", "names"}` — the settings
+   with each name it resolved replaced by the id (a string becomes a number under the keys
+   `Builtin::resolved_keys` names, nothing else changes; the gateway refuses any other answer,
+   502), what each resolved to, what did not resolve and why, and each name's place and id
+   (audited `target_resolved` / `target_unresolved`). The gateway makes the rule and sends
+   `/locate` and `/command` from these settings. It resolves every target when it starts and
+   refuses a target's calls (503) until it has; then it asks again on a call 10 minutes later (1
+   minute while a name did not resolve); calls that arrive together wait for one answer. What a
+   name marked `remember` resolved to is kept in the gateway's state directory
+   (`resolved-names.json`); one that resolves to another id later is held to both — an exclusion
+   excludes both, anything else is put back unresolved — audited `target_changed` and failing
+   `sgw check` until `config.yml` changes. `sgw check` records too. A record that cannot be read
+   or written closes the target (503). A rule left with a name it could not
+   resolve is **closed** where the name excludes, or where a narrowing names nothing else: the
+   command is refused (403, audited `target_closed`) before anything is sent, and the agent is
+   told the target is closed, not which name.
 
 ### Who checks what
 
@@ -567,11 +585,14 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 
 - the describe, with the feature `targets` and a guide that ends by saying what the service
   returns is untrusted text;
-- `/command`, `/locate` and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
+- `/command`, `/locate`, `/resolve` (#717) and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
   cheap authenticated call that shows the host and the credential work. It names no command and
   no target; it carries the project's targets of that sidecar as `targets: [{name, settings}]`
   (#675), and a kind may check what they name against the service (`Builtin::check_targets`;
-  Redmine: each `project` and `exclude`; Jira: each `project` and the issue types it names). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
+  Redmine: each `project` and `exclude`; Jira: each `project` and the issue types it names;
+  Confluence: each tree written by title, resolved, as `data.targets`; the gateway adds each
+  `title → id` to the line, and fails it, failures first, on a title that does not resolve or
+  names another page than the one it remembers). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
   each built-in and prints a line per sidecar; a failure makes it exit 1. `sgw verify`'s item
   `builtin_sidecars` reads those lines and fails on one that is not `ok`;
 - `Upstream::plain_http` and `Server::plain_http` (test builds only), for a kind's tests against a
