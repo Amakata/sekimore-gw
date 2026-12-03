@@ -41,6 +41,7 @@ pub mod tree;
 
 use serde_json::{json, Map, Value};
 
+use super::attachment::{self as att, Listed, Pick};
 use super::since::{self, Who};
 use super::{Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
@@ -59,6 +60,14 @@ pub const READ: &str = "read";
 pub const COMMENT: &str = "comment";
 pub const CREATE: &str = "create";
 pub const UPDATE: &str = "update";
+/// #685: fetching an attachment's content; listing them is `read`
+pub const ATTACHMENT: &str = super::attachment::PERMISSION;
+
+/// #685: how many attachments a listing reads at a time, by default and at most, and how many
+/// pages of them `attachment get` looks through for the one asked for
+const ATT_LIMIT: i64 = 50;
+const ATT_LIMIT_MAX: i64 = 100;
+const ATT_PAGES: usize = 20;
 
 /// A listing's or a search's page size, by default and at most
 const LIMIT: i64 = 25;
@@ -558,6 +567,19 @@ fn all_left_out(n: usize, next: Option<&str>, more: bool) -> String {
     }
 }
 
+/// #685 / #697: a page or an attachment outside the target, or not there: one answer, the
+/// gateway's own refusal at `/locate`, so neither the status nor the words tell them apart.
+fn not_in_target(call: &Call<'_>) -> WireError {
+    fail(
+        StatusCode::FORBIDDEN,
+        crate::forge::command::not_in_target(
+            call.sidecar,
+            call.command,
+            call.target().map(|t| t.name.as_str()).unwrap_or_default(),
+        ),
+    )
+}
+
 impl Confluence {
     fn settings(call: &Call<'_>) -> Result<Settings, WireError> {
         Settings::parse(&call.target()?.settings).map_err(|e| {
@@ -769,7 +791,8 @@ impl Confluence {
             .await?
             .filter(|p| p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()))
         else {
-            return Err(fail(StatusCode::NOT_FOUND, format!("page {id}: not found")));
+            // #685: as `/locate` refuses one outside the target, or not there
+            return Err(not_in_target(call));
         };
         let raw = p.body.as_deref().unwrap_or_default();
         let mut data = place(
@@ -796,7 +819,32 @@ impl Confluence {
         let (key, content, heads) = if flag("storage") {
             ("storage", raw.to_string(), Vec::new())
         } else {
-            let (text, heads) = storage::text_and_headings(raw);
+            let (mut text, heads) = storage::text_and_headings(raw);
+            // #685: what is attached to it, at the end of its text: metadata, under `read`,
+            // of this page only, which the target admits
+            let found = api.attachments(&id, ATT_LIMIT_MAX as u64, None).await;
+            let listed: Result<(&[Listed], bool), String> = match &found {
+                Ok(Some(a)) => Ok((&a.list, a.next.is_some())),
+                Ok(None) => Err("not found".into()),
+                Err(e) => Err(e.message.clone()),
+            };
+            let hint = format!(
+                "page attachments --target {} --page {id}",
+                call.target()?.name
+            );
+            let (section, v) = att::show_section(
+                listed
+                    .as_ref()
+                    .map(|(l, m)| (*l, *m))
+                    .map_err(String::as_str),
+                &storage::referenced_attachments(raw),
+                &hint,
+            );
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&section);
+            data["attachments"] = v;
             ("text", text, heads)
         };
         let size = content.chars().count();
@@ -871,6 +919,150 @@ impl Confluence {
         Ok(Outcome {
             message,
             items: vec![item(&p, data)],
+            data: None,
+        })
+    }
+
+    /// #685: page `id` as the read rule admits it now, or the one refusal a page that is not
+    /// there gets: a page moved out of the target since `/locate` answers as missing.
+    async fn readable(&self, call: &Call<'_>, api: &Api<'_>, id: &str) -> Result<Page, WireError> {
+        let rule = Self::settings(call)?.read_rule();
+        api.page(id, false)
+            .await?
+            .filter(|p| p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()))
+            .ok_or_else(|| not_in_target(call))
+    }
+
+    /// #685: `page attachments`: one page of a page's attachments, a line each.
+    async fn attachments(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let id = page_arg(call)?;
+        let limit = match call.args.get("limit").and_then(Value::as_i64) {
+            None => ATT_LIMIT,
+            Some(n) if (1..=ATT_LIMIT_MAX).contains(&n) => n,
+            Some(_) => return Err(bad(format!("--limit: 1 to {ATT_LIMIT_MAX}"))),
+        };
+        // a cursor is for this target's listing of this page only (#679)
+        let key = format!("{}\nattachments\n{id}", call.target()?.name);
+        let cursor = match call.arg_str("cursor").filter(|c| !c.is_empty()) {
+            None => None,
+            Some(c) => Some(cursor::take(&key, c).map_err(bad)?.0),
+        };
+        let api = Api::new(call)?;
+        let p = self.readable(call, &api, &id).await?;
+        let found = api
+            .attachments(&id, limit as u64, cursor.as_deref())
+            .await?
+            .ok_or_else(|| not_in_target(call))?;
+        let more = found.next.is_some();
+        let next = found.next.and_then(|c| cursor::give(&key, c, ""));
+        let message = match next {
+            Some(c) => Some(format!("There is more: add --cursor {c}")),
+            None if more => Some("There is more, and its cursor could not be kept".into()),
+            None => None,
+        };
+        Ok(Outcome {
+            message,
+            items: found
+                .list
+                .iter()
+                .map(|a| {
+                    let mut v = a.data();
+                    v["page"] = json!(id);
+                    item(&p, v)
+                })
+                .collect(),
+            data: None,
+        })
+    }
+
+    /// #685: the attachment `pick` names among page `id`'s own, looked for through at most
+    /// [`ATT_PAGES`] pages of them.
+    async fn find_attachment(
+        &self,
+        api: &Api<'_>,
+        id: &str,
+        pick: &Pick,
+    ) -> Result<Option<Listed>, WireError> {
+        let mut cursor: Option<String> = None;
+        let mut all: Vec<Listed> = Vec::new();
+        for _ in 0..ATT_PAGES {
+            let Some(found) = api
+                .attachments(id, ATT_LIMIT_MAX as u64, cursor.as_deref())
+                .await?
+            else {
+                return Ok(None);
+            };
+            all.extend(found.list);
+            // an id is one attachment, done when seen; a name reads every page first, so an
+            // exact name on a later page wins over its `.drawio` spelling on this one
+            if let (Pick::Id(_), Some(a)) = (pick, att::find(&all, pick)) {
+                return Ok(Some(a.clone()));
+            }
+            match found.next {
+                Some(n) => cursor = Some(n),
+                None => break,
+            }
+        }
+        Ok(att::find(&all, pick).cloned())
+    }
+
+    /// #685: `attachment get`: one attachment of a page, its text or its bytes.
+    async fn attachment_get(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
+        let id = page_arg(call)?;
+        let pick = att::pick(call)?;
+        let api = Api::new(call)?;
+        let p = self.readable(call, &api, &id).await?;
+        // an attachment that is not this page's, or not there: as a page outside the target
+        let missing = || not_in_target(call);
+        let a = self
+            .find_attachment(&api, &id, &pick)
+            .await?
+            .ok_or_else(missing)?;
+        let max = att::max(call.service);
+        if a.size.is_some_and(|n| n > max as u64) {
+            return Err(att::too_large(&a.name, a.size, max));
+        }
+        let d = api.download(&id, &a.name, max).await.map_err(|e| {
+            if e.status == StatusCode::PAYLOAD_TOO_LARGE.as_u16() {
+                att::too_large(&a.name, a.size, max)
+            } else {
+                e
+            }
+        })?;
+        match d.status {
+            200..=299 => {}
+            300..=399 if d.relative => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Confluence redirected the download of {:?} to a page of its own (a sign-in page, as a rule): ask a human to check the credential with sgw check",
+                        a.name
+                    ),
+                ))
+            }
+            300..=399 => {
+                return Err(fail(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "Confluence sent the download of {:?} to {}, and this sidecar reaches {} only; ask a human (relay.sidecars.<name>.host)",
+                        a.name,
+                        d.location.as_deref().unwrap_or("another place"),
+                        call.service.host.as_deref().unwrap_or("its host")
+                    ),
+                ))
+            }
+            404 => return Err(missing()),
+            s => return Err(api::refused(s, &format!("attachment {:?}", a.name))),
+        }
+        let media = a.media_type.clone().or_else(|| {
+            d.content_type
+                .map(|c| c.split(';').next().unwrap_or("").trim().to_string())
+        });
+        let mut v = att::content(&a.id, &a.name, media.as_deref(), &d.bytes, max);
+        v["page"] = json!(id);
+        Ok(Outcome {
+            message: None,
+            items: vec![item(&p, v)],
             data: None,
         })
     }
@@ -1096,7 +1288,9 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max` (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max`. The text shows a link as `[text](page: <title>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, and ends with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
+             - `sgw-agent {name} page attachments --target <t> --page <id> [--limit <n>] [--cursor <c>]` lists a page's attachments, a line each: id | media type | size | updated <when> by <who> | file name (target, read)\n\
+             - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed, anything else is saved under ~/sekimore-files (by its name, or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`; with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
@@ -1160,6 +1354,38 @@ impl Builtin for Confluence {
                 file: false,
             };
         vec![
+            // #685
+            target(
+                "page attachments",
+                "List a page's attachments",
+                READ,
+                vec![
+                    page(),
+                    arg(
+                        "limit",
+                        &format!("How many, 1 to {ATT_LIMIT_MAX} ({ATT_LIMIT})"),
+                        ArgKind::Int,
+                        false,
+                    ),
+                    arg(
+                        "cursor",
+                        "Where the previous list stopped",
+                        ArgKind::String,
+                        false,
+                    ),
+                ],
+                true,
+            ),
+            CommandSpec {
+                file: true,
+                ..target(
+                    "attachment get",
+                    "Get a page's attachment: its text, or the file with --out",
+                    ATTACHMENT,
+                    [vec![page()], att::get_args()].concat(),
+                    true,
+                )
+            },
             target(
                 "page show",
                 "Show a page as text",
@@ -1327,7 +1553,7 @@ impl Builtin for Confluence {
     ) -> Result<ScopeRule, String> {
         let s = Settings::parse(settings)?;
         match permission {
-            READ => Ok(s.read_rule()),
+            READ | ATTACHMENT => Ok(s.read_rule()),
             COMMENT | CREATE => Ok(s.write_rule()),
             UPDATE => Ok(s.update_rule()),
             other => Err(format!("{other:?} is not a permission of {KIND}")),
@@ -1377,6 +1603,8 @@ impl Builtin for Confluence {
             "page comment" => self.comment(call).await,
             "page create" => self.create(call).await,
             "page update" => self.update(call).await,
+            "page attachments" => self.attachments(call).await,
+            "attachment get" => self.attachment_get(call).await,
             other => Err(fail(StatusCode::NOT_FOUND, format!("no command {other}"))),
         }
     }
@@ -1562,7 +1790,7 @@ mod tests {
         assert!(d.guide.contains("untrusted"));
         assert_eq!(
             super::super::target_permissions(&Confluence),
-            [COMMENT, CREATE, READ, UPDATE]
+            [ATTACHMENT, COMMENT, CREATE, READ, UPDATE]
         );
     }
 }
