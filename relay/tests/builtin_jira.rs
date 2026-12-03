@@ -77,6 +77,8 @@ struct Jira {
     bug_statuses: bool,
     /// #716: a project without components
     no_components: bool,
+    /// #714: the related issues' lookup is refused (400)
+    refuse_lookup: bool,
     /// #694 Q8: a Cloud site without `/priority/search`
     no_priority_search: bool,
     /// #701 review: (key, total): after the first read of its comments, the issue has this many
@@ -376,6 +378,37 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 (
                     200,
                     json!({"issues": page, "startAt": start, "maxResults": max, "total": all.len()}),
+                )
+            }
+        }
+        // #714: the lookup of an issue's related issues: those of the ids asked for, whatever
+        // else the query says (the sidecar holds each to the target itself)
+        ("POST", ["search", "jql"] | ["search"]) if jql.contains("id in (") && j.refuse_lookup => (
+            400,
+            json!({"errorMessages": ["An issue with key 'OTHER-1' does not exist"], "errors": {}}),
+        ),
+        ("POST", ["search", "jql"] | ["search"]) if jql.contains("id in (") => {
+            let list = jql
+                .split("id in (")
+                .nth(1)
+                .unwrap()
+                .split(')')
+                .next()
+                .unwrap();
+            let ids: Vec<&str> = list.split(',').map(str::trim).collect();
+            let issues: Vec<Value> = j
+                .issues
+                .values()
+                .filter(|i| ids.contains(&i["id"].as_str().unwrap()))
+                .cloned()
+                .collect();
+            if cloud {
+                (200, json!({"issues": issues, "isLast": true}))
+            } else {
+                let n = issues.len();
+                (
+                    200,
+                    json!({"issues": issues, "startAt": 0, "maxResults": 100, "total": n}),
                 )
             }
         }
@@ -1072,7 +1105,13 @@ async fn show_gives_text_and_nothing_outside_the_target() {
     both(|cloud| {
         Box::pin(async move {
             let r = start(cloud).await;
-            let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/show",
+                json!({"format": "text", "key": "OPS-1"}),
+                "ops",
+            )
+            .await;
             assert_eq!(code, 200, "{:?}", resp.error);
             let items = &resp.raw.unwrap()["items"];
             let text = items[0]["text"].as_str().unwrap();
@@ -1087,7 +1126,13 @@ async fn show_gives_text_and_nothing_outside_the_target() {
             // refusal (the agent's command fails with it), and no comments read
             for key in ["OPS-2", "OTHER-1", "OPS-9", "OPS-404"] {
                 let before = seen(&r).len();
-                let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": key}), "ops").await;
+                let (code, resp) = call(
+                    &r,
+                    "/x/jira/issue/show",
+                    json!({"format": "text", "key": key}),
+                    "ops",
+                )
+                .await;
                 assert_eq!(code, 403, "{key}: {:?}", resp.raw);
                 assert!(!resp.ok && resp.raw.is_none(), "{key}");
                 assert_eq!(
@@ -1103,7 +1148,7 @@ async fn show_gives_text_and_nothing_outside_the_target() {
             let (code, _) = call(
                 &r,
                 "/x/jira/issue/show",
-                json!({"key": "OPS-1/../../x"}),
+                json!({"format": "text", "key": "OPS-1/../../x"}),
                 "ops",
             )
             .await;
@@ -2051,7 +2096,7 @@ async fn show_pages_to_the_last_comments() {
             ];
             for (n, want, offset, (range, older, newer)) in cases {
                 r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
-                let mut args = json!({"key": "OPS-1", "comments": want});
+                let mut args = json!({"format": "text", "key": "OPS-1", "comments": want});
                 if let Some(o) = offset {
                     args["comments-offset"] = json!(o);
                 }
@@ -2087,13 +2132,14 @@ async fn show_pages_to_the_last_comments() {
                     };
                     assert!(at(a) <= at(b), "{shown}");
                 }
-                // where to go on, after the text: older first, then newer
+                // where to go on, after the text: older first, then newer; #714: in the format
+                // asked for, when not the default
                 let mut tail: Vec<String> = Vec::new();
                 if let Some(o) = older {
-                    tail.push(format!("older: --comments-offset {o}"));
+                    tail.push(format!("older: --comments-offset {o} --format text"));
                 }
                 if let Some(o) = newer {
-                    tail.push(format!("newer: --comments-offset {o}"));
+                    tail.push(format!("newer: --comments-offset {o} --format text"));
                 }
                 assert_eq!(
                     resp.message.clone().unwrap_or_default(),
@@ -2122,7 +2168,7 @@ async fn show_pages_to_the_last_comments() {
             }
             // following older: from the end back to the start reads every comment once
             r.jira.lock().unwrap().comments.insert("OPS-1".into(), 7);
-            let mut args = json!({"key": "OPS-1", "comments": 3});
+            let mut args = json!({"format": "text", "key": "OPS-1", "comments": 3});
             let mut read: Vec<String> = Vec::new();
             loop {
                 let (_, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
@@ -2159,7 +2205,7 @@ async fn show_pages_to_the_last_comments() {
             let (_, resp) = call(
                 &r,
                 "/x/jira/issue/show",
-                json!({"key": "OPS-1", "comments": 0}),
+                json!({"format": "text", "key": "OPS-1", "comments": 0}),
                 "ops",
             )
             .await;
@@ -2170,10 +2216,10 @@ async fn show_pages_to_the_last_comments() {
                 .unwrap()
                 .contains("comments"));
             for bad in [
-                json!({"key": "OPS-1", "comments": -1}),
-                json!({"key": "OPS-1", "comments": 101}),
-                json!({"key": "OPS-1", "comments-offset": -1}),
-                json!({"key": "OPS-1", "comments-offset": 1_000_001}),
+                json!({"format": "text", "key": "OPS-1", "comments": -1}),
+                json!({"format": "text", "key": "OPS-1", "comments": 101}),
+                json!({"format": "text", "key": "OPS-1", "comments-offset": -1}),
+                json!({"format": "text", "key": "OPS-1", "comments-offset": 1_000_001}),
             ] {
                 let before = seen(&r).len();
                 let (code, _) = call(&r, "/x/jira/issue/show", bad.clone(), "ops").await;
@@ -2630,7 +2676,7 @@ async fn each_issue_prints_as_one_line() {
             assert_eq!(it["priority"], "High");
             assert_eq!(it["due"], "2026-12-02");
             // show: the text, not a line
-            let (_, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+            let (_, resp) = call(&r, "/x/jira/issue/show", json!({"format": "text", "key": "OPS-1"}), "ops").await;
             let item = &resp.raw.as_ref().unwrap()["items"][0];
             assert!(item.get("line").is_none(), "{item}");
             assert!(render_target_reply(&resp, false).unwrap().contains("\ndescription:\n"));
@@ -3055,7 +3101,7 @@ async fn show_counts_comments_as_last_read() {
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/show",
-                json!({"key": "OPS-1", "comments": 3}),
+                json!({"format": "text", "key": "OPS-1", "comments": 3}),
                 "ops",
             )
             .await;
@@ -3066,14 +3112,16 @@ async fn show_counts_comments_as_last_read() {
                 "{shown}"
             );
             assert!(
-                shown.ends_with("older: --comments-offset 244\nnewer: --comments-offset 250"),
+                shown.ends_with(
+                    "older: --comments-offset 244 --format text\nnewer: --comments-offset 250 --format text"
+                ),
                 "{shown}"
             );
             let before = seen(&r).len();
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/show",
-                json!({"key": "OPS-1", "comments": 0, "comments-offset": 5}),
+                json!({"format": "text", "key": "OPS-1", "comments": 0, "comments-offset": 5}),
                 "ops",
             )
             .await;
@@ -3272,7 +3320,7 @@ async fn a_comments_offset_past_the_end_is_refused() {
                 (0, 1, "--comments-offset 1: OPS-1 has no comments"),
             ] {
                 r.jira.lock().unwrap().comments.insert("OPS-1".into(), n);
-                let args = json!({"key": "OPS-1", "comments": 3, "comments-offset": offset});
+                let args = json!({"format": "text", "key": "OPS-1", "comments": 3, "comments-offset": offset});
                 let (code, resp) = call(&r, "/x/jira/issue/show", args.clone(), "ops").await;
                 assert_eq!(code, 400, "{args}: {:?}", resp.raw);
                 assert_eq!(resp.error.unwrap(), said, "{args}");
@@ -3282,7 +3330,7 @@ async fn a_comments_offset_past_the_end_is_refused() {
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/show",
-                json!({"key": "OPS-1", "comments": 3, "comments-offset": 249}),
+                json!({"format": "text", "key": "OPS-1", "comments": 3, "comments-offset": 249}),
                 "ops",
             )
             .await;
@@ -3293,7 +3341,7 @@ async fn a_comments_offset_past_the_end_is_refused() {
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/show",
-                json!({"key": "OPS-1", "comments": 3, "comments-offset": 0}),
+                json!({"format": "text", "key": "OPS-1", "comments": 3, "comments-offset": 0}),
                 "ops",
             )
             .await;
@@ -3304,7 +3352,7 @@ async fn a_comments_offset_past_the_end_is_refused() {
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/show",
-                json!({"key": "OPS-2", "comments": 3, "comments-offset": 999}),
+                json!({"format": "text", "key": "OPS-2", "comments": 3, "comments-offset": 999}),
                 "ops",
             )
             .await;
@@ -3316,7 +3364,7 @@ async fn a_comments_offset_past_the_end_is_refused() {
                 let without = call(
                     &r,
                     "/x/jira/issue/show",
-                    json!({"key": key, "comments": 3}),
+                    json!({"format": "text", "key": key, "comments": 3}),
                     "ops",
                 )
                 .await;
@@ -3324,7 +3372,7 @@ async fn a_comments_offset_past_the_end_is_refused() {
                 let (code, resp) = call(
                     &r,
                     "/x/jira/issue/show",
-                    json!({"key": key, "comments": 3, "comments-offset": 999}),
+                    json!({"format": "text", "key": key, "comments": 3, "comments-offset": 999}),
                     "ops",
                 )
                 .await;
@@ -3784,5 +3832,270 @@ async fn a_transition_is_allowed_by_the_status_it_leads_to() {
         let w = writes(&r);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].body["transition"]["id"], "41");
+    }
+}
+
+// ---- #714: issue show's formats and Jira's standard fields ----------------------------------
+
+/// A stub of an issue as Jira embeds it in another's `parent`, `subtasks` or `issuelinks` (as
+/// remembered): id, key, and a few fields, no labels.
+fn stub(r: &Run, key: &str) -> Value {
+    let j = r.jira.lock().unwrap();
+    let i = &j.issues[key];
+    json!({"id": i["id"], "key": key, "fields": {
+        "summary": i["fields"]["summary"], "status": i["fields"]["status"],
+        "issuetype": i["fields"]["issuetype"]}})
+}
+
+/// OPS-1 with a description, standard fields and related issues: OPS-3 its parent (in the
+/// target), OPS-4 a sub-task and a link (in), OPS-2 a sub-task and a link (in the project, but
+/// excluded by its label `secret`), OTHER-1 a link (another project). Data Center's description
+/// is wiki markup, Cloud's ADF (as remembered).
+fn related_issue(r: &Run, cloud: bool) {
+    {
+        let mut j = r.jira.lock().unwrap();
+        let mut four = issue(6, "OPS-4", "Task", &[]);
+        four["fields"]["status"] = json!({"name": "In Progress"});
+        j.issues.insert("OPS-4".into(), four);
+    }
+    let (parent, sub_in, sub_out, other) = (
+        stub(r, "OPS-3"),
+        stub(r, "OPS-4"),
+        stub(r, "OPS-2"),
+        stub(r, "OTHER-1"),
+    );
+    let link = |dir: &str, s: &Value| json!({"id": "1", "type": {"name": "Blocks", "inward": "is blocked by", "outward": "blocks"}, dir: s});
+    let mut j = r.jira.lock().unwrap();
+    let f = &mut j.issues.get_mut("OPS-1").unwrap()["fields"];
+    f["description"] = if cloud {
+        json!({"type": "doc", "version": 1, "content": [
+            {"type": "heading", "attrs": {"level": 1}, "content": [{"type": "text", "text": "Plan"}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "do it", "marks": [{"type": "strong"}]}]},
+            {"type": "paragraph", "content": [{"type": "text", "text": "## Comments"}]}
+        ]})
+    } else {
+        json!("h1. Plan\n*do it*\n\n## Comments")
+    };
+    f["resolution"] = json!({"name": "Fixed"});
+    f["resolutiondate"] = json!("2026-12-02T10:00:00.000+0000");
+    f["components"] = json!([{"id": "30001", "name": "API"}]);
+    f["fixVersions"] = json!([{"id": "20001", "name": "1.0"}]);
+    f["versions"] = json!([{"id": "20002", "name": "リリース2"}]);
+    f["duedate"] = json!("2026-12-10");
+    f["parent"] = parent;
+    f["subtasks"] = json!([sub_in.clone(), sub_out.clone()]);
+    f["issuelinks"] = json!([
+        link("outwardIssue", &other),
+        link("inwardIssue", &sub_in),
+        link("outwardIssue", &sub_out),
+    ]);
+    f["attachment"] = json!([{"id": "900", "filename": "shot.png", "size": 2048,
+        "author": {"displayName": "Ann"}, "created": "2026-12-01T09:00:00.000+0000"}]);
+}
+
+/// What must not be printed: the keys and summaries of the related issues outside the target.
+fn outside_named(out: &str) -> Option<&'static str> {
+    ["OPS-2", "summary of OPS-2", "OTHER-1", "summary of OTHER-1"]
+        .into_iter()
+        .find(|x| out.contains(x))
+}
+
+/// `issue show` as the agent runs it, in each format, on Cloud and Data Center: Markdown by
+/// default (a head of fields, the description converted, sections for sub-tasks, links,
+/// attachments and comments), `text` as before with the new fields, `raw` with the body as Jira
+/// stores it, `--json` with the fields. A related issue in the target is named with its key,
+/// status and summary; one excluded by label or in another project only counted, in every form.
+/// A body cannot forge a section. A bad `--format` asks Jira nothing.
+#[tokio::test]
+async fn show_prints_each_format_with_the_standard_fields() {
+    for cloud in [true, false] {
+        let r = start(cloud).await;
+        related_issue(&r, cloud);
+        let cli = agent_cli(&r.f).await;
+        let show = ["jira", "issue", "show", "--target", "ops", "--key", "OPS-1"];
+
+        let (code, md, err) = sgw_agent(&cli, &show).await;
+        assert_eq!(code, 0, "{err}");
+        let (code, md2, _) =
+            sgw_agent(&cli, &[&show[..], &["--format", "markdown"]].concat()).await;
+        assert_eq!(code, 0);
+        assert_eq!(md, md2);
+        let body = md
+            .split_once("# OPS-1: summary of OPS-1\n")
+            .map(|(_, b)| b)
+            .unwrap_or_else(|| panic!("{md}"));
+        // a line of the body that reads as a section is escaped (Cloud); in wiki markup `##` is a
+        // nested numbered list
+        let forged = if cloud {
+            "\\## Comments"
+        } else {
+            "   1. Comments"
+        };
+        let want = format!("\n- type: Task\n- status: Open\n- priority: Medium\n- resolution: Fixed (2026-12-02T10:00:00.000+0000)\n- assignee: \n- reporter: \n- labels: public\n- components: API\n- fix versions: 1.0\n- affects versions: リリース2\n- due: 2026-12-10\n- created: \n- updated: 2026-12-01T00:00:00.000+0000\n- parent: OPS-3 [Open] summary of OPS-3\n\n## Description\n\n#### Plan\n\n**do it**\n\n{forged}\n\n## Sub-tasks\n\n- OPS-4 [In Progress] summary of OPS-4\n- 1 sub-task outside the target\n\n## Links\n\n- is blocked by OPS-4 [In Progress] summary of OPS-4\n- 2 links to issues outside the target\n\n## Attachments\n\n- shot.png (2048 bytes, Ann, 2026-12-01T09:00:00.000+0000)\n\n## Comments (1-1 of 1, oldest first)\n\n### Ann — c\n\na comment\n");
+        assert_eq!(body, want, "cloud {cloud}: {md}");
+        assert_eq!(outside_named(&md), None, "{md}");
+        // the only lines at the layout's levels are its own
+        let sections: Vec<&str> = md.lines().filter(|l| l.starts_with("## ")).collect();
+        assert_eq!(
+            sections,
+            [
+                "## Description",
+                "## Sub-tasks",
+                "## Links",
+                "## Attachments",
+                "## Comments (1-1 of 1, oldest first)"
+            ]
+        );
+
+        let (code, text, err) = sgw_agent(&cli, &[&show[..], &["--format", "text"]].concat()).await;
+        assert_eq!(code, 0, "{err}");
+        for l in [
+            "OPS-1  [Task] summary of OPS-1\nstatus: Open  priority: Medium\nassignee:   reporter: \nlabels: public\ncreated:   updated: 2026-12-01T00:00:00.000+0000\nresolution: Fixed (2026-12-02T10:00:00.000+0000)\ncomponents: API\nfix versions: 1.0\naffects versions: リリース2\ndue: 2026-12-10\nparent: OPS-3 [Open] summary of OPS-3\n\ndescription:\n",
+            "\nsub-tasks:\n- OPS-4 [In Progress] summary of OPS-4\n- 1 sub-task outside the target\n",
+            "\nlinks:\n- is blocked by OPS-4 [In Progress] summary of OPS-4\n- 2 links to issues outside the target\n",
+            "\nattachments:\n- shot.png (2048 bytes, Ann, 2026-12-01T09:00:00.000+0000)\n",
+            "\ncomments 1-1 of 1, oldest first:\n\n--- Ann at c\na comment",
+        ] {
+            assert!(text.contains(l), "cloud {cloud}: {l}\n{text}");
+        }
+        // plain: Cloud's ADF as text, Data Center's text as Jira has it
+        let desc = if cloud {
+            "Plan\n\ndo it\n\n## Comments"
+        } else {
+            "h1. Plan\n*do it*\n\n## Comments"
+        };
+        assert!(
+            text.contains(&format!("\ndescription:\n{desc}\n")),
+            "{text}"
+        );
+        assert_eq!(outside_named(&text), None, "{text}");
+
+        let (code, raw, err) = sgw_agent(&cli, &[&show[..], &["--format", "raw"]].concat()).await;
+        assert_eq!(code, 0, "{err}");
+        if cloud {
+            assert!(
+                raw.contains("\"type\": \"heading\"") && raw.contains("\"text\": \"do it\""),
+                "{raw}"
+            );
+        } else {
+            assert!(raw.contains("\ndescription:\nh1. Plan\n*do it*\n"), "{raw}");
+        }
+        assert_eq!(outside_named(&raw), None, "{raw}");
+
+        let (code, js, err) = sgw_agent(&cli, &[&show[..], &["--json"]].concat()).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(outside_named(&js), None, "{js}");
+        let v: Value = serde_json::from_str(&js).unwrap();
+        let it = &v["items"][0];
+        assert_eq!(it["format"], "markdown");
+        assert_eq!(it["resolution"], "Fixed");
+        assert_eq!(it["components"], json!(["API"]));
+        assert_eq!(it["fix_versions"], json!(["1.0"]));
+        assert_eq!(it["affects_versions"], json!(["リリース2"]));
+        assert_eq!(it["due"], "2026-12-10");
+        assert_eq!(
+            it["parent"],
+            json!({"key": "OPS-3", "summary": "summary of OPS-3", "status": "Open"})
+        );
+        assert_eq!(
+            it["subtasks"],
+            json!([{"key": "OPS-4", "summary": "summary of OPS-4", "status": "In Progress"}])
+        );
+        assert_eq!(
+            it["links"],
+            json!([{"key": "OPS-4", "summary": "summary of OPS-4", "status": "In Progress", "type": "is blocked by"}])
+        );
+        assert_eq!(
+            it["outside_target"],
+            json!({"parent": 0, "subtasks": 1, "links": 2})
+        );
+        assert_eq!(it["attachments"][0]["name"], "shot.png");
+        assert_eq!(it["attachments"][0]["size"], 2048);
+
+        let asked = r.jira.lock().unwrap().seen.len();
+        let (code, out, err) = sgw_agent(&cli, &[&show[..], &["--format", "html"]].concat()).await;
+        assert_ne!(code, 0, "{out}");
+        assert!(
+            err.contains("--format \"html\": markdown, text or raw"),
+            "{err}"
+        );
+        assert_eq!(r.jira.lock().unwrap().seen.len(), asked);
+    }
+}
+
+/// A parent outside the target (excluded by its label) is said as one, never named, also where
+/// the target's `fields` names `parent`, `subtasks` or `issuelinks`; an issue
+/// without related issues asks Jira no search for them; and when Jira refuses the lookup, they
+/// are counted, and `show` still answers.
+#[tokio::test]
+async fn a_parent_outside_the_target_is_counted_and_a_refused_lookup_counts_all() {
+    for cloud in [true, false] {
+        // a target naming the related fields in `fields` does not get them another way
+        let r = start_with(
+            cloud,
+            None,
+            "        ops-f: { project: OPS, read_exclude_labels: [secret], fields: [parent, subtasks, issuelinks], allow: [read, update] }\n",
+        )
+        .await;
+        related_issue(&r, cloud);
+        let cli = agent_cli(&r.f).await;
+        let sub_out = stub(&r, "OPS-2");
+        r.jira.lock().unwrap().issues.get_mut("OPS-4").unwrap()["fields"]["parent"] = sub_out;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira", "issue", "show", "--target", "ops", "--key", "OPS-4", "--format", "text",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("\nparent: an issue outside the target\n"),
+            "{out}"
+        );
+        assert_eq!(outside_named(&out), None, "{out}");
+        for format in ["markdown", "text", "raw"] {
+            let (code, out, err) = sgw_agent(
+                &cli,
+                &[
+                    "jira", "issue", "show", "--target", "ops-f", "--key", "OPS-1", "--format",
+                    format,
+                ],
+            )
+            .await;
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(outside_named(&out), None, "{format}: {out}");
+        }
+
+        // no related issues: no lookup
+        let before = r.jira.lock().unwrap().seen.len();
+        let (code, _, err) = sgw_agent(
+            &cli,
+            &["jira", "issue", "show", "--target", "ops", "--key", "OPS-3"],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(!r.jira.lock().unwrap().seen[before..]
+            .iter()
+            .any(|s| s.method == "POST"));
+
+        // the lookup refused (a query Jira does not take): all counted
+        r.jira.lock().unwrap().refuse_lookup = true;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira", "issue", "show", "--target", "ops", "--key", "OPS-1", "--format", "text",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("\nparent: an issue outside the target\n")
+                && out.contains("- 2 sub-tasks outside the target\n")
+                && out.contains("- 3 links to issues outside the target\n")
+                && !out.contains("OPS-4")
+                && !out.contains("OPS-3 ["),
+            "{out}"
+        );
     }
 }
