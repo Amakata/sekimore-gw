@@ -1949,7 +1949,8 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
     ];
     let (code, out, err) = sgw_agent(&cli, &list).await;
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("\"items\": []"), "{out}");
+    // #709: a line saying nothing came back, not the empty list as JSON
+    assert!(out.starts_with("(no results)\n"), "{out}");
     assert!(out.trim_end().ends_with("more: --offset 2"), "{out}");
     let (code, out, err) = sgw_agent(&cli, &[&list[..], &["--offset", "2"]].concat()).await;
     assert_eq!(code, 0, "{err}");

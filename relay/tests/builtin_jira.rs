@@ -1557,7 +1557,8 @@ async fn every_page_of(
             assert!(line.starts_with(&format!("{k} ")), "{shown}");
         }
         if ks.is_empty() {
-            assert!(shown.contains("\"items\": []"), "{shown}");
+            // #709: a line saying so, not the empty list as JSON
+            assert!(shown.starts_with("(no results)"), "{shown}");
         }
         pages.push(keys(&resp));
         items.extend(

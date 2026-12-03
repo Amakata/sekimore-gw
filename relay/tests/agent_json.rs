@@ -137,6 +137,9 @@ fn json_stdout_is_one_document_whatever_the_message() {
         match what {
             "more" => assert_eq!(stdout, "1 Home\nmore: --next 34\n"),
             "tree" => assert_eq!(stdout, "1 Home\n  2 Sub\ndates read in Asia/Tokyo\n"),
+            // #709: nothing came back: a line saying so, then the message
+            "empty" => assert_eq!(stdout, "(no results)\n"),
+            "empty with more" => assert_eq!(stdout, "(no results)\nmore: --next 34\n"),
             _ => {}
         }
     }

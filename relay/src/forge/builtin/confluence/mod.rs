@@ -318,6 +318,18 @@ fn search_text(t: &str) -> Result<String, WireError> {
     Ok(out.join(" "))
 }
 
+/// #709: what an empty search says when a wildcard follows a word not in Latin letters
+const CJK_HINT: &str = "nothing found; a * after a word in Japanese, Chinese or Korean matches nothing in Confluence's search: search for the word itself, or a \"phrase\"";
+
+/// #709: whether `--text` has a `*` or `?` right after a character that is not ASCII
+/// (`テスト*`): Confluence's search splits such text into single characters, and the wildcard
+/// then matches nothing.
+fn cjk_wildcard(t: &str) -> bool {
+    let cs: Vec<char> = t.chars().collect();
+    cs.windows(2)
+        .any(|w| matches!(w[1], '*' | '?') && !w[0].is_ascii() && w[0].is_alphanumeric())
+}
+
 /// #699: what `page show` returns at a time, in characters, by default and at most
 const SHOW_MAX: usize = 30_000;
 const SHOW_MAX_MAX: i64 = 200_000;
@@ -643,6 +655,8 @@ impl Confluence {
         let returned = items.len() + found.skipped;
         let message = if kept == 0 && returned > 0 {
             Some(all_left_out(returned, next.as_deref(), more))
+        } else if returned == 0 && text.is_some_and(cjk_wildcard) {
+            Some(CJK_HINT.to_string())
         } else {
             match next {
                 Some(c) => Some(format!("There is more: add --cursor {c}")),
@@ -701,11 +715,19 @@ impl Confluence {
             .iter()
             .map(|n| {
                 let data = if children {
+                    // #709: a line a child, as a listing prints
+                    let line = match n.children {
+                        Some(0) => format!("{} {}", n.page.id, n.page.title),
+                        Some(1) => format!("{} {} (1 child)", n.page.id, n.page.title),
+                        Some(c) => format!("{} {} ({c} children)", n.page.id, n.page.title),
+                        None => format!("{} {} (children not read)", n.page.id, n.page.title),
+                    };
                     json!({
                         "id": n.page.id,
                         "title": n.page.title,
                         "children": n.children,
                         "has_children": n.children.map(|c| c > 0),
+                        "line": line.replace(|c: char| c.is_control(), " "),
                     })
                 } else {
                     tree::data(n)
@@ -804,10 +826,9 @@ impl Confluence {
         data[key] = json!(shown);
         data["offset"] = json!(offset);
         let part = end < size || offset > 0;
-        if part {
-            // not the whole page: not a body to send back as it is
-            data["complete"] = json!(false);
-        }
+        // #709: whether this reaches the page's end: true for the whole page and for the last
+        // part, false while more remains (a last part is still a part: see `offset`)
+        data["complete"] = json!(end >= size);
         let message = part.then(|| {
             let mut m = format!("page {id} is {size} characters; this is {offset} to {end}");
             if end < size {
@@ -1055,17 +1076,17 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `complete: false`; compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max` (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--storage] [--offset <n>] [--max <n>] [--outline]` shows a page as text, 30000 characters at a time: its `size` and the message say where the next part starts (`--offset`), and a part carries `complete: false` while more remains, and the last one (or the whole page) `complete: true`; compare `version` across parts, and start over if it changed. `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max` (target, read)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth` and `children`; with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
-             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused (target, read)\n\
+             - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` after a Japanese, Chinese or Korean word matches nothing: search for the word or a phrase (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
              A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
-             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with `complete: false` is a part, never a body to send back on its own; join every part, each of the same `version`, and send the whole. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
+             `--body` is Confluence storage format (XHTML). Get a page's with `page show --storage`, and pass the version it shows as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with an `offset` above 0 or `complete: false` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole. The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
     }
 

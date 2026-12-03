@@ -341,10 +341,12 @@ pub async fn run(call: Call) -> anyhow::Result<i32> {
 }
 
 /// #670: a reply whose every item carries a `line` (`page tree`): those lines, one under the
-/// other, as the drawn tree. `None`: not such a reply.
+/// other, as the drawn tree. #709: no items at all, [`NOTHING`]: an empty listing reads as a
+/// listing, whatever kind of item it would have held. `None`: not such a reply.
 fn lines_of(items: &[Value]) -> Option<String> {
+    // #709: nothing came back: one line saying so, as a listing with results prints lines
     if items.is_empty() {
-        return None;
+        return Some(NOTHING.to_string());
     }
     let lines: Option<Vec<&str>> = items.iter().map(|i| i["line"].as_str()).collect();
     // a line is one line: a newline inside one (a title, say) would draw a page that is not there
@@ -356,6 +358,9 @@ fn lines_of(items: &[Value]) -> Option<String> {
             .join("\n"),
     )
 }
+
+/// #709: what an empty reply prints, without `--json`
+pub const NOTHING: &str = "(no results)";
 
 /// #671: a reply held to a target carries its items in `raw` and, when there is more, a message
 /// with the cursor. Both are printed: the items first, then the message. `print_response` shows
@@ -496,16 +501,14 @@ mod tests {
         };
         assert!(render_target_reply(&plain, false).is_none());
 
-        // every item of the page held back: the cursor still shows, with the empty list
+        // every item of the page held back: the cursor still shows, after a line saying so
+        // (#709: not the empty list as JSON)
         let none_kept = crate::api::types::ApiResponse {
             raw: Some(serde_json::json!({"target": "ops", "items": []})),
             ..resp.clone()
         };
         let text = render_target_reply(&none_kept, false).unwrap();
-        assert!(
-            text.contains("\"items\": []") && text.ends_with("more: --next 34"),
-            "{text}"
-        );
+        assert_eq!(text, "(no results)\nmore: --next 34");
 
         // a sidecar of one's own whose data has an `items` of its own prints as before
         let own = crate::api::types::ApiResponse {
@@ -579,12 +582,13 @@ mod tests {
             ..tricky.clone()
         };
         assert!(render_target_reply(&mixed, false).unwrap().starts_with('{'));
-        // nothing in the tree: the empty list, as JSON
+        // #709: nothing in the tree: one line saying so; --json, the empty list
         let empty = crate::api::types::ApiResponse {
             raw: Some(serde_json::json!({"target": "hb", "items": []})),
             ..tricky
         };
-        assert!(render_target_reply(&empty, false)
+        assert_eq!(render_target_reply(&empty, false).unwrap(), NOTHING);
+        assert!(render_target_reply(&empty, true)
             .unwrap()
             .contains("\"items\": []"));
     }
