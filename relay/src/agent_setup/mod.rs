@@ -72,7 +72,10 @@ impl Settings {
             ssh_keygen: var("SEKIMORE_SSH_KEYGEN").unwrap_or_else(|| "ssh-keygen".into()),
             ssh_keyscan: var("SEKIMORE_SSH_KEYSCAN").unwrap_or_else(|| "ssh-keyscan".into()),
             ssh_add: var("SEKIMORE_SSH_ADD").unwrap_or_else(|| "ssh-add".into()),
+            // a test's directory, never root's: `sudo -E` hands the agent user's environment
+            // through, and root would install wherever it named
             agent_bin_dir: var("SEKIMORE_AGENT_BIN_DIR")
+                .filter(|_| !is_root())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/opt/sekimore/bin")),
         }
