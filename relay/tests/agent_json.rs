@@ -213,15 +213,15 @@ fn a_show_prints_one_line_then_its_text() {
         (
             page("markdown", "text", "(the child pages of this page)\n"),
             // a text that may come in parts is printed as it is
-            "12  Index  (31 characters)\n(the child pages of this page)\n\n",
+            "12  Index  (v4, 31 characters, complete)\n(the child pages of this page)\n\n",
         ),
         (
             page("text", "text", "(the child pages of this page)"),
-            "12  Index  (30 characters)\n(the child pages of this page)\n",
+            "12  Index  (v4, 30 characters, complete)\n(the child pages of this page)\n",
         ),
         (
             page("raw", "storage", macro_only),
-            "12  Index  (41 characters)\n<ac:structured-macro ac:name=\"children\"/>\n",
+            "12  Index  (v4, 41 characters, complete)\n<ac:structured-macro ac:name=\"children\"/>\n",
         ),
     ];
     for (item, want) in cases {

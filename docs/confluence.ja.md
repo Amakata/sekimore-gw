@@ -103,7 +103,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 | コマンド | 権限 |
 |---|---|
-| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す） | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す）。`--json` なしでは本文の前に 1 行、`<id>  <タイトル>  (v<版>, <size> characters, complete)`、一部分なら `(v<版>, part: characters <開始> to <終わり> of <size>)`、最後の部分には `complete` を付ける（#745）。`--json` ならすべての項目（`parent`、`labels`、`space`、`attachments` など） | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る。日本語・中国語・韓国語の語の直後の `*` は何にも一致しない（Confluence の検索はその文字列を 1 文字ずつに分ける）。全角の `＊` はワイルドカードではない。語そのものかフレーズで探す。結果が空ならそう伝える | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`） | `read` |

@@ -136,8 +136,9 @@ component 30001 API
   headings start at `####`; a body line that reads as `#` to `###` (a space or a tab after it),
   as a fence, or as a `---` / `===` line under text is escaped or set apart, so a body cannot
   forge a section. Link targets and image names are percent-encoded or stripped of what would
-  end them. HTML entities in a body (`&lt;`, `&amp;`, `&#39;`, `&#x3C;`) are decoded, outside
-  code, before it is converted (#745); then a `<` that could open a tag or an autolink is
+  end them. HTML entities in Data Center's wiki markup (`&lt;`, `&amp;`, `&#39;`, `&#x3C;`) are
+  decoded, outside code, before it is converted (#745); Cloud's ADF text is plain text, an
+  entity in it printed as typed. Then a `<` that could open a tag or an autolink is
   printed as `&lt;` (`a <- b` stays as written) and an `&` that would read as an entity as `\&`,
   and bidirectional, zero-width and line-separator
   characters are dropped. A table shows at most 64 columns, and a body at most 200,000

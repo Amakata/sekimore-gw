@@ -3647,13 +3647,15 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             "{dep:?} {printed}"
         );
         assert_eq!(item["complete"], true, "{dep:?} {item}");
-        // #745: one line naming it and its size, then the text; no JSON
+        // #745: one line naming it, its version (what `page update --version` takes), size and
+        // that it is complete, then the text; no JSON
         let first = printed.lines().next().unwrap();
         assert_eq!(
             first,
             format!(
-                "11  {}  ({} characters)",
+                "11  {}  (v{}, {} characters, complete)",
                 item["title"].as_str().unwrap(),
+                item["version"],
                 item["size"]
             ),
             "{dep:?} {printed}"
