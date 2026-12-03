@@ -464,7 +464,9 @@ issue: one item, held to the target where the item that owns it is.
 
 `sgw-agent` adds `--out <path>` and `--force` of its own, never sent. Files are written under
 one directory only: `~/sekimore-files` (made 0700), or `SEKIMORE_FILES_DIR` set in the image;
-never the workspace, never where an argument points outside it.
+never the workspace, never where an argument points outside it. A files directory that is a link
+is refused. (The variable is read from the environment: the agent's own shell can set it too, so
+it keeps files out of the workspace by default, not against an agent that means otherwise.)
 
 - text without `--out` prints as an item's text does (control characters, bidirectional
   overrides and invisible marks left out, line breaks and tabs kept);
@@ -477,8 +479,8 @@ never the workspace, never where an argument points outside it.
   `--force` writes beside it and renames over it: a link there is replaced, not followed;
 - `--json` prints one JSON document: the text in it, or where the file was written (`out`, the
   full path) and how many bytes (`written`);
-- a command that returns a file waits 150 s for the gateway, which waits 120 s for the sidecar;
-  a download has until 110 s after the call started.
+- a command that returns a file waits 250 s for the gateway, which waits up to 120 s for each of
+  `/locate` and `/command`; a download has until 110 s after its call started.
 
 A built-in returns at most `relay.sidecars.<name>.attachment_max` bytes (default 20 MiB, at
 most 23 MiB, so the base64 fits the 32 MiB the gateway reads from a sidecar); one larger is

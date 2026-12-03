@@ -266,12 +266,12 @@ const JSON_ARG: &str = "json";
 const OUT_ARG: &str = FILE_ARGS[0];
 const FORCE_ARG: &str = FILE_ARGS[1];
 
-/// #685: how long the CLI waits for a command that returns a file: longer than the gateway
-/// waits for the sidecar ([`crate::forge::sidecar::CALL_TIMEOUT`]), so the gateway's answer,
-/// even a timeout, is what the agent gets.
-pub const FILE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(150);
+/// #685: how long the CLI waits for a command that returns a file: longer than the gateway can
+/// take, `/locate` and `/command` each up to [`crate::forge::sidecar::CALL_TIMEOUT`], so the
+/// gateway's answer, even a timeout, is what the agent gets.
+pub const FILE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(250);
 const _: () =
-    assert!(FILE_CALL_TIMEOUT.as_secs() > crate::forge::sidecar::CALL_TIMEOUT.as_secs() + 10);
+    assert!(FILE_CALL_TIMEOUT.as_secs() >= 2 * crate::forge::sidecar::CALL_TIMEOUT.as_secs() + 10);
 
 /// #685: what to do with the file a command returns.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -620,9 +620,13 @@ fn place_under(base: &Path, rel: &Path, create: bool) -> anyhow::Result<PathBuf>
     Ok(dir.join(rel.file_name().unwrap_or_default()))
 }
 
+/// A directory at `d`, made 0700 when nothing is there. Anything else there — a file, a link
+/// (to the workspace, say) — is refused.
 fn make_dir(d: &Path) -> anyhow::Result<()> {
-    if std::fs::symlink_metadata(d).is_ok() {
-        return Ok(());
+    match std::fs::symlink_metadata(d) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => anyhow::bail!("{} is not a directory (a link is not taken)", d.display()),
+        Err(_) => {}
     }
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]

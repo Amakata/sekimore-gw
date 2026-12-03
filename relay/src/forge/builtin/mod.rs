@@ -409,10 +409,8 @@ impl Upstream {
         let left = CALL_DEADLINE
             .checked_sub(self.started.elapsed())
             .filter(|d| d.as_secs() >= 1)
-            .ok_or_else(|| {
-                self.note("not started: the call's time was spent");
-                timed_out()
-            })?;
+            // nothing is sent, so there is no call of its own to note it on
+            .ok_or_else(timed_out)?;
         let (resp, host) = self
             .request(Method::GET, path, headers, None, Some(left))
             .await
