@@ -62,7 +62,8 @@ impl Builtin for Echo {
              - `sgw-agent {name} ping --text <text>` echoes the text [echo:ping]\n\
              - `sgw-agent {name} item list --target <name> --path <a/b>...` lists an item per path (target, read)\n\
              - `sgw-agent {name} item show --target <name> --path <a/b>` shows one (target, read)\n\
-             - `sgw-agent {name} item add --target <name> --path <a/b> --text <text>` adds one (target, write)\n"
+             - `sgw-agent {name} item add --target <name> --path <a/b> --text <text>` adds one (target, write)\n\
+             - `sgw-agent {name} item text --target <name> --path <a/b> --text <text> [--offset <n>] [--max <n>] [--outline]` shows the text a part at a time; its `# ` lines are headings (target, read)\n"
         )
     }
 
@@ -102,6 +103,21 @@ impl Builtin for Echo {
                 about: "Show an item".into(),
                 permission: "read".into(),
                 args: vec![path(true)],
+                target: true,
+                locate: true,
+            },
+            // #727: a long text, cut into parts by the gateway after masking
+            CommandSpec {
+                name: "item text".into(),
+                about: "Show a text a part at a time".into(),
+                permission: "read".into(),
+                args: vec![
+                    path(true),
+                    arg("text", "The text", ArgKind::String, true),
+                    arg("offset", "Where the part starts", ArgKind::Int, false),
+                    arg("max", "The part's length", ArgKind::Int, false),
+                    arg("outline", "Its headings only", ArgKind::Bool, false),
+                ],
                 target: true,
                 locate: true,
             },
@@ -165,6 +181,35 @@ impl Builtin for Echo {
                 )],
                 ..Outcome::default()
             },
+            "item text" => {
+                let text = call.arg_str("text").unwrap_or_default();
+                // a heading is a line that starts with `# `, at its offset in characters
+                let mut headings = Vec::new();
+                let mut at = 0usize;
+                for line in text.split_inclusive('\n') {
+                    if line.starts_with("# ") {
+                        headings.push(at);
+                    }
+                    at += line.chars().count();
+                }
+                let int = |k: &str| call.args.get(k).and_then(Value::as_u64);
+                Outcome {
+                    items: vec![item(
+                        path,
+                        json!({"path": path, "text": text, "slice": {
+                            "key": "text",
+                            "offset": int("offset"),
+                            "max": int("max").unwrap_or(30_000),
+                            "label": format!("item {path}"),
+                            "noun": "item",
+                            "next": " (--outline for its headings)",
+                            "outline": call.args.get("outline").and_then(Value::as_bool) == Some(true),
+                            "headings": headings,
+                        }}),
+                    )],
+                    ..Outcome::default()
+                }
+            }
             "item add" => Outcome {
                 message: Some(format!("added {path} on {}", call.target()?.name)),
                 items: vec![item(

@@ -481,3 +481,146 @@ fn redact_test_shows_the_masked_text_and_the_counts_by_rule() {
         "{stderr}"
     );
 }
+
+// ---- #727: a long text masked whole, then cut into parts ------------------------------------
+
+/// A text with a token, a key/value pair and a private key block, and headings.
+fn long_text() -> String {
+    format!(
+        "# Intro\nsome words here\npassword: {SECRET}\n# Keys\nthe token {GH} is here\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----\n# End\nlast line\n"
+    )
+}
+
+/// `sgw-agent echo item text … --json`, as one document.
+async fn text_part(cli: &AgentCli, text: &str, more: &[&str]) -> Value {
+    let mut args = vec![
+        "echo", "item", "text", "--target", "ops", "--path", "ops/a", "--text", text, "--json",
+    ];
+    args.extend(more);
+    let (code, out, err) = sgw_agent(cli, &args).await;
+    assert_eq!(code, 0, "{more:?}: {err}");
+    serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_across_a_cut_is_masked_in_every_part_and_the_parts_join() {
+    let r = start("redact: secrets", "").await;
+    let cli = agent_cli(&r.f).await;
+    let text = long_text();
+    let whole = sekimore_relay::redact::Redactor::always(None, None)
+        .unwrap()
+        .mask(&text, &mut Default::default());
+    for max in [7usize, 16, 25, 60] {
+        let mut joined = String::new();
+        let mut offset = 0usize;
+        loop {
+            let doc = text_part(
+                &cli,
+                &text,
+                &["--offset", &offset.to_string(), "--max", &max.to_string()],
+            )
+            .await;
+            let all = doc.to_string();
+            for s in [SECRET, "Hunter", "22x", &GH[..10], "MIIEvQ", "BADANB"] {
+                assert!(!all.contains(s), "max {max} at {offset}: {s} in {all}");
+            }
+            let item = &doc["items"][0];
+            assert_eq!(item["size"], whole.chars().count());
+            assert_eq!(item["offset"], offset);
+            let part = item["text"].as_str().unwrap();
+            joined.push_str(part);
+            offset += part.chars().count();
+            let m = doc["message"].as_str().unwrap_or_default();
+            if offset < whole.chars().count() {
+                assert!(
+                    m.contains(&format!("the next part: --offset {offset}")),
+                    "{m}"
+                );
+                assert_eq!(item["complete"], false);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(joined, whole, "max {max}");
+    }
+    // the masks are counted to the agent and audited, by what each part shows
+    let a = audit(&r);
+    assert!(a.contains("secrets_masked") && !a.contains(SECRET), "{a}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_outline_points_at_headings_of_the_masked_text() {
+    let r = start("redact: secrets", "").await;
+    let cli = agent_cli(&r.f).await;
+    let text = long_text();
+    let doc = text_part(&cli, &text, &["--outline"]).await;
+    let outline = doc["items"][0]["outline"].as_array().unwrap().clone();
+    assert_eq!(
+        outline
+            .iter()
+            .map(|o| o["heading"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["# Intro", "# Keys", "# End"]
+    );
+    assert!(doc["message"].as_str().unwrap().contains("3 headings"));
+    // a part from each offset starts with its heading
+    for o in &outline {
+        let at = o["offset"].as_u64().unwrap().to_string();
+        let part = text_part(&cli, &text, &["--offset", &at, "--max", "5"]).await;
+        let t = part["items"][0]["text"].as_str().unwrap();
+        assert!(o["heading"].as_str().unwrap().starts_with(t), "{at}: {t:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_masking_off_a_part_is_what_it_was() {
+    let r = start("", "").await;
+    let cli = agent_cli(&r.f).await;
+    let text = long_text();
+    let size = text.chars().count();
+    let (a, b) = (10usize, 40usize);
+    let doc = text_part(
+        &cli,
+        &text,
+        &["--offset", &a.to_string(), "--max", &(b - a).to_string()],
+    )
+    .await;
+    let part: String = text.chars().skip(a).take(b - a).collect();
+    assert_eq!(
+        doc,
+        json!({"target": "ops", "items": [{"path": "ops/a", "text": part, "size": size, "offset": a, "complete": false}],
+               "message": format!("item ops/a is {size} characters; this is {a} to {b}; the next part: --offset {b} (--outline for its headings)")})
+    );
+    // without --json: the item, then the message, as before
+    let (code, out, _) = sgw_agent(
+        &cli,
+        &[
+            "echo", "item", "text", "--target", "ops", "--path", "ops/a", "--text", &text,
+            "--offset", "10", "--max", "30",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0);
+    assert!(out.ends_with(&format!("item ops/a is {size} characters; this is 10 to 40; the next part: --offset 40 (--outline for its headings)\n")), "{out}");
+    assert!(
+        out.contains(&serde_json::to_string(&part).unwrap()[1..10]),
+        "{out}"
+    );
+    // the whole text: no part, no message; an offset past the end is refused with the size
+    let doc = text_part(&cli, &text, &[]).await;
+    assert_eq!(doc["items"][0]["text"], text);
+    assert!(doc.get("message").is_none());
+    let (code, _, err) = sgw_agent(
+        &cli,
+        &[
+            "echo", "item", "text", "--target", "ops", "--path", "ops/a", "--text", "abc",
+            "--offset", "4",
+        ],
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("--offset: 0 to 3, the item's size in characters"),
+        "{err}"
+    );
+}

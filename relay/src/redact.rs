@@ -625,10 +625,18 @@ pub fn notice(n: usize) -> String {
 
 /// A span to mask: byte offsets, and the rule that found it.
 #[derive(Debug, Clone)]
-struct Span {
-    start: usize,
-    end: usize,
-    rule: String,
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+    pub rule: String,
+}
+
+/// #727: a text masked, and each span of the original that became one [`PLACEHOLDER`], in order
+/// and apart (byte offsets into the original).
+#[derive(Debug, Clone)]
+pub struct Masked {
+    pub text: String,
+    pub spans: Vec<Span>,
 }
 
 /// The rules of one built-in, compiled.
@@ -763,23 +771,46 @@ impl Redactor {
     }
 
     /// [`Self::mask`] with the work the name rules may take.
-    fn mask_within(&self, text: &str, mut budget: usize, counts: &mut Counts) -> String {
+    fn mask_within(&self, text: &str, budget: usize, counts: &mut Counts) -> String {
+        let m = self.mask_mapped_within(text, budget);
+        for s in &m.spans {
+            counts.add(&s.rule);
+        }
+        m.text
+    }
+
+    /// #727: [`Self::mask`], with where each mask is: what a text cut into parts after masking
+    /// needs, to place the parts and the headings in the masked text.
+    pub fn mask_mapped(&self, text: &str) -> Masked {
+        self.mask_mapped_within(text, text.len().saturating_mul(WORK_PER_BYTE) + WORK_BASE)
+    }
+
+    fn mask_mapped_within(&self, text: &str, mut budget: usize) -> Masked {
         let mut spans = Vec::new();
         self.pattern_spans(text, &mut spans);
         if self.key_value_spans(text, &mut spans, &mut budget).is_err() {
             // more work than a text of this size should take: shown as nothing rather than
             // shown unchecked
-            if text.contains(PLACEHOLDER) && text.trim() == PLACEHOLDER {
-                return text.to_string();
+            if text.trim() == PLACEHOLDER {
+                return Masked {
+                    text: text.to_string(),
+                    spans: Vec::new(),
+                };
             }
-            counts.add("unchecked");
-            return PLACEHOLDER.to_string();
+            return Masked {
+                text: PLACEHOLDER.to_string(),
+                spans: vec![Span {
+                    start: 0,
+                    end: text.len(),
+                    rule: "unchecked".into(),
+                }],
+            };
         }
         self.macro_parameter_spans(text, &mut spans);
         self.pipe_table_spans(text, &mut spans);
         self.bare_pipe_cell_spans(text, &mut spans);
         self.xhtml_table_spans(text, &mut spans);
-        self.apply(text, spans, counts)
+        self.apply(text, spans)
     }
 
     /// Every string in `v` masked; a string under a key that names a secret masked whole, and so
@@ -1117,7 +1148,7 @@ impl Redactor {
 
     /// The spans kept (not allowed, not already the placeholder), overlaps joined, and the text
     /// with each replaced by the placeholder.
-    fn apply(&self, text: &str, mut spans: Vec<Span>, counts: &mut Counts) -> String {
+    fn apply(&self, text: &str, mut spans: Vec<Span>) -> Masked {
         let held: Vec<(usize, usize)> = text
             .match_indices(PLACEHOLDER)
             .map(|(i, p)| (i, i + p.len()))
@@ -1132,7 +1163,10 @@ impl Redactor {
             s.start < s.end && !overlaps_held(s) && !self.allowed(&text[s.start..s.end])
         });
         if spans.is_empty() {
-            return text.to_string();
+            return Masked {
+                text: text.to_string(),
+                spans,
+            };
         }
         spans.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
         let mut merged: Vec<Span> = Vec::new();
@@ -1147,11 +1181,13 @@ impl Redactor {
         for s in &merged {
             out.push_str(&text[at..s.start]);
             out.push_str(PLACEHOLDER);
-            counts.add(&s.rule);
             at = s.end;
         }
         out.push_str(&text[at..]);
-        out
+        Masked {
+            text: out,
+            spans: merged,
+        }
     }
 }
 
