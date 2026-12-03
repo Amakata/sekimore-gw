@@ -419,8 +419,8 @@ pub fn referenced_attachments(src: &str) -> Vec<String> {
                         open = Some(f);
                     }
                 }
-                // inside `ri:attachment`: the file is that page's
-                "ri:page" | "ri:blog-post" => open = None,
+                // inside `ri:attachment`: the file is that page's (or that content's)
+                "ri:page" | "ri:blog-post" | "ri:content-entity" => open = None,
                 "ac:structured-macro" if !closed => {
                     drawio = matches!(t.attr("ac:name"), Some("drawio" | "drawio-sketch"));
                 }

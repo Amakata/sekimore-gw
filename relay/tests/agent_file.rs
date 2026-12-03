@@ -59,8 +59,8 @@ struct Out {
     calls: usize,
 }
 
-/// `sgw-agent wiki attachment get --target docs --page 12 <args>` in `cwd`, against a relay that
-/// answers with `items` (and `message`).
+/// `sgw-agent wiki attachment get --target docs --page 12 <args>` in `cwd`, files under
+/// `cwd/files`, against a relay that answers with `items` (and `message`).
 fn run(cwd: &Path, items: Value, message: Option<&str>, args: &[&str]) -> Out {
     let mut reply = json!({"ok": true, "raw": {"target": "docs", "items": items}});
     if let Some(m) = message {
@@ -100,6 +100,8 @@ fn run(cwd: &Path, items: Value, message: Option<&str>, args: &[&str]) -> Out {
         .env("SEKIMORE_RELAYS_FILE", &relays)
         .env("SEKIMORE_AGENT_ENV_FILE", &env_file)
         .env("SEKIMORE_LANG", "en")
+        .env("SEKIMORE_FILES_DIR", cwd.join("files"))
+        .env("HOME", cwd)
         .args([
             "wiki",
             "attachment",
@@ -130,15 +132,17 @@ fn text_item() -> Value {
             "size": TEXT.len(), "text": TEXT}])
 }
 
-fn binary_item() -> Value {
-    json!([{"id": "att8", "name": "shot.png", "media_type": "image/png", "size": BYTES.len(),
+fn binary_item(name: &str) -> Value {
+    json!([{"id": "att8", "name": name, "media_type": "image/png", "size": BYTES.len(),
             "content_base64": base64::engine::general_purpose::STANDARD.encode(BYTES)}])
 }
 
-/// The files in `dir`, sorted.
+/// The files in `dir`, sorted; none when it is not there.
 fn files(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir)
-        .unwrap()
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = rd
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     v.sort();
@@ -146,59 +150,88 @@ fn files(dir: &Path) -> Vec<String> {
 }
 
 #[test]
-fn text_prints_and_is_written_byte_for_byte() {
+fn text_prints_and_is_written_byte_for_byte_under_the_files_directory() {
     let cwd = tempfile::tempdir().unwrap();
     let o = run(cwd.path(), text_item(), None, &[]);
     assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
     assert!(o.stdout.contains("\"name\": \"notes.md\""), "{}", o.stdout);
     assert!(o.stdout.ends_with("# Notes\nline two\n"), "{:?}", o.stdout);
     assert!(
-        files(cwd.path()).is_empty(),
+        files(&cwd.path().join("files")).is_empty(),
         "nothing is written without --out"
     );
 
     let o = run(cwd.path(), text_item(), Some("note"), &["--out", "n.md"]);
     assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let at = cwd.path().join("files/n.md");
     assert_eq!(
         o.stdout,
-        format!("wrote n.md ({} bytes, text/markdown)\nnote\n", TEXT.len()),
-        "{}",
-        o.stdout
+        format!(
+            "wrote {} ({} bytes, text/markdown)\nnote\n",
+            at.display(),
+            TEXT.len()
+        )
     );
     // the CR and the trailing blank line are kept: the file is the attachment's bytes
+    assert_eq!(std::fs::read(&at).unwrap(), TEXT.as_bytes());
     assert_eq!(
-        std::fs::read(cwd.path().join("n.md")).unwrap(),
-        TEXT.as_bytes()
+        files(cwd.path()),
+        ["files"],
+        "nothing in the working directory"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(cwd.path().join("files"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 }
 
+/// A file that is not text goes under the files directory by its own name, made safe; never to
+/// the terminal, with `--json` or not.
 #[test]
-fn binary_needs_out_and_is_never_written_on_its_own() {
+fn binary_is_written_by_its_safe_name_never_printed() {
     let cwd = tempfile::tempdir().unwrap();
-    let o = run(cwd.path(), binary_item(), None, &[]);
-    assert_eq!(o.code, Some(1), "{}", o.stdout);
-    assert!(
-        o.stderr.contains(
-            "shot.png is image/png, 11 bytes, not text: write it to a file with --out <path>"
-        ),
-        "{}",
-        o.stderr
-    );
-    assert!(o.stdout.is_empty(), "{}", o.stdout);
-    assert!(files(cwd.path()).is_empty(), "{:?}", files(cwd.path()));
-
-    std::fs::create_dir(cwd.path().join("sub")).unwrap();
-    let o = run(cwd.path(), binary_item(), None, &["--out", "sub/s.png"]);
+    let base = cwd.path().join("files");
+    for (name, safe) in [
+        ("shot.png", "shot.png"),
+        ("../../.bashrc", "bashrc"),
+        ("a/b\\c:d*e.png", "c_d_e.png"),
+        ("..", "attachment"),
+    ] {
+        let o = run(cwd.path(), binary_item(name), None, &[]);
+        assert_eq!(o.code, Some(0), "{name}: {}", o.stderr);
+        let at = base.join(safe);
+        assert!(
+            o.stdout
+                .starts_with(&format!("wrote {} (11 bytes, image/png)", at.display())),
+            "{name}: {}",
+            o.stdout
+        );
+        assert_eq!(std::fs::read(&at).unwrap(), BYTES, "{name}");
+    }
+    assert!(!cwd.path().join(".bashrc").exists());
+    let o = run(cwd.path(), binary_item("j.png"), Some("note"), &["--json"]);
     assert_eq!(o.code, Some(0), "{}", o.stderr);
-    assert_eq!(std::fs::read(cwd.path().join("sub/s.png")).unwrap(), BYTES);
+    let doc: Value = serde_json::from_str(&o.stdout).expect(&o.stdout);
+    let it = &doc["items"][0];
+    assert_eq!(it["out"], base.join("j.png").display().to_string());
+    assert_eq!(it["written"], BYTES.len());
+    assert!(it.get("content_base64").is_none(), "{doc}");
+    assert_eq!(doc["message"], "note");
 }
 
 #[test]
 fn an_existing_file_is_kept_unless_force_and_nothing_is_fetched_for_a_refusal() {
     let cwd = tempfile::tempdir().unwrap();
-    let at = cwd.path().join("s.png");
+    let base = cwd.path().join("files");
+    std::fs::create_dir(&base).unwrap();
+    let at = base.join("s.png");
     std::fs::write(&at, b"mine").unwrap();
-    let o = run(cwd.path(), binary_item(), None, &["--out", "s.png"]);
+    let o = run(cwd.path(), binary_item("x.png"), None, &["--out", "s.png"]);
     assert_eq!(o.code, Some(1));
     assert!(
         o.stderr
@@ -208,105 +241,92 @@ fn an_existing_file_is_kept_unless_force_and_nothing_is_fetched_for_a_refusal() 
     );
     assert_eq!(o.calls, 0, "refused before the call");
     assert_eq!(std::fs::read(&at).unwrap(), b"mine");
+    // by its own name, after the call: kept too
+    let o = run(cwd.path(), binary_item("s.png"), None, &[]);
+    assert_eq!(o.code, Some(1));
+    assert_eq!(std::fs::read(&at).unwrap(), b"mine");
 
     let o = run(
         cwd.path(),
-        binary_item(),
+        binary_item("x.png"),
         None,
         &["--out", "s.png", "--force"],
     );
     assert_eq!(o.code, Some(0), "{}", o.stderr);
     assert_eq!(std::fs::read(&at).unwrap(), BYTES);
-    assert_eq!(files(cwd.path()), ["s.png"], "no temporary file left");
+    assert_eq!(files(&base), ["s.png"], "no temporary file left");
 
     // --force replaces a link, never what it points at
     let target = cwd.path().join("precious");
     std::fs::write(&target, b"keep").unwrap();
-    std::os::unix::fs::symlink(&target, cwd.path().join("link.png")).unwrap();
-    let o = run(cwd.path(), binary_item(), None, &["--out", "link.png"]);
+    std::os::unix::fs::symlink(&target, base.join("link.png")).unwrap();
+    let o = run(
+        cwd.path(),
+        binary_item("x.png"),
+        None,
+        &["--out", "link.png"],
+    );
     assert_eq!(o.code, Some(1), "a link is an existing file");
     let o = run(
         cwd.path(),
-        binary_item(),
+        binary_item("x.png"),
         None,
         &["--out", "link.png", "--force"],
     );
     assert_eq!(o.code, Some(0), "{}", o.stderr);
     assert_eq!(std::fs::read(&target).unwrap(), b"keep");
-    assert_eq!(std::fs::read(cwd.path().join("link.png")).unwrap(), BYTES);
-    assert!(!std::fs::symlink_metadata(cwd.path().join("link.png"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    assert_eq!(std::fs::read(base.join("link.png")).unwrap(), BYTES);
 
     // --force alone is the command line's error
-    let o = run(cwd.path(), binary_item(), None, &["--force"]);
+    let o = run(cwd.path(), binary_item("x.png"), None, &["--force"]);
     assert_eq!(o.code, Some(2), "{}", o.stderr);
     assert_eq!(o.calls, 0);
 }
 
+/// `--out` is a path inside the files directory: subdirectories are made, nothing climbs out,
+/// whether by `..`, an absolute path or a link.
 #[test]
-fn out_does_not_climb_or_reach_a_system_directory() {
+fn out_stays_inside_the_files_directory() {
     let cwd = tempfile::tempdir().unwrap();
-    std::fs::create_dir(cwd.path().join("d")).unwrap();
+    let base = cwd.path().join("files");
+    std::fs::create_dir(&base).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), base.join("away")).unwrap();
+    std::fs::create_dir(base.join("d")).unwrap();
+    std::fs::write(base.join("plain"), b"x").unwrap();
     for (out, says) in [
-        ("../x.png", "no `..`"),
-        ("d/../../x.png", "no `..`"),
-        ("/etc/x.png", "not under a system directory"),
-        ("/usr/local/bin/x", "not under a system directory"),
+        ("../x.png", "plain names only"),
+        ("d/../../x.png", "plain names only"),
+        ("./x.png", "plain names only"),
+        ("/etc/x.png", "not an absolute one"),
+        ("/tmp/x.png", "not an absolute one"),
+        ("away/x.png", "is a link"),
+        ("plain/x.png", "is not a directory"),
         ("d", "is a directory"),
         ("d/", "a file name"),
-        ("nope/x.png", "its directory does not exist"),
     ] {
         for force in [false, true] {
             let mut args = vec!["--out", out];
             if force {
                 args.push("--force");
             }
-            let o = run(cwd.path(), binary_item(), None, &args);
+            let o = run(cwd.path(), binary_item("x.png"), None, &args);
             assert_eq!(o.code, Some(1), "{out}: {}", o.stdout);
             assert!(o.stderr.contains(says), "{out}: {}", o.stderr);
             assert_eq!(o.calls, 0, "{out}: refused before the call");
         }
     }
-    assert_eq!(files(cwd.path()), ["d"]);
-    assert!(files(&cwd.path().join("d")).is_empty());
-    // a path outside the directory, given whole, is the agent's to choose
-    let elsewhere = tempfile::tempdir().unwrap();
-    let to = elsewhere.path().join("x.png");
+    assert!(files(elsewhere.path()).is_empty());
+    assert!(files(&base.join("d")).is_empty());
+    // a subdirectory is made, 0700
     let o = run(
         cwd.path(),
-        binary_item(),
+        binary_item("x.png"),
         None,
-        &["--out", to.to_str().unwrap()],
+        &["--out", "new/deeper/x.png"],
     );
     assert_eq!(o.code, Some(0), "{}", o.stderr);
-    assert_eq!(std::fs::read(&to).unwrap(), BYTES);
-}
-
-#[test]
-fn json_is_one_document_with_the_content_or_where_it_was_written() {
-    let cwd = tempfile::tempdir().unwrap();
-    let o = run(cwd.path(), binary_item(), Some("note"), &["--json"]);
-    assert_eq!(o.code, Some(0), "{}", o.stderr);
-    let doc: Value = serde_json::from_str(&o.stdout).expect(&o.stdout);
-    assert_eq!(doc["items"], binary_item());
-    assert_eq!(doc["message"], "note");
-
-    let o = run(cwd.path(), text_item(), None, &["--json", "--out", "n.md"]);
-    assert_eq!(o.code, Some(0), "{}", o.stderr);
-    let doc: Value = serde_json::from_str(&o.stdout).expect(&o.stdout);
-    let it = &doc["items"][0];
-    assert_eq!(it["out"], "n.md");
-    assert_eq!(it["written"], TEXT.len());
-    assert!(
-        it.get("text").is_none() && it.get("content_base64").is_none(),
-        "{doc}"
-    );
-    assert_eq!(
-        std::fs::read(cwd.path().join("n.md")).unwrap(),
-        TEXT.as_bytes()
-    );
+    assert_eq!(std::fs::read(base.join("new/deeper/x.png")).unwrap(), BYTES);
 }
 
 #[test]
@@ -315,8 +335,19 @@ fn no_file_in_the_reply_is_an_error() {
     let o = run(cwd.path(), json!([]), None, &["--out", "x"]);
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("nothing came back"), "{}", o.stderr);
-    assert!(files(cwd.path()).is_empty());
+    assert!(files(&cwd.path().join("files")).is_empty());
     let o = run(cwd.path(), json!([{"name": "x"}]), None, &[]);
     assert_eq!(o.code, Some(1));
     assert!(o.stderr.contains("carries no content"), "{}", o.stderr);
+}
+
+/// The service's text prints without bidirectional overrides or invisible marks.
+#[test]
+fn printed_text_drops_what_would_reorder_or_hide_it() {
+    let cwd = tempfile::tempdir().unwrap();
+    let item = json!([{"id": "1", "name": "t.txt", "media_type": "text/plain", "size": 9,
+                       "text": "a\u{202e}b\u{2066}c\u{200f}d\te\nf\u{1b}[2J"}]);
+    let o = run(cwd.path(), item, None, &[]);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    assert!(o.stdout.ends_with("abcd\te\nf[2J\n"), "{:?}", o.stdout);
 }

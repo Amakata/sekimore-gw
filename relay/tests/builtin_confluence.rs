@@ -95,6 +95,11 @@ struct Mock {
     redirect: bool,
     /// #685: listing attachments is refused (403)
     atts_refused: bool,
+    /// #685: a listing also carries what is not the page's own: another page's (by its
+    /// `pageId` / `container`) and one not current
+    stray: bool,
+    /// #685: a download is sent to the sign-in page
+    login: bool,
 }
 
 /// #685: an attachment
@@ -156,21 +161,46 @@ impl Mock {
         let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
         let key = if dep == Dep::Cloud { "cursor" } else { "start" };
         let start: usize = q.get(key).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let stray: Vec<MockAtt> = if self.stray {
+            vec![
+                MockAtt {
+                    id: "att777".into(),
+                    page: "21".into(),
+                    name: "stray-secret.txt".into(),
+                    media: "text/plain",
+                    bytes: SECRET.as_bytes().to_vec(),
+                    said: None,
+                },
+                MockAtt {
+                    id: "att778".into(),
+                    page: page.into(),
+                    name: "old.txt".into(),
+                    media: "text/plain",
+                    bytes: b"old".to_vec(),
+                    said: None,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
         let results: Vec<Value> = all
             .iter()
+            .copied()
+            .chain(stray.iter())
             .skip(start)
             .take(limit)
             .map(|a| {
+                let status = if a.name == "old.txt" { "archived" } else { "current" };
                 let size = a.said.unwrap_or(a.bytes.len());
                 match dep {
                     Dep::Cloud => json!({
-                        "id": a.id, "status": "current", "title": a.name, "mediaType": a.media,
+                        "id": a.id, "status": status, "title": a.name, "mediaType": a.media,
                         "fileSize": size, "pageId": a.page,
                         "version": {"createdAt": "2026-12-01T00:00:00.000Z", "authorId": "someone"},
                         "downloadLink": format!("/download/attachments/{}/{}?version=1&api=v2", a.page, a.name)
                     }),
                     Dep::DataCenter => json!({
-                        "id": a.id, "type": "attachment", "status": "current", "title": a.name,
+                        "id": a.id, "type": "attachment", "status": status, "title": a.name,
                         "metadata": {"mediaType": a.media},
                         "extensions": {"mediaType": a.media, "fileSize": size},
                         "version": {"when": "2026-12-01T00:00:00.000Z", "by": self.user("someone")},
@@ -210,6 +240,10 @@ impl Mock {
         let r = Response::builder();
         Some(
             match self.atts.iter().find(|a| a.page == page && a.name == name) {
+                Some(_) if self.login => r
+                    .status(302)
+                    .header("location", "/login.action?os_destination=%2Fdownload")
+                    .body(Full::new(Bytes::new())),
                 Some(_) if self.redirect => r
                     .status(302)
                     .header(
@@ -3499,8 +3533,9 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         let (_, resp) = show(json!({"max": size})).await;
         assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
         let (_, item, _) = shown_part(&resp, "text");
-        // #709: the whole page says it is complete
+        // #709: the whole page says it is complete, and is no part
         assert_eq!(item["complete"], true, "{dep:?} {item}");
+        assert!(item.get("part").is_none(), "{dep:?} {item}");
         let (_, resp) = show(json!({"max": size - 1})).await;
         assert!(resp
             .message
@@ -3616,6 +3651,7 @@ async fn parts_printed_join_up_to_the_page() {
                     Some(n) => {
                         // #709: false while more remains
                         assert_eq!(item["complete"], false, "{dep:?} {max}");
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         let n: usize = n.split(' ').next().unwrap().parse().unwrap();
                         assert_eq!(n, at + part.chars().count(), "{dep:?} {max}: {m}");
                         at = n;
@@ -3623,6 +3659,8 @@ async fn parts_printed_join_up_to_the_page() {
                     None => {
                         // #709: the last part says so
                         assert_eq!(item["complete"], true, "{dep:?} {max}");
+                        // still a part: never a body on its own
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         assert!(item["offset"].as_u64().unwrap() > 0, "{dep:?} {max}");
                         break;
                     }
@@ -3682,7 +3720,7 @@ async fn an_outline_lists_the_page_s_own_headings() {
 /// #699: a page moved out of the target between `/locate` and the read answers as one that is
 /// not there, and nothing of it comes back.
 #[tokio::test]
-async fn a_page_moved_out_before_it_is_shown_answers_as_not_found() {
+async fn a_page_moved_out_before_it_is_shown_answers_as_one_outside_the_target() {
     for dep in BOTH {
         let r = start(dep).await;
         let at = match dep {
@@ -3692,8 +3730,19 @@ async fn a_page_moved_out_before_it_is_shown_answers_as_not_found() {
         r.mock.lock().unwrap().move_after =
             Some((at.to_string(), 1, "41".to_string(), "20".to_string()));
         let (code, resp) = show_page(&r, "41", json!({})).await;
-        assert_eq!(code, 404, "{dep:?} {:?}", resp.raw);
-        assert_eq!(resp.error.as_deref(), Some("page 41: not found"), "{dep:?}");
+        // #685: in the words of the refusal at `/locate`, for a missing page as for an outside one
+        assert_eq!(code, 403, "{dep:?} {:?}", resp.raw);
+        assert_eq!(
+            resp.error.as_deref(),
+            Some("confluence page show is refused: what it would act on is not in the target hb; nothing was done"),
+            "{dep:?}"
+        );
+        let (code2, missing) = show_page(&r, "999", json!({})).await;
+        assert_eq!(
+            (code2, missing.error),
+            (code, resp.error.clone()),
+            "{dep:?}"
+        );
         assert!(resp
             .raw
             .as_ref()
@@ -3918,17 +3967,17 @@ async fn attachments_of_a_page_outside_the_target_answer_as_missing() {
                 assert!(!e.contains(SECRET), "{e}");
             }
         }
-        // an allowed page, another page's attachment: not its own, not found
+        // an allowed page, another page's attachment, or none of that name: one answer, the
+        // same as for a page outside the target
+        let outside = get_att(&r, json!({"page": "21", "name": "secret.txt"})).await;
         for args in [
             json!({"page": "10", "id": a.outside[0].1}),
             json!({"page": "10", "name": "secret.txt"}),
+            json!({"page": "10", "name": "no-such-file"}),
         ] {
             let (code, resp) = get_att(&r, args.clone()).await;
-            assert_eq!(code, 404, "{dep:?} {args}");
-            assert!(resp
-                .error
-                .unwrap()
-                .contains("page 10 has no such attachment"));
+            assert_eq!(code, outside.0, "{dep:?} {args}");
+            assert_eq!(resp.error, outside.1.error, "{dep:?} {args}");
         }
         assert!(downloads(&r).is_empty(), "{dep:?} {:?}", downloads(&r));
         // a target without `attachment` lists but does not fetch
@@ -3960,7 +4009,7 @@ async fn attachments_of_a_page_outside_the_target_answer_as_missing() {
     }
 }
 
-/// What the agent gets: text printed, or written byte for byte; a binary only with --out; a
+/// What the agent gets: text printed, or written byte for byte; a binary saved by its name; a
 /// draw.io diagram as XML, compressed or plain, by the name its macro shows.
 #[tokio::test]
 async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
@@ -3972,13 +4021,16 @@ async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
         let printed = deliver_file(&resp, &FileOut::default(), false).unwrap();
         assert!(printed.ends_with("# a\nb"), "{dep:?} {printed:?}");
-        let out = dir.path().join("n.md");
         let f = FileOut {
-            out: Some(out.clone()),
+            out: Some("n.md".into()),
             force: false,
+            base: Some(dir.path().to_path_buf()),
         };
         deliver_file(&resp, &f, false).unwrap();
-        assert_eq!(std::fs::read(&out).unwrap(), NOTES.as_bytes());
+        assert_eq!(
+            std::fs::read(dir.path().join("n.md")).unwrap(),
+            NOTES.as_bytes()
+        );
         // binary, by id
         let id = resp.raw.as_ref().unwrap()["items"][0]["id"]
             .as_str()
@@ -3997,20 +4049,16 @@ async fn an_attachment_reaches_the_agent_as_text_bytes_or_diagram_xml() {
             .to_string();
         let (code, resp) = get_att(&r, json!({"page": "10", "id": png_id})).await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
-        let e = deliver_file(&resp, &FileOut::default(), false).unwrap_err();
-        assert!(
-            e.to_string()
-                .contains("shot.png is image/png, 11 bytes, not text"),
-            "{e}"
-        );
-        let png = dir.path().join("s.png");
+        // saved under the files directory by its own name
         let f = FileOut {
-            out: Some(png.clone()),
+            out: None,
             force: false,
+            base: Some(dir.path().to_path_buf()),
         };
+        let png = dir.path().join("shot.png");
         assert!(deliver_file(&resp, &f, false)
             .unwrap()
-            .starts_with("wrote "));
+            .starts_with(&format!("wrote {} (11 bytes, image/png)", png.display())));
         assert_eq!(std::fs::read(&png).unwrap(), PNG);
         // draw.io: compressed, by the macro's name (no extension); plain, with `.drawio` after
         let (code, resp) = get_att(&r, json!({"page": "10", "name": "Login flow"})).await;
@@ -4205,12 +4253,66 @@ async fn the_largest_attachment_reaches_the_agent_whole() {
         let (code, resp) = get_att(&r, json!({"page": "11", "name": "big.bin"})).await;
         assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("big.bin");
         let f = FileOut {
-            out: Some(out.clone()),
+            out: None,
             force: false,
+            base: Some(dir.path().to_path_buf()),
         };
         deliver_file(&resp, &f, false).unwrap();
-        assert!(std::fs::read(&out).unwrap() == bytes, "{dep:?}");
+        assert!(
+            std::fs::read(dir.path().join("big.bin")).unwrap() == bytes,
+            "{dep:?}"
+        );
+    }
+}
+
+/// #685: what a listing carries that is not the page's own — another page's attachment (by its
+/// `pageId` / `container`), one not current — is never shown, nor fetched.
+#[tokio::test]
+async fn a_listing_shows_the_page_s_own_current_attachments_only() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        r.mock.lock().unwrap().stray = true;
+        let (code, resp) = list_atts(&r, json!({"page": "11"})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        for json in [false, true] {
+            let printed = render_target_reply(&resp, json).unwrap();
+            assert!(printed.contains("one.txt"), "{dep:?} {printed}");
+            assert!(
+                !printed.contains("stray-secret") && !printed.contains("old.txt"),
+                "{dep:?} {printed}"
+            );
+        }
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/show",
+            json!({"page": "11"}),
+            "files",
+        )
+        .await;
+        let text = printed_text(&resp);
+        assert!(
+            text.ends_with("Attachments: 1\n- one.txt | text/plain | 3 bytes"),
+            "{dep:?} {text}"
+        );
+        for name in ["stray-secret.txt", "old.txt"] {
+            let (code, _) = get_att(&r, json!({"page": "11", "name": name})).await;
+            assert_eq!(code, 403, "{dep:?} {name}");
+        }
+        assert!(downloads(&r).is_empty(), "{dep:?}");
+    }
+}
+
+/// #685: a download sent to a page of Confluence's own (its sign-in page) says to check the
+/// credential.
+#[tokio::test]
+async fn a_download_sent_to_sign_in_says_so() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        r.mock.lock().unwrap().login = true;
+        let (code, resp) = get_att(&r, json!({"page": "10", "name": "shot.png"})).await;
+        assert_eq!(code, 502, "{dep:?}");
+        let e = resp.error.unwrap();
+        assert!(e.contains("sign-in page") && e.contains("sgw check"), "{e}");
     }
 }
