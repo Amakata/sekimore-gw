@@ -294,6 +294,7 @@ impl From<GhError> for ApiError {
             GhError::Status { .. }
             | GhError::Http(_)
             | GhError::Parse(_)
+            | GhError::TooLarge { .. }
             | GhError::Graphql(_)
             | GhError::Elsewhere(_)
             | GhError::Offsite { .. } => StatusCode::BAD_GATEWAY,

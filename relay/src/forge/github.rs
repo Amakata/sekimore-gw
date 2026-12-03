@@ -761,7 +761,7 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
     };
     if capped {
         msg.push_str(&format!(
-            "\n(read the newest {} pull requests and stopped; narrow with --state, --base or --since)",
+            "\n(read {} pull requests and stopped; narrow with --state, --base or --since)",
             crate::github::PR_SCAN_CAP
         ));
     }
