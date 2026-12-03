@@ -179,7 +179,20 @@ async fn fetch(gw: &str, port: u16, own: &str, dir: &Path) -> anyhow::Result<Don
         .timeout(Duration::from_secs(60))
         .build()?;
     let base = format!("http://{gw}:{port}/api/agent");
-    let r = http.get(&base).send().await.context("GET /api/agent")?;
+    // postStart can run before the Web UI listens: retried for about ten seconds, as
+    // /api/proxy-env is. A 404 (an older gateway) is an answer and is not retried
+    let mut tries = 0;
+    let r = loop {
+        let last = tries >= 5;
+        match http.get(&base).send().await {
+            Ok(r) if r.status().is_server_error() && !last => {}
+            Ok(r) => break r,
+            Err(e) if last => return Err(e).context("GET /api/agent"),
+            Err(_) => {}
+        }
+        tries += 1;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
     if !r.status().is_success() {
         bail!(
             "the gateway does not serve its sgw-agent (GET /api/agent: HTTP {}; an older gateway)",
@@ -224,6 +237,19 @@ async fn fetch(gw: &str, port: u16, own: &str, dir: &Path) -> anyhow::Result<Don
 /// Make `dir/sgw-agent` the gateway's, or remove it. `Some(path)` when the gateway's is there to
 /// hand over to; `None` when this image's own is the one to use. Every outcome is one line.
 pub async fn ensure(dir: &Path, gw: &str, port: u16, own: &str) -> Option<PathBuf> {
+    // the installed copy run as `setup` by hand (it is first on PATH): it is the gateway's
+    // already, and would otherwise see its own version and remove itself
+    let me = std::env::current_exe().and_then(|p| p.canonicalize());
+    let installed = dir.join(NAME).canonicalize();
+    if let (Ok(me), Ok(installed)) = (me, installed) {
+        if me == installed {
+            println!(
+                "[agent] sgw-agent: this is the gateway's {own}, installed in {}",
+                dir.display()
+            );
+            return None;
+        }
+    }
     match fetch(gw, port, own, dir).await {
         Ok(Done::Same(v)) => {
             remove(dir);

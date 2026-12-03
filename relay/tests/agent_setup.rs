@@ -450,7 +450,12 @@ type Served = Arc<std::sync::Mutex<Answer>>;
 async fn fake_gateway(served: Served) -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
-    tokio::spawn(async move {
+    tokio::spawn(serve_on(l, served));
+    port
+}
+
+async fn serve_on(l: tokio::net::TcpListener, served: Served) {
+    {
         loop {
             let Ok((mut s, _)) = l.accept().await else {
                 break;
@@ -481,8 +486,7 @@ async fn fake_gateway(served: Served) -> u16 {
                 let _ = s.write_all(&resp).await;
             });
         }
-    });
-    port
+    }
 }
 
 /// A stand-in for the gateway's sgw-agent: `--version` says `says`, and `setup` leaves its
@@ -659,4 +663,65 @@ async fn a_gateway_sgw_agent_whose_setup_fails_is_removed() {
     assert!(b.home.join("handed-over").exists(), "{out}");
     assert!(!b.bin.join("sgw-agent").exists());
     assert!(out.contains("[agent] Setup complete"), "{out}");
+}
+
+/// #742: the installed copy, run as `setup` by hand (it is first on PATH), keeps itself rather
+/// than seeing its own version and removing the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_installed_copy_run_by_hand_keeps_itself() {
+    let own = env!("CARGO_PKG_VERSION");
+    let real = std::fs::read(env!("CARGO_BIN_EXE_sgw-agent")).unwrap();
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+        meta_for(&real, own),
+        real.clone(),
+    )))))
+    .await;
+    let b = bench();
+    std::fs::create_dir_all(&b.bin).unwrap();
+    let copy = b.bin.join("sgw-agent");
+    std::fs::write(&copy, &real).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(&copy)
+        .env("HOME", &b.home)
+        .env("SEKIMORE_LANG", "en")
+        .env("SEKIMORE_AGENT_HOME", &b.home)
+        .env("SEKIMORE_AGENT_ENV_FILE", &b.env_file)
+        .env("SEKIMORE_PROXY_ENV_ROOT", &b.root)
+        .env("SEKIMORE_RELAY_API_PORT", "1")
+        .env("SEKIMORE_WEBUI_PORT", webui.to_string())
+        .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
+        .args(["setup", "--gateway", "127.0.0.1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("this is the gateway's"), "{stdout}");
+    assert!(copy.exists(), "removed itself: {stdout}");
+}
+
+/// #742: a Web UI that starts listening a few seconds after setup asks is waited for; the install
+/// from the last start is not dropped for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_web_ui_that_listens_late_is_waited_for() {
+    let bin = fake_agent("9.9.9", 0);
+    let served: Served = Arc::new(std::sync::Mutex::new(Some((meta_for(&bin, "9.9.9"), bin))));
+    // a port that is free now, listened on three seconds later
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let b = bench();
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+        serve_on(l, served).await;
+    });
+    let (code, out, _) = setup(&b, 1, port).await;
+    late.abort();
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("installed the gateway's 9.9.9"), "{out}");
 }
