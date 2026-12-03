@@ -168,7 +168,7 @@ too.
 | Option | Meaning | Redmine filter |
 |---|---|---|
 | `--status <s>` | `open` (default), `closed`, `all`, or a status by name or id | `status_id` |
-| `--type <name>` | A tracker the listed project enables | `tracker_id` |
+| `--type <name>` | A tracker | `tracker_id` |
 | `--priority <name>` | A priority | `priority_id` |
 | `--version <name>` | A target version of the listed project | `fixed_version_id` |
 | `--label <name>` | An issue category of the listed project | `category_id` |
@@ -178,12 +178,12 @@ too.
 | `--created-since <when>` | Created at or after it (`--since`'s forms) | `created_on=>=` |
 | `--tz <zone>` | The zone dates are read in | — |
 
-- A name is looked up in Redmine's list (`/issue_statuses.json`, the project's trackers
-  (`/projects/<id>.json?include=trackers`, #716), `/enumerations/issue_priorities.json`, the
-  project's `versions.json` and `issue_categories.json`) and sent as its id: as Redmine writes it,
-  or in another case when that names only one, or the id `meta` prints. A name or id it does not
-  have is refused with the names it has: another project's tracker, version or category is not
-  taken. A keyword (`open`,
+- A name is looked up in Redmine's list (`/issue_statuses.json`, `/trackers.json`,
+  `/enumerations/issue_priorities.json`, the project's `versions.json` and
+  `issue_categories.json`) and sent as its id: as Redmine writes it, or in another case when that
+  names only one, or the id `meta` prints (#716). A name or id it does not have is refused with
+  the names it has: another project's version or category is not taken. Trackers are the site's
+  (`meta` lists those the project enables). A keyword (`open`,
   `closed`, `all`) wins over a status of that name.
 - A version or category is the listed project's own: on a target with `subprojects`, give
   `--project` for a subproject's. Not confirmed on a real instance.
@@ -249,7 +249,7 @@ With `path` set (`path: /redmine`), every call below goes under it
 | `GET /users/current.json` | `sgw check` (401 without a valid key) |
 | `GET /projects/<id or identifier>.json` → `project.id`, `identifier`, `parent.id` | where a project is |
 | `GET /issues.json?project_id=&subproject_id=!*\|*&status_id=&assigned_to_id=&author_id=&updated_on=>=&tracker_id=&priority_id=&fixed_version_id=&category_id=&parent_id=&due_date=<=&created_on=>=&sort=&limit=&offset=` | `issue list` |
-| `GET /issue_statuses.json`, `/projects/<id>.json?include=trackers` → `project.trackers`, `/enumerations/issue_priorities.json`, `/projects/<id>/versions.json` (with shared versions, each with its `project`), `/projects/<id>/issue_categories.json` | a filter's name to its id; `meta` |
+| `GET /issue_statuses.json`, `/trackers.json`, `/projects/<id>.json?include=trackers` → `project.trackers` (`meta`), `/enumerations/issue_priorities.json`, `/projects/<id>/versions.json` (with shared versions, each with its `project`), `/projects/<id>/issue_categories.json` | a filter's name to its id; `meta` |
 | the same with `any_searchable=~<text>` | `issue search` |
 | `GET /issues/<id>.json?include=journals` → `issue.project.id` | `issue show`, locate |
 | `GET /issues/<id>.json?include=allowed_statuses`, else `GET /issue_statuses.json` | `issue status` |

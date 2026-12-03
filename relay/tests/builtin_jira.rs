@@ -72,6 +72,8 @@ struct Jira {
     /// #694 review: Bug has statuses of its own: 進行中 / In Progress again (another id) and
     /// レビュー / Review, which only Bug has
     bug_statuses: bool,
+    /// #716: a project without components
+    no_components: bool,
     /// #694 Q8: a Cloud site without `/priority/search`
     no_priority_search: bool,
     /// #701 review: (key, total): after the first read of its comments, the issue has this many
@@ -297,6 +299,7 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             )
         }
         // #716: as remembered: `[{id, name}]`, no untranslated name
+        ("GET", ["project", _, "components"]) if j.no_components => (200, json!([])),
         ("GET", ["project", _, "components"]) => (
             200,
             json!([{"id": "30001", "name": "画面"}, {"id": "30002", "name": "API"}]),
@@ -3443,6 +3446,29 @@ async fn meta_prints_what_the_target_reads() {
             json!({"kind": "type", "id": "10001", "name": "タスク", "untranslated": "Task", "line": "type 10001 タスク (Task)"})
         );
         assert_eq!(v["items"].as_array().unwrap().len(), 3);
+
+        // none of a kind: said, exit 0
+        r.jira.lock().unwrap().no_components = true;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira",
+                "meta",
+                "--target",
+                "ops-meta",
+                "--kind",
+                "component",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("\"items\": []")
+                && out
+                    .trim_end()
+                    .ends_with("no component values in the target"),
+            "{out}"
+        );
 
         let before = seen(&r).len();
         let (code, out, err) = sgw_agent(

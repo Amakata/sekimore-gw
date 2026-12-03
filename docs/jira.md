@@ -231,7 +231,8 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   every such call instead of excluding nothing; `sgw check` says which, with the ids the project
   has. The query and `create` use the id. A type named once by name and once by id is compared as
   written where two lists must have one in common (`read_types` and `write_types`): write it the
-  same way in both, or the configuration is refused when loaded.
+  same way in both, or the configuration is refused when loaded. Across the other lists (say
+  `read_types: [Task]` and `create_types: [10001]`) `sgw check` refuses it as one type named twice.
 - Label names are compared without case, so a name in another case than Jira's still narrows and
   excludes.
 - `project` is upper case, as Jira's keys are.

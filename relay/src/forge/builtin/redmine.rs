@@ -1024,8 +1024,8 @@ impl Redmine {
         let recent = recent(r.call, mine)?;
         let f = filters(r.call)?;
         let project = r.named_project().await?;
-        // #676: names to ids, in Redmine's own lists; trackers (#716), versions and categories
-        // of the project listed (a subproject's own are not among them)
+        // #676: names to ids, in Redmine's own lists; versions and categories of the project
+        // listed (a subproject's own are not among them)
         let status = match status {
             Pick::Value(v) => v,
             Pick::Name(n) => r
@@ -1041,12 +1041,36 @@ impl Redmine {
         };
         let mut picked: Vec<(&str, String)> = Vec::new();
         for (flag, wanted, kind, field) in [
-            ("type", &f.tracker, MetaKind::Tracker, "tracker_id"),
-            ("priority", &f.priority, MetaKind::Priority, "priority_id"),
-            ("version", &f.version, MetaKind::Version, "fixed_version_id"),
-            ("label", &f.category, MetaKind::Category, "category_id"),
+            // the site's trackers, as before #716: a tracker is not a project's own, and a
+            // subproject a listing takes in may enable one its parent does not
+            ("type", &f.tracker, None, "tracker_id"),
+            (
+                "priority",
+                &f.priority,
+                Some(MetaKind::Priority),
+                "priority_id",
+            ),
+            (
+                "version",
+                &f.version,
+                Some(MetaKind::Version),
+                "fixed_version_id",
+            ),
+            (
+                "label",
+                &f.category,
+                Some(MetaKind::Category),
+                "category_id",
+            ),
         ] {
-            let (path, key, what) = kind.source(project.id);
+            let (path, key, what) = match kind {
+                Some(k) => k.source(project.id),
+                None => (
+                    "/trackers.json".to_string(),
+                    "/trackers",
+                    "the trackers".to_string(),
+                ),
+            };
             if let Some(w) = wanted {
                 let id = r.pick_id(&path, key, flag, &what, w).await?;
                 picked.push((field, id.to_string()));
@@ -1966,11 +1990,13 @@ impl Builtin for Redmine {
                             .any(|(id, name)| name == n || id.to_string() == *n)
                 })
                 .collect();
-            if let Some(n) = unknown.first() {
+            if !unknown.is_empty() {
+                let n: Vec<String> = unknown.iter().map(|n| format!("{n:?}")).collect();
                 return Err(bad(
                     &t.name,
                     format!(
-                        "transitions: {n:?} is not a status Redmine has (by name or id); it has {}",
+                        "transitions: {} is not a status Redmine has (by name or id); it has {}",
+                        n.join(", "),
                         known
                             .iter()
                             .map(|(id, name)| format!("{name} ({id})"))

@@ -2174,10 +2174,7 @@ async fn a_name_redmine_does_not_have_is_refused_with_what_it_has() {
     let r = start().await;
     for (args, says) in [
         (json!({"type": "Nope"}), "Redmine has: Bug, Feature, BUG"),
-        (
-            json!({"type": "bug"}),
-            "more than one of the project's trackers",
-        ),
+        (json!({"type": "bug"}), "more than one of the trackers"),
         (
             json!({"priority": "Urgent"}),
             "Redmine has: Low, Normal, High",
@@ -2581,9 +2578,9 @@ async fn meta_prints_the_project_s_values_one_a_line() {
     assert!(writes(&r).is_empty());
 }
 
-/// Every name filter takes the id `meta` prints, of the listed project only: another
-/// project's tracker, version or category id is refused before the listing, and so is an id
-/// written with something else around it. A shared version is taken.
+/// Every name filter takes the id `meta` prints: another project's version or category id is
+/// refused before the listing, and so is an id written with something else around it. A shared
+/// version is taken. Trackers are the site's, as before.
 #[tokio::test]
 async fn filters_take_ids_of_the_project_only() {
     let r = start().await;
@@ -2603,9 +2600,6 @@ async fn filters_take_ids_of_the_project_only() {
     }
     let listed = listing_queries(&r).len();
     for (args, says) in [
-        // other's (6) own tracker: Redmine has it, the project does not enable it
-        (json!({"type": "9"}), "not one of the project's trackers"),
-        (json!({"type": "障害"}), "not one of the project's trackers"),
         (
             json!({"version": "30"}),
             "not one of the project's versions",
@@ -2614,8 +2608,8 @@ async fn filters_take_ids_of_the_project_only() {
             json!({"label": "50"}),
             "not one of the project's issue categories",
         ),
-        (json!({"type": "2x"}), "not one of the project's trackers"),
-        (json!({"type": "-2"}), "not one of the project's trackers"),
+        (json!({"type": "2x"}), "not one of the trackers"),
+        (json!({"type": "-2"}), "not one of the trackers"),
         (json!({"priority": "03"}), "not one of the priorities"),
         (json!({"status": "99"}), "not one of the statuses"),
     ] {
@@ -2682,6 +2676,10 @@ async fn transitions_take_status_ids_and_sgw_check_names_an_unknown_one() {
         (
             r#"{ "*": ["2", "1x"] }"#,
             r#"transitions: "1x" is not a status Redmine has"#,
+        ),
+        (
+            r#"{ "7": [Doing, "2"] }"#,
+            r#"transitions: "7", "doing" is not a status Redmine has"#,
         ),
     ] {
         let targets = format!(
