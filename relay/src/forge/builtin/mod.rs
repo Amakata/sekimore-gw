@@ -229,6 +229,8 @@ pub fn context_path(path: &str) -> Result<Option<String>, String> {
 
 /// One call, as a kind sees it.
 pub struct Call<'a> {
+    /// #685: the sidecar's name, `relay.sidecars.<name>`: for a refusal in the gateway's words
+    pub sidecar: &'a str,
     pub command: &'a str,
     pub permission: &'a str,
     pub args: &'a Map<String, Value>,
@@ -407,10 +409,8 @@ impl Upstream {
         let left = CALL_DEADLINE
             .checked_sub(self.started.elapsed())
             .filter(|d| d.as_secs() >= 1)
-            .ok_or_else(|| {
-                self.note("not started: the call's time was spent");
-                timed_out()
-            })?;
+            // nothing is sent, so there is no call of its own to note it on
+            .ok_or_else(timed_out)?;
         let (resp, host) = self
             .request(Method::GET, path, headers, None, Some(left))
             .await
@@ -801,6 +801,7 @@ impl Server {
             );
         }
         let call = Call {
+            sidecar: &self.name,
             command: &r.command,
             permission: &r.permission,
             args: &r.args,

@@ -440,6 +440,14 @@ fn bracketed_permissions(text: &str) -> Vec<String> {
     out
 }
 
+/// #595 / #685: the one refusal of what is outside a target — or not there at all, which a
+/// built-in answers in the same words, so that neither tells the two apart.
+pub fn not_in_target(sidecar: &str, command: &str, target: &str) -> String {
+    format!(
+        "{sidecar} {command} is refused: what it would act on is not in the target {target}; nothing was done"
+    )
+}
+
 /// The arguments a call may carry: each declared, every required one present, each of its kind.
 /// A JSON `null` is the same as leaving it out.
 pub fn check_args(
@@ -1025,10 +1033,7 @@ impl CommandSidecar {
         );
         ApiError {
             status: StatusCode::FORBIDDEN,
-            message: format!(
-                "{} {} is refused: what it would act on is not in the target {}; nothing was done",
-                self.name, spec.name, t.name
-            ),
+            message: not_in_target(&self.name, &spec.name, &t.name),
         }
     }
 }
