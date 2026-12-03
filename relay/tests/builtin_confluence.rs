@@ -2343,7 +2343,20 @@ async fn children_are_the_direct_ones_in_the_target() {
             ],
             "{dep:?}"
         );
-        // a page with none, and one in an excluded tree: none
+        // #709: printed a line a child, as a listing is
+        let (_, resp) = call(
+            &r,
+            "/x/confluence/page/children",
+            json!({"under": "10"}),
+            "hb",
+        )
+        .await;
+        assert_eq!(
+            render_target_reply(&resp, false).unwrap(),
+            "11 Guide child\n70 Moving\n40 Writable (2 children)",
+            "{dep:?}"
+        );
+        // a page with none, and one in an excluded tree: none, said in a line
         for under in ["11", "20"] {
             let (code, resp) = call(
                 &r,
@@ -2354,6 +2367,11 @@ async fn children_are_the_direct_ones_in_the_target() {
             .await;
             assert_eq!(code, 200);
             assert!(ids(&resp).is_empty(), "{dep:?} {under}");
+            assert_eq!(
+                render_target_reply(&resp, false).unwrap(),
+                "(no results)",
+                "{dep:?} {under}"
+            );
         }
         let (code, _) = call(&r, "/x/confluence/page/children", json!({}), "hb").await;
         assert_eq!(code, 400, "--under is required");
@@ -2593,7 +2611,7 @@ async fn data_center_children_are_read_past_a_page() {
             assert_eq!(code, 200, "{cap:?} {n}: {:?}", resp.error);
             assert_eq!(ids(&resp).len(), n, "{cap:?} {n}");
             assert!(resp.message.is_none(), "{cap:?} {n}: {:?}", resp.message);
-            let printed = render_target_reply(&resp, false).unwrap();
+            let printed = render_target_reply(&resp, true).unwrap();
             let shown: Value = serde_json::from_str(&printed).unwrap();
             let titles: Vec<&str> = shown["items"]
                 .as_array()
@@ -3038,7 +3056,7 @@ async fn a_listing_prints_a_line_a_page() {
         ] {
             assert!(json.contains(k), "{dep:?} {k}: {json}");
         }
-        // none: the empty list
+        // none: a line saying so (#709); --json, the empty list
         let (_, resp) = call(
             &r,
             "/x/confluence/page/search",
@@ -3046,7 +3064,8 @@ async fn a_listing_prints_a_line_a_page() {
             "hb",
         )
         .await;
-        assert!(render_target_reply(&resp, false)
+        assert_eq!(render_target_reply(&resp, false).unwrap(), "(no results)");
+        assert!(render_target_reply(&resp, true)
             .unwrap()
             .contains("\"items\": []"));
     }
@@ -3205,7 +3224,9 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         let (_, resp) = show(json!({"max": size})).await;
         assert!(resp.message.is_none(), "{dep:?} {:?}", resp.message);
         let (_, item, _) = shown_part(&resp, "text");
-        assert!(item.get("complete").is_none(), "{dep:?} {item}");
+        // #709: the whole page says it is complete, and is no part
+        assert_eq!(item["complete"], true, "{dep:?} {item}");
+        assert!(item.get("part").is_none(), "{dep:?} {item}");
         let (_, resp) = show(json!({"max": size - 1})).await;
         assert!(resp
             .message
@@ -3222,6 +3243,8 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             resp.message.is_none() && !printed.contains("characters; this is"),
             "{dep:?} {printed}"
         );
+        assert_eq!(item["complete"], true, "{dep:?} {item}");
+        assert!(printed.contains("\"complete\": true"), "{dep:?} {printed}");
         // the outline: each heading where it starts, and a part from there
         let (_, resp) = show(json!({"outline": true})).await;
         let item = resp.raw.as_ref().unwrap()["items"][0].clone();
@@ -3308,17 +3331,26 @@ async fn parts_printed_join_up_to_the_page() {
                 let (code, resp) = show_page(&r, "11", json!({"offset": at, "max": max})).await;
                 assert_eq!(code, 200, "{dep:?} {max} {at}");
                 let item = resp.raw.as_ref().unwrap()["items"][0].clone();
-                assert_eq!(item["complete"], false, "{dep:?} {max}");
                 let part = printed_text(&resp);
                 joined.push_str(&part);
                 let m = resp.message.clone().unwrap();
                 match m.split("--offset ").nth(1) {
                     Some(n) => {
+                        // #709: false while more remains
+                        assert_eq!(item["complete"], false, "{dep:?} {max}");
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
                         let n: usize = n.split(' ').next().unwrap().parse().unwrap();
                         assert_eq!(n, at + part.chars().count(), "{dep:?} {max}: {m}");
                         at = n;
                     }
-                    None => break,
+                    None => {
+                        // #709: the last part says so
+                        assert_eq!(item["complete"], true, "{dep:?} {max}");
+                        // still a part: never a body on its own
+                        assert_eq!(item["part"], true, "{dep:?} {max}");
+                        assert!(item["offset"].as_u64().unwrap() > 0, "{dep:?} {max}");
+                        break;
+                    }
                 }
             }
             assert_eq!(joined, whole, "{dep:?} {max}");
@@ -3391,6 +3423,48 @@ async fn a_page_moved_out_before_it_is_shown_answers_as_not_found() {
             .raw
             .as_ref()
             .is_none_or(|v| !v.to_string().contains("Writable child")));
+    }
+}
+
+/// #709: a search that finds nothing prints a line, not JSON; one with a `*` right after a word
+/// in Japanese, Chinese or Korean says why it may have found nothing.
+#[tokio::test]
+async fn an_empty_search_prints_a_line_and_a_cjk_wildcard_a_hint() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let search = |text: &str| {
+            call(
+                &r,
+                "/x/confluence/page/search",
+                json!({ "text": text }),
+                "hb",
+            )
+        };
+        let (code, resp) = search("nowhere-to-be-found").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        assert_eq!(render_target_reply(&resp, false).unwrap(), "(no results)");
+        for text in ["テスト*", "設計 文書?", "\"x\" 한국*"] {
+            let (code, resp) = search(text).await;
+            assert_eq!(code, 200, "{dep:?} {text} {:?}", resp.error);
+            let printed = render_target_reply(&resp, false).unwrap();
+            assert!(
+                printed.starts_with("(no results)\nnothing found; a * after a word in Japanese, Chinese or Korean matches nothing"),
+                "{dep:?} {text}: {printed}"
+            );
+        }
+        // a Latin word with a wildcard, or a CJK word without one: no hint
+        for text in ["zzz*", "テスト"] {
+            let (_, resp) = search(text).await;
+            assert_eq!(
+                render_target_reply(&resp, false).unwrap(),
+                "(no results)",
+                "{dep:?} {text}"
+            );
+        }
+        // with results, lines as before
+        let (_, resp) = search("Guid*").await;
+        let printed = render_target_reply(&resp, false).unwrap();
+        assert!(printed.starts_with("10 | HB | "), "{dep:?} {printed}");
     }
 }
 
