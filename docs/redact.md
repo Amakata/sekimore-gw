@@ -42,12 +42,17 @@ A masked value becomes `[masked secret: see it in the service]`. The reply's mes
 | `field` | JSON fields named so |
 
 Secret names: password, passwd, passphrase, secret, token, credential, api key, access key,
-private key, secret key, client id, and pwd / pw / pass / pin as whole words; 認証情報, 認証キー,
-パスワード, 暗証, 鍵, シークレット, トークン, アクセスキー, クライアントID, アカウント情報,
-ログイン情報, 接続情報.
+private key, secret key, and pwd / pw / pin as whole words; 認証情報, 認証キー, パスワード, 暗証, 鍵,
+シークレット, トークン, アクセスキー, アカウント情報, ログイン情報, 接続情報. Weaker names
+(tokens, pass, client id, クライアントID) mask only a value that looks like a credential: not a
+number, a date or a plain name.
 
-Not masked by name: a value with Japanese text, of 4 words or more, shorter than 4 characters,
-or a placeholder (`<password>`, `${TOKEN}`, `****`).
+The value is the first word after the name (or what is quoted), past markup:
+`<strong>Password:</strong> X`, `Password: <code>X</code>`, or the next line when the name ends its line.
+
+Not masked by name: a value with Japanese text, a sentence, shorter than 4 characters, a
+placeholder (`<password>`, `${TOKEN}`, `****`), or code that reads one (`getToken()`,
+`process.env.PASSWORD`, `os.environ['API_KEY']`).
 
 ## Own rules
 
@@ -85,7 +90,8 @@ sgw redact-test --sidecar wiki page.txt
 ## Writing back
 
 An argument that holds the placeholder is refused, whatever the mode, so a masked value is
-never written over the real one. Leave that part out, or write the value in the service.
+never written over the real one. A comment: leave the masked part out. A whole body (a page,
+a description): the agent cannot write it; a person makes the change in the service.
 
 ## Audit
 
@@ -98,4 +104,8 @@ never written over the real one. Leave that part out, or write the value in the 
   (a token, or a name and its value) is not matched; only a private key block is masked when cut.
 - Confluence text of a table whose cells hold paragraphs loses its rows: a value next to its name
   is masked, a column of secrets is not. `--storage` keeps the table and is masked by column.
+- Text is matched as written: a secret name in full-width letters (`ＰＡＳＳＷＯＲＤ`), split by
+  invisible characters, escaped (`&#x70;assword`), or a value encoded (Base64, URL encoding of the
+  name) is not recognised.
+- A text whose checking would take more than its size allows is shown whole as the placeholder.
 - Masking is a heuristic. It is a second line, not a reason to keep secrets in pages.

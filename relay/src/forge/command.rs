@@ -578,12 +578,12 @@ impl CommandSidecar {
             .map_err(Clone::clone)
     }
 
-    /// #715: an error's text masked, as a reply's is.
-    fn masked_error(&self, mut e: ApiError) -> ApiError {
-        if let Ok(Some(r)) = &self.redact {
-            let mut counts = crate::redact::Counts::default();
-            e.message = r.mask(&e.message, &mut counts);
-        }
+    /// #715: an error's text masked, as a reply's is, counted and audited the same way.
+    async fn masked_error(&self, spec: &CommandSpec, mut e: ApiError) -> ApiError {
+        let (message, _) = self
+            .mask_reply(spec, None, Some(e.message), Vec::new())
+            .await;
+        e.message = message.unwrap_or_default();
         e
     }
 
@@ -617,32 +617,67 @@ impl CommandSidecar {
                 ("arg", arg),
             ],
         );
-        Err(ApiError::bad_request(format!(
-            "--{arg} holds {}, which stands for a value the gateway masked; nothing was done. Leave that part out, or ask a human to write the value in the service itself",
-            crate::redact::PLACEHOLDER
-        )))
+        // a comment or a note adds to what is there: the masked part can be left out of it. Any
+        // other text (a page's body, a description) replaces what is there, masked values and all
+        let appends = spec
+            .name
+            .split_whitespace()
+            .any(|w| matches!(w, "comment" | "note"));
+        Err(ApiError::bad_request(if appends {
+            format!(
+                "--{arg} holds {p}, which stands for a value the gateway masked; nothing was done. Leave the masked part out of the {arg}",
+                p = crate::redact::PLACEHOLDER
+            )
+        } else {
+            format!(
+                "--{arg} holds {p}, which stands for a value the gateway masked; nothing was done. What it would replace holds masked values, so the agent cannot write it whole: ask a person to make this change in the service itself",
+                p = crate::redact::PLACEHOLDER
+            )
+        }))
     }
 
     /// #715: what a built-in returns, masked: the message, and each string of `data`. The agent
-    /// is told how many; the audit how many by rule.
-    fn mask_reply(
+    /// is told how many; the audit how many by rule. The work is done off the async workers
+    /// (`spawn_blocking`): a reply can be megabytes, and the masking of one text is bounded by
+    /// its size, not by a time.
+    async fn mask_reply(
         &self,
         spec: &CommandSpec,
         target: Option<&str>,
         message: Option<String>,
-        data: &mut [&mut Value],
-    ) -> Option<String> {
+        data: Vec<Value>,
+    ) -> (Option<String>, Vec<Value>) {
         let Ok(Some(r)) = &self.redact else {
-            return message;
+            return (message, data);
         };
-        let mut counts = crate::redact::Counts::default();
-        let message = message.map(|m| r.mask(&m, &mut counts));
-        for d in data.iter_mut() {
-            r.mask_json(d, &mut counts);
-        }
+        let r = r.clone();
+        let (message, data, counts) = match tokio::task::spawn_blocking(move || {
+            let mut counts = crate::redact::Counts::default();
+            let message = message.map(|m| r.mask(&m, &mut counts));
+            let mut data = data;
+            for d in data.iter_mut() {
+                r.mask_json(d, &mut counts);
+            }
+            (message, data, counts)
+        })
+        .await
+        {
+            Ok(done) => done,
+            // the masking panicked: nothing of the reply is shown
+            Err(e) => {
+                log::error!("{} sidecar: masking a reply failed: {e}", self.name);
+                let mut counts = crate::redact::Counts::default();
+                counts.0.insert("unchecked".into(), 1);
+                (
+                    Some(crate::redact::PLACEHOLDER.to_string()),
+                    Vec::new(),
+                    counts,
+                )
+            }
+        };
         let n = counts.total();
         if n == 0 {
-            return message;
+            return (message, data);
         }
         let n_text = n.to_string();
         let rules = counts.summary();
@@ -662,10 +697,11 @@ impl CommandSidecar {
             &fields,
         );
         let notice = crate::redact::notice(n);
-        Some(match message {
+        let message = Some(match message {
             Some(m) if !m.is_empty() => format!("{notice}\n{m}"),
             _ => notice,
-        })
+        });
+        (message, data)
     }
 
     /// #595: the sidecar is the built-in `kind`, configured with `service`; its targets (from
@@ -991,10 +1027,10 @@ impl CommandSidecar {
             message: format!("encode a request for the {} sidecar: {e}", self.name),
         })?;
         if let (Some((t, rule)), true) = (&rule, spec.locate) {
-            let located = self
-                .post("/locate", &bytes, &spec.name)
-                .await
-                .map_err(|e| self.masked_error(e))?;
+            let located = match self.post("/locate", &bytes, &spec.name).await {
+                Ok(l) => l,
+                Err(e) => return Err(self.masked_error(spec, e).await),
+            };
             // a locate that does not answer `items` has not located anything: refused, rather
             // than taken as "nothing to check". An empty list is an answer
             let Some(items) = located.items else {
@@ -1016,22 +1052,18 @@ impl CommandSidecar {
                 }
             }
         }
-        let reply = self
-            .post("/command", &bytes, &spec.name)
-            .await
-            .map_err(|e| self.masked_error(e))?;
+        let reply = match self.post("/command", &bytes, &spec.name).await {
+            Ok(r) => r,
+            Err(e) => return Err(self.masked_error(spec, e).await),
+        };
         let Some((t, rule)) = rule else {
-            let mut data = reply.data;
-            let message = self.mask_reply(
-                spec,
-                None,
-                reply.message,
-                &mut data.iter_mut().collect::<Vec<_>>(),
-            );
+            let (message, mut data) = self
+                .mask_reply(spec, None, reply.message, reply.data.into_iter().collect())
+                .await;
             return Ok(ApiResponse {
                 ok: true,
                 message,
-                raw: data,
+                raw: data.pop(),
                 ..ApiResponse::default()
             });
         };
@@ -1068,12 +1100,9 @@ impl CommandSidecar {
                 ],
             );
         }
-        let message = self.mask_reply(
-            spec,
-            Some(&t.name),
-            reply.message,
-            &mut kept.iter_mut().collect::<Vec<_>>(),
-        );
+        let (message, kept) = self
+            .mask_reply(spec, Some(&t.name), reply.message, kept)
+            .await;
         let mut raw = Map::new();
         raw.insert("target".into(), Value::from(t.name.clone()));
         // what was left out is not counted to the agent: an excluded item is one it does not see
@@ -1440,12 +1469,10 @@ mod tests {
         }
     }
 
-    /// #595: a built-in whose describe does not have a name its targets use is not connected:
-    /// a misspelt or newer deny would otherwise deny nothing.
-    /// #715: an error a built-in answers with reaches the agent masked, as a reply does; with
-    /// redact off it is as the sidecar said it.
-    #[test]
-    fn a_built_in_s_error_is_masked() {
+    /// #715: an error a built-in answers with reaches the agent masked, counted, as a reply
+    /// does; with redact off it is as the sidecar said it.
+    #[tokio::test]
+    async fn a_built_in_s_error_is_masked() {
         let mut s = CommandSidecar::new(
             "echo",
             Path::new("/x"),
@@ -1455,7 +1482,8 @@ mod tests {
             Arc::new(Audit::disabled()),
         );
         let e = || ApiError::bad_request("the service said: password: Hunter22x");
-        assert_eq!(s.masked_error(e()).message, e().message);
+        let spec = spec();
+        assert_eq!(s.masked_error(&spec, e()).await.message, e().message);
         s.redact = crate::redact::Redactor::build(
             Some(&crate::redact::Settings {
                 mode: Some(crate::redact::Mode::Secrets),
@@ -1464,12 +1492,19 @@ mod tests {
             None,
         )
         .map(|r| r.map(Arc::new));
-        let m = s.masked_error(e()).message;
+        let m = s.masked_error(&spec, e()).await.message;
         assert_eq!(
             m,
-            format!("the service said: password: {}", crate::redact::PLACEHOLDER)
+            format!(
+                "{}\nthe service said: password: {}",
+                crate::redact::notice(1),
+                crate::redact::PLACEHOLDER
+            )
         );
     }
+
+    /// #595: a built-in whose describe does not have a name its targets use is not connected:
+    /// a misspelt or newer deny would otherwise deny nothing.
 
     #[test]
     fn a_built_in_is_held_to_the_names_its_targets_use() {

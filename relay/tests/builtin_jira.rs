@@ -3273,3 +3273,48 @@ async fn a_comments_offset_past_the_end_is_refused() {
     })
     .await;
 }
+
+/// #715: with `relay.redact`, an issue's description is masked, on both deployments (Cloud's
+/// rich text included), and a comment that carries the placeholder back is not sent.
+#[tokio::test]
+async fn an_issue_s_secrets_are_masked_and_not_written_back() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    both(|cloud| {
+        Box::pin(async move {
+            let r = start_with(cloud, None, "  redact: secrets\n").await;
+            let desc = if cloud {
+                json!({"type": "doc", "version": 1, "content": [
+                    {"type": "paragraph", "content": [{"type": "text", "text": "db password: Hunter22x"}]},
+                    {"type": "table", "content": [
+                        {"type": "tableRow", "content": [
+                            {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "User"}]}]},
+                            {"type": "tableHeader", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Token"}]}]}]},
+                        {"type": "tableRow", "content": [
+                            {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "svc"}]}]},
+                            {"type": "tableCell", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "tk-9a8b7c6d5e"}]}]}]}]}
+                ]})
+            } else {
+                json!("db password: Hunter22x\n|| User || Token ||\n| svc | tk-9a8b7c6d5e |")
+            };
+            r.jira.lock().unwrap().issues.get_mut("OPS-1").unwrap()["fields"]["description"] = desc;
+            let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+            assert_eq!(code, 200, "{:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            for s in ["Hunter22x", "tk-9a8b7c6d5e"] {
+                assert!(!shown.contains(s), "cloud {cloud}: {s} in {shown}");
+            }
+            assert!(shown.contains(PLACEHOLDER) && shown.contains("svc"), "{shown}");
+
+            let (code, resp) = call(
+                &r,
+                "/x/jira/issue/comment",
+                json!({"key": "OPS-1", "body": format!("the password is {PLACEHOLDER}")}),
+                "ops",
+            )
+            .await;
+            assert_eq!(code, 400, "{:?}", resp.raw);
+            assert!(resp.error.unwrap().contains("Leave the masked part out"));
+        })
+    })
+    .await;
+}

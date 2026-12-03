@@ -37,6 +37,14 @@ const MAX_NAME: usize = 64;
 const MAX_KEY_CHARS: usize = 48;
 /// How far before a `:` / `=` a key is looked for, in bytes.
 const KEY_WINDOW: usize = 256;
+/// How far after a `:` / `=` a value is looked for, in bytes.
+const VALUE_WINDOW: usize = 256;
+/// How many lines below a `name:` that ends its line its value is looked for.
+const NEXT_LINES: usize = 2;
+/// The work one text may take, in bytes looked at by the name rules: this many per byte of the
+/// text, plus [`WORK_BASE`]. A text that would take more is masked whole (`unchecked`)
+const WORK_PER_BYTE: usize = 64;
+const WORK_BASE: usize = 1 << 20;
 
 /// `redact:` — `secrets` or `off`, or a map with the mode and the operator's own rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -206,6 +214,8 @@ impl Settings {
         }
         let mut allow = Vec::new();
         for (i, a) in self.allow.iter().enumerate() {
+            // alone first, so an error points at the operator's pattern, not at the wrapper
+            compile(&format!("allow[{i}]"), a)?;
             allow.push(compile(&format!("allow[{i}]"), &format!("^(?:{a})$"))?);
         }
         Ok(Redactor { own, keys, allow })
@@ -227,6 +237,7 @@ pub const BUILTIN_RULES: &[&str] = &[
     "key-value",
     "table",
     "field",
+    "unchecked",
 ];
 
 /// A built-in rule written as a pattern: what it masks is `group` (0: the whole match).
@@ -327,7 +338,10 @@ static PATTERN_RULES: LazyLock<Vec<PatternRule>> = LazyLock::new(|| {
             r#"(?i)(?:^|[;\s"'{,])(?:password|passwd|pwd)\s*=\s*("[^"]*"|'[^']*'|[^;\s"'&<>]+)"#,
             1,
             false,
-            |v| !looks_placeholder(v.trim_matches(['"', '\''])),
+            |v| {
+                let v = v.trim_matches(['"', '\'']);
+                !looks_placeholder(v) && !looks_code(v)
+            },
         ),
         // ?access_token=…&sig=…
         r(
@@ -404,13 +418,41 @@ const NOT_A_VALUE: &[&str] = &[
     "default",
 ];
 
-/// Whether a value found by its name is one to mask.
-fn value_to_mask(raw: &str) -> bool {
+/// How surely a name means a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Strength {
+    Weak,
+    Strong,
+}
+
+/// Code that reads a secret, not the secret: `getToken()`, `process.env.PASSWORD`,
+/// `os.environ['API_KEY']`, `config.password`.
+fn looks_code(v: &str) -> bool {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*(?:\(.*\)|\[.*\])+(?:\.[A-Za-z_$][A-Za-z0-9_$.]*)*;?$|^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+;?$",
+        )
+        .unwrap()
+    });
+    CODE.is_match(v)
+}
+
+/// A number or a date: what a weak name (`max tokens: 4096`, `Pass: 2024-01-01`) holds.
+fn numeric_or_date(v: &str) -> bool {
+    v.chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | '/' | '.' | ':' | ',' | ' ' | 'T' | 'Z'))
+}
+
+/// Whether a value found by a name of `strength` is one to mask.
+fn value_ok(raw: &str, strength: Strength) -> bool {
     let v = raw.trim().trim_matches(['"', '\'', '`']).trim();
-    if v.chars().count() < 4 || has_japanese(v) || looks_placeholder(v) {
+    if v.chars().count() < 4 || has_japanese(v) || looks_placeholder(v) || looks_code(v) {
         return false;
     }
     if NOT_A_VALUE.contains(&v.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    if strength == Strength::Weak && (numeric_or_date(v) || !token_like(v)) {
         return false;
     }
     // four words or more is a sentence
@@ -426,15 +468,16 @@ const SECRET_WORDS: &[&str] = &[
     "secret",
     "secrets",
     "token",
-    "tokens",
     "credential",
     "credentials",
     "apikey",
     "pwd",
     "pw",
-    "pass",
     "pin",
 ];
+/// Words that name a secret less surely (`max tokens`, `boarding pass`, a client id that is a
+/// name): a value under one is masked only when it looks like a credential.
+const WEAK_WORDS: &[&str] = &["tokens", "pass"];
 /// The same, two words.
 const SECRET_PAIRS: &[(&str, &str)] = &[
     ("api", "key"),
@@ -443,8 +486,8 @@ const SECRET_PAIRS: &[(&str, &str)] = &[
     ("access", "keys"),
     ("private", "key"),
     ("secret", "key"),
-    ("client", "id"),
 ];
+const WEAK_PAIRS: &[(&str, &str)] = &[("client", "id")];
 /// Japanese: the key ends with one, or with one and a suffix in [`JA_SUFFIXES`].
 const JA_WORDS: &[&str] = &[
     "認証情報",
@@ -455,12 +498,11 @@ const JA_WORDS: &[&str] = &[
     "シークレット",
     "トークン",
     "アクセスキー",
-    "クライアントID",
-    "クライアントＩＤ",
     "アカウント情報",
     "ログイン情報",
     "接続情報",
 ];
+const JA_WEAK: &[&str] = &["クライアントID", "クライアントＩＤ"];
 const JA_SUFFIXES: &[&str] = &["", "番号", "コード", "文字列", "値"];
 /// Ends with 鍵 and is not a secret.
 const JA_NOT: &[&str] = &["公開鍵"];
@@ -508,6 +550,9 @@ fn strip_tags(s: &str) -> String {
         }
     }
     out.push_str(rest);
+    if !out.contains('&') {
+        return out;
+    }
     out.replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -655,40 +700,52 @@ impl Redactor {
 
     /// Whether `key` names a secret.
     pub fn is_secret_name(&self, key: &str) -> bool {
+        self.secret_name(key).is_some()
+    }
+
+    /// Whether `key` names a secret, and how surely.
+    pub fn secret_name(&self, key: &str) -> Option<Strength> {
         let bare = bare_key(key);
         if bare.is_empty() || bare.chars().count() > MAX_KEY_CHARS {
-            return false;
+            return None;
         }
         if JA_NOT.iter().any(|w| bare.ends_with(w)) {
-            return false;
+            return None;
         }
-        if JA_WORDS.iter().any(|w| {
-            JA_SUFFIXES
-                .iter()
-                .any(|s| bare.ends_with(&format!("{w}{s}")))
-        }) {
-            return true;
+        let ja = |words: &[&str]| {
+            words.iter().any(|w| {
+                JA_SUFFIXES
+                    .iter()
+                    .any(|s| bare.strip_suffix(s).is_some_and(|rest| rest.ends_with(w)))
+            })
+        };
+        if ja(JA_WORDS) {
+            return Some(Strength::Strong);
+        }
+        if ja(JA_WEAK) {
+            return Some(Strength::Weak);
         }
         let norm = normalize_key(&bare);
         let words: Vec<&str> = norm.split(' ').collect();
         let last = words.last().copied().unwrap_or_default();
-        if SECRET_WORDS.contains(&last) {
-            return true;
-        }
-        if words.len() >= 2 {
-            let pair = (words[words.len() - 2], last);
-            if SECRET_PAIRS.contains(&pair) {
-                return true;
-            }
+        let pair = (words.len() >= 2).then(|| (words[words.len() - 2], last));
+        if SECRET_WORDS.contains(&last) || pair.is_some_and(|p| SECRET_PAIRS.contains(&p)) {
+            return Some(Strength::Strong);
         }
         // the operator's own: the key ends with one, as words
-        self.keys.iter().any(|k| {
+        if self.keys.iter().any(|k| {
             if k.is_ascii() {
                 norm == *k || norm.ends_with(&format!(" {k}"))
             } else {
                 bare.to_lowercase().ends_with(k.as_str()) || norm.ends_with(k.as_str())
             }
-        })
+        }) {
+            return Some(Strength::Strong);
+        }
+        if WEAK_WORDS.contains(&last) || pair.is_some_and(|p| WEAK_PAIRS.contains(&p)) {
+            return Some(Strength::Weak);
+        }
+        None
     }
 
     fn allowed(&self, v: &str) -> bool {
@@ -698,17 +755,83 @@ impl Redactor {
 
     /// `text` with what looks like a secret masked; each masked span counted by its rule.
     pub fn mask(&self, text: &str, counts: &mut Counts) -> String {
+        self.mask_within(
+            text,
+            text.len().saturating_mul(WORK_PER_BYTE) + WORK_BASE,
+            counts,
+        )
+    }
+
+    /// [`Self::mask`] with the work the name rules may take.
+    fn mask_within(&self, text: &str, mut budget: usize, counts: &mut Counts) -> String {
         let mut spans = Vec::new();
         self.pattern_spans(text, &mut spans);
-        self.key_value_spans(text, &mut spans);
+        if self.key_value_spans(text, &mut spans, &mut budget).is_err() {
+            // more work than a text of this size should take: shown as nothing rather than
+            // shown unchecked
+            if text.contains(PLACEHOLDER) && text.trim() == PLACEHOLDER {
+                return text.to_string();
+            }
+            counts.add("unchecked");
+            return PLACEHOLDER.to_string();
+        }
+        self.macro_parameter_spans(text, &mut spans);
         self.pipe_table_spans(text, &mut spans);
         self.bare_pipe_cell_spans(text, &mut spans);
         self.xhtml_table_spans(text, &mut spans);
         self.apply(text, spans, counts)
     }
 
-    /// Every string in `v` masked; a string under a key that names a secret masked whole.
+    /// Every string in `v` masked; a string under a key that names a secret masked whole, and so
+    /// is the `value` of an object whose `name` names one (Redmine's custom fields), with the
+    /// `old_value` / `new_value` of a journal's change to such a field (`property: cf`, by id).
     pub fn mask_json(&self, v: &mut Value, counts: &mut Counts) {
+        let mut ids = std::collections::BTreeSet::new();
+        self.secret_field_ids(v, &mut ids);
+        self.mask_value(v, &ids, counts);
+    }
+
+    /// The ids of the custom fields whose name names a secret, wherever they are listed.
+    fn secret_field_ids(&self, v: &Value, ids: &mut std::collections::BTreeSet<String>) {
+        match v {
+            Value::Array(xs) => xs.iter().for_each(|x| self.secret_field_ids(x, ids)),
+            Value::Object(m) => {
+                if let (Some(id), Some(Value::String(n))) = (m.get("id"), m.get("name")) {
+                    if m.contains_key("value") && self.is_secret_name(n) {
+                        ids.insert(scalar_text(id));
+                    }
+                }
+                m.values().for_each(|x| self.secret_field_ids(x, ids));
+            }
+            _ => {}
+        }
+    }
+
+    /// `v` (a string, or an array of them) masked whole when it is a value to mask.
+    fn mask_whole(&self, v: &mut Value, strength: Strength, counts: &mut Counts) -> bool {
+        match v {
+            Value::String(s) if value_ok(s, strength) && !self.allowed(s) => {
+                *s = PLACEHOLDER.to_string();
+                counts.add("field");
+                true
+            }
+            Value::Array(xs) => {
+                let mut any = false;
+                for x in xs {
+                    any |= self.mask_whole(x, strength, counts);
+                }
+                any
+            }
+            _ => false,
+        }
+    }
+
+    fn mask_value(
+        &self,
+        v: &mut Value,
+        ids: &std::collections::BTreeSet<String>,
+        counts: &mut Counts,
+    ) {
         match v {
             Value::String(s) => {
                 let m = self.mask(s, counts);
@@ -716,17 +839,27 @@ impl Redactor {
                     *s = m;
                 }
             }
-            Value::Array(xs) => xs.iter_mut().for_each(|x| self.mask_json(x, counts)),
+            Value::Array(xs) => xs.iter_mut().for_each(|x| self.mask_value(x, ids, counts)),
             Value::Object(m) => {
+                // `{name: "DB password", value: "…"}`, and a journal's change to that field
+                let named = m
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(|n| self.secret_name(n));
+                let cf = m.get("property").and_then(Value::as_str) == Some("cf")
+                    && m.get("name").is_some_and(|n| ids.contains(&scalar_text(n)));
                 for (k, x) in m.iter_mut() {
-                    if let Value::String(s) = x {
-                        if self.is_secret_name(k) && value_to_mask(s) && !self.allowed(s) {
-                            *s = PLACEHOLDER.to_string();
-                            counts.add("field");
+                    let by_pair = match k.as_str() {
+                        "value" => named,
+                        "old_value" | "new_value" if cf => Some(Strength::Strong),
+                        _ => None,
+                    };
+                    if let Some(st) = by_pair.or_else(|| self.secret_name(k)) {
+                        if self.mask_whole(x, st, counts) {
                             continue;
                         }
                     }
-                    self.mask_json(x, counts);
+                    self.mask_value(x, ids, counts);
                 }
             }
             _ => {}
@@ -769,12 +902,33 @@ impl Redactor {
         }
     }
 
-    /// `name: value` / `name = value` where the name means a secret: the value, to the end of the
-    /// line or of the pair (`, ` / `; ` / a tag / a closing quote).
-    fn key_value_spans(&self, text: &str, out: &mut Vec<Span>) {
-        let mut line_start = 0;
-        for line in text.split_inclusive('\n') {
-            let body = line.trim_end_matches(['\n', '\r']);
+    /// `name: value` / `name = value` where the name means a secret: the value's first word (or
+    /// what is quoted), past any markup (`<strong>Password:</strong> X`, `Password: <code>X`)
+    /// and, when the line ends at the separator, on one of the next lines. Every look is
+    /// bounded ([`KEY_WINDOW`], [`VALUE_WINDOW`]) and counted against `budget`, so a line of a
+    /// megabyte with a separator every few bytes is linear; `Err` when the budget runs out.
+    fn key_value_spans(
+        &self,
+        text: &str,
+        out: &mut Vec<Span>,
+        budget: &mut usize,
+    ) -> Result<(), ()> {
+        let lines: Vec<(usize, usize)> = {
+            let mut v = Vec::new();
+            let mut at = 0;
+            for line in text.split_inclusive('\n') {
+                let body = line.trim_end_matches(['\n', '\r']);
+                v.push((at, at + body.len()));
+                at += line.len();
+            }
+            v
+        };
+        let mut spend = |n: usize| -> Result<(), ()> {
+            *budget = budget.checked_sub(n).ok_or(())?;
+            Ok(())
+        };
+        for (li, &(ls, le)) in lines.iter().enumerate() {
+            let body = &text[ls..le];
             for (i, c) in body.char_indices() {
                 if !matches!(c, ':' | '=' | '：') {
                     continue;
@@ -791,49 +945,61 @@ impl Redactor {
                 if c == ':' && prev == Some(':') {
                     continue;
                 }
-                // The key is looked for in the text just before the separator only: storage XHTML
-                // is often one long line with a `=` in every attribute, and looking back to the
-                // line's start each time would be quadratic in it. Markup is taken out first, so
-                // `<strong>Password</strong>:` is the key `Password`; a cut-off tag at the
-                // window's start ends at its `>`.
-                let mut from = i.saturating_sub(KEY_WINDOW);
-                while !body.is_char_boundary(from) {
-                    from += 1;
+                let (key_text, looked) = key_before(body, i);
+                spend(looked + 1)?;
+                let key = key_text.as_str();
+                // a URL's `scheme://user:` or `…/path:` is not a key
+                if key.contains("//") {
+                    continue;
                 }
-                let text = strip_tags(&body[from..i]);
-                // a note in brackets at the end of the key is the key's: `Password (admin):`
-                let head = text.trim_end();
-                let before_note = match head.chars().next_back() {
-                    Some(')' | '）') => head.rfind(['(', '（']).unwrap_or(head.len()),
-                    _ => head.len(),
+                let Some(strength) = self.secret_name(key) else {
+                    continue;
                 };
-                let key_from = text[..before_note]
-                    .rfind([
-                        ',', ';', '{', '(', '（', '、', '。', '|', '\t', '&', '?', '>',
-                    ])
-                    .map(|j| j + text[j..].chars().next().map_or(1, char::len_utf8))
-                    .unwrap_or(0);
-                let key = &text[key_from..];
-                // a URL's `scheme://user:` is not a key
-                if key.contains("://") || !self.is_secret_name(key) {
-                    continue;
+                let vstart = ls + i + c.len_utf8();
+                let mut found = value_at(text, vstart, le, &mut spend)?;
+                // `Password:` alone on its line: the value is on one of the next
+                if found.is_none() && found_nothing_after(text, vstart, le) {
+                    for &(ns, ne) in lines.iter().skip(li + 1).take(NEXT_LINES + 2) {
+                        if text[ns..ne].trim().is_empty() {
+                            continue;
+                        }
+                        found = value_at(text, ns, ne, &mut spend)?;
+                        break;
+                    }
                 }
-                let vstart = i + c.len_utf8();
-                let vend = value_end(body, vstart);
-                let (a, b) = trimmed_range(body, vstart, vend);
-                if a == b {
-                    continue;
-                }
-                let (a, b) = unquote(body, a, b);
-                if value_to_mask(&body[a..b]) {
+                let Some((a, b, prose)) = found else { continue };
+                if !prose && value_ok(&text[a..b], strength) {
                     out.push(Span {
-                        start: line_start + a,
-                        end: line_start + b,
+                        start: a,
+                        end: b,
                         rule: "key-value".into(),
                     });
                 }
             }
-            line_start += line.len();
+        }
+        Ok(())
+    }
+
+    /// `<ac:parameter ac:name="password">…</ac:parameter>`: a macro's setting named like a secret.
+    fn macro_parameter_spans(&self, text: &str, out: &mut Vec<Span>) {
+        static PARAM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"<ac:parameter\b[^>]{0,256}?\bac:name="([^"]{1,48})"[^>]{0,256}>([^<]{1,1024})</ac:parameter>"#)
+                .unwrap()
+        });
+        for c in PARAM.captures_iter(text) {
+            let (Some(n), Some(v)) = (c.get(1), c.get(2)) else {
+                continue;
+            };
+            if let Some(st) = self.secret_name(n.as_str()) {
+                let (a, b) = trimmed_range(text, v.start(), v.end());
+                if a < b && value_ok(&text[a..b], st) {
+                    out.push(Span {
+                        start: a,
+                        end: b,
+                        rule: "key-value".into(),
+                    });
+                }
+            }
         }
     }
 
@@ -884,9 +1050,9 @@ impl Redactor {
         }
         for w in cells.windows(2) {
             let (a, b) = w[0];
-            if self.is_secret_name(&text[a..b]) {
+            if let Some(st) = self.secret_name(&text[a..b]) {
                 let (c, d) = trimmed_range(text, w[1].0, w[1].1);
-                if c < d && value_to_mask(&text[c..d]) {
+                if c < d && value_ok(&text[c..d], st) {
                     out.push(Span {
                         start: c,
                         end: d,
@@ -897,39 +1063,24 @@ impl Redactor {
         }
     }
 
-    /// `<table>` in storage XHTML: the same, by `<th>` / `<td>`.
+    /// `<table>` in storage XHTML: the same, by `<th>` / `<td>`. Found by plain searches, each
+    /// resuming where the last ended, so the whole is linear in the text.
     fn xhtml_table_spans(&self, text: &str, out: &mut Vec<Span>) {
-        static TABLE: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?is)<table\b.*?</table>").unwrap());
-        static ROW: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?is)<tr\b[^>]*>(.*?)</tr>").unwrap());
-        static CELL: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?is)<t[hd]\b[^>]*>(.*?)</t[hd]>").unwrap());
-        for t in TABLE.find_iter(text) {
-            let mut rows: Vec<Vec<(usize, usize)>> = Vec::new();
-            for r in ROW.captures_iter(t.as_str()) {
-                let inner = r.get(1).unwrap();
-                let base = t.start() + inner.start();
-                let cells: Vec<(usize, usize)> = CELL
-                    .captures_iter(inner.as_str())
-                    .map(|c| {
-                        let m = c.get(1).unwrap();
-                        (base + m.start(), base + m.end())
-                    })
-                    .collect();
-                if cells.len() >= 2 {
-                    rows.push(cells);
-                }
-            }
+        for (ts, te) in elements(text, 0, text.len(), &["table"]) {
+            let rows: Vec<Vec<(usize, usize)>> = elements(text, ts, te, &["tr"])
+                .into_iter()
+                .map(|(rs, re)| elements(text, rs, re, &["th", "td"]))
+                .filter(|cells| cells.len() >= 2)
+                .collect();
             self.table_cells(text, &rows, out);
         }
     }
 
     fn table_cells(&self, text: &str, rows: &[Vec<(usize, usize)>], out: &mut Vec<Span>) {
         let cell_text = |&(a, b): &(usize, usize)| strip_tags(&text[a..b]);
-        let mask_cell = |cell: &(usize, usize), out: &mut Vec<Span>| {
+        let mask_cell = |cell: &(usize, usize), st: Strength, out: &mut Vec<Span>| {
             let (a, b) = trimmed_range(text, cell.0, cell.1);
-            if a < b && value_to_mask(&strip_tags(&text[a..b])) {
+            if a < b && value_ok(&strip_tags(&text[a..b]), st) {
                 out.push(Span {
                     start: a,
                     end: b,
@@ -939,9 +1090,9 @@ impl Redactor {
         };
         // row form: the first cell names it
         for row in rows {
-            if self.is_secret_name(&cell_text(&row[0])) {
+            if let Some(st) = self.secret_name(&cell_text(&row[0])) {
                 for c in &row[1..] {
-                    mask_cell(c, out);
+                    mask_cell(c, st, out);
                 }
             }
         }
@@ -949,17 +1100,16 @@ impl Redactor {
         // secret is a row of a key/value table far more often than a column of secrets, and
         // the row form has it
         let Some(head) = rows.first() else { return };
-        let secret_columns: Vec<usize> = head
+        let secret_columns: Vec<(usize, Strength)> = head
             .iter()
             .enumerate()
             .skip(1)
-            .filter(|(_, c)| self.is_secret_name(&cell_text(c)))
-            .map(|(i, _)| i)
+            .filter_map(|(i, c)| self.secret_name(&cell_text(c)).map(|st| (i, st)))
             .collect();
         for row in &rows[1..] {
-            for &i in &secret_columns {
+            for &(i, st) in &secret_columns {
                 if let Some(c) = row.get(i) {
-                    mask_cell(c, out);
+                    mask_cell(c, st, out);
                 }
             }
         }
@@ -972,10 +1122,14 @@ impl Redactor {
             .match_indices(PLACEHOLDER)
             .map(|(i, p)| (i, i + p.len()))
             .collect();
+        // held is in order and does not overlap: the one that could overlap a span is the last
+        // that starts before its end
+        let overlaps_held = |s: &Span| {
+            let k = held.partition_point(|&(a, _)| a < s.end);
+            k > 0 && held[k - 1].1 > s.start
+        };
         spans.retain(|s| {
-            s.start < s.end
-                && !held.iter().any(|&(a, b)| s.start < b && a < s.end)
-                && !self.allowed(&text[s.start..s.end])
+            s.start < s.end && !overlaps_held(s) && !self.allowed(&text[s.start..s.end])
         });
         if spans.is_empty() {
             return text.to_string();
@@ -1001,68 +1155,169 @@ impl Redactor {
     }
 }
 
-/// Where a value that starts at `from` ends: the end of the line, or the end of the pair.
-fn value_end(body: &str, from: usize) -> usize {
-    let rest = &body[from..];
-    let lead = rest.len() - rest.trim_start().len();
-    let start = from + lead;
-    let r = &body[start..];
-    if let Some(q) = r.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) {
-        if let Some(j) = r[1..].find(q) {
-            return start + 1 + j + 1;
-        }
+/// An id as text, whether the JSON has it as a number or a string.
+fn scalar_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
     }
-    // A value may hold `;`, `,` or `<` itself: it ends at one only when another pair or a tag
-    // follows, so `password: Tr0ub;dor9` is masked whole
-    static NEXT_PAIR: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"^\s*["']?[^\s:=,;"'<>]{1,48}["']?\s*[:=：]"#).unwrap());
-    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^</?[A-Za-z][^<>]*>").unwrap());
-    let mut end = body.len();
-    for stop in [",", ";", "<"] {
-        for (j, _) in r.match_indices(stop) {
-            let next = &r[j + stop.len()..];
-            let ends = if stop == "<" {
-                TAG.is_match(&r[j..])
-            } else {
-                NEXT_PAIR.is_match(next)
-            };
-            if ends {
-                end = end.min(start + j);
-                break;
-            }
-        }
-    }
-    for stop in ["、", "。", " |", "\t"] {
-        if let Some(j) = r.find(stop) {
-            end = end.min(start + j);
-        }
-    }
-    // `&name=` starts the next parameter
-    let mut search = 0;
-    while let Some(j) = r[search..].find('&') {
-        let at = search + j;
-        let next = &r[at + 1..];
-        let name_len = next
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .unwrap_or(next.len());
-        if name_len > 0 && next[name_len..].starts_with('=') {
-            end = end.min(start + at);
-            break;
-        }
-        search = at + 1;
-    }
-    end
 }
 
-/// `"value"` → `value`, as offsets.
-fn unquote(s: &str, a: usize, b: usize) -> (usize, usize) {
-    let v = &s[a..b];
-    for q in ['"', '\'', '`'] {
-        if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
-            return (a + 1, b - 1);
+/// The key that ends at the separator at `i`: back past closing tags
+/// (`<strong>Password</strong>:`), to a delimiter, a tag or another separator, within
+/// [`KEY_WINDOW`] bytes. With how many bytes were looked at: never more than back to the last
+/// separator, so the keys of a line cost the line's length in all.
+fn key_before(body: &str, i: usize) -> (String, usize) {
+    let lo = floor_boundary(body, i.saturating_sub(KEY_WINDOW));
+    let mut end = i;
+    loop {
+        let t = body[lo..end].trim_end();
+        end = lo + t.len();
+        match t
+            .strip_suffix('>')
+            .and_then(|u| u.rfind(['<', '>', ':', '=', '：']))
+        {
+            Some(lt) if t.as_bytes()[lt] == b'<' => end = lo + lt,
+            _ => break,
         }
     }
-    (a, b)
+    let t = &body[lo..end];
+    // a note in brackets at the end of the key is the key's: `Password (admin):`
+    let before_note = match t.chars().next_back() {
+        Some(')' | '）') => t.rfind(['(', '（']).unwrap_or(t.len()),
+        _ => t.len(),
+    };
+    let from = t[..before_note]
+        .rfind([
+            ',', ';', '{', '(', '（', '、', '。', '|', '\t', '&', '?', '>', '<', ':', '=', '：',
+        ])
+        .map(|j| j + t[j..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    (strip_tags(&t[from..]), i - (lo + from))
+}
+
+/// The largest char boundary of `s` at or below `at`.
+fn floor_boundary(s: &str, mut at: usize) -> usize {
+    at = at.min(s.len());
+    while !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Whether only markup and blanks follow `from` on its line (up to `line_end`).
+fn found_nothing_after(text: &str, from: usize, line_end: usize) -> bool {
+    let end = floor_boundary(text, (from + VALUE_WINDOW).min(line_end));
+    strip_tags(&text[from..end]).trim().is_empty()
+}
+
+static TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^</?[A-Za-z][A-Za-z0-9:-]*(?:\s[^<>]{0,512})?/?>").unwrap());
+
+/// The value that starts at `from` on a line ending at `line_end`: past blanks, markup
+/// (`</strong>`, `<code>`) and emphasis (`**`), the quoted text or the first word, to a blank,
+/// a tag, a `|`, a Japanese stop or `&name=`. With whether the line reads as a sentence from
+/// there (a word of letters and three more), which is not a value. Looks at [`VALUE_WINDOW`]
+/// bytes at most.
+fn value_at(
+    text: &str,
+    from: usize,
+    line_end: usize,
+    spend: &mut impl FnMut(usize) -> Result<(), ()>,
+) -> Result<Option<(usize, usize, bool)>, ()> {
+    let lim = floor_boundary(text, (from + VALUE_WINDOW).min(line_end));
+    let mut p = from;
+    loop {
+        let r = &text[p..lim];
+        let t = r.trim_start();
+        p += r.len() - t.len();
+        if let Some(m) = TAG.find(t) {
+            p += m.end();
+            continue;
+        }
+        let marks = t.len() - t.trim_start_matches(['*', '_']).len();
+        if marks > 0 && t[marks..].starts_with(char::is_whitespace) {
+            p += marks;
+            continue;
+        }
+        break;
+    }
+    let r = &text[p..lim];
+    spend(p - from + 1)?;
+    if r.is_empty() {
+        return Ok(None);
+    }
+    if let Some(q) = r.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) {
+        if let Some(j) = r[1..].find(q) {
+            return Ok(Some((p + 1, p + 1 + j, false)));
+        }
+    }
+    let mut end = r.len();
+    for (j, ch) in r.char_indices() {
+        let stop = ch.is_whitespace()
+            || matches!(ch, '|' | '、' | '。')
+            || (ch == '<' && TAG.is_match(&r[j..]))
+            || (ch == '&' && {
+                let next = &r[j + 1..];
+                let n = next
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                    .unwrap_or(next.len());
+                n > 0 && next[n..].starts_with('=')
+            });
+        if stop {
+            end = j;
+            break;
+        }
+    }
+    spend(end)?;
+    let word = &r[..end];
+    // `getToken();` is code, its `;` included; a value's own trailing `,` / `;` / `.` is
+    // punctuation
+    let trimmed = if looks_code(word) {
+        word
+    } else {
+        word.trim_end_matches([',', ';', '.'])
+    };
+    // (only a word of letters is read on: what follows it is bounded by the window)
+    let prose = trimmed.chars().all(char::is_alphabetic) && {
+        spend(r.len())?;
+        strip_tags(r).split_whitespace().take(4).count() >= 4
+    };
+    Ok(Some((p, p + trimmed.len(), prose)))
+}
+
+/// The contents of each `<name …>…</name>` (any of `names`) in `text[from..to]`, as offsets; the
+/// first closing tag of any of the names ends one. Each search starts where the last ended.
+fn elements(text: &str, from: usize, to: usize, names: &[&str]) -> Vec<(usize, usize)> {
+    let hay = &text[from..to];
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(i) = hay[at..].find('<') {
+        let open = at + i;
+        at = open + 1;
+        let rest = &hay[open + 1..];
+        if !names.iter().any(|n| {
+            rest.starts_with(n)
+                && rest[n.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c == '>' || c == '/' || c.is_whitespace())
+        }) {
+            continue;
+        }
+        let Some(gt) = rest.find('>') else { break };
+        let start = open + 1 + gt + 1;
+        let mut end = None;
+        for n in names {
+            if let Some(c) = hay[start..].find(&format!("</{n}>")) {
+                end = Some(end.map_or(c, |e: usize| e.min(c)));
+            }
+        }
+        let Some(e) = end else { break };
+        out.push((from + start, from + start + e));
+        at = start + e;
+    }
+    out
 }
 
 /// The cells of a `|`-separated line, as offsets into the text; a leading or trailing empty
@@ -1077,7 +1332,10 @@ fn pipe_cells(body: &str, offset: usize) -> Vec<(usize, usize)> {
         .match_indices('|')
         .chain(std::iter::once((body.len(), "")))
     {
-        cells.push((offset + from, offset + i));
+        // `||` (Jira's header cells) is one separator: nothing between two pipes is no cell
+        if i > from || i == body.len() {
+            cells.push((offset + from, offset + i));
+        }
         from = i + 1;
     }
     let blank = |&(a, b): &(usize, usize)| body[a - offset..b - offset].trim().is_empty();
@@ -1101,6 +1359,12 @@ fn is_separator_row(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a megabyte may take: generous for an unoptimised build on a busy runner, and still
+    /// far under what a look back to the line's start at each separator took (47 s optimised).
+    fn time_bound() -> std::time::Duration {
+        std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 })
+    }
 
     fn on() -> Redactor {
         Redactor::always(None, None).unwrap()
@@ -1290,7 +1554,7 @@ mod tests {
         assert_eq!(out, format!("password: {PLACEHOLDER}"));
         let (out, _) = masked("password: Tr0ub,dor9 <b>x</b>");
         assert_eq!(out, format!("password: {PLACEHOLDER} <b>x</b>"));
-        hides("password: a<bc defgh12", "defgh12", "key-value");
+        hides("password: a<bcdefgh12", "bcdefgh12", "key-value");
         // a stray `<` is text, not the start of a tag that hides the key
         hides("if x < 3, password: hunter22x", "hunter22x", "key-value");
         let (out, _) = masked("user: svc, password: hunter22, host: db1");
@@ -1322,6 +1586,94 @@ mod tests {
         // a URL, a comparison
         keeps("see https://example.com/password:reset");
         keeps("if token == expected");
+    }
+
+    /// Storage XHTML puts markup between the name and its value.
+    #[test]
+    fn storage_forms_past_the_markup() {
+        for (x, rule) in [
+            ("<p><strong>Password:</strong> Hunter22x</p>", "key-value"),
+            ("<p><strong>パスワード：</strong>Hunter22x</p>", "key-value"),
+            ("<p>Password: <code>Hunter22x</code></p>", "key-value"),
+            (
+                "<p>Password: <span style=\"color: red\">Hunter22x</span></p>",
+                "key-value",
+            ),
+            ("**Password:** Hunter22x", "key-value"),
+            ("<p>Password:</p><p>Hunter22x</p>", "key-value"),
+            // the value on a line below (the page's text of the same)
+            ("Password:\n\nHunter22x\nnext", "key-value"),
+            (
+                r#"<ac:structured-macro ac:name="x"><ac:parameter ac:name="password">Hunter22x</ac:parameter></ac:structured-macro>"#,
+                "key-value",
+            ),
+        ] {
+            hides(x, "Hunter22x", rule);
+        }
+        let (out, _) = masked("<p><strong>Password:</strong> Hunter22x</p>");
+        assert_eq!(
+            out,
+            format!("<p><strong>Password:</strong> {PLACEHOLDER}</p>")
+        );
+        // a heading with prose below it, and one with nothing below
+        keeps("Password:\n\nAsk the team lead for it today\n");
+        keeps("Password:\n\n\n\n\nHunter22x");
+        keeps(r#"<ac:parameter ac:name="language">Hunter22x</ac:parameter>"#);
+    }
+
+    /// Code that reads a secret, a number or a date under a weak name, a name that is a name:
+    /// not secrets.
+    #[test]
+    fn code_numbers_and_names_are_not_values() {
+        for t in [
+            "max tokens: 4096",
+            "Pass: 2024-01-01",
+            "client_id: my-app-client",
+            "let token = getToken();",
+            "const password = process.env.PASSWORD;",
+            "api_key = os.environ['API_KEY']",
+            "password = config.password",
+            "secret: self.secret()",
+            "token = env[\"TOKEN\"]",
+        ] {
+            keeps(t);
+        }
+        // the same names with values that are credentials
+        hides("client_id: 0oa1b2c3d4e5", "0oa1b2c3d4e5", "key-value");
+        hides("pass: hunter22", "hunter22", "key-value");
+        let (out, c) = masked("const password = \"Hunter22x\";");
+        assert!(!out.contains("Hunter22x") && c.total() == 1, "{out}");
+        hides("PIN: 4321", "4321", "key-value");
+    }
+
+    /// Many pairs on one line: linear in the line, and a text that would take more than its
+    /// share is shown as nothing, never unchecked.
+    #[test]
+    fn many_pairs_on_one_line_take_linear_time() {
+        for (unit, n) in [("?token=abcd1234 ", 20_000), ("password=abcd1234&", 55_000)] {
+            let text = unit.repeat(n);
+            let started = std::time::Instant::now();
+            let (out, c) = masked(&text);
+            let took = started.elapsed();
+            assert!(took < time_bound(), "{unit}: {took:?}");
+            assert!(!out.contains("abcd1234"), "{unit}");
+            assert_eq!(c.total(), n, "{unit}: {c:?}");
+        }
+        let text = "p:".repeat(600_000);
+        let started = std::time::Instant::now();
+        let (out, c) = masked(&text);
+        assert!(started.elapsed() < time_bound());
+        assert_eq!((out.len(), c.total()), (text.len(), 0));
+        // every separator a secret's, each value read to the window's end
+        let text = format!("password:{}", "password:".repeat(120_000));
+        let started = std::time::Instant::now();
+        masked(&text);
+        assert!(started.elapsed() < time_bound());
+        // a text that takes more than the work it is given is shown as nothing, not unchecked
+        let mut c = Counts::default();
+        let out = on().mask_within("password: Hunter22x", 3, &mut c);
+        assert_eq!(out, PLACEHOLDER);
+        assert_eq!(c.0.get("unchecked"), Some(&1), "{c:?}");
     }
 
     #[test]
@@ -1358,6 +1710,12 @@ mod tests {
         assert!(!out.contains("t0k3n-9876") && out.contains("db1"), "{out}");
         assert_eq!(c.total(), 1);
 
+        // Jira's wiki markup: `||` header cells
+        let (out, _) = masked("|| User || Token ||\n| svc | tk-9a8b7c6d5e |");
+        assert!(
+            !out.contains("tk-9a8b7c6d5e") && out.contains("svc"),
+            "{out}"
+        );
         // Textile header, Japanese header
         let (out, _) = masked("|_. 名前 |_. パスワード |\n| svc | Hunter22x |");
         assert!(!out.contains("Hunter22x"), "{out}");
@@ -1419,11 +1777,41 @@ mod tests {
         let (out, c) = masked(&text);
         assert!(!out.contains("Hunter22x"));
         assert_eq!(c.total(), 1, "{c:?}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(10),
-            "{:?}",
-            started.elapsed()
+        assert!(started.elapsed() < time_bound(), "{:?}", started.elapsed());
+    }
+
+    /// Redmine's custom fields are `{id, name, value}`; a journal records a change to one as
+    /// `{property: cf, name: <id>, old_value, new_value}`.
+    #[test]
+    fn named_values_and_their_changes() {
+        let mut v = serde_json::json!({"issue": {
+            "custom_fields": [
+                {"id": 7, "name": "DB password", "value": "Hunter22x"},
+                {"id": 8, "name": "Owner", "value": "ops-team"},
+                {"id": 9, "name": "API tokens", "value": ["tk-1234-abcd", "tk-5678-efgh"]}
+            ],
+            "journals": [{"details": [
+                {"property": "cf", "name": "7", "old_value": "OldPass99", "new_value": "Hunter22x"},
+                {"property": "cf", "name": "8", "old_value": "a-team", "new_value": "ops-team"},
+                {"property": "attr", "name": "7", "old_value": "x1y2z3w4", "new_value": "x1y2z3w5"}
+            ]}]
+        }});
+        let mut c = Counts::default();
+        on().mask_json(&mut v, &mut c);
+        let i = &v["issue"];
+        assert_eq!(i["custom_fields"][0]["value"], PLACEHOLDER);
+        assert_eq!(i["custom_fields"][1]["value"], "ops-team");
+        assert_eq!(
+            i["custom_fields"][2]["value"],
+            serde_json::json!([PLACEHOLDER, PLACEHOLDER])
         );
+        let d = &i["journals"][0]["details"];
+        assert_eq!(d[0]["old_value"], PLACEHOLDER);
+        assert_eq!(d[0]["new_value"], PLACEHOLDER);
+        assert_eq!(d[1]["new_value"], "ops-team");
+        // not a custom field: an attribute that has the same id
+        assert_eq!(d[2]["old_value"], "x1y2z3w4");
+        assert_eq!(c.total(), 5, "{c:?}");
     }
 
     #[test]
