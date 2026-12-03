@@ -55,6 +55,11 @@ Or edit `[sekimore] version`, then `sgw update --apply`. The files are moved to 
 written there, as `--to <version>` would: that release's `sgw` is installed first when it is
 not the one running.
 
+- A version older than the running `sgw` is not moved to: the plain update moves every pin up
+  instead. Going down is `--to <version>`
+- A line down is refused, as with `--to` (#630)
+- Gateway and base always get the same version
+
 ## Drift
 
 A file that pins another version than `[sekimore] version`:

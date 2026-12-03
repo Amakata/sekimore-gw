@@ -456,6 +456,7 @@
   "sgw.sgw_older": "sgw {sgw} はプロジェクトが固定している {pin}（{file}）より古い: sgw update を実行してください",
   "sgw.sidecar_pin_off": "docker-compose.relay.yml がサイドカーを {pins} に固定し、docker-compose.yml のゲートウェイ {gw} と違う: sgw update --apply を実行してください",
   "sgw.pin_off": "{file} が {tags} に固定し、sgw.toml の [sekimore] version {pin} と違う: sgw update --apply を実行してください",
+  "sgw.pin_unreadable": "sgw.toml の [sekimore] version が X.Y.Z ではない（\"{version}\"）ので、ファイルを照合していない: 版を書いてください",
   "sgw.recreated": "完了。Web UI の Relay タブを再読み込みしてください（または sgw check）",
   "sgw.recreate.dev_setup": "== dev: 起動中の dev コンテナを新しいゲートウェイに向け直す（sgw-agent setup）",
   "sgw.recreate.dev_setup_failed": "dev の setup が最後まで動きませんでした。dev が古いゲートウェイを向いたままかもしれません。sgw refresh（または dev コンテナの再起動）を実行してください",

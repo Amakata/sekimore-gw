@@ -182,6 +182,14 @@ pub fn warn_on_pins(project: &Project) {
             &[("sgw", VERSION), ("pin", &pin), ("file", file)],
         ));
     }
+    if let Some(v) = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
+        .ok()
+        .map(|t| SgwToml::parse(&t))
+        .filter(|t| t.pinned && ver_key(&t.version).is_none())
+        .map(|t| t.version)
+    {
+        warn(tf("sgw.pin_unreadable", &[("version", &v)]));
+    }
     if let Some((pin, off)) = pin_drift(project) {
         for o in off {
             warn(tf(
@@ -1190,16 +1198,22 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         .map(|r| r.version.clone());
     // #619: the line is the project's, read off its pins — the newer of sgw.toml's version and
     // the gateway's — never this sgw's: one sgw serves every project on the host
-    let project_ver = match (&pinned, recorded.as_ref().map(|r| r.version.as_str())) {
-        (Some(p), _) => p.clone(),
-        (None, Some(v)) if semver::ver_lt(&cur_gw, v) => v.to_string(),
+    // (#740: sgw.toml's version is read the same way: a pin edited down a line is still refused
+    // by #630, below, rather than taken)
+    let project_ver = match recorded.as_ref().map(|r| r.version.as_str()) {
+        Some(v) if ver_key(v).is_some() && semver::ver_lt(&cur_gw, v) => v.to_string(),
         _ => cur_gw.clone(),
     };
     // #740: files that pin another version than sgw.toml's are moved to it, as `--to <version>`
-    // would: the version is changed in sgw.toml (by hand or by `--to`), and the files follow
+    // would: the version is changed in sgw.toml (by hand or by `--to`), and the files follow.
+    // Not to a version older than this sgw: that sgw may be one from before #740, which writes
+    // sgw.toml without [sekimore] and [plugins]; the plain update below moves every pin up to one
+    // version instead, and going down is `--to`, named
     let drift = pin_drift(project).map(|(_, off)| off).unwrap_or_default();
     let implied: Option<(String, To)> = match (&pinned, &opts.to) {
-        (Some(p), None) if !drift.is_empty() => Some((p.clone(), To::Version(p.clone()))),
+        (Some(p), None) if !drift.is_empty() && !ver_lt(p, VERSION) => {
+            Some((p.clone(), To::Version(p.clone())))
+        }
         _ => None,
     };
     let to_arg = opts.to.as_ref().or(implied.as_ref());
@@ -1267,19 +1281,15 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     } else if plan.named {
         (VERSION.to_string(), VERSION.to_string())
     } else {
-        let v = VERSION.to_string();
-        (
-            if ver_lt(&v, &cur_gw) {
-                cur_gw.clone()
-            } else {
-                v.clone()
-            },
-            if ver_lt(&v, &cur_base) {
-                cur_base.clone()
-            } else {
-                v
-            },
-        )
+        // #740: one version for both, which sgw.toml records: the newest of this sgw's and the
+        // two pins, so neither goes backwards and the pin is what the files say
+        let mut v = VERSION.to_string();
+        for cur in [&cur_gw, &cur_base] {
+            if ver_lt(&v, cur) {
+                v = cur.clone();
+            }
+        }
+        (v.clone(), v)
     };
     let mut lang_rows: Vec<(LangPin, Option<String>)> = Vec::new();
     if !opts.offline {

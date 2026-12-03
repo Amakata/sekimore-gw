@@ -3584,6 +3584,24 @@ fn a_file_pinned_off_the_project_s_version_says_so() {
         );
     }
     assert!(!stdout.contains("pins the sidecars at"), "{stdout}");
+
+    // a version that cannot be read is said, not taken for a project from before #740
+    let toml = dir.join("sgw.toml");
+    std::fs::write(
+        &toml,
+        text_of(&toml).replace(
+            &format!("[sekimore]\nversion = \"{own}\""),
+            "[sekimore]\nversion = \"latest\"",
+        ),
+    )
+    .unwrap();
+    let out = sgw(&f, &["check"]).current_dir(&dir).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(
+        stderr.lines().any(|l| l
+            == "sgw.toml's [sekimore] version is not X.Y.Z (\"latest\"), so the files are not checked against it: write a version there"),
+        "{stderr}"
+    );
 }
 
 /// #740: sgw.toml's version is the source. Files pinned off it (older, or ahead) are moved to it
@@ -3606,7 +3624,7 @@ fn the_files_follow_the_project_s_version() {
         (
             "docker-compose.yml",
             format!("sekimore-gw:{own}"),
-            "sekimore-gw:99.0.0".to_string(),
+            format!("sekimore-gw:{}.99", releases().own_line),
         ),
         (
             "docker-compose.relay.yml",
@@ -3665,7 +3683,7 @@ fn the_files_follow_the_project_s_version() {
         "the Debian stays"
     );
     let body = std::fs::read_to_string(&toml).unwrap();
-    assert!(body.contains("[plugins]\njira = \"0.1.0\"\n"), "{body}");
+    assert!(body.contains("[plugins]\n\"jira\" = \"0.1.0\"\n"), "{body}");
     assert!(
         body.contains(&format!("[sekimore]\nversion = \"{own}\"\n")),
         "{body}"
@@ -3737,4 +3755,52 @@ fn a_version_changed_in_sgw_toml_is_moved_to_with_its_sgw() {
         before,
         "this sgw wrote nothing: the sgw it installed does"
     );
+}
+
+/// #740: a version in sgw.toml older than this sgw (edited down, a line down included) is not
+/// moved to: no older sgw is installed, which may predate #740 and drop [sekimore]. The plain
+/// update moves every pin, sgw.toml's too, up to one version; going down is `--to`, named.
+#[test]
+fn a_version_edited_below_this_sgw_is_moved_up_not_down() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = project_at(&f, "down", own);
+    let toml = dir.join("sgw.toml");
+    let body = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        body.replace(
+            &format!("[sekimore]\nversion = \"{own}\""),
+            &format!("[sekimore]\nversion = \"{}\"", r.prev),
+        ),
+    )
+    .unwrap();
+    let out = sgw(&f, &["check"]).current_dir(&dir).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(
+        stderr.contains(&format!(
+            "docker-compose.yml pins {own}, sgw.toml's [sekimore] version is {}",
+            r.prev
+        )),
+        "{stderr}"
+    );
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(!stdout.contains("the files are moved to"), "{stdout}");
+    for (file, tag) in every_pin(&dir) {
+        assert_eq!(tag, own, "{file}");
+    }
+    let body = std::fs::read_to_string(&toml).unwrap();
+    assert!(
+        body.contains(&format!("[sekimore]\nversion = \"{own}\"\n")),
+        "{body}"
+    );
+    let out = sgw(&f, &["check"]).current_dir(&dir).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(!stderr.contains("[sekimore]"), "{stderr}");
 }

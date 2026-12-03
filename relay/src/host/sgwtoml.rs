@@ -43,6 +43,20 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// `line` up to its first `#` outside quotes: a TOML comment, however it is spaced.
+fn without_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '#') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
 impl SgwToml {
     /// The shapes this file has: `template = "…"` and the legacy `version = "…"` at the top,
     /// `version = "…"` under `[sekimore]`, `name = "version"` under `[plugins]` and
@@ -53,7 +67,7 @@ impl SgwToml {
         let mut legacy = String::new();
         let mut section = String::new();
         for line in text.lines() {
-            let line = line.split(" #").next().unwrap_or(line).trim();
+            let line = without_comment(line).trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -64,8 +78,8 @@ impl SgwToml {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            let k = k.trim().trim_matches('"');
-            let v = v.trim().trim_matches('"');
+            let k = k.trim().trim_matches(['"', '\'']);
+            let v = v.trim().trim_matches(['"', '\'']);
             match (section.as_str(), k) {
                 ("", "version") => legacy = v.to_string(),
                 ("", "template") => t.template = v.to_string(),
@@ -107,7 +121,7 @@ impl SgwToml {
         s.push_str(&format!("[sekimore]\nversion = \"{}\"\n\n", self.version));
         s.push_str("[plugins]\n");
         for (name, v) in &self.plugins {
-            s.push_str(&format!("{name} = \"{v}\"\n"));
+            s.push_str(&format!("\"{name}\" = \"{v}\"\n"));
         }
         s.push_str("\n[files]\n");
         for (p, sha) in &self.files {
@@ -152,6 +166,14 @@ mod tests {
         let text = t.render();
         assert!(text.starts_with("# The project's version (#740)"));
         assert_eq!(SgwToml::parse(&text), t);
+        for v in [
+            "version = \"0.3.3\"# by hand",
+            "version = '0.3.3'\t# by hand",
+            "version=\"0.3.3\"",
+        ] {
+            let p = SgwToml::parse(&format!("[sekimore]\n{v}\n"));
+            assert_eq!(p.version, "0.3.3", "{v}");
+        }
         let hand = "[sekimore]\nversion = \"0.3.3\" # moved by hand\nnote = 1\n[files]\n\".devcontainer/Dockerfile\" = \"aa\"\n[other]\n\"x\" = \"y\"\nversion = \"9.9.9\"\n";
         let p = SgwToml::parse(hand);
         assert_eq!((p.version.as_str(), p.pinned), ("0.3.3", true));

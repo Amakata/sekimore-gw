@@ -456,6 +456,7 @@
   "sgw.sgw_older": "sgw {sgw} is older than the project's pin, {pin} ({file}): run sgw update",
   "sgw.sidecar_pin_off": "docker-compose.relay.yml pins the sidecars at {pins}, docker-compose.yml the gateway at {gw}: run sgw update --apply",
   "sgw.pin_off": "{file} pins {tags}, sgw.toml's [sekimore] version is {pin}: run sgw update --apply",
+  "sgw.pin_unreadable": "sgw.toml's [sekimore] version is not X.Y.Z (\"{version}\"), so the files are not checked against it: write a version there",
   "sgw.recreated": "done. reload the Web UI's Relay tab (or run: sgw check)",
   "sgw.recreate.dev_setup": "== dev: pointing the running dev container at the new gateway (sgw-agent setup)",
   "sgw.recreate.dev_setup_failed": "the setup in dev did not finish; dev may still name the old gateway. Run: sgw refresh (or restart the dev container)",
