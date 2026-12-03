@@ -158,6 +158,9 @@ fn id_of(v: &Value) -> Option<String> {
     }
 }
 
+/// #717: the most pages one title lookup reads; that many is refused as too many to tell apart
+pub const TITLE_IDS: usize = 25;
+
 /// `+`-free percent-encoding of a query value.
 pub fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes())
@@ -634,8 +637,9 @@ impl<'a> Api<'a> {
             .and_then(|x| id_of(&x["id"])))
     }
 
-    /// #717: the ids of the current pages titled `title` in the space `key` — more than one
-    /// where the space allows a title twice (the first page of results, enough to tell).
+    /// #717: the ids of the current pages titled `title` in the space `key`, at most
+    /// [`TITLE_IDS`]: the service may match a title more loosely than it is written, and Cloud
+    /// lets a space have a title at more than one place. The caller reads each back.
     pub async fn page_ids_by_title(
         &self,
         key: &str,
@@ -643,12 +647,12 @@ impl<'a> Api<'a> {
     ) -> Result<Vec<String>, WireError> {
         let path = match self.deployment {
             Deployment::Cloud => format!(
-                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit=2",
+                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit={TITLE_IDS}",
                 self.cloud_space_id(key).await?,
                 enc(title)
             ),
             Deployment::DataCenter => format!(
-                "/rest/api/content?type=page&spaceKey={}&title={}&limit=2",
+                "/rest/api/content?type=page&spaceKey={}&title={}&limit={TITLE_IDS}",
                 enc(key),
                 enc(title)
             ),

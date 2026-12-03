@@ -165,49 +165,59 @@ pub struct Resolved {
     /// Each name not resolved, and why: the target is narrowed or closed for it
     #[serde(default)]
     pub unresolved: Vec<String>,
+    /// Each name and the id it resolved to, where it is in the settings: for the gateway to
+    /// hold it to the ids it resolved to before
+    #[serde(default)]
+    pub names: Vec<Named>,
 }
 
-/// #717: on `/verify`, each target's names resolved: one part per target that has any, and an
-/// error naming every one that does not resolve.
+/// #717: one name in a target's settings, and what it resolved to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Named {
+    /// The keys down to the setting (`["read", "exclude", "trees"]`)
+    pub key: Vec<String>,
+    /// Its place in the list there; `None`: the setting is the name alone
+    #[serde(default)]
+    pub index: Option<usize>,
+    /// The name as written
+    pub text: String,
+    /// The id it names now; `None`: not resolved
+    #[serde(default)]
+    pub id: Option<String>,
+    /// It excludes: an id it named before is excluded still
+    #[serde(default)]
+    pub excludes: bool,
+    /// The gateway remembers what it named (exclusions, where writing may go)
+    #[serde(default)]
+    pub remember: bool,
+}
+
+/// #717: what `/verify` says of one target's names, in its `data.targets`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TargetNames {
+    pub name: String,
+    pub resolved: Resolved,
+}
+
+/// #717: on `/verify`, each target's names resolved, for the gateway to say and to hold to what
+/// it remembers. A name that does not resolve is the gateway's to fail the check on.
 async fn resolve_targets(
     kind: &dyn Builtin,
     call: &Call<'_>,
     targets: &[WireTarget],
-) -> Result<Vec<String>, WireError> {
-    let mut said = Vec::new();
-    let mut wrong = Vec::new();
+) -> Result<Vec<TargetNames>, WireError> {
+    let mut out = Vec::new();
     for t in targets.iter().filter(|t| kind.resolves(&t.settings)) {
         let one = Call {
             target: Some(t),
             ..*call
         };
-        let r = kind.resolve(&one).await?;
-        if !r.said.is_empty() {
-            said.push(format!("target {}: {}", t.name, r.said.join(", ")));
-        }
-        wrong.extend(
-            r.unresolved
-                .iter()
-                .map(|u| format!("target {}: {u}", t.name)),
-        );
+        out.push(TargetNames {
+            name: t.name.clone(),
+            resolved: kind.resolve(&one).await?,
+        });
     }
-    if wrong.is_empty() {
-        return Ok(said);
-    }
-    let all: String = said
-        .iter()
-        .chain(&wrong)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("; ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(4000)
-        .collect();
-    Err(WireError {
-        status: StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
-        message: format!("{all}; fix it in config.yml"),
-    })
+    Ok(out)
 }
 
 /// The kind `relay.sidecars.<name>.builtin` names.
@@ -978,8 +988,9 @@ impl Server {
                 }
                 .await
                 {
-                    Ok(said) => CommandReply {
-                        message: Some([vec![m], said].concat().join("; ")),
+                    Ok(named) => CommandReply {
+                        message: Some(m),
+                        data: (!named.is_empty()).then(|| serde_json::json!({ "targets": named })),
                         ..CommandReply::default()
                     },
                     Err(e) => CommandReply {

@@ -31,11 +31,11 @@
 //! write, to the read rule as well: a page is written only where it may also be read. A created
 //! page is held there by its parent (or the space's top, for one without).
 //!
-//! #717: a tree is a page id (a YAML number) or a title (a string, `"2026"` too), or a title path
-//! `Parent/Child` checked against the page's ancestors. The gateway has titles resolved to ids
-//! ([`titles`]) on a target's first use after it starts and on `sgw check`; the rules hold ids
-//! only. A title left unresolved narrows an allow list, and stops the target where it is an
-//! exclusion.
+//! #717: a tree is a page id (a YAML number) or a title path (a string, `"2026"` too):
+//! `Parent/Child`, each part a child of the one before. The gateway has titles resolved to ids
+//! ([`titles`]) on a target's first use after it starts, every 10 minutes after, and on
+//! `sgw check`; the rules hold ids only. A title left unresolved narrows an allow list, and
+//! closes the target where it is an exclusion.
 
 pub mod api;
 pub mod body;
@@ -942,13 +942,13 @@ impl Confluence {
         )
         .await?;
         // #717: each page's title path from the top of what is shown, to copy into `trees`
-        let mut above: Vec<&str> = Vec::new();
+        let mut above: Vec<String> = Vec::new();
         let items = t
             .nodes
             .iter()
             .map(|n| {
                 above.truncate(n.depth);
-                above.push(&n.page.title);
+                above.push(titles::escape(&n.page.title));
                 let data = if children {
                     // #709: a line a child, as a listing prints
                     let line = match n.children {
@@ -1562,7 +1562,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed, anything else is saved under ~/sekimore-files (by its name, or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
              - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
-             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth`, `children` and `path`, the titles from the top of the tree joined by `/`; with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
+             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth`, `children` and `path`, the titles from the top of the tree joined by `/` (a `/` in a title as `\\/`); with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
              - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` after a Japanese, Chinese or Korean word matches nothing: search for the word or a phrase (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\

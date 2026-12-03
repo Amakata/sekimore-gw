@@ -151,6 +151,7 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     (RELAY_SIDECAR, "target_resolved"),
     (RELAY_SIDECAR, "target_unresolved"),
     (RELAY_SIDECAR, "target_closed"),
+    (RELAY_SIDECAR, "target_changed"),
     // #715: secrets masked in a built-in's reply (counts by rule, never a value), and an argument
     // that carried the placeholder back
     (RELAY_SIDECAR, "secrets_masked"),

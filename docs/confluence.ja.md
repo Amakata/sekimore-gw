@@ -154,12 +154,17 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `body.allow` | 作成・更新するページに入れてよいもの（下記） |
 | `body.mermaid.macro` | Mermaid を書くマクロ。アプリのもの（`mermaid-cloud` など）か、コードブロックにする `code` |
 
-- ツリーはページ id かタイトルで書く:
+- ツリーはページ id かタイトルのパスで書く:
   - 数値はページ id（ページの URL にある数字）: `123456`
-  - 文字列はタイトル `Onboarding`、またはタイトルのパス `Guides/Onboarding`。前の部分が次の親で、最後がそのページ。引用符で囲んだ数字もタイトル: `"2026"`
-  - `/` を含むタイトルは、タイトルとしてもパスとしても引く。両方がページを指し、別のページなら曖昧として解決しない。スペース内に同じタイトルが 2 つあるときも解決しない
-  - `sgw-agent confluence page tree --json` は各ページの `path` を出す。そのまま写せる
-- タイトルは、ゲートウェイの起動後に対象を最初に使うときと、`sgw check` のたびにページ id に解決する。`sgw check` はタイトル → id を表示し、解決しないものがあれば失敗する。規則は id で判断する。すべて解決したときはゲートウェイを再起動するまでその結果を使い、その間に名前の変わったページ・移されたページも id のまま効く。解決しないものがある間は、呼び出しのたびに解決し直す
+  - 文字列はタイトルのパス: `Onboarding`、`Guides/Onboarding`。最初の部分はスペース内のページ、次の部分はその前のページの子。引用符で囲んだ数字もタイトル: `"2026"`
+  - `/` は常に区切り。`/` を含むタイトルは `\/`、`\` は `\\` と書く: YAML の二重引用符なら `"Plans/Q1\\/Q2"`（一重引用符なら `'Plans/Q1\/Q2'`）
+  - タイトルは書いたとおりに（大文字・小文字も）一致させる。同じ場所に同じタイトルのページが 2 つあれば解決しない
+  - `sgw-agent confluence page tree --json` は各ページの `path` をエスケープ済みで出す。そのまま写せる
+- タイトルは、ゲートウェイの起動後に対象を最初に使うとき、その後は 10 分ごと（解決しないものがある間は 1 分ごと）の呼び出しのとき、それと `sgw check` のたびにページ id に解決する。`sgw check` はタイトル → id を表示し、解決しないものがあれば失敗する。規則は id で判断する
+- 除外と `write.trees` が解決した id はゲートウェイの `/data`（`resolved-names.json`）に残す。後で別のページを指すようになったら（名前の変更、移動、別のページが同じタイトルになった）:
+  - 除外は、前に指したページも新しいページも除く
+  - `write.trees` には書かない（それを除いて絞る）
+  - `config.yml` が別の書き方（id や別のタイトル）にするまで、`sgw check` は失敗してそれを示し、監査ログには `target_changed` が残る
 - 認証情報のアカウントから見えないページは解決しない。閲覧制限のあるページをタイトルで除外すると、その対象は閉じる。そうしたページは id で書く
 - 解決しないタイトルは:
   - `read.trees`・`write.trees` では、それを除いて絞る。ほかのツリーが無ければ何も読まない（書かない）
@@ -250,7 +255,7 @@ Markdown ではページの文字をマークアップとして読まれない�
 | インクルード先のページ | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | 自分のページ | `authorId` と現在のユーザーの `accountId` | `history.createdBy.userKey` と `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
-| タイトルで書いたツリー | `GET /wiki/api/v2/pages?space-id=…&title=…`、パスはページを id でも読む | `GET /rest/api/content?spaceKey=…&title=…`、パスはページを id でも読む |
+| タイトルで書いたツリー | `GET /wiki/api/v2/pages?space-id=…&title=…`、一致したページを id で読み直す | `GET /rest/api/content?spaceKey=…&title=…`、一致したページを id で読み直す |
 | 添付ファイル（#685） | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
 | 添付ファイルの中身 | `GET /wiki/download/attachments/{page}/{name}`（リダイレクトはたどらない） | `GET /download/attachments/{page}/{name}` |
 

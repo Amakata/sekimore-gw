@@ -529,8 +529,8 @@ pub struct CommandSidecar {
     target_names: Vec<String>,
     /// #675: a built-in's targets in this project, sent with `/verify`
     targets: Vec<WireTarget>,
-    /// #717: targets' settings with every name resolved, by target, since the gateway started
-    resolved: tokio::sync::Mutex<BTreeMap<String, Map<String, Value>>>,
+    /// #717: targets' settings with their names resolved, and the ids they named before
+    resolved: resolve::Resolving,
     /// #715: a built-in's redact rules; `None` when off. An error (rules that did not compile,
     /// which the configuration check refuses first) refuses every call rather than pass text
     /// through unmasked
@@ -558,7 +558,7 @@ impl CommandSidecar {
             service: None,
             target_names: Vec::new(),
             targets: Vec::new(),
-            resolved: tokio::sync::Mutex::default(),
+            resolved: resolve::Resolving::default(),
             redact: Ok(None),
         }
     }
@@ -1210,7 +1210,7 @@ impl CommandSidecar {
             message: format!("encode a request for the {} sidecar: {e}", self.name),
         })?;
         let reply = self.post("/verify", &bytes, "verify").await?;
-        Ok(reply.message.unwrap_or_default())
+        self.verified(reply)
     }
 
     /// #717: a command refused because its target is closed: an exclusion it names did not

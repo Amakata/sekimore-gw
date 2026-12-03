@@ -157,19 +157,25 @@ A target is one space. Its keys:
 | `body.allow` | What a created or updated page may contain, below |
 | `body.mermaid.macro` | The macro Mermaid is written as: an app's (`mermaid-cloud`, …), or `code` for a code block |
 
-- A tree is a page id or a title:
+- A tree is a page id or a title path:
   - a number is a page id, the number in the page's URL: `123456`
-  - a string is a title, `Onboarding`, or a title path, `Guides/Onboarding`: each part the
-    parent of the next, the last the page. All digits in quotes is a title too: `"2026"`
-  - a title holding `/` is read both as a title and as a path; when both name a page and not the
-    same one, it is ambiguous and does not resolve. A title written twice in the space does not
-    resolve either
-  - `sgw-agent confluence page tree --json` gives each page's `path`, to copy
-- Titles are resolved to page ids on a target's first call after the gateway starts, and on each
-  `sgw check`, which shows each title → id and fails when one does not resolve. The rules hold
-  the ids. When every title resolved, the answer is kept until the gateway restarts: a page
-  renamed or moved meanwhile keeps its tree by its id. While one does not resolve, the target's
-  titles are resolved again on each call.
+  - a string is a title path: `Onboarding`, or `Guides/Onboarding`, the first a page in the
+    space and each next one a child of the one before. All digits in quotes is a title: `"2026"`
+  - `/` always separates. A title holding `/` is written `\/`, and `\` as `\\`:
+    `"Plans/Q1\\/Q2"` in YAML's double quotes (`'Plans/Q1\/Q2'` in single quotes)
+  - a title is matched exactly as written (case included). Two pages with the title at the same
+    place do not resolve
+  - `sgw-agent confluence page tree --json` gives each page's `path`, escaped, to copy
+- Titles are resolved to page ids on a target's first call after the gateway starts, then on a
+  call every 10 minutes (every minute while one does not resolve), and on each `sgw check`,
+  which shows each title → id and fails when one does not resolve. The rules hold the ids.
+- What an exclusion, or a `write.trees`, resolved to is kept in the gateway's `/data`
+  (`resolved-names.json`). When it later names another page (renamed, moved, or another page
+  given its title):
+  - an exclusion excludes the page it named before as well as the new one
+  - a `write.trees` is not written to (the target is narrowed without it)
+  - `sgw check` fails and says which, and the audit has `target_changed`, until `config.yml`
+    names it another way (its id, or another title)
 - A page the credential's account cannot see does not resolve: excluding a restricted page by
   title closes the target. Write such a page by id.
 - A title that does not resolve:
@@ -329,7 +335,7 @@ exactly what was checked.
 | An include's page | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | Own pages | `authorId` against `accountId` of the current user | `history.createdBy.userKey` against `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
-| A tree by title | `GET /wiki/api/v2/pages?space-id=…&title=…`, a path's page by id | `GET /rest/api/content?spaceKey=…&title=…`, a path's page by id |
+| A tree by title | `GET /wiki/api/v2/pages?space-id=…&title=…`, each match read back by id | `GET /rest/api/content?spaceKey=…&title=…`, each match read back by id |
 | Attachments (#685) | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
 | An attachment's bytes | `GET /wiki/download/attachments/{page}/{name}` (no redirect followed) | `GET /download/attachments/{page}/{name}` |
 

@@ -1,117 +1,131 @@
 //! #717: page trees written by title — resolved to page ids for the gateway's rules.
 //!
-//! A string in `trees` / `exclude.trees` is a title, or a title path `Parent/Child`: each part a
-//! title in the space, each the parent of the next, the last the page. A title holding `/` is
-//! read both ways; when both name a page, and not the same one, it is ambiguous and not resolved.
+//! A string in `trees` / `exclude.trees` is a title path: titles separated by `/`, the first a
+//! page in the space, each next one a child of the one before, the last the page. One title is a
+//! path of one. `/` always separates: a title holding `/` is written with `\/` (and `\` with
+//! `\\`), as `page tree --json` gives its `path`. A title is matched exactly as written; a title
+//! the space has twice, at the same place, does not resolve.
 //!
-//! The gateway asks on a target's first use after it starts, and keeps an answer only when every
-//! title resolved: a target with one left unresolved is asked again on its next call. `sgw check`
-//! asks each time. A page renamed or moved after that keeps its id, which is what the rules hold.
+//! The gateway asks ([`super::super::Builtin::resolve`]) and holds the answer to the ids it got
+//! before (`forge::command::resolve`).
 
 use serde_json::{Map, Value};
 
-use super::api::Api;
+use super::api::{Api, TITLE_IDS};
 use super::{valid_id, Settings, TITLE_MAX};
-
-/// The most parts a title path may have
-const PATH_PARTS: usize = 16;
-use crate::forge::builtin::Resolved;
+use crate::forge::builtin::{Named, Resolved};
 use crate::forge::sidecar::WireError;
 
-/// Where a target names trees: the key under the settings, and the key under that.
-const KEYS: [(&str, &[&str]); 4] = [
-    ("read", &["trees"]),
-    ("read", &["exclude", "trees"]),
-    ("write", &["trees"]),
-    ("write", &["exclude", "trees"]),
+/// The most parts a title path may have
+pub const PATH_PARTS: usize = 16;
+
+/// Where a target names trees, and whether what is named there excludes.
+const KEYS: [(&[&str], bool); 4] = [
+    (&["read", "trees"], false),
+    (&["read", "exclude", "trees"], true),
+    (&["write", "trees"], false),
+    (&["write", "exclude", "trees"], true),
 ];
+
+/// A title path as written: its titles. `\/` is a `/` in a title, `\\` a `\`.
+pub fn split(text: &str) -> Result<Vec<String>, String> {
+    if text.chars().any(char::is_control) {
+        return Err("is not a title: it has a control character".into());
+    }
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut cs = text.chars();
+    while let Some(c) = cs.next() {
+        match c {
+            '\\' => match cs.next() {
+                Some(e @ ('/' | '\\')) => part.push(e),
+                _ => {
+                    return Err(
+                        "is not a title path: write a / in a title as \\/ and a \\ as \\\\".into(),
+                    )
+                }
+            },
+            '/' => parts.push(std::mem::take(&mut part)),
+            c => part.push(c),
+        }
+    }
+    parts.push(part);
+    let parts: Vec<String> = parts.iter().map(|p| p.trim().to_string()).collect();
+    if parts.iter().any(String::is_empty) {
+        return Err(if parts.len() == 1 {
+            "is not a title: it is empty".into()
+        } else {
+            "is not a title path: a part between / is empty".into()
+        });
+    }
+    if parts.len() > PATH_PARTS {
+        return Err(format!("is not a title path: more than {PATH_PARTS} parts"));
+    }
+    if parts.iter().any(|p| p.chars().count() > TITLE_MAX) {
+        return Err(format!(
+            "is not a title: longer than {TITLE_MAX} characters"
+        ));
+    }
+    Ok(parts)
+}
+
+/// A title as one part of a path: `/` and `\` escaped.
+pub fn escape(title: &str) -> String {
+    title.replace('\\', "\\\\").replace('/', "\\/")
+}
 
 /// A title or a title path as a target may write one: what follows `"…"` when it is not.
 pub fn check(t: &str) -> Result<(), String> {
-    if t.chars().any(char::is_control) {
-        return Err("is not a title: it has a control character".into());
-    }
-    if t.chars().count() > (TITLE_MAX + 1) * PATH_PARTS {
-        return Err("is not a title: it is too long".into());
-    }
-    if t.trim().is_empty() {
-        return Err("is not a title: it is empty".into());
-    }
-    if t.split('/').any(|p| p.trim().is_empty()) {
-        return Err("is not a title path: a part between / is empty".into());
-    }
-    Ok(())
+    split(t).map(|_| ())
 }
 
-/// What a title names.
-enum Found {
-    One(String),
-    /// Why none
-    None(String),
-    /// Why more than one
-    Many(String),
-}
-
-async fn by_title(api: &Api<'_>, space: &str, title: &str) -> Result<Found, WireError> {
-    let ids: Vec<String> = api
-        .page_ids_by_title(space, title)
-        .await?
-        .into_iter()
-        .filter(|id| valid_id(id))
-        .collect();
-    Ok(match ids.as_slice() {
-        [] => Found::None(format!("no page in {space} is titled {title:?}")),
-        [id] => Found::One(id.clone()),
-        _ => Found::Many(format!("more than one page in {space} is titled {title:?}")),
-    })
-}
-
-/// `Parent/Child`: each part one page, each the parent of the next.
-async fn by_path(api: &Api<'_>, space: &str, parts: &[&str]) -> Result<Found, WireError> {
-    let mut ids = Vec::new();
-    for p in parts {
-        match by_title(api, space, p).await? {
-            Found::One(id) => ids.push(id),
-            other => return Ok(other),
+/// What a title path names: the page id, or why none.
+async fn one(
+    api: &Api<'_>,
+    space: &str,
+    parts: &[String],
+) -> Result<Result<String, String>, WireError> {
+    let mut parent: Option<String> = None;
+    for part in parts {
+        let ids: Vec<String> = api
+            .page_ids_by_title(space, part)
+            .await?
+            .into_iter()
+            .filter(|id| valid_id(id))
+            .collect();
+        if ids.len() >= TITLE_IDS {
+            return Ok(Err(format!(
+                "{TITLE_IDS} or more pages in {space} are titled {part:?}"
+            )));
+        }
+        // what the service matched is read back: the title exactly, the space, the parent
+        let mut hits = Vec::new();
+        for id in ids {
+            let Some(p) = api.page(&id, false).await? else {
+                continue;
+            };
+            if p.title == *part
+                && p.space.as_deref() == Some(space)
+                && (parent.is_none() || p.parent() == parent.as_deref())
+            {
+                hits.push(id);
+            }
+        }
+        let place = match &parent {
+            Some(p) => format!("directly under page {p}"),
+            None => format!("in {space}"),
+        };
+        match hits.as_slice() {
+            [] => return Ok(Err(format!("no page {place} is titled {part:?}"))),
+            [id] => parent = Some(id.clone()),
+            _ => {
+                return Ok(Err(format!(
+                    "more than one page {place} is titled {part:?}"
+                )))
+            }
         }
     }
-    let Some((leaf, above)) = ids.split_last() else {
-        return Ok(Found::None("an empty path".into()));
-    };
-    let Some(page) = api.page(leaf, false).await? else {
-        return Ok(Found::None(format!("page {leaf} could not be read")));
-    };
-    let Some(ancestors) = page.ancestors else {
-        return Ok(Found::None(format!(
-            "the pages above {leaf} could not be read whole"
-        )));
-    };
-    if page.space.as_deref() != Some(space) || !ancestors.ends_with(above) {
-        let (last, before) = parts.split_last().unwrap_or((&"", &[]));
-        return Ok(Found::None(format!(
-            "{last:?} ({leaf}) is not directly under {:?}",
-            before.join("/")
-        )));
-    }
-    Ok(Found::One(leaf.clone()))
-}
-
-/// What `text` names: as one title and, holding `/`, as a path.
-async fn one(api: &Api<'_>, space: &str, text: &str) -> Result<Found, WireError> {
-    let whole = by_title(api, space, text.trim()).await?;
-    let parts: Vec<&str> = text.split('/').map(str::trim).collect();
-    if parts.len() < 2 {
-        return Ok(whole);
-    }
-    let path = by_path(api, space, &parts).await?;
-    Ok(match (whole, path) {
-        (Found::Many(why), _) | (_, Found::Many(why)) => Found::Many(why),
-        (Found::One(a), Found::One(b)) if a != b => Found::Many(format!(
-            "it is the title of page {a} and the path of page {b}"
-        )),
-        (Found::One(id), _) | (_, Found::One(id)) => Found::One(id),
-        (Found::None(a), Found::None(b)) => Found::None(format!("{a}; as a path, {b}")),
-    })
+    Ok(parent.ok_or_else(|| "an empty path".to_string()))
 }
 
 /// `settings` with each title it resolves replaced by the page id, and what each resolved to.
@@ -128,51 +142,74 @@ pub async fn resolve(api: &Api<'_>, settings: &Map<String, Value>) -> Result<Res
         settings: settings.clone(),
         ..Resolved::default()
     };
-    for (top, keys) in KEYS {
-        let Some(v) = at(&mut out.settings, top, keys) else {
+    for (keys, excludes) in KEYS {
+        let Some(v) = at(&mut out.settings, keys) else {
             continue;
         };
-        let name = format!("{top}.{}", keys.join("."));
-        let slots: Vec<&mut Value> = match v {
-            Value::Array(xs) => xs.iter_mut().collect(),
-            v => vec![v],
+        let name = keys.join(".");
+        let slots: Vec<(Option<usize>, &mut Value)> = match v {
+            Value::Array(xs) => xs
+                .iter_mut()
+                .enumerate()
+                .map(|(i, x)| (Some(i), x))
+                .collect(),
+            v => vec![(None, v)],
         };
-        for slot in slots {
+        for (index, slot) in slots {
             let Value::String(text) = slot else {
                 continue;
             };
-            let said = match one(api, &s.space, text).await? {
-                Found::One(id) => match id.parse::<u64>() {
+            let text = text.clone();
+            let mut named = Named {
+                key: keys.iter().map(|k| k.to_string()).collect(),
+                index,
+                text: text.clone(),
+                id: None,
+                excludes,
+                // what writing may reach, and what is excluded, is held to what it named before
+                remember: excludes || keys[0] == "write",
+            };
+            let found = match split(&text) {
+                Ok(parts) => one(api, &s.space, &parts).await?,
+                Err(e) => Err(e),
+            };
+            let why = match found {
+                Ok(id) => match id.parse::<u64>() {
                     Ok(n) => {
                         out.said.push(format!("{name} {text:?} → {id}"));
                         *slot = Value::from(n);
+                        named.id = Some(id);
+                        out.names.push(named);
                         continue;
                     }
                     Err(_) => format!("page id {id} is too large"),
                 },
-                Found::None(why) | Found::Many(why) => why,
+                Err(why) => why,
             };
-            let effect = if keys.first() == Some(&"exclude") {
-                if top == "read" {
-                    "nothing on the target is read or written until it is fixed"
-                } else {
-                    "nothing on the target is written until it is fixed"
-                }
-            } else {
-                "the target is narrowed without it (and closed if it names no other tree)"
-            };
+            out.names.push(named);
             out.unresolved.push(format!(
-                "{name} {text:?} is not resolved ({said}): {effect}"
+                "{name} {text:?} is not resolved ({why}): {}",
+                effect(keys, excludes)
             ));
         }
     }
     Ok(out)
 }
 
-/// `settings[top][keys…]`, where it is there.
-fn at<'a>(m: &'a mut Map<String, Value>, top: &str, keys: &[&str]) -> Option<&'a mut Value> {
-    let mut v = m.get_mut(top)?;
-    for k in keys {
+/// What a name left unresolved does to the target.
+pub fn effect(keys: &[&str], excludes: bool) -> &'static str {
+    match (excludes, keys.first()) {
+        (true, Some(&"read")) => "nothing on the target is read or written until it is fixed",
+        (true, _) => "nothing on the target is written until it is fixed",
+        _ => "the target is narrowed without it (and closed if it names no other tree)",
+    }
+}
+
+/// `settings[keys…]`, where it is there.
+fn at<'a>(m: &'a mut Map<String, Value>, keys: &[&str]) -> Option<&'a mut Value> {
+    let (first, rest) = keys.split_first()?;
+    let mut v = m.get_mut(*first)?;
+    for k in rest {
         v = v.as_object_mut()?.get_mut(*k)?;
     }
     Some(v)
@@ -183,13 +220,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_title_is_checked_as_written() {
-        assert!(check("Guide").is_ok());
-        assert!(check("2026").is_ok());
-        assert!(check("Guides/Onboarding").is_ok());
-        assert!(check("Q1 / Q2").is_ok());
-        for bad in ["", "  ", "a//b", "/a", "a/", "a\nb"] {
-            assert!(check(bad).is_err(), "{bad:?}");
+    fn a_title_path_is_split_at_each_slash_and_an_escaped_one_is_a_title_s() {
+        let ok = |t: &str| split(t).unwrap();
+        assert_eq!(ok("Guide"), ["Guide"]);
+        assert_eq!(ok("2026"), ["2026"]);
+        assert_eq!(ok("Guides/Onboarding"), ["Guides", "Onboarding"]);
+        assert_eq!(ok("Q1 / Q2"), ["Q1", "Q2"]);
+        assert_eq!(ok(r"Q1\/Q2"), [r"Q1/Q2"]);
+        assert_eq!(ok(r"Guide/a\\b"), ["Guide", r"a\b"]);
+        for title in ["Q1/Q2", r"a\b", r"\/", "plain"] {
+            assert_eq!(ok(&escape(title)), [title], "{title}");
         }
+        assert_eq!(
+            split(&vec!["a"; PATH_PARTS].join("/")).unwrap().len(),
+            PATH_PARTS
+        );
+        for (bad, says) in [
+            ("", "empty"),
+            ("  ", "empty"),
+            ("a//b", "a part between / is empty"),
+            ("/a", "a part between / is empty"),
+            ("a/", "a part between / is empty"),
+            ("a\nb", "control character"),
+            (r"a\b", r"as \/"),
+            (r"a\", r"as \/"),
+        ] {
+            let e = split(bad).unwrap_err();
+            assert!(e.contains(says), "{bad:?}: {e}");
+        }
+        let deep = vec!["a"; PATH_PARTS + 1].join("/");
+        assert!(split(&deep).unwrap_err().contains("more than 16 parts"));
+        let long = "x".repeat(TITLE_MAX + 1);
+        assert!(split(&long).unwrap_err().contains("longer than"));
+        assert!(split(&"x".repeat(TITLE_MAX)).is_ok());
     }
 }

@@ -557,13 +557,17 @@ async fn relay(
                 );
                 (
                     name.clone(),
-                    Arc::new(crate::forge::command::CommandSidecar::configured(
-                        name,
-                        s,
-                        &r.project,
-                        vars.clone(),
-                        audit.clone(),
-                    )),
+                    Arc::new(
+                        crate::forge::command::CommandSidecar::configured(
+                            name,
+                            s,
+                            &r.project,
+                            vars.clone(),
+                            audit.clone(),
+                        )
+                        // #717: the ids a target's names resolved to, kept across starts
+                        .remember_at(&r.paths.state_dir),
+                    ),
                 )
             })
             .collect(),
