@@ -93,7 +93,7 @@ Data Center; the agent's commands are the same for both.
    sgw-agent confluence page show --target handbook --page 123
    sgw-agent confluence page comment --target handbook --page 778 --text "Checked: still accurate."
    sgw-agent confluence page create --target handbook --parent 777 --title "Notes" --body "<p>Hello</p>"
-   sgw-agent confluence page show --target handbook --page 778 --storage     # its storage form and version
+   sgw-agent confluence page show --target handbook --page 778 --format raw  # its storage form and version
    sgw-agent confluence page update --target handbook --page 778 --version 3 --body "<p>New text</p>"
    sgw-agent confluence page attachments --target handbook --page 123
    sgw-agent confluence attachment get --target handbook --page 123 --name "Login flow"     # a draw.io diagram, as XML
@@ -104,12 +104,12 @@ Data Center; the agent's commands are the same for both.
 
 | Command | Permission |
 |---|---|
-| `page show --page <id> [--offset <n>] [--max <n>] [--outline]` — a page as text, 30000 characters at a time (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. A part carries `part: true` (never a body to send back on its own); `complete` is `false` while more remains, `true` on the whole page and on the last part; compare `version` across parts. `--storage` is cut the same way: join every part before sending it back as `--body` | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — a page as Markdown (the default), plain text, or raw storage format ([Formats](#formats)), 30000 characters at a time, offsets in the format shown (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. A part carries `part: true` (never a body to send back on its own); `complete` is `false` while more remains, `true` on the whole page and on the last part; compare `version` across parts. `raw` is cut the same way: join every part before sending it back as `--body` | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` right after a Japanese, Chinese or Korean word matches nothing (Confluence's search splits such text into characters), and a full-width `＊` is no wildcard: search for the word, or a phrase; an empty result says so | `read` |
 | `page children --under <id>` — the direct children, each with how many it has; a line each, `id title (N children)` | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`); with `--json` the next-page cursor and any note are in the `message` field | `read` |
-| `page show --page <id> --storage` — its storage form, to edit | `read` |
+| `page show --page <id> --format raw` — its storage form, to edit (`--storage` is the same) | `read` |
 | `page attachments --page <id> [--limit <n>] [--cursor <c>]` — a page's attachments, a line each: `id \| media type \| size \| updated <when> by <who> \| file name`; 50 at a time (at most 100) | `read` |
 | `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — one attachment of that page: text is printed, anything else needs `--out` ([Attachments](#attachments)) | `attachment` |
 | `page comment --page <id> --text <text>` — plain text, a paragraph per line | `comment` |
@@ -192,7 +192,7 @@ names it.
   `page show` is `attachment get --name "Login flow"`.
 - Content is whatever was uploaded: untrusted, like page text.
 
-`page show` (text) ends with what is attached:
+`page show` (Markdown and text) ends with what is attached:
 
 ```text
 Attachments: 4
@@ -208,16 +208,57 @@ again with each part of a page shown in parts: if attachments changed meanwhile,
 too; compare `size` and `version` across parts. The item carries the
 same as `attachments` (`count`, `more`, `shown`).
 
-The text also shows where things point: a link as `[text](page: <title>)`,
-`[text](attachment: <file>)` (`… on page: <title>` for another page's) or `[text](<address>)`; an
-image as `![name](attachment: <file>)` or `![image](<address>)`; a diagram macro with its own
-parameters: draw.io's `diagramName` (`[drawio: <name>]`), and of `mermaid`, `mermaid-cloud`,
-`mermaid-macro`, `mermaid-diagram` the ones that name a file (`filename`, `attachment`, `name`).
-No other macro's parameters, and none of `inc-drawio` (a diagram of another page).
+Markdown also shows where things point: a link as `[text](page: <title>, id <id>)`,
+`[text](attachment: <file>)` or `[text](<address>)`; an image as `![name](attachment: <file>)` or
+`![image](<address>)`.
+
+**A page is named only inside the target** (#714). The pages a body names — by `ri:page`, by an
+address of this site (`…/pages/<id>/…`, `pageId=<id>`, `/display/<space>/<title>`), or in a
+macro's parameters — are looked up, the first 20 in the body's order. One inside the target shows
+its title and id; any other (outside or excluded, in another space, a blog post, not there, past
+the 20th, or whose lookup failed) shows its link text and `(page outside the target)`, with
+nothing of its title, id or address. A file of such a page is `(a file of a page outside the
+target)`. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
+
+Macros described by an allowlist of their parameters, in Markdown and text:
+
+| Macro | Shown |
+|---|---|
+| `jira` | `[jira: <key>]`, `[jira: jql=<query>]` |
+| `status` | `[status: <title> (<colour>)]` |
+| `children`, `subpage_list` | `[child pages: page children --target <t> --under <id>]` (this page, or the one it names when inside) |
+| `pagetree` | `[page tree: page tree --target <t> [--under <id>]]` |
+| `recently-updated` | `[recently updated pages: page list --target <t> --sort updated]` |
+| `view-file`, `image` | `[view-file: <file>]`; another page's only when inside the target |
+| `drawio`, `drawio-sketch` | `[drawio: <diagram>]` |
+| `mermaid`, `mermaid-cloud`, `mermaid-macro`, `mermaid-diagram` | a `mermaid` block of its source; else the file it names |
+| any other | `[name]`; the pages its parameters name as above (`[include: page outside the target]`) |
+
+Markdown escapes the page's text where it would be read as markup: `<` as `&lt;`, a line's leading
+`#` or `>`, and `[ ] ( )` in a link's text and target (not inside code). Control characters,
+bidirectional overrides and invisible marks are left out of Markdown and text (not of `raw`,
+which is sent back as `--body`). A table shows at most 64 columns; lists indent at most 10 levels
+and quotes nest 5; Markdown larger than four times the storage (and 64 KiB) is cut, and says so.
 
 A Mermaid app that keeps its source in an attachment shows the file in its parameters; fetch it
 with `attachment get`. Reading the source in place of the macro (`body.mermaid` for reading) is
 not done yet: where an app keeps it has to be checked on a real instance.
+
+## Formats
+
+#714. `page show --format`:
+
+| Format | |
+|---|---|
+| `markdown` (default) | GitHub-flavoured Markdown: headings; nested and numbered lists, task lists as `- [ ]` / `- [x]`; `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``; links and images as above; tables as GFM tables, the first row the header (merged cells noted under the table); `code` / `noformat` fenced, with its language; `info`, `note`, `tip`, `warning`, `panel`, `expand` as quotes, their kind and title first; a Mermaid macro with its source as a `mermaid` block; `[drawio: <name>]`; any other macro as `[name]` and what it holds |
+| `text` | plain text: headings as `#`, list items as `- `, a table row on one line, cells between `\|` and a cell's paragraphs joined with ` / ` (so a masked column stays a column), a macro as `[name]` |
+| `raw` | the storage format, as `storage` in the reply, to edit and send back (`--storage` is the same) |
+
+All are made from the storage format only, never the rendered (export) view: that would bring an
+included page in, an excluded one too. An include is the other page's title, never its text.
+`--offset`, `--max`, `complete`, `--outline` (the headings and where each starts) and `--json` work
+with every format; offsets count characters of the format shown. Markdown and text end with the
+attachments; raw does not.
 
 ## Page bodies
 

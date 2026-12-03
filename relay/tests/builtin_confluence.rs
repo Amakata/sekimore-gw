@@ -1230,11 +1230,180 @@ async fn a_page_in_the_space_reads_as_text_and_an_include_brings_nothing_in() {
         assert_eq!(p["space"], "HB");
         assert_eq!(p["parent"], "1");
         assert_eq!(p["labels"], json!(["public"]));
+        // #714: Markdown by default
+        assert_eq!(p["format"], "markdown");
         let text = p["text"].as_str().unwrap();
-        assert!(text.starts_with("# Guide\nRead this."), "{dep:?} {text}");
+        assert!(text.starts_with("# Guide\n\nRead this."), "{dep:?} {text}");
         // the include names the excluded page; its text stays out
-        assert!(text.contains("[include]"), "{text}");
+        // #714: the included page is excluded: neither its text nor its title
+        assert!(
+            text.contains("[include: page outside the target]"),
+            "{text}"
+        );
+        assert!(!text.contains("Secret child"), "{text}");
         assert!(!raw.to_string().contains(SECRET), "{dep:?} {raw}");
+    }
+}
+
+/// #714: each format at the agent's output: Markdown (the default), plain text, raw storage
+/// (`--storage` the same); none brings an included excluded page's text in.
+#[tokio::test]
+async fn a_page_shows_in_each_format_and_an_include_stays_a_title() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = concat!(
+            "<h1>Intro</h1><p>Some <strong>bold</strong> and <a href=\"https://x.example/\">a link</a>.</p>",
+            "<ol><li>one</li><li>two</li></ol>",
+            "<table><tbody><tr><th>k</th><th>v</th></tr><tr><td>a</td><td>1</td></tr></tbody></table>",
+            "<ac:structured-macro ac:name=\"code\"><ac:parameter ac:name=\"language\">sh</ac:parameter><ac:plain-text-body><![CDATA[echo hi]]></ac:plain-text-body></ac:structured-macro>",
+            "<ac:structured-macro ac:name=\"include\"><ac:parameter ac:name=\"\"><ac:link><ri:page ri:content-title=\"Secret child\"/></ac:link></ac:parameter></ac:structured-macro>",
+            "<h2>End</h2>"
+        )
+        .into();
+        let printed = |args: Value| {
+            let mut a = json!({"page": "11"});
+            for (k, v) in args.as_object().unwrap() {
+                a[k] = v.clone();
+            }
+            call(&r, "/x/confluence/page/show", a, "hb")
+        };
+        let (code, resp) = printed(json!({})).await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let md = printed_text(&resp);
+        assert_eq!(
+            md,
+            "# Intro\n\nSome **bold** and [a link](https://x.example/).\n\n1. one\n2. two\n\n| k | v |\n| --- | --- |\n| a | 1 |\n\n```sh\necho hi\n```\n\n[include: page outside the target]\n\n## End\n\nAttachments: 0",
+            "{dep:?}"
+        );
+        let (_, resp) = printed(json!({"format": "markdown"})).await;
+        assert_eq!(printed_text(&resp), md);
+        let (_, resp) = printed(json!({"format": "text"})).await;
+        let text = printed_text(&resp);
+        assert!(
+            text.starts_with("# Intro\nSome bold and a link.\n- one\n- two")
+                && text.contains("[include: page outside the target]")
+                && !text.contains("Secret child"),
+            "{dep:?} {text}"
+        );
+        assert_eq!(resp.raw.as_ref().unwrap()["items"][0]["format"], "text");
+        for args in [json!({"format": "raw"}), json!({"storage": true})] {
+            let (code, resp) = printed(args).await;
+            assert_eq!(code, 200, "{dep:?}");
+            let it = &resp.raw.as_ref().unwrap()["items"][0];
+            assert_eq!(it["format"], "raw");
+            assert!(it["storage"]
+                .as_str()
+                .unwrap()
+                .starts_with("<h1>Intro</h1>"));
+            assert!(it.get("text").is_none() && it.get("attachments").is_none());
+        }
+        for resp in [
+            printed(json!({})).await.1,
+            printed(json!({"format": "text"})).await.1,
+            printed(json!({"format": "raw"})).await.1,
+        ] {
+            assert!(!render_target_reply(&resp, false).unwrap().contains(SECRET));
+            assert!(!render_target_reply(&resp, true).unwrap().contains(SECRET));
+        }
+        // the outline of each, in its own offsets
+        for (format, key, want) in [
+            ("markdown", "text", ["# Intro", "## End"]),
+            ("text", "text", ["# Intro", "## End"]),
+            ("raw", "storage", ["# Intro", "## End"]),
+        ] {
+            let (code, resp) = printed(json!({"format": format, "outline": true})).await;
+            assert_eq!(code, 200, "{dep:?} {format} {:?}", resp.error);
+            let heads = resp.raw.as_ref().unwrap()["items"][0]["outline"].clone();
+            let names: Vec<&str> = heads
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|h| h["heading"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, want, "{dep:?} {format}");
+            // the message says how to show a part in the format its offsets are of
+            let m = resp.message.clone().unwrap();
+            let again = if format == "markdown" {
+                "--offset <offset>".to_string()
+            } else {
+                format!("--offset <offset> --format {format}")
+            };
+            assert!(m.ends_with(&again), "{dep:?} {format}: {m}");
+            // a part from an offset starts at the heading, in that format
+            let end = heads[1]["offset"].as_u64().unwrap();
+            let (_, resp) = printed(json!({"format": format, "offset": end, "max": 6})).await;
+            let part = resp.raw.as_ref().unwrap()["items"][0][key]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let starts = if format == "raw" { "<h2>En" } else { "## End" };
+            assert_eq!(part, starts, "{dep:?} {format}");
+        }
+        for (args, says) in [
+            (json!({"format": "html"}), "--format"),
+            (
+                json!({"format": "text", "storage": true}),
+                "--storage is --format raw",
+            ),
+            (
+                json!({"format": "raw", "outline": true, "max": 3}),
+                "--outline",
+            ),
+        ] {
+            let (code, resp) = printed(args.clone()).await;
+            assert_eq!(code, 400, "{dep:?} {args}");
+            assert!(resp.error.unwrap().contains(says), "{args}");
+        }
+    }
+}
+
+/// #714: parts in each format join up, as printed, to the whole of that format.
+#[tokio::test]
+async fn parts_join_up_in_each_format() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = format!(
+            "<h1>A</h1><p><strong>{}</strong></p><ul><li>あ😀 {}</li></ul><table><tbody><tr><td>{}</td></tr></tbody></table>",
+            "a".repeat(5_000),
+            "b".repeat(3_000),
+            "c".repeat(2_000)
+        );
+        for format in ["markdown", "text", "raw"] {
+            let key = if format == "raw" { "storage" } else { "text" };
+            let show = |args: Value| {
+                let mut a = json!({"page": "11", "format": format});
+                for (k, v) in args.as_object().unwrap() {
+                    a[k] = v.clone();
+                }
+                call(&r, "/x/confluence/page/show", a, "hb")
+            };
+            let (_, resp) = show(json!({"max": 200_000})).await;
+            let it = resp.raw.as_ref().unwrap()["items"][0].clone();
+            let whole = it[key].as_str().unwrap().to_string();
+            assert_eq!(it["complete"], true);
+            assert_eq!(it["size"].as_u64().unwrap() as usize, whole.chars().count());
+            let mut joined = String::new();
+            let mut at = 0usize;
+            loop {
+                let (code, resp) = show(json!({"offset": at, "max": 3_001})).await;
+                assert_eq!(code, 200, "{dep:?} {format}");
+                let it = &resp.raw.as_ref().unwrap()["items"][0];
+                let part = it[key].as_str().unwrap();
+                joined.push_str(part);
+                at += part.chars().count();
+                if it["complete"] == true {
+                    break;
+                }
+                let m = resp.message.unwrap();
+                let hint = match format {
+                    "raw" => format!("--offset {at} --format raw"),
+                    "text" => format!("--offset {at} --format text"),
+                    _ => format!("--offset {at} (--outline"),
+                };
+                assert!(m.contains(&hint), "{dep:?} {format}: {m}");
+            }
+            assert_eq!(joined, whole, "{dep:?} {format}");
+        }
     }
 }
 
@@ -3459,7 +3628,7 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
         assert_eq!(part, "<h1>Intro</h1><");
         let m = resp.message.unwrap();
         assert!(
-            m.contains("the next part: --offset 15 --storage")
+            m.contains("the next part: --offset 15 --format raw")
                 && m.contains("not a body to send back"),
             "{m}"
         );
@@ -3470,7 +3639,7 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             (json!({"offset": size + 1}), "--offset"),
             (json!({"max": 0}), "--max"),
             (json!({"max": 200_001}), "--max"),
-            (json!({"outline": true, "storage": true}), "--outline"),
+            // #714: an outline of the storage form is taken (a_page_shows_in_each_format…)
             (json!({"outline": true, "offset": 0}), "--outline"),
             (json!({"outline": true, "max": 9}), "--outline"),
         ] {
@@ -4201,6 +4370,134 @@ async fn a_download_sent_to_sign_in_says_so() {
     }
 }
 
+/// #714: in Markdown and text, a page another names is named — title and id — only when it is
+/// inside the target; one outside (excluded, another space), by `ri:page`, by this site's address
+/// or in a macro's parameters, is "a page outside the target" with nothing of it. The macros
+/// described say what they show and how to see it. Raw is the storage as it is.
+#[tokio::test]
+async fn links_and_macros_name_only_what_is_inside_the_target() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = concat!(
+            r#"<p>A <ac:link><ri:page ri:content-title="Writable"/></ac:link>"#,
+            r#" B <ac:link><ri:page ri:content-title="Secret child"/><ac:plain-text-link-body><![CDATA[secret]]></ac:plain-text-link-body></ac:link>"#,
+            r#" C <ac:link><ri:page ri:content-title="Secret child"/></ac:link>"#,
+            r#" D <ac:link><ri:page ri:space-key="XX" ri:content-title="Other space"/></ac:link>"#,
+            r#" E <a href="https://wiki.test/wiki/spaces/HB/pages/40/Writable">w</a>"#,
+            r#" F <a href="https://wiki.test/wiki/spaces/HB/pages/21/Secret+child">s</a>"#,
+            r#" G <a href="https://wiki.test/pages/viewpage.action?pageId=50"></a></p>"#,
+            r#"<ac:structured-macro ac:name="jira"><ac:parameter ac:name="key">OPS-1</ac:parameter><ac:parameter ac:name="serverId">abc-123</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="status"><ac:parameter ac:name="title">Done</ac:parameter><ac:parameter ac:name="colour">Green</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="children"/>"#,
+            r#"<ac:structured-macro ac:name="children"><ac:parameter ac:name="page"><ac:link><ri:page ri:content-title="Writable"/></ac:link></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="children"><ac:parameter ac:name="page"><ac:link><ri:page ri:content-title="Secret child"/></ac:link></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="pagetree"><ac:parameter ac:name="root">@self</ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="recently-updated"/>"#,
+            r#"<ac:structured-macro ac:name="view-file"><ac:parameter ac:name="name"><ri:attachment ri:filename="spec.pdf"/></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="view-file"><ac:parameter ac:name="name"><ri:attachment ri:filename="hidden.pdf"><ri:page ri:content-title="Secret child"/></ri:attachment></ac:parameter></ac:structured-macro>"#,
+            r#"<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">sh</ac:parameter><ac:plain-text-body><![CDATA[make]]></ac:plain-text-body></ac:structured-macro>"#,
+        )
+        .into();
+        let show = |format: &str| {
+            call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "11", "format": format}),
+                "hb",
+            )
+        };
+        let (code, resp) = show("markdown").await;
+        assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+        let md = printed_text(&resp);
+        for want in [
+            "A [Writable](page: Writable, id 40)",
+            "B secret (page outside the target)",
+            "C (page outside the target)",
+            "D (page outside the target)",
+            "E [w](page: Writable, id 40)",
+            "F s (page outside the target)",
+            "G (page outside the target)",
+            "[jira: OPS-1]",
+            "[status: Done (Green)]",
+            "[child pages: page children --target hb --under 11]",
+            "[child pages: page children --target hb --under 40]",
+            "[child pages of a page outside the target]",
+            "[page tree: page tree --target hb --under 11]",
+            "[recently updated pages: page list --target hb --sort updated]",
+            "[view-file: spec.pdf]",
+            "[view-file: a file of a page outside the target]",
+            "```sh\nmake\n```",
+        ] {
+            assert!(md.contains(want), "{dep:?} {want}\n---\n{md}");
+        }
+        let (_, resp) = show("text").await;
+        let text = printed_text(&resp);
+        for want in [
+            "A Writable B secret (page outside the target) C (page outside the target) D (page outside the target) E w F s G",
+            "[jira: OPS-1]",
+            "[child pages of a page outside the target]",
+            "[view-file: a file of a page outside the target]",
+        ] {
+            assert!(text.contains(want), "{dep:?} {want}\n---\n{text}");
+        }
+        for resp in [show("markdown").await.1, show("text").await.1] {
+            for json in [false, true] {
+                let out = render_target_reply(&resp, json).unwrap();
+                for not in [
+                    "Secret child",
+                    "Secret+child",
+                    "pages/21",
+                    "Other space",
+                    "pageId=50",
+                    "hidden.pdf",
+                    "abc-123",
+                    "\"21\"",
+                ] {
+                    assert!(!out.contains(not), "{dep:?} {not}\n---\n{out}");
+                }
+            }
+        }
+        // raw is the storage as it is, to edit
+        let (_, resp) = show("raw").await;
+        assert!(resp.raw.unwrap()["items"][0]["storage"]
+            .as_str()
+            .unwrap()
+            .contains("Secret child"));
+    }
+}
+
+/// #714: the pages a body names are looked up the first 20 only, in its order: the rest are
+/// said to be outside, every time alike.
+#[tokio::test]
+async fn only_the_first_pages_named_are_looked_up() {
+    let r = start(Dep::DataCenter).await;
+    {
+        let mut m = r.mock.lock().unwrap();
+        let mut body = String::new();
+        for i in 0..25 {
+            let id = format!("{}", 300 + i);
+            m.pages.insert(
+                id,
+                page("HB", Some("10"), &format!("Named {i:02}"), &["public"]),
+            );
+            body.push_str(&format!(
+                r#"<p><ac:link><ri:page ri:content-title="Named {i:02}"/></ac:link></p>"#
+            ));
+        }
+        m.pages.get_mut("11").unwrap().body = body;
+    }
+    let (code, resp) = show_page(&r, "11", json!({})).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let md = printed_text(&resp);
+    assert!(md.contains("[Named 19](page: Named 19, id 319)"), "{md}");
+    assert!(
+        md.contains("\n\n(page outside the target)\n\n") && !md.contains("Named 20"),
+        "{md}"
+    );
+    let (_, again) = show_page(&r, "11", json!({})).await;
+    assert_eq!(printed_text(&again), md);
+}
+
 /// #715: with `relay.redact`, a page's secrets are masked in its text and its storage form,
 /// the reply counts them, and a body that carries the placeholder back is not written.
 #[tokio::test]
@@ -4262,5 +4559,40 @@ async fn a_page_s_secrets_are_masked_in_text_and_storage_and_not_written_back() 
             "{e}"
         );
         assert!(writes(&r).is_empty(), "{dep:?}: {:?}", writes(&r));
+    }
+}
+
+/// #714: in text, a table row is one line, a cell's paragraphs joined, so the masker matches a
+/// column's header to its values: a "Password" column is masked in text as in Markdown, at the
+/// agent's output.
+#[tokio::test]
+async fn a_secret_column_is_masked_in_text_too() {
+    for dep in BOTH {
+        let r = start_with(dep, &format!("{TARGETS}  redact: secrets\n"), true).await;
+        r.mock.lock().unwrap().pages.get_mut("40").unwrap().body = concat!(
+            "<table><tbody><tr><th><p>Item</p></th><th><p>Password</p></th></tr>",
+            "<tr><td><p>db</p><p>primary</p></td><td><p>sv-4c3b2a19</p></td></tr>",
+            "<tr><td><p>cache</p></td><td><p>zq-77x1k3m9</p><p>rotated</p></td></tr>",
+            "</tbody></table>",
+        )
+        .into();
+        for format in ["text", "markdown"] {
+            let (code, resp) = call(
+                &r,
+                "/x/confluence/page/show",
+                json!({"page": "40", "format": format}),
+                "hb",
+            )
+            .await;
+            assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
+            let shown = render_target_reply(&resp, false).unwrap();
+            for s in ["sv-4c3b2a19", "zq-77x1k3m9"] {
+                assert!(!shown.contains(s), "{dep:?} {format}: {s} in {shown}");
+            }
+            assert!(
+                shown.contains("db / primary") || format == "markdown",
+                "{dep:?} {shown}"
+            );
+        }
     }
 }
