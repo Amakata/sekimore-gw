@@ -315,10 +315,11 @@ pub fn readiness(code: Option<i32>) -> Readiness {
     }
 }
 
-/// #739: `sh -c` this, the seconds and a command: the command under the container's `timeout`
-/// when it has one.
+/// #739: `/bin/sh -c` this, the seconds and a command: the command under the container's
+/// `timeout` when it has one. Both by their full path: the image's PATH starts with mise's
+/// shims, which the agent can write.
 pub const IN_CONTAINER_LIMIT: &str =
-    r#"if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 "$0" "$@"; fi; exec "$@""#;
+    r#"if [ -x /usr/bin/timeout ]; then exec /usr/bin/timeout -k 5 "$0" "$@"; fi; exec "$@""#;
 
 /// #739: every container `docker ps -a` listed, at one moment ([`Docker::containers`]).
 pub struct Containers {
@@ -608,7 +609,7 @@ impl Docker {
         // the image the command runs as it is: a missing one must not read as a failing probe
         let secs = limit.as_secs() + 5;
         args.extend([
-            "sh".into(),
+            "/bin/sh".into(),
             "-c".into(),
             IN_CONTAINER_LIMIT.into(),
             secs.to_string(),

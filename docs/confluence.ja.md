@@ -103,7 +103,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 | コマンド | 権限 |
 |---|---|
-| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す） | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す）。`--json` なしでは本文の前に 1 行、`<id>  <タイトル>  (v<版>, <size> characters, complete)`、一部分なら `(v<版>, part: characters <開始> to <終わり> of <size>)`、最後の部分には `complete` を付ける（#745）。`--json` ならすべての項目（`parent`、`labels`、`space`、`attachments` など） | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る。日本語・中国語・韓国語の語の直後の `*` は何にも一致しない（Confluence の検索はその文字列を 1 文字ずつに分ける）。全角の `＊` はワイルドカードではない。語そのものかフレーズで探す。結果が空ならそう伝える | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`） | `read` |
@@ -115,7 +115,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` を渡すと、その間に変わったページは拒否する | `update` |
 
-権限は対象ごとに 1 つずつ与える（`allow`）。
+権限は対象ごとに 1 つずつ与える（`allow`）。対象の変更（`allow`、`deny`、その設定）とほかのリレーの設定は、ゲートウェイが起動するときに読む。`sgw restart`（または `sgw recreate`）を実行する。`sgw restart --sidecars` では反映されない。
 
 ## 最近の変更と人
 
@@ -183,7 +183,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 - `attachment get` はそのページ自身の添付ファイルの中から探し（`--id`、または `--name` に完全一致、無ければ `--name` に `.drawio` を付けた名前）、ページと名前からダウンロードする。ほかのページの添付ファイル、存在しない添付ファイル、対象の外のページや存在しないページの添付ファイルは、どれも同じ答え（対象の拒否、403、同じ文言）になる。対象の外へ移されたページの `page show` も同じ（以前は 404）
 - 上限は `relay.sidecars.<name>.attachment_max` バイト（既定 20 MiB、最大 23 MiB）。超えるものは拒否する（413）。一覧が大きさを示していればダウンロードの前に断る
-- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを表示し、それ以外は `~/sekimore-files` の下に保存する（名前を安全にしたもの、または `--out <path>` でそのディレクトリの中）。既存のファイルは `--force` なしでは上書きしない。書いた場所はフルパスで示す。ほかの場所（ワークスペースも）には書かない
+- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを、名前を示す 1 行（`<id>  <名前>  (<サイズ> bytes, <メディアタイプ>)`）に続けて、そのまま表示する。`--json` なら応答全体（#745）。それ以外は `~/sekimore-files` の下に保存する（名前を安全にしたもの、または `--out <path>` でそのディレクトリの中）。安全にした名前: `/` や `\` の後ろの最後の部分だけ。英数字、`.`、`-`、`_`、空白はそのまま、ほか（`[`、`]`、`:` など）は `_`。先頭の `.` と `-` は除き、200 文字まで（`shot [1].png` は `shot _1_.png` に保存する）。既存のファイルは `--force` なしでは上書きしない。書いた場所はフルパスで示す。ほかの場所（ワークスペースも）には書かない
 - Confluence がダウンロードをリダイレクトしたときはたどらない。別のホストならそのホスト名を、Confluence 自身のページ（サインイン画面）なら認証情報の確認を促す
 - draw.io のファイル（`application/vnd.jgraph.mxfile`、`.drawio`、中身が `<mxfile`）は、圧縮された図を展開した XML で返す（`drawio: expanded`）。図形、線、ラベルを読める。draw.io マクロは図の名前を拡張子なしで持つ: `page show` の `[drawio: Login flow]` は `attachment get --name "Login flow"`
 - 中身はアップロードした人のもの。ページの本文と同じく信用しない

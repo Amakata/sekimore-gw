@@ -369,7 +369,8 @@ service the compose declares, running or not: such a service, one on the gateway
 keeps the sockets in (`/run/sekimore-sidecars`). Never dev. `sgw restart` restarts the same
 services' running containers. Each container is named; one not running a few seconds later, not
 recreated, or crash-looping is named on stderr, and the exit status is 1. `--sidecars` acts on
-them alone. What
+them alone: the gateway keeps the relay settings it read, so a change to a target's `allow` /
+`deny` or another relay setting needs `sgw restart` or `sgw recreate` without it. What
 a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot lose. (A
 built-in keeps one thing between calls: its pace, below. That is not data, and a fresh start
 after a recreate is right.) A
@@ -396,6 +397,8 @@ relay:
           allow: [read, comment]     # the names its commands are granted by
           deny: [comment]
 ```
+
+A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 ### The decision
 

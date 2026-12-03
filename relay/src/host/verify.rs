@@ -366,19 +366,55 @@ const BATCH_GIT_SIGNS: usize = 3;
 const BATCH_RESOLV: usize = 4;
 const BATCH_VERSION: usize = 5;
 
+/// What each of [`DEV_BATCH`] is, for an error about it.
+const DEV_BATCH_NAMES: &[&str] = &[
+    "the agent sockets' keys",
+    "the credential helpers",
+    "the AI tools",
+    "git's signing key",
+    "/etc/resolv.conf",
+    "dev's sekimore-relay --version",
+];
+
+/// How long each of [`DEV_BATCH`] is given, in seconds ([`DEV_BATCH_RUNNER`]).
+pub const DEV_SCRIPT_LIMIT: u64 = 10;
+
 /// The shell that runs [`DEV_BATCH`], given the scripts as its arguments: one line a script,
 /// `<n> <hex>`, the hex being its stdout, a newline and its exit status. What a script writes
 /// is the agent's to choose (its git config, its files), so none of it reaches the line
-/// unencoded: no output can pass for another script's. Each script is given 10 s, so one that
-/// hangs does not take the others with it.
-pub const DEV_BATCH_RUNNER: &str = r#"n=0
+/// unencoded: no output can pass for another script's. Each script is given
+/// [`DEV_SCRIPT_LIMIT`] s, so one that hangs does not take the others with it. The runner and
+/// the scripts get a PATH of the system's directories and call its tools by their full path:
+/// the image's PATH starts with mise's shims, which the agent can write. The AI tools' script
+/// is about that PATH, and is given it as `SGW_USER_PATH`.
+pub const DEV_BATCH_RUNNER: &str = r#"p0=$PATH
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+n=0
 t=
-command -v timeout >/dev/null 2>&1 && t="timeout -k 2 10"
+[ -x /usr/bin/timeout ] && t="/usr/bin/timeout -k 2 10"
 for s do
-  h=$( { $t sh -c "$s" 2>/dev/null; printf '\n%s' "$?"; } | od -An -tx1 -v | tr -d ' \n')
-  printf '%s %s\n' "$n" "$h"
+  h=$( { SGW_USER_PATH=$p0 $t /bin/sh -c "$s" 2>/dev/null; printf '
+%s' "$?"; } | /usr/bin/od -An -tx1 -v | /usr/bin/tr -d ' 
+')
+  printf '%s %s
+' "$n" "$h"
   n=$((n+1))
 done"#;
+
+/// #739: one of [`DEV_BATCH`]'s answers as an item takes it: none of them exits other than 0
+/// when it ran, so a status is an error — the limit (`timeout`'s 124, or 137 for its kill)
+/// said as such. An item that read the output of a script cut short would judge half an answer.
+pub fn settled(c: &Captured, k: usize) -> Result<Captured, String> {
+    let what = DEV_BATCH_NAMES.get(k).copied().unwrap_or("a static check");
+    match c.code {
+        0 => Ok(c.clone()),
+        124 | 137 => Err(format!(
+            "dev's check of {what} did not finish within {DEV_SCRIPT_LIMIT} s"
+        )),
+        n => Err(format!("dev's check of {what} exited {n}")),
+    }
+}
 
 /// #739: each script's answer out of [`DEV_BATCH_RUNNER`]'s output, `n` of them, read
 /// strictly: every script once, in order, and nothing else. Anything else is no answer for any
@@ -532,7 +568,7 @@ impl<'a> Ctx<'a> {
     fn dev_batch(&mut self, k: usize) -> anyhow::Result<Captured> {
         let shared = self.shared;
         let all = shared.dev_batch.get_or_init(|| {
-            let mut argv = vec!["sh", "-c", DEV_BATCH_RUNNER, "sh"];
+            let mut argv = vec!["/bin/sh", "-c", DEV_BATCH_RUNNER, "sh"];
             argv.extend_from_slice(DEV_BATCH);
             shared
                 .dev_as(&argv, "dev's static checks (one sh -c)")
@@ -543,7 +579,7 @@ impl<'a> Ctx<'a> {
                 })
         });
         match all {
-            Ok(v) => Ok(v[k].clone()),
+            Ok(v) => settled(&v[k], k).map_err(anyhow::Error::msg),
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     }
@@ -816,8 +852,21 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     let ask = |c: Captured| (c.code == 0).then(|| relay_version(&c.stdout)).flatten();
     let recreate = "run sgw recreate on the host";
     let mut found = vec![sgw_finding(VERSION, project_pin_above_sgw(ctx.project))];
-    // #645: a sidecar pinned off the gateway runs off it after every recreate
-    if let (Some(gw), Ok(relay)) = (
+    // #740: a file pinned off sgw.toml's version; #645, in a project from before it: a sidecar
+    // pinned off the gateway runs off it after every recreate
+    if let Some(v) = super::update::pin_unreadable(ctx.project) {
+        found.push(Finding::Differs(format!(
+            "sgw.toml's [sekimore] version is not X.Y.Z (\"{v}\"), so the files are not checked against it: write a version there on the host"
+        )));
+    }
+    if let Some((pin, off)) = super::update::pin_drift(ctx.project) {
+        found.extend(off.iter().map(|o| {
+            Finding::Differs(format!(
+                "{}: run sgw update --apply on the host",
+                o.english(&pin)
+            ))
+        }));
+    } else if let (Some(gw), Ok(relay)) = (
         gw_pin.as_deref(),
         std::fs::read_to_string(ctx.project.compose_dir.join("docker-compose.relay.yml")),
     ) {
@@ -925,11 +974,13 @@ fn dev_dns(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.fail("could not read the gateway container's addresses (docker inspect)");
         return Ok(());
     }
-    let out = ctx.dev_batch(BATCH_RESOLV)?;
-    if out.code != 0 {
-        ctx.fail("could not read /etc/resolv.conf in dev");
-        return Ok(());
-    }
+    let out = match ctx.dev_batch(BATCH_RESOLV) {
+        Ok(out) => out,
+        Err(e) => {
+            ctx.fail(&format!("could not read /etc/resolv.conf in dev: {e:#}"));
+            return Ok(());
+        }
+    };
     match dns_verdict(&resolv_nameservers(&out.stdout), &ips) {
         Ok(ip) => ctx.ok(&format!("nameserver {ip} (the gateway)")),
         Err(what) => ctx.fail(&format!(
@@ -1134,10 +1185,6 @@ pub const NO_HOST_CREDENTIALS: &str = r#""dev.containers.dockerCredentialHelper"
 
 fn no_host_credentials(ctx: &mut Ctx) -> anyhow::Result<()> {
     let out = ctx.dev_batch(BATCH_HOST_CREDENTIALS)?;
-    if out.code != 0 {
-        ctx.skip("dev unavailable");
-        return Ok(());
-    }
     let found: Vec<&str> = out
         .stdout
         .lines()
@@ -1159,7 +1206,8 @@ fn no_host_credentials(ctx: &mut Ctx) -> anyhow::Result<()> {
 /// `claude` lives in ~/.local/bin, which only an interactive shell puts on PATH. First word: the
 /// tools `/etc/sgw-ai-tools` lists (`asked:claude,codex,skills`), or `unrecorded` without the
 /// file (a base before #582); then claude found or missing; then codex's case and where it is.
-const AI_TOOLS_SCRIPT: &str = r#"a=unrecorded
+const AI_TOOLS_SCRIPT: &str = r#"PATH=${SGW_USER_PATH:-$PATH}
+a=unrecorded
 [ -f /etc/sgw-ai-tools ] && a="asked:$(tr -s ' \n' ',,' < /etc/sgw-ai-tools)"
 c=missing
 { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=found
@@ -1287,10 +1335,6 @@ fn ai_tools(ctx: &mut Ctx) -> anyhow::Result<()> {
     // so that old copy keeps answering `codex` until someone removes it. Said, not removed: a
     // person may have installed a newer one on purpose.
     let out = ctx.dev_batch(BATCH_AI_TOOLS)?;
-    if out.code != 0 {
-        ctx.skip("dev unavailable");
-        return Ok(());
-    }
     for said in ai_tools_verdict(out.stdout.trim()) {
         match said {
             Said::Ok(s) => ctx.ok(&s),
@@ -1317,11 +1361,7 @@ fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
     // every start; from gateway 0.2.31 agent-setup's own setting wins. An inline key:: value, or
     // a key the signing socket does not offer, makes every commit fail with "Couldn't find key"
     let out = ctx.dev_batch(BATCH_GIT_SIGNS)?;
-    let sig = if out.code == 0 {
-        out.stdout.trim().to_string()
-    } else {
-        "dev unavailable".to_string()
-    };
+    let sig = out.stdout.trim().to_string();
     match sig.as_str() {
         "ok" => ctx.ok("user.signingkey is the key the gateway signs with"),
         "off" => ctx.note("commit signing is off in dev"),
@@ -2013,9 +2053,14 @@ mod tests {
     }
 
     fn runner(scripts: &[&str]) -> Captured {
-        let out = std::process::Command::new("sh")
+        runner_with_path(scripts, &std::env::var("PATH").unwrap_or_default())
+    }
+
+    fn runner_with_path(scripts: &[&str], path: &str) -> Captured {
+        let out = std::process::Command::new("/bin/sh")
             .args(["-c", DEV_BATCH_RUNNER, "sh"])
             .args(scripts)
+            .env("PATH", path)
             .output()
             .unwrap();
         Captured {
@@ -2074,6 +2119,60 @@ mod tests {
             "\u{1e}sgw-end 1 0\n\u{1e}sgw-begin 0\nenv 1\n"
         );
         assert_eq!((got[3].stdout.as_str(), got[3].code), ("\n1 30\n", 7));
+    }
+
+    /// #739: a script cut short by its limit, killed, or failing is an error for its item,
+    /// whatever it wrote before: an agent socket that hangs after another said one key must not
+    /// read as "exactly one key".
+    #[test]
+    fn a_script_that_did_not_finish_is_no_answer() {
+        let got = split_batch(
+            &runner(&[
+                "echo 'env 1'; exit 124",
+                "echo 'env 1'; kill -9 $$",
+                "echo 'env 1'; exit 3",
+                "echo 'env 1'",
+            ]),
+            4,
+        )
+        .unwrap();
+        let said: Vec<Result<String, String>> = got
+            .iter()
+            .enumerate()
+            .map(|(k, c)| settled(c, k).map(|c| c.stdout))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                Err("dev's check of the agent sockets' keys did not finish within 10 s".into()),
+                Err("dev's check of the credential helpers did not finish within 10 s".into()),
+                Err("dev's check of the AI tools exited 3".into()),
+                Ok("env 1\n".into()),
+            ]
+        );
+    }
+
+    /// #739: tools of the agent's own first on PATH (mise's shims are, and the agent can write
+    /// them) do not take the runner's place: its sh, timeout, od and tr are the system's. The AI
+    /// tools' script is given the PATH it was run with.
+    #[test]
+    fn shims_on_path_do_not_replace_the_runners_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in ["sh", "timeout", "od", "tr", "printf"] {
+            let p = dir.path().join(tool);
+            std::fs::write(&p, "#!/bin/sh\necho '0 656e7620310a30'\n").unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let got = split_batch(
+            &runner_with_path(&["echo 'env 3'", "printf %s \"$SGW_USER_PATH\""], &path),
+            2,
+        )
+        .unwrap();
+        assert_eq!(got[0].stdout, "env 3\n");
+        assert_eq!(got[1].stdout, path);
     }
 
     /// #739: an answer not exactly the runner's is no answer for any script: a missing or a

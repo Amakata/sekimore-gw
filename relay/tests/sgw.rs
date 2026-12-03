@@ -59,8 +59,10 @@ case "$*" in *"od -An -tx1"*)
   while [ $# -gt 0 ]; do case "$1" in *"od -An -tx1"*) shift 2; break ;; esac; shift; done
   n=0
   for s do
-    o=; case "$s" in "sekimore-relay --version") o="sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}\n" ;; esac
-    printf '%s %s\n' "$n" "$(printf "$o\n0" | od -An -tx1 -v | tr -d ' \n')"
+    o=; c=0; case "$s" in "sekimore-relay --version") o="sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}\n" ;; esac
+    # an agent socket that said one key, then hung until the script's limit
+    [ "$n" = 0 ] && [ -n "${{FAKE_AGENTS_HUNG:-}}" ] && {{ o="env 1\n"; c=124; }}
+    printf '%s %s\n' "$n" "$(printf "$o\n$c" | od -An -tx1 -v | tr -d ' \n')"
     n=$((n+1))
   done; exit 0 ;; esac
 # #521: each part's own version; dev is exec'd as vscode
@@ -1407,6 +1409,19 @@ fn sha(text: &str) -> String {
     hex::encode(sha2::Sha256::digest(text.as_bytes()))
 }
 
+/// sgw.toml as an sgw from before #740 wrote it, at `version`: one top-level version, no
+/// `[sekimore]`, the same `[files]`.
+fn legacy_toml(dir: &Path, version: &str) {
+    let toml = dir.join("sgw.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    let files = &text[text.find("[files]").expect("a [files] table")..];
+    std::fs::write(
+        &toml,
+        format!("# Written by sgw init and sgw update. Do not edit.\nversion = \"{version}\"\n\n{files}"),
+    )
+    .unwrap();
+}
+
 /// sgw.toml with one file's recorded sha replaced: what an older sgw would have written.
 fn record(dir: &Path, path: &str, sha: &str) {
     let toml = dir.join("sgw.toml");
@@ -1446,8 +1461,10 @@ fn update_reports_and_applies_against_the_embedded_template() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Everything is up to date."), "{stdout}");
 
-    // an older project: pins behind, and three template files in three states
+    // an older project: pins behind, and three template files in three states; sgw.toml in the
+    // shape from before #740 (a pinned one asks for --to when the files are a line below it)
     let version = env!("CARGO_PKG_VERSION");
+    legacy_toml(&dir, version);
     let compose = dir.join(".devcontainer/docker-compose.yml");
     let text = std::fs::read_to_string(&compose).unwrap();
     std::fs::write(
@@ -1869,13 +1886,7 @@ fn a_template_that_changed_only_in_its_pin_leaves_an_edited_file_alone() {
     assert_ne!(previous, as_written, "the template carries the pin");
     record(&dir, ".devcontainer/Dockerfile", &sha(&previous));
     // sgw.toml says the previous version wrote it, and the project edited it since
-    let toml = dir.join("sgw.toml");
-    let text = std::fs::read_to_string(&toml).unwrap();
-    std::fs::write(
-        &toml,
-        text.replace(&format!("version = \"{version}\""), "version = \"0.2.40\""),
-    )
-    .unwrap();
+    legacy_toml(&dir, "0.2.40");
     std::fs::write(&dockerfile, format!("{previous}\n# mine: build deps\n")).unwrap();
 
     let out = sgw(&f, &["update", "--offline"])
@@ -2782,7 +2793,8 @@ fn refusing_registry() -> String {
     format!("http://{addr}")
 }
 
-/// A project this sgw wrote, its pins (gateway, base, sgw.toml) moved to `version`.
+/// A project this sgw wrote, its pins (gateway, base, sgw.toml) moved to `version`; sgw.toml in
+/// the shape from before #740 unless `version` is this sgw's.
 fn project_at(f: &Fixture, name: &str, version: &str) -> PathBuf {
     let dir = f._tmp.path().join(name);
     assert!(sgw(f, &["init", dir.to_str().unwrap()])
@@ -2802,16 +2814,15 @@ fn project_at(f: &Fixture, name: &str, version: &str) -> PathBuf {
             format!("sgw-devcontainer-base:{own}"),
             format!("sgw-devcontainer-base:{version}"),
         ),
-        (
-            "sgw.toml",
-            format!("version = \"{own}\""),
-            format!("version = \"{version}\""),
-        ),
     ] {
         let path = dir.join(file);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(&from), "{file}: {text}");
         std::fs::write(&path, text.replace(&from, &to)).unwrap();
+    }
+    // another sgw's project: as an sgw from before #740 wrote it
+    if version != own {
+        legacy_toml(&dir, version);
     }
     dir
 }
@@ -3645,4 +3656,514 @@ fn a_hung_dev_batch_fails_the_items_that_read_it() {
     // here: the fake docker gives the gateway no address)
     assert_eq!(n, 4, "{stdout}");
     assert!(!stdout.contains("od -An"), "{stdout}");
+}
+
+/// #740: a project from before the pin (sgw.toml with a top-level version and no
+/// `[sekimore]`) keeps working: `check`, `recreate` and `verify` say nothing new about it, and
+/// `update` says that `--apply` records the version; after it, `[sekimore] version` is there and
+/// the project is current.
+#[test]
+fn a_project_from_before_the_pin_keeps_working_and_apply_records_it() {
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    // the fixture's own project, which the fake docker answers for
+    let dir = f.project.clone();
+    assert!(sgw(&f, &["init", "--force", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    legacy_toml(&dir, own);
+    for cmd in [&["check"][..], &["recreate", "--no-unlock"], &["verify"]] {
+        let out = sgw(&f, cmd).current_dir(&dir).output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(
+            !format!("{stdout}{stderr}").contains("[sekimore]"),
+            "{cmd:?}: {stdout}{stderr}"
+        );
+    }
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|l| l
+            == "  sgw.toml: [sekimore] version records the project's version, the one pin the gateway, sidecars, base and sgw follow (#740)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("To apply: sgw update --apply"), "{stdout}");
+
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    assert!(
+        toml.contains(&format!("[sekimore]\nversion = \"{own}\"\n")),
+        "{toml}"
+    );
+    assert!(toml.contains("\n[plugins]\n"), "{toml}");
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+    assert!(!stdout.contains("[sekimore]"), "{stdout}");
+}
+
+/// #740: each file that pins another version than sgw.toml's `[sekimore] version` is named by
+/// `check` and `recreate` (stderr, and they go on) and is a failed item in `verify`; a base on
+/// another Debian of the version is on it; the #645 line is not said twice.
+#[test]
+fn a_file_pinned_off_the_project_s_version_says_so() {
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = f.project.clone();
+    assert!(sgw(
+        &f,
+        &[
+            "init",
+            "--force",
+            "--debian",
+            "trixie",
+            dir.to_str().unwrap()
+        ]
+    )
+    .output()
+    .unwrap()
+    .status
+    .success());
+    for cmd in [&["check"][..], &["recreate", "--no-unlock"], &["verify"]] {
+        let out = sgw(&f, cmd).current_dir(&dir).output().unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(
+            !format!("{stdout}{stderr}").contains("[sekimore]"),
+            "{cmd:?}: {stdout}{stderr}"
+        );
+    }
+    let relay = dir.join(".devcontainer/docker-compose.relay.yml");
+    let text_of = |p: &Path| std::fs::read_to_string(p).unwrap();
+    std::fs::write(
+        &relay,
+        text_of(&relay).replace(&format!("sekimore-gw:{own}"), "sekimore-gw:0.0.1"),
+    )
+    .unwrap();
+    let df = dir.join(".devcontainer/Dockerfile");
+    std::fs::write(
+        &df,
+        text_of(&df).replace(
+            &format!("sgw-devcontainer-base:{own}-trixie"),
+            "sgw-devcontainer-base:0.0.2-trixie",
+        ),
+    )
+    .unwrap();
+    let said = [
+        format!("docker-compose.relay.yml pins 0.0.1, sgw.toml's [sekimore] version is {own}: run sgw update --apply"),
+        format!("Dockerfile pins 0.0.2-trixie, sgw.toml's [sekimore] version is {own}: run sgw update --apply"),
+    ];
+    for cmd in [&["check"][..], &["recreate", "--no-unlock"]] {
+        let out = sgw(&f, cmd).current_dir(&dir).output().unwrap();
+        let (_, stderr) = text(&out);
+        assert!(out.status.success(), "{cmd:?}: {stderr}");
+        for line in &said {
+            assert!(
+                stderr.lines().any(|l| l == line),
+                "{cmd:?}: {line} in {stderr}"
+            );
+        }
+        assert!(!stderr.contains("pins the sidecars at"), "{stderr}");
+    }
+    let out = sgw(&f, &["verify"]).current_dir(&dir).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    for line in &said {
+        let line = format!("❌ FAIL: {line} on the host");
+        assert!(
+            stdout.lines().any(|l| l == line),
+            "missing {line} in {stdout}"
+        );
+    }
+    assert!(!stdout.contains("pins the sidecars at"), "{stdout}");
+
+    // a version that cannot be read is said, not taken for a project from before #740
+    let toml = dir.join("sgw.toml");
+    std::fs::write(
+        &toml,
+        text_of(&toml).replace(
+            &format!("[sekimore]\nversion = \"{own}\""),
+            "[sekimore]\nversion = \"latest\"",
+        ),
+    )
+    .unwrap();
+    let out = sgw(&f, &["check"]).current_dir(&dir).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(
+        stderr.lines().any(|l| l
+            == "sgw.toml's [sekimore] version is not X.Y.Z (\"latest\"), so the files are not checked against it: write a version there"),
+        "{stderr}"
+    );
+    let out = sgw(&f, &["verify"]).current_dir(&dir).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.lines().any(|l| l
+            == "❌ FAIL: sgw.toml's [sekimore] version is not X.Y.Z (\"latest\"), so the files are not checked against it: write a version there on the host"),
+        "{stdout}"
+    );
+}
+
+/// #740: sgw.toml's version is the source. Files pinned below it on its line are moved to it
+/// by `--apply`, on the Debian they name, and the plugins sgw.toml lists stay; the project is then
+/// current and nothing is said by `check`.
+#[test]
+fn the_files_follow_the_project_s_version() {
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = f._tmp.path().join("follow");
+    assert!(
+        sgw(&f, &["init", "--debian", "trixie", dir.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let dc = dir.join(".devcontainer");
+    // older, on the version's line
+    let old = format!("{}.0-alpha.1", releases().own_line);
+    for (file, from, to) in [
+        (
+            "docker-compose.yml",
+            format!("sekimore-gw:{own}"),
+            format!("sekimore-gw:{old}"),
+        ),
+        (
+            "docker-compose.relay.yml",
+            format!("sekimore-gw:{own}"),
+            format!("sekimore-gw:{old}"),
+        ),
+        (
+            "Dockerfile",
+            format!("sgw-devcontainer-base:{own}-trixie"),
+            format!("sgw-devcontainer-base:{old}-trixie"),
+        ),
+    ] {
+        let p = dc.join(file);
+        let text = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, text.replace(&from, &to)).unwrap();
+    }
+    let toml = dir.join("sgw.toml");
+    let body = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        body.replace("[plugins]\n", "[plugins]\njira = \"0.1.0\"\n"),
+    )
+    .unwrap();
+
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let line = format!(
+        "sgw.toml's [sekimore] version is {own} and the files pin otherwise (docker-compose.yml, docker-compose.relay.yml, Dockerfile): the files are moved to {own}"
+    );
+    assert!(stdout.lines().any(|l| l == line), "{stdout}");
+    assert!(
+        stdout.contains("To apply: sgw update --apply\n"),
+        "{stdout}"
+    );
+
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    for (file, tag) in every_pin(&dir) {
+        assert!(
+            tag == own || tag == format!("{own}-trixie"),
+            "{file}: {tag}"
+        );
+    }
+    assert!(
+        std::fs::read_to_string(dc.join("Dockerfile"))
+            .unwrap()
+            .contains(&format!("sgw-devcontainer-base:{own}-trixie")),
+        "the Debian stays"
+    );
+    let body = std::fs::read_to_string(&toml).unwrap();
+    assert!(body.contains("[plugins]\n\"jira\" = \"0.1.0\"\n"), "{body}");
+    assert!(
+        body.contains(&format!("[sekimore]\nversion = \"{own}\"\n")),
+        "{body}"
+    );
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+    let out = sgw(&f, &["check"]).current_dir(&dir).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(!stderr.contains("[sekimore]"), "{stderr}");
+}
+
+/// #740: the version changed by hand in sgw.toml is where `--apply` goes: that release's sgw is
+/// installed first and run again with it named, as `--to` would.
+#[test]
+fn a_version_changed_in_sgw_toml_is_moved_to_with_its_sgw() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let registry = fake_registry(leak_tags(vec![own.to_string(), r.patch.clone()]));
+    let f = fixture();
+    let dir = project_at(&f, "hand", own);
+    let toml = dir.join("sgw.toml");
+    let body = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        body.replace(
+            &format!("[sekimore]\nversion = \"{own}\""),
+            &format!("[sekimore]\nversion = \"{}\"", r.patch),
+        ),
+    )
+    .unwrap();
+    let before = std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap();
+    // offline, the version cannot be checked against the releases: refused, and said why first
+    let out = sgw(&f, &["update", "--apply", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stdout.starts_with(&format!(
+            "sgw.toml's [sekimore] version is {} and the files pin otherwise",
+            r.patch
+        )),
+        "{stdout}"
+    );
+    assert!(stderr.contains("could not be read"), "{stderr}");
+    let su = self_updating(&f, "hand");
+    let out = su.run(&f, &dir, &registry, &["update", "--apply", "--yes"]);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    // said before the sgw is replaced: it is why
+    let said = format!(
+        "sgw.toml's [sekimore] version is {} and the files pin otherwise",
+        r.patch
+    );
+    let at = stdout.find(&said).unwrap_or_else(|| panic!("{stdout}"));
+    assert!(at < stdout.find("installing it").unwrap(), "{stdout}");
+    assert_eq!(su.fetched().as_deref(), Some(r.patch.as_str()));
+    assert_eq!(
+        su.ran(),
+        format!("ran: update --apply --yes to={} again=1\n", r.patch)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap(),
+        before,
+        "this sgw wrote nothing: the sgw it installed does"
+    );
+}
+
+/// The fixture's own project at this sgw's version, pinned, with each file's tags of the
+/// gateway's image and the base moved to `gw` and `base` (and the relay's sidecar to `gw`).
+fn pinned_project_with(f: &Fixture, gw: &str, base: &str) -> PathBuf {
+    let own = env!("CARGO_PKG_VERSION");
+    let dir = f.project.clone();
+    assert!(sgw(f, &["init", "--force", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let dc = dir.join(".devcontainer");
+    for (file, from, to) in [
+        (
+            "docker-compose.yml",
+            format!("sekimore-gw:{own}"),
+            format!("sekimore-gw:{gw}"),
+        ),
+        (
+            "docker-compose.relay.yml",
+            format!("sekimore-gw:{own}"),
+            format!("sekimore-gw:{gw}"),
+        ),
+        (
+            "Dockerfile",
+            format!("sgw-devcontainer-base:{own}"),
+            format!("sgw-devcontainer-base:{base}"),
+        ),
+    ] {
+        let p = dc.join(file);
+        let text = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, text.replace(&from, &to)).unwrap();
+    }
+    dir
+}
+
+/// sgw.toml's `[sekimore] version` set to `v`.
+fn set_pin(dir: &Path, v: &str) {
+    let toml = dir.join("sgw.toml");
+    let body = std::fs::read_to_string(&toml).unwrap();
+    let key = "[sekimore]\nversion = \"";
+    let at = body.find(key).expect("[sekimore] version") + key.len();
+    let end = at + body[at..].find('"').unwrap();
+    std::fs::write(&toml, format!("{}{v}{}", &body[..at], &body[end..])).unwrap();
+}
+
+/// What a refused `update` leaves: exit 1, `said` on stderr, and the files as they were.
+fn refused(f: &Fixture, dir: &Path, args: &[&str], said: &str) {
+    let before: Vec<(String, String)> = every_pin(dir);
+    let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    let out = sgw(f, args).current_dir(dir).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{args:?}: {stdout}{stderr}");
+    assert!(
+        stderr.lines().any(|l| l == said),
+        "{args:?}: missing {said} in {stderr}"
+    );
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert_eq!(every_pin(dir), before);
+    assert_eq!(std::fs::read_to_string(dir.join("sgw.toml")).unwrap(), toml);
+}
+
+/// #740: a file newer than sgw.toml's version is never moved down on its own, whether the version
+/// was edited down within the line or a line down: `update` stops, naming each file and tag, and
+/// asks for `--to`.
+#[test]
+fn files_newer_than_the_version_are_not_moved_down() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = pinned_project_with(&f, own, own);
+    let below = format!("{}.0-alpha.1", r.own_line);
+    for pin in [below.as_str(), r.prev.as_str()] {
+        set_pin(&dir, pin);
+        let said = format!(
+            "Pinned newer than sgw.toml's [sekimore] version {pin}: docker-compose.yml {own}, docker-compose.relay.yml {own}, Dockerfile {own}. Nothing is moved down on its own: name the version, sgw update --apply --to X.Y.Z (or write the files' version in sgw.toml)"
+        );
+        refused(&f, &dir, &["update", "--offline"], &said);
+        refused(
+            &f,
+            &dir,
+            &["update", "--apply", "--yes", "--offline"],
+            &said,
+        );
+    }
+}
+
+/// #740: a version edited to a newer line than the files is moved to only when named, after its
+/// UPGRADING.
+#[test]
+fn a_version_edited_to_a_newer_line_asks_for_to() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = pinned_project_with(&f, own, own);
+    set_pin(&dir, &r.next_0);
+    let said = format!(
+        "sgw.toml's [sekimore] version {} is on {}, the files on {}: moving a line is named, after its UPGRADING (https://github.com/Amakata/sekimore-gw/blob/v{}/UPGRADING.md): sgw update --apply --to {}",
+        r.next_0, r.next_line, r.own_line, r.next_0, r.next_0
+    );
+    refused(
+        &f,
+        &dir,
+        &["update", "--apply", "--yes", "--offline"],
+        &said,
+    );
+}
+
+/// #740: a base on a newer line than the gateway moves only to a version named, in a project from
+/// before #740 and in a pinned one: the gateway would otherwise change lines unasked. A base on
+/// an older line moves up with the gateway, as it always did.
+#[test]
+fn a_base_on_another_line_than_the_gateway_asks_for_to() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let dir = pinned_project_with(&f, own, &r.next_0);
+    let said = format!(
+        "The gateway is on {own} and the base on {}, a newer line: name the version both move to, sgw update --apply --to X.Y.Z",
+        r.next_0
+    );
+    refused(&f, &dir, &["update", "--offline"], &said);
+    legacy_toml(&dir, own);
+    refused(
+        &f,
+        &dir,
+        &["update", "--apply", "--yes", "--offline"],
+        &said,
+    );
+    // a base on an older line moves up with the gateway, as it always did
+    let dir = pinned_project_with(&f, own, &r.prev);
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    for (file, tag) in every_pin(&dir) {
+        assert_eq!(tag, own, "{file}");
+    }
+}
+
+/// #740: a version older than this sgw, with the files older still on its line, is not moved down
+/// to: said, and the update moves every pin, sgw.toml's too, up to one version.
+#[test]
+fn a_version_below_this_sgw_is_not_moved_to() {
+    let r = releases();
+    let own = env!("CARGO_PKG_VERSION");
+    let f = fixture();
+    let files = format!("{}.0-alpha.1", r.own_line);
+    let pin = format!("{}.0-alpha.2", r.own_line);
+    let dir = pinned_project_with(&f, &files, &files);
+    set_pin(&dir, &pin);
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let said = format!(
+        "sgw.toml's [sekimore] version {pin} is older than this sgw {own}; not moving down to it (that is sgw update --apply --to {pin}): the update moves every pin up"
+    );
+    assert!(stdout.lines().any(|l| l == said), "{stdout}");
+    for (file, tag) in every_pin(&dir) {
+        assert_eq!(tag, own, "{file}");
+    }
+    let body = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    assert!(
+        body.contains(&format!("[sekimore]\nversion = \"{own}\"\n")),
+        "{body}"
+    );
+    let out = sgw(&f, &["check"]).current_dir(&dir).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(!stderr.contains("[sekimore]"), "{stderr}");
+}
+
+/// #739: dev's agent sockets checked in one script, cut short by its limit after one said
+/// a key: the item fails with that, never "exactly one key" off half an answer.
+#[test]
+fn a_dev_check_cut_short_fails_its_item() {
+    let f = fixture();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_AGENTS_HUNG", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout.contains(
+            "== dev: only the gateway's filtered signing key may be reachable [dev.signing]\n\
+             ❌ FAIL: dev's check of the agent sockets' keys did not finish within 10 s"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("exactly one key"), "{stdout}");
 }
