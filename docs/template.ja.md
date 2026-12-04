@@ -83,12 +83,20 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
   変えるのはあなた。
 - **devcontainer.json**（名前、拡張機能、設定）: `devcontainer.local.json` に同じキーで書く。`sgw update --apply`
   が雛形とこのファイルから devcontainer.json を書く。オブジェクトはキーごとに重ね、リストは足し、あなたの値が勝つ。
-  コメントと末尾のカンマは使える。dev とゲートウェイのつながりと資格情報の 4 つの設定（#392）は変えられない:
-  `dockerComposeFile`、`service`、`remoteUser`、`postStartCommand`、`waitFor`、`customizations.vscode.settings`
-  の 4 キー（ドット区切りでも入れ子でも）。ホストで動くものや dev にホストを多く渡すものも変えられない:
-  `initializeCommand`、`mounts`、`workspaceMount`、`runArgs`、`privileged`、`capAdd`、`securityOpt`
-  （マウントと権限は `compose.local.yml` に書く）。書いてあれば sgw が止まって示す。編集したら `sgw update --apply`、そのあと Rebuild Container
-  （devcontainer.json が古いままだと `sgw check` が知らせる）。
+  コメントと末尾のカンマは使える。このファイルは dev から書けるワークスペースにあり、devcontainer.json はホストの
+  VS Code が読む。そのため書けるのは次だけ:
+  - `name`、`forwardPorts`（ポート番号。`"service:port"` は断る）、`portsAttributes`、`otherPortsAttributes`、
+    `remoteEnv`
+  - dev で動くコマンド: `onCreateCommand`、`updateContentCommand`、`postCreateCommand`、`postAttachCommand`
+  - `customizations.vscode.extensions` と `customizations.vscode.settings`。ただし `dev.containers.*` と
+    `remote.*`（ホストで読まれる）と、資格情報の 4 つの設定（#392）のうち Git の 2 つは除く（ドット区切りでも入れ子でも）
+
+  それ以外とコンテナは sgw のもの: `features`（feature は権限やマウントを足せる）、`mounts`、`runArgs`、
+  `containerEnv`、`containerUser` などは `compose.local.yml` か `Dockerfile.local` に書く。ホストの環境変数やパスを
+  指す文字列（`${localEnv:…}`、`${env:…}`、`${localWorkspaceFolder}`）はどこにあっても断る。書いてあれば sgw が
+  止まって示す。編集したら `sgw update` で devcontainer.json の変わり方を見て、`sgw update --apply`（書く前に確認する。
+  端末がないと止まり、`--accept-local` で了承する）、そのあと Rebuild Container（devcontainer.json が古いままだと
+  `sgw check` が知らせる）。
 
   ```jsonc
   {
@@ -174,8 +182,10 @@ sgw update --apply    # 更新する
 
 ### 編集を移す: `sgw update --migrate`
 
-#741 より前に sgw のファイルを編集したプロジェクトで、一度だけ使う。それぞれをこの版の雛形と比べ（タグと Debian は除く）、
-何がどこへ移るかと、移したあとのプロジェクトのファイルを示す。`--apply` が無ければ何も書かない。
+#741 より前に sgw のファイルを編集したプロジェクトで、一度だけ使う。compose のファイルはプロジェクトが受け取った雛形
+（`sgw.toml` が記録する版。そのファイルに記録された sha がその版のものであるとき。sgw は 0.3 の各リリースの compose
+ファイルを持っている）と比べ（タグと Debian は除く）、何がどこへ移るかと、移したあとのプロジェクトのファイルを示す。
+`--apply` が無ければ何も書かない。
 
 ```bash
 sgw update --migrate            # 何が移るか、移したあとのファイル
@@ -183,11 +193,16 @@ sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Reb
 ```
 
 - compose: 足したもの・変えたものは `compose.local.yml` へ。足す以外の形で変えたリストはそこでまるごと置き換え
-  （`!override`）、消したキーは改めて消す（`!reset`）。⚠ はゲートウェイ・ネットワーク・権限。削除は、取り込まなかった
-  sgw の雛形の変更のこともある。そうならその行を外す
-- `--apply` は先に古いファイルと新しいファイルで `docker compose config` を実行し、実際の設定が同じでなければ何も書かない
-  （dev を作る Dockerfile と `SGW_BASE` は除く）
-- devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と sgw が固定する設定の変更は示すだけで移さない
+  （`!override`）、消したキーは改めて消す（`!reset`）。⚠ はゲートウェイ・ネットワーク・権限。受け取った雛形のあとで sgw が
+  変えたものはあなたの変更ではないので移さない。あなたも sgw も変えたキーは示し、そのファイルは移さない（手で移す）。
+  記録が合わないときはそのファイルを移さない
+- `--apply` は先にあなたのファイルと、受け取った雛形に新しい `compose.local.yml` を重ねたもので `docker compose config`
+  を実行し、設定が同じでなければ何も書かない（Dockerfile を移すときの dev の Dockerfile は除く）。そのあとあなたの
+  ファイルと、移し元の sgw のファイル（この版のものをプロジェクトのタグで。読み込めることを確かめてから）を書く。
+  次の `sgw update --apply` の前に Rebuild しても、比べたものが作られる
+- devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と、そのファイルに書けない設定は示すだけで移さない
+- `dockerComposeFile` に足した自分の compose ファイルは示すだけで移さない。`sgw update --apply --force` はそれを含まない
+  devcontainer.json を書くので、そのサービスはスタックから消える。先に `compose.local.yml` へ移す
 - Dockerfile: ファイル全体を `FROM ${SGW_BASE}` にして `Dockerfile.local` へ。`compose.local.yml` で選ぶ
 - post-create.sh: 末尾に足した手順は `post-create.local.sh` へ。ほかは示すだけ
 - 見本と Squid のテンプレート: 示すだけ。変更の置き場所も示す

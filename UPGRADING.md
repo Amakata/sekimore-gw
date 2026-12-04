@@ -1473,12 +1473,12 @@ files of its own beside them, which sgw never writes ([docs/template.md](docs/te
 `sgw update` names each file of sgw's you edited and where its change goes, and `sgw update
 --apply` stops with nothing written while there is one. In order:
 
-1. `sgw update --migrate`: what moves where, and each of your files as it would be. Read the
-   lines marked ⚠ (the gateway, networking, privileges) and the removals: a removal can be a
-   change of sgw's template you never took
-2. `sgw update --migrate --apply`: writes them, after `docker compose config` says the effective
-   settings are the same. What it lists as not moved, move by hand (or leave). A difference only
-   in the image tags or the Debian is not an edit
+1. `sgw update --migrate`: what moves where, and each of your files as it would be, read against
+   the template your project was given. Read the lines marked ⚠ (the gateway, networking,
+   privileges) and what is NOT moved
+2. `sgw update --migrate --apply`: writes them and sgw's files they come out of, after `docker
+   compose config` says the settings are the same. What it lists as not moved, move by hand (or
+   leave). A difference only in the image tags or the Debian is not an edit
 3. `sgw update --apply` (`--force` when you moved something by hand): sgw's files are this
    version's, `compose.local.yml` is there, and devcontainer.json lists it
 4. Rebuild Container, then `sgw verify`; commit the new files
@@ -1493,4 +1493,18 @@ approved ([docs/template.md](docs/template.md#settings-that-weaken-isolation)). 
 after this update, a project whose compose files differ from this version's (an older template,
 or `"8080:8080"` for the Web UI) is asked once. `sgw restart` and `sgw recreate` now stop when
 `docker compose config` cannot read the project's files.
+
+Also from this version:
+
+- A file of sgw's that is missing is written again by `sgw update --apply`. If you removed one on
+  purpose (`docker-compose.relay.yml`, say), it comes back: undo what it adds in
+  `compose.local.yml` instead.
+- `devcontainer.local.json` takes only the name, `forwardPorts` (numbers), `portsAttributes`,
+  `remoteEnv`, the commands run in dev and the VS Code extensions and settings
+  ([docs/template.md](docs/template.md#your-own-changes)). `features` in particular has no place
+  there: what a feature installs goes in `Dockerfile.local`.
+- `sgw update --apply` shows how devcontainer.json changes with `devcontainer.local.json` and
+  asks before it writes it; a script without a terminal adds `--accept-local`.
+- `sgw check` and `sgw recreate` name a file of sgw's edited by hand: a Rebuild Container uses it
+  as it is.
 

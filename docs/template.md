@@ -86,14 +86,24 @@ Each goes in a file of the project's, beside sgw's; commit them.
 - **devcontainer.json** (the name, extensions, settings): `devcontainer.local.json`, the same
   keys. `sgw update --apply` writes devcontainer.json from the template and this file: objects
   merged key by key, lists added to, your value wins. Comments and trailing commas are allowed.
-  What ties dev to the gateway and the four credential settings (#392) cannot be changed there:
-  `dockerComposeFile`, `service`, `remoteUser`, `postStartCommand`, `waitFor` and the four
-  `customizations.vscode.settings` keys (in the dotted or the nested form); nor what runs on the
-  host or hands dev more of it: `initializeCommand`, `mounts`, `workspaceMount`, `runArgs`,
-  `privileged`, `capAdd`, `securityOpt` (mounts and privileges go in `compose.local.yml`). sgw
-  stops and names one that is set. After editing it:
-  `sgw update --apply`, then Rebuild Container (`sgw check` says when devcontainer.json is behind
-  it).
+  The file is in the workspace, which dev can write, and VS Code on the host reads devcontainer.json,
+  so only these can be set there:
+  - `name`, `forwardPorts` (port numbers; `"service:port"` is refused), `portsAttributes`,
+    `otherPortsAttributes`, `remoteEnv`
+  - the commands run in dev: `onCreateCommand`, `updateContentCommand`, `postCreateCommand`,
+    `postAttachCommand`
+  - `customizations.vscode.extensions` and `customizations.vscode.settings`, except
+    `dev.containers.*` and `remote.*` (read on the host) and the two Git ones of the four
+    credential settings (#392), in the dotted or the nested form
+
+  Anything else is sgw's, and so is the container: `features` (a feature can add privileges and
+  mounts), `mounts`, `runArgs`, `containerEnv`, `containerUser` and the like go in
+  `compose.local.yml` or `Dockerfile.local`. A string that names the host's environment or paths
+  (`${localEnv:…}`, `${env:…}`, `${localWorkspaceFolder}`) is refused anywhere. sgw stops and
+  names what is set. After editing it: `sgw update`, which shows how devcontainer.json changes,
+  then `sgw update --apply`, which asks before it writes (with no terminal, it stops:
+  `--accept-local` says yes), then Rebuild Container (`sgw check` says when devcontainer.json is
+  behind it).
 
   ```jsonc
   {
@@ -185,9 +195,11 @@ sgw update --apply    # move to it
 
 ### Moving your edits: `sgw update --migrate`
 
-Once, for a project whose files of sgw's were edited before #741. It compares each with this
-version's template (the tags and the Debian aside) and shows what goes where, and each project
-file as it would be. Nothing is written without `--apply`.
+Once, for a project whose files of sgw's were edited before #741. It compares each compose file
+with the template the project was given (the release `sgw.toml` records, when the sha recorded
+for the file is that release's; sgw carries the 0.3 releases' compose files), the tags and the
+Debian aside, and shows what goes where, and each project file as it would be. Nothing is
+written without `--apply`.
 
 ```bash
 sgw update --migrate            # what moves, and the files as they would be
@@ -196,13 +208,19 @@ sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild C
 
 - compose: what you added or changed goes to `compose.local.yml`; a list you changed otherwise
   than by adding is replaced whole there (`!override`), a key you removed is removed again
-  (`!reset`). ⚠ marks the gateway, networking and privileges. A removal can also be a change of
-  sgw's template you never took: take its line out if so
-- `--apply` first runs `docker compose config` on the old files and on the new ones, and writes
-  nothing unless the effective settings are the same (the Dockerfile dev is built from and
-  `SGW_BASE` aside)
+  (`!reset`). ⚠ marks the gateway, networking and privileges. What sgw changed since your
+  template is not yours and is not moved. A key you and sgw both changed is listed, and that file
+  is not moved: move it by hand. Without a record that matches, nothing of the file is moved
+- `--apply` first runs `docker compose config` on your files and on the template you were given
+  under the new `compose.local.yml`, and writes nothing unless the settings are the same (the
+  Dockerfile dev is built from aside, when it moves). It then writes your files, and sgw's files
+  it moved out of as this version has them at the project's tags (after checking they load): a
+  Rebuild before the next `sgw update --apply` builds what was compared
 - devcontainer.json: additions and changes go to `devcontainer.local.json`; a removal, or a
-  change to a setting sgw keeps, is listed and not moved
+  setting that file cannot take, is listed and not moved
+- a compose file of your own that you added to `dockerComposeFile` is listed and not moved.
+  `sgw update --apply --force` writes devcontainer.json without it, so its services are gone from
+  the stack: move them into `compose.local.yml` first
 - Dockerfile: the whole file goes to `Dockerfile.local` on `FROM ${SGW_BASE}`, selected in
   `compose.local.yml`
 - post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed

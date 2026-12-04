@@ -12,6 +12,7 @@ pub mod approvals;
 pub mod cli;
 pub mod docker;
 pub mod groups;
+pub mod history;
 pub mod local;
 pub mod migrate;
 pub mod open;

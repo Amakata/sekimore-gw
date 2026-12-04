@@ -1,27 +1,32 @@
 //! #741: `sgw update --migrate`: a project's edits to sgw's files, moved into the project's own
 //! files once, so that `sgw update` can rewrite sgw's files from then on.
 //!
-//! The baseline is this version's template, with the pins and the Debian taken off both sides
-//! (`update::file_state` reads them the same way). sgw cannot tell a project's deletion from a
-//! change of the template the project never took, so every deletion is listed.
+//! The baseline of a compose file is the template the project was given: the release sgw.toml
+//! records (`template`), from `history`, when its sha is the one recorded for the file. A key sgw
+//! added or changed since is then not the project's, and a change both made is listed, not moved
+//! (`Kind::Conflict`). Without that baseline nothing of the compose file is moved: a removal, a
+//! change or an addition could be sgw's (`Kind::Unsure`). The pins and the Debian are taken
+//! off every side (`update::file_state` reads them the same way).
 //!
 //! - docker-compose.yml, docker-compose.relay.yml: the YAML difference goes to
 //!   `compose.local.yml`, which Compose merges over sgw's files: a key added or changed is
 //!   written; a list the project only added to gets the additions; any other list is replaced
 //!   whole (`!override`); a key the project removed is removed again (`!reset`). Changes to the
-//!   gateway, to networking and to privileges are marked. `--apply` then checks with
-//!   `docker compose config` that the effective settings are the same with the new files as
-//!   with the old ones, before it writes anything.
+//!   gateway, to networking and to privileges are marked. A file with a change listed and not
+//!   moved is not moved at all. `--apply` then checks with `docker compose config` that the
+//!   project's files and the baseline under the new compose.local.yml give the same settings,
+//!   and that what it writes loads, before it writes anything.
 //! - devcontainer.json: the JSON difference goes to `devcontainer.local.json` (merged in by
 //!   `local::generate`, which adds to lists and has no removal): additions and changes move,
-//!   removals and the protected settings are listed.
+//!   removals and what the file may not set (`local::allowed_part`) are listed.
 //! - Dockerfile: any difference moves the whole file to `Dockerfile.local`, its base `FROM`
 //!   becoming `ARG SGW_BASE` / `FROM ${SGW_BASE}`, selected in `compose.local.yml`.
 //! - scripts/post-create.sh: lines the project added at the end go to `post-create.local.sh`.
 //! - anything else (the samples, the Squid template): listed, with where it belongs.
 //!
-//! `--apply` writes the project's files, and records in sgw.toml each of sgw's files it moved
-//! out of as sgw's (its sha as it is now), so the next `sgw update --apply` rewrites it.
+//! `--apply` writes the project's files, then each of sgw's files it moved out of as this version
+//! has it at the project's pins (a Rebuild before the next update builds what was compared,
+//! and `FROM ${SGW_BASE}` has its value), and records those in sgw.toml.
 
 use std::path::Path;
 
@@ -70,6 +75,8 @@ const MARKED: &[&str] = &[
 pub struct Note {
     /// the dotted path in the file
     pub path: String,
+    /// the same path, key by key (a key can hold a dot)
+    pub keys: Vec<String>,
     pub kind: Kind,
     /// it touches the gateway, networking or privileges
     pub marked: bool,
@@ -87,8 +94,13 @@ pub enum Kind {
     Reset,
     /// a key or list items the project removed, which the local file cannot remove: not moved
     Removed,
-    /// a protected setting the project changed: not moved
+    /// a setting `devcontainer.local.json` may not set: not moved
     Protected,
+    /// #741: a key sgw changed too since the template the project was given: not moved
+    Conflict,
+    /// #741: without the template the project was given, a removal or a change that may be
+    /// sgw's: not moved
+    Unsure,
 }
 
 fn tagged(tag: &str, value: Value) -> Value {
@@ -141,6 +153,7 @@ fn reset_but_new_in_741(
         _ => {
             notes.push(Note {
                 path: path.join("."),
+                keys: path.to_vec(),
                 kind: Kind::Reset,
                 marked: marked(path),
             });
@@ -181,6 +194,7 @@ fn compose_diff(
     let note = |path: &[String], kind: Kind, notes: &mut Vec<Note>| {
         notes.push(Note {
             path: path.join("."),
+            keys: path.to_vec(),
             kind,
             marked: marked(path),
         })
@@ -297,21 +311,17 @@ fn merge_yaml(into: &mut Value, fragment: &Value) {
 }
 
 /// The JSON fragment that `local::generate` merges over `base` to give `cur`, as far as it can:
-/// it has no removal, and the protected settings stay sgw's.
+/// it has no removal. What the local file may not set is `local::allowed_part`'s to judge.
 fn json_diff(
     base: &Value,
     cur: &Value,
     path: &mut Vec<String>,
     notes: &mut Vec<Note>,
 ) -> Option<Value> {
-    let protected = |path: &[String]| {
-        local::PROTECTED
-            .iter()
-            .any(|p| p.len() == path.len() && p.iter().zip(path).all(|(a, b)| a == b))
-    };
     let note = |path: &[String], kind: Kind, notes: &mut Vec<Note>| {
         notes.push(Note {
             path: path.join("."),
+            keys: path.to_vec(),
             kind,
             marked: false,
         })
@@ -333,10 +343,6 @@ fn json_diff(
         note(path, Kind::Protected, notes);
         return None;
     }
-    if protected(path) {
-        note(path, Kind::Protected, notes);
-        return None;
-    }
     match (base, cur) {
         (Value::Mapping(b), Value::Mapping(c)) => {
             let mut out = Mapping::new();
@@ -348,7 +354,6 @@ fn json_diff(
                             out.insert(k.clone(), d);
                         }
                     }
-                    None if protected(path) => note(path, Kind::Protected, notes),
                     None => {
                         note(path, Kind::Added, notes);
                         out.insert(k.clone(), cv.clone());
@@ -490,16 +495,75 @@ pub struct Plan {
     pub devcontainer_local: Option<String>,
     pub dockerfile_local: Option<String>,
     pub post_create_local: Option<String>,
-    /// sgw's files the change moved out of, recorded as sgw's once the project's files are
-    /// written
+    /// devcontainer.json generated from the template and the new devcontainer.local.json
+    pub devcontainer_json: Option<String>,
+    /// sgw's files the change moved out of: written as this version has them once the
+    /// project's files are, and recorded
     pub settled: Vec<&'static str>,
+    /// the compose files moved out of, each with the text the project's change was read
+    /// against (the template it was given, or this version's), at this version's pins:
+    /// `--apply` compares the project's files with these under the new compose.local.yml
+    pub baselines: Vec<(&'static str, String)>,
 }
 
 /// The first lines of a compose.local.yml `--migrate` wrote from a comment-only one.
 const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw update --migrate` (#741). sgw never writes\n# this file again. docs/template.md: what goes here.\n";
 
-/// The plan for the project at `root`, against this version's template.
-pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
+/// The compose file at `path` as the template the project was given had it, at this version's
+/// pins: the release sgw.toml's `template` names, when the sha recorded for the file is that
+/// release's (as written, or with the pins moved, as `update::file_state` reads it). None when
+/// there is no record, or no such release here. The check is of consistency, not of who wrote
+/// it: sgw.toml is in the workspace, and dev can name another release with its sha. That moves
+/// what is listed as the project's, which the operator reads before `--apply`; it reaches
+/// nothing compose.local.yml, which dev can write anyway, does not.
+fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
+    use super::sgwtoml::sha256_hex;
+    let r = recorded?;
+    let sha = r.files.get(path)?;
+    let v = r.template.as_str();
+    let text = if v == VERSION {
+        super::templates::template_of(path)
+    } else {
+        super::history::compose_template(v, path)?
+    };
+    let matches =
+        *sha == sha256_hex(text.as_bytes()) || *sha == sha256_hex(repin(text, v, v).0.as_bytes());
+    matches.then(|| normalized(text))
+}
+
+/// `keys` taken out of a compose fragment, and the maps left empty by it.
+fn remove_at(v: &mut Value, keys: &[String]) {
+    let Some((first, rest)) = keys.split_first() else {
+        return;
+    };
+    let Value::Mapping(m) = v else { return };
+    if rest.is_empty() {
+        m.remove(first.as_str());
+        return;
+    }
+    if let Some(child) = m.get_mut(first.as_str()) {
+        remove_at(child, rest);
+        if child.as_mapping().is_some_and(|c| c.is_empty()) {
+            m.remove(first.as_str());
+        }
+    }
+}
+
+fn at_keys<'a>(v: &'a Value, keys: &[String]) -> Option<&'a Value> {
+    keys.iter().try_fold(v, |v, k| match v {
+        Value::Mapping(m) => m.get(k.as_str()),
+        _ => None,
+    })
+}
+
+/// The plan for the project at `root`, whose files `edited` are, and whose sgw.toml is
+/// `recorded`.
+pub fn plan(
+    root: &Path,
+    edited: &[&'static str],
+    recorded: Option<&super::sgwtoml::SgwToml>,
+    local_text: Option<&str>,
+) -> anyhow::Result<Plan> {
     use super::templates::template_of;
     let read = |p: &str| std::fs::read_to_string(root.join(p)).ok();
     let mut plan = Plan::default();
@@ -510,22 +574,67 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
         let tpl = template_of(path);
         match path {
             ".devcontainer/docker-compose.yml" | ".devcontainer/docker-compose.relay.yml" => {
-                let (b, c) = match (
-                    serde_yaml_ng::from_str::<Value>(tpl),
-                    serde_yaml_ng::from_str::<Value>(&cur_n),
+                let old = baseline(path, recorded);
+                let parsed = |text: &str| serde_yaml_ng::from_str::<Value>(text);
+                let (new, base, c) = match (
+                    parsed(tpl),
+                    parsed(old.as_deref().unwrap_or(tpl)),
+                    parsed(&cur_n),
                 ) {
-                    (Ok(b), Ok(c)) => (b, c),
-                    (_, Err(e)) | (Err(e), _) => {
+                    (Ok(n), Ok(b), Ok(c)) => (n, b, c),
+                    (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
                         plan.blocked.push(format!("{path}: {e}"));
                         continue;
                     }
                 };
                 let mut notes = Vec::new();
-                if let Some(d) = compose_diff(&b, &c, &mut Vec::new(), &mut notes) {
-                    merge_yaml(&mut fragment, &d);
+                let mut d = compose_diff(&base, &c, &mut Vec::new(), &mut notes);
+                // what the project changed as sgw did since (a port it had narrowed already, a
+                // key both removed) is neither the project's nor a conflict: this version has it
+                if old.is_some() {
+                    notes.retain(|n| {
+                        let same =
+                            !n.keys.is_empty() && at_keys(&c, &n.keys) == at_keys(&new, &n.keys);
+                        if same {
+                            if let Some(d) = d.as_mut() {
+                                remove_at(d, &n.keys);
+                            }
+                        }
+                        !same
+                    });
+                    if d.as_ref()
+                        .is_some_and(|d| d.as_mapping().is_some_and(|m| m.is_empty()))
+                    {
+                        d = None;
+                    }
+                }
+                for n in &mut notes {
+                    if old.is_some() {
+                        // sgw changed it too between the project's template and this one
+                        if at_keys(&base, &n.keys) != at_keys(&new, &n.keys) {
+                            n.kind = Kind::Conflict;
+                        }
+                    } else {
+                        // without the template the project was given, nothing tells the
+                        // project's from sgw's: an addition can be a key sgw has since removed,
+                        // which compose.local.yml would bring back
+                        n.kind = Kind::Unsure;
+                    }
+                }
+                // a file is moved whole or not at all: half of it in compose.local.yml and the
+                // rest in sgw's file would be merged twice
+                let whole = !notes
+                    .iter()
+                    .any(|n| matches!(n.kind, Kind::Conflict | Kind::Unsure));
+                if whole {
+                    if let Some(d) = d {
+                        merge_yaml(&mut fragment, &d);
+                    }
+                    plan.settled.push(path);
+                    plan.baselines
+                        .push((path, old.unwrap_or_else(|| tpl.to_string())));
                 }
                 plan.moves.push((path, local::COMPOSE_LOCAL, notes));
-                plan.settled.push(path);
             }
             local::DEVCONTAINER_JSON => {
                 let (b, c) = match (local::parse_jsonc(tpl), local::parse_jsonc(&cur)) {
@@ -537,8 +646,8 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
                 };
                 let mut notes = Vec::new();
                 let d = json_diff(&b, &c, &mut Vec::new(), &mut notes);
-                let mut merged = match local::read_local(root) {
-                    Some(text) => match local::parse_jsonc(&text) {
+                let mut merged = match local_text {
+                    Some(text) => match local::parse_jsonc(text) {
                         Ok(v) => v,
                         Err(e) => {
                             plan.blocked
@@ -548,10 +657,37 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
                     },
                     None => Value::Mapping(Mapping::new()),
                 };
-                if let Some(d) = d {
-                    merge_yaml(&mut merged, &d);
-                    plan.devcontainer_local =
-                        Some(format!("{}\n", serde_json::to_string_pretty(&merged)?));
+                if let Some(d) = &d {
+                    merge_yaml(&mut merged, d);
+                }
+                // what the local file may not set stays out of it, and is listed
+                let (kept, refused) = local::allowed_part(&b, &merged);
+                for r in refused {
+                    match notes.iter_mut().find(|n| {
+                        r == n.path
+                            || r.starts_with(&format!("{}.", n.path))
+                            || n.path.starts_with(&format!("{r}."))
+                    }) {
+                        Some(n) => n.kind = Kind::Protected,
+                        None => notes.push(Note {
+                            path: r,
+                            keys: Vec::new(),
+                            kind: Kind::Protected,
+                            marked: false,
+                        }),
+                    }
+                }
+                let text = format!("{}\n", serde_json::to_string_pretty(&kept)?);
+                // what is written has to generate, or the next update stops on it
+                match local::generate(tpl, Some(&text)) {
+                    Ok(g) => plan.devcontainer_json = Some(g),
+                    Err(e) => {
+                        plan.blocked.push(e.line());
+                        continue;
+                    }
+                }
+                if d.is_some() {
+                    plan.devcontainer_local = Some(text);
                 }
                 // a change the local file cannot carry stays an edit: the next update stops on
                 // it again rather than drop it without --force
@@ -564,7 +700,7 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
                 }
             }
             ".devcontainer/Dockerfile" => {
-                if root.join(local::DOCKERFILE_LOCAL).exists() {
+                if std::fs::symlink_metadata(root.join(local::DOCKERFILE_LOCAL)).is_ok() {
                     plan.blocked.push(crate::i18n::tf(
                         "sgw.migrate.dockerfile_local_exists",
                         &[("file", local::DOCKERFILE_LOCAL), ("from", path)],
@@ -588,6 +724,9 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
                     local::DOCKERFILE_LOCAL,
                     vec![Note {
                         path: "services.dev.build.dockerfile".into(),
+                        keys: ["services", "dev", "build", "dockerfile"]
+                            .map(String::from)
+                            .to_vec(),
                         kind: Kind::Changed,
                         marked: false,
                     }],
@@ -595,7 +734,9 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
                 plan.settled.push(path);
             }
             ".devcontainer/scripts/post-create.sh" => match appended(tpl, &cur) {
-                Some(steps) if !root.join(local::POST_CREATE_LOCAL).exists() => {
+                Some(steps)
+                    if std::fs::symlink_metadata(root.join(local::POST_CREATE_LOCAL)).is_err() =>
+                {
                     plan.post_create_local = Some(format!(
                         "#!/bin/sh\n# Moved here from post-create.sh by `sgw update --migrate` (#741); sgw never\n# writes this file. post-create.sh runs it last.\nset -e\n{steps}"
                     ));
@@ -621,6 +762,18 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
                 },
             )),
         }
+    }
+    // Dockerfile.local takes its base from SGW_BASE, which only this version's
+    // docker-compose.yml sets: that file is written too, so it cannot be one left edited
+    const COMPOSE: &str = ".devcontainer/docker-compose.yml";
+    if plan.dockerfile_local.is_some()
+        && edited.contains(&COMPOSE)
+        && !plan.settled.contains(&COMPOSE)
+    {
+        plan.blocked.push(crate::i18n::tf(
+            "sgw.migrate.dockerfile_needs_compose",
+            &[("file", COMPOSE)],
+        ));
     }
     if !fragment.is_null() {
         let existing = read(local::COMPOSE_LOCAL).unwrap_or_default();
@@ -653,15 +806,18 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
     Ok(plan)
 }
 
-/// `docker compose config --format json` of one stack, as a value, without what #741 added and
-/// the Dockerfile dev is built from (a moved Dockerfile is the one difference meant).
-pub fn effective(json: &str) -> anyhow::Result<serde_json::Value> {
+/// `docker compose config --format json` of one stack, as a value, without what #741 added and,
+/// when the Dockerfile moved (`dockerfile_moved`), the Dockerfile dev is built from: the one
+/// difference meant.
+pub fn effective(json: &str, dockerfile_moved: bool) -> anyhow::Result<serde_json::Value> {
     let mut v: serde_json::Value = serde_json::from_str(json)?;
     if let Some(build) = v
         .pointer_mut("/services/dev/build")
         .and_then(|b| b.as_object_mut())
     {
-        build.remove("dockerfile");
+        if dockerfile_moved {
+            build.remove("dockerfile");
+        }
         if let Some(args) = build.get_mut("args").and_then(|a| a.as_object_mut()) {
             args.remove("SGW_BASE");
             if args.is_empty() {
@@ -739,9 +895,25 @@ fn note_line(n: &Note) -> String {
         Kind::Reset => "sgw.migrate.k_reset",
         Kind::Removed => "sgw.migrate.k_removed",
         Kind::Protected => "sgw.migrate.k_protected",
+        Kind::Conflict => "sgw.migrate.k_conflict",
+        Kind::Unsure => "sgw.migrate.k_unsure",
     };
     let mark = if n.marked { "⚠ " } else { "" };
-    format!("{mark}{}: {}", n.path, crate::i18n::t(word))
+    format!("{mark}{}: {}", shown(&n.path), crate::i18n::t(word))
+}
+
+/// Text of the project's as the terminal shows it: a control character (an escape sequence
+/// could hide a line the operator reads before `--apply`) as `?`, line breaks kept.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// A new directory of this host's own (mode 0700) for the files `--apply` compares.
@@ -765,6 +937,7 @@ pub fn run(
     project: &super::project::Project,
     apply: bool,
 ) -> anyhow::Result<i32> {
+    use super::sgwtoml::sha256_hex;
     use super::update::{pinned_base_tag, pinned_gateway, render, sgw_files, FileState, SgwToml};
     use crate::i18n::{t, tf};
     let root = &project.root;
@@ -783,9 +956,13 @@ pub fn run(
         eprintln!("{}", t("sgw.update.unchanged"));
         Ok(1)
     };
+    let local_text = match local::read_local(root) {
+        Ok(text) => text,
+        Err(e) => return refuse(e.line()),
+    };
     let generated = match local::generate(
         super::templates::template_of(local::DEVCONTAINER_JSON),
-        local::read_local(root).as_deref(),
+        local_text.as_deref(),
     ) {
         Ok(g) => g,
         Err(e) => return refuse(e.line()),
@@ -807,7 +984,7 @@ pub fn run(
         println!("{}", t("sgw.migrate.none"));
         return Ok(0);
     }
-    let plan = plan(root, &edited)?;
+    let plan = plan(root, &edited, recorded.as_ref(), local_text.as_deref())?;
 
     println!("{}", t("sgw.migrate.hdr"));
     for (from, to, notes) in &plan.moves {
@@ -847,7 +1024,7 @@ pub fn run(
     println!();
     for (path, content) in &writes {
         println!("--- {path}");
-        print!("{content}");
+        print!("{}", shown(content));
         if !content.ends_with('\n') {
             println!();
         }
@@ -872,31 +1049,56 @@ pub fn run(
     // The files to compare go to a directory of this host's own, not beside the project's:
     // .devcontainer/ is in the workspace, which dev can write between the write and the read.
     // Compose reads relative paths in them against --project-directory, so the result is the
-    // same as beside them. Only the files the change moves out of take this version's template:
-    // an unedited one is rewritten by `sgw update` anyway, and its change is sgw's
+    // same as beside them.
+    //
+    // 1. the project's files give the same settings as each file moved out of, read as its
+    //    baseline (the template the project was given), under the new compose.local.yml: what
+    //    moved is the project's change and nothing else. A moved Dockerfile is the one
+    //    difference meant.
+    // 2. what is written (this version's files at the project's pins, under the same
+    //    compose.local.yml) loads.
+    let dir = &project.compose_dir;
+    let dockerfile_moved = plan.dockerfile_local.is_some();
+    // sgw's compose files `--apply` writes: the ones moved out of, and docker-compose.yml
+    // under a moved Dockerfile, for SGW_BASE
+    let rewritten = |rel: &str| {
+        plan.settled.contains(&rel)
+            || (dockerfile_moved && rel == ".devcontainer/docker-compose.yml")
+    };
     if let Some(new_local) = &plan.compose_local {
-        let dir = &project.compose_dir;
         let scratch = trial_dir()?;
+        let names = ["docker-compose.yml", "docker-compose.relay.yml"];
         let mut trial: Vec<(std::path::PathBuf, String)> =
             vec![(scratch.join(local::COMPOSE_LOCAL_NAME), new_local.clone())];
-        let mut after: Vec<String> = Vec::new();
-        for name in ["docker-compose.yml", "docker-compose.relay.yml"] {
+        let mut baseline: Vec<String> = Vec::new();
+        let mut written: Vec<String> = Vec::new();
+        for name in names {
             let rel = format!(".devcontainer/{name}");
-            if plan.settled.contains(&rel.as_str()) {
+            let own = dir.join(name);
+            match plan.baselines.iter().find(|(p, _)| *p == rel) {
+                Some((_, text)) => {
+                    let path = scratch.join(format!("baseline-{name}"));
+                    trial.push((path.clone(), render(text, &cur_gw, &cur_base, debian)));
+                    baseline.push(path.display().to_string());
+                }
+                None if own.is_file() => baseline.push(own.display().to_string()),
+                None => {}
+            }
+            if rewritten(&rel) {
                 let want = super::templates::template_of(&rel);
-                let path = scratch.join(name);
-                after.push(path.display().to_string());
-                trial.push((path, render(want, &cur_gw, &cur_base, debian)));
-            } else if dir.join(name).is_file() {
-                after.push(dir.join(name).display().to_string());
+                let path = scratch.join(format!("written-{name}"));
+                trial.push((path.clone(), render(want, &cur_gw, &cur_base, debian)));
+                written.push(path.display().to_string());
+            } else if own.is_file() {
+                written.push(own.display().to_string());
             }
         }
-        after.push(
-            scratch
-                .join(local::COMPOSE_LOCAL_NAME)
-                .display()
-                .to_string(),
-        );
+        let new_local_path = scratch
+            .join(local::COMPOSE_LOCAL_NAME)
+            .display()
+            .to_string();
+        baseline.push(new_local_path.clone());
+        written.push(new_local_path);
         let before: Vec<String> = [
             "docker-compose.yml",
             "docker-compose.relay.yml",
@@ -911,8 +1113,12 @@ pub fn run(
                 std::fs::write(path, content)?;
             }
             let b = docker.compose_config(dir, &before)?;
-            let a = docker.compose_config(dir, &after)?;
-            Ok(differences(&effective(&b)?, &effective(&a)?))
+            let a = docker.compose_config(dir, &baseline)?;
+            docker.compose_config(dir, &written)?;
+            Ok(differences(
+                &effective(&b, dockerfile_moved)?,
+                &effective(&a, dockerfile_moved)?,
+            ))
         })();
         let _ = std::fs::remove_dir_all(&scratch);
         match compared {
@@ -925,7 +1131,7 @@ pub fn run(
             Ok(diffs) if !diffs.is_empty() => {
                 eprintln!("{}", t("sgw.migrate.differs"));
                 for d in &diffs {
-                    eprintln!("  {d}");
+                    eprintln!("  {}", shown(d));
                 }
                 eprintln!("{}", t("sgw.update.unchanged"));
                 return Ok(1);
@@ -933,32 +1139,61 @@ pub fn run(
             Ok(_) => println!("{}", t("sgw.migrate.same")),
         }
     }
+    // Every file written is in the workspace, which dev can write: none goes under a directory
+    // that is a link (checked before the first write), and each replaces a link at its name
+    // rather than writing where it points (`update::write_file`)
+    let mut dests: Vec<&str> = writes.iter().map(|(p, _)| *p).collect();
+    dests.extend(files.iter().map(|(tpl, ..)| tpl.path));
+    if let Some(link) = dests
+        .iter()
+        .find_map(|p| super::update::linked_dir(root, p))
+    {
+        return refuse(tf("sgw.linked_dir", &[("dir", &link)]));
+    }
     // the project's files, compose.local.yml first (devcontainer.json lists it)
     for (path, content) in &writes {
-        let dest = root.join(path);
-        if let Some(d) = dest.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(&dest, content)?;
+        super::update::write_file(&root.join(path), content.as_bytes(), false)?;
         println!("{}", tf("sgw.update.wrote", &[("file", path)]));
     }
-    // each of sgw's files the change moved out of is sgw's as it stands: the next update
-    // rewrites it without --force
+    // then sgw's files they moved out of, as this version has them at the project's pins, and
+    // recorded as such: the next update reads them as sgw's
     let mut toml = recorded.unwrap_or_else(|| SgwToml {
         version: cur_gw.clone(),
         template: VERSION.to_string(),
         pinned: true,
         ..SgwToml::default()
     });
-    for path in &plan.settled {
-        if let Some(cur) = read(path) {
-            toml.files.insert(
-                (*path).to_string(),
-                super::sgwtoml::sha256_hex(without_debian(&cur).as_bytes()),
-            );
-        }
+    for (tpl, ..) in &files {
+        let rel = tpl.path;
+        let want = if rel == local::DEVCONTAINER_JSON {
+            match (&plan.devcontainer_json, plan.settled.contains(&rel)) {
+                (Some(g), true) => g.clone(),
+                _ => continue,
+            }
+        } else if rewritten(rel) {
+            tpl.content.to_string()
+        } else {
+            continue;
+        };
+        let content = render(&want, &cur_gw, &cur_base, debian);
+        super::update::write_file(&root.join(rel), content.as_bytes(), tpl.executable)?;
+        println!("{}", tf("sgw.update.wrote", &[("file", rel)]));
+        // the bytes written, as `update::file_state` reads a record: sgw.toml's `template`
+        // stays the project's, so a record at this version's pins would not be recognised by
+        // a later sgw
+        toml.files.insert(
+            rel.to_string(),
+            sha256_hex(without_debian(&content).as_bytes()),
+        );
     }
-    std::fs::write(&toml_path, toml.render())?;
+    if plan.devcontainer_json.is_some() && plan.settled.contains(&local::DEVCONTAINER_JSON) {
+        let text = plan.devcontainer_local.as_deref().or(local_text.as_deref());
+        toml.local = Some(std::collections::BTreeMap::from([(
+            local::DEVCONTAINER_LOCAL.to_string(),
+            local::sha_of(text),
+        )]));
+    }
+    super::update::write_file(&toml_path, toml.render().as_bytes(), false)?;
     println!(
         "{}",
         tf("sgw.update.wrote", &[("file", super::sgwtoml::NAME)])
@@ -1055,6 +1290,197 @@ mod tests {
         assert!(notes[0].marked);
     }
 
+    /// Compose's merge of a later file over an earlier one, as far as `compose_diff` writes for
+    /// it. The rules were seen on Docker Compose 5.8.1 (`docker compose config` over the
+    /// template and a compose.local.yml, by hand, for #741): `!reset` removes the key,
+    /// `!override` replaces the value, maps merge key by key, `environment` merges by
+    /// variable, `volumes` by target, `command` / `entrypoint` / `healthcheck.test` are
+    /// replaced, other lists (`ports`, `cap_add`, `dns`) are added to.
+    fn compose_merge(base: &mut Value, over: &Value, key: &str) {
+        fn untag(v: &Value) -> Value {
+            match v {
+                Value::Tagged(t) => untag(&t.value),
+                Value::Mapping(m) => {
+                    Value::Mapping(m.iter().map(|(k, v)| (k.clone(), untag(v))).collect())
+                }
+                Value::Sequence(s) => Value::Sequence(s.iter().map(untag).collect()),
+                v => v.clone(),
+            }
+        }
+        fn volume_target(v: &Value) -> Option<String> {
+            v.as_str()?.split(':').nth(1).map(str::to_string)
+        }
+        match (base, over) {
+            (Value::Mapping(b), Value::Mapping(o)) => {
+                for (k, v) in o {
+                    let name = key_str(k);
+                    match v {
+                        Value::Tagged(t) if t.tag == "reset" => {
+                            b.remove(k);
+                        }
+                        Value::Tagged(t) if t.tag == "override" => {
+                            b.insert(k.clone(), untag(&t.value));
+                        }
+                        v => match b.get_mut(k) {
+                            Some(existing) => compose_merge(existing, v, &name),
+                            None => {
+                                b.insert(k.clone(), untag(v));
+                            }
+                        },
+                    }
+                }
+            }
+            (Value::Sequence(b), Value::Sequence(o)) => match key {
+                "command" | "entrypoint" | "test" => *b = o.clone(),
+                "environment" => {
+                    for v in o {
+                        match b.iter_mut().find(|e| env_key(e) == env_key(v)) {
+                            Some(e) => *e = v.clone(),
+                            None => b.push(v.clone()),
+                        }
+                    }
+                }
+                "volumes" => {
+                    for v in o {
+                        match b.iter_mut().find(|e| {
+                            volume_target(e).is_some() && volume_target(e) == volume_target(v)
+                        }) {
+                            Some(e) => *e = v.clone(),
+                            None => b.push(v.clone()),
+                        }
+                    }
+                }
+                _ => {
+                    for v in o {
+                        if !b.contains(v) {
+                            b.push(v.clone());
+                        }
+                    }
+                }
+            },
+            (b, o) => *b = untag(o),
+        }
+    }
+
+    /// A compose file as Compose reads it for the comparison: lists whose order means nothing
+    /// sorted, and an environment list as its variables.
+    fn as_compose_reads(v: &Value) -> Value {
+        match v {
+            Value::Mapping(m) => Value::Mapping(
+                m.iter()
+                    .map(|(k, v)| {
+                        let v = match (key_str(k).as_str(), v) {
+                            (
+                                "environment" | "volumes" | "ports" | "cap_add",
+                                Value::Sequence(s),
+                            ) => {
+                                let mut s = s.clone();
+                                s.sort_by_key(|i| serde_yaml_ng::to_string(i).unwrap());
+                                Value::Sequence(s)
+                            }
+                            (_, v) => as_compose_reads(v),
+                        };
+                        (k.clone(), v)
+                    })
+                    .collect(),
+            ),
+            v => v.clone(),
+        }
+    }
+
+    /// What `compose_diff` writes, merged by Compose over the file it was read against, gives
+    /// the project's file back: each kind of edit a project makes to sgw's real template.
+    #[test]
+    fn compose_merges_the_fragment_back_into_the_project_s_file() {
+        let tpl = normalized(super::super::templates::template_of(
+            ".devcontainer/docker-compose.yml",
+        ));
+        let edits: &[(&str, &str)] = &[
+            // a variable added, and one of sgw's changed
+            (
+                "      - NODE_OPTIONS=--max-old-space-size=4096\n",
+                "      - NODE_OPTIONS=--max-old-space-size=8192\n      - NEW=1\n",
+            ),
+            // the gateway's port widened
+            (
+                "      - \"127.0.0.1:8080:8080\"\n",
+                "      - \"8080:8080\"\n",
+            ),
+            // dns removed
+            ("    dns:\n      - 127.0.0.1\n", ""),
+            // a volume of sgw's removed, one added
+            (
+                "      - pnpm-store:/pnpm-store\n",
+                "      - ../data:/data:ro\n",
+            ),
+            // the command changed
+            (
+                "    command: sleep infinity\n",
+                "    command: [\"sleep\", \"1d\"]\n",
+            ),
+        ];
+        let mut cur = tpl.clone();
+        for (from, to) in edits {
+            assert!(cur.contains(from), "{from}");
+            cur = cur.replacen(from, to, 1);
+        }
+        // a service of the project's
+        cur = cur.replacen(
+            "\nvolumes:\n",
+            "\n  db:\n    image: postgres:17\n    networks:\n      internal-net: {}\n\nvolumes:\n",
+            1,
+        );
+        let (base, project) = (yaml(&tpl), yaml(&cur));
+        let mut notes = Vec::new();
+        let d = compose_diff(&base, &project, &mut Vec::new(), &mut notes).unwrap();
+        // through the YAML text, as compose.local.yml is written and read
+        let d = yaml(&serde_yaml_ng::to_string(&d).unwrap());
+        let mut merged = base.clone();
+        compose_merge(&mut merged, &d, "");
+        assert_eq!(
+            as_compose_reads(&merged),
+            as_compose_reads(&project),
+            "{d:?}"
+        );
+        assert!(notes
+            .iter()
+            .all(|n| !matches!(n.kind, Kind::Conflict | Kind::Unsure)));
+    }
+
+    /// Read against 0.3.1's template and merged over this version's, a project's edit keeps
+    /// what sgw changed since: the Web UI on the loopback only, and SGW_BASE.
+    #[test]
+    fn an_edit_read_against_the_old_template_keeps_sgw_s_later_changes() {
+        let old = normalized(
+            super::super::history::compose_template("0.3.1", ".devcontainer/docker-compose.yml")
+                .unwrap(),
+        );
+        let new = normalized(super::super::templates::template_of(
+            ".devcontainer/docker-compose.yml",
+        ));
+        let cur = old
+            .replacen(
+                "      - NODE_OPTIONS=--max-old-space-size=4096\n",
+                "      - NODE_OPTIONS=--max-old-space-size=4096\n      - NEW=1\n",
+                1,
+            )
+            .replacen("    dns:\n      - 127.0.0.1\n", "", 1);
+        let mut notes = Vec::new();
+        let d = compose_diff(&yaml(&old), &yaml(&cur), &mut Vec::new(), &mut notes).unwrap();
+        let d = yaml(&serde_yaml_ng::to_string(&d).unwrap());
+        let mut merged = yaml(&new);
+        compose_merge(&mut merged, &d, "");
+        let gw = &merged["services"]["sekimore-gw"];
+        assert_eq!(gw["ports"], yaml("[\"127.0.0.1:8080:8080\"]"));
+        let dev = &merged["services"]["dev"];
+        assert!(dev.get("dns").is_none());
+        assert!(dev["environment"]
+            .as_sequence()
+            .unwrap()
+            .contains(&Value::String("NEW=1".into())));
+        assert!(dev["build"]["args"].get("SGW_BASE").is_some());
+    }
+
     /// What #741 added to sgw's compose is not removed from a project that never had it.
     #[test]
     fn sgw_base_is_never_reset() {
@@ -1119,10 +1545,11 @@ mod tests {
             kinds.contains(&("customizations.vscode.extensions".into(), Kind::Removed)),
             "{kinds:?}"
         );
-        assert!(
-            kinds.contains(&("postStartCommand".into(), Kind::Protected)),
-            "{kinds:?}"
-        );
+        // what the local file may not set is left out by allowed_part, not by the diff
+        let (kept, refused) = local::allowed_part(&local::parse_jsonc(tpl).unwrap(), &d);
+        assert_eq!(refused, ["postStartCommand"]);
+        assert!(kept.get("postStartCommand").is_none());
+        assert_eq!(kept["name"], Value::String("example | Dev".into()));
         assert!(
             !kinds.iter().any(|(p, _)| p == "dockerComposeFile"),
             "{kinds:?}"
@@ -1139,7 +1566,7 @@ mod tests {
         assert_eq!(notes[0].path, "dockerComposeFile");
         assert_eq!(notes[0].kind, Kind::Protected);
         // and what it moves generates cleanly
-        let local_text = serde_json::to_string(&d).unwrap();
+        let local_text = serde_json::to_string(&kept).unwrap();
         assert!(local::generate(tpl, Some(&local_text)).is_ok());
     }
 
@@ -1192,20 +1619,34 @@ mod tests {
     fn the_comparison_leaves_out_the_dockerfile_and_sgw_base_alone() {
         let before = r#"{"services":{"dev":{"build":{"context":"/p/.devcontainer","dockerfile":"Dockerfile"},"environment":{"A":"1"}}}}"#;
         let after = r#"{"services":{"dev":{"build":{"context":"/p/.devcontainer","dockerfile":"Dockerfile.local","args":{"SGW_BASE":"b"}},"environment":{"A":"1"}}}}"#;
-        assert_eq!(effective(before).unwrap(), effective(after).unwrap());
+        assert_eq!(
+            effective(before, true).unwrap(),
+            effective(after, true).unwrap()
+        );
         // a volume in the middle comes out of compose.local.yml at the end: the same
         let mid =
             r#"{"services":{"dev":{"volumes":[{"target":"/a"},{"target":"/b"},{"target":"/c"}]}}}"#;
         let end =
             r#"{"services":{"dev":{"volumes":[{"target":"/a"},{"target":"/c"},{"target":"/b"}]}}}"#;
-        assert_eq!(effective(mid).unwrap(), effective(end).unwrap());
+        assert_eq!(effective(mid, true).unwrap(), effective(end, true).unwrap());
         // dns keeps its order
         let d1 = r#"{"services":{"dev":{"dns":["1.1.1.1","127.0.0.1"]}}}"#;
         let d2 = r#"{"services":{"dev":{"dns":["127.0.0.1","1.1.1.1"]}}}"#;
-        assert_ne!(effective(d1).unwrap(), effective(d2).unwrap());
+        assert_ne!(effective(d1, true).unwrap(), effective(d2, true).unwrap());
+        // the Dockerfile is left out only when it moved
+        assert_eq!(
+            differences(
+                &effective(before, false).unwrap(),
+                &effective(after, false).unwrap()
+            ),
+            ["services.dev.build.dockerfile"]
+        );
         let other = after.replace("\"A\":\"1\"", "\"A\":\"2\"");
         assert_eq!(
-            differences(&effective(before).unwrap(), &effective(&other).unwrap()),
+            differences(
+                &effective(before, true).unwrap(),
+                &effective(&other, true).unwrap()
+            ),
             ["services.dev.environment.A"]
         );
     }
