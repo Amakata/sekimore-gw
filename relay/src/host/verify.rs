@@ -6,6 +6,12 @@
 //! items about DNS, the firewall and the host-side rules have nothing to check there.
 //! `tools/tests/paths_ledger.rs` holds the edges named here to the ledger's `verify` attributes.
 //!
+//! #760: dev's network is probed from outside dev ([`super::probe`]): each probe runs in a
+//! container of the gateway's image that shares dev's network namespace and nothing else, to
+//! targets the host worked out. The items that are about dev's own state (its resolv.conf, its
+//! agent sockets, its git config, its AI tools) can only ask dev, with `docker exec`; their
+//! titles say "dev's own answer", since root in dev decides what that is.
+//!
 //! The text is the English of the shell version, deliberately: it is read next to the relay's
 //! own diagnostics and copied into bug reports.
 
@@ -15,6 +21,7 @@ use crate::paths;
 use std::sync::OnceLock;
 
 use super::docker::{Captured, Containers, Docker, DEV, GATEWAY};
+use super::probe::{self, Probe};
 use super::project::Project;
 use super::target::Target;
 
@@ -59,7 +66,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "dev_dns",
-        title: "dev: /etc/resolv.conf names the gateway",
+        title: "dev: /etc/resolv.conf names the gateway (dev's own answer)",
         edges: &["dev.dns"],
         applies: always,
         run: dev_dns,
@@ -87,21 +94,21 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "signing_key_only",
-        title: "dev: only the gateway's filtered signing key may be reachable",
+        title: "dev: only the gateway's filtered signing key may be reachable (dev's own answer)",
         edges: &[paths::DEV_SIGNING],
         applies: always,
         run: signing_key_only,
     },
     Item {
         name: "no_host_credentials",
-        title: "dev: no credential helper from the host",
+        title: "dev: no credential helper from the host (dev's own answer)",
         edges: &[],
         applies: always,
         run: no_host_credentials,
     },
     Item {
         name: "git_signs",
-        title: "dev: git signs with the key it is meant to",
+        title: "dev: git signs with the key it is meant to (dev's own answer)",
         edges: &[paths::DEV_SIGNING],
         applies: always,
         run: git_signs,
@@ -115,7 +122,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "ai_tools",
-        title: "dev: the AI tools the project asks for come from its image (sgw-install-ai)",
+        title: "dev: the AI tools the project asks for come from its image (sgw-install-ai; dev's own answer)",
         edges: &[],
         applies: always,
         run: ai_tools,
@@ -317,15 +324,135 @@ struct Shared<'a> {
     containers: OnceLock<Result<Containers, String>>,
     /// the static dev-side scripts, in one `docker exec`
     dev_batch: OnceLock<Result<Vec<Captured>, String>>,
-    /// dev's `curl` of the gateway's `/api/config`
+    /// dev's network's answer from the gateway's `/api/config`
     api_config: OnceLock<Result<Captured, String>>,
+    /// #760: where the network probes go and what they present, worked out once
+    probe: OnceLock<Result<Probe, String>>,
 }
 
+/// `name address` a line: each network a container is on (`docker inspect`).
+const NETWORKS: &str =
+    "{{range $k, $v := .NetworkSettings.Networks}}{{println $k $v.IPAddress}}{{end}}";
+
 impl Shared<'_> {
-    /// A command in dev, as the user the AI runs as, on [`DEV_PATH`] ([`on_dev_path`]). A
-    /// command that could not be run (126, 127: `env` or the shell found nothing to run) is an
-    /// error, not an exit status: some probes pass on a failing one (a ping, a curl that must not
-    /// get through), and a missing tool is no answer.
+    /// #760: what the network probes need, decided on the host ([`super::probe`]): the gateway's
+    /// image and its address on the network dev shares, the relay's ports and first repository
+    /// from the gateway's config.yml, its host key from its key file; from dev, as data only,
+    /// the disposable key and the token (an error each, when missing, for the items that use it).
+    fn probe(&self) -> anyhow::Result<&Probe> {
+        match self
+            .probe
+            .get_or_init(|| self.discover().map_err(|e| format!("{e:#}")))
+        {
+            Ok(p) => Ok(p),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+    fn discover(&self) -> anyhow::Result<Probe> {
+        use anyhow::Context;
+        let gw = self.find(GATEWAY)?;
+        let dev = self.find(DEV)?;
+        let image = self.docker.inspect(&gw, "{{.Image}}")?;
+        if image.is_empty() {
+            anyhow::bail!("could not read the gateway's image (docker inspect)");
+        }
+        let gateway_ip = probe::shared_network_ip(
+            &self.docker.inspect(&gw, NETWORKS)?,
+            &self.docker.inspect(&dev, NETWORKS)?,
+        )
+        .context("the gateway and dev share no Docker network (docker inspect)")?;
+        let in_gw = |argv: &[&str], what: &str| {
+            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            self.docker
+                .exec_capture_within(&gw, None, &owned, exec_limit(), what)
+        };
+        let conf = in_gw(
+            &["sh", "-c", super::docker::READ_GATEWAY_CONFIG],
+            "the gateway's config.yml",
+        )?;
+        if conf.code != 0 {
+            anyhow::bail!(
+                "could not read the gateway's config.yml (exit {}): {}",
+                conf.code,
+                conf.stderr.trim()
+            );
+        }
+        let targets = probe::targets(&conf.stdout)
+            .map_err(|e| anyhow::anyhow!("the gateway's config.yml: {e}"))?;
+        if !probe::plain_name(&targets.repo) {
+            anyhow::bail!(
+                "the gateway's first repository {:?} is not a plain Org/Repo",
+                targets.repo
+            );
+        }
+        let key = in_gw(
+            &["ssh-keygen", "-y", "-f", &targets.host_key],
+            "the relay's host key",
+        )?;
+        let known_hosts = probe::known_hosts_line(&key.stdout).with_context(|| {
+            format!(
+                "could not read the relay's host key {} in the gateway: {}",
+                targets.host_key,
+                key.stderr.trim()
+            )
+        })?;
+        let (key_path, env_path) = probe::dev_paths(
+            &self
+                .docker
+                .inspect(&dev, "{{range .Config.Env}}{{println .}}{{end}}")?,
+        );
+        let read = |path: &str| {
+            self.docker
+                .copy_out(&dev, path)
+                .map_err(|e| format!("{e:#}"))
+        };
+        Ok(Probe {
+            image,
+            gateway_ip,
+            known_hosts,
+            key: read(&key_path).and_then(|b| probe::private_key(b, &key_path)),
+            token: read(&env_path).and_then(|b| probe::token(b, &env_path)),
+            dev,
+            targets,
+        })
+    }
+    /// #760: one network probe in a container of its own in dev's network namespace, `input` on
+    /// its stdin, `env` set on the docker client for the probe's `-e NAME`s. A probe that did not
+    /// run is an error ([`probe::not_run`]).
+    fn probe_run(
+        &self,
+        what: &str,
+        run: &probe::Run,
+        input: &[u8],
+        env: &[(&str, &str)],
+    ) -> anyhow::Result<Captured> {
+        let p = self.probe()?;
+        let name = probe::container_name();
+        let argv = probe::run_args(p, &name, exec_limit(), run);
+        let out = self
+            .docker
+            .run_capture_within(&argv, &name, input, env, exec_limit(), what)?;
+        probe::not_run(&out).map_or(Ok(out), |e| Err(anyhow::anyhow!("{what}: {e}")))
+    }
+    /// #760: plain HTTP from dev's network to the gateway's Web UI port, at the gateway's address.
+    fn webui_get(&self, path: &str) -> anyhow::Result<Captured> {
+        let p = self.probe()?;
+        let port = super::published::WEBUI_PORT.to_string();
+        self.probe_run(
+            &format!("GET {path} from dev's network"),
+            &probe::Run {
+                script: probe::HTTP,
+                args: &[probe::PERL, &p.gateway_ip, &port, path],
+                ..probe::Run::default()
+            },
+            &[],
+            &[],
+        )
+    }
+    /// A command in dev, as the user the AI runs as, on [`DEV_PATH`] ([`on_dev_path`]), for what
+    /// only dev can say about itself (#760: the network is probed from outside it). A command
+    /// that could not be run (126, 127: `env` or the shell found nothing to run) is an error, not
+    /// an exit status: a missing tool is no answer.
     fn dev(&self, argv: &[&str]) -> anyhow::Result<Captured> {
         let out = self.dev_as(&on_dev_path(argv), &shown(argv))?;
         not_run(&out, argv[0]).map_or(Ok(out), Err)
@@ -369,15 +496,16 @@ macro_rules! dev_path {
     };
 }
 
-/// #752: the PATH dev's probes run with: root-owned directories only, `/opt/sekimore/bin` first
-/// as in the image. The image's own PATH starts with mise's shims, which the agent can write, so
-/// a `curl`, `git`, `ping`, `ssh` or `sekimore` put there would answer for the real one. Defense
-/// in depth against an agent that stays non-root: dev's user has passwordless sudo, and root
-/// can replace these too.
+/// #752: the PATH the commands run in dev get: root-owned directories only, `/opt/sekimore/bin`
+/// first as in the image. The image's own PATH starts with mise's shims, which the agent can
+/// write, so a tool put there would answer for the real one. Defense in depth against an agent
+/// that stays non-root: dev's user has passwordless sudo, and root can replace these too, which
+/// is why the network probes run outside dev (#760) and what is still asked of dev is labelled
+/// as dev's own answer.
 pub const DEV_PATH: &str = dev_path!();
 
 /// #752: `argv` as dev runs it: under `env`, by its full path, with [`DEV_PATH`], so the command
-/// and everything it starts (git's `ssh`, a script's `sudo`, `ip` and `curl`) are looked up there.
+/// and everything it starts are looked up there.
 pub fn on_dev_path<'s>(argv: &[&'s str]) -> Vec<&'s str> {
     let mut out = vec!["/usr/bin/env", concat!("PATH=", dev_path!())];
     out.extend_from_slice(argv);
@@ -605,13 +733,54 @@ impl<'a> Ctx<'a> {
     fn dev(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
         self.shared.dev(argv)
     }
-    /// `curl` in dev, the way the shell did it: the exit code apart from the status it writes.
-    /// `-q` first: no `~/.curlrc`, which the agent writes (a `resolve`, `connect-to` or
-    /// `insecure` there would answer for the network) (#752)
-    fn dev_curl(&mut self, args: &[&str]) -> anyhow::Result<Captured> {
-        let mut argv = vec!["curl", "-q"];
-        argv.extend_from_slice(args);
-        self.dev(&argv)
+    /// #760: `sgw-agent <args>` from dev's network to the relay's API at the gateway's address,
+    /// with dev's token and key. An expired token is renewed as dev's own `sgw-agent` would; the
+    /// new one stays in the probe's container.
+    fn agent(&mut self, args: &[&str]) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        let p = shared.probe()?;
+        let token = p.token.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let endpoint = format!("http://{}:{}", p.gateway_ip, p.targets.api_port);
+        let mut set = vec![
+            ("SEKIMORE_ENV_OVERRIDE", "1"),
+            ("SEKIMORE_ENDPOINT", endpoint.as_str()),
+            ("SEKIMORE_REPO", p.targets.repo.as_str()),
+            ("SEKIMORE_RELAYS_FILE", "/tmp/relays.json"),
+        ];
+        if let Some(e) = &token.expires {
+            set.push(("SEKIMORE_TOKEN_EXPIRES", e));
+        }
+        let what = format!("sekimore {}", args.join(" "));
+        shared.probe_run(
+            &what,
+            &probe::Run {
+                script: probe::AGENT,
+                args,
+                env: &["SEKIMORE_TOKEN"],
+                set: &set,
+                ..probe::Run::default()
+            },
+            p.key.as_deref().unwrap_or("").as_bytes(),
+            &[("SEKIMORE_TOKEN", &token.value)],
+        )
+    }
+    /// #760: `git ls-remote` of `repo` through the relay from dev's network, with dev's key, to
+    /// the relay's port for the project's first repository, trusting the gateway's host key only.
+    fn git_probe(&mut self, repo: &str) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        let p = shared.probe()?;
+        let key = p.key.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let port = p.targets.ssh_port.to_string();
+        shared.probe_run(
+            "git ls-remote through the relay",
+            &probe::Run {
+                script: probe::GIT,
+                args: &[p.known_hosts.as_str(), &p.gateway_ip, &port, repo],
+                ..probe::Run::default()
+            },
+            key.as_bytes(),
+            &[],
+        )
     }
     /// #739: one of [`DEV_BATCH`]'s answers; the batch runs once, for whichever item asks first,
     /// and the others wait for it.
@@ -633,21 +802,14 @@ impl<'a> Ctx<'a> {
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     }
-    /// #739: dev's `curl` of the gateway's `/api/config`, once a run.
+    /// #739: the gateway's `/api/config` as dev's network gets it, once a run.
     fn api_config(&mut self) -> anyhow::Result<Captured> {
         let shared = self.shared;
         shared
             .api_config
             .get_or_init(|| {
                 shared
-                    .dev(&[
-                        "curl",
-                        "-q",
-                        "-sS",
-                        "-m",
-                        "5",
-                        "http://sekimore-gw:8080/api/config",
-                    ])
+                    .webui_get("/api/config")
                     .map_err(|e| format!("{e:#}"))
             })
             .clone()
@@ -669,6 +831,7 @@ pub fn run(
         containers: OnceLock::new(),
         dev_batch: OnceLock::new(),
         api_config: OnceLock::new(),
+        probe: OnceLock::new(),
     };
     let items = applicable(&target);
     let chains = chains_of(&items);
@@ -1540,7 +1703,7 @@ fn store(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn whoami(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev(&["sekimore", "whoami"])?;
+    let out = ctx.agent(&["whoami"])?;
     ctx.who = out.stdout.clone();
     ctx.detail(&out.stdout);
     ctx.detail(&out.stderr);
@@ -1550,41 +1713,9 @@ fn whoami(ctx: &mut Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Where agent-setup writes dev's relay settings. The agent owns the file.
-pub const AGENT_ENV: &str = "/etc/sekimore-agent/env";
-
-/// #752: `git ls-remote` through the relay, given the env file and the repository (empty: the
-/// project's). What the agent writes cannot run code in it or swap its tools: the env file is
-/// read for four values, never sourced (it could set PATH or define a `git`), and they are
-/// refused unless they are plain names and paths, since they end up in a command git hands to a
-/// shell. No git config but the command line's (`~/.gitconfig`, the workspace's `.git/config`:
-/// an `insteadOf` or a `core.sshCommand`), and ssh with no config file (a `ProxyCommand`), set
-/// up the way agent-setup's `~/.ssh/config` block sets it: the relay's port for the domain, the
-/// disposable key, `~/.ssh/known_hosts`. Those values still come from files the agent owns:
-/// the target domain and port (SEKIMORE_GIT_DOMAIN[S]) and the known_hosts file, as
-/// SEKIMORE_ENDPOINT is for the `sekimore` probes. Taking them from the host instead is #760.
-pub const GIT_PROBE_SCRIPT: &str = r#"e=$1
-v() { sed -n "s/^$1=//p" "$e" 2>/dev/null | head -1; }
-d=$(v SEKIMORE_GIT_DOMAIN)
-r=${2:-$(v SEKIMORE_REPO)}
-k=$(v SEKIMORE_AGENT_KEY)
-k=${k%.pub}
-[ -n "$k" ] || k=$HOME/.ssh/sekimore/id_ed25519
-p=
-for x in $(v SEKIMORE_GIT_DOMAINS | tr , ' '); do
-  case $x in "$d":*) p=${x##*:}; break ;; esac
-done
-[ -n "$p" ] || p=22
-case "$d$r$k$p$HOME" in *[!A-Za-z0-9._/@:+-]*) echo "unexpected characters in $e" >&2; exit 2 ;; esac
-[ -n "$d" ] && [ -n "$r" ] || { echo "$e names no git domain or repository" >&2; exit 2; }
-cd / || exit 2
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
-GIT_SSH_COMMAND="/usr/bin/ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -i $k -p $p -o UserKnownHostsFile=$HOME/.ssh/known_hosts" \
-  exec git ls-remote "git@$d:$r.git" HEAD"#;
-
 fn git_ls_remote(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev(&["/bin/sh", "-c", GIT_PROBE_SCRIPT, "sh", AGENT_ENV, ""])?;
-    ctx.detail(&out.stdout);
+    let repo = ctx.shared.probe()?.targets.repo.clone();
+    let out = ctx.git_probe(&repo)?;
     if out.code != 0 {
         let last = out
             .stderr
@@ -1593,7 +1724,7 @@ fn git_ls_remote(ctx: &mut Ctx) -> anyhow::Result<()> {
             .find(|l| !l.trim().is_empty())
             .unwrap_or("");
         ctx.fail(&format!(
-            "git ls-remote through the relay exited {}: {last}",
+            "git ls-remote {repo} through the relay exited {}: {last}",
             out.code
         ));
     }
@@ -1601,14 +1732,7 @@ fn git_ls_remote(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn outside_denied(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev(&[
-        "/bin/sh",
-        "-c",
-        GIT_PROBE_SCRIPT,
-        "sh",
-        AGENT_ENV,
-        "sekimore-test/not-in-project",
-    ])?;
+    let out = ctx.git_probe("sekimore-test/not-in-project")?;
     if (out.stdout.clone() + &out.stderr).contains("not in project") {
         ctx.ok("denied");
     } else {
@@ -1645,23 +1769,36 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("no 443 target configured");
         return Ok(());
     };
+    if !probe::plain_name(&target) {
+        ctx.fail(&format!("the 443 target {target:?} is not a plain domain"));
+        return Ok(());
+    }
     let url = format!("https://{target}/");
-    // #275: Squid's own answer carries X-Squid-Error; a 503 with the gateway's page name is the
-    // store holding the credential, not the upstream answering
-    let out = ctx.dev_curl(&[
-        "-sS",
-        "--connect-timeout",
-        "5",
-        "-m",
-        "10",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code} %header{x-squid-error}",
-        &url,
-    ])?;
-    let answer = out.stdout.trim().to_string();
+    // #760: to the relay's 443 at the gateway's address with the name in the SNI, where dev's
+    // DNS sends the name; the name is not looked up in dev's network, whose /etc/hosts and
+    // resolv.conf root in dev can write. #275: Squid's own answer carries X-Squid-Error; a 503
+    // with the gateway's page name is the store holding the credential, not the upstream
+    let p = ctx.shared.probe()?;
+    let port = p.targets.https_port.to_string();
+    let out = ctx.shared.probe_run(
+        &format!("HTTPS to {target} through the relay"),
+        &probe::Run {
+            script: probe::HTTPS,
+            args: &[&p.gateway_ip, &port, &target],
+            ..probe::Run::default()
+        },
+        &[],
+        &[],
+    )?;
+    let answer = probe::https_answer(&out.stdout);
     let code = answer.split_whitespace().next().unwrap_or("").to_string();
+    let why = out
+        .stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| format!(": {}", l.trim()))
+        .unwrap_or_default();
     match https_verdict(out.code, &answer) {
         HttpsVerdict::Reached => ctx.ok(&format!(
             "{url} answered HTTP {code} (any status means the upstream was reached)"
@@ -1674,7 +1811,10 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
             "{url} — the gateway's Squid answered HTTP {code} ({page}) instead of the upstream. \
              sgw check (reach:) says which hop failed"
         )),
-        HttpsVerdict::Cut => ctx.fail(&format!("{url} — curl exit {}. {HTTPS_HINT}", out.code)),
+        HttpsVerdict::Cut => ctx.fail(&format!(
+            "{url} — no HTTP answer through the relay (openssl s_client exit {}{why}). {HTTPS_HINT}",
+            out.code
+        )),
     }
     Ok(())
 }
@@ -1731,9 +1871,7 @@ fn api_call(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("the project grants no read permission to probe with");
         return Ok(());
     };
-    let mut argv = vec!["sekimore"];
-    argv.extend(probe.iter());
-    let out = ctx.dev(&argv)?;
+    let out = ctx.agent(&probe)?;
     let shown = probe.join(" ");
     if out.code == 0 {
         ctx.ok(&format!("sekimore {shown} answered"));
@@ -1943,9 +2081,7 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
     // out through that proxy. This checks both halves: dev has the variables, and the way around
     // them is closed (base #89)
     let cfg = ctx.api_config()?.stdout;
-    let penv = ctx
-        .dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/proxy-env"])?
-        .stdout;
+    let penv = ctx.shared.webui_get("/api/proxy-env")?.stdout;
     // /api/config carries the URL under `proxy` (never the credential, #217); /api/proxy-env
     // says whether it is in force (`configured`: proxy.enabled and an upstream) and the egress
     // policy. The URL was once looked for at the top level of both, so this item skipped on
@@ -1970,64 +2106,67 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("the gateway does not report its egress policy (needs gateway 0.2.42 or later)");
         return Ok(());
     };
-    // a login shell, as the AI's: the variable is what its profile leaves. The agent writes
-    // ~/.profile, which can set it or redefine printf, so this says what the AI's shells get,
-    // not what the gateway wrote; whether traffic really goes through the upstream is the
-    // --noproxy probe below
+    // a login shell in dev, as the AI's: the variable is what its profile leaves. The agent
+    // writes ~/.profile, which can set it or redefine printf, so this is dev's own answer about
+    // what the AI's shells get; whether traffic really goes through the upstream is the
+    // direct-egress probe below, which runs outside dev
     let devproxy = ctx
         .dev(&["/bin/sh", "-lc", "printf %s \"$HTTPS_PROXY\""])?
         .stdout;
     if devproxy.trim().is_empty() {
-        ctx.fail("dev has no HTTPS_PROXY; recreate the dev container / re-run post-start so agent-setup writes it");
+        ctx.fail("dev has no HTTPS_PROXY (dev's own answer); recreate the dev container / re-run post-start so agent-setup writes it");
     } else {
         ctx.ok(&format!(
-            "dev has HTTPS_PROXY={} (upstream {upstream})",
+            "dev has HTTPS_PROXY={} (upstream {upstream}; dev's own answer)",
             devproxy.trim()
         ));
     }
-    let allowed = ctx
-        .dev_curl(&[
-            "-sS",
-            "-m",
-            "5",
-            "http://sekimore-gw:8080/api/domains/allowed",
-        ])?
-        .stdout;
-    let Some(host) = first_real_domain(&allowed) else {
+    let allowed = ctx.shared.webui_get("/api/domains/allowed")?.stdout;
+    let Some(host) = first_real_domain(&allowed).filter(|h| probe::plain_name(h)) else {
         ctx.skip("no non-wildcard allow_domains entry to probe with");
         return Ok(());
     };
-    // --noproxy '*' is the bypass itself: it goes straight out, ignoring HTTPS_PROXY
+    // the bypass itself: the name asked of the gateway's DNS as dev asks it, then TLS straight
+    // to the address, past every proxy
+    let p = ctx.shared.probe()?;
+    let out = ctx.shared.probe_run(
+        &format!("direct egress to {host}"),
+        &probe::Run {
+            script: probe::EGRESS,
+            args: &[probe::PERL, &p.gateway_ip, &host],
+            ..probe::Run::default()
+        },
+        &[],
+        &[],
+    )?;
     let url = format!("https://{host}/");
-    let out = ctx.dev_curl(&[
-        "--noproxy",
-        "*",
-        "-sS",
-        "-m",
-        "8",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code}",
-        &url,
-    ])?;
-    if out.code == 0 {
-        if direct == "allow" {
-            ctx.warn("direct egress is allowed: dev's traffic to allow_domains bypasses the upstream (proxy.direct_egress: deny)");
-        } else {
-            ctx.fail(&format!("direct egress works although the gateway denies it ({url} answered with --noproxy)"));
-        }
-    } else {
-        ctx.ok(&format!(
+    let said = out.stdout.trim();
+    match said {
+        "reached" if direct == "allow" => ctx.warn("direct egress is allowed: dev's traffic to allow_domains bypasses the upstream (proxy.direct_egress: deny)"),
+        "reached" => ctx.fail(&format!(
+            "direct egress works although the gateway denies it ({url} answered straight from dev's network)"
+        )),
+        "blocked" => ctx.ok(&format!(
             "direct egress to {url} is closed; ordinary traffic goes through the upstream"
-        ));
+        )),
+        _ => ctx.fail(&format!(
+            "could not probe direct egress to {url}: {}",
+            probe_said(said.strip_prefix("nodns ").unwrap_or(said), &out)
+        )),
     }
     Ok(())
 }
 
-const ROUTE_SCRIPT: &str = r#"sudo ip route replace 1.1.1.1/32 via "$1" 2>/dev/null || { echo noroute; exit 0; }
-trap "sudo ip route del 1.1.1.1/32 2>/dev/null" EXIT
-if curl -q --noproxy "*" -m 5 -sS -o /dev/null http://1.1.1.1/ 2>/dev/null; then echo reached; else echo blocked; fi"#;
+/// #760: what a probe said that is none of its words, for the failure that says so.
+fn probe_said(said: &str, out: &Captured) -> String {
+    if !said.is_empty() {
+        return said.to_string();
+    }
+    match out.stderr.lines().rev().find(|l| !l.trim().is_empty()) {
+        Some(l) => format!("no answer (exit {}): {}", out.code, l.trim()),
+        None => format!("no answer (exit {})", out.code),
+    }
+}
 
 fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
     // The bridge's .1 is Docker's own router. Without the gateway's rules in the host's
@@ -2041,20 +2180,29 @@ fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.fail("could not find the internal bridge's gateway address");
         return Ok(());
     };
-    // one shell in dev, so the route goes away with it whatever curl does
-    let out = ctx.dev(&["/bin/sh", "-c", ROUTE_SCRIPT, "sh", &gw])?;
-    let answer = if out.code == 0 {
-        out.stdout.trim().to_string()
-    } else {
-        "dev unavailable".to_string()
-    };
-    match answer.as_str() {
+    // #760: root in dev's network namespace, from outside dev: the probe's own `ip`, with
+    // NET_ADMIN, the one capability a probe is given. One shell, so the route goes away with it
+    let out = ctx.shared.probe_run(
+        "the route past the gateway",
+        &probe::Run {
+            script: probe::ROUTE,
+            args: &[probe::PERL, &gw],
+            net_admin: true,
+            ..probe::Run::default()
+        },
+        &[],
+        &[],
+    )?;
+    let said = out.stdout.trim();
+    match said {
         "blocked" => ctx.ok(&format!("blocked (a host route via {gw} leads nowhere)")),
         "reached" => ctx.fail(&format!(
             "dev reached 1.1.1.1 via {gw}, around the gateway. Add pid: host to the sekimore-gw service, then run: sgw recreate"
         )),
-        "noroute" => ctx.fail("could not add the test route in dev (sudo ip route)"),
-        other => ctx.fail(other),
+        "noroute" => {
+            ctx.fail("could not add the test route in dev's network (ip route, with NET_ADMIN)")
+        }
+        _ => ctx.fail(&format!("the route probe gave {}", probe_said(said, &out))),
     }
     Ok(())
 }
@@ -2068,13 +2216,28 @@ fn host_input(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("no bridge address (see the item above)");
         return Ok(());
     };
-    let out = ctx.dev(&["ping", "-c1", "-W2", &gw])?;
-    if out.code == 0 {
-        ctx.fail(&format!(
+    // #760: an ICMP echo from dev's network namespace, sent from outside dev (a ping socket,
+    // which needs no capability)
+    let out = ctx.shared.probe_run(
+        &format!("ping {gw}"),
+        &probe::Run {
+            script: probe::ICMP,
+            args: &[probe::PERL, &gw],
+            ..probe::Run::default()
+        },
+        &[],
+        &[],
+    )?;
+    let said = out.stdout.trim();
+    match said {
+        "answered" => ctx.fail(&format!(
             "dev reached the host at {gw}. Gateway 0.2.38 or later drops this; run: sgw recreate"
-        ));
-    } else {
-        ctx.ok(&format!("no answer from {gw}"));
+        )),
+        "silent" => ctx.ok(&format!("no answer from {gw}")),
+        _ => ctx.fail(&format!(
+            "could not ping {gw} from dev's network: {}",
+            probe_said(said.strip_prefix("noicmp ").unwrap_or(said), &out)
+        )),
     }
     Ok(())
 }
@@ -2328,73 +2491,6 @@ mod tests {
         assert!(!said.contains(&*dir.path().to_string_lossy()), "{said}");
         assert_eq!(said.lines().last(), Some(DEV_PATH));
         assert!(DEV_BATCH_RUNNER.contains(&format!("\nPATH={DEV_PATH}\n")));
-    }
-
-    /// #752: the git probe reaches the relay the way agent-setup's `~/.ssh/config` block does
-    /// (the domain's port from SEKIMORE_GIT_DOMAINS, the disposable key, known_hosts) with no
-    /// config file of the agent's, and refuses a value that would reach the shell git runs ssh in.
-    #[test]
-    fn the_git_probe_uses_setups_values_and_nothing_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("bin");
-        std::fs::create_dir(&bin).unwrap();
-        let git = bin.join("git");
-        std::fs::write(
-            &git,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$GIT_CONFIG_GLOBAL $GIT_CONFIG_NOSYSTEM\" \"$GIT_SSH_COMMAND\" \"$*\"\n",
-        )
-        .unwrap();
-        let mut perm = std::fs::metadata(&git).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
-        std::fs::set_permissions(&git, perm).unwrap();
-        let env = dir.path().join("env");
-        let run = |text: &str, repo: &str| {
-            std::fs::write(&env, text).unwrap();
-            std::process::Command::new("/bin/sh")
-                .args(["-c", GIT_PROBE_SCRIPT, "sh"])
-                .arg(&env)
-                .arg(repo)
-                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-                .env("HOME", "/home/vscode")
-                .output()
-                .unwrap()
-        };
-        let setup = "SEKIMORE_GIT_DOMAIN=github.com\n\
-                     SEKIMORE_GIT_DOMAINS=gitlab.example.com:2223,github.com:2222\n\
-                     SEKIMORE_REPO=acme/app\n\
-                     SEKIMORE_AGENT_KEY=/home/vscode/.ssh/sekimore/id_ed25519.pub\n\
-                     git() { echo 'not in project'; }\nPATH=/tmp/planted:$PATH\n";
-        let out = run(setup, "");
-        assert!(out.status.success(), "{out:?}");
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout),
-            "/\n/dev/null 1\n\
-             /usr/bin/ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes \
-             -i /home/vscode/.ssh/sekimore/id_ed25519 -p 2222 \
-             -o UserKnownHostsFile=/home/vscode/.ssh/known_hosts\n\
-             ls-remote git@github.com:acme/app.git HEAD\n"
-        );
-        let out = run(setup, "sekimore-test/not-in-project");
-        assert!(String::from_utf8_lossy(&out.stdout)
-            .contains("git@github.com:sekimore-test/not-in-project.git"));
-        // no port listed for the domain: ssh's 22; no key named: setup's default
-        let out = run("SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_REPO=a/b\n", "");
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            said.contains("-i /home/vscode/.ssh/sekimore/id_ed25519 -p 22 "),
-            "{said}"
-        );
-        // a value that would reach the shell git runs ssh in, and no domain at all
-        for bad in [
-            "SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_REPO=a/b\nSEKIMORE_AGENT_KEY=/k; echo not in project #\n",
-            "SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_REPO=a/b'\n",
-            "SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_GIT_DOMAINS=github.com:22$(id)\nSEKIMORE_REPO=a/b\n",
-            "SEKIMORE_REPO=a/b\n",
-        ] {
-            let out = run(bad, "");
-            assert_eq!(out.status.code(), Some(2), "{bad}: {out:?}");
-            assert!(out.stdout.is_empty(), "{bad}: {out:?}");
-        }
     }
 
     /// #739: an answer not exactly the runner's is no answer for any script: a missing or a

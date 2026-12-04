@@ -14,6 +14,7 @@ pub mod groups;
 pub mod open;
 pub mod ops;
 pub mod passphrase;
+pub mod probe;
 pub mod project;
 pub mod published;
 pub mod selfupdate;

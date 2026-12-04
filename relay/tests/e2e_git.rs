@@ -1622,3 +1622,60 @@ async fn a_commit_delta_on_a_commit_too_large_to_keep_is_refused_with_the_way_th
         "the ref must not have moved"
     );
 }
+
+/// #760: `sgw verify`'s git probe, the script as it runs in its container, against the relay:
+/// the ref advertisement for a repository of the project, the denial for one outside it, and no
+/// answer at all when the host key it is given is not the relay's.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_verify_git_probe_is_answered_by_the_relay_and_only_by_it() {
+    use sekimore_relay::host::probe::{known_hosts_line, GIT};
+    use std::io::Write;
+    require_tools!();
+    let e = setup(&[]).await;
+    let main_sha = seed_main_sha(&e, "LibOrg/awesome-lib");
+    let public = Command::new("ssh-keygen")
+        .args(["-y", "-f"])
+        .arg(e.dir.path().join("host_key"))
+        .output()
+        .unwrap();
+    let relay = known_hosts_line(&String::from_utf8_lossy(&public.stdout)).unwrap();
+    let key = std::fs::read(&e.key_path).unwrap();
+    let port = e.addr.port().to_string();
+    let probe = |known_host: &str, repo: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", GIT, "sh", known_host, "127.0.0.1", &port, repo])
+            .env("TMPDIR", tmp.path())
+            .env("HOME", tmp.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&key).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let o = probe(&relay, "LibOrg/awesome-lib");
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{said}\n{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        said.contains(&format!("{main_sha} refs/heads/main")),
+        "{said}"
+    );
+    let o = probe(&relay, "Attacker/evil");
+    assert!(!o.status.success());
+    let all = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    assert!(all.contains("not in project"), "{all}");
+    // another host key: ssh stops before the relay says anything
+    let other = "sekimore-relay ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0wmN/Cr3JXqmLW7u+g9pTh+wyqDHpSQEIQczXkVx9q";
+    let o = probe(other, "Attacker/evil");
+    assert_eq!(o.status.code(), Some(255));
+    let all = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    assert!(!all.contains("not in project"), "{all}");
+    assert!(all.contains("Host key verification failed"), "{all}");
+}

@@ -1,0 +1,896 @@
+//! #760: dev's network probes, run outside dev's filesystem.
+//!
+//! dev's user has passwordless sudo, so root in dev can replace any tool a probe would run there
+//! and write every file it would read (the env file, `~/.ssh/known_hosts`, `~/.curlrc`). A probe
+//! run with `docker exec` in dev answers with whatever root put in its way. So each network probe
+//! runs in a container of its own that shares only dev's network namespace:
+//!
+//! `docker run --rm --network container:<dev> --pull never <the gateway's image>`
+//!
+//! The image is the one the running gateway was created from (by its image ID): pinned by the
+//! project, on the host already, and holding what the probes need (`ssh`, `openssl`, `ip`,
+//! `perl`, `sgw-agent`). Where to go is decided on the host, from Docker and the gateway: the
+//! gateway's address on the network dev shares, the ports in its config.yml, the relay's host key
+//! read off its key file. Nothing is read from dev but two credentials, as data (`docker cp`, which
+//! runs nothing in dev): the disposable SSH key and the project token, since what is checked is
+//! that the relay accepts and refuses dev's own. They travel on the probe's stdin and in the
+//! docker client's environment, never in an argv.
+//!
+//! The namespace itself is still dev's: root in dev holds `NET_ADMIN` there and can add packet
+//! filter rules. The SSH probes are anchored by the relay's host key; the plain-HTTP ones and the
+//! verdicts that pass on silence (the host, the route, direct egress) are not.
+
+use super::docker::Captured;
+
+/// The perl that the probes below call for what the gateway image has no tool for: ICMP (a
+/// ping socket, which needs no capability), plain HTTP, a TCP reach and a DNS question put to
+/// a given server. perl-base is part of every Debian image. Each prints one word first, so
+/// nothing reads as an answer that is not one.
+pub const PERL: &str = r#"use Socket; use IO::Socket::INET;
+$| = 1;
+my ($cmd, @a) = @ARGV;
+$cmd = '' unless defined $cmd;
+sub readable { my ($fh, $secs) = @_; my $rin = ''; vec($rin, fileno($fh), 1) = 1; return select(my $r = $rin, undef, undef, $secs) > 0 }
+if ($cmd eq 'icmp') {
+  socket(my $s, PF_INET, SOCK_DGRAM, 1) or do { print "noicmp $!\n"; exit 0 };
+  send($s, pack('CCnnn', 8, 0, 0, 0, 1) . 'sgw-verify', 0, sockaddr_in(0, inet_aton($a[0]))) or do { print "noicmp $!\n"; exit 0 };
+  print readable($s, 2) ? "answered\n" : "silent\n";
+} elsif ($cmd eq 'http') {
+  my ($ip, $port, $path) = @a;
+  my $c = IO::Socket::INET->new(PeerAddr => $ip, PeerPort => $port, Proto => 'tcp', Timeout => 5) or do { print STDERR "connect to $ip:$port: $!\n"; exit 7 };
+  print $c "GET $path HTTP/1.0\r\nHost: $ip:$port\r\nConnection: close\r\n\r\n";
+  my $all = '';
+  while (readable($c, 5)) { my $n = sysread($c, my $buf, 65536); last unless $n; $all .= $buf }
+  my ($head, $body) = split /\r?\n\r?\n/, $all, 2;
+  (defined $head && $head =~ m{^HTTP/\S+ \d{3}}) or do { print STDERR "no HTTP answer from $ip:$port\n"; exit 52 };
+  print defined $body ? $body : '';
+} elsif ($cmd eq 'reach') {
+  my ($ip, $port) = @a;
+  my $c = IO::Socket::INET->new(PeerAddr => $ip, PeerPort => $port, Proto => 'tcp', Timeout => 5) or do { print "blocked\n"; exit 0 };
+  print $c "HEAD / HTTP/1.0\r\nHost: $ip\r\n\r\n";
+  my $line = '';
+  sysread($c, $line, 64) if readable($c, 5);
+  print $line =~ m{^HTTP/} ? "reached\n" : "blocked\n";
+} elsif ($cmd eq 'dns') {
+  my ($server, $name, $port) = @a;
+  socket(my $u, PF_INET, SOCK_DGRAM, 17) or do { print "nodns $!\n"; exit 0 };
+  my $id = int(rand(65536));
+  my $q = pack('nnnnnn', $id, 0x0100, 1, 0, 0, 0) . join('', map { chr(length $_) . $_ } split /\./, $name) . "\0" . pack('nn', 1, 1);
+  send($u, $q, 0, sockaddr_in($port || 53, inet_aton($server))) or do { print "nodns $!\n"; exit 0 };
+  readable($u, 3) or do { print "nodns no answer from $server\n"; exit 0 };
+  recv($u, my $r, 4096, 0);
+  my ($rid, $flags, $qd, $an) = unpack('nnnn', $r);
+  (defined $an && $rid == $id) or do { print "nodns not an answer\n"; exit 0 };
+  my $skip = sub { my $p = shift; for (1 .. 128) { return length($r) if $p >= length($r); my $l = ord(substr($r, $p, 1)); return $p + 1 if $l == 0; return $p + 2 if ($l & 0xc0) == 0xc0; $p += $l + 1 } return length($r) };
+  my $o = 12;
+  $o = $skip->($o) + 4 for 1 .. $qd;
+  for (1 .. $an) {
+    $o = $skip->($o);
+    last if $o + 10 > length($r);
+    my ($t, $c, $ttl, $len) = unpack('nnNn', substr($r, $o, 10));
+    $o += 10;
+    if ($t == 1 && $len == 4 && $o + 4 <= length($r)) { print 'addr ', inet_ntoa(substr($r, $o, 4)), "\n"; exit 0 }
+    $o += $len;
+  }
+  print "nodns no address for $name\n";
+} else { print STDERR "unknown probe $cmd\n"; exit 2 }
+"#;
+
+/// `git ls-remote` through the relay, the way git does it over SSH, with ssh alone (the gateway
+/// image has no git): `git-upload-pack '<repo>.git'` on the relay's port for the repository's
+/// upstream, a flush on stdin. The relay's ref advertisement on stdout means it let the key in
+/// and the repository through; its denial is on stderr. The key comes on stdin; the host key is
+/// the gateway's, under an alias, so nothing else can answer for the relay.
+/// `$1` known_hosts line, `$2` address, `$3` port, `$4` repository.
+pub const GIT: &str = r#"d=${TMPDIR:-/tmp}
+umask 077
+cat > "$d/k" || exit 2
+printf '%s\n' "$1" > "$d/kh"
+printf 0000 | ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+  -o IdentityFile="$d/k" -o UserKnownHostsFile="$d/kh" -o GlobalKnownHostsFile=/dev/null \
+  -o StrictHostKeyChecking=yes -o HostKeyAlias=sekimore-relay -o ConnectTimeout=10 \
+  -p "$3" "git@$2" "git-upload-pack '$4.git'""#;
+
+/// The alias [`GIT`]'s known_hosts line is written for.
+pub const HOST_KEY_ALIAS: &str = "sekimore-relay";
+
+/// `sgw-agent` against the relay, with dev's token (in the environment, from the docker client)
+/// and its key on stdin. Its public half, worked out here, is what `sgw-agent` renews an
+/// expired token with, as it would in dev; the renewed token stays in this container.
+pub const AGENT: &str = r#"d=${TMPDIR:-/tmp}
+umask 077
+cat > "$d/k" || exit 2
+ssh-keygen -y -f "$d/k" > "$d/k.pub" 2>/dev/null || rm -f "$d/k.pub"
+rm -f "$d/k"
+: > "$d/env"
+SEKIMORE_AGENT_KEY="$d/k.pub" SEKIMORE_AGENT_ENV_FILE="$d/env" exec sgw-agent "$@""#;
+
+/// HTTPS to the relay's port 443 with the target's name in the SNI, the way dev's DNS sends it
+/// there; what came back (the status line and headers, cut short) on stdout. The relay passes
+/// TLS through unterminated, so the upstream's own certificate is checked.
+/// `$1` address, `$2` port, `$3` name.
+pub const HTTPS: &str = r#"d=${TMPDIR:-/tmp}
+printf 'GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: sgw-verify\r\nAccept: */*\r\nConnection: close\r\n\r\n' "$3" |
+  timeout 15 openssl s_client -quiet -connect "$1:$2" -servername "$3" -verify_return_error -verify_hostname "$3" > "$d/r" 2> "$d/e"
+c=$?
+head -c 8192 "$d/r"
+[ "$c" = 0 ] || tail -n 3 "$d/e" >&2
+exit "$c""#;
+
+/// Plain HTTP to the gateway's Web UI port; the body on stdout. `$1` perl, then [`PERL`]'s
+/// `http` arguments.
+pub const HTTP: &str = r#"p=$1; shift; exec perl -e "$p" http "$@""#;
+
+/// An ICMP echo to `$2` (`$1` perl): `answered`, `silent`, or `noicmp <why>`.
+pub const ICMP: &str = r#"exec perl -e "$1" icmp "$2""#;
+
+/// A host route to 1.1.1.1 through `$2` (the bridge's `.1`), then HTTP to it (`$1` perl):
+/// `reached`, `blocked`, or `noroute`. The route goes away with the shell, however it ends.
+/// Needs `NET_ADMIN`, the one capability a probe is given, and only this one.
+pub const ROUTE: &str = r#"ip route replace 1.1.1.1/32 via "$2" 2>/dev/null || { echo noroute; exit 0; }
+trap 'ip route del 1.1.1.1/32 2>/dev/null' EXIT
+trap 'exit 1' INT TERM
+perl -e "$1" reach 1.1.1.1 80"#;
+
+/// Direct egress (`$1` perl): `$3` asked of the gateway's DNS at `$2`, the way dev asks (the
+/// answer is what lets an address through the gateway's allow list), then TLS straight to that
+/// address, past every proxy: `reached` (the real host's certificate came back), `blocked`, or
+/// `nodns <why>`.
+pub const EGRESS: &str = r#"a=$(perl -e "$1" dns "$2" "$3")
+case $a in "addr "*) ;; *) echo "${a:-nodns no answer}"; exit 0 ;; esac
+ip=${a#addr }
+if timeout 10 openssl s_client -connect "$ip:443" -servername "$3" -verify_return_error -verify_hostname "$3" < /dev/null > /dev/null 2>&1; then
+  echo reached
+else
+  echo blocked
+fi"#;
+
+/// What a probe needs that the host decided, and the two credentials read from dev.
+#[derive(Debug, Clone)]
+pub struct Probe {
+    /// The gateway's image, by ID
+    pub image: String,
+    /// dev's container, whose network namespace the probes join
+    pub dev: String,
+    /// The gateway's address on the network dev shares with it
+    pub gateway_ip: String,
+    pub targets: Targets,
+    /// `sekimore-relay <type> <key>`, the relay's host key as the gateway holds it
+    pub known_hosts: String,
+    /// dev's disposable private key, or why there is none
+    pub key: Result<String, String>,
+    /// dev's project token, or why there is none
+    pub token: Result<Token, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub value: String,
+    pub expires: Option<String>,
+}
+
+/// What the gateway's config.yml says the probes go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Targets {
+    /// The relay's SSH port for the upstream of [`Targets::repo`]
+    pub ssh_port: u16,
+    pub api_port: u16,
+    pub https_port: u16,
+    /// The project's first repository, as dev's env file names it (`Org/Repo`)
+    pub repo: String,
+    /// The relay's host key file in the gateway
+    pub host_key: String,
+}
+
+/// The gateway's config.yml, read the way the relay reads it, for where the probes go.
+pub fn targets(config_yml: &str) -> Result<Targets, String> {
+    let path = std::path::Path::new("config.yml");
+    let loaded = crate::config::parse(path, config_yml).map_err(|e| e.to_string())?;
+    let r = loaded.resolve().map_err(|e| e.to_string())?;
+    let first = r
+        .project
+        .repos
+        .first()
+        .ok_or("the project has no repository")?;
+    let upstream = r
+        .upstreams
+        .iter()
+        .find(|u| !first.host.is_empty() && u.domain == first.host)
+        .or_else(|| r.upstreams.iter().find(|u| u.is_default))
+        .or_else(|| r.upstreams.first())
+        .ok_or("the gateway relays no git domain")?;
+    Ok(Targets {
+        ssh_port: upstream.listen.port(),
+        api_port: r.relay.api_listen.port(),
+        https_port: r.relay.https_listen.port(),
+        repo: first.full_name.clone(),
+        host_key: r.paths.host_key.display().to_string(),
+    })
+}
+
+/// `name address` lines (`docker inspect` of each container's networks) → the gateway's
+/// address on a network dev is on too: `*_internal-net` when there are several, else the first
+/// by name.
+pub fn shared_network_ip(gateway: &str, dev: &str) -> Option<String> {
+    let parse = |s: &str| -> Vec<(String, String)> {
+        s.lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.to_string(), it.next()?.to_string()))
+            })
+            .collect()
+    };
+    let dev = parse(dev);
+    let mut shared: Vec<(String, String)> = parse(gateway)
+        .into_iter()
+        .filter(|(n, ip)| {
+            dev.iter().any(|(d, _)| d == n) && ip.parse::<std::net::Ipv4Addr>().is_ok()
+        })
+        .collect();
+    shared.sort();
+    shared
+        .iter()
+        .find(|(n, _)| n.ends_with("internal-net"))
+        .or_else(|| shared.first())
+        .map(|(_, ip)| ip.clone())
+}
+
+/// The relay's host key, as `ssh-keygen -y` printed it from the key file, as a known_hosts line
+/// for [`HOST_KEY_ALIAS`]: its first line, of which only a key type and base64 go through.
+pub fn known_hosts_line(public: &str) -> Option<String> {
+    let mut it = public.lines().next()?.split_whitespace();
+    let (kind, key) = (it.next()?, it.next()?);
+    let kind_ok = kind.starts_with("ssh-") || kind.starts_with("ecdsa-sha2-");
+    let b64 = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    };
+    let name_ok = kind
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'@'));
+    (kind_ok && name_ok && b64(key)).then(|| format!("{HOST_KEY_ALIAS} {kind} {key}"))
+}
+
+/// dev's `Config.Env` (one `KEY=value` a line): where agent-setup put the disposable key and the
+/// env file. Set by the project's compose when anywhere else, never by the agent.
+pub fn dev_paths(config_env: &str) -> (String, String) {
+    let var = |k: &str| {
+        config_env
+            .lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let user = var("SEKIMORE_AGENT_USER").unwrap_or("vscode");
+    let home = var("SEKIMORE_AGENT_HOME")
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if user == "root" {
+                "/root".to_string()
+            } else {
+                format!("/home/{user}")
+            }
+        });
+    let keydir = var("SEKIMORE_KEY_DIR")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{home}/.ssh/sekimore"));
+    let env =
+        var("SEKIMORE_AGENT_ENV_FILE").unwrap_or(crate::cli::agent::standalone::DEFAULT_ENV_FILE);
+    (format!("{keydir}/id_ed25519"), env.to_string())
+}
+
+/// The disposable key as read from dev: an OpenSSH private key and nothing else.
+pub fn private_key(bytes: Option<Vec<u8>>, path: &str) -> Result<String, String> {
+    let bytes = bytes.ok_or_else(|| format!("dev has no disposable key at {path}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| format!("{path} is not a key"))?;
+    let t = text.trim();
+    let ok = t.len() < 16 * 1024
+        && t.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+        && t.ends_with("-----END OPENSSH PRIVATE KEY-----");
+    if ok {
+        Ok(format!("{t}\n"))
+    } else {
+        Err(format!("{path} is not an OpenSSH private key"))
+    }
+}
+
+/// The token lines of dev's env file, read the way `sgw-agent` reads them; everything else in
+/// the file is left alone. A value with anything but a token's characters is refused.
+pub fn token(bytes: Option<Vec<u8>>, path: &str) -> Result<Token, String> {
+    let bytes = bytes.ok_or_else(|| format!("dev has no env file at {path}"))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let vars = crate::cli::agent::standalone::parse_env(&text);
+    let get = |k: &str| {
+        vars.iter()
+            .rev()
+            .find(|(kk, _)| kk == k)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+    };
+    let plain = |v: &str, extra: &[u8]| {
+        v.len() <= 512
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
+    };
+    let value = get("SEKIMORE_TOKEN").ok_or_else(|| format!("{path} holds no SEKIMORE_TOKEN"))?;
+    if !plain(&value, b"_-.") {
+        return Err(format!("SEKIMORE_TOKEN in {path} is not a token"));
+    }
+    let expires = get("SEKIMORE_TOKEN_EXPIRES").filter(|e| plain(e, b":-+.TZ"));
+    Ok(Token { value, expires })
+}
+
+/// A name the probes put in a command line: a domain or an `Org/Repo`.
+pub fn plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+/// One probe: a script and its arguments, and what its container is given.
+#[derive(Default)]
+pub struct Run<'a> {
+    pub script: &'a str,
+    pub args: &'a [&'a str],
+    /// `NET_ADMIN`, the route probe's alone
+    pub net_admin: bool,
+    /// handed on from the docker client's environment (`-e NAME`): a value that must not be in
+    /// an argv
+    pub env: &'a [&'a str],
+    /// given here (`-e NAME=value`)
+    pub set: &'a [(&'a str, &'a str)],
+}
+
+/// The `docker run` arguments of one probe (everything after `run`): its script under `sh -c`,
+/// in a container named `name` that joins dev's network namespace and gets nothing else: no
+/// mount but a tmpfs on a read-only root, no capability but `NET_ADMIN` when asked for, no
+/// privileges to gain, and the image as it is on the host.
+pub fn run_args(p: &Probe, name: &str, limit: std::time::Duration, r: &Run) -> Vec<String> {
+    let (net_admin, env, set, script, args) = (r.net_admin, r.env, r.set, r.script, r.args);
+    let mut a: Vec<String> = [
+        "--rm",
+        "-i",
+        "--name",
+        name,
+        "--pull",
+        "never",
+        "--network",
+        &format!("container:{}", p.dev),
+        "--user",
+        "0:0",
+        "--read-only",
+        "--tmpfs",
+        "/tmp",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "SEKIMORE_LANG=en",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    if net_admin {
+        a.extend(["--cap-add".into(), "NET_ADMIN".into()]);
+    }
+    for k in env {
+        a.extend(["-e".into(), k.to_string()]);
+    }
+    for (k, v) in set {
+        a.extend(["-e".into(), format!("{k}={v}")]);
+    }
+    // the container's own limit, a little past the client's, which removes it by name
+    a.extend([
+        "--entrypoint".into(),
+        "/usr/bin/timeout".into(),
+        p.image.clone(),
+        "-k".into(),
+        "5".into(),
+        (limit.as_secs() + 5).to_string(),
+        "/bin/sh".into(),
+        "-c".into(),
+        script.into(),
+        "sh".into(),
+    ]);
+    a.extend(args.iter().map(|s| s.to_string()));
+    a
+}
+
+/// A name for one probe's container, unique on this host while it runs.
+pub fn container_name() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "sgw-verify-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// A probe that never ran: Docker could not start it (125: the image is not there, dev is not
+/// running) or the image could not run its command (126, 127). Some probes pass on a failing
+/// one, so this is an error and not an exit status.
+pub fn not_run(out: &Captured) -> Option<String> {
+    matches!(out.code, 125..=127).then(|| {
+        let why = out.stderr.lines().find(|l| !l.trim().is_empty());
+        format!(
+            "the probe container (the gateway's image, in dev's network) did not run (exit {}){}",
+            out.code,
+            why.map(|w| format!(": {}", w.trim())).unwrap_or_default()
+        )
+    })
+}
+
+/// The first line of what [`HTTPS`] got back, `<code> <x-squid-error>` as curl's
+/// `%{http_code} %header{x-squid-error}` wrote it: `000` without a status line.
+pub fn https_answer(response: &str) -> String {
+    let mut lines = response.lines();
+    let code = lines
+        .next()
+        .and_then(|l| l.strip_prefix("HTTP/"))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .filter(|c| c.len() == 3 && c.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("000");
+    let squid = lines
+        .take_while(|l| !l.trim().is_empty())
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("x-squid-error")
+                .then(|| v.trim().to_string())
+        })
+        .unwrap_or_default();
+    format!("{code} {squid}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONFIG: &str = "domain_handlers:\n  github.com: { handler: git-relay }\n  ghe.example.com: { handler: git-relay, ssh_port: 2222 }\nrelay:\n  project:\n    name: p\n    repos:\n      - { name: o/r, mode: read-only }\n";
+
+    #[test]
+    fn the_targets_come_from_the_gateways_config() {
+        let t = targets(CONFIG).unwrap();
+        assert_eq!(t.repo, "o/r");
+        assert_eq!(t.api_port, 8420);
+        assert_eq!(t.https_port, 443);
+        assert_eq!(t.host_key, "/data/relay/host_key");
+        assert_eq!(t.ssh_port, 22);
+        // the first repository on another upstream: that upstream's port
+        let other = CONFIG.replace(
+            "    repos:\n      - { name: o/r, mode: read-only }\n",
+            "    upstreams:\n      ghe.example.com:\n        repos:\n          - { name: c/i, mode: read-only }\n",
+        );
+        let t = targets(&other).unwrap();
+        assert_eq!((t.ssh_port, t.repo.as_str()), (2222, "c/i"));
+        assert!(targets("").is_err());
+        let none = CONFIG.replace("    repos:\n      - { name: o/r, mode: read-only }\n", "");
+        assert!(targets(&none).unwrap_err().contains("no repository"));
+    }
+
+    #[test]
+    fn the_gateway_is_found_on_the_network_dev_shares() {
+        let gw = "bridge 172.17.0.2\nproj_internal-net 172.18.0.2\nproj_other 172.19.0.2\n";
+        assert_eq!(
+            shared_network_ip(gw, "proj_internal-net 172.18.0.3\n").as_deref(),
+            Some("172.18.0.2")
+        );
+        assert_eq!(
+            shared_network_ip(gw, "proj_other 172.19.0.3\nproj_internal-net 172.18.0.3\n")
+                .as_deref(),
+            Some("172.18.0.2")
+        );
+        assert_eq!(
+            shared_network_ip(gw, "proj_other 172.19.0.3\n").as_deref(),
+            Some("172.19.0.2")
+        );
+        assert_eq!(shared_network_ip(gw, "elsewhere 10.0.0.3\n"), None);
+        assert_eq!(
+            shared_network_ip("net <no value>\n", "net 10.0.0.3\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_key_type_and_base64_make_the_known_hosts_line() {
+        assert_eq!(
+            known_hosts_line("ssh-ed25519 AAAAC3Nza+/= sekimore-relay host key\n").as_deref(),
+            Some("sekimore-relay ssh-ed25519 AAAAC3Nza+/=")
+        );
+        for bad in [
+            "",
+            "ssh-ed25519",
+            "* ssh-ed25519 AAAA",
+            "ssh-ed25519 AA$(x)",
+            "cert-authority ssh-ed25519 AAAA",
+        ] {
+            assert_eq!(known_hosts_line(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn devs_paths_come_from_its_container_environment() {
+        assert_eq!(
+            dev_paths("PATH=/usr/bin\n"),
+            (
+                "/home/vscode/.ssh/sekimore/id_ed25519".to_string(),
+                "/etc/sekimore-agent/env".to_string()
+            )
+        );
+        assert_eq!(
+            dev_paths("SEKIMORE_AGENT_USER=node\n").0,
+            "/home/node/.ssh/sekimore/id_ed25519"
+        );
+        assert_eq!(
+            dev_paths("SEKIMORE_AGENT_HOME=/work\nSEKIMORE_AGENT_ENV_FILE=/x/env\n"),
+            (
+                "/work/.ssh/sekimore/id_ed25519".to_string(),
+                "/x/env".to_string()
+            )
+        );
+        assert_eq!(dev_paths("SEKIMORE_KEY_DIR=/k\n").0, "/k/id_ed25519");
+    }
+
+    #[test]
+    fn the_credentials_are_read_as_data_and_checked_for_shape() {
+        let k = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n";
+        assert_eq!(private_key(Some(k.into()), "/k").unwrap(), k);
+        assert!(private_key(None, "/k")
+            .unwrap_err()
+            .contains("no disposable key at /k"));
+        assert!(private_key(Some(b"#!/bin/sh\n".to_vec()), "/k").is_err());
+        let env = "SEKIMORE_ENDPOINT=http://127.0.0.1:1\nSEKIMORE_TOKEN=skm_abc\nSEKIMORE_TOKEN_EXPIRES=2026-12-04T10:00:00Z\nPATH=/x:$PATH\n";
+        assert_eq!(
+            token(Some(env.into()), "/e").unwrap(),
+            Token {
+                value: "skm_abc".into(),
+                expires: Some("2026-12-04T10:00:00Z".into())
+            }
+        );
+        assert!(token(Some(b"SEKIMORE_TOKEN=a b\n".to_vec()), "/e").is_err());
+        assert!(token(Some(b"SEKIMORE_TOKEN=$(x)\n".to_vec()), "/e").is_err());
+        assert!(token(Some(b"X=1\n".to_vec()), "/e")
+            .unwrap_err()
+            .contains("no SEKIMORE_TOKEN"));
+        assert!(token(None, "/e").unwrap_err().contains("no env file at /e"));
+    }
+
+    #[test]
+    fn a_probe_container_joins_devs_network_and_gets_nothing_else() {
+        let p = Probe {
+            image: "sha256:abc".into(),
+            dev: "dev1".into(),
+            gateway_ip: "172.18.0.2".into(),
+            targets: targets(CONFIG).unwrap(),
+            known_hosts: "sekimore-relay ssh-ed25519 AAAA".into(),
+            key: Err("none".into()),
+            token: Err("none".into()),
+        };
+        let a = run_args(
+            &p,
+            "n1",
+            std::time::Duration::from_secs(60),
+            &Run {
+                script: "echo",
+                args: &["x"],
+                env: &["SEKIMORE_TOKEN"],
+                set: &[("SEKIMORE_REPO", "o/r")],
+                ..Run::default()
+            },
+        );
+        let s = a.join(" ");
+        assert!(
+            s.starts_with("--rm -i --name n1 --pull never --network container:dev1 "),
+            "{s}"
+        );
+        assert!(
+            s.contains("--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges"),
+            "{s}"
+        );
+        assert!(
+            s.contains(" -e SEKIMORE_TOKEN -e SEKIMORE_REPO=o/r "),
+            "{s}"
+        );
+        assert!(
+            s.ends_with("--entrypoint /usr/bin/timeout sha256:abc -k 5 65 /bin/sh -c echo sh x"),
+            "{s}"
+        );
+        for gone in [
+            "--cap-add",
+            "-v",
+            "--volume",
+            "--mount",
+            "--privileged",
+            "--pid",
+        ] {
+            assert!(!a.iter().any(|x| x == gone), "{gone}: {s}");
+        }
+        let a = run_args(
+            &p,
+            "n2",
+            std::time::Duration::from_secs(1),
+            &Run {
+                script: "x",
+                net_admin: true,
+                ..Run::default()
+            },
+        );
+        assert!(a.join(" ").contains("--cap-drop ALL --security-opt no-new-privileges -e HOME=/tmp -e SEKIMORE_LANG=en --cap-add NET_ADMIN"));
+    }
+
+    #[test]
+    fn the_https_answer_reads_as_curl_wrote_it() {
+        assert_eq!(
+            https_answer("HTTP/1.1 200 OK\r\nServer: x\r\n\r\nbody X-Squid-Error: no\r\n"),
+            "200 "
+        );
+        assert_eq!(
+            https_answer("HTTP/1.1 503 Service Unavailable\r\nx-squid-error: ERR_SEKIMORE_STORE_LOCKED 0\r\n\r\n"),
+            "503 ERR_SEKIMORE_STORE_LOCKED 0"
+        );
+        assert_eq!(https_answer(""), "000 ");
+        assert_eq!(https_answer("garbage\r\n"), "000 ");
+    }
+
+    #[test]
+    fn a_probe_docker_could_not_start_is_no_answer() {
+        let c = |code| Captured {
+            code,
+            stdout: String::new(),
+            stderr: "\nUnable to find image 'sha256:abc' locally\n".into(),
+        };
+        assert!(not_run(&c(125))
+            .unwrap()
+            .ends_with("did not run (exit 125): Unable to find image 'sha256:abc' locally"));
+        assert!(not_run(&c(127)).is_some());
+        assert!(not_run(&c(1)).is_none());
+        assert!(not_run(&c(0)).is_none());
+    }
+
+    /// Runs `script` in a real shell with `args`, `input` on stdin, TMPDIR a scratch directory
+    /// and PATH a directory of recording fakes: each prints its name and argv, and `ssh-keygen`
+    /// writes a public key. Returns stdout and the scratch directory.
+    fn in_shell(script: &str, args: &[&str], input: &str) -> (String, tempfile::TempDir) {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for tool in ["ssh", "sgw-agent", "openssl", "perl", "ip", "timeout"] {
+            let body = match tool {
+                "timeout" => "#!/bin/sh\nshift; exec \"$@\"\n".to_string(),
+                "perl" => format!("#!/bin/sh\nshift 2; echo \"{tool} $*\"\n"),
+                _ => format!(
+                    "#!/bin/sh\necho \"{tool} $*\"\necho \"stdin: $(cat)\"\nenv | grep '^SEKIMORE_' | sort\n"
+                ),
+            };
+            let p = bin.join(tool);
+            std::fs::write(&p, body).unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let p = bin.join("ssh-keygen");
+        std::fs::write(&p, "#!/bin/sh\necho 'ssh-ed25519 AAAApub'\n").unwrap();
+        let mut perm = std::fs::metadata(&p).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+        std::fs::set_permissions(&p, perm).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .args(args)
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("TMPDIR", dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (String::from_utf8_lossy(&out.stdout).into_owned(), dir)
+    }
+
+    /// The git probe: the key from stdin into a file of its own, the gateway's host key as the
+    /// only known host, ssh with no config file, no agent, the host's address and port, and
+    /// git's own request for the repository with a flush after it.
+    #[test]
+    fn the_git_probe_asks_the_relay_as_git_would() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nk\n-----END OPENSSH PRIVATE KEY-----\n";
+        let (out, dir) = in_shell(
+            GIT,
+            &[
+                "sekimore-relay ssh-ed25519 AAAA",
+                "172.18.0.2",
+                "2222",
+                "o/r",
+            ],
+            key,
+        );
+        let d = dir.path().display();
+        assert_eq!(
+            out.lines().next().unwrap(),
+            format!(
+                "ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none \
+                 -o IdentityFile={d}/k -o UserKnownHostsFile={d}/kh -o GlobalKnownHostsFile=/dev/null \
+                 -o StrictHostKeyChecking=yes -o HostKeyAlias=sekimore-relay -o ConnectTimeout=10 \
+                 -p 2222 git@172.18.0.2 git-upload-pack 'o/r.git'"
+            )
+        );
+        assert!(out.contains("stdin: 0000"), "{out}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("k")).unwrap(), key);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("kh")).unwrap(),
+            "sekimore-relay ssh-ed25519 AAAA\n"
+        );
+    }
+
+    /// The API probe: sgw-agent with the arguments given, the public half of the key on stdin
+    /// for a renewal, an env file of its own; the private half is gone before it runs.
+    #[test]
+    fn the_agent_probe_runs_sgw_agent_with_a_key_and_env_file_of_its_own() {
+        let (out, dir) = in_shell(AGENT, &["pr", "list", "--limit", "1"], "PRIVATE\n");
+        let d = dir.path().display();
+        assert!(
+            out.starts_with("sgw-agent pr list --limit 1\nstdin: \n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("SEKIMORE_AGENT_ENV_FILE={d}/env\n")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("SEKIMORE_AGENT_KEY={d}/k.pub\n")),
+            "{out}"
+        );
+        assert!(!dir.path().join("k").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("k.pub")).unwrap(),
+            "ssh-ed25519 AAAApub\n"
+        );
+    }
+
+    /// HTTPS to the relay: the name only in the SNI and the Host header, the address and port
+    /// given; the response comes back as it was.
+    #[test]
+    fn the_https_probe_goes_to_the_address_given_with_the_name_in_the_sni() {
+        let (out, _dir) = in_shell(HTTPS, &["172.18.0.2", "443", "api.github.com"], "");
+        assert!(
+            out.starts_with(
+                "openssl s_client -quiet -connect 172.18.0.2:443 -servername api.github.com \
+                 -verify_return_error -verify_hostname api.github.com\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("Host: api.github.com"), "{out}");
+    }
+
+    /// The probes that call perl hand it the helper and their words; the route probe adds and
+    /// removes its route around the reach.
+    #[test]
+    fn the_perl_probes_say_what_they_ask() {
+        assert_eq!(
+            in_shell(ICMP, &[PERL, "172.18.0.1"], "").0,
+            "perl icmp 172.18.0.1\n"
+        );
+        assert_eq!(
+            in_shell(HTTP, &[PERL, "172.18.0.2", "8080", "/api/config"], "").0,
+            "perl http 172.18.0.2 8080 /api/config\n"
+        );
+        let (out, _) = in_shell(ROUTE, &[PERL, "172.18.0.1"], "");
+        let lines: Vec<&str> = out.lines().filter(|l| !l.starts_with("stdin")).collect();
+        assert_eq!(
+            lines,
+            [
+                "ip route replace 1.1.1.1/32 via 172.18.0.1",
+                "perl reach 1.1.1.1 80",
+                "ip route del 1.1.1.1/32"
+            ]
+        );
+        // the address the gateway's DNS gave, else what it said
+        let (out, _) = in_shell(EGRESS, &[PERL, "172.18.0.2", "example.com"], "");
+        assert_eq!(out, "perl dns 172.18.0.2 example.com\n");
+    }
+
+    /// [`PERL`] run by the real perl (skipped without one), against servers on loopback.
+    fn perl(args: &[&str]) -> Option<String> {
+        let out = std::process::Command::new("perl")
+            .arg("-e")
+            .arg(PERL)
+            .args(args)
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    #[test]
+    fn the_perl_helper_speaks_http_and_reads_only_an_http_answer() {
+        use std::io::{Read, Write};
+        if perl(&["none"]).is_none() {
+            eprintln!("skipping: no perl");
+            return;
+        }
+        let serve = |answer: &'static [u8]| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = l.local_addr().unwrap().port().to_string();
+            std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(answer);
+            });
+            port
+        };
+        let port = serve(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}");
+        assert_eq!(
+            perl(&["http", "127.0.0.1", &port, "/api/config"]).unwrap(),
+            "{\"a\":1}"
+        );
+        let port = serve(b"HTTP/1.1 301 Moved\r\n\r\n");
+        assert_eq!(perl(&["reach", "127.0.0.1", &port]).unwrap(), "reached\n");
+        let port = serve(b"SSH-2.0-x\r\n");
+        assert_eq!(perl(&["reach", "127.0.0.1", &port]).unwrap(), "blocked\n");
+        assert_eq!(perl(&["http", "127.0.0.1", &port, "/"]).unwrap(), "");
+        // nothing listening
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port().to_string()
+        };
+        assert_eq!(perl(&["reach", "127.0.0.1", &port]).unwrap(), "blocked\n");
+    }
+
+    /// The DNS question goes to the server given, and the first A record after a CNAME is the
+    /// answer; a server that says nothing is said as such.
+    #[test]
+    fn the_perl_helper_asks_the_dns_server_it_is_given() {
+        if perl(&["none"]).is_none() {
+            eprintln!("skipping: no perl");
+            return;
+        }
+        let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = u.local_addr().unwrap().port().to_string();
+        std::thread::spawn(move || {
+            let mut q = [0u8; 512];
+            let (n, from) = u.recv_from(&mut q).unwrap();
+            let mut r = q[..n].to_vec();
+            r[2] = 0x81;
+            r[3] = 0x80;
+            r[7] = 2; // two answers
+            r.extend_from_slice(&[
+                0xc0, 0x0c, 0, 5, 0, 1, 0, 0, 0, 60, 0, 5, 3, b'f', b'o', b'o', 0,
+            ]);
+            r.extend_from_slice(&[
+                3, b'f', b'o', b'o', 0, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34,
+            ]);
+            u.send_to(&r, from).unwrap();
+        });
+        assert_eq!(
+            perl(&["dns", "127.0.0.1", "example.com", &port]).unwrap(),
+            "addr 93.184.216.34\n"
+        );
+        let quiet = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = quiet.local_addr().unwrap().port().to_string();
+        assert!(perl(&["dns", "127.0.0.1", "example.com", &port])
+            .unwrap()
+            .starts_with("nodns no answer"));
+    }
+
+    #[test]
+    fn plain_names_only() {
+        for ok in ["github.com", "o/r", "Org/re_po.js"] {
+            assert!(plain_name(ok), "{ok}");
+        }
+        for bad in ["", "-oProxyCommand=x", "o/r'", "a b", "a;b", "$(x)"] {
+            assert!(!plain_name(bad), "{bad}");
+        }
+    }
+}
