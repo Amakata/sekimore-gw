@@ -10,7 +10,8 @@
 //!   comes from sgw's docker-compose.yml.
 //! - `devcontainer.local.json`: devcontainer.json has no override file of its own, so sgw
 //!   generates devcontainer.json from its template and this file (`generate`): objects merged
-//!   key by key, arrays added to, the project's value wins, except at the paths in `PROTECTED`.
+//!   key by key, arrays added to, the project's value wins. Only the settings in `ALLOWED` and
+//!   the VS Code extensions and settings (`DENIED_SETTINGS` aside) can be set from it.
 //! - `scripts/post-create.local.sh`: run at the end of sgw's post-create.sh.
 //!
 //! sgw.toml's `[local]` records the sha of the `devcontainer.local.json` devcontainer.json was
@@ -30,50 +31,209 @@ pub const POST_CREATE_LOCAL: &str = ".devcontainer/scripts/post-create.local.sh"
 /// What sgw.toml's `[local]` records for a `devcontainer.local.json` that is not there.
 pub const NONE: &str = "none";
 
-/// The settings a project cannot change from `devcontainer.local.json`: what ties dev to the
-/// gateway's compose stack and to sgw's start-up, the four settings that keep the host's
-/// credentials out of dev (#392), and what runs on the host or hands dev more of it than the
-/// compose files do (`initializeCommand` runs on the host; the mounts and the container's
-/// privileges belong in compose.local.yml, where sgw sees them). The file sits in the
-/// workspace, which dev can write.
-pub const PROTECTED: &[&[&str]] = &[
-    &["dockerComposeFile"],
-    &["service"],
-    &["remoteUser"],
-    &["postStartCommand"],
-    &["waitFor"],
-    &["initializeCommand"],
-    &["mounts"],
-    &["workspaceMount"],
-    &["runArgs"],
-    &["privileged"],
-    &["capAdd"],
-    &["securityOpt"],
-    &[
-        "customizations",
-        "vscode",
-        "settings",
-        "dev.containers.dockerCredentialHelper",
-    ],
-    &[
-        "customizations",
-        "vscode",
-        "settings",
-        "dev.containers.gitCredentialHelperConfigLocation",
-    ],
-    &[
-        "customizations",
-        "vscode",
-        "settings",
-        "git.terminalAuthentication",
-    ],
-    &[
-        "customizations",
-        "vscode",
-        "settings",
-        "github.gitAuthentication",
-    ],
+/// #741: the top-level settings `devcontainer.local.json` may set, each whole. Everything else
+/// stays the template's: the file sits in the workspace, which dev can write, and
+/// devcontainer.json is read by VS Code on the host. Left out on purpose:
+///
+/// - what ties dev to the gateway's compose stack and to sgw's start-up (`dockerComposeFile`,
+///   `service`, `workspaceFolder`, `remoteUser`, `postStartCommand`, `waitFor`, …)
+/// - what runs on the host or reaches it (`initializeCommand`, `appPort`, `shutdownAction`)
+/// - what changes the container: `features` (a feature's metadata adds privileges and mounts),
+///   `hostRequirements` (`gpu` hands dev the host's GPUs),
+///   `mounts`, `runArgs`, `privileged`, `capAdd`, `securityOpt`, `containerEnv`,
+///   `containerUser`, `updateRemoteUserUID`, `overrideCommand`. These belong in
+///   compose.local.yml or Dockerfile.local, where sgw sees them.
+///
+/// `forwardPorts` takes port numbers only: `"service:port"` would forward to the host a port of
+/// another service of the stack, the gateway's included.
+pub const ALLOWED: &[&str] = &[
+    "name",
+    "forwardPorts",
+    "portsAttributes",
+    "otherPortsAttributes",
+    "remoteEnv",
+    "onCreateCommand",
+    "updateContentCommand",
+    "postCreateCommand",
+    "postAttachCommand",
 ];
+
+/// Under `customizations`, the project may set `vscode.extensions` and `vscode.settings`; of the
+/// settings, none of these: the Dev Containers and remote extensions run on the host and read
+/// their settings from here, and the Git ones keep the host's credentials out of dev (#392). A
+/// prefix ending in `.` covers every key under it; the others are the key itself. Matched on
+/// the dotted key VS Code reads, however it is spelled (`"dev": {"containers": {…}}`).
+pub const DENIED_SETTINGS: &[&str] = &[
+    "dev.containers.",
+    "remote.",
+    "git.terminalAuthentication",
+    "github.gitAuthentication",
+];
+
+/// What expands to the host's values when VS Code reads devcontainer.json: refused in any
+/// string of `devcontainer.local.json`, so nothing of the host's environment or paths reaches
+/// dev through it. `${env:…}` is the older spelling of `${localEnv:…}`.
+pub const HOST_VARIABLES: &[&str] = &["${localEnv", "${env:", "${localWorkspaceFolder"];
+
+const SETTINGS_AT: [&str; 3] = ["customizations", "vscode", "settings"];
+
+/// A dotted VS Code setting the project may not set.
+pub fn denied_setting(key: &str) -> bool {
+    DENIED_SETTINGS.iter().any(|d| match d.strip_suffix('.') {
+        Some(prefix) => key == prefix || key.starts_with(d),
+        None => key == *d,
+    })
+}
+
+/// How far the project may set what is at `path` of devcontainer.json.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    /// the whole value
+    Yes,
+    /// what is inside it, key by key
+    Inside,
+    No,
+}
+
+fn access(path: &[String]) -> Access {
+    let p: Vec<&str> = path.iter().map(String::as_str).collect();
+    match p.as_slice() {
+        [] | ["customizations"] | ["customizations", "vscode"] => Access::Inside,
+        [k] if ALLOWED.contains(k) => Access::Yes,
+        ["customizations", "vscode", "extensions"] => Access::Yes,
+        // each setting is judged by its dotted keys (`refused_settings`)
+        ["customizations", "vscode", "settings"] => Access::Inside,
+        _ => Access::No,
+    }
+}
+
+fn get_path<'a>(v: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(v, |v, k| v.get(k.as_str()))
+}
+
+fn key_string(k: &Value) -> String {
+    match k {
+        Value::String(s) => s.clone(),
+        other => serde_yaml_ng::to_string(other)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    }
+}
+
+/// A settings object as the dotted keys VS Code reads and their values: `{"a": {"b": 1}}` and
+/// `{"a.b": 1}` are both `a.b`. An object that is a setting's value (`"x.y": {"sound": "on"}`)
+/// comes out as its leaves, which is enough to tell a denied key.
+fn flatten_settings(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
+    match v {
+        Value::Mapping(m) if !m.is_empty() => {
+            for (k, v) in m {
+                let k = key_string(k);
+                let key = if prefix.is_empty() {
+                    k
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten_settings(&key, v, out);
+            }
+        }
+        v => out.push((prefix.to_string(), v.clone())),
+    }
+}
+
+/// What `local` sets that the project may not, against the template `base`, as dotted paths: a
+/// setting outside `ALLOWED` whose value is not the template's, and a denied VS Code setting
+/// whose value is not the template's.
+pub fn refused(base: &Value, local: &Value) -> Vec<String> {
+    fn walk(base: &Value, local: &Value, path: &mut Vec<String>, hits: &mut Vec<String>) {
+        if path.as_slice() == SETTINGS_AT {
+            let Value::Mapping(_) = local else {
+                if get_path(base, path) != Some(local) {
+                    hits.push(path.join("."));
+                }
+                return;
+            };
+            let mut theirs = Vec::new();
+            flatten_settings("", local, &mut theirs);
+            let mut ours = Vec::new();
+            if let Some(b) = get_path(base, path) {
+                flatten_settings("", b, &mut ours);
+            }
+            for (key, v) in theirs {
+                let same = ours.iter().any(|(k, bv)| *k == key && *bv == v);
+                if denied_setting(&key) && !same {
+                    hits.push(format!("{}.{key}", SETTINGS_AT.join(".")));
+                }
+            }
+            return;
+        }
+        match access(path) {
+            Access::Yes => {}
+            Access::Inside => match local {
+                Value::Mapping(m) => {
+                    for (k, v) in m {
+                        path.push(key_string(k));
+                        walk(base, v, path, hits);
+                        path.pop();
+                    }
+                }
+                v if get_path(base, path) == Some(v) => {}
+                _ => hits.push(path.join(".")),
+            },
+            Access::No => {
+                if get_path(base, path) != Some(local) {
+                    hits.push(path.join("."));
+                }
+            }
+        }
+    }
+    let mut hits = Vec::new();
+    walk(base, local, &mut Vec::new(), &mut hits);
+    // a forwarded port of another service of the stack
+    if let Some(Value::Sequence(ports)) = local.get("forwardPorts") {
+        if ports.iter().any(|p| !matches!(p, Value::Number(_))) {
+            hits.push("forwardPorts".into());
+        }
+    }
+    hits
+}
+
+/// The dotted paths of `local` whose string (or key) names one of `HOST_VARIABLES`.
+pub fn host_values(local: &Value) -> Vec<String> {
+    fn names(s: &str) -> bool {
+        HOST_VARIABLES.iter().any(|h| s.contains(h))
+    }
+    fn walk(v: &Value, path: &mut Vec<String>, hits: &mut Vec<String>) {
+        match v {
+            Value::String(s) if names(s) => hits.push(path.join(".")),
+            Value::Mapping(m) => {
+                for (k, v) in m {
+                    let k = key_string(k);
+                    let bad_key = names(&k);
+                    path.push(k);
+                    if bad_key {
+                        hits.push(path.join("."));
+                    } else {
+                        walk(v, path, hits);
+                    }
+                    path.pop();
+                }
+            }
+            Value::Sequence(s) => {
+                for (i, v) in s.iter().enumerate() {
+                    path.push(i.to_string());
+                    walk(v, path, hits);
+                    path.pop();
+                }
+            }
+            Value::Tagged(t) => walk(&t.value, path, hits),
+            _ => {}
+        }
+    }
+    let mut hits = Vec::new();
+    walk(local, &mut Vec::new(), &mut hits);
+    hits
+}
 
 /// The first lines of a devcontainer.json generated with a `devcontainer.local.json`.
 pub const GENERATED_HEADER: &str = "\
@@ -87,8 +247,10 @@ pub enum GenError {
     Unreadable(String),
     /// not an object at the top
     NotAnObject,
-    /// the protected settings it sets, as dotted paths
+    /// what it sets that the project may not, as dotted paths
     Protected(Vec<String>),
+    /// where it names the host's environment or paths (`HOST_VARIABLES`), as dotted paths
+    HostValues(Vec<String>),
 }
 
 impl GenError {
@@ -104,6 +266,10 @@ impl GenError {
             }
             GenError::Protected(keys) => crate::i18n::tf(
                 "sgw.local.protected",
+                &[("file", DEVCONTAINER_LOCAL), ("keys", &keys.join(", "))],
+            ),
+            GenError::HostValues(keys) => crate::i18n::tf(
+                "sgw.local.host_values",
                 &[("file", DEVCONTAINER_LOCAL), ("keys", &keys.join(", "))],
             ),
         }
@@ -196,47 +362,18 @@ pub fn parse_jsonc(text: &str) -> Result<Value, String> {
     serde_yaml_ng::from_str::<Value>(&plain).map_err(|e| e.to_string())
 }
 
-fn is_protected_prefix(path: &[String]) -> bool {
-    PROTECTED
-        .iter()
-        .any(|p| p.len() >= path.len() && p.iter().zip(path).all(|(a, b)| a == b))
-}
-
-fn is_protected(path: &[String]) -> bool {
-    PROTECTED
-        .iter()
-        .any(|p| p.len() == path.len() && p.iter().zip(path).all(|(a, b)| a == b))
-}
-
 /// `local` merged into `base`: objects key by key, arrays added to (each item once), anything
-/// else replaced. A value that would change a protected setting, or replace an object that
-/// holds one, is not merged and its path goes into `hits`.
-fn merge(base: &mut Value, local: &Value, path: &mut Vec<String>, hits: &mut Vec<String>) {
+/// else replaced. What the project may set is `refused`'s to judge, before.
+fn merge(base: &mut Value, local: &Value) {
     match (base, local) {
         (Value::Mapping(b), Value::Mapping(l)) => {
             for (k, v) in l {
-                let key = match k {
-                    Value::String(s) => s.clone(),
-                    other => serde_yaml_ng::to_string(other)
-                        .unwrap_or_default()
-                        .trim()
-                        .to_string(),
-                };
-                path.push(key);
                 match b.get_mut(k) {
-                    Some(existing) => {
-                        if is_protected(path) && existing != v {
-                            hits.push(path.join("."));
-                        } else {
-                            merge(existing, v, path, hits);
-                        }
-                    }
-                    None if is_protected(path) => hits.push(path.join(".")),
+                    Some(existing) => merge(existing, v),
                     None => {
                         b.insert(k.clone(), v.clone());
                     }
                 }
-                path.pop();
             }
         }
         (Value::Sequence(b), Value::Sequence(l)) => {
@@ -246,68 +383,8 @@ fn merge(base: &mut Value, local: &Value, path: &mut Vec<String>, hits: &mut Vec
                 }
             }
         }
-        (b, l) => {
-            if *b == *l {
-                return;
-            }
-            // replacing an object that holds a protected setting replaces that setting too
-            if matches!(b, Value::Mapping(_)) && is_protected_prefix(path) {
-                hits.push(path.join("."));
-                return;
-            }
-            *b = l.clone();
-        }
+        (b, l) => *b = l.clone(),
     }
-}
-
-/// The protected VS Code settings written nested (`"dev": {"containers": {…}}`), which VS Code
-/// reads as the dotted key: each one whose value is not the template's, as its dotted path.
-fn nested_settings(base: &Value, local: &Value) -> Vec<String> {
-    const AT: [&str; 3] = ["customizations", "vscode", "settings"];
-    let at = |v: &Value| -> Option<Value> {
-        let mut v = v.clone();
-        for k in AT {
-            v = v.get(k)?.clone();
-        }
-        Some(v)
-    };
-    fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
-        match v {
-            Value::Mapping(m) if !prefix.is_empty() || !m.is_empty() => {
-                for (k, v) in m {
-                    let k = k.as_str().unwrap_or_default();
-                    let key = if prefix.is_empty() {
-                        k.to_string()
-                    } else {
-                        format!("{prefix}.{k}")
-                    };
-                    flatten(&key, v, out);
-                }
-            }
-            v => out.push((prefix.to_string(), v.clone())),
-        }
-    }
-    let (Some(Value::Mapping(local)), Some(base)) = (at(local), at(base)) else {
-        return Vec::new();
-    };
-    let mut hits = Vec::new();
-    for (k, v) in &local {
-        // a flat key is the merge's to judge
-        if !matches!(v, Value::Mapping(_)) {
-            continue;
-        }
-        let mut flat = Vec::new();
-        flatten(k.as_str().unwrap_or_default(), v, &mut flat);
-        for (key, v) in flat {
-            let protected = PROTECTED
-                .iter()
-                .any(|p| p.len() == AT.len() + 1 && p[..AT.len()] == AT && p[AT.len()] == key);
-            if protected && base.get(key.as_str()) != Some(&v) {
-                hits.push(format!("{}.{key}", AT.join(".")));
-            }
-        }
-    }
-    hits
 }
 
 /// devcontainer.json as sgw writes it: the template as it is when the project has no
@@ -321,19 +398,39 @@ pub fn generate(template: &str, local: Option<&str>) -> Result<String, GenError>
     if !matches!(local, Value::Mapping(_)) {
         return Err(GenError::NotAnObject);
     }
-    let mut hits = nested_settings(&base, &local);
-    merge(&mut base, &local, &mut Vec::new(), &mut hits);
+    let host = host_values(&local);
+    if !host.is_empty() {
+        return Err(GenError::HostValues(host));
+    }
+    let hits = refused(&base, &local);
     if !hits.is_empty() {
         return Err(GenError::Protected(hits));
     }
+    merge(&mut base, &local);
     let json =
         serde_json::to_string_pretty(&base).map_err(|e| GenError::Unreadable(e.to_string()))?;
     Ok(format!("{GENERATED_HEADER}{json}\n"))
 }
 
-/// The project's `devcontainer.local.json`, when it has one.
-pub fn read_local(root: &Path) -> Option<String> {
-    std::fs::read_to_string(root.join(DEVCONTAINER_LOCAL)).ok()
+/// The project's `devcontainer.local.json`, when it has one. Read once by a command that
+/// generates devcontainer.json from it and records it (`sha_of`): dev can write the file in
+/// between two reads. One that is there and cannot be read as text is an error, not "none".
+pub fn read_local(root: &Path) -> Result<Option<String>, GenError> {
+    match std::fs::read(root.join(DEVCONTAINER_LOCAL)) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| GenError::Unreadable(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(GenError::Unreadable(e.to_string())),
+    }
+}
+
+/// What sgw.toml's `[local]` records for a `devcontainer.local.json` read as `text`.
+pub fn sha_of(text: Option<&str>) -> String {
+    match text {
+        Some(t) => super::sgwtoml::sha256_hex(t.as_bytes()),
+        None => NONE.to_string(),
+    }
 }
 
 /// What sgw.toml's `[local]` records for the project's `devcontainer.local.json` as it is now.
@@ -541,6 +638,40 @@ mod tests {
                 "mounts",
             ),
             (r#"{"privileged": true}"#, "privileged"),
+            // anything not in the allow-list: a feature's metadata can add privileges and mounts
+            (r#"{"features": {"./local-feature": {}}}"#, "features"),
+            (
+                r#"{"features": {"ghcr.io/devcontainers/features/docker-in-docker:2": {}}}"#,
+                "features",
+            ),
+            (r#"{"containerUser": "root"}"#, "containerUser"),
+            (r#"{"hostRequirements": {"gpu": true}}"#, "hostRequirements"),
+            (r#"{"updateRemoteUserUID": false}"#, "updateRemoteUserUID"),
+            (r#"{"appPort": [8080]}"#, "appPort"),
+            (r#"{"containerEnv": {"A": "1"}}"#, "containerEnv"),
+            (r#"{"workspaceFolder": "/"}"#, "workspaceFolder"),
+            (
+                r#"{"customizations": {"codespaces": {"openFiles": []}}}"#,
+                "customizations.codespaces",
+            ),
+            // a port of another service of the stack
+            (
+                r#"{"forwardPorts": [3000, "sekimore-gw:8080"]}"#,
+                "forwardPorts",
+            ),
+            // the host-side extensions' settings, however spelled
+            (
+                r#"{"customizations": {"vscode": {"settings": {"remote.localPortHost": "allInterfaces"}}}}"#,
+                "customizations.vscode.settings.remote.localPortHost",
+            ),
+            (
+                r#"{"customizations": {"vscode": {"settings": {"dev": {"containers.dockerCredentialHelper": true}}}}}"#,
+                "customizations.vscode.settings.dev.containers.dockerCredentialHelper",
+            ),
+            (
+                r#"{"customizations": {"vscode": {"settings": {"dev.containers": {"dockerSocketPath": "/x"}}}}}"#,
+                "customizations.vscode.settings.dev.containers.dockerSocketPath",
+            ),
             // nested, as VS Code reads a dotted key
             (
                 r#"{"customizations": {"vscode": {"settings": {"dev": {"containers": {"dockerCredentialHelper": true}}}}}}"#,
@@ -564,11 +695,58 @@ mod tests {
             Some(r#"{"remoteUser": "vscode", "service": "dev"}"#)
         )
         .is_ok());
+        // a template setting given back as it is, nested or flat
+        assert!(generate(
+            TEMPLATE,
+            Some(
+                r#"{"customizations": {"vscode": {"settings": {"github": {"gitAuthentication": false}, "editor.tabSize": 2}}}}"#
+            )
+        )
+        .is_ok());
         assert_eq!(generate(TEMPLATE, Some("[]")), Err(GenError::NotAnObject));
         assert!(matches!(
             generate(TEMPLATE, Some("{")),
             Err(GenError::Unreadable(_))
         ));
+    }
+
+    #[test]
+    fn the_host_s_environment_and_paths_are_refused_anywhere() {
+        for (local, path) in [
+            (
+                r#"{"remoteEnv": {"TOKEN": "${localEnv:GITHUB_TOKEN}"}}"#,
+                "remoteEnv.TOKEN",
+            ),
+            // the escape JSON decodes to the same string
+            (r#"{"remoteEnv": {"H": "${localEnv:HOME}"}}"#, "remoteEnv.H"),
+            (r#"{"remoteEnv": {"H": "${env:HOME}"}}"#, "remoteEnv.H"),
+            (
+                r#"{"postCreateCommand": ["echo", "${localWorkspaceFolderBasename}"]}"#,
+                "postCreateCommand.1",
+            ),
+            (
+                r#"{"postAttachCommand": {"a": "cat ${localWorkspaceFolder}/x"}}"#,
+                "postAttachCommand.a",
+            ),
+            (r#"{"name": "${localEnv:USER}"}"#, "name"),
+            (
+                r#"{"remoteEnv": {"${localEnv:X}": "1"}}"#,
+                "remoteEnv.${localEnv:X}",
+            ),
+        ] {
+            match generate(TEMPLATE, Some(local)) {
+                Err(GenError::HostValues(keys)) => {
+                    assert_eq!(keys, vec![path.to_string()], "{local}")
+                }
+                other => panic!("{local}: {other:?}"),
+            }
+        }
+        // what expands in dev is fine
+        assert!(generate(
+            TEMPLATE,
+            Some(r#"{"remoteEnv": {"P": "${containerEnv:PATH}:/opt/bin"}}"#)
+        )
+        .is_ok());
     }
 
     #[test]

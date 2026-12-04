@@ -83,12 +83,20 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
   変えるのはあなた。
 - **devcontainer.json**（名前、拡張機能、設定）: `devcontainer.local.json` に同じキーで書く。`sgw update --apply`
   が雛形とこのファイルから devcontainer.json を書く。オブジェクトはキーごとに重ね、リストは足し、あなたの値が勝つ。
-  コメントと末尾のカンマは使える。dev とゲートウェイのつながりと資格情報の 4 つの設定（#392）は変えられない:
-  `dockerComposeFile`、`service`、`remoteUser`、`postStartCommand`、`waitFor`、`customizations.vscode.settings`
-  の 4 キー（ドット区切りでも入れ子でも）。ホストで動くものや dev にホストを多く渡すものも変えられない:
-  `initializeCommand`、`mounts`、`workspaceMount`、`runArgs`、`privileged`、`capAdd`、`securityOpt`
-  （マウントと権限は `compose.local.yml` に書く）。書いてあれば sgw が止まって示す。編集したら `sgw update --apply`、そのあと Rebuild Container
-  （devcontainer.json が古いままだと `sgw check` が知らせる）。
+  コメントと末尾のカンマは使える。このファイルは dev から書けるワークスペースにあり、devcontainer.json はホストの
+  VS Code が読む。そのため書けるのは次だけ:
+  - `name`、`forwardPorts`（ポート番号。`"service:port"` は断る）、`portsAttributes`、`otherPortsAttributes`、
+    `remoteEnv`
+  - dev で動くコマンド: `onCreateCommand`、`updateContentCommand`、`postCreateCommand`、`postAttachCommand`
+  - `customizations.vscode.extensions` と `customizations.vscode.settings`。ただし `dev.containers.*` と
+    `remote.*`（ホストで読まれる）と、資格情報の 4 つの設定（#392）のうち Git の 2 つは除く（ドット区切りでも入れ子でも）
+
+  それ以外とコンテナは sgw のもの: `features`（feature は権限やマウントを足せる）、`mounts`、`runArgs`、
+  `containerEnv`、`containerUser` などは `compose.local.yml` か `Dockerfile.local` に書く。ホストの環境変数やパスを
+  指す文字列（`${localEnv:…}`、`${env:…}`、`${localWorkspaceFolder}`）はどこにあっても断る。書いてあれば sgw が
+  止まって示す。編集したら `sgw update` で devcontainer.json の変わり方を見て、`sgw update --apply`（書く前に確認する。
+  端末がないと止まり、`--accept-local` で了承する）、そのあと Rebuild Container（devcontainer.json が古いままだと
+  `sgw check` が知らせる）。
 
   ```jsonc
   {

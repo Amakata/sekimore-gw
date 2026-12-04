@@ -233,13 +233,39 @@ pub fn warn_on_pins(project: &Project) {
     }
 }
 
-/// #741: what the project's own files need before the next Rebuild: a compose.local.yml that
+/// #741: what the project's files need before the next Rebuild: a compose.local.yml that
 /// devcontainer.json lists and that is not there, a devcontainer.local.json changed since
-/// devcontainer.json was generated from it, and a Dockerfile.local in use without the base of
-/// the project's version or the AI tools.
+/// devcontainer.json was generated from it, a Dockerfile.local in use without the base of the
+/// project's version or the AI tools, and a file of sgw's the project edited (a Rebuild takes it
+/// as it is, without sgw).
 pub fn local_warnings(root: &Path) -> Vec<String> {
     use super::local::{COMPOSE_LOCAL, DEVCONTAINER_JSON, DEVCONTAINER_LOCAL};
     let mut out = Vec::new();
+    let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_default();
+    let recorded = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
+        .ok()
+        .map(|s| SgwToml::parse(&s));
+    let generated = super::local::read_local(root).and_then(|local| {
+        super::local::generate(templates::template_of(DEVCONTAINER_JSON), local.as_deref())
+    });
+    match generated {
+        Err(e) => out.push(e.line()),
+        Ok(generated) => {
+            let gw = pinned_gateway(&read(".devcontainer/docker-compose.yml"))
+                .unwrap_or_else(|| VERSION.to_string());
+            let (base, debian) = pinned_base_tag(&read(".devcontainer/Dockerfile"))
+                .unwrap_or_else(|| (VERSION.to_string(), None));
+            let edited: Vec<&str> =
+                sgw_files(root, recorded.as_ref(), &generated, &gw, &base, debian)
+                    .iter()
+                    .filter(|(_, st, ..)| *st == FileState::Edited)
+                    .map(|(tpl, ..)| tpl.path)
+                    .collect();
+            if !edited.is_empty() {
+                out.push(tf("sgw.local.edited", &[("files", &edited.join(", "))]));
+            }
+        }
+    }
     let dcj = std::fs::read_to_string(root.join(DEVCONTAINER_JSON)).unwrap_or_default();
     let compose_local = std::fs::read_to_string(root.join(COMPOSE_LOCAL));
     if super::local::lists_compose_local(&dcj) && compose_local.is_err() {
@@ -260,9 +286,6 @@ pub fn local_warnings(root: &Path) -> Vec<String> {
             }
         }
     }
-    let recorded = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
-        .ok()
-        .map(|s| SgwToml::parse(&s));
     if super::local::local_drift(root, recorded.as_ref()) {
         out.push(tf("sgw.local.drift", &[("file", DEVCONTAINER_LOCAL)]));
     }
@@ -841,6 +864,89 @@ pub fn sgw_files(
         .collect()
 }
 
+/// #741: how devcontainer.json changes, line by line (`line_diff`), when the project has a
+/// `devcontainer.local.json` and this run writes devcontainer.json from it (`states`:
+/// `sgw_files`; an edited one only with `force`). Empty otherwise: without the file, what is
+/// written is sgw's template.
+pub fn local_change(
+    root: &Path,
+    states: &[SgwFile],
+    local: Option<&str>,
+    force: bool,
+) -> Vec<String> {
+    if local.is_none() {
+        return Vec::new();
+    }
+    let Some((tpl, st, _, target)) = states
+        .iter()
+        .find(|(tpl, ..)| tpl.path == super::local::DEVCONTAINER_JSON)
+    else {
+        return Vec::new();
+    };
+    match st {
+        FileState::Same => Vec::new(),
+        FileState::Edited if !force => Vec::new(),
+        _ => {
+            let cur = std::fs::read(root.join(tpl.path))
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            line_diff(&cur, target)
+        }
+    }
+}
+
+/// The lines of `a` that `b` drops (`- `) and the lines it adds (`+ `), in order: a longest
+/// common subsequence, without context. For a file of a few dozen lines.
+pub fn line_diff(a: &str, b: &str) -> Vec<String> {
+    let a: Vec<&str> = a.lines().collect();
+    let b: Vec<&str> = b.lines().collect();
+    let (n, m) = (a.len(), b.len());
+    let mut lcs = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < n || j < m {
+        if i < n && j < m && a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if i < n && (j == m || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            out.push(format!("- {}", a[i]));
+            i += 1;
+        } else {
+            out.push(format!("+ {}", b[j]));
+            j += 1;
+        }
+    }
+    out
+}
+
+/// The change `local_change` found, under a line that says where it comes from.
+fn print_local_change(change: &[String], out: &mut dyn FnMut(String)) {
+    out(tf(
+        "sgw.update.local_change",
+        &[
+            ("file", super::local::DEVCONTAINER_JSON),
+            ("local", super::local::DEVCONTAINER_LOCAL),
+        ],
+    ));
+    for line in change {
+        // shown as the file has it, without what a terminal would act on
+        let line: String = line
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect();
+        out(format!("    {line}"));
+    }
+}
+
 /// #741: what the edited files of sgw's need before they are rewritten, line by line.
 fn print_edited(edited: &[&str], out: &mut dyn FnMut(String)) {
     out(t("sgw.update.edited_hdr"));
@@ -1151,6 +1257,9 @@ pub struct Options {
     pub yes: bool,
     /// `--force`: overwrite a template file the project edited when this version changes it too
     pub force: bool,
+    /// `--accept-local`: write the devcontainer.json generated from a changed
+    /// devcontainer.local.json without asking (#741)
+    pub accept_local: bool,
     /// `--offline`: do not ask GHCR whether a newer release exists
     pub offline: bool,
     /// `--to`: the line or version to move to, in place of the project's own line (#619)
@@ -1410,31 +1519,50 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     // old behaviour; one to another line, or to a version named, stops here.
     // #741: devcontainer.json is generated from the template and the project's
     // devcontainer.local.json; one sgw cannot use stops the run before anything is written
+    // The file is read once: what is generated, shown, written and recorded is the same text
+    let local_text = match super::local::read_local(root) {
+        Ok(text) => text,
+        Err(e) if not_notes => return refuse(e.line()),
+        Err(_) => None,
+    };
     let generated = match super::local::generate(
         templates::template_of(super::local::DEVCONTAINER_JSON),
-        super::local::read_local(root).as_deref(),
+        local_text.as_deref(),
     ) {
         Ok(g) => g,
         Err(e) if not_notes => return refuse(e.line()),
         Err(_) => String::new(),
     };
-    // #741: a file of sgw's the project edited stops --apply before anything is installed or
-    // written: the sgw of a newer release would stop on the same edit, after replacing this one
-    if opts.mode == Mode::Apply && !opts.force {
-        let edited: Vec<&str> = sgw_files(
+    if opts.mode == Mode::Apply {
+        let now = sgw_files(
             root,
             recorded.as_ref(),
             &generated,
             &cur_gw,
             &cur_base,
             debian,
-        )
-        .iter()
-        .filter(|(_, st, ..)| *st == FileState::Edited)
-        .map(|(tpl, ..)| tpl.path)
-        .collect();
-        if !edited.is_empty() {
+        );
+        // #741: a file of sgw's the project edited stops --apply before anything is installed
+        // or written: the sgw of a newer release would stop on the same edit, after replacing
+        // this one
+        let edited: Vec<&str> = now
+            .iter()
+            .filter(|(_, st, ..)| *st == FileState::Edited)
+            .map(|(tpl, ..)| tpl.path)
+            .collect();
+        if !edited.is_empty() && !opts.force {
             print_edited(&edited, &mut |l| eprintln!("{l}"));
+            eprintln!("{}", t("sgw.update.unchanged"));
+            return Ok(1);
+        }
+        // #741: a devcontainer.json from a changed devcontainer.local.json is asked about in the
+        // run that writes it; with no one to ask, the run stops here, before the self-update,
+        // unless --accept-local says yes
+        use std::io::IsTerminal;
+        let change = local_change(root, &now, local_text.as_deref(), opts.force);
+        if !change.is_empty() && !opts.accept_local && !std::io::stdin().is_terminal() {
+            print_local_change(&change, &mut |l| eprintln!("{l}"));
+            eprintln!("{}", t("sgw.update.local_no_tty"));
             eprintln!("{}", t("sgw.update.unchanged"));
             return Ok(1);
         }
@@ -1707,6 +1835,11 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         .filter(|(_, st, ..)| *st == FileState::Edited)
         .map(|(tpl, ..)| tpl.path)
         .collect();
+    // #741: what devcontainer.json takes from devcontainer.local.json, shown before it is written
+    let change = local_change(root, &states, local_text.as_deref(), opts.force);
+    if !change.is_empty() {
+        print_local_change(&change, &mut |l| println!("  {l}"));
+    }
     // the mise layer, where a project still has it
     let old_dir = project.compose_dir.join("sgw");
     let migrate = old_dir.is_dir();
@@ -1775,7 +1908,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             .collect(),
         local: Some(std::collections::BTreeMap::from([(
             super::local::DEVCONTAINER_LOCAL.to_string(),
-            super::local::local_sha(root),
+            super::local::sha_of(local_text.as_deref()),
         )])),
     };
     // a newer language image is the project's to take (Dockerfile.local): said, never applied
@@ -1843,6 +1976,12 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             tf("sgw.update.next_sgw", &[("install", &install_cmd(v))])
         );
         return Ok(0);
+    }
+    // #741: dev can write devcontainer.local.json, and VS Code on the host reads what is
+    // generated from it: the operator says yes to what was shown above (--accept-local: already)
+    if !change.is_empty() && !opts.accept_local && !ask(&t("sgw.update.ask_local")) {
+        eprintln!("{}", t("sgw.update.unchanged"));
+        return Ok(1);
     }
     let mut remain: Vec<String> = Vec::new();
     if up_to_date {
@@ -2052,6 +2191,17 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_line_diff_is_the_lines_dropped_and_added_in_order() {
+        assert_eq!(
+            line_diff("a\nb\nc\nd\n", "a\nx\nc\nd\ne\n"),
+            strings(&["- b", "+ x", "+ e"])
+        );
+        assert!(line_diff("a\nb\n", "a\nb\n").is_empty());
+        assert_eq!(line_diff("", "a\n"), strings(&["+ a"]));
+        assert_eq!(line_diff("a\n", ""), strings(&["- a"]));
     }
 
     /// #480: a prerelease is wider than the old fixed column, and the Japanese headers are double

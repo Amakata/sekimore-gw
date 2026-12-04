@@ -86,14 +86,24 @@ Each goes in a file of the project's, beside sgw's; commit them.
 - **devcontainer.json** (the name, extensions, settings): `devcontainer.local.json`, the same
   keys. `sgw update --apply` writes devcontainer.json from the template and this file: objects
   merged key by key, lists added to, your value wins. Comments and trailing commas are allowed.
-  What ties dev to the gateway and the four credential settings (#392) cannot be changed there:
-  `dockerComposeFile`, `service`, `remoteUser`, `postStartCommand`, `waitFor` and the four
-  `customizations.vscode.settings` keys (in the dotted or the nested form); nor what runs on the
-  host or hands dev more of it: `initializeCommand`, `mounts`, `workspaceMount`, `runArgs`,
-  `privileged`, `capAdd`, `securityOpt` (mounts and privileges go in `compose.local.yml`). sgw
-  stops and names one that is set. After editing it:
-  `sgw update --apply`, then Rebuild Container (`sgw check` says when devcontainer.json is behind
-  it).
+  The file is in the workspace, which dev can write, and VS Code on the host reads devcontainer.json,
+  so only these can be set there:
+  - `name`, `forwardPorts` (port numbers; `"service:port"` is refused), `portsAttributes`,
+    `otherPortsAttributes`, `remoteEnv`
+  - the commands run in dev: `onCreateCommand`, `updateContentCommand`, `postCreateCommand`,
+    `postAttachCommand`
+  - `customizations.vscode.extensions` and `customizations.vscode.settings`, except
+    `dev.containers.*` and `remote.*` (read on the host) and the two Git ones of the four
+    credential settings (#392), in the dotted or the nested form
+
+  Anything else is sgw's, and so is the container: `features` (a feature can add privileges and
+  mounts), `mounts`, `runArgs`, `containerEnv`, `containerUser` and the like go in
+  `compose.local.yml` or `Dockerfile.local`. A string that names the host's environment or paths
+  (`${localEnv:…}`, `${env:…}`, `${localWorkspaceFolder}`) is refused anywhere. sgw stops and
+  names what is set. After editing it: `sgw update`, which shows how devcontainer.json changes,
+  then `sgw update --apply`, which asks before it writes (with no terminal, it stops:
+  `--accept-local` says yes), then Rebuild Container (`sgw check` says when devcontainer.json is
+  behind it).
 
   ```jsonc
   {

@@ -1480,3 +1480,17 @@ files of its own beside them, which sgw never writes ([docs/template.md](docs/te
    when missing, and devcontainer.json lists it
 4. Rebuild Container, then `sgw verify`
 
+Also from this version:
+
+- A file of sgw's that is missing is written again by `sgw update --apply`. If you removed one on
+  purpose (`docker-compose.relay.yml`, say), it comes back: undo what it adds in
+  `compose.local.yml` instead.
+- `devcontainer.local.json` takes only the name, `forwardPorts` (numbers), `portsAttributes`,
+  `remoteEnv`, the commands run in dev and the VS Code extensions and settings
+  ([docs/template.md](docs/template.md#your-own-changes)). `features` in particular has no place
+  there: what a feature installs goes in `Dockerfile.local`.
+- `sgw update --apply` shows how devcontainer.json changes with `devcontainer.local.json` and
+  asks before it writes it; a script without a terminal adds `--accept-local`.
+- `sgw check` and `sgw recreate` name a file of sgw's edited by hand: a Rebuild Container uses it
+  as it is.
+
