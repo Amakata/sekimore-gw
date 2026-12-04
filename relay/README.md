@@ -202,8 +202,9 @@ key copied in from the host. What the project demands signed is refused: a branc
 repository is `signing: required`, a tag push where it allows tags with `signed_tags` (the
 default). `sgw check` warns of both, and setup prints an ERROR for `signing: required`.
 
-A `~/.ssh/sekimore/signing_ed25519` that an earlier version generated is left in place but no
-longer used: git stops pointing at it, and setup says it may be deleted.
+Setup deletes a `~/.ssh/sekimore/signing_ed25519` that an earlier version generated, and says
+so; git stops pointing at it. Its `.pub` and `allowed_signers` stay, to verify the commits it
+signed.
 `SEKIMORE_SIGNING_KEY_COMMENT` and `SEKIMORE_PROJECT`, which named that key, are no longer read;
 a `.env` that still sets them works as before.
 

@@ -6,6 +6,10 @@ use std::path::Path;
 use std::process::Command;
 
 fn check(dir: &Path, repos: &str) -> String {
+    relay(dir, repos, "check")
+}
+
+fn relay(dir: &Path, repos: &str, cmd: &str) -> String {
     let config = dir.join("config.yml");
     std::fs::write(
         &config,
@@ -20,7 +24,7 @@ fn check(dir: &Path, repos: &str) -> String {
         .env("SEKIMORE_LANG", "en")
         .env("NO_COLOR", "1")
         .env_remove("SSH_AUTH_SOCK")
-        .arg("check")
+        .arg(cmd)
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -39,6 +43,9 @@ fn check_says_signing_is_not_configured_and_what_will_be_refused() {
         out.contains("  signing key:     not configured — commits from dev are not signed (relay.signing_key)\n"),
         "{out}"
     );
+    // said once: the signing key's line, and no other
+    assert_eq!(out.matches("not configured").count(), 1, "{out}");
+    assert_eq!(out.matches("signing key:").count(), 1, "{out}");
     assert!(
         out.contains("  WARNING: signing: required and no signing key — every branch push will be refused: Org/signed. Set relay.signing_key and ssh-add that key on the host\n"),
         "{out}"
@@ -61,4 +68,19 @@ fn check_warns_of_nothing_when_nothing_needs_a_signature() {
         "{out}"
     );
     assert!(!out.contains("WARNING: sign"), "{out}");
+}
+
+/// `sekimore-relay config` (`sgw config`) leaves the missing key to `check`, which says it once
+/// with what it means.
+#[test]
+fn config_lists_no_signing_key_line_without_one() {
+    let t = tempfile::tempdir().unwrap();
+    let out = relay(
+        t.path(),
+        "      - { name: Org/app, mode: read-write }\n",
+        "config",
+    );
+    assert!(out.contains("Org/app"), "{out}");
+    assert!(!out.contains("signing key:"), "{out}");
+    assert!(!out.contains("not configured"), "{out}");
 }
