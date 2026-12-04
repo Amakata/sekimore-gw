@@ -105,6 +105,41 @@ Each goes in a file of the project's, beside sgw's; commit them.
 - **Steps after the container is created**: `scripts/post-create.local.sh`, run at the end of
   post-create.sh (with its own interpreter when it is executable, else with `sh`).
 
+## Settings that weaken isolation
+
+`compose.local.yml` may change anything, the gateway included. What it changes that weakens
+isolation is shown, and asked about on this host, before `sgw recreate`, `sgw restart` and
+`sgw update --apply` act:
+
+- the gateway (`sekimore-gw`): its networks or `network_mode`, `cap_add`, `privileged`, ports
+  beyond loopback, writable or host-sensitive mounts, an environment variable sgw sets with
+  another value or a new `SEKIMORE_*` one, its image, entrypoint, command or build
+- dev and every other service: host-sensitive mounts (`/`, `/etc`, `/root`, `/var/run`, `/run`,
+  `docker.sock`, your home, a `.ssh` / `.aws` / `.gnupg` / `.docker` / `.kube` directory, a
+  directory above the project), the gateway's volumes, `volumes_from`, `privileged`, networks
+  beyond the one dev is on, `network_mode`, `pid` and ports
+- a network sgw defines, defined otherwise
+
+They are compared with sgw's own files at the project's pins (`docker compose config` of both),
+so an edit to sgw's files counts the same. One line a setting, the sgw line it replaces above it:
+
+```
+Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
+  - sekimore-gw ports 127.0.0.1:8080->8080/tcp
+  + sekimore-gw ports 0.0.0.0:8080->8080/tcp
+Approve these settings for example? [y/N]
+```
+
+- The approval is kept in the gateway's data volume, beside its other tables, and in the audit
+  log (who approved, the settings, the hash). It is asked again only when the settings change
+- Without a terminal the command stops and names the step: the same command with
+  `--approve <hash>`. `sgw update --yes` does not approve
+- `sgw verify` fails on settings not approved and warns on approved ones
+- Nothing beyond sgw's own files: nothing is shown or asked
+- sgw reads the approvals with a container of its own on the data volume sgw's files give the
+  gateway, never from the running gateway: a `compose.local.yml` that moves the gateway's `/data`
+  brings no approvals with it. One that cannot be read is no approval
+
 ## Worth knowing
 
 - VS Code must start without `SSH_AUTH_SOCK`, which is what `sgw open` does. Opened the usual way, post-create stops with an ERROR

@@ -1483,3 +1483,14 @@ files of its own beside them, which sgw never writes ([docs/template.md](docs/te
    version's, `compose.local.yml` is there, and devcontainer.json lists it
 4. Rebuild Container, then `sgw verify`; commit the new files
 
+Settings in `compose.local.yml` (or edits to sgw's compose files) that weaken isolation — the
+gateway's networks, capabilities, ports beyond loopback, mounts, environment or image; another
+service's host-sensitive mounts, networks, ports or privileges — are shown before `sgw recreate`,
+`sgw restart` and `sgw update --apply` act, and asked about on the host; without a terminal the
+command stops and prints the `--approve <hash>` to add. The approval is kept in the gateway's
+data volume and asked again only when the settings change; `sgw verify` fails on settings not
+approved ([docs/template.md](docs/template.md#settings-that-weaken-isolation)). The first time
+after this update, a project whose compose files differ from this version's (an older template,
+or `"8080:8080"` for the Web UI) is asked once. `sgw restart` and `sgw recreate` now stop when
+`docker compose config` cannot read the project's files.
+

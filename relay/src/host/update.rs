@@ -1158,6 +1158,10 @@ pub struct Options {
     /// `--notes --since X.Y.Z`: the sections from that version on, in place of the pins (#631):
     /// after `--apply` the pins are the new version, and nothing is "between" any more
     pub since: Option<String>,
+    /// #741: `--approve <hash12>`: the compose settings that weaken isolation, approved
+    pub approve: Option<String>,
+    /// `--no-tty`: never ask, the approval included
+    pub no_tty: bool,
 }
 
 /// The variable `selfupdate::reexec` hands the second run: the version of the sgw it replaced.
@@ -1844,6 +1848,37 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         );
         return Ok(0);
     }
+    // #741: what the next start uses — sgw's files as this run writes them, and the project's
+    // compose.local.yml — checked for settings that weaken isolation before anything is written
+    // or recreated. Nothing written or recreated needs no check
+    let mut approved_now: Option<String> = None;
+    if !up_to_date {
+        let gate = super::approvals::Gate {
+            docker,
+            project,
+            files: super::approvals::Files::Next {
+                gw: &new_gw,
+                base: &new_base,
+                debian,
+            },
+            approve: opts.approve.as_deref(),
+            no_tty: opts.no_tty,
+            cmd: super::approvals::command_line(),
+            preapproved: None,
+        };
+        match gate.before() {
+            Ok(super::approvals::Verdict::Go(h)) => approved_now = Some(h),
+            Ok(super::approvals::Verdict::Stop(code)) => {
+                eprintln!("{}", t("sgw.update.unchanged"));
+                return Ok(code);
+            }
+            Err(e) => {
+                eprintln!("{e:#}");
+                eprintln!("{}", t("sgw.update.unchanged"));
+                return Ok(1);
+            }
+        }
+    }
     let mut remain: Vec<String> = Vec::new();
     if up_to_date {
         println!("{}", t("sgw.update.all_current"));
@@ -1944,9 +1979,37 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     if cur_gw != new_gw {
         if docker.find_container(GATEWAY).is_ok() {
             let go = opts.yes || ask(&tf("sgw.update.ask_recreate", &[("version", &new_gw)]));
-            if go {
+            // #741: the stack's own files, checked again: approved a moment ago, or asked
+            let gate = super::approvals::Gate {
+                docker,
+                project,
+                files: super::approvals::Files::Stack,
+                approve: None,
+                no_tty: opts.no_tty,
+                cmd: "sgw recreate".to_string(),
+                preapproved: approved_now.as_deref(),
+            };
+            let held = if go {
+                match gate.before() {
+                    Ok(super::approvals::Verdict::Go(h)) => Some(h),
+                    Ok(super::approvals::Verdict::Stop(_)) => None,
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if go && held.is_none() {
+                remain.push(t("sgw.update.r_recreate"));
+            } else if let Some(hash) = held {
                 let both = super::docker::Sides::from_flags(false, false);
-                match super::ops::recreate(docker, &project.name(), false, false, both) {
+                let done = super::ops::recreate(docker, &project.name(), false, false, both);
+                if gate.after(&hash, "sgw recreate") != 0 {
+                    remain.push(t("sgw.update.r_verify"));
+                }
+                match done {
                     Ok(0) => {}
                     // #731: the gateway is up; a sidecar is not, and was named
                     Ok(_) => remain.push(t("sgw.update.r_sidecars")),

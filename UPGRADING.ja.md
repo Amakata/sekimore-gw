@@ -1360,3 +1360,12 @@ sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分�
    `compose.local.yml` があり、devcontainer.json がそれを挙げる
 4. Rebuild Container、そのあと `sgw verify`。新しいファイルをコミットする
 
+`compose.local.yml`（または sgw の compose のファイルの編集）のうち隔離を弱める設定 — ゲートウェイの
+ネットワーク、権限、ループバック以外のポート、マウント、環境変数、イメージ、ほかのサービスのホストの重要な
+場所のマウント、ネットワーク、ポート、特権 — は、`sgw recreate`、`sgw restart`、`sgw update --apply` が動く前に
+示し、ホストで確認します。端末が無いときは止まり、付ける `--approve <hash>` を示します。承認はゲートウェイの
+データボリュームに残り、設定が変わったときだけ改めて確認します。`sgw verify` は承認されていない設定で FAIL に
+なります（[docs/template.ja.md](docs/template.ja.md#隔離を弱める設定)）。この更新のあと初めては、compose のファイルが
+この版と違うプロジェクト（古い雛形や、Web UI の `"8080:8080"`）で一度確認します。`docker compose config` が
+プロジェクトのファイルを読めないとき、`sgw restart` と `sgw recreate` は止まるようになりました。
+

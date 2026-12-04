@@ -745,7 +745,7 @@ fn note_line(n: &Note) -> String {
 }
 
 /// A new directory of this host's own (mode 0700) for the files `--apply` compares.
-fn trial_dir() -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn trial_dir() -> anyhow::Result<std::path::PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let base = std::env::temp_dir();
     for n in 0..100u32 {

@@ -382,6 +382,20 @@ fn running_in(rows: &str, ours: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
+/// #741: the compose files of the running stack, as `recreate` and `restart` run compose with
+/// them: what the unsafe settings are read from.
+#[derive(Debug, Clone)]
+pub struct StackFiles {
+    /// the compose project (`-p`)
+    pub proj: String,
+    /// `--project-directory`
+    pub dir: PathBuf,
+    /// every `-f`, absolute
+    pub files: Vec<String>,
+    /// `--env-file`, when the stack has one
+    pub env_file: Option<String>,
+}
+
 /// #731: the running stack, as `recreate` and `restart` run compose against it.
 struct Stack {
     /// the gateway's container
@@ -439,18 +453,62 @@ impl Docker {
     /// #741: `docker compose config --format json` of `files` in `dir` (the project directory),
     /// under a project name of its own: the same for every call, so two sets of files compare.
     pub fn compose_config(&self, dir: &Path, files: &[String]) -> anyhow::Result<String> {
+        self.compose_config_as("sgw-migrate", dir, files, None)
+    }
+
+    /// #741: [`Docker::compose_config`] under the project name `proj` and with `env_file`: the
+    /// stack's own, so that `${COMPOSE_PROJECT_NAME}` and the `.env` values come out as they do
+    /// when the stack starts.
+    pub fn compose_config_as(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
         // -f is read against the working directory, not --project-directory
         let paths: Vec<String> = files
             .iter()
             .map(|f| dir.join(f).display().to_string())
             .collect();
         let dir = dir.display().to_string();
-        let mut args: Vec<&str> = vec!["compose", "-p", "sgw-migrate", "--project-directory", &dir];
+        let mut args: Vec<&str> = vec!["compose", "-p", proj, "--project-directory", &dir];
         for f in &paths {
             args.extend(["-f", f.as_str()]);
         }
+        if let Some(e) = env_file {
+            args.extend(["--env-file", e]);
+        }
         args.extend(["config", "--format", "json"]);
         self.out(&args)
+    }
+
+    /// #741: `docker <args…>` with `input` on its stdin (none: stdin closed) and both outputs
+    /// captured: the one-shot container of the approvals, whose pull progress and errors are
+    /// not the person's to read.
+    pub fn run_capture(&self, args: &[String], input: Option<&[u8]>) -> anyhow::Result<Captured> {
+        let mut child = self
+            .cmd()
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("run {} {}", self.bin, args.join(" ")))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            // a command that refuses before reading closes its end: its exit status says so
+            let _ = stdin.write_all(input);
+        }
+        let o = child.wait_with_output()?;
+        Ok(Captured {
+            code: o.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        })
     }
 
     /// Runs docker with the terminal inherited; the exit status is the result.
@@ -830,6 +888,11 @@ impl Docker {
     /// `docker compose` call of `recreate` and `restart` is run against.
     fn stack(&self) -> anyhow::Result<Stack> {
         let cid = self.find_container(GATEWAY)?;
+        self.stack_of(cid)
+    }
+
+    /// [`Docker::stack`] of the gateway container `cid`.
+    fn stack_of(&self, cid: String) -> anyhow::Result<Stack> {
         let running = self.inspect(&cid, "{{.Config.Image}}")?;
         let proj = self.label(&cid, "com.docker.compose.project")?;
         let wd = self.label(&cid, "com.docker.compose.project.working_dir")?;
@@ -850,6 +913,37 @@ impl Docker {
             proj,
             fargs,
             compose,
+        })
+    }
+
+    /// #741: the running stack's compose files, project name and directory, from the gateway's
+    /// labels: the files `recreate` and `restart` act on. `gateway`: its container, when the
+    /// caller has found it already.
+    pub fn stack_files(&self, gateway: Option<&str>) -> anyhow::Result<StackFiles> {
+        let st = match gateway {
+            Some(cid) => self.stack_of(cid.to_string())?,
+            None => self.stack()?,
+        };
+        let mut files = Vec::new();
+        let mut env_file = None;
+        let mut it = st.fargs.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "-f" => files.extend(it.next().cloned()),
+                "--env-file" => env_file = it.next().cloned(),
+                _ => {}
+            }
+        }
+        let dir = st
+            .compose
+            .get(4)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.compose_dir.clone());
+        Ok(StackFiles {
+            proj: st.proj,
+            dir,
+            files,
+            env_file,
         })
     }
 
