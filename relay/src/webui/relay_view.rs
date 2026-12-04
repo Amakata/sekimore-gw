@@ -291,6 +291,15 @@ struct RelayConfig {
     authorized_keys: Option<i128>,
 }
 
+/// #760: `/api/relay/config`'s answer for the config.yml at `path`, for `sgw verify`'s tests,
+/// which read the relay's targets off it.
+#[cfg(all(test, feature = "host"))]
+pub(crate) fn config_json_at(path: &Path) -> String {
+    build_config(&cfg::load(path))
+        .map(|c| c.json.to_text())
+        .unwrap_or_default()
+}
+
 /// `build_config`.
 fn build_config(config: &PyValue) -> Py<RelayConfig> {
     let upstreams = git_relay_upstreams(config)?;

@@ -338,6 +338,34 @@ pub fn readiness(code: Option<i32>) -> Readiness {
 pub const IN_CONTAINER_LIMIT: &str =
     r#"if [ -x /usr/bin/timeout ]; then exec /usr/bin/timeout -k 5 "$0" "$@"; fi; exec "$@""#;
 
+/// `sh -c` this in the gateway: its config.yml, or nothing when there is none (no file is an
+/// empty configuration to the gateway, `config::load`, and so here).
+pub const READ_GATEWAY_CONFIG: &str =
+    r#"f="${SEKIMORE_CONFIG_PATH:-/etc/sekimore/config.yml}"; [ -e "$f" ] || exit 0; cat "$f""#;
+
+/// #760: the most [`Docker::copy_out`] reads: a key or an env file is a few kilobytes.
+pub const COPY_OUT_MAX: u64 = 1024 * 1024;
+
+/// #760: the one regular file in a tar stream as `docker cp … -` writes it (ustar; a pax or GNU
+/// long-name header before it is skipped), or None when its first entry is anything else or the
+/// stream is cut short.
+pub fn file_in_tar(tar: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    loop {
+        let header = tar.get(at..at + 512)?;
+        let size_field = std::str::from_utf8(&header[124..136]).ok()?;
+        let size =
+            usize::from_str_radix(size_field.trim_matches(|c: char| c == '\0' || c == ' '), 8)
+                .ok()?;
+        let body = at + 512;
+        match header[156] {
+            b'0' | 0 => return tar.get(body..body + size).map(<[u8]>::to_vec),
+            b'x' | b'g' | b'L' | b'K' => at = body + size.div_ceil(512) * 512,
+            _ => return None,
+        }
+    }
+}
+
 /// #739: every container `docker ps -a` listed, at one moment ([`Docker::containers`]).
 pub struct Containers {
     /// `ID\tState\tworking_dir\tName\tStatus\tservice`, one container a line
@@ -613,8 +641,6 @@ impl Docker {
         limit: std::time::Duration,
         what: &str,
     ) -> anyhow::Result<Captured> {
-        use std::io::Read;
-        use std::time::Instant;
         let mut args: Vec<String> = vec!["exec".into(), "-i".into()];
         if let Some(u) = user {
             args.push("-u".into());
@@ -632,22 +658,126 @@ impl Docker {
             secs.to_string(),
         ]);
         args.extend(argv.iter().cloned());
+        self.capture_within(&args, None, limit, what, || {})
+    }
+
+    /// #760: `docker run` with `run_args` (everything after `run`), given at most `limit` like
+    /// [`Docker::exec_capture_within`]. `input` goes down its stdin, which is then closed. The
+    /// container must be named `name`: past the limit it is stopped (SIGTERM lets the probe's
+    /// shell undo what it did, the route probe's route) and removed, since killing the client
+    /// leaves it running; each of those is given a limit of its own.
+    pub fn run_capture_within(
+        &self,
+        run_args: &[String],
+        name: &str,
+        input: &[u8],
+        limit: std::time::Duration,
+        what: &str,
+    ) -> anyhow::Result<Captured> {
+        let mut args: Vec<String> = vec!["run".into()];
+        args.extend(run_args.iter().cloned());
+        self.capture_within(&args, Some(input), limit, what, || {
+            let secs = std::time::Duration::from_secs;
+            self.quietly_within(&["stop", "-t", "2", name], secs(15));
+            self.quietly_within(&["rm", "-f", "--", name], secs(10));
+        })
+    }
+
+    /// docker with `args`, its output thrown away, killed if it is still running after `limit`.
+    fn quietly_within(&self, args: &[&str], limit: std::time::Duration) {
+        let Ok(mut child) = self
+            .cmd()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        while matches!(child.try_wait(), Ok(None)) {
+            if started.elapsed() >= limit {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.wait();
+    }
+
+    /// #739: docker with `args`, both outputs captured, given at most `limit`: `input` on its
+    /// stdin when there is one (then closed), else stdin closed; `on_limit` runs once the client
+    /// has been killed.
+    fn capture_within(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        limit: std::time::Duration,
+        what: &str,
+        on_limit: impl FnOnce(),
+    ) -> anyhow::Result<Captured> {
+        let (code, out, err) = self.capture_bytes(args, input, None, limit, what, on_limit)?;
+        Ok(Captured {
+            code,
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+        })
+    }
+
+    /// [`Docker::capture_within`]'s bytes; with `stdout_cap`, a client that writes more than that
+    /// is killed and what it wrote up to one byte past the cap is returned.
+    fn capture_bytes(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        stdout_cap: Option<u64>,
+        limit: std::time::Duration,
+        what: &str,
+        on_limit: impl FnOnce(),
+    ) -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
+        use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
         let mut child = self
             .cmd()
-            .args(&args)
-            .stdin(Stdio::null())
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("run {} exec", self.bin))?;
+            .with_context(|| format!("run {} {}", self.bin, args[0]))?;
+        if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
+            // a few kilobytes, within a pipe's buffer; a client that went away early says so
+            // in its exit status, not in an EPIPE here
+            let _ = stdin.write_all(bytes);
+        }
         // read on threads of their own, so a full pipe never stops the command; detached, so a
         // process that keeps the pipe open past a kill cannot hold this one
-        let drain = |r: Option<Box<dyn Read + Send>>| {
+        let over = Arc::new(AtomicBool::new(false));
+        let drain = |r: Option<Box<dyn Read + Send>>, cap: Option<u64>| {
             let (tx, rx) = std::sync::mpsc::channel();
-            if let Some(mut r) = r {
+            if let Some(r) = r {
+                let over = over.clone();
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
-                    let _ = r.read_to_end(&mut buf);
+                    match cap {
+                        Some(cap) => {
+                            let _ = r.take(cap + 1).read_to_end(&mut buf);
+                            if buf.len() as u64 > cap {
+                                over.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        None => {
+                            let mut r = r;
+                            let _ = r.read_to_end(&mut buf);
+                        }
+                    }
                     let _ = tx.send(buf);
                 });
             }
@@ -658,21 +788,29 @@ impl Docker {
                 .stdout
                 .take()
                 .map(|r| Box::new(r) as Box<dyn Read + Send>),
+            stdout_cap,
         );
         let err = drain(
             child
                 .stderr
                 .take()
                 .map(|r| Box::new(r) as Box<dyn Read + Send>),
+            None,
         );
         let started = Instant::now();
-        let status = loop {
+        let code = loop {
             if let Some(st) = child.try_wait()? {
-                break st;
+                break st.code().unwrap_or(1);
+            }
+            if over.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break 1;
             }
             if started.elapsed() >= limit {
                 let _ = child.kill();
                 let _ = child.wait();
+                on_limit();
                 bail!(
                     "{what} did not finish within {}",
                     humantime::format_duration(limit)
@@ -682,14 +820,40 @@ impl Docker {
         };
         // what it wrote, once its pipes close; a child of it that holds them is not waited for
         let grace = std::time::Duration::from_secs(5);
-        let text = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
-            String::from_utf8_lossy(&rx.recv_timeout(grace).unwrap_or_default()).into_owned()
-        };
-        Ok(Captured {
-            code: status.code().unwrap_or(1),
-            stdout: text(out),
-            stderr: text(err),
-        })
+        let bytes =
+            |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(grace).unwrap_or_default();
+        Ok((code, bytes(out), bytes(err)))
+    }
+
+    /// #760: one file out of a container, as data: `docker cp <cid>:<path> -` reads the
+    /// container's filesystem from the Docker side and runs nothing in it. Ok(None) when there
+    /// is no regular file there: none at all, a directory, or a symbolic link (the archive holds
+    /// the link, not what it points at). What is there is the container's to choose, so at most
+    /// [`COPY_OUT_MAX`] of it is read, within `limit`.
+    pub fn copy_out(
+        &self,
+        cid: &str,
+        path: &str,
+        limit: std::time::Duration,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let args = ["cp".to_string(), format!("{cid}:{path}"), "-".to_string()];
+        let what = format!("docker cp of {path}");
+        let (code, tar, err) =
+            self.capture_bytes(&args, None, Some(COPY_OUT_MAX), limit, &what, || {})?;
+        if tar.len() as u64 > COPY_OUT_MAX {
+            bail!("{path} in the container is larger than {COPY_OUT_MAX} bytes");
+        }
+        if code != 0 {
+            let err = String::from_utf8_lossy(&err);
+            let err_l = err.to_lowercase();
+            // what Docker says now, and what older versions said
+            if err_l.contains("could not find the file") || err_l.contains("no such container:path")
+            {
+                return Ok(None);
+            }
+            bail!("{} cp {cid}:{path} failed: {}", self.bin, err.trim());
+        }
+        Ok(file_in_tar(&tar))
     }
 
     /// The gateway address of a Docker network (the bridge's `.1`), or None.
@@ -894,9 +1058,7 @@ impl Docker {
         let read = [
             "sh".to_string(),
             "-c".to_string(),
-            // no file is an empty configuration to the gateway (config::load), and so here
-            r#"f="${SEKIMORE_CONFIG_PATH:-/etc/sekimore/config.yml}"; [ -e "$f" ] || exit 0; cat "$f""#
-                .to_string(),
+            READ_GATEWAY_CONFIG.to_string(),
         ];
         let configured = match self.exec_capture(&st.gateway, None, &read) {
             Ok(c) if c.code == 0 => configured_sidecars(&c.stdout),
@@ -1312,6 +1474,67 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tar of what is at `name` under `dir`, as `tar` writes it (`format`: ustar, pax, gnu).
+    fn tar_of(dir: &Path, name: &str, format: &str) -> Vec<u8> {
+        // bsdtar (macOS) calls GNU's format `gnutar`
+        let gnu = Command::new("tar")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU tar"));
+        let format = if format == "gnu" && !gnu {
+            "gnutar"
+        } else {
+            format
+        };
+        let o = Command::new("tar")
+            .args(["--format", format, "-cf", "-", "-C"])
+            .arg(dir)
+            .arg(name)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{o:?}");
+        o.stdout
+    }
+
+    /// #760: `docker cp … -` gives one file as data: its bytes whatever header comes first; a
+    /// link, a directory or a stream cut short is no file.
+    #[test]
+    fn one_regular_file_comes_out_of_a_tar_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----\n";
+        std::fs::write(dir.path().join("id_ed25519"), body).unwrap();
+        let long = "a".repeat(120);
+        std::fs::write(dir.path().join(&long), "long\n").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.path().join("link")).unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        for format in ["ustar", "gnu", "pax"] {
+            let t = tar_of(dir.path(), "id_ed25519", format);
+            assert_eq!(
+                file_in_tar(&t).as_deref(),
+                Some(body.as_bytes()),
+                "{format}"
+            );
+            assert_eq!(file_in_tar(&t[..520]), None, "{format}: cut short");
+            assert_eq!(
+                file_in_tar(&tar_of(dir.path(), "link", format)),
+                None,
+                "{format}"
+            );
+            assert_eq!(
+                file_in_tar(&tar_of(dir.path(), "d", format)),
+                None,
+                "{format}"
+            );
+        }
+        // a name too long for ustar: an extended header first
+        for format in ["gnu", "pax"] {
+            let t = tar_of(dir.path(), &long, format);
+            assert_eq!(file_in_tar(&t).as_deref(), Some(&b"long\n"[..]), "{format}");
+        }
+        assert_eq!(file_in_tar(b""), None);
+        assert_eq!(file_in_tar(&[0u8; 100]), None);
+    }
 
     #[test]
     fn the_readiness_probe_falls_back_only_when_the_relay_has_none() {
