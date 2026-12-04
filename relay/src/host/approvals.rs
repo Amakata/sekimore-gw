@@ -79,7 +79,6 @@ const PLAIN: &[&str] = &[
     "stdin_open",
     "expose",
     "profiles",
-    "pull_policy",
     "platform",
     "scale",
     "shm_size",
@@ -265,6 +264,8 @@ pub struct Ctx<'a> {
     /// Their values on this host, longest first: never shown or recorded, wherever they land
     /// (the lines go to the gateway's database, which dev reads, before anyone answers)
     pub host_values: Vec<String>,
+    /// The repository of each service of sgw's own that runs an image (the gateway, a sidecar)
+    pub sgw_images: BTreeMap<String, String>,
 }
 
 impl Ctx<'_> {
@@ -273,6 +274,38 @@ impl Ctx<'_> {
             Some(h) => format!("(hidden {})", h(v)),
             None => "(hidden)".to_string(),
         }
+    }
+
+    /// Every string in `v` with the host's values in it hidden: before the lines are made, so
+    /// no form a value takes in them (JSON's escapes, ours) shows it.
+    fn mask_tree(&self, v: &mut Value) {
+        match v {
+            Value::String(s) => {
+                for h in &self.host_values {
+                    if s.contains(h.as_str()) {
+                        *s = s.replace(h.as_str(), &self.hidden(h));
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| self.mask_tree(x)),
+            Value::Object(m) => {
+                let keys: Vec<String> = m.keys().cloned().collect();
+                for k in keys {
+                    let mut val = m.remove(&k).unwrap_or(Value::Null);
+                    self.mask_tree(&mut val);
+                    let mut key = Value::String(k);
+                    self.mask_tree(&mut key);
+                    m.insert(key.as_str().unwrap_or_default().to_string(), val);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether `image` is one of sgw's (its services', or any of its publisher's).
+    fn names_sgws(&self, image: &str) -> bool {
+        let repo = repo_of(image);
+        repo.starts_with(SGW_PUBLISHER) || self.sgw_images.values().any(|r| r == repo)
     }
 
     /// `line` with every value of the host's in it hidden.
@@ -287,6 +320,9 @@ impl Ctx<'_> {
         out
     }
 }
+
+/// Where sgw's images are published: a project's image under this name stands in for one of them.
+const SGW_PUBLISHER: &str = "ghcr.io/amakata/";
 
 /// A value shorter than this is not hidden where it appears: it would cut through other text
 /// ("1", "on"), and is no secret.
@@ -597,6 +633,25 @@ fn facts(cfg: &Value, ctx: &Ctx, host: &Host) -> Vec<Fact> {
         };
         // its networks, and how it is on each (an alias can take another's name there). A
         // service of the project's own only on internal-net, as is, reaches no more than dev
+        // an image by the name of one of sgw's: built here (`build` with `pull_policy: build`),
+        // it is what the gateway starts from next
+        if let Some(i) = svc
+            .get("image")
+            .and_then(Value::as_str)
+            .filter(|i| ctx.names_sgws(i))
+        {
+            push("image", i.to_string());
+        }
+        for t in svc
+            .pointer("/build/tags")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|t| ctx.names_sgws(t))
+        {
+            push("build", format!("tags {t}"));
+        }
         let nets = svc.get("networks").and_then(Value::as_object);
         let plain_internal = nets.is_some_and(|n| {
             n.len() == 1
@@ -688,7 +743,12 @@ pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx)
         hide: ctx.hide,
         host_vars: BTreeSet::new(),
         host_values: Vec::new(),
+        sgw_images: ctx.sgw_images.clone(),
     };
+    let (mut merged, mut baseline) = (merged.clone(), baseline.clone());
+    ctx.mask_tree(&mut merged);
+    ctx.mask_tree(&mut baseline);
+    let (merged, baseline) = (&merged, &baseline);
     let base = facts(baseline, &base_ctx, host);
     let mut mine = facts(merged, ctx, host);
     // what only the project's side has: the host's variables, and a bind of the project's
@@ -786,6 +846,10 @@ pub struct Checked {
     pub gateway: Option<String>,
     /// The project's root on the host: what an approval is signed for
     pub root: PathBuf,
+    /// The compose project's name
+    pub proj: String,
+    /// The repository of each service of sgw's own that runs an image
+    pub sgw_images: BTreeMap<String, String>,
 }
 
 /// The `DEVCONTAINER_ID` in an env file's text (the last one, unquoted).
@@ -1048,6 +1112,17 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             })
             .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
         let (volume, image) = approvals_home(&b);
+        let sgw_images: BTreeMap<String, String> = b
+            .get("services")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name.as_str() != DEV)
+            .filter_map(|(name, svc)| {
+                let image = svc.get("image").and_then(Value::as_str)?;
+                Some((name.clone(), repo_of(image).to_string()))
+            })
+            .collect();
         let key = super::hostkey::key(&project.root, true)?;
         let hide = |v: &str| key.as_ref().map(|k| k.tag(v)).unwrap_or_default();
         let ctx = Ctx {
@@ -1061,6 +1136,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             hide: Some(&hide),
             host_vars,
             host_values,
+            sgw_images: sgw_images.clone(),
         };
         Ok(Checked {
             unsafe_: unsafe_settings(&m, &b, &Host::of(project), &ctx),
@@ -1068,6 +1144,8 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             image,
             gateway: gateway.clone(),
             root: project.root.clone(),
+            proj: proj.clone(),
+            sgw_images,
         })
     })();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1142,6 +1220,48 @@ fn oneshot(
     Ok(out.stdout)
 }
 
+/// `image` (a name or an id) as `<repo>@sha256:…`: the digest the registry of `repo` gave it on
+/// this host. None for one built or tagged here.
+fn registry_digest(docker: &Docker, image: &str, repo: &str) -> Option<String> {
+    let out = docker
+        .run_capture(
+            &[
+                "image".into(),
+                "inspect".into(),
+                "--format".into(),
+                "{{json .RepoDigests}}".into(),
+                image.to_string(),
+            ],
+            None,
+        )
+        .ok()
+        .filter(|o| o.code == 0)?;
+    let digests: Vec<String> = serde_json::from_str(out.stdout.trim()).ok()?;
+    digests
+        .into_iter()
+        .find(|d| d.split_once('@').is_some_and(|(r, _)| r == repo))
+}
+
+/// The services of sgw's own (not dev) whose running container's image did not come from its
+/// registry: one built or tagged on this host under the name sgw's files run.
+fn built_here(docker: &Docker, c: &Checked) -> anyhow::Result<Vec<String>> {
+    let mut out = BTreeSet::new();
+    for (service, cid) in docker.running_containers_of(&c.proj)? {
+        let Some(repo) = c.sgw_images.get(&service) else {
+            continue;
+        };
+        let image = docker.inspect(&cid, "{{.Image}}")?;
+        if registry_digest(docker, &image, repo).is_none() {
+            out.insert(format!(
+                "{} ({})",
+                escape(&service),
+                t("sgw.approvals.built_here")
+            ));
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
 /// `image`'s repository, without its tag or digest.
 fn repo_of(image: &str) -> &str {
     let image = image.split_once('@').map_or(image, |(r, _)| r);
@@ -1155,26 +1275,7 @@ fn repo_of(image: &str) -> &str {
 /// a build or `docker tag` put here has none, and is pulled first. Run with `--pull never`, so no
 /// registry is asked at every check (offline, it went on asking).
 fn pinned_image(docker: &Docker, image: &str) -> anyhow::Result<String> {
-    let repo = repo_of(image);
-    let find = || -> Option<String> {
-        let out = docker
-            .run_capture(
-                &[
-                    "image".into(),
-                    "inspect".into(),
-                    "--format".into(),
-                    "{{json .RepoDigests}}".into(),
-                    image.to_string(),
-                ],
-                None,
-            )
-            .ok()
-            .filter(|o| o.code == 0)?;
-        let digests: Vec<String> = serde_json::from_str(out.stdout.trim()).ok()?;
-        digests
-            .into_iter()
-            .find(|d| d.split_once('@').is_some_and(|(r, _)| r == repo))
-    };
+    let find = || registry_digest(docker, image, repo_of(image));
     if let Some(p) = find() {
         return Ok(p);
     }
@@ -1530,7 +1631,11 @@ impl Gate<'_> {
         if c.unsafe_.hash == hash {
             // the files could have been others while `up` read them, and put back since: what
             // runs must have been made from these. dev is made by Dev Containers, not here
-            let moved = match c.gateway.as_deref().map(|g| drift(self.docker, g)) {
+            let moved = match c.gateway.as_deref().map(|g| {
+                let mut m = drift(self.docker, g)?;
+                m.extend(built_here(self.docker, &c)?);
+                anyhow::Ok(m)
+            }) {
                 None => return 0,
                 Some(Ok(m)) => m,
                 Some(Err(e)) => {
@@ -1659,7 +1764,8 @@ fn drift(docker: &Docker, gateway: &str) -> anyhow::Result<Vec<String>> {
 pub fn verify(docker: &Docker, project: &Project, gateway: &str) -> anyhow::Result<Said> {
     let c = check(docker, project, Files::Running(gateway))?;
     observe(&c, docker, &project.name());
-    let moved = drift(docker, gateway)?;
+    let mut moved = drift(docker, gateway)?;
+    moved.extend(built_here(docker, &c)?);
     if !moved.is_empty() {
         return Ok(Said::Drift(moved));
     }
