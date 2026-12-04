@@ -92,7 +92,7 @@ async fn one(
     let mut parent: Option<String> = None;
     for part in parts {
         let ids: Vec<String> = api
-            .page_ids_by_title(space, part)
+            .page_ids_by_title_once(space, part)
             .await?
             .into_iter()
             .filter(|id| valid_id(id))
@@ -105,7 +105,7 @@ async fn one(
         // what the service matched is read back: the title exactly, the space, the parent
         let mut hits = Vec::new();
         for id in ids {
-            let Some(p) = api.page(&id, false).await? else {
+            let Some(p) = api.page_once(&id).await? else {
                 continue;
             };
             if p.title == *part

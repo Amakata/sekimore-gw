@@ -74,6 +74,48 @@ pub fn kinds_named() -> String {
 pub const CALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(110);
 const _: () = assert!(CALL_DEADLINE.as_secs() + 5 <= super::sidecar::CALL_TIMEOUT.as_secs());
 
+/// #739: the most requests one `/verify` has in flight: its targets are checked side by side,
+/// within the rate the sidecar shares with the agent's commands.
+pub const VERIFY_AT_ONCE: usize = 4;
+
+/// #739: `futs` run `at_once` at a time, the answers in their order.
+pub async fn in_order<F: std::future::Future>(
+    at_once: usize,
+    futs: impl IntoIterator<Item = F>,
+) -> Vec<F::Output> {
+    use futures_util::StreamExt;
+    futures_util::stream::iter(futs)
+        .buffered(at_once.max(1))
+        .collect()
+        .await
+}
+
+/// #739: one of a `/verify`'s side-by-side requests, boxed: async_trait's `Send` bound and a
+/// closure's lifetimes do not meet otherwise.
+pub type Boxed<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, WireError>> + Send + 'a>>;
+
+/// #739: one target's resolution, for [`Builtin::resolve_each`].
+pub type BoxedResolve<'a> = Boxed<'a, Resolved>;
+
+/// #739: `make`'s requests, a few at once ([`Upstream::at_once`]), the answers in their order.
+/// When the pace refused one as too many at once (the agent took turns meanwhile), they are
+/// all asked again, one at a time, as before #739.
+pub async fn paced_in_order<'a, T>(
+    up: &Upstream,
+    make: impl Fn() -> Vec<Boxed<'a, T>>,
+) -> Vec<Result<T, WireError>> {
+    let at_once = up.at_once();
+    let got = in_order(at_once, make()).await;
+    let refused = got
+        .iter()
+        .any(|r| matches!(r, Err(e) if e.status == hyper::StatusCode::TOO_MANY_REQUESTS.as_u16()));
+    if at_once > 1 && refused {
+        return in_order(1, make()).await;
+    }
+    got
+}
+
 /// The largest upstream answer a built-in reads.
 pub const UPSTREAM_CAP: usize = 16 * 1024 * 1024;
 
@@ -153,6 +195,28 @@ pub trait Builtin: Send + Sync + 'static {
             ..Resolved::default()
         })
     }
+    /// #739: on `/verify`, [`Builtin::resolve`] for each of `targets`, in their order: a few at
+    /// once ([`paced_in_order`]). A kind may share what it reads between them
+    async fn resolve_each(
+        &self,
+        call: &Call<'_>,
+        targets: &[&WireTarget],
+    ) -> Vec<Result<Resolved, WireError>> {
+        paced_in_order(call.upstream, || {
+            let mut futs: Vec<BoxedResolve<'_>> = Vec::new();
+            for &t in targets {
+                futs.push(Box::pin(async move {
+                    let one = Call {
+                        target: Some(t),
+                        ..*call
+                    };
+                    self.resolve(&one).await
+                }));
+            }
+            futs
+        })
+        .await
+    }
 }
 
 /// #717: a target's settings, resolved: the `/resolve` reply's data.
@@ -206,15 +270,16 @@ async fn resolve_targets(
     call: &Call<'_>,
     targets: &[WireTarget],
 ) -> Result<Vec<TargetNames>, WireError> {
+    let named: Vec<&WireTarget> = targets
+        .iter()
+        .filter(|t| kind.resolves(&t.settings))
+        .collect();
+    // #739: side by side; the first target that fails, in their order, is the answer
     let mut out = Vec::new();
-    for t in targets.iter().filter(|t| kind.resolves(&t.settings)) {
-        let one = Call {
-            target: Some(t),
-            ..*call
-        };
+    for (t, resolved) in named.iter().zip(kind.resolve_each(call, &named).await) {
         out.push(TargetNames {
             name: t.name.clone(),
-            resolved: kind.resolve(&one).await?,
+            resolved: resolved?,
         });
     }
     Ok(out)
@@ -452,6 +517,14 @@ impl Upstream {
             started: std::time::Instant::now(),
             pace: None,
         })
+    }
+
+    /// #739: how many of a `/verify`'s checks may be asked at once: [`VERIFY_AT_ONCE`], fewer
+    /// at a rate that would make the last of them wait past its turn.
+    pub fn at_once(&self) -> usize {
+        self.pace
+            .as_ref()
+            .map_or(VERIFY_AT_ONCE, |p| p.at_once(VERIFY_AT_ONCE))
     }
 
     /// #718: every request paced by the sidecar's bucket.
@@ -1114,6 +1187,58 @@ pub async fn run(listener: tokio::net::UnixListener, server: Arc<Server>) -> any
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #739: side by side, the answers in order; a request the pace refused as too many at
+    /// once has them all asked again, one at a time, and that is the answer.
+    #[tokio::test]
+    async fn paced_requests_fall_back_to_one_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let up = Upstream::new(None, None, None).await.unwrap();
+        let now = AtomicUsize::new(0);
+        // the most in flight, by round
+        let most: [AtomicUsize; 3] = Default::default();
+        let round = AtomicUsize::new(0);
+        let refuse_first = std::sync::atomic::AtomicBool::new(true);
+        let make = || {
+            let r = round.fetch_add(1, Ordering::SeqCst);
+            let refuse = refuse_first.load(Ordering::SeqCst) && r == 0;
+            let (now, most) = (&now, &most);
+            (0..6usize)
+                .map(move |k| -> Boxed<'_, (usize, usize)> {
+                    Box::pin(async move {
+                        let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                        most[r].fetch_max(n, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        now.fetch_sub(1, Ordering::SeqCst);
+                        if refuse && k == 3 {
+                            return Err(WireError {
+                                status: 429,
+                                message: "too many calls to Jira at once".into(),
+                            });
+                        }
+                        Ok((r, k))
+                    })
+                })
+                .collect()
+        };
+        let got: Vec<(usize, usize)> = paced_in_order(&up, make)
+            .await
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(got, (0..6).map(|k| (1, k)).collect::<Vec<_>>());
+        assert_eq!(most[0].load(Ordering::SeqCst), VERIFY_AT_ONCE);
+        assert_eq!(
+            most[1].load(Ordering::SeqCst),
+            1,
+            "the second round one at a time"
+        );
+        // nothing refused: one round
+        refuse_first.store(false, Ordering::SeqCst);
+        round.store(2, Ordering::SeqCst);
+        assert!(paced_in_order(&up, make).await.iter().all(Result::is_ok));
+        assert_eq!(round.load(Ordering::SeqCst), 3);
+    }
 
     /// Every kind's describe passes the gateway's own check, under any name, with its targets.
     #[test]

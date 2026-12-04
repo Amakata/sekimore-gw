@@ -77,7 +77,11 @@ pub enum Command {
     #[command(about = t("cli.config_cmd"))]
     Config,
     #[command(about = t("cli.check"))]
-    Check,
+    Check {
+        /// #739: how long each step took, on stderr
+        #[arg(long, help = t("cli.check.timing"))]
+        timing: bool,
+    },
     #[command(name = "redact-test", about = t("cli.redact_test"))]
     RedactTest {
         #[arg(long, help = t("cli.redact_test.sidecar"))]
@@ -256,7 +260,7 @@ pub async fn run(cli: Cli) -> i32 {
             .await
             .map(|_| 0),
         Command::Config => operator::config(&cli.config).await.map(|_| 0),
-        Command::Check => operator::check(&cli.config).await,
+        Command::Check { timing } => operator::check(&cli.config, timing).await,
         Command::RedactTest { sidecar, file } => {
             operator::redact_test(&cli.config, sidecar.as_deref(), &file)
         }

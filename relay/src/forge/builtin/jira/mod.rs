@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::attachment as att;
 use super::since::{self, Who};
-use super::{Builtin, Call, Outcome};
+use super::{paced_in_order, Boxed, Builtin, Call, Outcome};
 use crate::forge::command::{ArgKind, ArgSpec, CommandSpec};
 use crate::forge::sidecar::WireError;
 use crate::forge::target::{
@@ -2986,36 +2986,43 @@ impl Builtin for Jira {
         targets: &[WireTarget],
     ) -> Result<(), WireError> {
         let api = Api::new(call)?;
+        // #739: the targets' projects are read side by side; what is said, in their order
+        let api = &api;
+        let make = || {
+            let mut each: Vec<Boxed<'_, Option<String>>> = Vec::new();
+            for wt in targets {
+                each.push(Box::pin(async move {
+                let t = match Target::read(&wt.settings) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(Some(format!("target {}: {e}", wt.name))),
+                };
+                let (status, v) = api
+                    .send(Method::GET, &format!("/project/{}", t.project), None)
+                    .await?;
+                if !(200..300).contains(&status) {
+                    if status == 401 || status == 429 {
+                        return Err(upstream_error(status, &v, "the project"));
+                    }
+                    return Ok(Some(format!(
+                        "target {}: project {} does not exist, or the sidecar's account cannot see it ({status})",
+                        wt.name, t.project
+                    )));
+                }
+                let names = t.type_names(CREATE);
+                if names.is_empty() {
+                    return Ok(None);
+                }
+                let list = v["issueTypes"].as_array().cloned().unwrap_or_default();
+                Ok(Types::resolve(&names, &list)
+                    .err()
+                    .map(|e| format!("target {}: {e}", wt.name)))
+            }));
+            }
+            each
+        };
         let mut wrong: Vec<String> = Vec::new();
-        for wt in targets {
-            let t = match Target::read(&wt.settings) {
-                Ok(t) => t,
-                Err(e) => {
-                    wrong.push(format!("target {}: {e}", wt.name));
-                    continue;
-                }
-            };
-            let (status, v) = api
-                .send(Method::GET, &format!("/project/{}", t.project), None)
-                .await?;
-            if !(200..300).contains(&status) {
-                if status == 401 || status == 429 {
-                    return Err(upstream_error(status, &v, "the project"));
-                }
-                wrong.push(format!(
-                    "target {}: project {} does not exist, or the sidecar's account cannot see it ({status})",
-                    wt.name, t.project
-                ));
-                continue;
-            }
-            let names = t.type_names(CREATE);
-            if names.is_empty() {
-                continue;
-            }
-            let list = v["issueTypes"].as_array().cloned().unwrap_or_default();
-            if let Err(e) = Types::resolve(&names, &list) {
-                wrong.push(format!("target {}: {e}", wt.name));
-            }
+        for said in paced_in_order(call.upstream, make).await {
+            wrong.extend(said?);
         }
         if wrong.is_empty() {
             return Ok(());
