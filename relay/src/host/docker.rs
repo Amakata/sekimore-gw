@@ -641,38 +641,52 @@ impl Docker {
             secs.to_string(),
         ]);
         args.extend(argv.iter().cloned());
-        self.capture_within(&args, &[], None, limit, what, || {})
+        self.capture_within(&args, None, limit, what, || {})
     }
 
     /// #760: `docker run` with `run_args` (everything after `run`), given at most `limit` like
-    /// [`Docker::exec_capture_within`]. `input` goes down its stdin, which is then closed; `env`
-    /// is set on the docker client only, so that a `-e NAME` without a value hands it on and the
-    /// value appears in no argv. The container must be named `name`: past the limit it is
-    /// removed, since killing the client leaves it running.
+    /// [`Docker::exec_capture_within`]. `input` goes down its stdin, which is then closed. The
+    /// container must be named `name`: past the limit it is stopped (SIGTERM lets the probe's
+    /// shell undo what it did, the route probe's route) and removed, since killing the client
+    /// leaves it running; each of those is given a limit of its own.
     pub fn run_capture_within(
         &self,
         run_args: &[String],
         name: &str,
         input: &[u8],
-        env: &[(&str, &str)],
         limit: std::time::Duration,
         what: &str,
     ) -> anyhow::Result<Captured> {
         let mut args: Vec<String> = vec!["run".into()];
         args.extend(run_args.iter().cloned());
-        self.capture_within(&args, env, Some(input), limit, what, || {
-            // stop first: SIGTERM lets the probe's shell undo what it did (the route probe's
-            // route); then make sure it is gone
-            for args in [["stop", "-t", "2", name], ["rm", "-f", "--", name]] {
-                let _ = self
-                    .cmd()
-                    .args(args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+        self.capture_within(&args, Some(input), limit, what, || {
+            let secs = std::time::Duration::from_secs;
+            self.quietly_within(&["stop", "-t", "2", name], secs(15));
+            self.quietly_within(&["rm", "-f", "--", name], secs(10));
         })
+    }
+
+    /// docker with `args`, its output thrown away, killed if it is still running after `limit`.
+    fn quietly_within(&self, args: &[&str], limit: std::time::Duration) {
+        let Ok(mut child) = self
+            .cmd()
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        while matches!(child.try_wait(), Ok(None)) {
+            if started.elapsed() >= limit {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = child.wait();
     }
 
     /// #739: docker with `args`, both outputs captured, given at most `limit`: `input` on its
@@ -681,18 +695,37 @@ impl Docker {
     fn capture_within(
         &self,
         args: &[String],
-        env: &[(&str, &str)],
         input: Option<&[u8]>,
         limit: std::time::Duration,
         what: &str,
         on_limit: impl FnOnce(),
     ) -> anyhow::Result<Captured> {
+        let (code, out, err) = self.capture_bytes(args, input, None, limit, what, on_limit)?;
+        Ok(Captured {
+            code,
+            stdout: String::from_utf8_lossy(&out).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
+        })
+    }
+
+    /// [`Docker::capture_within`]'s bytes; with `stdout_cap`, a client that writes more than that
+    /// is killed and what it wrote up to one byte past the cap is returned.
+    fn capture_bytes(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        stdout_cap: Option<u64>,
+        limit: std::time::Duration,
+        what: &str,
+        on_limit: impl FnOnce(),
+    ) -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
         use std::io::Read;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         use std::time::Instant;
         let mut child = self
             .cmd()
             .args(args)
-            .envs(env.iter().copied())
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -709,12 +742,25 @@ impl Docker {
         }
         // read on threads of their own, so a full pipe never stops the command; detached, so a
         // process that keeps the pipe open past a kill cannot hold this one
-        let drain = |r: Option<Box<dyn Read + Send>>| {
+        let over = Arc::new(AtomicBool::new(false));
+        let drain = |r: Option<Box<dyn Read + Send>>, cap: Option<u64>| {
             let (tx, rx) = std::sync::mpsc::channel();
-            if let Some(mut r) = r {
+            if let Some(r) = r {
+                let over = over.clone();
                 std::thread::spawn(move || {
                     let mut buf = Vec::new();
-                    let _ = r.read_to_end(&mut buf);
+                    match cap {
+                        Some(cap) => {
+                            let _ = r.take(cap + 1).read_to_end(&mut buf);
+                            if buf.len() as u64 > cap {
+                                over.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        None => {
+                            let mut r = r;
+                            let _ = r.read_to_end(&mut buf);
+                        }
+                    }
                     let _ = tx.send(buf);
                 });
             }
@@ -725,17 +771,24 @@ impl Docker {
                 .stdout
                 .take()
                 .map(|r| Box::new(r) as Box<dyn Read + Send>),
+            stdout_cap,
         );
         let err = drain(
             child
                 .stderr
                 .take()
                 .map(|r| Box::new(r) as Box<dyn Read + Send>),
+            None,
         );
         let started = Instant::now();
-        let status = loop {
+        let code = loop {
             if let Some(st) = child.try_wait()? {
-                break st;
+                break st.code().unwrap_or(1);
+            }
+            if over.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break 1;
             }
             if started.elapsed() >= limit {
                 let _ = child.kill();
@@ -750,43 +803,31 @@ impl Docker {
         };
         // what it wrote, once its pipes close; a child of it that holds them is not waited for
         let grace = std::time::Duration::from_secs(5);
-        let text = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
-            String::from_utf8_lossy(&rx.recv_timeout(grace).unwrap_or_default()).into_owned()
-        };
-        Ok(Captured {
-            code: status.code().unwrap_or(1),
-            stdout: text(out),
-            stderr: text(err),
-        })
+        let bytes =
+            |rx: std::sync::mpsc::Receiver<Vec<u8>>| rx.recv_timeout(grace).unwrap_or_default();
+        Ok((code, bytes(out), bytes(err)))
     }
 
     /// #760: one file out of a container, as data: `docker cp <cid>:<path> -` reads the
     /// container's filesystem from the Docker side and runs nothing in it. Ok(None) when there
     /// is no regular file there: none at all, a directory, or a symbolic link (the archive holds
-    /// the link, not what it points at).
-    /// What is there is the container's to choose, so at most [`COPY_OUT_MAX`] of it is read.
-    pub fn copy_out(&self, cid: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        use std::io::Read;
-        let mut child = self
-            .cmd()
-            .args(["cp", &format!("{cid}:{path}"), "-"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("run {} cp", self.bin))?;
-        let mut tar = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            out.take(COPY_OUT_MAX + 1).read_to_end(&mut tar)?;
-        }
+    /// the link, not what it points at). What is there is the container's to choose, so at most
+    /// [`COPY_OUT_MAX`] of it is read, within `limit`.
+    pub fn copy_out(
+        &self,
+        cid: &str,
+        path: &str,
+        limit: std::time::Duration,
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let args = ["cp".to_string(), format!("{cid}:{path}"), "-".to_string()];
+        let what = format!("docker cp of {path}");
+        let (code, tar, err) =
+            self.capture_bytes(&args, None, Some(COPY_OUT_MAX), limit, &what, || {})?;
         if tar.len() as u64 > COPY_OUT_MAX {
-            let _ = child.kill();
-            let _ = child.wait();
             bail!("{path} in the container is larger than {COPY_OUT_MAX} bytes");
         }
-        let o = child.wait_with_output()?;
-        if !o.status.success() {
-            let err = String::from_utf8_lossy(&o.stderr);
+        if code != 0 {
+            let err = String::from_utf8_lossy(&err);
             let err_l = err.to_lowercase();
             // what Docker says now, and what older versions said
             if err_l.contains("could not find the file") || err_l.contains("no such container:path")

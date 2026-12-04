@@ -195,14 +195,17 @@ async fn the_verify_api_probe_renews_an_expired_token_as_dev_would() {
         .env("SEKIMORE_ENV_OVERRIDE", "1")
         .env("SEKIMORE_ENDPOINT", format!("http://{}", f.addr))
         .env("SEKIMORE_RELAYS_FILE", tmp.path().join("relays.json"))
-        .env("SEKIMORE_TOKEN", "skm_stale")
+        .env("SEKIMORE_TOKEN_LABEL", "sgw-verify")
         .env("SEKIMORE_TOKEN_EXPIRES", "2020-01-01T00:00:00Z")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let out = tokio::task::spawn_blocking(move || {
         let mut child = c.spawn().unwrap();
-        child.stdin.take().unwrap().write_all(&private).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"skm_stale\n").unwrap();
+        stdin.write_all(&private).unwrap();
+        drop(stdin);
         child.wait_with_output().unwrap()
     })
     .await
@@ -220,4 +223,7 @@ async fn the_verify_api_probe_renews_an_expired_token_as_dev_would() {
     assert!(!tmp.path().join("k").exists());
     let env = std::fs::read_to_string(tmp.path().join("env")).unwrap();
     assert!(env.contains("SEKIMORE_TOKEN=skm_"), "{env}");
+    // registered as verify's, not as dev's host
+    let audit = std::fs::read_to_string(&f.audit_path).unwrap();
+    assert!(audit.contains("\"client_label\":\"sgw-verify\""), "{audit}");
 }

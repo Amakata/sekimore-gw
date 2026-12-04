@@ -46,6 +46,22 @@ fi
 # #760: the relay's host key, read off its key file in the gateway
 case "$*" in *" ssh-keygen -y -f /data/relay/host_key")
   echo "ssh-ed25519 AAAAC3NzaFAKEhostkey sekimore-relay host key"; exit 0 ;; esac
+# #760: the gateway's Web UI asked inside the gateway (`sh -c <in-gateway GET> sh <perl> <path>`):
+# its relay as /api/relay/config reports it (FAKE_RELAY_JSON replaces it; a project relaying
+# github.com for o/r on 22), and its policy with FAKE_FULL: /api/config (FAKE_API_CONFIG),
+# /api/proxy-env (FAKE_PROXY_ENV), /api/domains/allowed (FAKE_ALLOWED)
+if [ "$1" = exec ]; then
+  case "$*" in *'http 127.0.0.1 "${{SEKIMORE_WEB_PORT:-8080}}"'*)
+    rj='{{"enabled":true,"api_listen":"0.0.0.0:8420","state_dir":"/data/relay","repos":[{{"name":"o/r","host":"github.com"}}],"upstreams":[{{"domain":"github.com","ssh_port":22,"default":true}}]}}'
+    case "${{@: -1}}" in
+      /api/relay/config) printf '%s' "${{FAKE_RELAY_JSON-$rj}}" ;;
+      /api/config) ac='{{}}'; [ -n "${{FAKE_FULL:-}}" ] && printf '%s' "${{FAKE_API_CONFIG:-$ac}}" ;;
+      /api/proxy-env) printf '%s' "${{FAKE_PROXY_ENV:-}}" ;;
+      /api/domains/allowed) printf '%s' "${{FAKE_ALLOWED:-}}" ;;
+    esac
+    exit 0 ;;
+  esac
+fi
 # #760: a file out of dev (`docker cp <cid>:<path> -`), as a tar: from FAKE_DEV_ROOT's home/ and
 # env when set, else a dev that agent-setup set up (a key, a token)
 if [ "$1" = cp ]; then
@@ -64,14 +80,13 @@ if [ "$1" = cp ]; then
   exec tar -cf - -C "$(dirname "$src")" "$(basename "$src")"
 fi
 # #760: a probe container in dev's network (`docker run … sh -c <script> sh <args>`). Its stdin
-# and the token the docker client hands on are logged. With FAKE_FULL the network behaves:
-# the relay answers at the gateway's address (172.18.0.2) on the ports in its config, for the
-# host key it holds and dev's key and token; anything else is refused. Without it, a probe says
-# nothing and exits 0. FAKE_RUN_125 names a word of a probe Docker cannot start
+# is logged. With FAKE_FULL the network behaves: the relay answers at the gateway's address
+# (172.18.0.2) on the port the gateway reports, for the host key it holds and dev's key and
+# token (on stdin); anything else is refused. The route, egress and ping probes say
+# FAKE_ROUTE, FAKE_EGRESS and FAKE_ICMP (blocked, blocked, silent). Without FAKE_FULL a probe
+# says nothing and exits 0. FAKE_RUN_125 names a word of a probe Docker cannot start
 if [ "$1" = run ]; then
   in=$(cat); printf 'RUNSTDIN: %s\n' "${{in//$'\n'/\\n}}" >> "{log}"
-  case " $* " in *" -e SEKIMORE_TOKEN "*)
-    printf 'RUNENV: SEKIMORE_TOKEN=%s\n' "${{SEKIMORE_TOKEN-unset}}" >> "{log}" ;; esac
   [ -n "${{FAKE_RUN_125:-}}" ] && case "$*" in *"$FAKE_RUN_125"*)
     echo "docker: Error response from daemon: No such image: sha256:abc." >&2; exit 125 ;; esac
   a=("$@"); s=; r=()
@@ -83,22 +98,25 @@ if [ "$1" = run ]; then
   case $s in
     *git-upload-pack*)
       if [ "${{r[0]}} ${{r[1]}} ${{r[2]}}" = "sekimore-relay ssh-ed25519 AAAAC3NzaFAKEhostkey 172.18.0.2 22" ] && case $in in "$key"*) true ;; *) false ;; esac; then
-        [ "${{r[3]}}" = o/r ] && {{ printf '003fabc HEAD\n0000'; exit 0; }}
+        [ "${{r[3]}}" = o/r ] && {{ printf '000dabc HEAD\n0000'; exit 0; }}
         echo "ERROR: repository \"${{r[3]}}\" is not in project \"p\"" >&2; exit 1
       fi
       echo "Host key verification failed." >&2; exit 255 ;;
     *"exec sgw-agent"*)
       case " $* " in *" SEKIMORE_ENDPOINT=http://172.18.0.2:8420 "*) ;; *)
         echo "sgw-agent: cannot reach the gateway" >&2; exit 1 ;; esac
-      [ "${{SEKIMORE_TOKEN-}}" = skm_fake ] || {{ echo "sgw-agent: unknown token" >&2; exit 1; }}
+      [ "${{in%%$'\n'*}}" = skm_fake ] || {{ echo "sgw-agent: unknown token" >&2; exit 1; }}
       [ "${{r[0]}}" = whoami ] && echo "permissions: pr:read"; exit 0 ;;
     *"s_client -quiet"*)
       [ "${{r[*]}}" = "172.18.0.2 443 api.github.com" ] && {{ printf 'HTTP/1.1 200 OK\r\nServer: x\r\n\r\n{{}}'; exit 0; }}
       echo "connect: Connection refused" >&2; exit 1 ;;
     *" http "*) [ "${{r[1]}} ${{r[2]}}" = "172.18.0.2 8080" ] || exit 7; exit 0 ;;
-    *" icmp "*) echo "${{FAKE_ICMP:-silent}}"; exit 0 ;;
-    *"ip route replace"*) echo blocked; exit 0 ;;
-    *" dns "*) echo blocked; exit 0 ;;
+    *" icmp "*) echo "${{FAKE_ICMP-silent}}"; exit 0 ;;
+    *"ip route replace"*) echo "${{FAKE_ROUTE-blocked}}"; exit 0 ;;
+    *' dns "$2"'*)
+      # FAKE_EGRESS for each name, or `relayed:<name>` for names the gateway relays
+      case " ${{FAKE_RELAYED:-}} " in *" ${{r[2]}} "*) echo relayed; exit 0 ;; esac
+      echo "${{FAKE_EGRESS-blocked}}"; exit 0 ;;
   esac
   exit 0
 fi
@@ -147,9 +165,7 @@ case "$*" in *"-u vscode cid123 sekimore-relay --version"*) echo "sekimore-relay
 # #362: the store's state word, for the unlock step
 case "$*" in *"sekimore-relay store-status"*) echo "${{FAKE_STORE:-unlocked}}"; exit 0 ;; esac
 # #480: the gateway's config.yml, and the services the compose declares
-# (#760: a git-relay project with one repository when the test says nothing)
-dc='domain_handlers:\n  github.com: {{ handler: git-relay }}\nrelay:\n  project:\n    name: p\n    repos:\n      - {{ name: o/r, mode: read-only }}\n'
-case "$*" in *SEKIMORE_CONFIG_PATH*) printf '%b' "${{FAKE_CONFIG-$dc}}"; exit 0 ;; esac
+case "$*" in *SEKIMORE_CONFIG_PATH*) printf '%b' "${{FAKE_CONFIG:-}}"; exit 0 ;; esac
 case "$*" in *"config --format json"*|*"config --services"*)
   [ -n "${{FAKE_COMPOSE_FAIL:-}}" ] && {{ echo "no configuration file provided: not found" >&2; exit 1; }} ;; esac
 case "$*" in *"config --services"*) printf '%b' "${{FAKE_SERVICES:-}}"; exit 0 ;; esac
@@ -1287,7 +1303,7 @@ fn verify_reports_every_item_with_its_ledger_rows() {
         "OK   dev: only the gateway's filtered signing key may be reachable (dev's own answer) [dev.signing]",
         "== dev: /etc/resolv.conf names the gateway (dev's own answer) [dev.dns]",
         "OK   gateway: the secret store [operator.store]",
-        "OK   dev: git ls-remote through the relay (first repo of the project) [dev.relay.ssh, relay.ssh.upstream]",
+        "== dev: git ls-remote through the relay (first repo of the project) [dev.relay.ssh, relay.ssh.upstream]",
         "== dev: a root process must not route past the gateway (host-side FORWARD rules, gateway 0.2.37) [dev.egress.route_past_gateway]",
     ] {
         assert!(
@@ -4045,9 +4061,9 @@ fn what_root_writes_in_dev_changes_no_verdict() {
 
     let log = log(&f);
     let runs: Vec<&str> = log.lines().filter(|l| l.starts_with("run ")).collect();
-    // whoami, pr list, the two git probes, HTTPS, the Web UI's config and proxy-env, the route,
-    // the host
-    assert_eq!(runs.len(), 9, "{log}");
+    // whoami, pr list, the two git probes, HTTPS, the Web UI's config as dev reads it, the
+    // route, the host
+    assert_eq!(runs.len(), 8, "{log}");
     for l in &runs {
         assert!(
             l.starts_with("run --rm -i --name sgw-verify-")
@@ -4083,16 +4099,34 @@ fn what_root_writes_in_dev_changes_no_verdict() {
             "{l}"
         );
     }
-    // the key went down the git and API probes' stdin, the token to the API probes only
-    assert!(
-        log.contains("RUNSTDIN: -----BEGIN OPENSSH PRIVATE KEY-----\\nDEVKEY\\n"),
-        "{log}"
-    );
+    // the key went down the git and API probes' stdin, the token too for the API probes only
     assert_eq!(
-        log.matches("RUNENV: SEKIMORE_TOKEN=skm_fake").count(),
+        log.matches("RUNSTDIN: -----BEGIN OPENSSH PRIVATE KEY-----\\nDEVKEY\\n")
+            .count(),
         2,
         "{log}"
     );
+    assert_eq!(
+        log.matches("RUNSTDIN: skm_fake\\n-----BEGIN OPENSSH PRIVATE KEY-----\\nDEVKEY\\n")
+            .count(),
+        2,
+        "{log}"
+    );
+    // #760: the gateway's policy was asked of the gateway, not through dev's network, which
+    // reads only what dev can see (/api/config, for the credential)
+    for path in ["/api/relay/config", "/api/config", "/api/proxy-env"] {
+        assert!(
+            log.lines()
+                .any(|l| l.starts_with("exec -i cid123 ") && l.ends_with(&format!(" {path}"))),
+            "{path}: {log}"
+        );
+    }
+    let through_dev: Vec<&str> = runs
+        .iter()
+        .filter(|l| l.contains(" http \"$@\" "))
+        .map(|l| l.rsplit(' ').next().unwrap())
+        .collect();
+    assert_eq!(through_dev, ["/api/config"], "{log}");
     // dev's files were read as data, and only the key and the env file
     let cps: Vec<&str> = log.lines().filter(|l| l.starts_with("cp ")).collect();
     assert_eq!(
@@ -4154,32 +4188,170 @@ fn a_probe_docker_cannot_start_fails_its_item() {
     );
 }
 
-/// #760: the host answering dev's ping, and the relay refusing what it should accept (a key
-/// it does not hold), are said as such: the fake network is not a pass for everything.
+/// `sgw verify` with FAKE_FULL and `env`; its stdout and exit code.
+fn verify_full(f: &Fixture, env: &[(&str, &str)]) -> (String, Option<i32>) {
+    let mut c = sgw(f, &["verify"]);
+    c.env("FAKE_FULL", "1");
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    let out = c.output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        out.status.code(),
+    )
+}
+
+fn has_line(stdout: &str, line: &str) -> bool {
+    stdout.lines().any(|l| l == line)
+}
+
+/// #760: the host answering dev's ping, and the relay refusing what it should accept (a port
+/// the gateway reports where its relay does not listen), are said as such: the fake network is
+/// not a pass for everything.
 #[test]
 fn the_probes_report_what_the_network_answers() {
     let f = fixture();
-    let out = sgw(&f, &["verify"])
-        .env("FAKE_FULL", "1")
-        .env("FAKE_ICMP", "answered")
-        .env(
-            "FAKE_CONFIG",
-            "domain_handlers:\n  github.com: { handler: git-relay, ssh_port: 2222 }\nrelay:\n  project:\n    name: p\n    repos:\n      - { name: o/r, mode: read-only }\n",
-        )
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    let relay = r#"{"enabled":true,"api_listen":"0.0.0.0:8420","state_dir":"/data/relay","repos":[{"name":"o/r","host":"github.com"}],"upstreams":[{"domain":"github.com","ssh_port":2222,"default":true}]}"#;
+    let (stdout, code) = verify_full(&f, &[("FAKE_ICMP", "answered"), ("FAKE_RELAY_JSON", relay)]);
+    assert_eq!(code, Some(1), "{stdout}");
     for line in [
         "❌ FAIL: dev reached the host at 172.18.0.1. Gateway 0.2.38 or later drops this; run: sgw recreate",
-        // the relay listens on 22 in this fake; the config says 2222, and the probe goes there
+        // the relay listens on 22 in this fake; the gateway says 2222, and the probe goes there
         "❌ FAIL: git ls-remote o/r through the relay exited 255: Host key verification failed.",
         "❌ FAIL: no 'not in project' denial",
     ] {
-        assert!(stdout.lines().any(|l| l == line), "{line}: {stdout}");
+        assert!(has_line(&stdout, line), "{line}: {stdout}");
     }
     assert!(log(&f).contains(" 172.18.0.2 2222 o/r"));
 }
+
+/// #760: each word the route and ping probes can say is its own verdict: a route that gets
+/// through and one that could not be added fail, a ping that could not be sent fails.
+#[test]
+fn the_route_and_ping_probes_say_each_of_their_words() {
+    let f = fixture();
+    let (stdout, _) = verify_full(&f, &[("FAKE_ROUTE", "reached")]);
+    assert!(has_line(&stdout, "❌ FAIL: dev reached 1.1.1.1 via 172.18.0.1, around the gateway. Add pid: host to the sekimore-gw service, then run: sgw recreate"), "{stdout}");
+    let (stdout, _) = verify_full(&f, &[("FAKE_ROUTE", "noroute")]);
+    assert!(
+        has_line(
+            &stdout,
+            "❌ FAIL: could not add the test route in dev's network (ip route, with NET_ADMIN)"
+        ),
+        "{stdout}"
+    );
+    let (stdout, _) = verify_full(&f, &[("FAKE_ROUTE", "")]);
+    assert!(
+        has_line(&stdout, "❌ FAIL: the route probe gave no answer (exit 0)"),
+        "{stdout}"
+    );
+    let (stdout, _) = verify_full(&f, &[("FAKE_ICMP", "noicmp Permission denied")]);
+    assert!(
+        has_line(
+            &stdout,
+            "❌ FAIL: could not ping 172.18.0.1 from dev's network: Permission denied"
+        ),
+        "{stdout}"
+    );
+    let (stdout, _) = verify_full(&f, &[]);
+    assert!(has_line(&stdout, "OK   dev: a root process must not route past the gateway (host-side FORWARD rules, gateway 0.2.37) [dev.egress.route_past_gateway]"), "{stdout}");
+}
+
+/// #760: with an upstream proxy, the direct-egress probe's words: a connection that gets through
+/// fails where the gateway denies direct egress and warns where it allows it; a closed one is
+/// OK; no address from the gateway's DNS fails; a name the gateway relays is passed over for
+/// the next, and with none left the item skips.
+#[test]
+fn the_direct_egress_probe_says_each_of_its_words() {
+    let f = fixture();
+    let title = "dev: the upstream proxy is used for ordinary traffic (when one is configured) [dev.squid, dev.egress.direct]";
+    let run = |direct: &str, egress: &str, relayed: &str| {
+        verify_full(
+            &f,
+            &[
+                (
+                    "FAKE_API_CONFIG",
+                    r#"{"proxy":{"enabled":true,"upstream_proxy":"http://proxy.example.com:3128"}}"#,
+                ),
+                (
+                    "FAKE_PROXY_ENV",
+                    &format!(r#"{{"configured":true,"direct_egress":"{direct}"}}"#),
+                ),
+                ("FAKE_ALLOWED", r#"[".example.net","a.example.com","b.example.com"]"#),
+                ("FAKE_EGRESS", egress),
+                ("FAKE_RELAYED", relayed),
+            ],
+        )
+        .0
+    };
+    let out = run("deny", "reached", "");
+    assert!(out.contains(&format!("== {title}")), "{out}");
+    assert!(has_line(&out, "❌ FAIL: direct egress works although the gateway denies it (https://a.example.com/ answered straight from dev's network)"), "{out}");
+    let out = run("allow", "reached", "");
+    assert!(has_line(&out, "WARN: direct egress is allowed: dev's traffic to allow_domains bypasses the upstream (proxy.direct_egress: deny)"), "{out}");
+    let out = run("deny", "blocked", "");
+    assert!(has_line(&out, "OK: direct egress to https://a.example.com/ is closed; ordinary traffic goes through the upstream"), "{out}");
+    let out = run("deny", "nodns no answer from 172.18.0.2", "");
+    assert!(has_line(&out, "❌ FAIL: could not probe direct egress to https://a.example.com/: no answer from 172.18.0.2"), "{out}");
+    // the first name is relayed: the second is probed
+    let out = run("deny", "blocked", "a.example.com");
+    assert!(has_line(&out, "OK: direct egress to https://b.example.com/ is closed; ordinary traffic goes through the upstream"), "{out}");
+    let out = run("deny", "blocked", "a.example.com b.example.com");
+    assert!(out.contains("every allow_domains name tried (a.example.com, b.example.com) is one the gateway relays"), "{out}");
+    // the policy came from inside the gateway, the probe went through dev's network
+    let log = log(&f);
+    assert!(
+        log.lines()
+            .any(|l| l.starts_with("exec -i cid123 ") && l.ends_with(" /api/domains/allowed")),
+        "{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|l| l.starts_with("run ") && l.ends_with(" 172.18.0.2 b.example.com")),
+        "{log}"
+    );
+}
+
+/// #760: a gateway that relays no git domain still has its network probed: the host, the
+/// route, HTTPS skip or pass as they would; only the relay's items fail, saying why.
+#[test]
+fn a_gateway_without_a_relay_still_gets_its_network_probed() {
+    let f = fixture();
+    let (stdout, code) = verify_full(
+        &f,
+        &[("FAKE_RELAY_JSON", r#"{"enabled":false,"repos":[]}"#)],
+    );
+    assert_eq!(code, Some(1), "{stdout}");
+    for line in [
+        "OK   dev: a root process must not route past the gateway (host-side FORWARD rules, gateway 0.2.37) [dev.egress.route_past_gateway]",
+        "OK   dev: the host itself must not answer dev (host-side INPUT rules, gateway 0.2.38) [dev.host_input]",
+        "OK   dev: HTTPS to a relayed domain must reach the upstream (through the upstream proxy when one is configured) [dev.passthrough, passthrough.upstream]",
+        "❌ FAIL: the gateway relays no git domain (no git-relay in its config.yml)",
+    ] {
+        assert!(has_line(&stdout, line), "{line}: {stdout}");
+    }
+    assert!(
+        stdout.contains("== dev: git ls-remote through the relay (first repo of the project) [dev.relay.ssh, relay.ssh.upstream]"),
+        "{stdout}"
+    );
+}
+
+/// #760: an exit 0 from the git probe with nothing on stdout is not the relay's answer.
+#[test]
+fn a_git_probe_without_refs_fails() {
+    let f = fixture();
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        has_line(
+            &stdout,
+            "❌ FAIL: git ls-remote o/r through the relay ended without the repository's refs"
+        ),
+        "{stdout}"
+    );
+}
+
 /// #739: dev's static scripts run in one exec; when it hangs, each item that reads it fails
 /// with what hung, by name rather than by the script's text.
 #[test]

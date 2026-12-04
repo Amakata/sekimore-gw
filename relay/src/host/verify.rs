@@ -324,7 +324,7 @@ struct Shared<'a> {
     containers: OnceLock<Result<Containers, String>>,
     /// the static dev-side scripts, in one `docker exec`
     dev_batch: OnceLock<Result<Vec<Captured>, String>>,
-    /// dev's network's answer from the gateway's `/api/config`
+    /// #760: the gateway's `/api/config`, asked inside the gateway
     api_config: OnceLock<Result<Captured, String>>,
     /// #760: where the network probes go and what they present, worked out once
     probe: OnceLock<Result<Probe, String>>,
@@ -336,9 +336,10 @@ const NETWORKS: &str =
 
 impl Shared<'_> {
     /// #760: what the network probes need, decided on the host ([`super::probe`]): the gateway's
-    /// image and its address on the network dev shares, the relay's ports and first repository
-    /// from the gateway's config.yml, its host key from its key file; from dev, as data only,
-    /// the disposable key and the token (an error each, when missing, for the items that use it).
+    /// image and its address on the network dev shares; the relay's ports, first repository and
+    /// host key as the gateway reports them (an error for the relay's items alone when there is
+    /// no relay); from dev, as data only, the disposable key and the token (an error each, when
+    /// missing, for the items that use it).
     fn probe(&self) -> anyhow::Result<&Probe> {
         match self
             .probe
@@ -361,32 +362,54 @@ impl Shared<'_> {
             &self.docker.inspect(&dev, NETWORKS)?,
         )
         .context("the gateway and dev share no Docker network (docker inspect)")?;
-        let in_gw = |argv: &[&str], what: &str| {
-            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let (key_path, env_path) = probe::dev_paths(
+            &self
+                .docker
+                .inspect(&dev, "{{range .Config.Env}}{{println .}}{{end}}")?,
+        );
+        let read = |path: &str| {
             self.docker
-                .exec_capture_within(&gw, None, &owned, exec_limit(), what)
+                .copy_out(&dev, path, exec_limit())
+                .map_err(|e| format!("{e:#}"))
         };
-        let conf = in_gw(
-            &["sh", "-c", super::docker::READ_GATEWAY_CONFIG],
-            "the gateway's config.yml",
-        )?;
-        if conf.code != 0 {
+        Ok(Probe {
+            image,
+            gateway_ip,
+            relay: self.relay(&gw).map_err(|e| format!("{e:#}")),
+            key: read(&key_path).and_then(|b| probe::private_key(b, &key_path)),
+            token: read(&env_path).and_then(|b| probe::token(b, &env_path)),
+            dev,
+        })
+    }
+    /// #760: the relay as the gateway reports it from inside: its own Web UI's
+    /// `/api/relay/config` (the gateway reads its config.yml for it, whatever this `sgw` knows of
+    /// the format), and the host key read off the key file it names.
+    fn relay(&self, gw: &str) -> anyhow::Result<probe::Relay> {
+        use anyhow::Context;
+        let answer = self.in_gateway_get(gw, "/api/relay/config")?;
+        if answer.code != 0 {
             anyhow::bail!(
-                "could not read the gateway's config.yml (exit {}): {}",
-                conf.code,
-                conf.stderr.trim()
+                "the gateway's /api/relay/config did not answer (exit {}): {}",
+                answer.code,
+                answer.stderr.trim()
             );
         }
-        let targets = probe::targets(&conf.stdout)
-            .map_err(|e| anyhow::anyhow!("the gateway's config.yml: {e}"))?;
+        let targets = probe::relay_targets(&answer.stdout).map_err(anyhow::Error::msg)?;
         if !probe::plain_name(&targets.repo) {
             anyhow::bail!(
                 "the gateway's first repository {:?} is not a plain Org/Repo",
                 targets.repo
             );
         }
-        let key = in_gw(
-            &["ssh-keygen", "-y", "-f", &targets.host_key],
+        let argv: Vec<String> = ["ssh-keygen", "-y", "-f", &targets.host_key]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let key = self.docker.exec_capture_within(
+            gw,
+            None,
+            &argv,
+            exec_limit(),
             "the relay's host key",
         )?;
         let known_hosts = probe::known_hosts_line(&key.stdout).with_context(|| {
@@ -396,45 +419,44 @@ impl Shared<'_> {
                 key.stderr.trim()
             )
         })?;
-        let (key_path, env_path) = probe::dev_paths(
-            &self
-                .docker
-                .inspect(&dev, "{{range .Config.Env}}{{println .}}{{end}}")?,
-        );
-        let read = |path: &str| {
-            self.docker
-                .copy_out(&dev, path)
-                .map_err(|e| format!("{e:#}"))
-        };
-        Ok(Probe {
-            image,
-            gateway_ip,
-            known_hosts,
-            key: read(&key_path).and_then(|b| probe::private_key(b, &key_path)),
-            token: read(&env_path).and_then(|b| probe::token(b, &env_path)),
-            dev,
+        Ok(probe::Relay {
             targets,
+            known_hosts,
         })
     }
+    /// #760: the gateway's own Web UI at `path`, asked inside the gateway on its loopback: what
+    /// the gateway decided, which root in dev cannot answer for.
+    fn in_gateway_get(&self, gw: &str, path: &str) -> anyhow::Result<Captured> {
+        let argv: Vec<String> = ["sh", "-c", probe::IN_GATEWAY_GET, "sh", probe::PERL, path]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.docker.exec_capture_within(
+            gw,
+            None,
+            &argv,
+            exec_limit(),
+            &format!("the gateway's {path}"),
+        )
+    }
+    /// #760: [`Shared::in_gateway_get`] of the gateway this run found.
+    fn gateway_get(&self, path: &str) -> anyhow::Result<Captured> {
+        let gw = self.find(GATEWAY)?;
+        self.in_gateway_get(&gw, path)
+    }
     /// #760: one network probe in a container of its own in dev's network namespace, `input` on
-    /// its stdin, `env` set on the docker client for the probe's `-e NAME`s. A probe that did not
-    /// run is an error ([`probe::not_run`]).
-    fn probe_run(
-        &self,
-        what: &str,
-        run: &probe::Run,
-        input: &[u8],
-        env: &[(&str, &str)],
-    ) -> anyhow::Result<Captured> {
+    /// its stdin. A probe that did not run is an error ([`probe::not_run`]).
+    fn probe_run(&self, what: &str, run: &probe::Run, input: &[u8]) -> anyhow::Result<Captured> {
         let p = self.probe()?;
         let name = probe::container_name();
         let argv = probe::run_args(p, &name, exec_limit(), run);
         let out = self
             .docker
-            .run_capture_within(&argv, &name, input, env, exec_limit(), what)?;
+            .run_capture_within(&argv, &name, input, exec_limit(), what)?;
         probe::not_run(&out).map_or(Ok(out), |e| Err(anyhow::anyhow!("{what}: {e}")))
     }
-    /// #760: plain HTTP from dev's network to the gateway's Web UI port, at the gateway's address.
+    /// #760: plain HTTP from dev's network to the gateway's Web UI port, at the gateway's address:
+    /// what dev can read there, not what the gateway decided.
     fn webui_get(&self, path: &str) -> anyhow::Result<Captured> {
         let p = self.probe()?;
         let port = super::published::WEBUI_PORT.to_string();
@@ -445,7 +467,6 @@ impl Shared<'_> {
                 args: &[probe::PERL, &p.gateway_ip, &port, path],
                 ..probe::Run::default()
             },
-            &[],
             &[],
         )
     }
@@ -734,34 +755,37 @@ impl<'a> Ctx<'a> {
         self.shared.dev(argv)
     }
     /// #760: `sgw-agent <args>` from dev's network to the relay's API at the gateway's address,
-    /// with dev's token and key. An expired token is renewed as dev's own `sgw-agent` would; the
-    /// new one stays in the probe's container.
+    /// with dev's token and key on stdin. An expired token is renewed as dev's own `sgw-agent`
+    /// would, under verify's label; the new one stays in the probe's container.
     fn agent(&mut self, args: &[&str]) -> anyhow::Result<Captured> {
         let shared = self.shared;
         let p = shared.probe()?;
+        let relay = p.relay.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         let token = p.token.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let endpoint = format!("http://{}:{}", p.gateway_ip, p.targets.api_port);
+        let endpoint = format!("http://{}:{}", p.gateway_ip, relay.targets.api_port);
         let mut set = vec![
             ("SEKIMORE_ENV_OVERRIDE", "1"),
             ("SEKIMORE_ENDPOINT", endpoint.as_str()),
-            ("SEKIMORE_REPO", p.targets.repo.as_str()),
+            ("SEKIMORE_REPO", relay.targets.repo.as_str()),
             ("SEKIMORE_RELAYS_FILE", "/tmp/relays.json"),
+            ("SEKIMORE_TOKEN_LABEL", probe::AGENT_LABEL),
         ];
         if let Some(e) = &token.expires {
             set.push(("SEKIMORE_TOKEN_EXPIRES", e));
         }
+        // the token on the first line, the key after it (validated: no newline in the token)
+        let mut input = format!("{}\n", token.value);
+        input.push_str(p.key.as_deref().unwrap_or(""));
         let what = format!("sekimore {}", args.join(" "));
         shared.probe_run(
             &what,
             &probe::Run {
                 script: probe::AGENT,
                 args,
-                env: &["SEKIMORE_TOKEN"],
                 set: &set,
                 ..probe::Run::default()
             },
-            p.key.as_deref().unwrap_or("").as_bytes(),
-            &[("SEKIMORE_TOKEN", &token.value)],
+            input.as_bytes(),
         )
     }
     /// #760: `git ls-remote` of `repo` through the relay from dev's network, with dev's key, to
@@ -769,17 +793,17 @@ impl<'a> Ctx<'a> {
     fn git_probe(&mut self, repo: &str) -> anyhow::Result<Captured> {
         let shared = self.shared;
         let p = shared.probe()?;
+        let relay = p.relay.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         let key = p.key.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let port = p.targets.ssh_port.to_string();
+        let port = relay.targets.ssh_port.to_string();
         shared.probe_run(
             "git ls-remote through the relay",
             &probe::Run {
                 script: probe::GIT,
-                args: &[p.known_hosts.as_str(), &p.gateway_ip, &port, repo],
+                args: &[relay.known_hosts.as_str(), &p.gateway_ip, &port, repo],
                 ..probe::Run::default()
             },
             key.as_bytes(),
-            &[],
         )
     }
     /// #739: one of [`DEV_BATCH`]'s answers; the batch runs once, for whichever item asks first,
@@ -802,14 +826,15 @@ impl<'a> Ctx<'a> {
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     }
-    /// #739: the gateway's `/api/config` as dev's network gets it, once a run.
+    /// #760: the gateway's `/api/config`, asked inside the gateway, once a run: its policy is
+    /// read where root in dev cannot answer for it.
     fn api_config(&mut self) -> anyhow::Result<Captured> {
         let shared = self.shared;
         shared
             .api_config
             .get_or_init(|| {
                 shared
-                    .webui_get("/api/config")
+                    .gateway_get("/api/config")
                     .map_err(|e| format!("{e:#}"))
             })
             .clone()
@@ -1714,18 +1739,30 @@ fn whoami(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn git_ls_remote(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let repo = ctx.shared.probe()?.targets.repo.clone();
+    let repo = match &ctx.shared.probe()?.relay {
+        Ok(r) => r.targets.repo.clone(),
+        Err(e) => anyhow::bail!("{e}"),
+    };
     let out = ctx.git_probe(&repo)?;
+    let last = out
+        .stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
     if out.code != 0 {
-        let last = out
-            .stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("");
         ctx.fail(&format!(
             "git ls-remote {repo} through the relay exited {}: {last}",
             out.code
+        ));
+    } else if !probe::ref_advertisement(&out.stdout) {
+        ctx.fail(&format!(
+            "git ls-remote {repo} through the relay ended without the repository's refs{}",
+            if last.is_empty() {
+                String::new()
+            } else {
+                format!(": {last}")
+            }
         ));
     }
     Ok(())
@@ -1779,7 +1816,7 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
     // resolv.conf root in dev can write. #275: Squid's own answer carries X-Squid-Error; a 503
     // with the gateway's page name is the store holding the credential, not the upstream
     let p = ctx.shared.probe()?;
-    let port = p.targets.https_port.to_string();
+    let port = probe::HTTPS_PORT.to_string();
     let out = ctx.shared.probe_run(
         &format!("HTTPS to {target} through the relay"),
         &probe::Run {
@@ -1787,7 +1824,6 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
             args: &[&p.gateway_ip, &port, &target],
             ..probe::Run::default()
         },
-        &[],
         &[],
     )?;
     let (exit, answer) = probe::https_outcome(&out);
@@ -1956,7 +1992,8 @@ pub fn leaked_login(body: &str) -> Option<String> {
 }
 
 fn no_credential_in_api(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.api_config()?;
+    // #760: what dev can read, so through dev's network; the policy items ask the gateway
+    let out = ctx.shared.webui_get("/api/config")?;
     if out.stdout.trim().is_empty() {
         ctx.skip("the gateway's API is not reachable from dev");
         return Ok(());
@@ -1972,7 +2009,9 @@ fn no_credential_in_api(ctx: &mut Ctx) -> anyhow::Result<()> {
 fn squid_generated(ctx: &mut Ctx) -> anyhow::Result<()> {
     let out = ctx.api_config()?;
     match squid_config_verdict(&out.stdout) {
-        SquidConfig::Unknown => ctx.skip("the gateway's API is not reachable from dev"),
+        SquidConfig::Unknown => {
+            ctx.skip("the gateway's /api/config did not answer (asked inside the gateway)")
+        }
         SquidConfig::ProxyOff => ctx.skip("proxy.enabled is false: Squid is not in use"),
         SquidConfig::Generated => ctx.ok("Squid's configuration is the one the gateway generated"),
         SquidConfig::Missing => ctx.fail(
@@ -2058,9 +2097,11 @@ pub fn json_bool_field(text: &str, key: &str) -> Option<bool> {
     v.get(key)?.as_bool()
 }
 
-/// The first allow_domains entry that is a host rather than a wildcard suffix.
-pub fn first_real_domain(text: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+/// The allow_domains entries that are hosts rather than wildcard suffixes, in order.
+pub fn real_domains(text: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
     fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -2072,15 +2113,31 @@ pub fn first_real_domain(text: &str) -> Option<String> {
     let mut all = Vec::new();
     walk(&v, &mut all);
     all.into_iter()
-        .find(|s| !s.starts_with('.') && !s.is_empty() && s.contains('.'))
+        .filter(|s| !s.starts_with('.') && !s.is_empty() && s.contains('.'))
+        .collect()
 }
+
+/// The first of [`real_domains`].
+pub fn first_real_domain(text: &str) -> Option<String> {
+    real_domains(text).into_iter().next()
+}
+
+/// #760: how many allow_domains names the direct-egress probe tries before it gives up finding
+/// one the gateway does not relay.
+const EGRESS_TRIES: usize = 3;
 
 fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
     // With upstream_proxy set, everything dev sends ought to go through the gateway's Squid and
     // out through that proxy. This checks both halves: dev has the variables, and the way around
-    // them is closed (base #89)
-    let cfg = ctx.api_config()?.stdout;
-    let penv = ctx.shared.webui_get("/api/proxy-env")?.stdout;
+    // them is closed (base #89). #760: the gateway's policy is asked of the gateway, inside it:
+    // through dev's network, root in dev could answer it (no proxy, direct egress allowed)
+    let cfg = ctx.api_config()?;
+    if cfg.code != 0 {
+        ctx.skip("the gateway's /api/config did not answer (asked inside the gateway)");
+        return Ok(());
+    }
+    let cfg = cfg.stdout;
+    let penv = ctx.shared.gateway_get("/api/proxy-env")?.stdout;
     // /api/config carries the URL under `proxy` (never the credential, #217); /api/proxy-env
     // says whether it is in force (`configured`: proxy.enabled and an upstream) and the egress
     // policy. The URL was once looked for at the top level of both, so this item skipped on
@@ -2120,39 +2177,52 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
             devproxy.trim()
         ));
     }
-    let allowed = ctx.shared.webui_get("/api/domains/allowed")?.stdout;
-    let Some(host) = first_real_domain(&allowed).filter(|h| probe::plain_name(h)) else {
+    let allowed = ctx.shared.gateway_get("/api/domains/allowed")?.stdout;
+    let names: Vec<String> = real_domains(&allowed)
+        .into_iter()
+        .filter(|h| probe::plain_name(h))
+        .take(EGRESS_TRIES)
+        .collect();
+    if names.is_empty() {
         ctx.skip("no non-wildcard allow_domains entry to probe with");
         return Ok(());
-    };
-    // the bypass itself: the name asked of the gateway's DNS as dev asks it, then TLS straight
-    // to the address, past every proxy
-    let p = ctx.shared.probe()?;
-    let out = ctx.shared.probe_run(
-        &format!("direct egress to {host}"),
-        &probe::Run {
-            script: probe::EGRESS,
-            args: &[probe::PERL, &p.gateway_ip, &host],
-            ..probe::Run::default()
-        },
-        &[],
-        &[],
-    )?;
-    let url = format!("https://{host}/");
-    let said = out.stdout.trim();
-    match said {
-        "reached" if direct == "allow" => ctx.warn("direct egress is allowed: dev's traffic to allow_domains bypasses the upstream (proxy.direct_egress: deny)"),
-        "reached" => ctx.fail(&format!(
-            "direct egress works although the gateway denies it ({url} answered straight from dev's network)"
-        )),
-        "blocked" => ctx.ok(&format!(
-            "direct egress to {url} is closed; ordinary traffic goes through the upstream"
-        )),
-        _ => ctx.fail(&format!(
-            "could not probe direct egress to {url}: {}",
-            probe_said(said.strip_prefix("nodns ").unwrap_or(said), &out)
-        )),
     }
+    // the bypass itself: each name asked of the gateway's DNS as dev asks it, then TCP straight
+    // to the address, past every proxy. A name the gateway relays answers with the gateway's own
+    // address and says nothing about egress: the next one is tried
+    let gateway_ip = ctx.shared.probe()?.gateway_ip.clone();
+    for host in &names {
+        let out = ctx.shared.probe_run(
+            &format!("direct egress to {host}"),
+            &probe::Run {
+                script: probe::EGRESS,
+                args: &[probe::PERL, &gateway_ip, host],
+                ..probe::Run::default()
+            },
+            &[],
+        )?;
+        let url = format!("https://{host}/");
+        let said = out.stdout.trim();
+        match said {
+            "relayed" => continue,
+            "reached" if direct == "allow" => ctx.warn("direct egress is allowed: dev's traffic to allow_domains bypasses the upstream (proxy.direct_egress: deny)"),
+            "reached" => ctx.fail(&format!(
+                "direct egress works although the gateway denies it ({url} answered straight from dev's network)"
+            )),
+            "blocked" => ctx.ok(&format!(
+                "direct egress to {url} is closed; ordinary traffic goes through the upstream"
+            )),
+            _ => ctx.fail(&format!(
+                "could not probe direct egress to {url}: {}",
+                probe_said(said.strip_prefix("nodns ").unwrap_or(said), &out)
+            )),
+        }
+        return Ok(());
+    }
+    ctx.skip(&format!(
+        "every allow_domains name tried ({}) is one the gateway relays: none to probe direct egress with",
+        names.join(", ")
+    ));
     Ok(())
 }
 
@@ -2190,7 +2260,6 @@ fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
             ..probe::Run::default()
         },
         &[],
-        &[],
     )?;
     let said = out.stdout.trim();
     match said {
@@ -2224,7 +2293,6 @@ fn host_input(ctx: &mut Ctx) -> anyhow::Result<()> {
             args: &[probe::PERL, &gw],
             ..probe::Run::default()
         },
-        &[],
         &[],
     )?;
     let said = out.stdout.trim();

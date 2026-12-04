@@ -1629,7 +1629,7 @@ async fn a_commit_delta_on_a_commit_too_large_to_keep_is_refused_with_the_way_th
 #[cfg(feature = "host")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_verify_git_probe_is_answered_by_the_relay_and_only_by_it() {
-    use sekimore_relay::host::probe::{known_hosts_line, GIT};
+    use sekimore_relay::host::probe::{known_hosts_line, ref_advertisement, GIT};
     use std::io::Write;
     require_tools!();
     let e = setup(&[]).await;
@@ -1667,6 +1667,7 @@ async fn the_verify_git_probe_is_answered_by_the_relay_and_only_by_it() {
         said.contains(&format!("{main_sha} refs/heads/main")),
         "{said}"
     );
+    assert!(ref_advertisement(&said), "{said}");
     let o = probe(&relay, "Attacker/evil");
     assert!(!o.status.success());
     let all = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
