@@ -410,6 +410,17 @@ fn running_in(rows: &str, ours: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
+/// #741: a running container of a compose project, as its labels say it was made.
+#[derive(Debug, Clone, Default)]
+pub struct Running {
+    pub service: String,
+    pub hash: String,
+    /// `com.docker.compose.project.config_files`: comma-separated
+    pub files: String,
+    pub dir: String,
+    pub env_file: String,
+}
+
 /// #741: the compose files of the running stack, as `recreate` and `restart` run compose with
 /// them: what the unsafe settings are read from.
 #[derive(Debug, Clone)]
@@ -538,21 +549,41 @@ impl Docker {
         self.out(&args)
     }
 
-    /// #741: the running containers of compose project `proj`: (service, config-hash label).
-    pub fn running_config_hashes(&self, proj: &str) -> anyhow::Result<Vec<(String, String)>> {
+    /// #741: the running containers of compose project `proj`, each with the labels Compose
+    /// made it with: its service, config hash, files, directory and env file.
+    pub fn running_config_hashes(&self, proj: &str) -> anyhow::Result<Vec<Running>> {
         let filter = format!("label=com.docker.compose.project={proj}");
         let out = self.out(&[
             "ps",
             "--filter",
             &filter,
             "--format",
-            r#"{{.Label "com.docker.compose.service"}}	{{.Label "com.docker.compose.config-hash"}}"#,
+            concat!(
+                r#"{{.Label "com.docker.compose.service"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.config-hash"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.project.config_files"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.project.working_dir"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.project.environment_file"}}"#,
+            ),
         ])?;
         Ok(out
             .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(s, h)| (s.trim().to_string(), h.trim().to_string()))
-            .filter(|(s, _)| !s.is_empty())
+            .map(|l| {
+                let mut f = l.split('\t').map(|s| s.trim().to_string());
+                let mut next = || f.next().unwrap_or_default();
+                Running {
+                    service: next(),
+                    hash: next(),
+                    files: next(),
+                    dir: next(),
+                    env_file: next(),
+                }
+            })
+            .filter(|r| !r.service.is_empty())
             .collect())
     }
 

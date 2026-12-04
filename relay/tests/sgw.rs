@@ -204,7 +204,12 @@ case "$*" in *"/.sgw-baseline.env "*)
 # the output's form is from memory of Compose, not read off a real one
 case "$*" in *"config --format json --no-env-resolution"*)
   [ -n "${{FAKE_UNRESOLVED_JSON:-}}" ] && {{ printf '%b' "$FAKE_UNRESOLVED_JSON"; exit 0; }} ;; esac
-case "$*" in *"config --hash"*) printf '%b' "${{FAKE_CONFIG_HASHES:-}}"; exit 0 ;; esac
+# a container's own files (its labels): one with override.yml among them is answered by
+# FAKE_CONFIG_HASHES_OVERRIDE; one with gone.yml among them cannot be read
+case "$*" in *"config --hash"*)
+  case "$*" in *"/gone.yml "*) echo "open gone.yml: no such file or directory" >&2; exit 1 ;; esac
+  case "$*" in *"/override.yml "*) printf '%b' "${{FAKE_CONFIG_HASHES_OVERRIDE:-}}"; exit 0 ;; esac
+  printf '%b' "${{FAKE_CONFIG_HASHES:-}}"; exit 0 ;; esac
 case "$1 $2" in "ps --filter") printf '%b' "${{FAKE_RUNNING_HASHES:-}}"; exit 0 ;; esac
 case "$*" in *"/.sgw-baseline."*"config --format json"*)
   printf '%b' "${{FAKE_BASELINE_JSON:-${{FAKE_COMPOSE_JSON:-$EMPTY}}}}"; exit 0 ;; esac
@@ -6999,6 +7004,44 @@ fn verify_fails_when_a_running_container_was_not_made_from_these_files() {
         "{stdout}"
     );
     assert!(log(&f).contains("config --hash *"), "{}", log(&f));
+    // dev, made by Dev Containers with a file of its own: read with its own files
+    let f = fixture();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_CONFIG_HASHES", "sekimore-gw aaa\ndev bbb\n")
+        .env("FAKE_CONFIG_HASHES_OVERRIDE", "sekimore-gw aaa\ndev own\n")
+        .env(
+            "FAKE_RUNNING_HASHES",
+            "sekimore-gw\taaa\t\t\t\ndev\town\t/p/docker-compose.yml,/p/override.yml\t/p\t\n",
+        )
+        .output()
+        .unwrap();
+    assert!(
+        text(&out).0.contains(&format!("OK   {item}")),
+        "{}",
+        text(&out).0
+    );
+    assert!(
+        log(&f).contains("-f /p/docker-compose.yml -f /p/override.yml config --hash *"),
+        "{}",
+        log(&f)
+    );
+    // its files gone: what runs cannot be told
+    let f = fixture();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_CONFIG_HASHES", "sekimore-gw aaa\n")
+        .env(
+            "FAKE_RUNNING_HASHES",
+            "sekimore-gw\taaa\t\t\t\ndev\tx\t/p/gone.yml\t/p\t\n",
+        )
+        .output()
+        .unwrap();
+    assert!(
+        text(&out)
+            .0
+            .contains("as they are now: dev (its compose files cannot be read now)"),
+        "{}",
+        text(&out).0
+    );
 }
 
 /// #741 decision 2: an env file of the host's, outside the project, is asked about; Compose

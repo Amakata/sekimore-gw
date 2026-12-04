@@ -699,6 +699,7 @@
   "sgw.migrate.compare_failed": "Could not compare the effective compose settings (docker compose config): {error}",
   "sgw.migrate.differs": "With the files above, the compose settings would differ from the project's here (docker compose config), so nothing was written. Move these by hand:",
   "sgw.migrate.same": "docker compose config: the settings are the same with the moved files, and the files written load.",
+  "sgw.approvals.files_gone": "its compose files cannot be read now",
   "sgw.approvals.header": "Compose settings that weaken isolation, against sgw's own files ({hash}):",
   "sgw.approvals.ask": "Approve these settings for {project}? [y/N] ",
   "sgw.approvals.declined": "Not approved: nothing was done.",
