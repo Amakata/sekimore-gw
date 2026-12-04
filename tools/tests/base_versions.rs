@@ -97,20 +97,37 @@ fn a_base_dockerfile_on_another_gateway_fails() {
 fn a_template_pin_left_behind_fails() {
     let gw = "image: ghcr.io/amakata/sekimore-gw:0.3.0-alpha.8\n";
     let base = "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.0-alpha.8\n";
-    assert!(template_problems(gw, gw, base, V).is_empty());
+    // #741: the compose pins the base too, for a Dockerfile.local (SGW_BASE)
+    let arg = "SGW_BASE: ghcr.io/amakata/sgw-devcontainer-base:0.3.0-alpha.8\n";
+    let compose = format!("{gw}{arg}");
+    assert!(template_problems(&compose, gw, base, V).is_empty());
     let stale = gw.replace("alpha.8", "alpha.7");
-    assert_eq!(template_problems(&stale, gw, base, V).len(), 1);
-    assert_eq!(template_problems(gw, &stale, base, V).len(), 1);
     assert_eq!(
-        template_problems(gw, gw, &base.replace("alpha.8", "alpha.7"), V).len(),
+        template_problems(&format!("{stale}{arg}"), gw, base, V).len(),
         1
     );
+    assert_eq!(template_problems(&compose, &stale, base, V).len(), 1);
+    assert_eq!(
+        template_problems(&compose, gw, &base.replace("alpha.8", "alpha.7"), V).len(),
+        1
+    );
+    assert_eq!(
+        template_problems(
+            &format!("{gw}{}", arg.replace("alpha.8", "alpha.7")),
+            gw,
+            base,
+            V
+        )
+        .len(),
+        1
+    );
+    assert_eq!(template_problems(gw, gw, base, V).len(), 1, "no SGW_BASE");
     // twice is not once
     assert_eq!(
-        template_problems(&format!("{gw}{gw}"), gw, base, V).len(),
+        template_problems(&format!("{gw}{gw}{arg}"), gw, base, V).len(),
         1
     );
-    assert_eq!(template_problems("", gw, base, V).len(), 1);
+    assert_eq!(template_problems("", gw, base, V).len(), 2);
 }
 
 #[test]

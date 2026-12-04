@@ -17,7 +17,10 @@ version = "0.3.3"         # the project's version
 [plugins]                 # reserved for `sgw plugin` (#743): name = "version"
 
 [files]
-".devcontainer/Dockerfile" = "<sha256>"
+".devcontainer/Dockerfile" = "<sha256>"   # each of sgw's files (#741: sgw rewrites them)
+
+[local]                   # #741: the devcontainer.local.json devcontainer.json was generated from
+".devcontainer/devcontainer.local.json" = "<sha256>"   # "none" when there is none
 ```
 
 Follow it:
@@ -93,8 +96,6 @@ This replaces the #645 line (sidecars against the gateway) in a project that has
 
 ## What comes next
 
-- #741: the files sgw owns are rendered from the template, this version and the Debian alone,
-  so `sgw update` can overwrite them without `.sgw-new`
 - #743: `sgw plugin install <name>@<version>` writes `[plugins]`; the plugins' compose file is
   written from it
 - #744: the host `sgw` reads `[sekimore] version` and runs that version's `sgw`

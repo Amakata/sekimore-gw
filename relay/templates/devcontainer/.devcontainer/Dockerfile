@@ -1,10 +1,15 @@
 # syntax=docker/dockerfile:1.7
 #
-# sgw-sample devcontainer image
+# Written by sgw: `sgw update` rewrites this file. Do not edit it.
 #
-# Builds on sgw-devcontainer-base. Only project-specific extras go here.
-# Base tools (zsh, mise, aws-cli, docker, sekimore agent-setup script, ...)
-# are already baked in.
+# The dev container's image, on sgw-devcontainer-base (zsh, mise, aws-cli, docker, the sekimore
+# agent-setup script, ... are baked in there). To change it (docs/template.md):
+#   * another language version: a build arg in compose.local.yml, e.g.
+#       services: { dev: { build: { args: { PYTHON_VERSION: "3.12.8" } } } }
+#   * anything else (PHP, packages, a language image): copy this file to Dockerfile.local, put
+#     `ARG SGW_BASE` and `FROM ${SGW_BASE}` in place of the FROM line below, keep the
+#     sgw-install-ai lines, and select it in compose.local.yml with
+#       services: { dev: { build: { dockerfile: Dockerfile.local } } }
 FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.6
 
 # Claude Code, Codex and the Anthropic skills: not in the base image, downloaded here when you
@@ -19,7 +24,7 @@ USER vscode
 # mise builds PHP from source (php-build), and Ruby too where it has no
 # precompiled one, so the required -dev headers are installed here. The common
 # block also covers native gem and cargo extensions; the PHP block is commented
-# out and should be uncommented together with the PHP install lines below.
+# out: uncomment it in a Dockerfile.local together with the PHP install lines below.
 # ---------------------------------------------------------------------------
 USER root
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -27,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential autoconf pkg-config \
       libssl-dev libreadline-dev zlib1g-dev \
       libyaml-dev libffi-dev libgmp-dev \
-    # Uncomment the following lines to enable PHP build deps:
+    # In a Dockerfile.local, uncomment the following lines to enable PHP build deps:
     #  bison re2c \
     #  libxml2-dev libsqlite3-dev libcurl4-openssl-dev \
     #  libbz2-dev libzip-dev libonig-dev \
@@ -40,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ---------------------------------------------------------------------------
 # Language versions, baked into the image root-owned and read-only (#444, docs/languages.md).
 #
-# Adjust versions to taste (x.y.z, not `latest`), or remove the ones you don't need.
+# Versions are x.y.z, not `latest`: set them as build args in compose.local.yml (see the top).
 #
 # mise's system directory, /opt/mise (MISE_SYSTEM_DATA_DIR in the base image): installed as
 # root, shims published with `mise reshim --system`, then closed with `chmod -R a-w`. Why not
@@ -61,7 +66,7 @@ ARG PYTHON_VERSION=3.13.0
 ARG NODE_VERSION=22.11.0
 ARG RUBY_VERSION=3.3.6
 # PHP builds from source for minutes; a prebuilt language image is quicker (docs/languages.md).
-# Uncomment to enable it (also uncomment the PHP build deps above):
+# In a Dockerfile.local, uncomment to enable it (and the PHP build deps above):
 # ARG PHP_VERSION=8.3.12
 
 # MISE_PYTHON_GITHUB_ATTESTATIONS=false: python-build-standalone artifacts for some versions
@@ -74,7 +79,8 @@ RUN umask 022 \
       "ruby@${RUBY_VERSION}" \
  && HOME=/root mise reshim --system \
  && chmod -R a-w /opt/mise
-# Uncomment to enable PHP (and add php@${PHP_VERSION} to `mise use -g` below):
+# In a Dockerfile.local, uncomment to enable PHP (and add php@${PHP_VERSION} to `mise use -g`
+# below):
 # RUN umask 022 \
 #  && HOME=/root mise install --system "php@${PHP_VERSION}" \
 #  && HOME=/root mise reshim --system \
@@ -88,8 +94,8 @@ RUN umask 022 \
 # toolchain is fixed in the image: a project's rust-toolchain.toml has to name this version, or
 # rustup tries to install another one into the read-only directory and fails; so do
 # `rustup update`, `rustup component add` and a person's `mise use rust@…`, which runs the same
-# rustup on RUSTUP_HOME. Change it here and rebuild. cargo's registry and build cache stay in
-# the user's ~/.cargo.
+# rustup on RUSTUP_HOME. Change it with the RUST_VERSION build arg and rebuild. cargo's
+# registry and build cache stay in the user's ~/.cargo.
 # ---------------------------------------------------------------------------
 ARG RUST_VERSION=1.99.1
 ENV RUSTUP_HOME=/opt/rustup

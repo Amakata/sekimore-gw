@@ -1,4 +1,6 @@
 #!/bin/zsh
+# Written by sgw: `sgw update` rewrites this file. Do not edit it. Your own steps go in
+# post-create.local.sh beside it, which this script runs last when it is there.
 set -e
 
 echo "=== sgw-sample devcontainer post-create ==="
@@ -97,5 +99,14 @@ fi
 # The guardrail's second part — taking out the HTTPS git credential helper the VS Code extension
 # plants — is .devcontainer/sgw/post-start.sh's. It runs on every start, before this file
 # (sgw-devcontainer-base 0.2.26).
+
+# The project's own steps (#741): post-create.local.sh beside this script, run with its own
+# interpreter when it is executable, else with sh (sgw-post-start runs this script with sh too)
+local_steps="$(dirname "$0")/post-create.local.sh"
+if [ -x "$local_steps" ]; then
+  "$local_steps"
+elif [ -f "$local_steps" ]; then
+  sh "$local_steps"
+fi
 
 echo "✅ post-create done. Open a new terminal to pick up zsh settings."

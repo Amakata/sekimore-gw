@@ -149,6 +149,8 @@ macro_rules! passthrough {
                 target: String,
                 #[arg(long, help = t("sgw.cmd.init.force"))]
                 force: bool,
+                #[arg(long = "accept-local", help = t("sgw.cmd.update.accept_local"))]
+                accept_local: bool,
                 #[arg(long, value_parser = super::update::DEBIANS, help = t("sgw.cmd.init.debian"))]
                 debian: Option<String>,
                 #[arg(value_name = "DIR", help = t("sgw.cmd.init.dir"))]
@@ -166,6 +168,8 @@ macro_rules! passthrough {
                 yes: bool,
                 #[arg(long, help = t("sgw.cmd.update.force"))]
                 force: bool,
+                #[arg(long = "accept-local", help = t("sgw.cmd.update.accept_local"))]
+                accept_local: bool,
                 #[arg(long, help = t("sgw.cmd.update.offline"))]
                 offline: bool,
                 #[arg(long, value_name = "X.Y", conflicts_with = "offline", help = t("sgw.cmd.update.to"))]
@@ -289,6 +293,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     if let Cmd::Init {
         target,
         force,
+        accept_local,
         debian,
         dir,
     } = &cli.cmd
@@ -296,6 +301,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         return init(
             target,
             *force,
+            *accept_local,
             debian.as_deref(),
             dir.as_deref().unwrap_or(&cwd),
         );
@@ -422,6 +428,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             owned,
             yes,
             force,
+            accept_local,
             offline,
             to,
             since,
@@ -458,6 +465,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     mode,
                     yes,
                     force,
+                    accept_local,
                     offline,
                     to,
                     since,
@@ -485,6 +493,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
 fn init(
     target: &str,
     force: bool,
+    accept_local: bool,
     debian: Option<&str>,
     dir: &std::path::Path,
 ) -> anyhow::Result<i32> {
@@ -497,7 +506,7 @@ fn init(
         ));
     }
     std::fs::create_dir_all(dir)?;
-    let report = super::templates::write(dir, force, debian)?;
+    let report = super::templates::write(dir, force, debian, accept_local)?;
     let shown = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     println!(
         "{}",
