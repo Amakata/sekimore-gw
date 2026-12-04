@@ -662,6 +662,8 @@
   "sgw.update.local_no_tty": "devcontainer.json が上のとおり変わるが、確認する端末がない。内容を読んでから、端末でもう一度実行するか、--accept-local を付ける",
   "sgw.update.ask_local": "devcontainer.json を上のとおり書きますか? [y/N] ",
   "sgw.local.edited": "手で編集された sgw のファイルがある（{files}）: Rebuild Container はそのまま使い、sgw update はここで止まる。sgw update --migrate で編集をプロジェクト自身のファイルへ移す",
+  "sgw.linked_dir": "{dir} がリンクになっている（dev から書けるワークスペースにある）。その先には書かない。ディレクトリに戻してからもう一度実行する",
+  "sgw.init.local_not_taken": "devcontainer.json が上のとおり変わるが、了承されなかったので何も書いていない。端末でもう一度実行するか、--accept-local を付ける",
   "sgw.local.drift": "{file} が devcontainer.json を作ったあとで変わった: sgw update --apply で devcontainer.json を作り直し、Rebuild Container する",
   "sgw.local.compose_missing": "devcontainer.json が {file} を挙げているが無く、Dev Containers はそこで止まる: sgw update --apply が書く",
   "sgw.local.dockerfile_lacks": "compose.local.yml が dev を作る {file} に {lines} が無い。FROM ${SGW_BASE} が無いとベースはプロジェクトの版にならず、sgw update も動かさない。sgw-install-ai が無いと claude と codex が入らない（docs/template.ja.md）",

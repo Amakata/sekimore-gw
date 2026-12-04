@@ -929,7 +929,7 @@ pub fn line_diff(a: &str, b: &str) -> Vec<String> {
 }
 
 /// The change `local_change` found, under a line that says where it comes from.
-fn print_local_change(change: &[String], out: &mut dyn FnMut(String)) {
+pub fn print_local_change(change: &[String], out: &mut dyn FnMut(String)) {
     out(tf(
         "sgw.update.local_change",
         &[
@@ -1987,6 +1987,13 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     if up_to_date {
         println!("{}", t("sgw.update.all_current"));
     } else {
+        let mut rels: Vec<&str> = to_write.iter().map(|(tpl, ..)| tpl.path).collect();
+        rels.extend([
+            super::local::COMPOSE_LOCAL,
+            super::sgwtoml::NAME,
+            "mise.toml",
+        ]);
+        refuse_linked(root, &rels)?;
         // first: devcontainer.json lists it, and Dev Containers stops on a listed file that is
         // not there
         if local_missing {
@@ -2044,7 +2051,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             println!("{}", t("sgw.update.m_removed"));
         }
         if let Some(text) = &mise_new {
-            write_in_place(&mise_path, text)?;
+            write_file(&mise_path, text.as_bytes(), false)?;
             println!("{}", t("sgw.update.m_mise_done"));
             if mise_has_nothing_own(text) {
                 remain.push(t("sgw.update.r_mise_empty"));
@@ -2141,15 +2148,28 @@ fn print_owned(root: &Path) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// Written in place (open for writing, not replaced), which keeps the file's owner and mode.
-fn write_in_place(path: &Path, text: &str) -> anyhow::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(path)
-        .with_context(|| format!("write {}", path.display()))?;
-    f.write_all(text.as_bytes())?;
-    Ok(())
+/// #741: the first directory between `root` and the file `rel` that is a link, if any: the
+/// project is in the workspace, which dev can write, and a write under a linked directory lands
+/// where dev pointed it on the host.
+pub fn linked_dir(root: &Path, rel: &str) -> Option<String> {
+    let mut at = root.to_path_buf();
+    let parent = Path::new(rel).parent()?;
+    for part in parent.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Some(at.strip_prefix(root).unwrap_or(&at).display().to_string());
+        }
+    }
+    None
+}
+
+/// #741: stops, naming the directory, when one of `rels` under `root` is under a linked
+/// directory (`linked_dir`). Called before the first write, so nothing is half written.
+pub fn refuse_linked(root: &Path, rels: &[&str]) -> anyhow::Result<()> {
+    match rels.iter().find_map(|r| linked_dir(root, r)) {
+        Some(dir) => anyhow::bail!(tf("sgw.linked_dir", &[("dir", &dir)])),
+        None => Ok(()),
+    }
 }
 
 /// A temporary name beside the file, then a rename over it: atomic. The directory is in the
@@ -2184,7 +2204,7 @@ pub fn write_file(path: &Path, content: &[u8], executable: bool) -> anyhow::Resu
     Ok(())
 }
 
-fn ask(prompt: &str) -> bool {
+pub fn ask(prompt: &str) -> bool {
     use std::io::IsTerminal;
     if !std::io::stdin().is_terminal() {
         return false;
@@ -3112,7 +3132,7 @@ mod tests {
         );
         // the template's own files need nothing
         let tmp = tempfile::tempdir().unwrap();
-        templates::write(tmp.path(), false, None).unwrap();
+        templates::write(tmp.path(), false, None, false).unwrap();
         assert!(owned_notes(tmp.path()).is_empty());
         // a mise.toml whose comments still mention .devcontainer/sgw/ (the old template's
         // header) after the migration took the includes out: nothing to say

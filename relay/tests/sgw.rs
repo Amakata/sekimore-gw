@@ -5394,6 +5394,70 @@ fn an_edited_file_stops_the_apply_before_a_self_update() {
     assert_eq!(su.fetched().as_deref(), Some(r.patch.as_str()));
 }
 
+/// #741: `init --force` and `update --apply` run over a project dev can write: a file of
+/// sgw's that is a link to a host file (the operator's shell rc, say) is replaced, not written
+/// through; a directory that is a link stops the run with nothing written.
+#[test]
+fn init_and_update_never_write_through_a_link() {
+    let f = fixture();
+    let dir = f._tmp.path().join("linked");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let dc = dir.join(".devcontainer");
+    let rc = f._tmp.path().join("host-zshrc");
+    std::fs::write(&rc, "# the operator's\n").unwrap();
+    std::fs::remove_file(dc.join("devcontainer.json")).unwrap();
+    std::os::unix::fs::symlink(&rc, dc.join("devcontainer.json")).unwrap();
+    let out = sgw(&f, &["init", "--force", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&rc).unwrap(), "# the operator's\n");
+    assert!(!std::fs::symlink_metadata(dc.join("devcontainer.json"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    // a linked directory: refused before anything is written, by init and by update
+    let elsewhere = f._tmp.path().join("host-dir");
+    std::fs::rename(dc.join("scripts"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dc.join("scripts")).unwrap();
+    std::fs::remove_file(elsewhere.join("post-create.sh")).unwrap();
+    let toml_before = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    let out = sgw(&f, &["init", "--force", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains(".devcontainer/scripts is a link"),
+        "{stderr}"
+    );
+    assert!(!elsewhere.join("post-create.sh").exists());
+    let out = sgw(&f, &["update", "--apply", "--offline"])
+        .current_dir(&dir)
+        .env("FAKE_WD", &dc)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(".devcontainer/scripts is a link"),
+        "{stderr}"
+    );
+    assert!(!elsewhere.join("post-create.sh").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sgw.toml")).unwrap(),
+        toml_before
+    );
+}
+
 /// #741: `init --force` over a project with a devcontainer.local.json generates devcontainer.json
 /// from it, as update does, and records both.
 #[test]
@@ -5407,9 +5471,28 @@ fn init_force_keeps_the_project_s_devcontainer_settings() {
         .success());
     let local = dir.join(".devcontainer/devcontainer.local.json");
     std::fs::write(&local, "{\n\t\"name\": \"example \\u007c Dev\"\n}\n").unwrap();
+    // with no terminal to ask: shown, refused, nothing written
+    let before = std::fs::read_to_string(dir.join(".devcontainer/devcontainer.json")).unwrap();
     let out = sgw(&f, &["init", "--force", dir.to_str().unwrap()])
         .output()
         .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("+   \"name\": \"example | Dev\","),
+        "{stderr}"
+    );
+    assert!(stderr.contains("add --accept-local"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".devcontainer/devcontainer.json")).unwrap(),
+        before
+    );
+    let out = sgw(
+        &f,
+        &["init", "--force", "--accept-local", dir.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
     assert!(
         out.status.success(),
         "{}",

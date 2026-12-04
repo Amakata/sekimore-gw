@@ -132,7 +132,7 @@ pub fn conflicts(root: &Path) -> Vec<String> {
         .iter()
         .map(|t| t.path)
         .chain(std::iter::once(super::sgwtoml::NAME))
-        .filter(|p| root.join(p).exists())
+        .filter(|p| std::fs::symlink_metadata(root.join(p)).is_ok())
         .map(str::to_string)
         .collect()
 }
@@ -141,7 +141,17 @@ pub fn conflicts(root: &Path) -> Vec<String> {
 /// files a project owns (`PROJECT`, and `FROM_SAMPLE`: `.env` and `config.yml` from their
 /// samples) are written only when absent, force or not. `debian` (#507) puts the base on that Debian's tag
 /// (`<version>-trixie`); None keeps the plain tag, and writes the template byte for byte.
-pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<Report> {
+///
+/// #741: `init --force` runs over a project, whose files dev can write: nothing is written
+/// under a linked directory or through a link (`update::write_file`), and a devcontainer.json
+/// generated from a `devcontainer.local.json` there is shown and asked about as `update` does
+/// (`accept_local` says yes without asking).
+pub fn write(
+    root: &Path,
+    force: bool,
+    debian: Option<&str>,
+    accept_local: bool,
+) -> anyhow::Result<Report> {
     let existing = conflicts(root);
     if !existing.is_empty() && !force {
         bail!(crate::i18n::tf(
@@ -157,39 +167,62 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
         local.as_deref(),
     )
     .map_err(|e| anyhow::anyhow!(e.line()))?;
+    let rels: Vec<&str> = PROJECT
+        .iter()
+        .chain(FILES)
+        .map(|t| t.path)
+        .chain(FROM_SAMPLE.iter().map(|(own, _)| *own))
+        .chain(std::iter::once(super::sgwtoml::NAME))
+        .collect();
+    super::update::refuse_linked(root, &rels)?;
+    if local.is_some() {
+        // a link is not read: what it points to is the host's, and is replaced anyway
+        let dcj = root.join(super::local::DEVCONTAINER_JSON);
+        let linked = std::fs::symlink_metadata(&dcj).is_ok_and(|m| m.file_type().is_symlink());
+        let cur = match linked {
+            true => String::new(),
+            false => std::fs::read(&dcj)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default(),
+        };
+        let change = super::update::line_diff(&cur, &generated);
+        if !change.is_empty() {
+            super::update::print_local_change(&change, &mut |l| eprintln!("{l}"));
+            if !accept_local && !super::update::ask(&crate::i18n::t("sgw.update.ask_local")) {
+                bail!(crate::i18n::t("sgw.init.local_not_taken"));
+            }
+        }
+    }
+    let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let write = |rel: &str, content: &str, executable: bool| -> anyhow::Result<()> {
+        super::update::write_file(&root.join(rel), content.as_bytes(), executable)
+            .with_context(|| format!("write {rel}"))
+    };
     let mut report = Report::default();
     // the project's first: devcontainer.json lists compose.local.yml
     for t in PROJECT {
-        let dest = root.join(t.path);
-        if dest.exists() {
+        if exists(&root.join(t.path)) {
             report.existed.push(t.path.to_string());
             continue;
         }
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        std::fs::write(&dest, t.content).with_context(|| format!("write {}", dest.display()))?;
-        set_mode(&dest, t.executable)?;
+        write(t.path, t.content, t.executable)?;
         report.written.push(t.path.to_string());
     }
     for t in FILES {
-        let dest = root.join(t.path);
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
         let content = if t.path == super::local::DEVCONTAINER_JSON {
             generated.as_str()
         } else {
             t.content
         };
-        std::fs::write(&dest, super::update::with_debian(content, debian))
-            .with_context(|| format!("write {}", dest.display()))?;
-        set_mode(&dest, t.executable)?;
+        write(
+            t.path,
+            &super::update::with_debian(content, debian),
+            t.executable,
+        )?;
         report.written.push(t.path.to_string());
     }
     for (own, sample) in FROM_SAMPLE {
-        let own_path = root.join(own);
-        if own_path.exists() {
+        if exists(&root.join(own)) {
             report.existed.push((*own).to_string());
             continue;
         }
@@ -198,12 +231,7 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
             .find(|t| t.path == *sample)
             .map(|t| t.content)
             .unwrap_or_default();
-        if let Some(dir) = own_path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        std::fs::write(&own_path, content)
-            .with_context(|| format!("write {}", own_path.display()))?;
-        set_mode(&own_path, false)?;
+        write(own, content, false)?;
         report.written.push((*own).to_string());
     }
     // the record is of the files without the Debian, so it is the same whichever was chosen
@@ -217,17 +245,10 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
         super::local::DEVCONTAINER_LOCAL.to_string(),
         super::local::sha_of(local.as_deref()),
     )]));
-    std::fs::write(&toml, record.render()).with_context(|| format!("write {}", toml.display()))?;
-    set_mode(&toml, false)?;
+    super::update::write_file(&toml, record.render().as_bytes(), false)
+        .with_context(|| format!("write {}", toml.display()))?;
     report.written.push(super::sgwtoml::NAME.to_string());
     Ok(report)
-}
-
-fn set_mode(path: &Path, executable: bool) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o755 } else { 0o644 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {}", path.display()))
 }
 
 /// The repository's template directory, for the test that holds the table to the disk.
@@ -310,7 +331,7 @@ mod tests {
     fn init_writes_everything_once_and_refuses_the_second_time() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let r = write(tmp.path(), false, None).unwrap();
+        let r = write(tmp.path(), false, None, false).unwrap();
         assert_eq!(
             r.written.len(),
             FILES.len() + PROJECT.len() + FROM_SAMPLE.len() + 1,
@@ -351,7 +372,9 @@ mod tests {
         assert!(!tmp.path().join("mise.toml").exists());
         // again: refused, and nothing changed
         std::fs::write(tmp.path().join(".devcontainer/.env"), "EDITED=1\n").unwrap();
-        let e = write(tmp.path(), false, None).unwrap_err().to_string();
+        let e = write(tmp.path(), false, None, false)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains(".devcontainer/docker-compose.yml"), "{e}");
         assert_eq!(
             std::fs::read_to_string(tmp.path().join(".devcontainer/.env")).unwrap(),
@@ -363,7 +386,7 @@ mod tests {
         std::fs::write(&config, "name: mine\n").unwrap();
         let local = tmp.path().join(".devcontainer/compose.local.yml");
         std::fs::write(&local, "services: {}\n").unwrap();
-        let r = write(tmp.path(), true, None).unwrap();
+        let r = write(tmp.path(), true, None, false).unwrap();
         assert_eq!(
             r.existed,
             vec![

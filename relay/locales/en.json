@@ -662,6 +662,8 @@
   "sgw.update.local_no_tty": "devcontainer.json would change as above, and there is no terminal to ask: read it, then run this again in a terminal, or add --accept-local",
   "sgw.update.ask_local": "Write devcontainer.json as above? [y/N] ",
   "sgw.local.edited": "sgw's files edited by hand ({files}): a Rebuild Container uses them as they are, and sgw update stops on them. sgw update --migrate moves the edits into the project's own files",
+  "sgw.linked_dir": "{dir} is a link, in the workspace dev can write: nothing is written through it. Make it a directory again, then run this again",
+  "sgw.init.local_not_taken": "devcontainer.json would change as above, and was not confirmed: nothing was written. Run this again in a terminal, or add --accept-local",
   "sgw.local.drift": "{file} changed after devcontainer.json was generated from it: sgw update --apply writes devcontainer.json again, then Rebuild Container",
   "sgw.local.compose_missing": "devcontainer.json lists {file}, which is not there, and Dev Containers stops on it: sgw update --apply writes it",
   "sgw.local.dockerfile_lacks": "{file}, which compose.local.yml builds dev from, lacks {lines}: without FROM ${SGW_BASE} its base is not the project's version and sgw update never moves it; without sgw-install-ai there is no claude or codex (docs/template.md)",
