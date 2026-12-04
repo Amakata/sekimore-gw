@@ -793,7 +793,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             // a Rebuild with a file added in devcontainer.json), may have more than the gateway
             // was made with. One gone is said by verify (`drift`)
             let mut files = sf.files.clone();
-            for r in docker.running_config_hashes(&sf.proj).unwrap_or_default() {
+            for r in docker.running_config_hashes(&sf.proj)? {
                 for f in r.files.split(',').filter(|f| !f.is_empty()) {
                     if !files.iter().any(|x| x == f) && Path::new(f).is_file() {
                         files.push(f.to_string());
