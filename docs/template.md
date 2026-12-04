@@ -189,7 +189,9 @@ another clone) the first `sgw update --apply` asks once.
 After `recreate` and `restart` act, sgw checks again, and checks that what runs was made from
 the files as they are (files changed while `up` read them, and put back, fail the command), and
 that the gateway and the sidecars run images their registry gave (one built or tagged on this
-host fails it). `sgw verify` checks the same.
+host fails it). `sgw verify` checks the same. Before acting, the tags sgw's services run must be
+their registry's too: one that is not is pulled, and nothing is done when the pull does not put
+it back.
 Docker is run from `/`, never from the project. The approvals are read with sgw's gateway image
 by its registry's digest (`--pull never`): one built or tagged on this host is pulled once and
 never run as it is.

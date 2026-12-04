@@ -43,8 +43,11 @@ case "$1 $2" in "image inspect")
   case "$img" in sha256:*)
     if [ -n "${{FAKE_BUILT_HERE:-}}" ]; then echo '[]'; else echo '["ghcr.io/amakata/sekimore-gw@sha256:feed"]'; fi
     exit 0 ;; esac
-  if [ -n "${{FAKE_NO_DIGEST:-}}" ]; then echo '[]'; else printf '["%s@sha256:feed"]\n' "${{img%:*}}"; fi
+  # FAKE_NO_DIGEST_UNTIL_PULL: a tag built here, until a pull puts the registry's back
+  if [ -n "${{FAKE_NO_DIGEST:-}}" ] || {{ [ -n "${{FAKE_NO_DIGEST_UNTIL_PULL:-}}" ] && [ ! -e "{log}.pulled" ]; }}; then echo '[]'
+  else printf '["%s@sha256:feed"]\n' "${{img%:*}}"; fi
   exit 0 ;; esac
+case "$1" in pull) touch "{log}.pulled" ;; esac
 # 0.3.0-alpha.5: the relay's maint and ready; a gateway from before has neither (clap's 2)
 case "$*" in *"sekimore-relay maint --help"*|*"sekimore-relay ready"*)
   [ -n "${{FAKE_OLD_GATEWAY:-}}" ] && exit 2; exit 0 ;; esac
@@ -7770,5 +7773,68 @@ fn a_host_value_with_a_quote_is_hidden_in_json_too() {
     for form in ["q\"uo", "q\\\"uo", "uo\\te", "uo\\\\te"] {
         assert!(!stderr.contains(form), "{form}: {stderr}");
         assert!(!log.contains(form), "{form} reached docker: {log}");
+    }
+}
+
+/// #741 (final review): before `up`, the tags sgw's services run must be their registry's: a
+/// Rebuild that did not go through sgw can leave an image built here under the gateway's tag.
+/// Pulled when not; nothing is done when the pull does not put it back.
+#[test]
+fn the_gateways_tag_is_the_registrys_before_up() {
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_NO_DIGEST_UNTIL_PULL", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    let said = log(&f);
+    let pulled = said
+        .find("pull --quiet ghcr.io/amakata/sekimore-gw:0.3.2-beta.6")
+        .expect(&said);
+    assert!(pulled < said.find(" up -d").expect(&said), "{said}");
+
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_NO_DIGEST", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "ghcr.io/amakata/sekimore-gw:0.3.2-beta.6 has no digest of its registry's on this host"
+        ),
+        "{stderr}"
+    );
+    assert!(!log(&f).contains(" up -d"), "{}", log(&f));
+}
+
+/// #741 (final review): a host value with spaces in a string command is split into words by
+/// Compose; it is hidden whole all the same.
+#[test]
+fn a_host_value_split_into_a_commands_words_is_hidden() {
+    let f = fixture();
+    let merged = compose_with(|v| {
+        v["services"]["sekimore-gw"]["command"] =
+            serde_json::json!(["--x=alpha", "bravo", "charlie-end"]);
+    });
+    let raw = r#"{"services":{"sekimore-gw":{"command":"--x=${SGW_TEST_SPLIT}-end"}}}"#;
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_COMPOSE_JSON", &merged)
+        .env("FAKE_RAW_JSON", raw)
+        .env("SGW_TEST_SPLIT", "alpha  bravo charlie")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("  + sekimore-gw command \"--x=(hidden "),
+        "{stderr}"
+    );
+    assert!(stderr.contains(")-end"), "{stderr}");
+    let log = log(&f);
+    for w in ["alpha", "bravo", "charlie"] {
+        assert!(!stderr.contains(w), "{w}: {stderr}");
+        assert!(!log.contains(w), "{w} reached docker: {log}");
     }
 }

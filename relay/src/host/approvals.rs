@@ -287,7 +287,14 @@ impl Ctx<'_> {
                     }
                 }
             }
-            Value::Array(a) => a.iter_mut().for_each(|x| self.mask_tree(x)),
+            Value::Array(a) => {
+                a.iter_mut().for_each(|x| self.mask_tree(x));
+                // a string command is split into words by Compose: a value with spaces is a run
+                // of them (its first word may end one, its last begin one)
+                for h in &self.host_values {
+                    self.mask_words(a, h);
+                }
+            }
             Value::Object(m) => {
                 let keys: Vec<String> = m.keys().cloned().collect();
                 for k in keys {
@@ -302,10 +309,40 @@ impl Ctx<'_> {
         }
     }
 
+    /// The words of `value` as a run of strings in `a`, made one `(hidden …)` again.
+    fn mask_words(&self, a: &mut Vec<Value>, value: &str) {
+        let words: Vec<&str> = value.split_whitespace().collect();
+        let n = words.len();
+        if n < 2 {
+            return;
+        }
+        let mut i = 0;
+        while i + n <= a.len() {
+            let at = |k: usize| a[i + k].as_str().unwrap_or_default();
+            let first = at(0);
+            let last = at(n - 1);
+            let run = first.ends_with(words[0])
+                && (1..n - 1).all(|k| at(k) == words[k])
+                && last.starts_with(words[n - 1]);
+            if !run {
+                i += 1;
+                continue;
+            }
+            let joined = format!(
+                "{}{}{}",
+                &first[..first.len() - words[0].len()],
+                self.hidden(value),
+                &last[words[n - 1].len()..]
+            );
+            a.splice(i..i + n, [Value::String(joined)]);
+            i += 1;
+        }
+    }
+
     /// Whether `image` is one of sgw's (its services', or any of its publisher's).
     fn names_sgws(&self, image: &str) -> bool {
         let repo = repo_of(image);
-        repo.starts_with(SGW_PUBLISHER) || self.sgw_images.values().any(|r| r == repo)
+        repo.starts_with(SGW_PUBLISHER) || self.sgw_images.values().any(|i| repo_of(i) == repo)
     }
 
     /// `line` with every value of the host's in it hidden.
@@ -1120,7 +1157,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             .filter(|(name, _)| name.as_str() != DEV)
             .filter_map(|(name, svc)| {
                 let image = svc.get("image").and_then(Value::as_str)?;
-                Some((name.clone(), repo_of(image).to_string()))
+                Some((name.clone(), image.to_string()))
             })
             .collect();
         let key = super::hostkey::key(&project.root, true)?;
@@ -1247,11 +1284,11 @@ fn registry_digest(docker: &Docker, image: &str, repo: &str) -> Option<String> {
 fn built_here(docker: &Docker, c: &Checked) -> anyhow::Result<Vec<String>> {
     let mut out = BTreeSet::new();
     for (service, cid) in docker.running_containers_of(&c.proj)? {
-        let Some(repo) = c.sgw_images.get(&service) else {
+        let Some(wanted) = c.sgw_images.get(&service) else {
             continue;
         };
         let image = docker.inspect(&cid, "{{.Image}}")?;
-        if registry_digest(docker, &image, repo).is_none() {
+        if registry_digest(docker, &image, repo_of(wanted)).is_none() {
             out.insert(format!(
                 "{} ({})",
                 escape(&service),
@@ -1531,6 +1568,16 @@ impl Gate<'_> {
             }
             Err(e) => return Err(e),
         };
+        // the tags sgw's services run, as their registry gave them: a Rebuild that did not go
+        // through sgw can have left an image built here under the gateway's tag, and `up` would
+        // start from it. Pulled when not; never acted on when still not
+        let tags: BTreeSet<&String> = c.sgw_images.values().collect();
+        for tag in tags {
+            if let Err(e) = pinned_image(self.docker, tag) {
+                eprintln!("{e:#}");
+                return Ok(Verdict::Stop(1));
+            }
+        }
         Ok(self.decide(c))
     }
 
