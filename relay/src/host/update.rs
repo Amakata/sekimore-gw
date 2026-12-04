@@ -2152,9 +2152,12 @@ fn write_in_place(path: &Path, text: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A temporary name beside the file, then a rename over it: atomic.
-fn write_file(path: &Path, content: &[u8], executable: bool) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+/// A temporary name beside the file, then a rename over it: atomic. The directory is in the
+/// workspace, which dev can write: the temporary file is created new (a link dev left at its
+/// name is removed, not written through), and the rename replaces a link at `path` rather
+/// than writing where it points.
+pub fn write_file(path: &Path, content: &[u8], executable: bool) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let name = path
@@ -2162,11 +2165,21 @@ fn write_file(path: &Path, content: &[u8], executable: bool) -> anyhow::Result<(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = dir.join(format!(".{name}.new"));
-    std::fs::write(&tmp, content).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::set_permissions(
-        &tmp,
-        std::fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }),
-    )?;
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("remove {}", tmp.display()))
+        }
+        _ => {}
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(if executable { 0o755 } else { 0o644 })
+        .open(&tmp)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    f.write_all(content)
+        .with_context(|| format!("write {}", tmp.display()))?;
+    drop(f);
     std::fs::rename(&tmp, path).with_context(|| format!("rename to {}", path.display()))?;
     Ok(())
 }
@@ -2191,6 +2204,26 @@ mod tests {
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A link dev left at the file's name or at the temporary one is replaced, never written
+    /// through.
+    #[test]
+    fn write_file_replaces_links_rather_than_following_them() {
+        let d = tempfile::tempdir().unwrap();
+        let outside = d.path().join("outside");
+        let ws = d.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let target = ws.join("compose.local.yml");
+        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(".compose.local.yml.new")).unwrap();
+        write_file(&target, b"x\n", false).unwrap();
+        assert!(!outside.exists(), "written through a link");
+        assert!(!std::fs::symlink_metadata(&target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "x\n");
     }
 
     #[test]

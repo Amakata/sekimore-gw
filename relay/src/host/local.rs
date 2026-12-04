@@ -718,7 +718,10 @@ mod tests {
                 "remoteEnv.TOKEN",
             ),
             // the escape JSON decodes to the same string
-            (r#"{"remoteEnv": {"H": "${localEnv:HOME}"}}"#, "remoteEnv.H"),
+            (
+                r#"{"remoteEnv": {"H": "\u0024{localEnv:HOME}"}}"#,
+                "remoteEnv.H",
+            ),
             (r#"{"remoteEnv": {"H": "${env:HOME}"}}"#, "remoteEnv.H"),
             (
                 r#"{"postCreateCommand": ["echo", "${localWorkspaceFolderBasename}"]}"#,
