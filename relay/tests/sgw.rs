@@ -89,8 +89,9 @@ case "$1 $2" in
     esac ;;
   "port cid123")
     # #750: FAKE_PORT replaces the bindings; empty, the port is not published (docker exits 1);
-    # "fail", docker itself fails
+    # "fail", docker itself fails; "none-lower", unpublished as a newer docker words it
     p="${{FAKE_PORT-0.0.0.0:8091\n[::]:8091\n}}"
+    [ "$p" = none-lower ] && {{ echo "no public port '8080/tcp' published for cid123" >&2; exit 1; }}
     [ "$p" = fail ] && {{ echo "Cannot connect to the Docker daemon" >&2; exit 1; }}
     [ -z "$p" ] && {{ echo "Error: No public port '8080/tcp' published for cid123" >&2; exit 1; }}
     printf '%b' "$p" ;;
@@ -1213,7 +1214,7 @@ fn verify_warns_when_the_web_ui_is_published_beyond_loopback() {
         block,
         [
             format!("== {title}"),
-            "WARN: the Web UI is published on 0.0.0.0:8091, [::]:8091, beyond this host's loopback, and answers without authentication. In .devcontainer/docker-compose.yml publish it as \"127.0.0.1:8091:8080\", then run: sgw recreate".to_string(),
+            "WARN: the Web UI is published on 0.0.0.0:8091, [::]:8091, beyond this host's loopback, and answers without authentication. In the gateway's ports in the project's compose file, publish it as \"127.0.0.1:8091:8080\", then run: sgw recreate".to_string(),
         ],
         "{stdout}"
     );
@@ -1234,7 +1235,13 @@ fn verify_warns_when_the_web_ui_is_published_beyond_loopback() {
         "{stdout}"
     );
     // the template's "127.0.0.1:8080:8080", and both loopbacks: one line, passing
-    for port in ["127.0.0.1:8080\\n", "127.0.0.1:8080\\n[::1]:8080\\n", ""] {
+    // unpublished: docker exits 1 with "Error: No public port …", or lowercase in a newer CLI
+    for port in [
+        "127.0.0.1:8080\\n",
+        "127.0.0.1:8080\\n[::1]:8080\\n",
+        "",
+        "none-lower",
+    ] {
         let (stdout, block) = item(Some(port));
         assert!(block.is_empty(), "{port}: {stdout}");
         assert!(
@@ -1268,11 +1275,11 @@ fn web_opens_the_published_port() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "http://localhost:8090"
+        "http://127.0.0.1:8090"
     );
     assert_eq!(
         std::fs::read_to_string(&opened).unwrap().trim(),
-        "http://localhost:8090"
+        "http://127.0.0.1:8090"
     );
 }
 

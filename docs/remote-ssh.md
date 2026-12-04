@@ -97,4 +97,6 @@ forward a port to it:
 ssh -N -L 8080:127.0.0.1:8080 devvm
 ```
 
-Then open `http://localhost:8080` on the Mac. VS Code's Ports view can forward it the same way.
+Then open `http://localhost:8080` on the Mac. Do not forward 8080 from VS Code's Ports view in the
+dev container's window: that reaches dev's own 8080, where the agent could serve a page of its own,
+not the gateway.

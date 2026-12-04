@@ -94,4 +94,5 @@ bind mount はコンテナ起動時の inode を掴んだままになり、再�
 ssh -N -L 8080:127.0.0.1:8080 devvm
 ```
 
-Mac で `http://localhost:8080` を開く。VS Code の Ports ビューで転送してもよい。
+Mac で `http://localhost:8080` を開く。dev コンテナのウィンドウで VS Code の Ports ビューから 8080 を転送しない。
+それは dev 自身の 8080 に届き、gateway ではない（エージェントが自分のページを出せる）。

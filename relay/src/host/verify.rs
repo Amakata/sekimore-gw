@@ -815,7 +815,7 @@ fn webui_loopback(ctx: &mut Ctx) -> anyhow::Result<()> {
         .find_map(|l| super::docker::parse_port(l))
         .unwrap_or(WEBUI_PORT);
     ctx.warn(&format!(
-        "the Web UI is published on {}, beyond this host's loopback, and answers without authentication. In .devcontainer/docker-compose.yml publish it as \"127.0.0.1:{host_port}:{WEBUI_PORT}\", then run: sgw recreate",
+        "the Web UI is published on {}, beyond this host's loopback, and answers without authentication. In the gateway's ports in the project's compose file, publish it as \"127.0.0.1:{host_port}:{WEBUI_PORT}\", then run: sgw recreate",
         wide.join(", ")
     ));
     Ok(())
