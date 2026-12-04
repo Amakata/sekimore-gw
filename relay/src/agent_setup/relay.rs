@@ -155,15 +155,16 @@ pub fn signing_gitconfig(signers: &Path, key: Option<&Path>) -> String {
     let mut s = String::from(
         "# Written by sgw-agent setup on every start. ~/.gitconfig includes this last, so\n\
          # these win over anything written above them later (the Dev Containers extension copies the\n\
-         # host's user.* in). Do not turn signing off: see the agent guide.\n",
+         # host's user.* in). Do not change them: see the agent guide.\n",
     );
     s.push_str(&format!(
         "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tallowedSignersFile = {}\n",
         signers.display()
     ));
-    if let Some(k) = key {
-        s.push_str(&format!("[user]\n\tsigningkey = {}\n", k.display()));
-    }
+    // #756: with no key, an empty one, so a `git commit -S` fails rather than reach for a key
+    // the Dev Containers extension copied in from the host
+    let k = key.map(|k| k.display().to_string()).unwrap_or_default();
+    s.push_str(&format!("[user]\n\tsigningkey = {k}\n"));
     s.push_str(&format!(
         "[commit]\n\tgpgsign = {gpgsign}\n[tag]\n\tgpgsign = {gpgsign}\n"
     ));
@@ -350,15 +351,7 @@ fn git_global(home: &Path, args: &[&str]) -> anyhow::Result<()> {
 }
 
 /// Step 8: git's signing settings where a later write to ~/.gitconfig cannot undo them (#145).
-/// `ours`: the keys this setup, or an earlier one, pointed `user.signingkey` at. With no key to
-/// sign with, a `user.signingkey` naming one of them is taken out (#756); any other value is
-/// left alone.
-fn git_signing(
-    owner: &Owner,
-    file: &Path,
-    key: Option<&Path>,
-    ours: &[PathBuf],
-) -> anyhow::Result<()> {
+fn git_signing(owner: &Owner, file: &Path, key: Option<&Path>) -> anyhow::Result<()> {
     let home = &owner.home;
     let signers = home.join(".config/git/allowed_signers");
     write_atomic(file, &signing_gitconfig(&signers, key), 0o644)?;
@@ -371,20 +364,11 @@ fn git_signing(
         home,
         &["gpg.ssh.allowedSignersFile", &signers.display().to_string()],
     )?;
-    if let Some(k) = key {
-        git_global(home, &["user.signingkey", &k.display().to_string()])?;
-    } else {
-        let current = Command::new("git")
-            .env("HOME", home)
-            .args(["config", "--global", "--get", "user.signingkey"])
-            .output()
-            .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default();
-        if !current.is_empty() && ours.iter().any(|o| Path::new(&current) == o) {
-            git_global(home, &["--unset-all", "user.signingkey"])?;
-        }
-    }
+    // #756: empty with no key, which also takes out one an earlier setup generated. Written
+    // either way, so the Dev Containers extension rewrites this line rather than append one
+    // after the include
+    let k = key.map(|k| k.display().to_string()).unwrap_or_default();
+    git_global(home, &["user.signingkey", &k])?;
     git_global(home, &["commit.gpgsign", gpgsign])?;
     git_global(home, &["tag.gpgsign", gpgsign])?;
     // the include, last and once
@@ -567,10 +551,12 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
                             .as_ref()
                             .map(|b| b.fingerprint.clone())
                             .filter(|v| !v.is_empty());
+                        // #756: a gateway that offers no key still says what the project asks
                         sig_mode = r
                             .signing
                             .as_ref()
                             .map(|b| b.mode.clone())
+                            .or_else(|| r.signing_mode.clone())
                             .filter(|v| !v.is_empty());
                     }
                     other => {
@@ -778,12 +764,7 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
         .parent()
         .unwrap_or(Path::new("/etc/sekimore-agent"))
         .join("gitconfig");
-    git_signing(
-        &owner,
-        &gitconfig,
-        signkey.as_deref(),
-        &[keydir.join("signing.pub"), generated_pub, generated],
-    )?;
+    git_signing(&owner, &gitconfig, signkey.as_deref())?;
     if let Some(p) = &signing_pub {
         let sigpub: String = p.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
         let principal = std::env::var("GIT_COMMITTER_EMAIL")
@@ -958,7 +939,8 @@ mod tests {
         );
         let off = signing_gitconfig(Path::new("/h/.config/git/allowed_signers"), None);
         assert!(
-            !off.contains("signingkey") && off.contains("[commit]\n\tgpgsign = false\n"),
+            off.contains("[user]\n\tsigningkey = \n")
+                && off.contains("[commit]\n\tgpgsign = false\n"),
             "{off}"
         );
     }

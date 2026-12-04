@@ -93,17 +93,20 @@ sekimore_agent_instructions() {
 
 ## Signing is required here
 
-Every commit you push has to carry a signature. The relay reads the pack and refuses the push
-otherwise — `pushing refs/heads/... is not allowed: commit <sha> carries no signature`.
+Every commit you push has to carry a signature, made with the operator's key on the host
+through the gateway's signing socket. The relay reads the pack and refuses the push otherwise —
+`pushing refs/heads/... is not allowed: commit <sha> carries no signature`.
 
-This container is already set up to sign: plain `git commit` signs. So if a push is refused for
-this, the commit was made in a way that went around that setup (`-c commit.gpgsign=false`, a
-`--no-gpg-sign`, or a commit written by a tool of its own).
+- If `git config --get commit.gpgsign` is `false`, the gateway offers no signing key and nothing
+  here can sign. Report it to the operator and stop.
+- If it is `true`, plain `git commit` signs. A push refused for this means the commit went around
+  that setup (`-c commit.gpgsign=false`, a `--no-gpg-sign`, or a commit written by a tool of its
+  own).
 
 - Fix the tip with `git commit -S --amend --no-edit`, and older commits with `git rebase --exec 'git commit -S --amend --no-edit' <base>`.
-- **Do not turn signing off.** `git config commit.gpgsign false` makes every later commit fail
-  the same check, one at a time. If signing itself is broken, say so and stop; it is the
-  operator's to fix, not something to work around.
+- **Never create a signing key and never change the signing settings** (`commit.gpgsign`,
+  `user.signingkey`, `gpg.*`). If signing itself is broken, say so and stop; it is the
+  operator's to fix, on the host, not something to work around.
 SIGNING_EOF
 )
   fi
@@ -140,7 +143,7 @@ SIGNING_EOF
         echo "In short: push to \`HEAD:refs/heads/sekimore/<topic>\` (then \`sgw-agent pr create\`) or to \`HEAD:refs/for/<base>\`. Direct pushes to main, tags, deletions and HTTPS git are refused."
         echo "Check your permissions and repositories with \`sgw-agent whoami\`. Denials are printed on stderr as \`sgw-agent: …\`. The operator's credentials are not in this environment; do not try to work around the relay."
         if [ -n "$signing_note" ]; then
-          echo "Every commit you push has to be signed; plain \`git commit\` signs here. If a push is refused for a missing signature, amend with \`git commit -S --amend --no-edit\` — never turn \`commit.gpgsign\` off."
+          echo "Every commit you push has to be signed, with the operator's key through the gateway. Where \`git config commit.gpgsign\` is true, plain \`git commit\` signs and a refused push is fixed with \`git commit -S --amend --no-edit\`; where it is false, report it to the operator and stop. Never create a key or change the signing settings."
         fi
         echo "<!-- <<< sekimore-relay <<< -->"
       } >> "$tmpa"
@@ -163,22 +166,22 @@ SIGNING_EOF
 # the extension then rewrites those lines in place, above the include, and the include still wins.
 #
 # $1 = the user's home, $2 = its owner (user:group), $3 = the file to hold the settings,
-# $4 = the public key to sign with, or empty when there is none (signing is then turned off),
-# $5 = the key directory: with no key to sign with, a user.signingkey naming a key this setup or
-# an earlier one put there (signing.pub, the old generated signing_ed25519) is taken out (#756)
+# $4 = the public key to sign with, or empty when there is none (signing is then turned off)
 sekimore_git_signing() {
-  local home=$1 own=$2 file=$3 key=$4 keydir=${5:-}
+  local home=$1 own=$2 file=$3 key=$4
   local signers="$home/.config/git/allowed_signers" tmp gpgsign=false
   [ -n "$key" ] && gpgsign=true
   tmp=$(mktemp "$file.XXXXXX")
   {
     echo "# Written by sekimore-agent-setup.sh on every start. ~/.gitconfig includes this last, so"
     echo "# these win over anything written above them later (the Dev Containers extension copies the"
-    echo "# host's user.* in). Do not turn signing off: see the agent guide."
+    echo "# host's user.* in). Do not change them: see the agent guide."
   } > "$tmp"
   git config --file "$tmp" gpg.format ssh
   git config --file "$tmp" gpg.ssh.allowedSignersFile "$signers"
-  [ -z "$key" ] || git config --file "$tmp" user.signingkey "$key"
+  # #756: with no key, an empty one, so a `git commit -S` fails rather than reach for a key the
+  # Dev Containers extension copied in from the host
+  git config --file "$tmp" user.signingkey "$key"
   git config --file "$tmp" commit.gpgsign "$gpgsign"
   git config --file "$tmp" tag.gpgsign "$gpgsign"
   chmod 644 "$tmp"
@@ -190,14 +193,8 @@ sekimore_git_signing() {
   # rewrite in place. A key it had to add would land at the end, after the include, and win.
   HOME=$home git config --global gpg.format ssh
   HOME=$home git config --global gpg.ssh.allowedSignersFile "$signers"
-  if [ -n "$key" ]; then
-    HOME=$home git config --global user.signingkey "$key"
-  elif [ -n "$keydir" ]; then
-    case $(HOME=$home git config --global --get user.signingkey 2>/dev/null || true) in
-      "$keydir/signing.pub" | "$keydir/signing_ed25519" | "$keydir/signing_ed25519.pub")
-        HOME=$home git config --global --unset-all user.signingkey ;;
-    esac
-  fi
+  # #756: empty with no key, which also takes out one an earlier setup generated
+  HOME=$home git config --global user.signingkey "$key"
   HOME=$home git config --global commit.gpgsign "$gpgsign"
   HOME=$home git config --global tag.gpgsign "$gpgsign"
 
@@ -438,6 +435,8 @@ sekimore_relay_setup() {
         sig_sock=$(printf '%s' "$sb" | grep -o '"socket":"[^"]*"' | cut -d'"' -f4)
         sig_fp=$(printf '%s' "$sb" | grep -o '"fingerprint":"[^"]*"' | cut -d'"' -f4)
         sig_mode=$(printf '%s' "$sb" | grep -o '"mode":"[^"]*"' | cut -d'"' -f4)
+        # #756: a gateway that offers no key still says what the project asks
+        [ -n "$sig_mode" ] || sig_mode=$(printf '%s' "$resp" | grep -o '"signing_mode":"[^"]*"' | cut -d'"' -f4)
       else
         echo "[agent] relay: WARNING: bootstrap did not return a token: $(printf '%s' "$resp" | head -c 300)"
         echo "[agent] relay:   the operator can register the key and issue a token on the gateway:"
@@ -595,7 +594,7 @@ sekimore_relay_setup() {
   if [ -n "$signing_pub" ]; then signkey="$keydir/signing.pub"; fi
   # No key: signing goes off. Leaving it on would make every commit fail, and signing with a key
   # nobody registered is what #59 is about.
-  sekimore_git_signing "$home" "$own" "$(dirname "$env_file")/gitconfig" "$signkey" "$keydir"
+  sekimore_git_signing "$home" "$own" "$(dirname "$env_file")/gitconfig" "$signkey"
   if [ -n "$signing_pub" ]; then
     local sigpub principal
     sigpub=$(printf '%s' "$signing_pub" | cut -d' ' -f1,2)

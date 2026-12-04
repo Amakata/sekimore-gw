@@ -1449,7 +1449,7 @@ fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
         // #756: no host key in use is "not configured", never OK: dev signs with nothing else
         "off" => ctx.note("commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container"),
         s if s.starts_with("nohost ") => ctx.warn(&format!(
-            "commit signing: not configured — git signs with {}, and the gateway offers dev no signing socket. On the host: sgw refresh",
+            "commit signing: not configured — git signs with {}, and the gateway offers dev no signing socket. On the host: set relay.signing_key in config.yml and ssh-add that key, or sgw refresh to turn signing off",
             &s["nohost ".len()..]
         )),
         "inline" => ctx.fail(

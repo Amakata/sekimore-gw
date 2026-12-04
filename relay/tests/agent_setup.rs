@@ -256,7 +256,10 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
 
     // signing off, from a file ~/.gitconfig includes last (#145)
     let gitconfig = text(&b.dir.path().join("etc/gitconfig"));
-    assert!(!gitconfig.contains("signingkey"), "{gitconfig}");
+    assert!(
+        gitconfig.contains("[user]\n\tsigningkey = \n"),
+        "{gitconfig}"
+    );
     assert!(gitconfig.contains("gpgsign = false"), "{gitconfig}");
     let global = text(&b.home.join(".gitconfig"));
     assert!(
@@ -1168,7 +1171,10 @@ async fn an_old_generated_key_stays_on_disk_unused_without_a_signing_socket() {
     assert!(!text(&b.dir.path().join("etc/gitconfig")).contains("signing_ed25519"));
     assert!(!text(&b.env_file).contains("SSH_AUTH_SOCK="));
 
-    // a user.signingkey that is not one of ours (the host's, copied in) is left to its owner
+    // the host's user.signingkey, which the Dev Containers extension copies in after every
+    // start: the empty one setup includes last wins, so nothing here signs with it
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
     let set = Command::new("git")
         .args([
             "config",
@@ -1180,11 +1186,73 @@ async fn an_old_generated_key_stays_on_disk_unused_without_a_signing_socket() {
         .status()
         .unwrap();
     assert!(set.success());
+    assert!(text(&b.home.join(".gitconfig")).contains("key::ssh-ed25519 AAAAHOST"));
+    assert_eq!(git_get(&b.home, "user.signingkey"), "");
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    unsigned_work_goes_through(&b);
+}
+
+/// #756, no key: `git commit` and `git tag -a` work and sign nothing, and a `git commit -S` fails
+/// rather than sign with some other key.
+fn unsigned_work_goes_through(b: &Bench) {
+    let repo = b.dir.path().join("unsigned");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", &b.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_AUTHOR_NAME", "agent")
+            .env("GIT_AUTHOR_EMAIL", "agent@example.invalid")
+            .env("GIT_COMMITTER_NAME", "agent")
+            .env("GIT_COMMITTER_EMAIL", "agent@example.invalid")
+            .env_remove("SSH_AUTH_SOCK")
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let o = git(args);
+        assert!(
+            o.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    ok(&["init", "-q"]);
+    ok(&["commit", "-q", "--allow-empty", "-m", "m"]);
+    assert!(!ok(&["cat-file", "commit", "HEAD"]).contains("SSH SIGNATURE"));
+    ok(&["tag", "-a", "v1", "-m", "v1"]);
+    assert!(!ok(&["cat-file", "tag", "v1"]).contains("SSH SIGNATURE"));
+    ok(&["tag", "v1-light"]);
+    let o = git(&["commit", "-q", "-S", "--allow-empty", "-m", "s"]);
+    assert!(!o.status.success(), "git commit -S must not find a key");
+}
+
+/// #756: a `signing: required` project whose gateway offers no key: /bootstrap still says what
+/// the project asks, and setup says every push will be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_project_without_a_key_is_told_every_push_will_be_refused() {
+    let mut project = project_case_a(&["pr:create"]);
+    project.repos[0].signing = sekimore_relay::policy::SigningMode::Required;
+    let f = start_api(project, BootstrapMode::Auto, true).await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(false))).await;
+    let b = bench();
     let (code, out, err) = setup(&b, f.addr.port(), webui).await;
     assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
-    assert_eq!(
-        git_get(&b.home, "user.signingkey"),
-        "key::ssh-ed25519 AAAAHOST"
+    assert!(out.contains(NO_KEY_WARNING), "{out}");
+    assert!(
+        out.contains("[agent] relay: ERROR: this project is signing: required and there is no key to sign with.\n"),
+        "{out}"
+    );
+    assert!(text(&b.env_file).contains("SEKIMORE_SIGNING_MODE=required\n"));
+    let skill = text(&b.home.join(".claude/skills/sgw-agent/SKILL.md"));
+    assert!(skill.contains("## Signing is required here"), "{skill}");
+    assert!(
+        skill.contains("report it to the operator and stop"),
+        "{skill}"
     );
     assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
 }

@@ -185,6 +185,9 @@ pack には、上流が持っていないオブジェクトだけが入ります
 
 `relay.signing_key` を設定しなければ、コミットは署名されません（#756）。`sgw-agent setup` は `commit.gpgsign false` にし、
 ホスト側の直し方を添えて警告します。dev コンテナ内で鍵を生成することはありません。`sgw verify` は `commit signing: not configured` と示します。
+コミットとタグは署名なしで作られ（`git commit`、`git tag -a`）、`git commit -S` はホストからコピーされた鍵で署名せずに失敗します。
+案件が署名を求めるものは拒否されます。`signing: required` のリポジトリへのブランチの push と、タグを許し `signed_tags`（既定で有効）のリポジトリへのタグの push です。
+`sgw check` はどちらも警告し、`signing: required` のときは setup が ERROR を出します。
 
 以前の版が生成した `~/.ssh/sekimore/signing_ed25519` は残りますが、使われません。git はこの鍵を指さなくなり、setup は削除してよいと示します。
 この鍵の名前に使っていた `SEKIMORE_SIGNING_KEY_COMMENT` と `SEKIMORE_PROJECT` は読まれなくなりました。`.env` に残っていても動作は変わりません。

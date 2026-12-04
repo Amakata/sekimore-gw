@@ -259,9 +259,14 @@ pub struct BootstrapResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_domains: Vec<GitDomain>,
     /// 0.2.29 (#59): the signing key the gateway offers through its filtered agent socket.
-    /// Absent means there is none, and `agent-setup.sh` falls back to generating one
+    /// Absent means there is none, and commits from dev are not signed (#756)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningBlock>,
+    /// #756: the strictest `signing` the project asks for (`off` / `optional` / `required`),
+    /// whether or not a key is offered: a `required` project with no key refuses every push, and
+    /// dev says so
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_mode: Option<String>,
 }
 
 /// 0.2.29 (#59): what the dev container needs in order to sign with the operator's key without

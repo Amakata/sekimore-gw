@@ -397,7 +397,10 @@ fn it_bootstraps_and_configures_everything_once() {
 
     let gitconfig = read(home.join(".gitconfig"));
     assert!(gitconfig.contains("format = ssh"));
-    assert!(!gitconfig.contains("signingkey"), "{gitconfig}");
+    assert!(
+        gitconfig.contains("[user]\n\tsigningkey = \n"),
+        "{gitconfig}"
+    );
     assert_eq!(git_get(&home, "commit.gpgsign"), "false");
     assert_eq!(read(home.join(".config/git/allowed_signers")), "");
 
@@ -990,17 +993,40 @@ fn an_old_generated_key_stays_on_disk_unused_and_git_stops_pointing_at_it() {
     assert!(!read(home.join(".gitconfig")).contains("signing_ed25519"));
     assert!(!read(t.path().join("etc/gitconfig")).contains("signing_ed25519"));
 
-    // a user.signingkey that is not the old key is someone else's, and left alone
+    // the host's user.signingkey, copied in after the start: the included empty one wins
     as_the_extension(&home, "user.signingkey", "key::ssh-ed25519 AAAAHOST");
-    let (o, _) = run(t.path(), &shim, &[]);
-    ok(&o);
-    assert_eq!(
-        read(home.join(".gitconfig"))
-            .matches("key::ssh-ed25519 AAAAHOST")
-            .count(),
-        1
-    );
+    assert_eq!(git_get(&home, "user.signingkey"), "");
     assert_eq!(git_get(&home, "commit.gpgsign"), "false");
+}
+
+#[test]
+fn a_required_project_without_a_key_is_told_every_push_will_be_refused() {
+    // #756: /bootstrap names no socket but says the project is signing: required
+    let t = tempfile::tempdir().unwrap();
+    let (shim, _) = shims(
+        t.path(),
+        Shims {
+            bootstrap_json: Some(default_bootstrap().replace(
+                r#""upstream":"ghe.example.com""#,
+                r#""upstream":"ghe.example.com","signing_mode":"required""#,
+            )),
+            ..Shims::default()
+        },
+    );
+    let (o, home) = run(t.path(), &shim, &[]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    ok(&o);
+    assert!(out.contains("the gateway offers no signing key"), "{out}");
+    assert!(
+        out.contains("signing: required and there is no key to sign with"),
+        "{out}"
+    );
+    assert!(read(t.path().join("etc/env")).contains("SEKIMORE_SIGNING_MODE=required"));
+    assert!(read(home.join(".claude/skills/sgw-agent/SKILL.md"))
+        .contains("Report it to the operator and stop."));
+    // the include's empty user.signingkey wins over one copied in from the host
+    as_the_extension(&home, "user.signingkey", "key::ssh-ed25519 AAAAHOST");
+    assert_eq!(git_get(&home, "user.signingkey"), "");
 }
 
 #[test]

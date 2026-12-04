@@ -1324,6 +1324,35 @@ fn permission_lines(all: &[String], granted: &[String], denied: &[String]) -> Ve
 /// Set by `check` whenever it prints a state in red; its exit code.
 static CHECK_BAD: AtomicBool = AtomicBool::new(false);
 
+/// #756: with no signing key, the pushes this project will refuse: branch pushes to a repository
+/// that requires signed commits, tag pushes to one that allows tags and wants them signed.
+fn unsigned_refusals(project: &crate::policy::Project) -> Vec<String> {
+    let names = |keep: &dyn Fn(&crate::policy::RepoPolicy) -> bool| -> Vec<String> {
+        project
+            .repos
+            .iter()
+            .filter(|r| keep(r))
+            .map(|r| r.full_name.clone())
+            .collect()
+    };
+    let commits = names(&|r| r.signing == crate::policy::SigningMode::Required);
+    let tags = names(&|r| r.signed_tags && !r.tags.is_empty());
+    let mut out = Vec::new();
+    if !commits.is_empty() {
+        out.push(tf(
+            "op.check.signing_refuses_commits",
+            &[("repos", &commits.join(", "))],
+        ));
+    }
+    if !tags.is_empty() {
+        out.push(tf(
+            "op.check.signing_refuses_tags",
+            &[("repos", &tags.join(", "))],
+        ));
+    }
+    out
+}
+
 fn bad_word(s: &str) -> String {
     CHECK_BAD.store(true, Ordering::Relaxed);
     paint(Tone::Bad, s)
@@ -1587,6 +1616,22 @@ pub async fn check(path: &Path, timing: bool) -> anyhow::Result<i32> {
                     ]
                 )
             ),
+        }
+    } else {
+        // #756: dev makes no key of its own, so without this one nothing is signed, and what
+        // the project demands signed is refused
+        println!(
+            "{}",
+            tf(
+                "op.check.signing_key_absent",
+                &[(
+                    "state",
+                    &paint(Tone::Warn, &t("op.check.word.signing_key_absent"))
+                )]
+            )
+        );
+        for line in unsigned_refusals(&r.project) {
+            println!("{}", paint(Tone::Warn, &line));
         }
     }
     let mut tokens = tokens.into_iter();

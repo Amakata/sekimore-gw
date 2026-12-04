@@ -196,7 +196,11 @@ logged in**, and the denial message says so when either is missing.
 
 Without `relay.signing_key`, commits are not signed (#756). `sgw-agent setup` sets
 `commit.gpgsign false`, prints a warning with the fix on the host, and never generates a key in
-the dev container. `sgw verify` reports `commit signing: not configured`.
+the dev container. `sgw verify` reports `commit signing: not configured`. Commits and tags are
+made unsigned (`git commit`, `git tag -a`), and `git commit -S` fails rather than sign with a
+key copied in from the host. What the project demands signed is refused: a branch push where a
+repository is `signing: required`, a tag push where it allows tags with `signed_tags` (the
+default). `sgw check` warns of both, and setup prints an ERROR for `signing: required`.
 
 A `~/.ssh/sekimore/signing_ed25519` that an earlier version generated is left in place but no
 longer used: git stops pointing at it, and setup says it may be deleted.
