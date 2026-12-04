@@ -677,6 +677,8 @@
   "sgw.linked_dir": "{dir} がリンクになっている（dev から書けるワークスペースにある）。その先には書かない。ディレクトリに戻してからもう一度実行する",
   "sgw.init.local_not_taken": "devcontainer.json が上のとおり変わるが、了承されなかったので何も書いていない。端末でもう一度実行するか、--accept-local を付ける",
   "sgw.local.not_confirmed": "{file} が devcontainer.json を、このホストで了承していない形に変える。Rebuild Container はそのまま使う。sgw update で変化を見て、sgw update --apply で了承する",
+  "sgw.local.record_bad": "このホストにある、このプロジェクトの sgw の記録が正しくない（このホストの鍵の署名と合わない）。使わない。sgw update --apply で書き直す",
+  "sgw.local.no_record": "このホストで sgw がこのプロジェクトのファイルを書いた記録が無く、dev による変更を見分けられない。sgw update --apply で確かめて記録する",
   "sgw.local.not_written_here": "このホストで sgw が書いたものと違う（{files}）。Rebuild Container はそのまま使う。sgw update --apply で書き直す",
   "sgw.local.drift": "{file} が devcontainer.json を作ったあとで変わった: sgw update --apply で devcontainer.json を作り直し、Rebuild Container する",
   "sgw.local.compose_missing": "devcontainer.json が {file} を挙げているが無く、Dev Containers はそこで止まる: sgw update --apply が書く",

@@ -121,21 +121,28 @@ Each goes in a file of the project's, beside sgw's; commit them.
 isolation is shown, and asked about on this host, before `sgw recreate`, `sgw restart` and
 `sgw update --apply` act:
 
-- the gateway (`sekimore-gw`): any setting that is not as in sgw's own files, added or removed
+- the gateway (`sekimore-gw`) and sgw's other services but dev (`sekimore-github`, say): any
+  setting that is not as in sgw's own files, added or removed
 - dev and every other service:
   - a file of the host's, outside the project's root (links resolved): a bind, a volume on a
     device, an `env_file`, the file of a `secrets` / `configs` entry or a host environment
-    variable it reads, a build's context, extra context or Dockerfile
+    variable it reads, a build's context, extra context or Dockerfile. A bind into the project
+    that a link takes out of it counts even when sgw's files have it
+  - a volume that is not the project's own: one with a `name`, `external`, or on a driver
+    (another project's gateway data or Claude login, say)
   - `privileged`, `cap_add` / `cap_drop`, devices, `pid`, `ipc`, `network_mode`,
     `security_opt`, `sysctls`, DNS and `extra_hosts`, ports, `volumes_from`, and its networks
     (an alias or a fixed address included); a removed one counts too
   - the gateway's volumes
 - the networks' definitions
+- a variable of the host's environment the project's files put in (`${NAME}`), beyond the ones
+  sgw's files use: one set on the host wins over `.env`
 - a service of your own that is only on `internal-net`, as it is, with none of the above (a
   database, say) is not asked about
 
 They are compared with sgw's own files at the project's pins (`docker compose config` of both),
-so an edit to sgw's files counts the same. sgw's files are read with no variable of the project's
+so an edit to sgw's files counts the same. Every profile is read, and the files each running
+container was made with too (a Rebuild Container with a file added in devcontainer.json). sgw's files are read with no variable of the project's
 `.env` but `DEVCONTAINER_ID`, and that one as this host first saw it: a variable `.env` sets for
 the gateway (`SEKIMORE_AGENT_SOCK`, say) is a difference, asked once. One line a setting, what
 goes (`-`) above what comes (`+`), control characters shown as `\u{1b}`:
@@ -154,7 +161,8 @@ Approve these settings for example? [y/N]
 - A row in the gateway's database without this host's signature for this project is no
   approval: dev can reach that database, and can work out the hash, but not the signature
 - Without a terminal the command stops and names the step: the same command with
-  `--approve <hash>`. `sgw update --yes` does not approve
+  `--approve <hash>` (24 hex digits, or the whole hash; the 12 shown in the heading are not
+  enough). `sgw update --yes` does not approve
 - `sgw verify` fails on settings not approved, warns on approved ones, and fails when a
   running container was not made from the compose files as they are now (a Rebuild Container
   with other files, say)
@@ -167,7 +175,13 @@ Beside the key, sgw also keeps (signed) what it wrote for each project and the
 `devcontainer.local.json` you confirmed. `sgw update` shows a change against that, not against
 devcontainer.json on disk, so files written in dev to agree with each other are still shown and
 asked about; `sgw check` and `sgw recreate` say when they are not as confirmed or written on this
-host. On another host (or another clone) the first `sgw update --apply` asks once.
+host, and when there is no record (or one this host's key did not sign). On another host (or
+another clone) the first `sgw update --apply` asks once.
+
+Not covered: a change only to a top-level setting a running container's config hash does not
+take in (a network or volume definition) is not seen by `sgw verify`'s drift check, only by the
+next `recreate`; and an approval deleted on the host's side can be put back by dev from the audit
+log or an old copy of the database (it is still signed for the same settings).
 
 The gateway's Web UI shows them read only, in its Approvals tab: per project, the settings sgw last
 saw against its own files, each recorded approval (when, by whom, its lines) and whether it is still
