@@ -151,6 +151,12 @@ Approve these settings for example? [y/N]
   volume: a `compose.local.yml` that moves the gateway's `/data` brings no approvals with it. One
   that cannot be read is no approval
 
+The gateway's Web UI shows them read only, in its Approvals tab: per project, the settings sgw last
+saw against its own files, each recorded approval (when, by whom, its lines) and whether it is still
+in the compose, no longer in it, or changed and waiting for approval on this host. Approving stays a
+step of sgw on the host: dev reaches the Web UI, and dev can write the rows it reads, so the page
+calls them recorded, and only sgw checks their signature.
+
 ## Worth knowing
 
 - VS Code must start without `SSH_AUTH_SOCK`, which is what `sgw open` does. Opened the usual way, post-create stops with an ERROR
