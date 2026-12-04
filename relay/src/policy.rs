@@ -789,7 +789,7 @@ impl fmt::Display for Denied {
             Denied::CommitNotSigned { name, sha, reason } => {
                 write!(
                     f,
-                    "pushing {name} is not allowed: commit {} {reason}. This project is signing: required, so every commit it receives has to carry one — sign it with `git commit -S --amend` (or rebase with `-S`) and push again — as a new branch (refs/for/<base>) if this one was pushed before, since that rewrites it; to accept unsigned commits, set signing: optional under relay.project (or per repo)",
+                    "pushing {name} is not allowed: commit {} {reason}. This project is signing: required, so every commit it receives has to carry one — where dev signs (commit.gpgsign true), sign it with `git commit -S --amend` (or rebase with `-S`) and push again — as a new branch (refs/for/<base>) if this one was pushed before, since that rewrites it; where it does not, the gateway offers no signing key and only the operator can fix that (relay.signing_key); to accept unsigned commits, set signing: optional under relay.project (or per repo)",
                     crate::git::receive_pack::short_sha(sha)
                 )
             }

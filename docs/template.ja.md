@@ -118,7 +118,7 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
 - `config.yml` に上流を足したり変えたりしたら: `sgw restart`、そのあと `sgw refresh`
 - `sgw restart` と `sgw recreate` はゲートウェイ、続けてサイドカーのサービスすべて（ゲートウェイのイメージで `restart:` のあるもの、またはサイドカーのソケットのボリュームを持つもの）に効く。コンテナを 1 つずつ示し、数秒後に動いていない・作り直されていない・再起動を繰り返しているものは標準エラーに出して終了コード 1。片側だけなら `--gateway` / `--sidecars`。対象の `allow` / `deny` やほかのリレーの設定の変更はゲートウェイが読むので、`sgw restart`（または `recreate`）。`sgw restart --sidecars` では反映されない。`--gateway` は止まっているサイドカー（`sekimore-github` も）を起動しない。起動は `sgw recreate --sidecars`
 - コマンドサイドカー `<name>`（`relay.sidecars.<name>`）は compose のサービス `sekimore-<name>` として動かす。`sgw recreate` がゲートウェイと一緒に作り直す（サイドカーがメモリに持つものは消える）。0.3.0 では試験的な機能で、プロトコルは 0.3.x で変わることがあるので、ゲートウェイと一緒に更新する。詳しくは [docs/sidecar-protocol.md](sidecar-protocol.md#configuration)
-- 署名鍵の GitHub での題名は `sekimore-agent-signing: <project> / <name> <email>`。`.env` の `SEKIMORE_SIGNING_KEY_COMMENT` で変えられる
+- dev のコミットに署名するのはホストにある運用者の鍵だけ（`relay.signing_key`、ホストで `ssh-add`）。設定しなければ署名されない。dev が自分で鍵を生成することはない
 - 案件が終わったら: `sgw revoke-project`
 - ベースの Debian は `FROM` 行のタグで決まる（#507）。無印の `<version>` と `<version>-bookworm` は Debian 12、`<version>-trixie` は Debian 13。`sgw init --debian trixie` は `-trixie` を書く。既存のプロジェクトを移すなら `FROM` 行に接尾辞を手で付け、`sgw update --apply`（`SGW_BASE` にも同じ Debian を付ける）、Rebuild Container。二つの違いは [UPGRADING.ja.md](../UPGRADING.ja.md) の 0.3.0-alpha.5
 - 関所の使い方はエージェントに自動で届く。`sgw-agent setup` が起動のたびに Claude Code の skill `~/.claude/skills/sgw-agent/SKILL.md` と `~/.codex/AGENTS.md` に置く。プロジェクトの `CLAUDE.md` / `AGENTS.md` に関所のことを書く必要はない。skill は毎起動で上書きされるので編集しない。他のエージェントツールには `sgw-agent guide` の出力を、そのツールが指示を読む場所に置く

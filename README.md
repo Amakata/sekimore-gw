@@ -131,7 +131,7 @@ Everything else: `sgw --help`.
 | Reach GitHub through a bastion | `domain_handlers.<host>.ssh_options: [ProxyJump=…]` |
 | Keep a per-person value (a bastion account) out of the shared config.yml | Write `{name}` in the value (`ProxyJump={bastion}`); each person runs `sgw var set bastion` |
 | Use GitHub Enterprise | Add its host to `domain_handlers` (`ssh_port`, `api_base`) |
-| Have the agent's commits show as Verified on GitHub | Register the key `sgw signing-key` prints as a Signing Key |
+| Have the agent's commits show as Verified on GitHub | `relay.signing_key` (a key in your host ssh-agent), registered on GitHub once as a Signing Key. Without it, commits are not signed |
 | Run the dev container on a Linux VM reached by Remote-SSH | [docs/remote-ssh.md](docs/remote-ssh.md) |
 
 ## Fits, does not fit
