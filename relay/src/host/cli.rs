@@ -168,6 +168,8 @@ macro_rules! passthrough {
                 yes: bool,
                 #[arg(long, help = t("sgw.cmd.update.force"))]
                 force: bool,
+                #[arg(long = "accept-local", help = t("sgw.cmd.update.accept_local"))]
+                accept_local: bool,
                 #[arg(long, help = t("sgw.cmd.update.offline"))]
                 offline: bool,
                 #[arg(long, value_name = "X.Y", conflicts_with = "offline", help = t("sgw.cmd.update.to"))]
@@ -427,6 +429,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             migrate,
             yes,
             force,
+            accept_local,
             offline,
             to,
             since,
@@ -467,6 +470,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     mode,
                     yes,
                     force,
+                    accept_local,
                     offline,
                     to,
                     since,

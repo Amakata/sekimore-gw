@@ -151,9 +151,10 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
     }
     // #741: a devcontainer.local.json already there (init --force) is merged in, as update does;
     // one sgw cannot use stops init before anything is written
+    let local = super::local::read_local(root).map_err(|e| anyhow::anyhow!(e.line()))?;
     let generated = super::local::generate(
         template_of(super::local::DEVCONTAINER_JSON),
-        super::local::read_local(root).as_deref(),
+        local.as_deref(),
     )
     .map_err(|e| anyhow::anyhow!(e.line()))?;
     let mut report = Report::default();
@@ -214,7 +215,7 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
     );
     record.local = Some(std::collections::BTreeMap::from([(
         super::local::DEVCONTAINER_LOCAL.to_string(),
-        super::local::local_sha(root),
+        super::local::sha_of(local.as_deref()),
     )]));
     std::fs::write(&toml, record.render()).with_context(|| format!("write {}", toml.display()))?;
     set_mode(&toml, false)?;

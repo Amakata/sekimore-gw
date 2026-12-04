@@ -4840,7 +4840,44 @@ fn devcontainer_json_is_generated_from_the_project_s_local_file() {
             && l.contains("rewritten")),
         "{stdout}"
     );
+    // what devcontainer.json takes from the local file is shown, line by line
+    assert!(
+        stdout.contains(
+            ".devcontainer/devcontainer.json changes with .devcontainer/devcontainer.local.json"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("+   \"name\": \"example | Dev\","),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("-   \"name\": \"sgw-sample | Secure Dev Environment\","),
+        "{stdout}"
+    );
+    // --apply with no terminal to ask: refused before anything is written, even with sgw.toml's
+    // record of the local file made to match it (dev can write sgw.toml)
+    let dcj_before = std::fs::read_to_string(&dcj).unwrap();
+    let toml_path = dir.join("sgw.toml");
+    let forged = std::fs::read_to_string(&toml_path).unwrap().replace(
+        "\".devcontainer/devcontainer.local.json\" = \"none\"",
+        &format!(
+            "\".devcontainer/devcontainer.local.json\" = \"{}\"",
+            sha(&std::fs::read_to_string(&local).unwrap())
+        ),
+    );
+    std::fs::write(&toml_path, &forged).unwrap();
     let (code, stdout, stderr) = run(&["update", "--apply", "--offline"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("add --accept-local"), "{stderr}");
+    assert!(
+        stderr.contains("+   \"name\": \"example | Dev\","),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&dcj).unwrap(), dcj_before);
+    assert_eq!(std::fs::read_to_string(&toml_path).unwrap(), forged);
+    let (code, stdout, stderr) = run(&["update", "--apply", "--offline", "--accept-local"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     let text_now = std::fs::read_to_string(&dcj).unwrap();
     assert!(text_now.starts_with("// Written by sgw from its template and devcontainer.local.json"));
@@ -4876,14 +4913,23 @@ fn devcontainer_json_is_generated_from_the_project_s_local_file() {
     );
     let (_, stdout, _) = run(&["update", "--offline"]);
     assert!(stdout.contains("Everything is up to date."), "{stdout}");
-    // the file the project would have edited by hand is still sgw's: an edit to it is named
+    // the file the project would have edited by hand is still sgw's: an edit to it is named,
+    // and check says it before a Rebuild takes it as it is
     std::fs::write(&dcj, format!("{text_now}\n")).unwrap();
     let (_, stdout, _) = run(&["update", "--offline"]);
     assert!(
         stdout.contains("move your change to .devcontainer/devcontainer.local.json"),
         "{stdout}"
     );
+    let (code, _, stderr) = run(&["check"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.contains("sgw's files edited by hand (.devcontainer/devcontainer.json)"),
+        "{stderr}"
+    );
     std::fs::write(&dcj, &text_now).unwrap();
+    let (_, _, stderr) = run(&["check"]);
+    assert!(!stderr.contains("edited by hand"), "{stderr}");
     // a protected setting: refused, by its path, and nothing written
     let toml_before = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
     std::fs::write(
@@ -4903,12 +4949,36 @@ fn devcontainer_json_is_generated_from_the_project_s_local_file() {
         std::fs::read_to_string(dir.join("sgw.toml")).unwrap(),
         toml_before
     );
+    // what is not in the allow-list, and the host's environment, the same way, flag or not
+    for (body, said) in [
+        (
+            r#"{"features": {"ghcr.io/devcontainers/features/docker-in-docker:2": {"privileged": true}}}"#,
+            "sets what it cannot (features)",
+        ),
+        (
+            r#"{"containerUser": "root"}"#,
+            "sets what it cannot (containerUser)",
+        ),
+        (
+            r#"{"remoteEnv": {"GH_TOKEN": "${localEnv:GH_TOKEN}"}}"#,
+            "names the host's environment or paths (remoteEnv.GH_TOKEN",
+        ),
+    ] {
+        std::fs::write(&local, body).unwrap();
+        let (code, stdout, stderr) = run(&["update", "--apply", "--offline", "--accept-local"]);
+        assert_eq!(code, Some(1), "{body}: {stdout}{stderr}");
+        assert!(stderr.contains(said), "{body}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&dcj).unwrap(), text_now);
+        // check says it too, before a Rebuild
+        let (_, _, stderr) = run(&["check"]);
+        assert!(stderr.contains(said), "{body}: {stderr}");
+    }
     // and one that is not JSON
     std::fs::write(&local, "{ name: ").unwrap();
     let (code, _, stderr) = run(&["update", "--offline"]);
     assert_eq!(code, Some(1));
     assert!(stderr.contains("cannot be read as JSON"), "{stderr}");
-    // removed: the template again
+    // removed: the template again, without asking (nothing of the project's goes in)
     std::fs::remove_file(&local).unwrap();
     let (code, ..) = run(&["update", "--apply", "--offline"]);
     assert_eq!(code, Some(0));

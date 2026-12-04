@@ -1360,3 +1360,15 @@ sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分�
    `compose.local.yml` があり、devcontainer.json がそれを挙げる
 4. Rebuild Container、そのあと `sgw verify`。新しいファイルをコミットする
 
+この版からはほかに:
+
+- 無くなった sgw のファイルは `sgw update --apply` がまた書く。わざと消したもの（`docker-compose.relay.yml`
+  など）も戻るので、それが足すものは `compose.local.yml` で打ち消す
+- `devcontainer.local.json` に書けるのは名前、`forwardPorts`（番号）、`portsAttributes`、`remoteEnv`、
+  dev で動くコマンド、VS Code の拡張機能と設定だけ
+  （[docs/template.ja.md](docs/template.ja.md#自分の変更)）。とくに `features` は書けない。feature が入れるものは
+  `Dockerfile.local` に書く
+- `sgw update --apply` は `devcontainer.local.json` による devcontainer.json の変わり方を示し、書く前に確認する。
+  端末のないスクリプトは `--accept-local` を付ける
+- `sgw check` と `sgw recreate` は手で編集された sgw のファイルを示す。Rebuild Container はそれをそのまま使う
+
