@@ -53,34 +53,78 @@ const SECRET_WORDS: &[&str] = &[
 const DEV: &str = "dev";
 /// The network sgw's files put dev and the sidecars on, with no way out but the gateway.
 pub const INTERNAL_NET: &str = "internal-net";
-/// The settings of a service other than the gateway that reach past its container: compared
-/// with sgw's own files, an added one and a removed one each count.
-const PRIVILEGES: &[&str] = &[
-    "privileged",
-    "cap_add",
-    "cap_drop",
-    "devices",
-    "device_cgroup_rules",
-    "pid",
-    "ipc",
-    "uts",
-    "network_mode",
-    "userns_mode",
-    "cgroup",
-    "cgroup_parent",
-    "security_opt",
-    "sysctls",
-    "runtime",
-    "group_add",
-    "read_only",
-    "dns",
-    "dns_search",
-    "dns_opt",
-    "extra_hosts",
-    "links",
-    "external_links",
-    "ports",
-    "volumes_from",
+/// The settings of a service of the project's (dev included) that stay in its container: what
+/// runs there and how much of the machine it takes. Every other key counts, compared with sgw's
+/// own files (an added one and a removed one each): a list of what is allowed, so a key Compose
+/// adds later (`provider:` runs a program on the host, `use_api_socket:` hands the container the
+/// Docker socket) counts until it is looked at.
+const PLAIN: &[&str] = &[
+    "image",
+    "command",
+    "entrypoint",
+    "environment",
+    "working_dir",
+    "user",
+    "hostname",
+    "domainname",
+    "container_name",
+    "labels",
+    "restart",
+    "healthcheck",
+    "depends_on",
+    "init",
+    "stop_signal",
+    "stop_grace_period",
+    "tty",
+    "stdin_open",
+    "expose",
+    "profiles",
+    "pull_policy",
+    "platform",
+    "scale",
+    "shm_size",
+    "ulimits",
+    "tmpfs",
+    "mem_limit",
+    "mem_reservation",
+    "memswap_limit",
+    "mem_swappiness",
+    "cpus",
+    "cpu_count",
+    "cpu_percent",
+    "cpu_shares",
+    "cpu_quota",
+    "cpu_period",
+    "cpu_rt_runtime",
+    "cpu_rt_period",
+    "cpuset",
+    "pids_limit",
+    "oom_kill_disable",
+    "oom_score_adj",
+    "attach",
+    "annotations",
+];
+/// Keys of a service read apart, value by value (`source_facts`, the networks).
+const READ_APART: &[&str] = &[
+    "networks", "volumes", "env_file", "secrets", "configs", "build",
+];
+/// The keys of a build that stay in the build; any other (`ssh`, `network`, `entitlements`, a
+/// cache to or from a directory of the host's) counts. Its contexts and secrets are read apart.
+const BUILD_PLAIN: &[&str] = &[
+    "context",
+    "dockerfile",
+    "dockerfile_inline",
+    "args",
+    "target",
+    "labels",
+    "tags",
+    "no_cache",
+    "pull",
+    "platforms",
+    "shm_size",
+    "ulimits",
+    "secrets",
+    "additional_contexts",
 ];
 
 // ---- what is unsafe -----------------------------------------------------------------------
@@ -214,9 +258,13 @@ pub struct Ctx<'a> {
     pub env_files: BTreeMap<String, Vec<String>>,
     /// A value not to show, as a tag that still moves with it (the host key's)
     pub hide: Option<&'a dyn Fn(&str) -> String>,
-    /// Variables of the host's environment the project's files put in (`${NAME}`): not one of
-    /// sgw's files' own, and set on the host or not in the project's `.env`
+    /// Variables of the host's environment the project's files put in (`${NAME}`, or a bare
+    /// `NAME` in `environment` or a build's `args`): not one of sgw's files' own, and set on the
+    /// host or not in the project's `.env`
     pub host_vars: BTreeSet<String>,
+    /// Their values on this host, longest first: never shown or recorded, wherever they land
+    /// (the lines go to the gateway's database, which dev reads, before anyone answers)
+    pub host_values: Vec<String>,
 }
 
 impl Ctx<'_> {
@@ -226,6 +274,64 @@ impl Ctx<'_> {
             None => "(hidden)".to_string(),
         }
     }
+
+    /// `line` with every value of the host's in it hidden.
+    fn masked(&self, line: &str) -> String {
+        let mut out = line.to_string();
+        for v in &self.host_values {
+            let shown = escape(v);
+            if out.contains(&shown) {
+                out = out.replace(&shown, &self.hidden(v));
+            }
+        }
+        out
+    }
+}
+
+/// A value shorter than this is not hidden where it appears: it would cut through other text
+/// ("1", "on"), and is no secret.
+const HIDE_MIN: usize = 4;
+
+/// The names a service takes from the host's environment with no `${}`: a bare `NAME` in
+/// `environment` (kept in `raw`, the configuration read with no variable put in), and a build arg
+/// that `raw` does not have at all (Compose leaves a bare one out of it).
+fn bare_names(raw: &Value, resolved: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let services = |cfg: &Value| cfg.get("services").and_then(Value::as_object).cloned();
+    for (_, svc) in services(raw).into_iter().flatten() {
+        match svc.get("environment") {
+            Some(Value::Array(items)) => out.extend(
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|i| !i.contains('='))
+                    .map(str::to_string),
+            ),
+            Some(Value::Object(m)) => out.extend(
+                m.iter()
+                    .filter(|(_, v)| v.is_null())
+                    .map(|(k, _)| k.clone()),
+            ),
+            _ => {}
+        }
+    }
+    for (name, svc) in services(resolved).into_iter().flatten() {
+        let Some(args) = svc.pointer("/build/args").and_then(Value::as_object) else {
+            continue;
+        };
+        let given: BTreeSet<String> =
+            match raw.pointer(&format!("/services/{}/build/args", pointer_escape(&name))) {
+                Some(Value::Object(m)) => m.keys().cloned().collect(),
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|i| i.split_once('=').map_or(i, |(k, _)| k).to_string())
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+        out.extend(args.keys().filter(|k| !given.contains(*k)).cloned());
+    }
+    out
 }
 
 /// A named volume's name on the host: its `name:`, else `<project>_<key>`.
@@ -459,16 +565,13 @@ fn source_facts(cfg: &Value, name: &str, svc: &Value, ctx: &Ctx, host: &Host) ->
                 push("build", format!("{what} {p}"));
             }
         }
-        for what in [
-            "ssh",
-            "network",
-            "privileged",
-            "entitlements",
-            "extra_hosts",
-        ] {
-            match b.get(what) {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-                Some(v) => push("build", format!("{what} {}", compact(v))),
+        for (what, v) in b.as_object().into_iter().flatten() {
+            if BUILD_PLAIN.contains(&what.as_str()) {
+                continue;
+            }
+            match v {
+                Value::Null | Value::Bool(false) => {}
+                v => push("build", format!("{what} {}", compact(v))),
             }
         }
     }
@@ -513,15 +616,19 @@ fn facts(cfg: &Value, ctx: &Ctx, host: &Host) -> Vec<Fact> {
                 );
             }
         }
-        for key in PRIVILEGES {
-            match svc.get(*key) {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-                Some(Value::Array(items)) => {
+        for (key, v) in svc.as_object().into_iter().flatten() {
+            let key = key.as_str();
+            if PLAIN.contains(&key) || READ_APART.contains(&key) {
+                continue;
+            }
+            match v {
+                Value::Null | Value::Bool(false) => {}
+                Value::Array(items) => {
                     for i in items {
                         push(key, i.as_str().map_or_else(|| compact(i), str::to_string));
                     }
                 }
-                Some(Value::Object(m)) => {
+                Value::Object(m) => {
                     for (k, v) in m {
                         push(
                             key,
@@ -532,8 +639,8 @@ fn facts(cfg: &Value, ctx: &Ctx, host: &Host) -> Vec<Fact> {
                         );
                     }
                 }
-                Some(Value::String(s)) => push(key, s.clone()),
-                Some(v) => push(key, compact(v)),
+                Value::String(s) => push(key, s.clone()),
+                v => push(key, compact(v)),
             }
         }
         out.extend(source_facts(cfg, name, svc, ctx, host));
@@ -580,6 +687,7 @@ pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx)
         env_files: BTreeMap::new(),
         hide: ctx.hide,
         host_vars: BTreeSet::new(),
+        host_values: Vec::new(),
     };
     let base = facts(baseline, &base_ctx, host);
     let mut mine = facts(merged, ctx, host);
@@ -639,6 +747,7 @@ pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx)
     let diff: Vec<String> = groups
         .into_values()
         .flat_map(|(gone, came)| gone.into_iter().chain(came))
+        .map(|l| ctx.masked(&l))
         .collect();
     let mut lines = diff.clone();
     lines.sort();
@@ -901,9 +1010,21 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 l.split_once('=').map(|(k, _)| k.trim().to_string())
             })
             .collect();
-        let host_vars: BTreeSet<String> = var_names(&raw)
+        let raw_cfg: Value = serde_json::from_str(&raw)
+            .context("the project's files, not interpolated: not the JSON of a compose")
+            .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
+        let mut named = var_names(&raw);
+        named.extend(bare_names(&raw_cfg, &m));
+        let theirs: BTreeSet<String> = named.into_iter().filter(|n| !ours.contains(n)).collect();
+        let mut host_values: Vec<String> = theirs
+            .iter()
+            .filter_map(|n| std::env::var(n).ok())
+            .filter(|v| v.len() >= HIDE_MIN)
+            .collect();
+        host_values.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        host_values.dedup();
+        let host_vars: BTreeSet<String> = theirs
             .into_iter()
-            .filter(|n| !ours.contains(n))
             .filter(|n| !in_env.contains(n) || std::env::var_os(n).is_some())
             .collect();
         // sgw's own files with no variable of the project's but the id its volumes are named by
@@ -939,6 +1060,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             env_files: env_files_of(&unresolved),
             hide: Some(&hide),
             host_vars,
+            host_values,
         };
         Ok(Checked {
             unsafe_: unsafe_settings(&m, &b, &Host::of(project), &ctx),
@@ -955,8 +1077,8 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
 // ---- the approvals, through a one-shot container ---------------------------------------------
 
 /// `sekimore-relay approvals <args…> --db …` in a container of sgw's own: the baseline's image,
-/// pulled (never one built or tagged on this host under its name), no network, no environment
-/// from the project, and only the baseline's /data volume. A volume that is not there holds no
+/// by the digest its registry gave it (never one built or tagged on this host under its name),
+/// no network, no environment from the project, and only the baseline's /data volume. A volume that is not there holds no
 /// approval and is not created by asking (Compose would warn about it on every start).
 fn oneshot(
     c: &Checked,
@@ -980,6 +1102,7 @@ fn oneshot(
     if probe.code != 0 {
         bail!(tf("sgw.approvals.no_volume", &[("volume", volume)]));
     }
+    let pinned = pinned_image(docker, image)?;
     let mut argv: Vec<String> = vec!["run".into(), "--rm".into()];
     if input.is_some() {
         argv.push("-i".into());
@@ -987,7 +1110,7 @@ fn oneshot(
     argv.extend(
         [
             "--pull",
-            "always",
+            "never",
             "--network",
             "none",
             "--entrypoint",
@@ -997,7 +1120,7 @@ fn oneshot(
         .map(String::from),
     );
     argv.push(format!("{volume}:/data"));
-    argv.push(image.clone());
+    argv.push(pinned);
     argv.push("approvals".into());
     argv.extend(args.iter().map(|s| s.to_string()));
     argv.extend(["--db".to_string(), DB_IN_VOLUME.to_string()]);
@@ -1017,6 +1140,57 @@ fn oneshot(
         );
     }
     Ok(out.stdout)
+}
+
+/// `image`'s repository, without its tag or digest.
+fn repo_of(image: &str) -> &str {
+    let image = image.split_once('@').map_or(image, |(r, _)| r);
+    match image.rsplit_once(':') {
+        Some((r, tag)) if !tag.contains('/') => r,
+        _ => image,
+    }
+}
+
+/// `image` as `<repository>@sha256:…`, the digest its own repository gave it on this host: a tag
+/// a build or `docker tag` put here has none, and is pulled first. Run with `--pull never`, so no
+/// registry is asked at every check (offline, it went on asking).
+fn pinned_image(docker: &Docker, image: &str) -> anyhow::Result<String> {
+    let repo = repo_of(image);
+    let find = || -> Option<String> {
+        let out = docker
+            .run_capture(
+                &[
+                    "image".into(),
+                    "inspect".into(),
+                    "--format".into(),
+                    "{{json .RepoDigests}}".into(),
+                    image.to_string(),
+                ],
+                None,
+            )
+            .ok()
+            .filter(|o| o.code == 0)?;
+        let digests: Vec<String> = serde_json::from_str(out.stdout.trim()).ok()?;
+        digests
+            .into_iter()
+            .find(|d| d.split_once('@').is_some_and(|(r, _)| r == repo))
+    };
+    if let Some(p) = find() {
+        return Ok(p);
+    }
+    let pulled = docker.run_capture(&["pull".into(), "--quiet".into(), image.to_string()], None)?;
+    find().ok_or_else(|| {
+        anyhow::anyhow!(tf(
+            "sgw.approvals.no_digest",
+            &[
+                ("image", image),
+                (
+                    "error",
+                    pulled.stderr.lines().last().unwrap_or_default().trim()
+                )
+            ]
+        ))
+    })
 }
 
 /// The hashes approved for this project: the rows in the gateway's data volume whose signature
@@ -1354,7 +1528,37 @@ impl Gate<'_> {
         };
         observe(&c, self.docker, &self.project_name());
         if c.unsafe_.hash == hash {
-            return 0;
+            // the files could have been others while `up` read them, and put back since: what
+            // runs must have been made from these. dev is made by Dev Containers, not here
+            let moved = match c.gateway.as_deref().map(|g| drift(self.docker, g)) {
+                None => return 0,
+                Some(Ok(m)) => m,
+                Some(Err(e)) => {
+                    eprintln!(
+                        "{}",
+                        tf(
+                            "sgw.approvals.after_unread",
+                            &[("cmd", what), ("error", &format!("{e:#}"))]
+                        )
+                    );
+                    return 1;
+                }
+            };
+            let moved: Vec<String> = moved
+                .into_iter()
+                .filter(|s| s != DEV && !s.starts_with(&format!("{DEV} (")))
+                .collect();
+            if moved.is_empty() {
+                return 0;
+            }
+            eprintln!(
+                "{}",
+                tf(
+                    "sgw.approvals.drift_after",
+                    &[("cmd", what), ("services", &moved.join(", "))]
+                )
+            );
+            return 1;
         }
         eprintln!(
             "{}",
@@ -1627,6 +1831,82 @@ mod tests {
             u.lines,
             [r#"+ dev volumes gateway-data-sgw-sample {"name":"gateway-data-sgw-sample"}:/gw:rw"#]
         );
+    }
+
+    #[test]
+    fn a_key_not_on_the_plain_list_counts_and_one_on_it_does_not() {
+        let b = fixture("baseline.json");
+        let mut m = b.clone();
+        m["services"]["tool"] = serde_json::json!({
+            "image": "example.com/tool:1",
+            "networks": {"internal-net": {}},
+            "mem_limit": "1g",
+            "labels": {"a": "b"},
+            "environment": {"A": "x"},
+            "gpus": [{"count": -1}],
+            "logging": {"driver": "syslog", "options": {"syslog-address": "udp://203.0.113.1:514"}},
+            "label_file": ["/home/user/labels"],
+            "build": {
+                "context": "/home/user/proj/tool",
+                "target": "x",
+                "cache_to": ["type=local,dest=/home/user/cache"]
+            }
+        });
+        let u = settings(&m, &b);
+        assert_eq!(
+            u.lines,
+            [
+                r#"+ tool build cache_to ["type=local,dest=/home/user/cache"]"#,
+                r#"+ tool gpus {"count":-1}"#,
+                "+ tool label_file /home/user/labels",
+                "+ tool logging driver=syslog",
+                r#"+ tool logging options={"syslog-address":"udp://203.0.113.1:514"}"#,
+            ],
+            "{:#?}",
+            u.lines
+        );
+    }
+
+    #[test]
+    fn a_bare_name_takes_the_hosts_value() {
+        let raw = serde_json::json!({"services": {
+            "a": {"environment": ["BARE", "SET=x"], "build": {"args": {"LIT": "y"}}},
+            "b": {"environment": {"MAPBARE": null, "LIT": "z"}}
+        }});
+        let resolved = serde_json::json!({"services": {
+            "a": {"environment": {"BARE": "h", "SET": "x"},
+                  "build": {"args": {"LIT": "y", "BAREARG": "h"}}},
+            "b": {"environment": {"MAPBARE": "h", "LIT": "z"}}
+        }});
+        assert_eq!(
+            bare_names(&raw, &resolved),
+            ["BARE", "BAREARG", "MAPBARE"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        );
+    }
+
+    #[test]
+    fn a_hosts_value_is_hidden_on_both_sides_and_still_moves_the_hash() {
+        let b = fixture("baseline.json");
+        let mut m = b.clone();
+        m["services"]["sekimore-gw"]["environment"]["HINT"] = Value::String("abc-123-host".into());
+        let tag = |v: &str| format!("t{}", v.len());
+        let ctx = |v: &str| Ctx {
+            baseline_services: b["services"].as_object().unwrap().keys().cloned().collect(),
+            gateway_volumes: gateway_volumes(&b),
+            hide: Some(&tag),
+            host_values: vec![v.to_string()],
+            ..Ctx::default()
+        };
+        let u = unsafe_settings(&m, &b, &host(), &ctx("abc-123-host"));
+        assert_eq!(u.lines, ["+ sekimore-gw environment HINT=(hidden t12)"]);
+        let mut m2 = b.clone();
+        m2["services"]["sekimore-gw"]["environment"]["HINT"] =
+            Value::String("abc-1234-host".into());
+        let u2 = unsafe_settings(&m2, &b, &host(), &ctx("abc-1234-host"));
+        assert_ne!(u.hash, u2.hash);
     }
 
     #[test]

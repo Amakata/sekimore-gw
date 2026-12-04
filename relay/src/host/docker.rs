@@ -469,6 +469,9 @@ impl Docker {
         // The Docker CLI's "What's next: Try Docker Debug…" hint after `docker exec` landed in
         // the middle of relay:verify's output (base #102)
         c.env("DOCKER_CLI_HINTS", "false");
+        // never the project as the working directory: a `provider:` of type `sh` runs
+        // `./compose` from it, and dev can write there. Every path sgw gives docker is absolute
+        c.current_dir("/");
         c
     }
 
