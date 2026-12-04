@@ -1360,8 +1360,9 @@ sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分�
    `compose.local.yml` があり、devcontainer.json がそれを挙げる
 4. Rebuild Container、そのあと `sgw verify`。新しいファイルをコミットする
 
-`compose.local.yml`（または sgw の compose のファイルの編集）のうち隔離を弱める設定 — ゲートウェイの
-変更すべて、ほかのサービスではプロジェクトの外のホストのファイル、特権、ネットワーク、DNS、ポート — は、
+`compose.local.yml`（または sgw の compose のファイルの編集）のうち隔離を弱める設定 — ゲートウェイや
+sgw のサイドカーの変更すべて、ほかのサービスではプロジェクトの外のホストのファイル、別のプロジェクトの
+ボリューム、特権、ネットワーク、DNS、ポート — は、
 `sgw recreate`、`sgw restart`、`sgw update --apply` が動く前に示し、ホストで確認します。端末が無いときは止まり、
 付ける `--approve <hash>` を示します。承認はホストだけが持つ鍵（`~/.config/sgw/approvals.key`、初めて要るときに
 作る）で署名し、ゲートウェイのデータボリュームに残ります。設定が変わったときだけ改めて確認します。

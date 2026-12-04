@@ -507,20 +507,41 @@ impl Docker {
         files: &[String],
         env_file: Option<&str>,
     ) -> anyhow::Result<String> {
+        self.compose_with(proj, dir, files, env_file, &["config", "--format", "json"])
+    }
+
+    /// `docker compose -p <proj> --project-directory <dir> -f … [--env-file …] <tail…>`, every
+    /// profile on (#741: a service behind a profile still starts when named, so it is read too).
+    fn compose_with(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+        tail: &[&str],
+    ) -> anyhow::Result<String> {
         // -f is read against the working directory, not --project-directory
         let paths: Vec<String> = files
             .iter()
             .map(|f| dir.join(f).display().to_string())
             .collect();
         let dir = dir.display().to_string();
-        let mut args: Vec<&str> = vec!["compose", "-p", proj, "--project-directory", &dir];
+        let mut args: Vec<&str> = vec![
+            "compose",
+            "--profile",
+            "*",
+            "-p",
+            proj,
+            "--project-directory",
+            &dir,
+        ];
         for f in &paths {
             args.extend(["-f", f.as_str()]);
         }
         if let Some(e) = env_file {
             args.extend(["--env-file", e]);
         }
-        args.extend(["config", "--format", "json"]);
+        args.extend(tail);
         self.out(&args)
     }
 
@@ -533,20 +554,7 @@ impl Docker {
         files: &[String],
         env_file: Option<&str>,
     ) -> anyhow::Result<String> {
-        let paths: Vec<String> = files
-            .iter()
-            .map(|f| dir.join(f).display().to_string())
-            .collect();
-        let dir = dir.display().to_string();
-        let mut args: Vec<&str> = vec!["compose", "-p", proj, "--project-directory", &dir];
-        for f in &paths {
-            args.extend(["-f", f.as_str()]);
-        }
-        if let Some(e) = env_file {
-            args.extend(["--env-file", e]);
-        }
-        args.extend(["config", "--hash", "*"]);
-        self.out(&args)
+        self.compose_with(proj, dir, files, env_file, &["config", "--hash", "*"])
     }
 
     /// #741: the running containers of compose project `proj`, each with the labels Compose
@@ -587,6 +595,24 @@ impl Docker {
             .collect())
     }
 
+    /// #741: `compose_config_as` with no variable put in: what the files take from the
+    /// environment shows as `${NAME}`.
+    pub fn compose_config_raw(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.compose_with(
+            proj,
+            dir,
+            files,
+            env_file,
+            &["config", "--format", "json", "--no-interpolate"],
+        )
+    }
+
     /// #741: `compose_config_as`, without resolving the services' env files (they stay as files,
     /// and their variables out): what is read from the host's files shows as the files.
     pub fn compose_config_unresolved(
@@ -596,20 +622,13 @@ impl Docker {
         files: &[String],
         env_file: Option<&str>,
     ) -> anyhow::Result<String> {
-        let paths: Vec<String> = files
-            .iter()
-            .map(|f| dir.join(f).display().to_string())
-            .collect();
-        let dir = dir.display().to_string();
-        let mut args: Vec<&str> = vec!["compose", "-p", proj, "--project-directory", &dir];
-        for f in &paths {
-            args.extend(["-f", f.as_str()]);
-        }
-        if let Some(e) = env_file {
-            args.extend(["--env-file", e]);
-        }
-        args.extend(["config", "--format", "json", "--no-env-resolution"]);
-        self.out(&args)
+        self.compose_with(
+            proj,
+            dir,
+            files,
+            env_file,
+            &["config", "--format", "json", "--no-env-resolution"],
+        )
     }
 
     /// #741: `docker <args…>` with `input` on its stdin (none: stdin closed) and both outputs

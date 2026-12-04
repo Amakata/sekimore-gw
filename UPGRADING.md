@@ -1484,8 +1484,8 @@ files of its own beside them, which sgw never writes ([docs/template.md](docs/te
 4. Rebuild Container, then `sgw verify`; commit the new files
 
 Settings in `compose.local.yml` (or edits to sgw's compose files) that weaken isolation — any
-change to the gateway; for another service, a file of the host's outside the project, privileges,
-networks, DNS or ports — are shown before `sgw recreate`, `sgw restart` and `sgw update --apply`
+change to the gateway or sgw's sidecars; for another service, a file of the host's outside the
+project, another project's volume, privileges, networks, DNS or ports — are shown before `sgw recreate`, `sgw restart` and `sgw update --apply`
 act, and asked about on the host; without a terminal the command stops and prints the
 `--approve <hash>` to add. The approval is signed with a key only the host has
 (`~/.config/sgw/approvals.key`, made on first need) and kept in the gateway's data volume; it is

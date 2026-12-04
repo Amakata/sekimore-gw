@@ -134,22 +134,37 @@ pub fn key(root: &Path, create: bool) -> anyhow::Result<Option<Key>> {
     make_dir(&dir)?;
     let mut k = vec![0u8; KEY_LEN];
     getrandom::fill(&mut k).map_err(|e| anyhow::anyhow!("random bytes for the key: {e}"))?;
-    use std::os::unix::fs::OpenOptionsExt;
-    let made = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path);
-    match made {
-        Ok(mut f) => {
-            f.write_all(&k)
-                .with_context(|| format!("write {}", path.display()))?;
-            Ok(Some(Key(k)))
-        }
+    // written whole beside it, then linked in: a key is never seen half written
+    let tmp = private_tmp(&path, &k)?;
+    let linked = std::fs::hard_link(&tmp, &path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(Some(Key(k))),
         // another sgw made it first: that one is the key
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => key(root, false),
         Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
     }
+}
+
+/// `content` in a new file (0600) beside `path`, by a name of this process's.
+fn private_tmp(path: &Path, content: &[u8]) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.{}.new", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(content)
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    Ok(tmp)
 }
 
 /// The signature of an approval of the settings whose hash is `hash`, for the project at `root`.
@@ -211,11 +226,37 @@ fn record_mac(key: &Key, r: &Record) -> anyhow::Result<String> {
 /// The record of the project at `root`. None when there is none on this host, or it is not one
 /// sgw signed for this root (then nothing of it is believed).
 pub fn load_record(root: &Path) -> Option<Record> {
-    let key = key(root, false).ok()??;
-    let dir = safe_dir(root).ok()?;
+    match record_state(root) {
+        RecordState::Good(r) => Some(r),
+        _ => None,
+    }
+}
+
+/// What this host keeps for a project.
+pub enum RecordState {
+    /// No record (a new host, a new clone)
+    None,
+    /// A file there, not one sgw signed for this root: nothing of it is believed
+    Bad,
+    Good(Record),
+}
+
+/// The record of the project at `root`, said apart from a record that does not hold.
+pub fn record_state(root: &Path) -> RecordState {
+    let Ok(dir) = safe_dir(root) else {
+        return RecordState::None;
+    };
     let path = record_path(&dir, root);
-    refuse_link(&path).ok()?;
-    let text = std::fs::read_to_string(&path).ok()?;
+    if std::fs::symlink_metadata(&path).is_err() {
+        return RecordState::None;
+    }
+    signed_record(root, &path).map_or(RecordState::Bad, RecordState::Good)
+}
+
+fn signed_record(root: &Path, path: &Path) -> Option<Record> {
+    let key = key(root, false).ok()??;
+    refuse_link(path).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
     let s: Signed = serde_json::from_str(&text).ok()?;
     let want = record_mac(&key, &s.record).ok()?;
     let same = want.len() == s.mac.len()
@@ -236,7 +277,9 @@ pub fn save_record(root: &Path, mut r: Record) -> anyhow::Result<()> {
     r.root = root_id(root);
     let mac = record_mac(&key, &r)?;
     let text = serde_json::to_string_pretty(&Signed { record: r, mac })?;
-    super::update::write_file(&path, text.as_bytes(), false)
+    refuse_link(&path)?;
+    let tmp = private_tmp(&path, text.as_bytes())?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))
 }
 
 /// sha256 of each file, by its path under the project, as sgw wrote it.
