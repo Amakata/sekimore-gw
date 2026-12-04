@@ -384,11 +384,12 @@ pub const DEV_SCRIPT_LIMIT: u64 = 10;
 /// is the agent's to choose (its git config, its files), so none of it reaches the line
 /// unencoded: no output can pass for another script's. Each script is given
 /// [`DEV_SCRIPT_LIMIT`] s, so one that hangs does not take the others with it. The runner and
-/// the scripts get a PATH of the system's directories and call its tools by their full path:
-/// the image's PATH starts with mise's shims, which the agent can write. The AI tools' script
+/// the scripts get a PATH of root-owned directories (the image's, `/opt/sekimore/bin` first as
+/// there) and call its tools by their full path: the image's PATH also has mise's shims, which
+/// the agent can write. The AI tools' script
 /// is about that PATH, and is given it as `SGW_USER_PATH`.
 pub const DEV_BATCH_RUNNER: &str = r#"p0=$PATH
-PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 n=0
 t=
