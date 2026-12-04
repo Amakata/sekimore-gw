@@ -6062,14 +6062,20 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
     let (code, stdout, _) = migrate(&f, &dir, &["update", "--migrate"], &[]);
     assert_eq!(code, Some(0));
     assert!(
-        stdout.contains("⚠ services.sekimore-gw.ports: removed or changed — NOT moved"),
+        stdout.contains("⚠ services.sekimore-gw.ports: NOT moved: sgw.toml does not say"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("⚠ services.dev.dns: removed or changed — NOT moved"),
+        stdout.contains("⚠ services.dev.dns: NOT moved: sgw.toml does not say"),
+        "{stdout}"
+    );
+    // an addition too: it could be a key sgw has since removed
+    assert!(
+        stdout.contains("      services.dev.environment: NOT moved: sgw.toml does not say"),
         "{stdout}"
     );
     assert!(!stdout.contains("!reset"), "{stdout}");
+    assert!(!stdout.contains("NEW=1"), "{stdout}");
     let (code, _, _) = migrate(&f, &dir, &["update", "--migrate", "--apply"], &env);
     assert_eq!(code, Some(0));
     assert_eq!(

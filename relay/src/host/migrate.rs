@@ -4,8 +4,8 @@
 //! The baseline of a compose file is the template the project was given: the release sgw.toml
 //! records (`template`), from `history`, when its sha is the one recorded for the file. A key sgw
 //! added or changed since is then not the project's, and a change both made is listed, not moved
-//! (`Kind::Conflict`). Without that baseline it is this version's template, and only additions
-//! move: a removal or a change could be sgw's (`Kind::Unsure`). The pins and the Debian are taken
+//! (`Kind::Conflict`). Without that baseline nothing of the compose file is moved: a removal, a
+//! change or an addition could be sgw's (`Kind::Unsure`). The pins and the Debian are taken
 //! off every side (`update::file_state` reads them the same way).
 //!
 //! - docker-compose.yml, docker-compose.relay.yml: the YAML difference goes to
@@ -614,7 +614,10 @@ pub fn plan(
                         if at_keys(&base, &n.keys) != at_keys(&new, &n.keys) {
                             n.kind = Kind::Conflict;
                         }
-                    } else if matches!(n.kind, Kind::Reset | Kind::Changed | Kind::Replaced) {
+                    } else {
+                        // without the template the project was given, nothing tells the
+                        // project's from sgw's: an addition can be a key sgw has since removed,
+                        // which compose.local.yml would bring back
                         n.kind = Kind::Unsure;
                     }
                 }
@@ -913,19 +916,6 @@ fn shown(text: &str) -> String {
         .collect()
 }
 
-/// The first directory between `root` and the file `rel` that is a link, if any.
-fn linked_dir(root: &Path, rel: &str) -> Option<String> {
-    let mut at = root.to_path_buf();
-    let parent = Path::new(rel).parent()?;
-    for part in parent.components() {
-        at.push(part);
-        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Some(at.strip_prefix(root).unwrap_or(&at).display().to_string());
-        }
-    }
-    None
-}
-
 /// A new directory of this host's own (mode 0700) for the files `--apply` compares.
 fn trial_dir() -> anyhow::Result<std::path::PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
@@ -1154,8 +1144,11 @@ pub fn run(
     // rather than writing where it points (`update::write_file`)
     let mut dests: Vec<&str> = writes.iter().map(|(p, _)| *p).collect();
     dests.extend(files.iter().map(|(tpl, ..)| tpl.path));
-    if let Some(link) = dests.iter().find_map(|p| linked_dir(root, p)) {
-        return refuse(tf("sgw.migrate.linked_dir", &[("dir", &link)]));
+    if let Some(link) = dests
+        .iter()
+        .find_map(|p| super::update::linked_dir(root, p))
+    {
+        return refuse(tf("sgw.linked_dir", &[("dir", &link)]));
     }
     // the project's files, compose.local.yml first (devcontainer.json lists it)
     for (path, content) in &writes {

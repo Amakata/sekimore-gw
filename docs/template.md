@@ -174,7 +174,7 @@ sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild C
   than by adding is replaced whole there (`!override`), a key you removed is removed again
   (`!reset`). ⚠ marks the gateway, networking and privileges. What sgw changed since your
   template is not yours and is not moved. A key you and sgw both changed is listed, and that file
-  is not moved: move it by hand. Without a record that matches, only additions are moved
+  is not moved: move it by hand. Without a record that matches, nothing of the file is moved
 - `--apply` first runs `docker compose config` on your files and on the template you were given
   under the new `compose.local.yml`, and writes nothing unless the settings are the same (the
   Dockerfile dev is built from aside, when it moves). It then writes your files, and sgw's files
