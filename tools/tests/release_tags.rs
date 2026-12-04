@@ -19,12 +19,15 @@ fn run(arg: &str, released: &[&str]) -> (i32, String, String) {
         .spawn()
         .expect("sh");
     let input: String = released.iter().map(|r| format!("{r}\n")).collect();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // The script may decide and exit without reading its input (an argument that is not a
+    // version is refused first), so the write races the exit: a closed pipe is not a failure.
+    // Its exit code and stderr are what the callers check. Any other write error still fails.
+    let mut stdin = child.stdin.take().unwrap();
+    match stdin.write_all(input.as_bytes()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        other => other.unwrap(),
+    }
+    drop(stdin);
     let out = child.wait_with_output().unwrap();
     (
         out.status.code().unwrap_or(-1),
