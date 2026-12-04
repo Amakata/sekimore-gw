@@ -107,10 +107,14 @@ pub fn with_new_token(text: &str, token: &str, expires: Option<&str>) -> String 
     out.join("\n") + "\n"
 }
 
-/// The label a refreshed token is registered under on the gateway: the hostname, reduced to
-/// characters that need no escaping. Only a display name.
+/// The label a refreshed token is registered under on the gateway: `SEKIMORE_TOKEN_LABEL` when
+/// set (#760: `sgw verify`'s probe, so the audit tells its tokens from dev's), else the hostname,
+/// reduced to characters that need no escaping. Only a display name.
 fn label() -> String {
-    let raw = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    let raw = std::env::var("SEKIMORE_TOKEN_LABEL")
+        .ok()
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| std::fs::read_to_string("/etc/hostname").unwrap_or_default());
     let s: String = raw
         .trim()
         .chars()
