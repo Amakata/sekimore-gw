@@ -88,7 +88,10 @@ Each goes in a file of the project's, beside sgw's; commit them.
   merged key by key, lists added to, your value wins. Comments and trailing commas are allowed.
   What ties dev to the gateway and the four credential settings (#392) cannot be changed there:
   `dockerComposeFile`, `service`, `remoteUser`, `postStartCommand`, `waitFor` and the four
-  `customizations.vscode.settings` keys; sgw stops and names one that is set. After editing it:
+  `customizations.vscode.settings` keys (in the dotted or the nested form); nor what runs on the
+  host or hands dev more of it: `initializeCommand`, `mounts`, `workspaceMount`, `runArgs`,
+  `privileged`, `capAdd`, `securityOpt` (mounts and privileges go in `compose.local.yml`). sgw
+  stops and names one that is set. After editing it:
   `sgw update --apply`, then Rebuild Container (`sgw check` says when devcontainer.json is behind
   it).
 

@@ -85,7 +85,9 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
   が雛形とこのファイルから devcontainer.json を書く。オブジェクトはキーごとに重ね、リストは足し、あなたの値が勝つ。
   コメントと末尾のカンマは使える。dev とゲートウェイのつながりと資格情報の 4 つの設定（#392）は変えられない:
   `dockerComposeFile`、`service`、`remoteUser`、`postStartCommand`、`waitFor`、`customizations.vscode.settings`
-  の 4 キー。書いてあれば sgw が止まって示す。編集したら `sgw update --apply`、そのあと Rebuild Container
+  の 4 キー（ドット区切りでも入れ子でも）。ホストで動くものや dev にホストを多く渡すものも変えられない:
+  `initializeCommand`、`mounts`、`workspaceMount`、`runArgs`、`privileged`、`capAdd`、`securityOpt`
+  （マウントと権限は `compose.local.yml` に書く）。書いてあれば sgw が止まって示す。編集したら `sgw update --apply`、そのあと Rebuild Container
   （devcontainer.json が古いままだと `sgw check` が知らせる）。
 
   ```jsonc

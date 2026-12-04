@@ -568,10 +568,8 @@
   "sgw.update.r_gw_down": "the gateway is not running; it comes up on {version} the next time it is opened (sgw open → Reopen in Container → sgw unlock)",
   "sgw.update.r_rebuild": "rebuild the dev container: Dev Containers: Rebuild Container from the VS Code command palette (base {version})",
   "sgw.update.r_notes": "read the UPGRADING sections listed above: sgw update --notes --since {since}",
-  "sgw.update.r_pid_host": "docker-compose.yml: the sekimore-gw service lacks pid: host, so the gateway cannot confine dev with the host-side rules (UPGRADING 0.2.37). Add it to that service only, then sgw recreate:",
   "sgw.update.r_include": "mise.toml still includes .devcontainer/sgw/; sgw update --apply takes those lines out",
   "sgw.update.r_leftover": "no longer used: git rm {files}",
-  "sgw.update.r_poststart": "make devcontainer.json's postStartCommand this one line (base 0.2.51: sgw-post-start runs sgw-agent setup as root with the whole environment, docker-init and post-create.sh):",
   "sgw.update.r_commit": "review the change and commit it: git diff",
   "sgw.update.r_none": "nothing",
   "cli.config_cmd": "Show what the configuration resolves to: upstreams, targets, permissions, repos, boards. No network",
@@ -659,5 +657,6 @@
   "sgw.local.not_object": "{file} is not a JSON object ({ ... }); devcontainer.json is generated from it: fix it, then run this again",
   "sgw.local.protected": "{file} sets what sgw keeps as it is ({keys}): dev's tie to the gateway and the settings that keep the host's credentials out of dev. Take them out, then run this again",
   "sgw.local.drift": "{file} changed after devcontainer.json was generated from it: sgw update --apply writes devcontainer.json again, then Rebuild Container",
-  "sgw.local.compose_missing": "devcontainer.json lists {file}, which is not there, and Dev Containers stops on it: sgw update --apply writes it"
+  "sgw.local.compose_missing": "devcontainer.json lists {file}, which is not there, and Dev Containers stops on it: sgw update --apply writes it",
+  "sgw.local.dockerfile_lacks": "{file}, which compose.local.yml builds dev from, lacks {lines}: without FROM ${SGW_BASE} its base is not the project's version and sgw update never moves it; without sgw-install-ai there is no claude or codex (docs/template.md)"
 }

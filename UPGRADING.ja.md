@@ -21,7 +21,8 @@
 | `.devcontainer/config/config.yml` | あなた。関所（sekimore-relay）の設定が書かれています。0.2.60 からは `sgw update` が書きません。 |
 | `.devcontainer/config/config.sample.yml` | 0.2.60 からは**あなたのものではありません**。全キーの見本で、`sgw update` が最新に保ちます。自分のものと差分を取るために使います。 |
 | `mise.toml` | あなた。ホスト側のタスクを include し、あなた自身のタスクを置きます。 |
-| `.devcontainer/docker-compose.yml` | あなた。ゲートウェイのイメージタグが書かれています（`sgw update --apply` が書き換えるのはタグだけです）。 |
+| `.devcontainer/docker-compose.yml` | 0.3.2-beta.7 まではあなた（`sgw update --apply` が書き換えるのはタグだけでした）。0.3.2-beta.7 からは**あなたではありません**: sgw が書き直し、compose の設定は `compose.local.yml` に置きます。 |
+| `.devcontainer/compose.local.yml`、`Dockerfile.local`、`devcontainer.local.json`、`scripts/post-create.local.sh` | 0.3.2-beta.7 からあなた。sgw は `compose.local.yml` を一度だけ書き、ほかは書きません（下の 0.3.2-beta.7）。 |
 | `.devcontainer/sgw/` | base 0.2.20 からは**あなたのものではありません**。`upgrade:apply` が入れ替えます。base 0.2.20 より前は、`.devcontainer/scripts/sgw.sh` をあなたが持っていました。 |
 
 ## いまの版から読む場所
@@ -116,20 +117,18 @@
    プロジェクトで 0.3 の `sgw` は何も書かずにそう言う。
 3. **`sgw update --apply --to 0.3`**: 0.2 の `sgw` は 0.3 の `sgw` を入れてそれで実行し直す。0.3 の
    `sgw` がピンと雛形のファイルを書き換え、ファイルと UPGRADING の節を一覧する（0.3.0-beta.2 からはこの節が先頭）。
-   編集したファイルはそのまま残し、新しいものを `<file>.sgw-new` として隣に置くので取り込む（下）。端末なら最後に
+   0.3.2-beta.7 からは雛形のファイルは sgw のもので、書き直される。編集したファイルがあると何も書かずに止まり、
+   変更の移し先を示す（下の 0.3.2-beta.7）。移してから `--force` を付けてもう一度実行する。端末なら最後に
    `gateway を … で作り直します。…よろしいですか? [y/N]` と聞く。`y` なら手順 4 と 5 をやる。`N` なら自分でやる。
    端末が無いと（`--no-tty`、パイプ）聞かずに、作り直し・アンロック・Rebuild を「残っていること」に挙げて
    終了コード 0 で終わる。
 
-   `<file>.sgw-new` は、移る前の版の雛形を基にした三方向のマージがうまくいく（ここでは 0.2.88。
-   `git show HEAD:<file>` が移る前のあなたのファイル）:
+   ファイルのどこを変えたかは、移る前の版の雛形と比べて見る（ここでは 0.2.88）:
    ```sh
    curl -fsSL -o /tmp/Dockerfile.0.2.88 \
      https://raw.githubusercontent.com/Amakata/sekimore-gw/v0.2.88/relay/templates/devcontainer/.devcontainer/Dockerfile
-   git merge-file .devcontainer/Dockerfile /tmp/Dockerfile.0.2.88 .devcontainer/Dockerfile.sgw-new
-   rm .devcontainer/Dockerfile.sgw-new
+   diff /tmp/Dockerfile.0.2.88 .devcontainer/Dockerfile
    ```
-   `git merge-file` は結果をあなたのファイルに書き、マージできなかったところに `<<<<<<<` の印を付ける。
 
    移行でまたいだ UPGRADING の節の本文: `sgw update --notes --since 0.2.88`（移る前の版。0.3.0-beta.2 以降の
    `sgw`）。移行のあとのただの `sgw update --notes` は何も出さない。ピンがもう新しい版だから。
@@ -138,8 +137,7 @@
 6. **Rebuild Container**（VS Code のコマンドパレット）: dev コンテナを新しい base で作り直す。手順 4 と 6 は
    両方要る。Rebuild Container だけでは古い gateway が動き続ける。
 7. **`sgw verify`**: すべての項目が通り、gateway と dev がどちらもプロジェクトのピンの版を名乗る。
-8. **`git status`** を見てコミットする。`<file>.sgw-new` は追跡されていないので `git diff` には出ない。
-   取り込んだものは `git add -A` の前に消す。
+8. **`git status`** を見てコミットする。新しい `*.local` のファイルも含める（`git add -A`）。
 
 ### 0.2 から引き継がれないもの
 

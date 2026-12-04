@@ -149,17 +149,15 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
             &[("files", &existing.join(", "))]
         ));
     }
+    // #741: a devcontainer.local.json already there (init --force) is merged in, as update does;
+    // one sgw cannot use stops init before anything is written
+    let generated = super::local::generate(
+        template_of(super::local::DEVCONTAINER_JSON),
+        super::local::read_local(root).as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!(e.line()))?;
     let mut report = Report::default();
-    for t in FILES {
-        let dest = root.join(t.path);
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        std::fs::write(&dest, super::update::with_debian(t.content, debian))
-            .with_context(|| format!("write {}", dest.display()))?;
-        set_mode(&dest, t.executable)?;
-        report.written.push(t.path.to_string());
-    }
+    // the project's first: devcontainer.json lists compose.local.yml
     for t in PROJECT {
         let dest = root.join(t.path);
         if dest.exists() {
@@ -170,6 +168,21 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
             std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         }
         std::fs::write(&dest, t.content).with_context(|| format!("write {}", dest.display()))?;
+        set_mode(&dest, t.executable)?;
+        report.written.push(t.path.to_string());
+    }
+    for t in FILES {
+        let dest = root.join(t.path);
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let content = if t.path == super::local::DEVCONTAINER_JSON {
+            generated.as_str()
+        } else {
+            t.content
+        };
+        std::fs::write(&dest, super::update::with_debian(content, debian))
+            .with_context(|| format!("write {}", dest.display()))?;
         set_mode(&dest, t.executable)?;
         report.written.push(t.path.to_string());
     }
@@ -194,8 +207,16 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
     }
     // the record is of the files without the Debian, so it is the same whichever was chosen
     let toml = root.join(super::sgwtoml::NAME);
-    std::fs::write(&toml, super::sgwtoml::SgwToml::of_template().render())
-        .with_context(|| format!("write {}", toml.display()))?;
+    let mut record = super::sgwtoml::SgwToml::of_template();
+    record.files.insert(
+        super::local::DEVCONTAINER_JSON.to_string(),
+        super::sgwtoml::sha256_hex(generated.as_bytes()),
+    );
+    record.local = Some(std::collections::BTreeMap::from([(
+        super::local::DEVCONTAINER_LOCAL.to_string(),
+        super::local::local_sha(root),
+    )]));
+    std::fs::write(&toml, record.render()).with_context(|| format!("write {}", toml.display()))?;
     set_mode(&toml, false)?;
     report.written.push(super::sgwtoml::NAME.to_string());
     Ok(report)

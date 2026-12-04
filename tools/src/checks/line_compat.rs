@@ -148,6 +148,16 @@ pub const DELIBERATE: &[Deliberate] = &[
         ],
     },
     Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/docker-compose.relay.yml",
+        why: "#741: devcontainer.json is sgw's and its dockerComposeFile is protected, so the \
+              overlay stays listed; without the relay, config.yml alone changes",
+        lines: &[
+            "# List it after docker-compose.yml in devcontainer.json's dockerComposeFile.",
+            "# Without the relay, drop it from there and delete domain_handlers: / relay: from",
+            "# config/config.yml.",
+        ],
+    },
+    Deliberate {
         path: "relay/templates/devcontainer/.devcontainer/devcontainer.json",
         why: "#741: the project's own compose settings, compose.local.yml, are listed after \
               sgw's two files",

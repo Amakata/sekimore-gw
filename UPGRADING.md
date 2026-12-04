@@ -22,7 +22,8 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | `.devcontainer/config/config.yml` | You. It contains the relay's configuration. From 0.2.60, `sgw update` never writes it. |
 | `.devcontainer/config/config.sample.yml` | **Not you** from 0.2.60: every key there is, kept current by `sgw update`, for you to diff yours against. |
 | `mise.toml` | You. It includes the host-side tasks and contains your own tasks. |
-| `.devcontainer/docker-compose.yml` | You. It contains the gateway's image tag (`sgw update --apply` rewrites the tag and nothing else). |
+| `.devcontainer/docker-compose.yml` | You until 0.3.2-beta.7 (`sgw update --apply` rewrote the tags and nothing else). **Not you** from 0.3.2-beta.7: sgw rewrites it, and your compose settings go in `compose.local.yml`. |
+| `.devcontainer/compose.local.yml`, `Dockerfile.local`, `devcontainer.local.json`, `scripts/post-create.local.sh` | You, from 0.3.2-beta.7: sgw writes `compose.local.yml` once and never the others ([0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease)). |
 | `.devcontainer/sgw/` | **Not you** from base 0.2.20: `upgrade:apply` replaces it. Before base 0.2.20, you owned `.devcontainer/scripts/sgw.sh`. |
 
 ## Where to start reading
@@ -124,22 +125,21 @@ supported until Issue #412 is settled. See [docs/sidecar-protocol.md](docs/sidec
    a 0.3 `sgw` in a 0.2 project writes nothing and says so.
 3. **`sgw update --apply --to 0.3`**: a 0.2 `sgw` installs the 0.3 `sgw` and runs again as
    it; the 0.3 `sgw` rewrites the pins and the template's files, listing the files and the
-   UPGRADING sections as it goes (from 0.3.0-beta.2, this section first). A file you edited is left alone, with the new one beside it as
-   `<file>.sgw-new`: merge it in (below). On a terminal it asks at the end
+   UPGRADING sections as it goes (from 0.3.0-beta.2, this section first). From 0.3.2-beta.7 the
+   template's files are sgw's and rewritten: a file you edited stops it before anything is written,
+   naming where your change goes ([0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease)).
+   Move your changes, then run it again with `--force`. On a terminal it asks at the end
    `Recreate the gateway on … now? [y/N]`: `y` does steps 4 and 5; `N` leaves them to you. Without
    a terminal (`--no-tty`, a pipe) it does not ask: the recreate, the unlock and the Rebuild are
    listed under "What is left", and it exits 0.
 
-   A `<file>.sgw-new` merges best three ways, against the template of the version you moved from
-   (here 0.2.88; `git show HEAD:<file>` is your own file as it was before the move):
+   To see what you changed in a file, diff it against the template of the version you moved from
+   (here 0.2.88):
    ```sh
    curl -fsSL -o /tmp/Dockerfile.0.2.88 \
      https://raw.githubusercontent.com/Amakata/sekimore-gw/v0.2.88/relay/templates/devcontainer/.devcontainer/Dockerfile
-   git merge-file .devcontainer/Dockerfile /tmp/Dockerfile.0.2.88 .devcontainer/Dockerfile.sgw-new
-   rm .devcontainer/Dockerfile.sgw-new
+   diff /tmp/Dockerfile.0.2.88 .devcontainer/Dockerfile
    ```
-   `git merge-file` writes the result into your file, marking what it could not merge with
-   `<<<<<<<`.
 
    The UPGRADING sections the move crossed, whole: `sgw update --notes --since 0.2.88` (the version
    you moved from; an `sgw` of 0.3.0-beta.2 or later). A plain `sgw update --notes` after the move
@@ -150,8 +150,7 @@ supported until Issue #412 is settled. See [docs/sidecar-protocol.md](docs/sidec
    6 are both needed; Rebuild Container alone leaves the old gateway running.
 7. **`sgw verify`**: every item passes, and the gateway and dev both report the version the
    project pins.
-8. **`git status`**, then commit. A `<file>.sgw-new` is untracked, so `git diff` does not show it:
-   delete each one you have merged before `git add -A`.
+8. **`git status`**, then commit, your new `*.local` files included (`git add -A`).
 
 ### What does not carry over from 0.2
 

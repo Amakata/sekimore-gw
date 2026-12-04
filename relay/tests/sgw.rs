@@ -1901,7 +1901,8 @@ fn update_moves_a_project_off_the_mise_layer() {
         "{stdout}"
     );
     assert!(stdout.contains("notes.txt"), "{stdout}");
-    let out = sgw(&f, &["update", "--apply", "--offline", "--yes"])
+    // (forced past the edited devcontainer.json, which stops it first: below)
+    let out = sgw(&f, &["update", "--apply", "--offline", "--yes", "--force"])
         .current_dir(&dir)
         .output()
         .unwrap();
@@ -2170,6 +2171,10 @@ fn an_edited_file_of_sgw_s_stops_the_apply_until_it_is_moved_or_forced() {
         "{stdout}"
     );
     assert!(!stdout.contains("sgw-new"), "{stdout}");
+    assert!(
+        !stdout.contains("To apply:"),
+        "an apply would stop: {stdout}"
+    );
     // --apply: stops, and nothing is written, the pins and sgw.toml included
     let toml_before = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
     let pins_before = every_pin(&dir);
@@ -3160,6 +3165,12 @@ fn project_at(f: &Fixture, name: &str, version: &str) -> PathBuf {
         ),
         (
             ".devcontainer/Dockerfile",
+            format!("sgw-devcontainer-base:{own}"),
+            format!("sgw-devcontainer-base:{version}"),
+        ),
+        // #741: SGW_BASE
+        (
+            ".devcontainer/docker-compose.yml",
             format!("sgw-devcontainer-base:{own}"),
             format!("sgw-devcontainer-base:{version}"),
         ),
@@ -4927,6 +4938,151 @@ fn a_listed_compose_local_that_is_missing_is_said() {
         stderr.contains(
             "devcontainer.json lists .devcontainer/compose.local.yml, which is not there"
         ),
+        "{stderr}"
+    );
+}
+
+/// #741: with a newer release out, an edited file of sgw's stops `--apply` before the newer sgw
+/// is installed: that sgw would stop on the same edit, after replacing this one.
+#[test]
+fn an_edited_file_stops_the_apply_before_a_self_update() {
+    let r = releases();
+    let registry = fake_registry(leak_tags(vec![
+        env!("CARGO_PKG_VERSION").to_string(),
+        r.patch.clone(),
+    ]));
+    let f = fixture();
+    let dir = project_at(&f, "edited-su", env!("CARGO_PKG_VERSION"));
+    let dockerfile = dir.join(".devcontainer/Dockerfile");
+    let text0 = std::fs::read_to_string(&dockerfile).unwrap();
+    std::fs::write(&dockerfile, format!("{text0}RUN echo mine\n")).unwrap();
+    let su = self_updating(&f, "edited-su");
+    let out = su.run(&f, &dir, &registry, &["update", "--apply", "--yes"]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(".devcontainer/Dockerfile: copy it to .devcontainer/Dockerfile.local"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert_eq!(su.fetched(), None, "no sgw was installed");
+    assert_eq!(su.ran(), "");
+    assert!(!stdout.contains("installing it"), "{stdout}");
+    assert!(
+        std::fs::read_to_string(&dockerfile)
+            .unwrap()
+            .ends_with("RUN echo mine\n"),
+        "the edit stays"
+    );
+    // --force goes on to the self-update, as before
+    let out = su.run(
+        &f,
+        &dir,
+        &registry,
+        &["update", "--apply", "--yes", "--force"],
+    );
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert_eq!(su.fetched().as_deref(), Some(r.patch.as_str()));
+}
+
+/// #741: `init --force` over a project with a devcontainer.local.json generates devcontainer.json
+/// from it, as update does, and records both.
+#[test]
+fn init_force_keeps_the_project_s_devcontainer_settings() {
+    let f = fixture();
+    let dir = f._tmp.path().join("reinit");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let local = dir.join(".devcontainer/devcontainer.local.json");
+    std::fs::write(&local, "{\n\t\"name\": \"example \\u007c Dev\"\n}\n").unwrap();
+    let out = sgw(&f, &["init", "--force", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dcj = std::fs::read_to_string(dir.join(".devcontainer/devcontainer.json")).unwrap();
+    assert!(dcj.contains("\"name\": \"example | Dev\""), "{dcj}");
+    let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    assert!(
+        toml.contains(&format!(
+            "\".devcontainer/devcontainer.json\" = \"{}\"",
+            sha(&dcj)
+        )),
+        "{toml}"
+    );
+    assert!(
+        toml.contains(&format!(
+            "\".devcontainer/devcontainer.local.json\" = \"{}\"",
+            sha(&std::fs::read_to_string(&local).unwrap())
+        )),
+        "{toml}"
+    );
+    let out = sgw(&f, &["update", "--offline"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Everything is up to date."));
+    // one sgw cannot use: init stops before writing
+    std::fs::write(&local, "{\"service\": \"other\"}").unwrap();
+    let before = std::fs::read_to_string(dir.join(".devcontainer/devcontainer.json")).unwrap();
+    let out = sgw(&f, &["init", "--force", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("service"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".devcontainer/devcontainer.json")).unwrap(),
+        before
+    );
+}
+
+/// #741: a Dockerfile.local that compose.local.yml selects, pinned to a base of its own or
+/// without the AI tools, is said by `check`: sgw update never moves its base.
+#[test]
+fn a_dockerfile_local_off_the_project_s_base_is_said() {
+    let f = fixture();
+    let dir = f._tmp.path().join("dflocal");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let dc = dir.join(".devcontainer");
+    std::fs::write(
+        dc.join("compose.local.yml"),
+        "services:\n  dev:\n    build:\n      dockerfile: Dockerfile.local\n",
+    )
+    .unwrap();
+    let check = || {
+        let out = sgw(&f, &["check"])
+            .current_dir(&dir)
+            .env("FAKE_WD", &dc)
+            .output()
+            .unwrap();
+        text(&out).1
+    };
+    std::fs::write(
+        dc.join("Dockerfile.local"),
+        "ARG SGW_BASE\nFROM ${SGW_BASE}\nUSER root\nRUN sgw-install-ai\n",
+    )
+    .unwrap();
+    let stderr = check();
+    assert!(!stderr.contains("Dockerfile.local"), "{stderr}");
+    std::fs::write(
+        dc.join("Dockerfile.local"),
+        "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.1\n",
+    )
+    .unwrap();
+    let stderr = check();
+    assert!(
+        stderr.contains(".devcontainer/Dockerfile.local, which compose.local.yml builds dev from, lacks FROM ${SGW_BASE}, RUN sgw-install-ai"),
         "{stderr}"
     );
 }

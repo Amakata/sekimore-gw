@@ -568,10 +568,8 @@
   "sgw.update.r_gw_down": "gateway は動いていません。次に開いたとき {version} で起動します（sgw open → Reopen in Container → sgw unlock）",
   "sgw.update.r_rebuild": "dev コンテナを作り直す: VS Code のコマンドパレットで Dev Containers: Rebuild Container（base {version}）",
   "sgw.update.r_notes": "上に挙げた UPGRADING の節を読む: sgw update --notes --since {since}",
-  "sgw.update.r_pid_host": "docker-compose.yml の sekimore-gw サービスに pid: host がありません。無いとゲートウェイはホスト側の規則で dev を閉じ込められません（UPGRADING 0.2.37）。そのサービスにだけ足して sgw recreate:",
   "sgw.update.r_include": "mise.toml がまだ .devcontainer/sgw/ を include している。sgw update --apply がその行を消す",
   "sgw.update.r_leftover": "もう使われていないファイル: git rm {files}",
-  "sgw.update.r_poststart": "devcontainer.json の postStartCommand を次の 1 行にしてください（base 0.2.51: sgw-post-start が root の環境そのままで sgw-agent setup、docker-init、post-create.sh を実行します）:",
   "sgw.update.r_commit": "変更を確かめてコミットする: git diff",
   "sgw.update.r_none": "なし",
   "cli.config_cmd": "設定が解決した結果（上流 / 転送先 / 権限 / リポジトリ / ボード）を表示する。ネットワークには出ない",
@@ -659,5 +657,6 @@
   "sgw.local.not_object": "{file} が JSON のオブジェクト（{ ... }）でない。devcontainer.json はこれから作る: 直してからもう一度実行する",
   "sgw.local.protected": "{file} が sgw の固定する設定を変えている（{keys}）: dev とゲートウェイのつながりと、ホストの資格情報を dev に渡さない設定。外してからもう一度実行する",
   "sgw.local.drift": "{file} が devcontainer.json を作ったあとで変わった: sgw update --apply で devcontainer.json を作り直し、Rebuild Container する",
-  "sgw.local.compose_missing": "devcontainer.json が {file} を挙げているが無く、Dev Containers はそこで止まる: sgw update --apply が書く"
+  "sgw.local.compose_missing": "devcontainer.json が {file} を挙げているが無く、Dev Containers はそこで止まる: sgw update --apply が書く",
+  "sgw.local.dockerfile_lacks": "compose.local.yml が dev を作る {file} に {lines} が無い。FROM ${SGW_BASE} が無いとベースはプロジェクトの版にならず、sgw update も動かさない。sgw-install-ai が無いと claude と codex が入らない（docs/template.ja.md）"
 }
