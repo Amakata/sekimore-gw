@@ -46,8 +46,7 @@ COPY scripts/sign-sgw-agent.sh /usr/local/bin/sign-sgw-agent
 ARG SGW_AGENT_SIGNATURE=optional
 RUN --mount=type=secret,id=sgw_agent_signing_key \
     set -eu; k=/run/secrets/sgw_agent_signing_key; \
-    if [ -s "$k" ]; then \
-      v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"; \
+    if [ -s "$k" ]; then v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"; \
       [ -n "$v" ] || { echo "no version in Cargo.toml to sign sgw-agent with" >&2; exit 1; }; \
       sign-sgw-agent /sgw-agent "$v" "$(cut -d- -f1 /tmp/t)" "$k" src/agent_setup/agent_signing_keys.txt > /sgw-agent.sig; \
     elif [ "$SGW_AGENT_SIGNATURE" = required ]; then \
