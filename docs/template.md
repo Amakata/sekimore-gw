@@ -9,32 +9,117 @@ carries the same files, byte for byte. Do not copy them by hand.
 
 ## Files
 
+sgw's files are written by `sgw init` and rewritten by every `sgw update --apply`: do not edit
+them. The project's own files are written once, when they are missing, and never again (#741).
+
 ```
 <your project>/
-├── sgw.toml                        # the project's version ([sekimore] version) and sgw's record of each file (docs/versions.md)
+├── sgw.toml                        # the project's version ([sekimore] version) and sgw's record of its files (docs/versions.md)
 └── .devcontainer/
-    ├── devcontainer.json           # also turns off the host credentials VS Code would hand dev (#392)
-    ├── docker-compose.yml          # two services, dev and sekimore-gw
-    ├── docker-compose.relay.yml    # the overlay for sekimore-relay (the agent socket mount, the key volume)
-    ├── Dockerfile                  # FROM sgw-devcontainer-base, sgw-install-ai (Claude Code, Codex, skills), languages read-only in /opt/mise
-    ├── .env.sample                 # sgw init copies it to .env
-    ├── .gitignore
+    ├── devcontainer.json           # sgw's: generated from its template and devcontainer.local.json; turns off the host credentials VS Code would hand dev (#392)
+    ├── docker-compose.yml          # sgw's: two services, dev and sekimore-gw; SGW_BASE, the base image a Dockerfile.local builds on
+    ├── docker-compose.relay.yml    # sgw's: the overlay for sekimore-relay (the agent socket mount, the key volume)
+    ├── compose.local.yml           # yours: compose settings merged over sgw's two files (always there, comments only at first)
+    ├── Dockerfile                  # sgw's: FROM sgw-devcontainer-base, sgw-install-ai (Claude Code, Codex, skills), languages read-only in /opt/mise
+    ├── Dockerfile.local            # yours, optional: your own image, selected in compose.local.yml
+    ├── devcontainer.local.json     # yours, optional: merged into devcontainer.json
+    ├── .env.sample                 # sgw's: sgw init copies it to .env
+    ├── .env                        # yours
+    ├── .gitignore                  # yours
     ├── config/
-    │   ├── config.sample.yml       # every key there is, with its default; sgw update keeps it current
-    │   ├── config.yml              # yours: sgw init copies it from the sample, and update never writes it
+    │   ├── config.sample.yml       # sgw's: every key there is, with its default
+    │   ├── config.yml              # yours: sgw init copies it from the sample
     │   └── squid/
-    │       └── squid.conf.template
+    │       └── squid.conf.template # sgw's
     ├── scripts/
-    │   └── post-create.sh          # unpacks zsh rc.d, detects agent forwarding (and stops with an ERROR)
+    │   ├── post-create.sh          # sgw's: unpacks zsh rc.d, detects agent forwarding (and stops with an ERROR)
+    │   └── post-create.local.sh    # yours, optional: run at the end of post-create.sh
     └── zsh-config/
-        └── rc.d/                   # the project's own zsh configuration
+        └── rc.d/                   # yours: the project's own zsh configuration
 ```
+
+## Your own changes
+
+Each goes in a file of the project's, beside sgw's; commit them.
+
+- **Compose** (services, mounts, environment, ports, the gateway's settings too): `compose.local.yml`.
+  devcontainer.json lists it last in `dockerComposeFile`, so Compose merges it over sgw's files:
+  a map key replaces theirs, a list is added to theirs, `!override` replaces a list and `!reset`
+  removes a key (Compose 2.24 or later). Keep the file even when it holds nothing: Dev Containers
+  stops on a listed file that is missing (`sgw check` says so, `sgw update --apply` writes it).
+  A service of your own goes on `internal-net`, like dev: one without `networks` lands on the
+  `default` network, which reaches out without the gateway.
+
+  ```yaml
+  services:
+    dev:
+      environment:
+        - EXAMPLE_SETTING=1
+    sekimore-gw:
+      ports: !override
+        - "127.0.0.1:8090:8080"
+  ```
+
+- **A language version**: the Dockerfile's `ARG`s are build args, set in `compose.local.yml`:
+
+  ```yaml
+  services:
+    dev:
+      build:
+        args:
+          PYTHON_VERSION: "3.12.8"
+  ```
+
+- **The image** (PHP, packages, a language image): copy `Dockerfile` to `Dockerfile.local`, put
+  `ARG SGW_BASE` and `FROM ${SGW_BASE}` in place of its `FROM` line (docker-compose.yml passes
+  the base of the project's version), keep the `sgw-install-ai` lines, and select it:
+
+  ```yaml
+  services:
+    dev:
+      build:
+        dockerfile: Dockerfile.local
+  ```
+
+  sgw never writes `Dockerfile.local`. `sgw update` names a newer tag of a language image it
+  copies from, for you to change.
+- **devcontainer.json** (the name, extensions, settings): `devcontainer.local.json`, the same
+  keys. `sgw update --apply` writes devcontainer.json from the template and this file: objects
+  merged key by key, lists added to, your value wins. Comments and trailing commas are allowed.
+  The file is in the workspace, which dev can write, and VS Code on the host reads devcontainer.json,
+  so only these can be set there:
+  - `name`, `forwardPorts` (port numbers; `"service:port"` is refused), `portsAttributes`,
+    `otherPortsAttributes`, `remoteEnv`
+  - the commands run in dev: `onCreateCommand`, `updateContentCommand`, `postCreateCommand`,
+    `postAttachCommand`
+  - `customizations.vscode.extensions` and `customizations.vscode.settings`, except
+    `dev.containers.*` and `remote.*` (read on the host) and the two Git ones of the four
+    credential settings (#392), in the dotted or the nested form
+
+  Anything else is sgw's, and so is the container: `features` (a feature can add privileges and
+  mounts), `mounts`, `runArgs`, `containerEnv`, `containerUser` and the like go in
+  `compose.local.yml` or `Dockerfile.local`. A string that names the host's environment or paths
+  (`${localEnv:…}`, `${env:…}`, `${localWorkspaceFolder}`) is refused anywhere. sgw stops and
+  names what is set. After editing it: `sgw update`, which shows how devcontainer.json changes,
+  then `sgw update --apply`, which asks before it writes (with no terminal, it stops:
+  `--accept-local` says yes), then Rebuild Container (`sgw check` says when devcontainer.json is
+  behind it).
+
+  ```jsonc
+  {
+    "name": "example | Dev",
+    "customizations": { "vscode": { "extensions": ["rust-lang.rust-analyzer"] } }
+  }
+  ```
+
+- **Steps after the container is created**: `scripts/post-create.local.sh`, run at the end of
+  post-create.sh (with its own interpreter when it is executable, else with `sh`).
 
 ## Worth knowing
 
 - VS Code must start without `SSH_AUTH_SOCK`, which is what `sgw open` does. Opened the usual way, post-create stops with an ERROR
 - devcontainer.json turns off what the Dev Containers extension would otherwise hand dev from the host: a Docker credential helper (the host's registry logins), a Git credential helper, and Git answers from VS Code's GitHub sign-in. Keep those four settings; `sgw verify` warns when dev can reach a helper
-- The gateway's Web UI is published on the host's loopback only (`127.0.0.1:8080:8080`): it answers without authentication. Another host port: `"127.0.0.1:8090:8080"`, then `sgw recreate`; `sgw web` opens whichever port is published. `sgw verify` warns when it is published on any other address (`"8080:8080"` is every interface, the LAN too). dev reaches it over the gateway's network as before. On a Linux host, Docker Engine before 28.0 lets a machine on the same network segment reach a loopback-published port: use 28.0 or later
+- The gateway's Web UI is published on the host's loopback only (`127.0.0.1:8080:8080`): it answers without authentication. Another host port: `ports: !override ["127.0.0.1:8090:8080"]` under `sekimore-gw` in `compose.local.yml`, then `sgw recreate`; `sgw web` opens whichever port is published. `sgw verify` warns when it is published on any other address (`"8080:8080"` is every interface, the LAN too). dev reaches it over the gateway's network as before. On a Linux host, Docker Engine before 28.0 lets a machine on the same network segment reach a loopback-published port: use 28.0 or later
 - What it cannot turn off: `BROWSER` and the `code` command open a URL in the host's browser, which does not go through the gateway. The browser shows it; nothing reads the reply back into dev
 - The secret store is locked after every recreate. Locked, the relay cannot use the GitHub API; git over SSH still works
 - After adding or changing an upstream in `config.yml`: `sgw restart`, then `sgw refresh`
@@ -42,15 +127,14 @@ carries the same files, byte for byte. Do not copy them by hand.
 - A command sidecar `<name>` (`relay.sidecars.<name>`) is the compose service `sekimore-<name>`; `sgw recreate` recreates it with the gateway (what it keeps in memory is lost). Experimental in 0.3.0: its protocol may change in 0.3.x, so it is updated with the gateway. See [docs/sidecar-protocol.md](sidecar-protocol.md#configuration)
 - Commits in dev are signed only with the operator's key on the host (`relay.signing_key`, `ssh-add` on the host); without it they are not signed, and dev never generates a key of its own
 - When the project ends: `sgw revoke-project`
-- The base's Debian is the tag on the `FROM` line (#507): the plain `<version>` and `<version>-bookworm` are Debian 12, `<version>-trixie` is Debian 13. `sgw init --debian trixie` writes `-trixie`; to move a project, add the suffix by hand and Rebuild Container. What differs between the two: [UPGRADING.md](../UPGRADING.md#030-alpha5-the-base-image-is-also-on-debian-13-prerelease)
+- The base's Debian is the tag on the `FROM` line (#507): the plain `<version>` and `<version>-bookworm` are Debian 12, `<version>-trixie` is Debian 13. `sgw init --debian trixie` writes `-trixie`; to move a project, add the suffix to the `FROM` line by hand, run `sgw update --apply` (it puts the same Debian on `SGW_BASE`) and Rebuild Container. What differs between the two: [UPGRADING.md](../UPGRADING.md#030-alpha5-the-base-image-is-also-on-debian-13-prerelease)
 - The relay's usage guide reaches the agent on its own: `sgw-agent setup` installs it at every start as the Claude Code skill `~/.claude/skills/sgw-agent/SKILL.md` and into `~/.codex/AGENTS.md`. Nothing about the relay belongs in the project's `CLAUDE.md` / `AGENTS.md`; the skill is overwritten at every start, so do not edit it. For another agent tool, put the output of `sgw-agent guide` where that tool reads its instructions
 
 ## Keeping up to date
 
-Everything `sgw init` wrote is yours to edit. `sgw.toml` holds the project's version, which every
-image tag follows ([versions.md](versions.md)), and sgw's record of what it wrote (the sha of each
-file), so `sgw update` can tell a file you edited from one a new version changes. The
-sha is of the file without the base tag's Debian suffix, so choosing a Debian is not an edit.
+`sgw.toml` holds the project's version, which every image tag follows ([versions.md](versions.md)),
+and sgw's record of what it wrote (the sha of each of its files, and of the
+`devcontainer.local.json` devcontainer.json was generated from).
 
 ```bash
 sgw update            # what is newer, which files change, what UPGRADING asks. Changes nothing
@@ -59,16 +143,52 @@ sgw update --apply    # move to it
 
 `sgw update --apply`:
 
-1. raises the gateway's `image:` tag and the `FROM` tag to the newest release of the project's
+1. raises the gateway's `image:` tag and the base's tags to the newest release of the project's
    line (`X.Y`, read off those tags), installing that release's `sgw` first when it is not the one
-   running, the `FROM` tag on the Debian it names: `-trixie` stays `-trixie`, the plain tag stays
-   plain. A newer line is only offered: `sgw update --to X.Y` moves there, after its UPGRADING
-2. overwrites a template file that is still as sgw wrote it when this version changes it; leaves
-   one you edited alone; when both happened, writes this version's file beside yours as
-   `<file>.sgw-new` for you to merge (`--force` overwrites)
+   running, the base on the Debian its `FROM` names: `-trixie` stays `-trixie`, the plain tag
+   stays plain. A newer line is only offered: `sgw update --to X.Y` moves there, after its UPGRADING
+2. rewrites sgw's files with this version's, and writes `compose.local.yml` when it is missing. It
+   never writes the project's own files. A file of sgw's that you edited stops it before anything
+   is written: it names the file and where its change goes (the list above). `sgw update
+   --migrate` shows what it would move there, and `sgw update --migrate --apply` moves it (below);
+   or move it by hand, then `sgw update --apply --force`, which overwrites them. A file that
+   differs only in its tags or its Debian is not an edit
 3. recreates the gateway, after asking
 4. unlocks the store when the passphrase is stored
 5. lists what only the operator can do: Rebuild Container, the [UPGRADING.md](../UPGRADING.md) sections crossed (`sgw update --notes --since <the version it moved from>`), a commit
+
+### Moving your edits: `sgw update --migrate`
+
+Once, for a project whose files of sgw's were edited before #741. It compares each compose file
+with the template the project was given (the release `sgw.toml` records, when the sha recorded
+for the file is that release's; sgw carries the 0.3 releases' compose files), the tags and the
+Debian aside, and shows what goes where, and each project file as it would be. Nothing is
+written without `--apply`.
+
+```bash
+sgw update --migrate            # what moves, and the files as they would be
+sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild Container, commit
+```
+
+- compose: what you added or changed goes to `compose.local.yml`; a list you changed otherwise
+  than by adding is replaced whole there (`!override`), a key you removed is removed again
+  (`!reset`). ⚠ marks the gateway, networking and privileges. What sgw changed since your
+  template is not yours and is not moved. A key you and sgw both changed is listed, and that file
+  is not moved: move it by hand. Without a record that matches, nothing of the file is moved
+- `--apply` first runs `docker compose config` on your files and on the template you were given
+  under the new `compose.local.yml`, and writes nothing unless the settings are the same (the
+  Dockerfile dev is built from aside, when it moves). It then writes your files, and sgw's files
+  it moved out of as this version has them at the project's tags (after checking they load): a
+  Rebuild before the next `sgw update --apply` builds what was compared
+- devcontainer.json: additions and changes go to `devcontainer.local.json`; a removal, or a
+  setting that file cannot take, is listed and not moved
+- a compose file of your own that you added to `dockerComposeFile` is listed and not moved.
+  `sgw update --apply --force` writes devcontainer.json without it, so its services are gone from
+  the stack: move them into `compose.local.yml` first
+- Dockerfile: the whole file goes to `Dockerfile.local` on `FROM ${SGW_BASE}`, selected in
+  `compose.local.yml`
+- post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed
+- the samples and the Squid template: listed, with where the change belongs
 
 A project from before 0.2.52 still has `.devcontainer/sgw/` (the mise layer) and a `mise.toml`
 that includes it; `sgw update --apply` removes the directory and those lines, and keeps your

@@ -16,7 +16,10 @@ version = "0.3.3"         # プロジェクトの版
 [plugins]                 # `sgw plugin`（#743）のために空けてある: 名前 = "版"
 
 [files]
-".devcontainer/Dockerfile" = "<sha256>"
+".devcontainer/Dockerfile" = "<sha256>"   # sgw の各ファイル（#741: sgw が書き直す）
+
+[local]                   # #741: devcontainer.json を作ったときの devcontainer.local.json
+".devcontainer/devcontainer.local.json" = "<sha256>"   # 無ければ "none"
 ```
 
 従うもの:
@@ -91,6 +94,5 @@ docker-compose.relay.yml が 0.3.1 に固定し、sgw.toml の [sekimore] versio
 
 ## この先
 
-- #741: sgw のファイルは雛形・この版・Debian だけから書くので、`sgw update` は `.sgw-new` なしで上書きできる
 - #743: `sgw plugin install <名前>@<版>` が `[plugins]` に書き、プラグインの compose ファイルはそこから書く
 - #744: ホストの `sgw` が `[sekimore] version` を読み、その版の `sgw` を動かす

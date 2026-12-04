@@ -277,6 +277,23 @@ pub fn compose_args(
         &exists,
         working_dir.join("docker-compose.relay.yml"),
     );
+    // #741: the project's own compose.local.yml, which devcontainer.json lists after sgw's two;
+    // a container created before it was there has it in no label. Right after the relay
+    // overlay, so it still comes before the files Dev Containers generates and wins over sgw's
+    let local = working_dir.join(super::local::COMPOSE_LOCAL_NAME);
+    if exists(&local) && !files.contains(&local) {
+        let relay = working_dir.join("docker-compose.relay.yml");
+        let at = files
+            .iter()
+            .position(|f| *f == relay)
+            .or_else(|| {
+                files
+                    .iter()
+                    .position(|f| *f == working_dir.join("docker-compose.yml"))
+            })
+            .map_or(files.len(), |i| i + 1);
+        files.insert(at, local);
+    }
     let mut args: Vec<String> = files
         .iter()
         .flat_map(|f| ["-f".to_string(), f.display().to_string()])
@@ -445,6 +462,23 @@ impl Docker {
             );
         }
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    /// #741: `docker compose config --format json` of `files` in `dir` (the project directory),
+    /// under a project name of its own: the same for every call, so two sets of files compare.
+    pub fn compose_config(&self, dir: &Path, files: &[String]) -> anyhow::Result<String> {
+        // -f is read against the working directory, not --project-directory
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| dir.join(f).display().to_string())
+            .collect();
+        let dir = dir.display().to_string();
+        let mut args: Vec<&str> = vec!["compose", "-p", "sgw-migrate", "--project-directory", &dir];
+        for f in &paths {
+            args.extend(["-f", f.as_str()]);
+        }
+        args.extend(["config", "--format", "json"]);
+        self.out(&args)
     }
 
     /// Runs docker with the terminal inherited; the exit status is the result.
@@ -1765,6 +1799,53 @@ mod tests {
         // an env file that does not exist is not named
         let args = compose_args(wd, "docker-compose.yml", "/nowhere/.env", exists);
         assert!(!args.contains(&"--env-file".to_string()));
+    }
+
+    /// #741: the project's compose.local.yml comes after sgw's two files and before what Dev
+    /// Containers generates, whether the container's label names it or not.
+    #[test]
+    fn compose_args_put_the_project_s_compose_after_sgw_s() {
+        let wd = Path::new("/p/.devcontainer");
+        let generated =
+            "/Users/me/Library/Application Support/Code/docker-compose.devcontainer.yml";
+        let existing = [
+            "/p/.devcontainer/docker-compose.yml",
+            "/p/.devcontainer/docker-compose.relay.yml",
+            "/p/.devcontainer/compose.local.yml",
+            generated,
+        ];
+        let exists = |p: &Path| existing.contains(&p.to_str().unwrap());
+        let files =
+            |args: Vec<String>| -> Vec<String> { args.into_iter().filter(|a| a != "-f").collect() };
+        let want = vec![
+            "/p/.devcontainer/docker-compose.yml".to_string(),
+            "/p/.devcontainer/docker-compose.relay.yml".to_string(),
+            "/p/.devcontainer/compose.local.yml".to_string(),
+            generated.to_string(),
+        ];
+        // named in the label, in its place
+        let label =
+            format!("docker-compose.yml,docker-compose.relay.yml,compose.local.yml,{generated}");
+        assert_eq!(files(compose_args(wd, &label, "", exists)), want);
+        // a container from before it: added after the relay overlay
+        let label = format!("docker-compose.yml,docker-compose.relay.yml,{generated}");
+        assert_eq!(files(compose_args(wd, &label, "", exists)), want);
+        // and after the relay overlay when that was not in the label either
+        let label = format!("docker-compose.yml,{generated}");
+        let got = files(compose_args(wd, &label, "", exists));
+        assert_eq!(
+            got[2..],
+            [
+                "/p/.devcontainer/docker-compose.relay.yml".to_string(),
+                "/p/.devcontainer/compose.local.yml".to_string()
+            ]
+        );
+        // not there: not named
+        let none = |p: &Path| existing[..2].contains(&p.to_str().unwrap());
+        assert_eq!(
+            files(compose_args(wd, "docker-compose.yml", "", none)).len(),
+            2
+        );
     }
 
     #[test]
