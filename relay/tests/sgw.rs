@@ -39,6 +39,10 @@ printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
 # #741: an image's registry digests: its own repository's, or none (FAKE_NO_DIGEST: built here)
 case "$1 $2" in "image inspect")
   img="${{@: -1}}"
+  # a running container's image, by id: pulled from the gateway's registry, or built here
+  case "$img" in sha256:*)
+    if [ -n "${{FAKE_BUILT_HERE:-}}" ]; then echo '[]'; else echo '["ghcr.io/amakata/sekimore-gw@sha256:feed"]'; fi
+    exit 0 ;; esac
   if [ -n "${{FAKE_NO_DIGEST:-}}" ]; then echo '[]'; else printf '["%s@sha256:feed"]\n' "${{img%:*}}"; fi
   exit 0 ;; esac
 # 0.3.0-alpha.5: the relay's maint and ready; a gateway from before has neither (clap's 2)
@@ -232,6 +236,8 @@ case "$*" in *"config --hash"*)
   case "$*" in *"/gone.yml "*) echo "open gone.yml: no such file or directory" >&2; exit 1 ;; esac
   case "$*" in *"/override.yml "*) printf '%b' "${{FAKE_CONFIG_HASHES_OVERRIDE:-}}"; exit 0 ;; esac
   printf '%b' "${{FAKE_CONFIG_HASHES:-}}"; exit 0 ;; esac
+# the running containers' services and ids: FAKE_RUNNING_IMAGES (`service\tid`)
+case "$1 $2 $*" in "ps --filter"*'service"}}}}'?'{{{{.ID}}}}') printf '%b' "${{FAKE_RUNNING_IMAGES:-}}"; exit 0 ;; esac
 # FAKE_RUNNING_HASHES_LATER: what runs once the gateway was recreated or restarted
 case "$1 $2" in "ps --filter")
   if [ -e "{log}.acted" ] && [ -n "${{FAKE_RUNNING_HASHES_LATER:-}}" ]; then printf '%b' "$FAKE_RUNNING_HASHES_LATER"; exit 0; fi
@@ -7640,4 +7646,129 @@ fn the_approvals_image_without_a_registry_digest_is_never_run() {
     );
     assert!(oneshot_line(&log, "list").is_none(), "{log}");
     assert!(oneshot_line(&log, "observe").is_none(), "{log}");
+}
+
+/// #741 (re-review): a project's service that builds an image under the name sgw's files run
+/// the gateway from (`image:` or `build.tags`, with `pull_policy: build`) replaces the gateway's
+/// image at the next `up`: asked about.
+#[test]
+fn an_image_by_the_name_of_sgws_is_asked_about() {
+    for (what, tool) in [
+        (
+            "  + tool image ghcr.io/amakata/sekimore-gw:0.3.2-beta.6",
+            serde_json::json!({
+                "image": "ghcr.io/amakata/sekimore-gw:0.3.2-beta.6",
+                "build": {"context": "/home/user/proj/gw", "dockerfile": "Dockerfile"},
+                "pull_policy": "build",
+                "networks": {"internal-net": {}}
+            }),
+        ),
+        (
+            "  + tool build tags ghcr.io/amakata/sekimore-gw:0.3.2-beta.6",
+            serde_json::json!({
+                "image": "example.com/tool:1",
+                "build": {"context": "/home/user/proj/gw",
+                          "tags": ["ghcr.io/amakata/sekimore-gw:0.3.2-beta.6"]},
+                "networks": {"internal-net": {}}
+            }),
+        ),
+    ] {
+        let f = fixture();
+        let merged = compose_with(|v| v["services"]["tool"] = tool);
+        let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+            .env("FAKE_COMPOSE_JSON", &merged)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+        assert!(stderr.contains(what), "{what}\n{stderr}");
+        assert!(!log(&f).contains(" up -d"), "{}", log(&f));
+    }
+    // and pull_policy, wherever
+    let f = fixture();
+    let merged = compose_with(|v| v["services"]["dev"]["pull_policy"] = serde_json::json!("build"));
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_COMPOSE_JSON", &merged)
+        .output()
+        .unwrap();
+    assert!(
+        text(&out).1.contains("  + dev pull_policy build"),
+        "{}",
+        text(&out).1
+    );
+}
+
+/// #741 (re-review): a gateway (or sidecar) running from an image its registry did not give, one
+/// built or tagged on this host, fails verify and the check after `recreate`.
+#[test]
+fn a_gateway_from_an_image_built_here_fails() {
+    let item = "compose: settings that weaken isolation are approved on the host (#741)";
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["verify"], "baseline.json")
+        .env("FAKE_RUNNING_IMAGES", "sekimore-gw\tcid123\ndev\tcid123\n")
+        .env("FAKE_BUILT_HERE", "1")
+        .output()
+        .unwrap();
+    let said = text(&out).0;
+    assert!(
+        said.contains(
+            "FAIL: running, but not made from the compose files as they are now: sekimore-gw (its image did not come from its registry: built or tagged on this host)"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains(&format!("OK   {item}")), "{said}");
+    assert!(!said.contains("dev (its image"), "{said}");
+    // pulled from its registry: nothing said
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["verify"], "baseline.json")
+        .env("FAKE_RUNNING_IMAGES", "sekimore-gw\tcid123\n")
+        .output()
+        .unwrap();
+    assert!(
+        text(&out).0.contains(&format!("OK   {item}")),
+        "{}",
+        text(&out).0
+    );
+    // after recreate
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_RUNNING_IMAGES", "sekimore-gw\tcid123\n")
+        .env("FAKE_BUILT_HERE", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("its image did not come from its registry"),
+        "{stderr}"
+    );
+}
+
+/// #741 (re-review): a host value with a quote or a backslash in it, in a setting shown as JSON
+/// (where it is escaped), is hidden all the same.
+#[test]
+fn a_host_value_with_a_quote_is_hidden_in_json_too() {
+    let f = fixture();
+    let secret = r#"q"uo\te-from-host"#;
+    let merged = compose_with(|v| {
+        v["services"]["sekimore-gw"]["logging"] =
+            serde_json::json!({"driver": "json-file", "options": {"tag": secret}});
+    });
+    let raw =
+        r#"{"services":{"sekimore-gw":{"logging":{"options":{"tag":"${SGW_TEST_QUOTED}"}}}}}"#;
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        // the fake prints it with printf %b, which takes one backslash of two
+        .env("FAKE_COMPOSE_JSON", merged.replace('\\', "\\\\"))
+        .env("FAKE_RAW_JSON", raw)
+        .env("SGW_TEST_QUOTED", secret)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("(hidden "), "{stderr}");
+    let log = log(&f);
+    for form in ["q\"uo", "q\\\"uo", "uo\\te", "uo\\\\te"] {
+        assert!(!stderr.contains(form), "{form}: {stderr}");
+        assert!(!log.contains(form), "{form} reached docker: {log}");
+    }
 }

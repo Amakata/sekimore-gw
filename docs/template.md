@@ -134,10 +134,12 @@ isolation is shown, and asked about on this host, before `sgw recreate`, `sgw re
     directory, labels, restart, healthcheck, `depends_on`, resource limits and the like):
     `privileged`, capabilities, devices, `gpus`, `pid`, `network_mode`, `security_opt`, DNS and
     `extra_hosts`, ports, `logging`, `deploy`, `provider` (a program run on the host),
-    `use_api_socket`, `post_start` / `pre_stop`, and any key Compose adds later; a removed one
-    counts too. Of a build: anything but its context, Dockerfile, args, target, labels, tags and
+    `use_api_socket`, `post_start` / `pre_stop`, `pull_policy`, and any key Compose adds later;
+    a removed one counts too. Of a build: anything but its context, Dockerfile, args, target, labels, tags and
     platforms
   - its networks (an alias or a fixed address included)
+  - an `image` or a build tag by the name of one of sgw's images (anything under
+    `ghcr.io/amakata/`): built here, it is what the gateway would start from
   - the gateway's volumes
 - the networks' definitions
 - a variable of the host's environment the project's files put in (`${NAME}`, or a bare `NAME`
@@ -185,7 +187,9 @@ host, and when there is no record (or one this host's key did not sign). On anot
 another clone) the first `sgw update --apply` asks once.
 
 After `recreate` and `restart` act, sgw checks again, and checks that what runs was made from
-the files as they are (files changed while `up` read them, and put back, fail the command).
+the files as they are (files changed while `up` read them, and put back, fail the command), and
+that the gateway and the sidecars run images their registry gave (one built or tagged on this
+host fails it). `sgw verify` checks the same.
 Docker is run from `/`, never from the project. The approvals are read with sgw's gateway image
 by its registry's digest (`--pull never`): one built or tagged on this host is pulled once and
 never run as it is.

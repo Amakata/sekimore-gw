@@ -126,9 +126,11 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
     restart、healthcheck、`depends_on`、資源の上限など）以外のすべて: `privileged`、ケーパビリティ、
     デバイス、`gpus`、`pid`、`network_mode`、`security_opt`、DNS と `extra_hosts`、ポート、`logging`、
     `deploy`、`provider`（ホストでプログラムを動かす）、`use_api_socket`、`post_start` / `pre_stop`、
-    Compose があとで足すキーも。外したものも数える。ビルドでは、コンテキスト・Dockerfile・args・
+    `pull_policy`、Compose があとで足すキーも。外したものも数える。ビルドでは、コンテキスト・Dockerfile・args・
     target・ラベル・タグ・プラットフォーム以外
   - ネットワーク（エイリアスや固定アドレスも）
+  - sgw のイメージの名前（`ghcr.io/amakata/` 以下）を付けた `image` やビルドのタグ: ここでビルドすると、
+    ゲートウェイがそれから起動する
   - ゲートウェイのボリューム
 - ネットワークの定義
 - プロジェクトのファイルが入れるホストの環境変数（`${NAME}`、または `environment` やビルドの `args` に
@@ -172,7 +174,9 @@ Approve these settings for example? [y/N]
 （や別の clone）では、最初の `sgw update --apply` で一度確認する。
 
 `recreate` と `restart` は動いたあとにもう一度確かめ、動いているものがいまのファイルから作られたことも
-確かめる（`up` が読む間にファイルを変えて戻したら、コマンドは失敗する）。docker はプロジェクトではなく `/` で
+確かめる（`up` が読む間にファイルを変えて戻したら、コマンドは失敗する）。ゲートウェイとサイドカーが
+レジストリから来たイメージで動いていることも確かめる（このホストでビルドやタグ付けしたものなら失敗する）。
+`sgw verify` も同じことを確かめる。docker はプロジェクトではなく `/` で
 動かす。承認は sgw のゲートウェイのイメージを、レジストリのダイジェストで（`--pull never`）動かして読む。
 このホストでビルドやタグ付けしたものは一度 pull し、そのままでは動かさない。
 

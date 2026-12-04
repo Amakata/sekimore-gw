@@ -562,6 +562,28 @@ impl Docker {
 
     /// #741: the running containers of compose project `proj`, each with the labels Compose
     /// made it with: its service, config hash, files, directory and env file.
+    /// #741: each running container of compose project `proj`: its service and its id.
+    pub fn running_containers_of(&self, proj: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let filter = format!("label=com.docker.compose.project={proj}");
+        let out = self.out(&[
+            "ps",
+            "--filter",
+            &filter,
+            "--format",
+            concat!(
+                r#"{{.Label "com.docker.compose.service"}}"#,
+                "\t",
+                "{{.ID}}"
+            ),
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(s, id)| (s.trim().to_string(), id.trim().to_string()))
+            .filter(|(s, id)| !s.is_empty() && !id.is_empty())
+            .collect())
+    }
+
     pub fn running_config_hashes(&self, proj: &str) -> anyhow::Result<Vec<Running>> {
         let filter = format!("label=com.docker.compose.project={proj}");
         let out = self.out(&[
