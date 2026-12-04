@@ -2,8 +2,11 @@
 //! database beside its other tables.
 //!
 //! `sgw` on the host decides what is unsafe and asks the person; this module only keeps what was
-//! approved (`compose_approvals`, keyed by the hash of the settings) and what `sgw` last saw for
-//! the project (`compose_observed`, for the Web UI to compare). `sgw` reaches it through a
+//! approved (`compose_approvals`: the hash of the settings and the host's signature of it) and
+//! what `sgw` last saw for the project (`compose_observed`, for the Web UI to compare). The
+//! signature is made and checked on the host only, with a key this side never has: dev can
+//! reach this database (a Rebuild runs compose.local.yml without sgw), so a row here is a claim,
+//! and only a row whose signature holds on the host is an approval. `sgw` reaches it through a
 //! one-shot container of its own on the gateway's data volume (`sekimore-relay approvals …`),
 //! never through the running gateway, and nothing here needs the secret store or config.yml.
 
@@ -25,6 +28,8 @@ pub const DEFAULT_AUDIT: &str = "/data/relay/audit.jsonl";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Approval {
     pub hash: String,
+    /// The host's signature (hex); checked on the host, never here
+    pub mac: String,
     pub settings: Vec<String>,
     pub approved_at: String,
     pub approved_by: String,
@@ -34,12 +39,16 @@ pub struct Approval {
 /// The two tables.
 pub fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
+        // a row is keyed by the hash and its signature: one that dev put there first under the
+        // same hash does not keep the host's out
         "CREATE TABLE IF NOT EXISTS compose_approvals (
-                hash TEXT PRIMARY KEY,
+                hash TEXT NOT NULL,
+                mac TEXT NOT NULL,
                 settings TEXT NOT NULL,
                 approved_at TEXT NOT NULL,
                 approved_by TEXT NOT NULL,
-                project TEXT NOT NULL
+                project TEXT NOT NULL,
+                PRIMARY KEY (hash, mac)
             );
          CREATE TABLE IF NOT EXISTS compose_observed (
                 project TEXT PRIMARY KEY,
@@ -71,8 +80,8 @@ fn now() -> String {
 /// Every approval, oldest first.
 pub fn list(conn: &Connection) -> anyhow::Result<Vec<Approval>> {
     let mut st = conn.prepare(
-        "SELECT hash, settings, approved_at, approved_by, project
-           FROM compose_approvals ORDER BY approved_at, hash",
+        "SELECT hash, mac, settings, approved_at, approved_by, project
+           FROM compose_approvals ORDER BY approved_at, hash, mac",
     )?;
     let rows = st.query_map([], |r| {
         Ok((
@@ -81,13 +90,15 @@ pub fn list(conn: &Connection) -> anyhow::Result<Vec<Approval>> {
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (hash, settings, approved_at, approved_by, project) = row?;
+        let (hash, mac, settings, approved_at, approved_by, project) = row?;
         out.push(Approval {
             hash,
+            mac,
             settings: serde_json::from_str(&settings).unwrap_or_default(),
             approved_at,
             approved_by,
@@ -97,20 +108,33 @@ pub fn list(conn: &Connection) -> anyhow::Result<Vec<Approval>> {
     Ok(out)
 }
 
-/// Records an approval of `settings` under `hash`, which must be theirs. True when it is new;
-/// an approval already there is kept as it was (when and by whom it was first approved).
+/// Records an approval of `settings` under `hash`, which must be theirs, with the host's
+/// signature `mac`. True when it is new; the same approval already there is kept as it was
+/// (when and by whom it was first approved).
 pub fn add(
     conn: &Connection,
     hash: &str,
+    mac: &str,
     settings: &[String],
     by: &str,
     project: &str,
 ) -> anyhow::Result<bool> {
     check_hash(hash, settings)?;
+    if mac.len() != 64 || !mac.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("the signature is not 64 hex digits");
+    }
     let n = conn.execute(
-        "INSERT OR IGNORE INTO compose_approvals (hash, settings, approved_at, approved_by, project)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![hash, serde_json::to_string(settings)?, now(), by, project],
+        "INSERT OR IGNORE INTO compose_approvals
+            (hash, mac, settings, approved_at, approved_by, project)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            hash,
+            mac,
+            serde_json::to_string(settings)?,
+            now(),
+            by,
+            project
+        ],
     )?;
     Ok(n == 1)
 }
@@ -201,12 +225,15 @@ pub fn cmd_list(db: &Path, json: bool) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// `sekimore-relay approvals add --hash H --by WHO --project P` with the settings on stdin; the
-/// approval also goes to the audit log.
+/// `sekimore-relay approvals add --hash H --mac M --by WHO --project P` with the settings on
+/// stdin; the approval also goes to the audit log, which is opened first: an approval that could
+/// not be audited is not recorded.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_add(
     db: &Path,
     audit: &Path,
     hash: &str,
+    mac: &str,
     by: &str,
     project: &str,
     mut input: impl Read,
@@ -214,14 +241,14 @@ pub fn cmd_add(
     let mut text = String::new();
     input.read_to_string(&mut text)?;
     let settings = settings_from(&text)?;
-    let conn = open(db)?;
-    let new = add(&conn, hash, &settings, by, project)?;
     if let Some(dir) = audit.parent() {
         crate::fsutil::ensure_dir_0700(dir)
             .with_context(|| format!("audit directory {}", dir.display()))?;
     }
     let log = Audit::new(Some(audit), false)
         .with_context(|| format!("open the audit log {}", audit.display()))?;
+    let conn = open(db)?;
+    let new = add(&conn, hash, mac, &settings, by, project)?;
     log.log(
         "compose_approval",
         Actor::Operator,
@@ -284,16 +311,22 @@ mod tests {
         let conn = open(&db).unwrap();
         let s = lines(&["dev volumes /home/user/.ssh:/home/vscode/.ssh:ro"]);
         let h = hash_of(&s);
-        assert!(add(&conn, &h, &s, "alice", "proj").unwrap());
+        let mac = "ab".repeat(32);
+        assert!(add(&conn, &h, &mac, &s, "alice", "proj").unwrap());
         let first = list(&conn).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].hash, h);
+        assert_eq!(first[0].mac, mac);
         assert_eq!(first[0].settings, s);
         assert_eq!(first[0].approved_by, "alice");
         assert_eq!(first[0].project, "proj");
         // the same set again: no second row, and the first approval stays as it was
-        assert!(!add(&conn, &h, &s, "bob", "proj").unwrap());
+        assert!(!add(&conn, &h, &mac, &s, "bob", "proj").unwrap());
         assert_eq!(list(&conn).unwrap(), first);
+        // a row dev put there under the same hash keeps no other signature out
+        assert!(add(&conn, &h, &"cd".repeat(32), &s, "dev", "proj").unwrap());
+        assert_eq!(list(&conn).unwrap().len(), 2);
+        assert!(add(&conn, &h, "not hex", &s, "dev", "proj").is_err());
     }
 
     #[test]
@@ -302,7 +335,7 @@ mod tests {
         let conn = open(&dir.path().join("db")).unwrap();
         let s = lines(&["dev privileged true"]);
         let other = hash_of(&lines(&["dev privileged false"]));
-        assert!(add(&conn, &other, &s, "alice", "proj").is_err());
+        assert!(add(&conn, &other, &"ab".repeat(32), &s, "alice", "proj").is_err());
         assert!(observe(&conn, "proj", &other, &s).is_err());
         assert!(list(&conn).unwrap().is_empty());
     }
@@ -333,7 +366,16 @@ mod tests {
         let h = hash_of(&s);
         let input = serde_json::to_string(&s).unwrap();
         assert_eq!(
-            cmd_add(&db, &audit, &h, "alice", "proj", input.as_bytes()).unwrap(),
+            cmd_add(
+                &db,
+                &audit,
+                &h,
+                &"ab".repeat(32),
+                "alice",
+                "proj",
+                input.as_bytes()
+            )
+            .unwrap(),
             0
         );
         let log = std::fs::read_to_string(&audit).unwrap();

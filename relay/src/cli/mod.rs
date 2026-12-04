@@ -187,6 +187,8 @@ pub enum ApprovalsAction {
     Add {
         #[arg(long, help = t("cli.approvals.hash"))]
         hash: String,
+        #[arg(long, help = t("cli.approvals.mac"))]
+        mac: String,
         #[arg(long, help = t("cli.approvals.by"))]
         by: String,
         #[arg(long, help = t("cli.approvals.project"))]
@@ -290,11 +292,12 @@ pub async fn run(cli: Cli) -> i32 {
                 ApprovalsAction::List { json, db } => ap::cmd_list(&db, json),
                 ApprovalsAction::Add {
                     hash,
+                    mac,
                     by,
                     project,
                     db,
                     audit,
-                } => ap::cmd_add(&db, &audit, &hash, &by, &project, std::io::stdin()),
+                } => ap::cmd_add(&db, &audit, &hash, &mac, &by, &project, std::io::stdin()),
                 ApprovalsAction::Observe { project, hash, db } => {
                     ap::cmd_observe(&db, &project, &hash, std::io::stdin())
                 }

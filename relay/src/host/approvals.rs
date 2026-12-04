@@ -15,7 +15,7 @@
 //! gateway may already be one that answers what it likes. Anything that cannot be read is no
 //! approval: the person is asked again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
@@ -36,12 +36,39 @@ const DB_IN_VOLUME: &str = "/data/security_gateway.db";
 /// The audit log the one-shot container is told (`--audit`): the relay's default state_dir.
 const AUDIT_IN_VOLUME: &str = "/data/relay/audit.jsonl";
 
-/// Path components that hold the host's credentials.
-const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".docker", ".kube"];
-/// System directories a bind from is host-sensitive (and anything under them).
-const SYSTEM_DIRS: &[&str] = &["/etc", "/root", "/var/run", "/run"];
 /// Words in an environment variable's name whose value is not shown or recorded.
 const SECRET_WORDS: &[&str] = &["PASSWORD", "PASSPHRASE", "SECRET", "TOKEN", "CREDENTIAL"];
+/// The network sgw's files put dev and the sidecars on, with no way out but the gateway.
+pub const INTERNAL_NET: &str = "internal-net";
+/// The settings of a service other than the gateway that reach past its container: compared
+/// with sgw's own files, an added one and a removed one each count.
+const PRIVILEGES: &[&str] = &[
+    "privileged",
+    "cap_add",
+    "cap_drop",
+    "devices",
+    "device_cgroup_rules",
+    "pid",
+    "ipc",
+    "uts",
+    "network_mode",
+    "userns_mode",
+    "cgroup",
+    "cgroup_parent",
+    "security_opt",
+    "sysctls",
+    "runtime",
+    "group_add",
+    "read_only",
+    "dns",
+    "dns_search",
+    "dns_opt",
+    "extra_hosts",
+    "links",
+    "external_links",
+    "ports",
+    "volumes_from",
+];
 
 // ---- what is unsafe -----------------------------------------------------------------------
 
@@ -49,111 +76,117 @@ const SECRET_WORDS: &[&str] = &["PASSWORD", "PASSPHRASE", "SECRET", "TOKEN", "CR
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fact {
     pub service: String,
-    pub category: &'static str,
-    /// What the baseline's line for the same setting is found by (a port's target, a mount's
-    /// target, an environment variable's name)
-    pub key: String,
+    pub category: String,
     pub value: String,
-    /// In a category that weakens isolation for this service
-    pub flagged: bool,
 }
 
 impl Fact {
+    /// The one line of it that is shown, hashed, signed and stored: escaped (`escape`), so what
+    /// the person reads is what the line holds.
     pub fn line(&self) -> String {
-        format!("{} {} {}", self.service, self.category, self.value)
+        escape(&format!(
+            "{} {} {}",
+            self.service, self.category, self.value
+        ))
     }
 }
 
-/// The host the bind sources are judged against.
+/// Control and direction characters as `\u{…}`, and `\` as `\\`: a value can neither move the
+/// terminal's cursor, reorder what is shown nor make two lines of one (Compose keeps ESC and
+/// newlines in an environment value as they are).
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let hidden = c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+        match c {
+            '\\' => out.push_str("\\\\"),
+            c if hidden => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The host the sources are judged against: what is not under the project's root is the host's.
 #[derive(Debug, Clone)]
 pub struct Host {
-    /// The host user's home
-    pub home: Option<PathBuf>,
-    /// The project's root (the parent of .devcontainer/)
+    /// The project's root (the parent of .devcontainer/), links resolved
     pub project_root: PathBuf,
 }
 
 impl Host {
     pub fn of(project: &Project) -> Self {
         Host {
-            home: std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|h| h.is_absolute()),
-            project_root: project.root.clone(),
+            project_root: resolved(&project.root),
         }
     }
 
-    /// A bind source that exposes the host: `/`, a system directory, docker.sock anywhere, the
-    /// home itself, a credentials directory, or an ancestor of the project's root.
-    pub fn sensitive(&self, source: &str) -> bool {
-        let p = Path::new(source.trim_end_matches('/'));
-        let p = if p.as_os_str().is_empty() {
-            Path::new("/")
-        } else {
-            p
-        };
-        if p == Path::new("/") {
+    /// A source outside the project's root: links resolved, so a link in the project to a
+    /// directory of the host's is the host's. A path that cannot be told (relative, or `..`
+    /// beyond what is there) is outside.
+    pub fn outside(&self, source: &str) -> bool {
+        let p = Path::new(source);
+        if !p.is_absolute() {
             return true;
         }
-        if SYSTEM_DIRS.iter().any(|d| p.starts_with(d)) {
+        let p = resolved(p);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
             return true;
         }
-        if p.file_name().is_some_and(|n| n == "docker.sock") {
-            return true;
+        if cfg!(target_os = "macos") {
+            // the default file system there does not tell `~/.SSH` from `~/.ssh`
+            let lower = |p: &Path| PathBuf::from(p.display().to_string().to_lowercase());
+            return !lower(&p).starts_with(lower(&self.project_root));
         }
-        if self.home.as_deref() == Some(p) {
-            return true;
-        }
-        if p.components().any(|c| {
-            SECRET_DIRS
-                .iter()
-                .any(|s| c.as_os_str() == std::ffi::OsStr::new(s))
-        }) {
-            return true;
-        }
-        let mut roots = vec![self.project_root.clone()];
-        if let Ok(c) = self.project_root.canonicalize() {
-            roots.push(c);
-        }
-        roots.iter().any(|r| r != p && r.starts_with(p))
+        !p.starts_with(&self.project_root)
     }
 }
 
-/// What the extraction of one configuration needs from the baseline.
-#[derive(Debug, Default)]
-struct FromBaseline {
-    /// The networks the baseline defines (their redefinition is flagged)
-    networks: BTreeSet<String>,
-    /// The resolved names of the volumes the baseline mounts on the gateway
-    gateway_volumes: BTreeSet<String>,
-    /// The gateway's environment variables in the baseline
-    gateway_env: BTreeSet<String>,
+/// `p` with its links resolved: the nearest part of it that is there, canonical, and the rest.
+fn resolved(p: &Path) -> PathBuf {
+    let mut there = p.to_path_buf();
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(c) = there.canonicalize() {
+            let mut out = c;
+            for r in rest.iter().rev() {
+                out.push(r);
+            }
+            return out;
+        }
+        match (there.file_name().map(|n| n.to_os_string()), there.parent()) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                there = parent.to_path_buf();
+            }
+            // `..` at the end, or nothing of it is there: as written
+            _ => return p.to_path_buf(),
+        }
+    }
 }
 
-impl FromBaseline {
-    fn of(baseline: &Value) -> Self {
-        let mut fb = FromBaseline::default();
-        if let Some(n) = baseline.get("networks").and_then(Value::as_object) {
-            fb.networks = n.keys().cloned().collect();
+/// What the extraction of one configuration needs from the other side and the host.
+#[derive(Default)]
+pub struct Ctx<'a> {
+    /// The services sgw's own files have
+    pub baseline_services: BTreeSet<String>,
+    /// The resolved names of the volumes sgw's files mount on the gateway
+    pub gateway_volumes: BTreeSet<String>,
+    /// Each service's `env_file`s (they are gone from the resolved configuration)
+    pub env_files: BTreeMap<String, Vec<String>>,
+    /// A value not to show, as a tag that still moves with it (the host key's)
+    pub hide: Option<&'a dyn Fn(&str) -> String>,
+}
+
+impl Ctx<'_> {
+    fn hidden(&self, v: &str) -> String {
+        match self.hide {
+            Some(h) => format!("(hidden {})", h(v)),
+            None => "(hidden)".to_string(),
         }
-        if let Some(gw) = baseline.pointer("/services/sekimore-gw") {
-            for m in gw
-                .get("volumes")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if m.get("type").and_then(Value::as_str) == Some("volume") {
-                    if let Some(src) = m.get("source").and_then(Value::as_str) {
-                        fb.gateway_volumes.insert(volume_name(baseline, src));
-                    }
-                }
-            }
-            if let Some(env) = gw.get("environment").and_then(Value::as_object) {
-                fb.gateway_env = env.keys().cloned().collect();
-            }
-        }
-        fb
     }
 }
 
@@ -180,192 +213,291 @@ fn compact(v: &Value) -> String {
     v.to_string()
 }
 
-fn loopback(host_ip: &str) -> bool {
-    matches!(
-        host_ip.trim_matches(['[', ']']),
-        "127.0.0.1" | "::1" | "localhost"
-    )
-}
-
 fn secret_name(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
     SECRET_WORDS.iter().any(|w| k.contains(w))
 }
 
-/// Every setting of every service in `cfg` that falls in one of the categories, flagged where
-/// it weakens isolation for that service.
-fn facts(cfg: &Value, fb: &FromBaseline, host: &Host) -> Vec<Fact> {
-    let mut out = Vec::new();
-    // the gateway's volumes: the baseline's, and those this configuration gives it
-    let mut gateway_volumes = fb.gateway_volumes.clone();
-    gateway_volumes.extend(FromBaseline::of(cfg).gateway_volumes);
-    let services = cfg.get("services").and_then(Value::as_object);
-    for (name, svc) in services.into_iter().flatten() {
-        let gw = name == GATEWAY;
-        let mut push = |category: &'static str, key: String, value: String, flagged: bool| {
-            out.push(Fact {
-                service: name.clone(),
-                category,
-                key,
-                value,
-                flagged,
-            })
-        };
-        // networks: any the service has beyond the baseline's ("default" reaches out). A
-        // service the baseline does not have has none there, so even dev's network counts
-        for n in svc
-            .get("networks")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flat_map(|m| m.keys())
-        {
-            push("networks", n.clone(), n.clone(), true);
-        }
-        if let Some(mode) = svc.get("network_mode").and_then(Value::as_str) {
-            // a service sharing another's namespace, the host's or the default bridge's
-            // reaches what that one reaches; only "none" reaches nothing
-            push(
-                "network_mode",
-                String::new(),
-                mode.to_string(),
-                mode != "none",
+/// The resolved names of the volumes the gateway mounts in `cfg`.
+fn gateway_volumes(cfg: &Value) -> BTreeSet<String> {
+    cfg.pointer(&format!("/services/{GATEWAY}/volumes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.get("type").and_then(Value::as_str) == Some("volume"))
+        .filter_map(|m| m.get("source").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(|s| volume_name(cfg, s))
+        .collect()
+}
+
+/// An environment value as shown: hidden under a secret's name, and a URL's user and password
+/// hidden wherever they are.
+fn env_shown(k: &str, v: &Value, ctx: &Ctx) -> String {
+    let raw = match v {
+        Value::Null => return k.to_string(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    if secret_name(k) {
+        return format!("{k}={}", ctx.hidden(&raw));
+    }
+    // scheme://user:password@host…
+    if let Some(at) = raw.find("://").map(|i| i + 3) {
+        let tail = raw.get(at..).unwrap_or_default();
+        let end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        if let Some(userinfo) = tail.get(..end).and_then(|h| h.rfind('@')) {
+            let host = tail.get(userinfo..).unwrap_or_default();
+            return format!(
+                "{k}={}{}{host}",
+                raw.get(..at).unwrap_or_default(),
+                ctx.hidden(&raw)
             );
         }
-        if let Some(pid) = svc.get("pid").and_then(Value::as_str) {
-            push("pid", String::new(), pid.to_string(), !pid.is_empty());
-        }
-        if svc.get("privileged").and_then(Value::as_bool) == Some(true) {
-            push("privileged", String::new(), "true".into(), true);
-        }
-        for p in svc
-            .get("ports")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let ip = p.get("host_ip").and_then(Value::as_str).unwrap_or_default();
-            let published = match p.get("published") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                _ => String::new(),
-            };
-            let target = p.get("target").map(|t| t.to_string()).unwrap_or_default();
-            let proto = p.get("protocol").and_then(Value::as_str).unwrap_or("tcp");
-            // an empty host_ip is every interface
-            let shown = match ip {
-                "" => "0.0.0.0".to_string(),
-                ip if ip.contains(':') => format!("[{}]", ip.trim_matches(['[', ']'])),
-                ip => ip.to_string(),
-            };
-            let flagged = !gw || ip.is_empty() || !loopback(ip);
-            push(
-                "ports",
-                format!("{target}/{proto}"),
-                format!("{shown}:{published}->{target}/{proto}"),
-                flagged,
-            );
-        }
-        for m in svc
-            .get("volumes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let kind = m.get("type").and_then(Value::as_str).unwrap_or_default();
-            let target = m
-                .get("target")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let src = m.get("source").and_then(Value::as_str).unwrap_or_default();
-            let mode = if m.get("read_only").and_then(Value::as_bool) == Some(true) {
-                "ro"
-            } else {
-                "rw"
-            };
-            let (shown, sensitive, gateway_volume) = match kind {
-                "bind" => (src.to_string(), host.sensitive(src), false),
-                "volume" if src.is_empty() => ("(anonymous)".to_string(), false, false),
-                "volume" => {
-                    let vname = volume_name(cfg, src);
-                    // a local volume with a device is a bind of that device under a name
-                    let device = cfg
-                        .pointer(&format!(
-                            "/volumes/{}/driver_opts/device",
-                            pointer_escape(src)
-                        ))
-                        .and_then(Value::as_str);
-                    let shown = match device {
-                        Some(d) => format!("{vname}(device={d})"),
-                        None => vname.clone(),
-                    };
-                    let sensitive = device.is_some_and(|d| host.sensitive(d));
-                    let gwv = gateway_volumes.contains(&vname);
-                    (shown, sensitive, gwv)
+    }
+    format!("{k}={raw}")
+}
+
+/// The gateway, whole: every setting of it, so any difference from sgw's own files counts.
+/// A volume is named as the host names it, with its definition, so a redefinition shows.
+fn gateway_facts(cfg: &Value, svc: &Value, ctx: &Ctx, out: &mut Vec<Fact>) {
+    let Some(map) = svc.as_object() else { return };
+    let mut push = |category: &str, value: String| {
+        out.push(Fact {
+            service: GATEWAY.to_string(),
+            category: category.to_string(),
+            value,
+        })
+    };
+    for (key, v) in map {
+        match (key.as_str(), v) {
+            ("environment", Value::Object(env)) => {
+                for (k, v) in env {
+                    push("environment", env_shown(k, v, ctx));
                 }
-                // tmpfs and the rest hold nothing of the host's
-                _ => continue,
+            }
+            ("volumes", Value::Array(mounts)) => {
+                for m in mounts {
+                    let mut m = m.clone();
+                    if m.get("type").and_then(Value::as_str) == Some("volume") {
+                        if let Some(src) =
+                            m.get("source").and_then(Value::as_str).map(str::to_string)
+                        {
+                            if !src.is_empty() {
+                                let def = cfg
+                                    .pointer(&format!("/volumes/{}", pointer_escape(&src)))
+                                    .cloned()
+                                    .unwrap_or(Value::Null);
+                                m["source"] = Value::String(volume_name(cfg, &src));
+                                m["definition"] = def;
+                            }
+                        }
+                    }
+                    push("volumes", compact(&m));
+                }
+            }
+            (_, Value::Array(items)) => {
+                for i in items {
+                    push(key, compact(i));
+                }
+            }
+            (_, Value::Null) => {}
+            (_, Value::String(s)) => push(key, s.clone()),
+            _ => push(key, compact(v)),
+        }
+    }
+}
+
+/// A file of the host's that reaches a service other than the gateway: a bind, a volume on a
+/// device, an `env_file`, a secret's or config's file (or the host's environment variable), and
+/// a build's context, Dockerfile and extra contexts. The gateway's own volumes in another
+/// service count wherever they are.
+fn source_facts(cfg: &Value, name: &str, svc: &Value, ctx: &Ctx, host: &Host) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let mut push = |category: &str, value: String| {
+        out.push(Fact {
+            service: name.to_string(),
+            category: category.to_string(),
+            value,
+        })
+    };
+    let mut gateway_vols = ctx.gateway_volumes.clone();
+    gateway_vols.extend(gateway_volumes(cfg));
+    for m in svc
+        .get("volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let kind = m.get("type").and_then(Value::as_str).unwrap_or_default();
+        let target = m.get("target").and_then(Value::as_str).unwrap_or_default();
+        let src = m.get("source").and_then(Value::as_str).unwrap_or_default();
+        let mode = if m.get("read_only").and_then(Value::as_bool) == Some(true) {
+            "ro"
+        } else {
+            "rw"
+        };
+        match kind {
+            "bind" if host.outside(src) => push("volumes", format!("{src}:{target}:{mode}")),
+            "volume" if !src.is_empty() => {
+                let vname = volume_name(cfg, src);
+                let device = cfg
+                    .pointer(&format!(
+                        "/volumes/{}/driver_opts/device",
+                        pointer_escape(src)
+                    ))
+                    .and_then(Value::as_str);
+                match device {
+                    Some(d) if host.outside(d) => {
+                        push("volumes", format!("{vname}(device={d}):{target}:{mode}"))
+                    }
+                    _ if gateway_vols.contains(&vname) => {
+                        push("volumes", format!("{vname}:{target}:{mode}"))
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    for f in ctx.env_files.get(name).into_iter().flatten() {
+        if host.outside(f) {
+            push("env_file", f.clone());
+        }
+    }
+    // a secret or a config the service is given: its file, or the host's environment variable
+    let mut given = |category: &str, top: &str, refs: Option<&Value>| {
+        for r in refs.and_then(Value::as_array).into_iter().flatten() {
+            let src = match r {
+                Value::String(s) => s.as_str(),
+                _ => r.get("source").and_then(Value::as_str).unwrap_or_default(),
             };
-            let flagged = if gw {
-                mode == "rw" || sensitive
-            } else {
-                // the gateway's own volumes (its database, its sockets) in another service
-                sensitive || gateway_volume
-            };
-            push(
-                "volumes",
-                target.clone(),
-                format!("{shown}:{target}:{mode}"),
-                flagged,
-            );
-        }
-        for v in svc
-            .get("volumes_from")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            push("volumes_from", v.to_string(), v.to_string(), true);
-        }
-        if !gw {
-            continue;
-        }
-        for c in svc
-            .get("cap_add")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            push("cap_add", c.to_string(), c.to_string(), true);
-        }
-        let env = svc.get("environment").and_then(Value::as_object);
-        for (k, v) in env.into_iter().flatten() {
-            let value = match v {
-                Value::Null => k.clone(),
-                _ if secret_name(k) => format!("{k}=(hidden)"),
-                Value::String(s) => format!("{k}={s}"),
-                other => format!("{k}={other}"),
-            };
-            let flagged = fb.gateway_env.contains(k) || k.starts_with("SEKIMORE_");
-            push("environment", k.clone(), value, flagged);
-        }
-        for k in &fb.gateway_env {
-            if !env.is_some_and(|e| e.contains_key(k)) {
-                push("environment", k.clone(), format!("{k} (unset)"), true);
+            let def = cfg.pointer(&format!("/{top}/{}", pointer_escape(src)));
+            if let Some(f) = def.and_then(|d| d.get("file")).and_then(Value::as_str) {
+                if host.outside(f) {
+                    push(category, format!("{src} file={f}"));
+                }
+            }
+            if let Some(e) = def
+                .and_then(|d| d.get("environment"))
+                .and_then(Value::as_str)
+            {
+                push(category, format!("{src} environment={e}"));
             }
         }
-        for what in ["image", "entrypoint", "command", "build"] {
-            match svc.get(what) {
-                None | Some(Value::Null) => {}
-                Some(Value::String(s)) => push(what, String::new(), s.clone(), true),
-                Some(v) => push(what, String::new(), compact(v), true),
+    };
+    given("secrets", "secrets", svc.get("secrets"));
+    given("configs", "configs", svc.get("configs"));
+    if let Some(b) = svc.get("build").filter(|b| b.is_object()) {
+        given("build secrets", "secrets", b.get("secrets"));
+        let mut paths: Vec<(&str, String)> = Vec::new();
+        let context = b.get("context").and_then(Value::as_str).unwrap_or_default();
+        // a remote context (git, https) is no file of the host's
+        if !context.contains("://") && !context.starts_with("git@") {
+            paths.push(("context", context.to_string()));
+            if let Some(d) = b.get("dockerfile").and_then(Value::as_str) {
+                paths.push((
+                    "dockerfile",
+                    Path::new(context).join(d).display().to_string(),
+                ));
+            }
+        }
+        for (k, v) in b
+            .get("additional_contexts")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(v) = v.as_str().filter(|v| v.starts_with('/')) {
+                paths.push(("additional_contexts", format!("{k}={v}")));
+            }
+        }
+        for (what, p) in paths {
+            let path = p.split_once('=').map(|(_, v)| v).unwrap_or(&p);
+            if host.outside(path) {
+                push("build", format!("{what} {p}"));
+            }
+        }
+        for what in [
+            "ssh",
+            "network",
+            "privileged",
+            "entitlements",
+            "extra_hosts",
+        ] {
+            match b.get(what) {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(v) => push("build", format!("{what} {}", compact(v))),
             }
         }
     }
-    // a network the baseline defines, defined otherwise (another name, external, a driver):
-    // every service on it is somewhere else than the baseline says
+    out
+}
+
+/// Every setting of every service in `cfg` that the person is asked about when it is not as in
+/// sgw's own files, and the definitions of the networks.
+fn facts(cfg: &Value, ctx: &Ctx, host: &Host) -> Vec<Fact> {
+    let mut out = Vec::new();
+    let services = cfg.get("services").and_then(Value::as_object);
+    for (name, svc) in services.into_iter().flatten() {
+        if name == GATEWAY {
+            gateway_facts(cfg, svc, ctx, &mut out);
+            continue;
+        }
+        let mut push = |category: &str, value: String| {
+            out.push(Fact {
+                service: name.clone(),
+                category: category.to_string(),
+                value,
+            })
+        };
+        // its networks, and how it is on each (an alias can take another's name there). A
+        // service of the project's own only on internal-net, as is, reaches no more than dev
+        let nets = svc.get("networks").and_then(Value::as_object);
+        let plain_internal = nets.is_some_and(|n| {
+            n.len() == 1
+                && n.get(INTERNAL_NET)
+                    .is_some_and(|a| a.is_null() || a.as_object().is_some_and(|o| o.is_empty()))
+        });
+        if !plain_internal || ctx.baseline_services.contains(name) {
+            for (n, how) in nets.into_iter().flatten() {
+                let empty = how.is_null() || how.as_object().is_some_and(|o| o.is_empty());
+                push(
+                    "networks",
+                    if empty {
+                        n.clone()
+                    } else {
+                        format!("{n} {}", compact(how))
+                    },
+                );
+            }
+        }
+        for key in PRIVILEGES {
+            match svc.get(*key) {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+                Some(Value::Array(items)) => {
+                    for i in items {
+                        push(key, i.as_str().map_or_else(|| compact(i), str::to_string));
+                    }
+                }
+                Some(Value::Object(m)) => {
+                    for (k, v) in m {
+                        push(
+                            key,
+                            format!(
+                                "{k}={}",
+                                v.as_str().map_or_else(|| compact(v), str::to_string)
+                            ),
+                        );
+                    }
+                }
+                Some(Value::String(s)) => push(key, s.clone()),
+                Some(v) => push(key, compact(v)),
+            }
+        }
+        out.extend(source_facts(cfg, name, svc, ctx, host));
+    }
+    // the networks' definitions: a service on one is where its definition says
     for (key, def) in cfg
         .get("networks")
         .and_then(Value::as_object)
@@ -374,10 +506,8 @@ fn facts(cfg: &Value, fb: &FromBaseline, host: &Host) -> Vec<Fact> {
     {
         out.push(Fact {
             service: "(networks)".into(),
-            category: "definition",
-            key: key.clone(),
+            category: "definition".into(),
             value: format!("{key} {}", compact(def)),
-            flagged: fb.networks.contains(key),
         });
     }
     out
@@ -386,10 +516,10 @@ fn facts(cfg: &Value, fb: &FromBaseline, host: &Host) -> Vec<Fact> {
 /// The unsafe settings of a merged configuration against the baseline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsafe {
-    /// The unsafe set: sorted, each line once
+    /// The unsafe set, sorted: `+ <line>` for a setting sgw's files do not have, `- <line>` for
+    /// one of theirs that is gone
     pub lines: Vec<String>,
-    /// What is shown: `- <baseline's line>` for the same setting where there is one, then
-    /// `+ <line>`
+    /// The same lines as shown: per service and setting, what went, then what came
     pub diff: Vec<String>,
     /// sha256 over the lines
     pub hash: String,
@@ -401,35 +531,44 @@ impl Unsafe {
     }
 }
 
-/// The settings of `merged` that weaken isolation and are not in `baseline`.
-pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host) -> Unsafe {
-    let fb = FromBaseline::of(baseline);
-    let base = facts(baseline, &fb, host);
-    let mine = facts(merged, &fb, host);
+/// The settings of `merged` that are not as in `baseline`, either way.
+pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx) -> Unsafe {
+    let base_ctx = Ctx {
+        baseline_services: ctx.baseline_services.clone(),
+        gateway_volumes: ctx.gateway_volumes.clone(),
+        env_files: BTreeMap::new(),
+        hide: ctx.hide,
+    };
+    let base = facts(baseline, &base_ctx, host);
+    let mine = facts(merged, ctx, host);
     let base_lines: BTreeSet<String> = base.iter().map(Fact::line).collect();
     let mine_lines: BTreeSet<String> = mine.iter().map(Fact::line).collect();
-    let mut flagged: Vec<&Fact> = mine
-        .iter()
-        .filter(|f| f.flagged && !base_lines.contains(&f.line()))
-        .collect();
-    flagged.sort_by_key(|f| f.line());
-    flagged.dedup_by_key(|f| f.line());
-    let mut diff = Vec::new();
-    let mut shown: BTreeSet<String> = BTreeSet::new();
-    for f in &flagged {
-        for b in base.iter().filter(|b| {
-            b.service == f.service
-                && b.category == f.category
-                && b.key == f.key
-                && !mine_lines.contains(&b.line())
-        }) {
-            if shown.insert(b.line()) {
-                diff.push(format!("- {}", b.line()));
-            }
+    // per (service, setting): what went, then what came
+    let mut groups: BTreeMap<(String, String), (BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
+    for f in &base {
+        if !mine_lines.contains(&f.line()) {
+            let g = groups
+                .entry((f.service.clone(), f.category.clone()))
+                .or_default();
+            g.0.insert(format!("- {}", f.line()));
         }
-        diff.push(format!("+ {}", f.line()));
     }
-    let lines: Vec<String> = flagged.iter().map(|f| f.line()).collect();
+    for f in &mine {
+        if !base_lines.contains(&f.line()) {
+            let g = groups
+                .entry((f.service.clone(), f.category.clone()))
+                .or_default();
+            g.1.insert(format!("+ {}", f.line()));
+        }
+    }
+    let diff: Vec<String> = groups
+        .into_values()
+        .flat_map(|(gone, came)| gone.into_iter().chain(came))
+        .collect();
+    let mut lines = diff.clone();
+    lines.sort();
+    lines.dedup();
     let hash = crate::gateway::approvals::hash_of(&lines);
     Unsafe { lines, diff, hash }
 }
@@ -462,6 +601,64 @@ pub struct Checked {
     pub image: Option<String>,
     /// The running gateway's container, when there is one
     pub gateway: Option<String>,
+    /// The project's root on the host: what an approval is signed for
+    pub root: PathBuf,
+}
+
+/// The `DEVCONTAINER_ID` in an env file's text (the last one, unquoted).
+fn devcontainer_id_in(text: &str) -> Option<String> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("DEVCONTAINER_ID="))
+        .next_back()
+        .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// The `DEVCONTAINER_ID` sgw's own files are read with: the one the host recorded for the
+/// project, else the project's `.env`'s, then recorded. `.env` is in reach of dev, and the names
+/// of the gateway's volumes follow this value: changed later, they show as the gateway's change.
+fn devcontainer_id(project: &Project, env_file: Option<&str>) -> anyhow::Result<Option<String>> {
+    if let Some(id) = super::hostkey::load_record(&project.root).and_then(|r| r.devcontainer_id) {
+        return Ok(Some(id));
+    }
+    let path = env_file
+        .map(PathBuf::from)
+        .unwrap_or_else(|| project.compose_dir.join(".env"));
+    let id = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| devcontainer_id_in(&t));
+    if let Some(id) = &id {
+        super::hostkey::update_record(&project.root, |r| r.devcontainer_id = Some(id.clone()))?;
+    }
+    Ok(id)
+}
+
+/// Each service's `env_file`s, from `docker compose config --no-env-resolution` (the resolved
+/// configuration has the variables, not the files).
+fn env_files_of(cfg: &Value) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (name, svc) in cfg
+        .get("services")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let files: Vec<String> = match svc.get("env_file") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(|f| match f {
+                    Value::String(s) => Some(s.clone()),
+                    _ => f.get("path").and_then(Value::as_str).map(str::to_string),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !files.is_empty() {
+            out.insert(name.clone(), files);
+        }
+    }
+    out
 }
 
 /// The baseline's gateway /data volume and image.
@@ -584,13 +781,54 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             read.map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))
         };
         let m = config(&merged, "the project's files")?;
-        let b = config(&baseline_files, "sgw's own files")?;
+        // the env files: Compose leaves them out of the resolved configuration. A Compose that
+        // cannot say is no answer either
+        let unresolved = docker
+            .compose_config_unresolved(&proj, &dir, &merged, env_file.as_deref())
+            .and_then(|s| {
+                serde_json::from_str::<Value>(&s)
+                    .context("the project's files, unresolved: not the JSON of a compose")
+            })
+            .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
+        // sgw's own files with no variable of the project's but the id its volumes are named by
+        let id = devcontainer_id(project, env_file.as_deref())?;
+        let base_env = scratch.join(".sgw-baseline.env");
+        let env_text = id
+            .map(|i| format!("DEVCONTAINER_ID={i}\n"))
+            .unwrap_or_default();
+        std::fs::write(&base_env, env_text)
+            .with_context(|| format!("write {}", base_env.display()))?;
+        let b = docker
+            .compose_config_as(
+                &proj,
+                &dir,
+                &baseline_files,
+                Some(&base_env.display().to_string()),
+            )
+            .and_then(|s| {
+                serde_json::from_str::<Value>(&s)
+                    .context("sgw's own files: not the JSON of a compose")
+            })
+            .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
         let (volume, image) = approvals_home(&b);
+        let key = super::hostkey::key(&project.root, true)?;
+        let hide = |v: &str| key.as_ref().map(|k| k.tag(v)).unwrap_or_default();
+        let ctx = Ctx {
+            baseline_services: b
+                .get("services")
+                .and_then(Value::as_object)
+                .map(|s| s.keys().cloned().collect())
+                .unwrap_or_default(),
+            gateway_volumes: gateway_volumes(&b),
+            env_files: env_files_of(&unresolved),
+            hide: Some(&hide),
+        };
         Ok(Checked {
-            unsafe_: unsafe_settings(&m, &b, &Host::of(project)),
+            unsafe_: unsafe_settings(&m, &b, &Host::of(project), &ctx),
             volume,
             image,
             gateway: gateway.clone(),
+            root: project.root.clone(),
         })
     })();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -664,10 +902,16 @@ fn oneshot(
     Ok(out.stdout)
 }
 
-/// The hashes approved in the gateway's data volume.
+/// The hashes approved for this project: the rows in the gateway's data volume whose signature
+/// holds for the project's root with the host's key. Any other row is dev's claim, whichever
+/// volume it was read from.
 fn approved(c: &Checked, docker: &Docker) -> anyhow::Result<BTreeSet<String>> {
+    let Some(key) = super::hostkey::key(&c.root, false)? else {
+        // no key: nothing was ever approved on this host
+        return Ok(BTreeSet::new());
+    };
     // the running gateway's /data must be the volume sgw's files name: one the project moved
-    // it to (the files, or the .env they read DEVCONTAINER_ID from) holds no approval of sgw's
+    // it to holds no approval of sgw's
     if let (Some(cid), Some(volume)) = (&c.gateway, &c.volume) {
         let data = docker
             .inspect(
@@ -687,7 +931,11 @@ fn approved(c: &Checked, docker: &Docker) -> anyhow::Result<BTreeSet<String>> {
         serde_json::from_str(out.trim()).context("approvals list: not a JSON list")?;
     Ok(rows
         .iter()
-        .filter_map(|r| r.get("hash").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|r| {
+            let hash = r.get("hash").and_then(Value::as_str)?;
+            let mac = r.get("mac").and_then(Value::as_str)?;
+            super::hostkey::approval_holds(&key, &c.root, hash, mac).then(|| hash.to_string())
+        })
         .collect())
 }
 
@@ -705,7 +953,11 @@ fn who() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
+/// Records the approval, signed with the host's key (made now if need be), then reads it back:
+/// "recorded" is said only of an approval that will be found.
 fn record(c: &Checked, docker: &Docker, project: &str) -> anyhow::Result<()> {
+    let key = super::hostkey::key(&c.root, true)?.context("no key")?;
+    let mac = super::hostkey::approval_mac(&key, &c.root, &c.unsafe_.hash);
     let settings = serde_json::to_string(&c.unsafe_.lines)?;
     let by = who();
     oneshot(
@@ -715,6 +967,8 @@ fn record(c: &Checked, docker: &Docker, project: &str) -> anyhow::Result<()> {
             "add",
             "--hash",
             &c.unsafe_.hash,
+            "--mac",
+            &mac,
             "--by",
             &by,
             "--project",
@@ -723,8 +977,11 @@ fn record(c: &Checked, docker: &Docker, project: &str) -> anyhow::Result<()> {
             AUDIT_IN_VOLUME,
         ],
         Some(settings.as_bytes()),
-    )
-    .map(|_| ())
+    )?;
+    if !approved(c, docker)?.contains(&c.unsafe_.hash) {
+        bail!(t("sgw.approvals.not_found_after"));
+    }
+    Ok(())
 }
 
 /// What sgw saw, for the Web UI: written at every check, failures ignored.
@@ -980,12 +1237,42 @@ pub enum Said {
         how: String,
         unread: Option<String>,
     },
+    /// Running containers that were not made from the files checked (their services): what
+    /// runs may be anything, whatever the files say now
+    Drift(Vec<String>),
+}
+
+/// The services whose running container was not made from the stack's files as they are now:
+/// its `com.docker.compose.config-hash` is not the one Compose gives the service today (or the
+/// files have no such service). A Rebuild Container with a compose.local.yml put back since
+/// shows here, not in the files.
+fn drift(docker: &Docker, gateway: &str) -> anyhow::Result<Vec<String>> {
+    let sf = docker.stack_files(Some(gateway))?;
+    let said = docker
+        .compose_config_hashes(&sf.proj, &sf.dir, &sf.files, sf.env_file.as_deref())
+        .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
+    let want: BTreeMap<&str, &str> = said
+        .lines()
+        .filter_map(|l| l.trim().split_once(char::is_whitespace))
+        .map(|(s, h)| (s.trim(), h.trim()))
+        .collect();
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for (service, hash) in docker.running_config_hashes(&sf.proj)? {
+        if want.get(service.as_str()) != Some(&hash.as_str()) {
+            out.insert(escape(&service));
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
 /// #741: the running stack's unsafe settings against the approvals; `gateway` is its container.
 pub fn verify(docker: &Docker, project: &Project, gateway: &str) -> anyhow::Result<Said> {
     let c = check(docker, project, Files::Running(gateway))?;
     observe(&c, docker, &project.name());
+    let moved = drift(docker, gateway)?;
+    if !moved.is_empty() {
+        return Ok(Said::Drift(moved));
+    }
     let u = &c.unsafe_;
     if u.lines.is_empty() {
         return Ok(Said::None);
@@ -1015,160 +1302,289 @@ mod tests {
 
     fn host() -> Host {
         Host {
-            home: Some(PathBuf::from("/home/user")),
             project_root: PathBuf::from("/home/user/proj"),
         }
+    }
+
+    fn settings(merged: &Value, baseline: &Value) -> Unsafe {
+        let ctx = Ctx {
+            baseline_services: baseline["services"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect(),
+            gateway_volumes: gateway_volumes(baseline),
+            ..Ctx::default()
+        };
+        unsafe_settings(merged, baseline, &host(), &ctx)
+    }
+
+    fn has(u: &Unsafe, l: &str) -> bool {
+        u.lines.iter().any(|x| x == l)
     }
 
     #[test]
     fn sgws_own_files_are_never_a_question() {
         let b = fixture("baseline.json");
-        let u = unsafe_settings(&b, &b, &host());
+        let u = settings(&b, &b);
         assert!(u.lines.is_empty(), "{:?}", u.lines);
         assert!(u.diff.is_empty());
     }
 
     #[test]
-    fn what_a_compose_local_weakens_is_listed_with_the_baselines_line() {
-        let u = unsafe_settings(
-            &fixture("unsafe-a.json"),
-            &fixture("baseline.json"),
-            &host(),
-        );
+    fn any_difference_of_the_gateways_counts_and_is_shown_against_sgws_line() {
+        let u = settings(&fixture("unsafe-a.json"), &fixture("baseline.json"));
         let want = [
-            "- sekimore-gw ports 127.0.0.1:8080->8080/tcp",
-            "+ sekimore-gw ports 0.0.0.0:8090->8080/tcp",
+            r#"- sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8080","target":8080}"#,
+            r#"+ sekimore-gw ports {"mode":"ingress","protocol":"tcp","published":"8090","target":8080}"#,
         ];
         let pos = |l: &str| u.diff.iter().position(|d| d == l);
-        assert!(
-            pos(want[0]).unwrap() + 1 == pos(want[1]).unwrap(),
-            "{:#?}",
-            u.diff
-        );
+        assert_eq!(pos(want[0]).map(|p| p + 1), pos(want[1]), "{:#?}", u.diff);
         for l in [
-            "sekimore-gw cap_add SYS_PTRACE",
-            "sekimore-gw environment SEKIMORE_DB_PATH=/elsewhere/db",
-            "sekimore-gw environment INTERNET_NETWORK_NAME=other",
-            "sekimore-gw volumes /home/someone/.ssh:/root/.ssh:ro",
-            "dev volumes /var/run/docker.sock:/var/run/docker.sock:rw",
-            "dev volumes /home/user/.aws:/home/vscode/.aws:ro",
-            "dev networks internet",
-            "dev ports 0.0.0.0:3000->3000/tcp",
-            "tool network_mode host",
-            "tool pid host",
+            "+ sekimore-gw cap_add \"SYS_PTRACE\"",
+            "+ sekimore-gw environment SEKIMORE_DB_PATH=/elsewhere/db",
+            "- sekimore-gw environment INTERNET_NETWORK_NAME=internet",
+            "+ sekimore-gw environment INTERNET_NETWORK_NAME=other",
+            "+ dev volumes /var/run/docker.sock:/var/run/docker.sock:rw",
+            "+ dev volumes /home/user/.aws:/home/vscode/.aws:ro",
+            "+ dev networks internet",
+            r#"+ dev ports {"mode":"ingress","protocol":"tcp","published":"3000","target":3000}"#,
+            "+ tool network_mode host",
+            "+ tool pid host",
         ] {
-            assert!(u.lines.contains(&l.to_string()), "{l} in {:#?}", u.lines);
+            assert!(has(&u, l), "{l} in {:#?}", u.lines);
         }
-        assert!(u
-            .diff
-            .contains(&"- sekimore-gw environment INTERNET_NETWORK_NAME=internet".to_string()));
-        // a new service: its networks, dev's included, and nothing outside the categories
-        assert!(u.lines.contains(&"db networks internal-net".to_string()));
-        for l in &u.lines {
-            assert!(!l.contains("/home/user/proj/data"), "{l}");
-            assert!(!l.starts_with("db image"), "{l}");
-        }
+        // a bind under the project's root is the project's
+        assert!(!u.lines.iter().any(|l| l.contains("/home/user/proj/data")));
+        // a service of the project's own only on internal-net, with nothing of the host's: not
+        // a question (#741 decision 2)
+        assert!(
+            !u.lines.iter().any(|l| l.contains(" db ")),
+            "{:#?}",
+            u.lines
+        );
         assert_eq!(u.hash, crate::gateway::approvals::hash_of(&u.lines));
         assert_eq!(u.short().len(), 12);
     }
 
     #[test]
-    fn redefined_volumes_and_networks_and_shared_namespaces_are_listed() {
-        let u = unsafe_settings(
-            &fixture("unsafe-b.json"),
-            &fixture("baseline.json"),
-            &host(),
-        );
-        for l in [
-            // the gateway's /data on another volume, through a redefined top-level name
-            "sekimore-gw volumes other-data:/data:rw",
-            // docker.sock made writable
-            "sekimore-gw volumes /var/run/docker.sock:/var/run/docker.sock:rw",
-            "sekimore-gw ports 0.0.0.0:8092->8081/udp",
-            "dev volumes_from sekimore-gw:ro",
-            "dev volumes other-data:/gwdata:rw",
-            "dev volumes proj_devcontainer_hostkeys(device=/home/someone/.ssh):/keys:rw",
-            "plain networks default",
-            "shared network_mode service:sekimore-gw",
-            "shared pid service:sekimore-gw",
-        ] {
-            assert!(u.lines.contains(&l.to_string()), "{l} in {:#?}", u.lines);
-        }
-        assert!(u.lines.iter().any(|l| l.starts_with("sekimore-gw build ")));
+    fn a_service_of_the_projects_is_exempt_only_on_internal_net_as_it_is() {
+        let b = fixture("baseline.json");
+        let with = |f: &dyn Fn(&mut Value)| {
+            let mut m = b.clone();
+            m["services"]["db"] = serde_json::json!({
+                "image": "postgres:17",
+                "networks": {"internal-net": {}}
+            });
+            f(&mut m);
+            settings(&m, &b)
+        };
+        assert!(with(&|_| {}).lines.is_empty());
+        // a second network, an alias there, privileges, the definition changed: each counts
+        let u = with(&|m| m["services"]["db"]["networks"]["internet"] = serde_json::json!({}));
+        assert!(has(&u, "+ db networks internet"), "{:#?}", u.lines);
+        assert!(has(&u, "+ db networks internal-net"));
+        let u = with(&|m| {
+            m["services"]["db"]["networks"]["internal-net"] =
+                serde_json::json!({"aliases": ["sekimore-gw"]})
+        });
+        assert!(has(
+            &u,
+            r#"+ db networks internal-net {"aliases":["sekimore-gw"]}"#
+        ));
+        let u = with(&|m| m["services"]["db"]["privileged"] = Value::Bool(true));
+        assert_eq!(u.lines, ["+ db privileged true"]);
+        let u = with(&|m| m["networks"]["internal-net"]["internal"] = Value::Bool(false));
         assert!(u
             .lines
             .iter()
-            .any(|l| l.starts_with("(networks) definition internal-net ")
-                && l.contains("\"external\":true")));
-        // the IPv6 loopback is loopback
-        assert!(
-            !u.lines.iter().any(|l| l.contains("[::1]")),
-            "{:#?}",
-            u.lines
+            .any(|l| l.starts_with("- (networks) definition internal-net ")));
+        assert!(u
+            .lines
+            .iter()
+            .any(|l| l.starts_with("+ (networks) definition internal-net ")
+                && l.contains("\"internal\":false")));
+        // no networks at all is Compose's default network, which reaches out
+        let u = with(&|m| m["services"]["db"]["networks"] = serde_json::json!({"default": null}));
+        assert!(has(&u, "+ db networks default"));
+    }
+
+    #[test]
+    fn a_removed_setting_and_a_redefined_volume_count() {
+        let b = fixture("baseline.json");
+        let mut m = b.clone();
+        // dev's DNS through the gateway, the gateway's pid, both taken away (!reset)
+        m["services"]["dev"].as_object_mut().unwrap().remove("dns");
+        m["services"]["sekimore-gw"]
+            .as_object_mut()
+            .unwrap()
+            .remove("pid");
+        // the gateway's /data on another volume, by its top-level name
+        m["volumes"]["gateway-data"]["name"] = Value::String("other-data".into());
+        let u = settings(&m, &b);
+        assert!(has(&u, "- dev dns 127.0.0.1"), "{:#?}", u.lines);
+        assert!(has(&u, "- sekimore-gw pid host"));
+        assert!(u
+            .lines
+            .iter()
+            .any(|l| l.starts_with("+ sekimore-gw volumes ") && l.contains("other-data")));
+        // and dev, with the gateway's volume mounted
+        let mut m = b.clone();
+        m["services"]["dev"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "volume", "source": "gateway-data", "target": "/gw"}));
+        let u = settings(&m, &b);
+        assert_eq!(u.lines, ["+ dev volumes gateway-data-sgw-sample:/gw:rw"]);
+    }
+
+    #[test]
+    fn host_files_through_env_files_secrets_configs_and_builds_count() {
+        let b = fixture("baseline.json");
+        let mut m = b.clone();
+        m["secrets"] = serde_json::json!({
+            "shadow": {"file": "/etc/shadow"},
+            "mine": {"file": "/home/user/proj/secret.txt"},
+            "gh": {"environment": "GH_TOKEN"}
+        });
+        m["configs"] = serde_json::json!({"c": {"file": "/home/user/.netrc"}});
+        let dev = &mut m["services"]["dev"];
+        dev["secrets"] =
+            serde_json::json!([{"source": "shadow"}, {"source": "mine"}, {"source": "gh"}]);
+        dev["configs"] = serde_json::json!([{"source": "c"}]);
+        dev["build"]["additional_contexts"] = serde_json::json!({"home": "/home/user"});
+        dev["build"]["ssh"] = serde_json::json!(["default"]);
+        let mut ctx = Ctx {
+            baseline_services: ["dev", "sekimore-gw", "sekimore-github"]
+                .map(String::from)
+                .into(),
+            gateway_volumes: gateway_volumes(&b),
+            ..Ctx::default()
+        };
+        ctx.env_files.insert(
+            "dev".into(),
+            vec![
+                "/home/user/proj/.devcontainer/.env".into(),
+                "/home/user/other/.env".into(),
+            ],
         );
-        assert!(u.diff.contains(
-            &"- sekimore-gw volumes /var/run/docker.sock:/var/run/docker.sock:ro".into()
-        ));
+        let u = unsafe_settings(&m, &b, &host(), &ctx);
+        for l in [
+            "+ dev secrets shadow file=/etc/shadow",
+            "+ dev secrets gh environment=GH_TOKEN",
+            "+ dev configs c file=/home/user/.netrc",
+            "+ dev env_file /home/user/other/.env",
+            "+ dev build additional_contexts home=/home/user",
+            r#"+ dev build ssh ["default"]"#,
+        ] {
+            assert!(has(&u, l), "{l} in {:#?}", u.lines);
+        }
+        assert!(!u
+            .lines
+            .iter()
+            .any(|l| l.contains("proj/secret.txt") || l.contains("proj/.devcontainer/.env")));
+    }
+
+    #[test]
+    fn a_link_in_the_project_to_the_hosts_files_is_outside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("proj");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), root.join("keys")).unwrap();
+        let h = Host {
+            project_root: resolved(&root),
+        };
+        let at = |p: &str| root.join(p).display().to_string();
+        assert!(!h.outside(&at("data")));
+        assert!(!h.outside(&at("")));
+        assert!(!h.outside(&at("not-there-yet/x")));
+        assert!(h.outside(&at("keys")));
+        assert!(h.outside(&at("keys/id_ed25519")));
+        assert!(h.outside(&at("../home")));
+        assert!(h.outside(&tmp.path().display().to_string()));
+        assert!(
+            h.outside(&format!("{}-x", root.display())),
+            "a sibling sharing the prefix"
+        );
+        assert!(h.outside("relative/path"));
+        assert!(h.outside("/"));
+    }
+
+    #[test]
+    fn a_control_character_cannot_move_the_terminal_or_make_two_lines() {
+        let b = fixture("baseline.json");
+        let mut m = b.clone();
+        m["services"]["sekimore-gw"]["environment"]["SEKIMORE_X"] =
+            Value::String("a\u{1b}[3A\u{1b}[J\nb\\c\u{202e}d".into());
+        let u = settings(&m, &b);
+        assert_eq!(
+            u.lines,
+            [r"+ sekimore-gw environment SEKIMORE_X=a\u{1b}[3A\u{1b}[J\u{a}b\\c\u{202e}d"]
+        );
+        for l in u.lines.iter().chain(&u.diff) {
+            assert!(!l.chars().any(|c| c.is_control()), "{l:?}");
+        }
+        // one line holding "x\ny" is not the two lines "x" and "y"
+        let mut two = b.clone();
+        two["services"]["sekimore-gw"]["environment"]["A"] = Value::String("x".into());
+        two["services"]["sekimore-gw"]["environment"]["B"] = Value::String("y".into());
+        let mut one = b.clone();
+        one["services"]["sekimore-gw"]["environment"]["A"] = Value::String("x\nB=y".into());
+        assert_ne!(settings(&one, &b).hash, settings(&two, &b).hash);
     }
 
     #[test]
     fn the_hash_moves_with_the_settings_and_not_with_the_pins() {
         let b = fixture("baseline.json");
         let m = fixture("unsafe-a.json");
-        let h = unsafe_settings(&m, &b, &host()).hash;
+        let h = settings(&m, &b).hash;
         // both sides on another release: the image tags move, the unsafe set does not
         let repin = |v: &Value| -> Value {
             serde_json::from_str(&v.to_string().replace("0.3.2-beta.6", "0.3.2-beta.7")).unwrap()
         };
-        assert_eq!(unsafe_settings(&repin(&m), &repin(&b), &host()).hash, h);
+        assert_eq!(settings(&repin(&m), &repin(&b)).hash, h);
         let mut m2 = m.clone();
-        m2["services"]["dev"]["privileged"] = Value::Bool(true);
         m2["services"]["db"]["privileged"] = Value::Bool(true);
-        assert_ne!(unsafe_settings(&m2, &b, &host()).hash, h);
+        assert_ne!(settings(&m2, &b).hash, h);
     }
 
     #[test]
-    fn a_secret_in_the_gateways_environment_is_not_shown() {
+    fn a_secret_is_not_shown_and_its_change_still_counts() {
         let b = fixture("baseline.json");
-        let mut m = b.clone();
-        m["services"]["sekimore-gw"]["environment"]["SEKIMORE_UPSTREAM_PROXY_PASSWORD"] =
-            Value::String("hunter2".into());
-        let u = unsafe_settings(&m, &b, &host());
+        let tag = |v: &str| format!("t{}", v.len());
+        let ctx = |b: &Value| Ctx {
+            baseline_services: b["services"].as_object().unwrap().keys().cloned().collect(),
+            gateway_volumes: gateway_volumes(b),
+            hide: Some(&tag),
+            ..Ctx::default()
+        };
+        let with = |k: &str, v: &str| {
+            let mut m = b.clone();
+            m["services"]["sekimore-gw"]["environment"][k] = Value::String(v.into());
+            unsafe_settings(&m, &b, &host(), &ctx(&b))
+        };
+        let u = with("SEKIMORE_UPSTREAM_PROXY_PASSWORD", "hunter2");
         assert_eq!(
             u.lines,
-            ["sekimore-gw environment SEKIMORE_UPSTREAM_PROXY_PASSWORD=(hidden)"]
+            ["+ sekimore-gw environment SEKIMORE_UPSTREAM_PROXY_PASSWORD=(hidden t7)"]
         );
-        assert!(!u.diff.concat().contains("hunter2"));
-    }
-
-    #[test]
-    fn the_host_sensitive_binds() {
-        let h = host();
-        for p in [
-            "/",
-            "/etc",
-            "/etc/passwd",
-            "/root/x",
-            "/var/run/docker.sock",
-            "/run/host-services/ssh-auth.sock",
-            "/srv/docker.sock",
-            "/home/user",
-            "/home/user/",
-            "/home/user/.ssh",
-            "/opt/x/.kube/config",
-            "/home",
-        ] {
-            assert!(h.sensitive(p), "{p}");
-        }
-        for p in [
-            "/home/user/proj",
-            "/home/user/proj/data",
-            "/home/user/other",
-            "/srv/data",
-            "/etcetera",
-        ] {
-            assert!(!h.sensitive(p), "{p}");
-        }
+        assert_ne!(
+            with("SEKIMORE_UPSTREAM_PROXY_PASSWORD", "hunter22").hash,
+            u.hash
+        );
+        // a URL's user and password, whatever the variable's name
+        let u = with(
+            "SEKIMORE_UPSTREAM_PROXY",
+            "http://u:p@proxy.example.com:3128/x",
+        );
+        assert_eq!(
+            u.lines,
+            ["+ sekimore-gw environment SEKIMORE_UPSTREAM_PROXY=http://(hidden t35)@proxy.example.com:3128/x"]
+        );
+        assert!(!u.diff.concat().contains("u:p"));
     }
 
     #[test]

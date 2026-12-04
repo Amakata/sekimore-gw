@@ -238,6 +238,12 @@ fn compose_approvals(ctx: &mut Ctx) -> anyhow::Result<()> {
                 "not approved on this host — approve them with: {how}"
             ));
         }
+        Said::Drift(services) => ctx.fail(&format!(
+            "running, but not made from the compose files as they are now: {} (a Rebuild \
+             Container or a compose up since, with other files) — what runs was not checked; \
+             sgw recreate starts it from these files",
+            services.join(", ")
+        )),
     }
     Ok(())
 }

@@ -513,6 +513,74 @@ impl Docker {
         self.out(&args)
     }
 
+    /// #741: `docker compose … config --hash '*'`: each service and the hash Compose labels its
+    /// containers with (`com.docker.compose.config-hash`), as `service hash` lines.
+    pub fn compose_config_hashes(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| dir.join(f).display().to_string())
+            .collect();
+        let dir = dir.display().to_string();
+        let mut args: Vec<&str> = vec!["compose", "-p", proj, "--project-directory", &dir];
+        for f in &paths {
+            args.extend(["-f", f.as_str()]);
+        }
+        if let Some(e) = env_file {
+            args.extend(["--env-file", e]);
+        }
+        args.extend(["config", "--hash", "*"]);
+        self.out(&args)
+    }
+
+    /// #741: the running containers of compose project `proj`: (service, config-hash label).
+    pub fn running_config_hashes(&self, proj: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let filter = format!("label=com.docker.compose.project={proj}");
+        let out = self.out(&[
+            "ps",
+            "--filter",
+            &filter,
+            "--format",
+            r#"{{.Label "com.docker.compose.service"}}	{{.Label "com.docker.compose.config-hash"}}"#,
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(s, h)| (s.trim().to_string(), h.trim().to_string()))
+            .filter(|(s, _)| !s.is_empty())
+            .collect())
+    }
+
+    /// #741: `compose_config_as`, without resolving the services' env files (they stay as files,
+    /// and their variables out): what is read from the host's files shows as the files.
+    pub fn compose_config_unresolved(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| dir.join(f).display().to_string())
+            .collect();
+        let dir = dir.display().to_string();
+        let mut args: Vec<&str> = vec!["compose", "-p", proj, "--project-directory", &dir];
+        for f in &paths {
+            args.extend(["-f", f.as_str()]);
+        }
+        if let Some(e) = env_file {
+            args.extend(["--env-file", e]);
+        }
+        args.extend(["config", "--format", "json", "--no-env-resolution"]);
+        self.out(&args)
+    }
+
     /// #741: `docker <args…>` with `input` on its stdin (none: stdin closed) and both outputs
     /// captured: the one-shot container of the approvals, whose pull progress and errors are
     /// not the person's to read.
