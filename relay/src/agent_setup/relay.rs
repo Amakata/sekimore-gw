@@ -155,44 +155,20 @@ pub fn signing_gitconfig(signers: &Path, key: Option<&Path>) -> String {
     let mut s = String::from(
         "# Written by sgw-agent setup on every start. ~/.gitconfig includes this last, so\n\
          # these win over anything written above them later (the Dev Containers extension copies the\n\
-         # host's user.* in). Do not turn signing off: see the agent guide.\n",
+         # host's user.* in). Do not change them: see the agent guide.\n",
     );
     s.push_str(&format!(
         "[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tallowedSignersFile = {}\n",
         signers.display()
     ));
-    if let Some(k) = key {
-        s.push_str(&format!("[user]\n\tsigningkey = {}\n", k.display()));
-    }
+    // #756: with no key, an empty one, so a `git commit -S` fails rather than reach for a key
+    // the Dev Containers extension copied in from the host
+    let k = key.map(|k| k.display().to_string()).unwrap_or_default();
+    s.push_str(&format!("[user]\n\tsigningkey = {k}\n"));
     s.push_str(&format!(
         "[commit]\n\tgpgsign = {gpgsign}\n[tag]\n\tgpgsign = {gpgsign}\n"
     ));
     s
-}
-
-/// The signing key's comment, the title GitHub shows: `sekimore-agent-signing: <project> / <name> <email>`.
-pub fn signing_key_comment(settings: &Settings, home: &Path) -> String {
-    if let Some(c) = &settings.signing_key_comment {
-        return c.clone();
-    }
-    let g = |k: &str| {
-        Command::new("git")
-            .env("HOME", home)
-            .args(["config", "--global", "--get", k])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    };
-    let who = format!("{} {}", g("user.name"), g("user.email"));
-    let who = who.trim();
-    match (&settings.project, who.is_empty()) {
-        (Some(p), false) => format!("sekimore-agent-signing: {p} / {who}"),
-        (Some(p), true) => format!("sekimore-agent-signing: {p}"),
-        (None, false) => format!("sekimore-agent-signing: {who}"),
-        (None, true) => "sekimore-agent-signing".to_string(),
-    }
 }
 
 pub struct Outcome {
@@ -205,7 +181,6 @@ pub struct Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signing {
     Gateway { socket: String, public: String },
-    Generated { public: String, path: PathBuf },
     None,
 }
 
@@ -365,34 +340,6 @@ fn keygen(ssh_keygen: &str, path: &Path, comment: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The generated signing key: made when absent; a comment still on an old default is updated
-/// (the fingerprint does not change).
-fn ensure_signing_key(ssh_keygen: &str, keydir: &Path, comment: &str) -> anyhow::Result<()> {
-    let key = keydir.join("signing_ed25519");
-    let pubf = keydir.join("signing_ed25519.pub");
-    if !key.is_file() {
-        keygen(ssh_keygen, &key, comment)?;
-        return Ok(());
-    }
-    let current = read_or_empty(&pubf);
-    let current_comment = current
-        .trim()
-        .splitn(3, ' ')
-        .nth(2)
-        .unwrap_or("")
-        .to_string();
-    let old_default = current_comment.is_empty()
-        || current_comment == "sekimore-agent-signing"
-        || current_comment.starts_with("sekimore-agent-signing@");
-    if old_default && current_comment != comment {
-        let _ = Command::new(ssh_keygen)
-            .args(["-q", "-c", "-C", comment, "-P", "", "-f"])
-            .arg(&key)
-            .output();
-    }
-    Ok(())
-}
-
 fn git_global(home: &Path, args: &[&str]) -> anyhow::Result<()> {
     run(Command::new("git")
         .env("HOME", home)
@@ -417,9 +364,11 @@ fn git_signing(owner: &Owner, file: &Path, key: Option<&Path>) -> anyhow::Result
         home,
         &["gpg.ssh.allowedSignersFile", &signers.display().to_string()],
     )?;
-    if let Some(k) = key {
-        git_global(home, &["user.signingkey", &k.display().to_string()])?;
-    }
+    // #756: empty with no key, which also takes out one an earlier setup generated. Written
+    // either way, so the Dev Containers extension rewrites this line rather than append one
+    // after the include
+    let k = key.map(|k| k.display().to_string()).unwrap_or_default();
+    git_global(home, &["user.signingkey", &k])?;
     git_global(home, &["commit.gpgsign", gpgsign])?;
     git_global(home, &["tag.gpgsign", gpgsign])?;
     // the include, last and once
@@ -602,10 +551,12 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
                             .as_ref()
                             .map(|b| b.fingerprint.clone())
                             .filter(|v| !v.is_empty());
+                        // #756: a gateway that offers no key still says what the project asks
                         sig_mode = r
                             .signing
                             .as_ref()
                             .map(|b| b.mode.clone())
+                            .or_else(|| r.signing_mode.clone())
                             .filter(|v| !v.is_empty());
                     }
                     other => {
@@ -665,19 +616,28 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
             Signing::None
         }
         None => {
-            ensure_signing_key(&s.ssh_keygen, &keydir, &signing_key_comment(s, &home))?;
-            let k = keydir.join("signing_ed25519");
-            let p = keydir.join("signing_ed25519.pub");
-            chmod(&k, 0o600)?;
-            chmod(&p, 0o644)?;
-            chown(&k, &owner)?;
-            chown(&p, &owner)?;
-            Signing::Generated {
-                public: read_or_empty(&p).trim().to_string(),
-                path: p,
-            }
+            // #756: commits are signed with the operator's key on the host or not at all; this
+            // container never makes a key of its own
+            println!("[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.");
+            println!("[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container.");
+            Signing::None
         }
     };
+    // #756: dev signs with no key of its own. The private half of one an earlier setup generated
+    // goes; its .pub stays, with allowed_signers, to verify the commits it signed
+    let generated = keydir.join("signing_ed25519");
+    if std::fs::symlink_metadata(&generated).is_ok() {
+        match std::fs::remove_file(&generated) {
+            Ok(()) => println!(
+                "[agent] relay: NOTE: deleted {}, a signing key an earlier sgw-agent setup generated. Its .pub stays, to verify the commits it signed.",
+                generated.display()
+            ),
+            Err(e) => println!(
+                "[agent] relay: WARNING: could not delete {}, a signing key an earlier sgw-agent setup generated: {e}",
+                generated.display()
+            ),
+        }
+    }
 
     // ---- the env file ----
     let mut text = String::from("# generated by sgw-agent setup — re-run the setup to refresh\n");
@@ -790,7 +750,7 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
     )?;
     chown(&cfg, &owner)?;
 
-    // ---- git: sign with the AI key, never the operator's ----
+    // ---- git: sign with the key the gateway offers, or not at all ----
     let gitdir = home.join(".config/git");
     ensure_dir(&gitdir, 0o755)?;
     if home.join(".config").is_dir() {
@@ -803,7 +763,6 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
     }
     let (signkey, signing_pub): (Option<PathBuf>, Option<String>) = match &signing {
         Signing::Gateway { public, .. } => (Some(keydir.join("signing.pub")), Some(public.clone())),
-        Signing::Generated { public, path } => (Some(path.clone()), Some(public.clone())),
         Signing::None => (None, None),
     };
     let gitconfig = env_file
@@ -866,13 +825,6 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
                 "[agent] relay: commits are signed through the gateway's filtered agent ({socket})"
             );
             println!("[agent] relay:   {public}");
-        }
-        Signing::Generated { public, path } => {
-            println!("[agent] relay: commits are signed with {}", path.display());
-            println!("[agent] relay: register that public key on GitHub as a *Signing Key* (Settings → SSH and GPG keys → New SSH key → Key type: Signing Key):");
-            println!("{public}");
-            println!("[agent] relay: NOTE: this key is generated in this container and dies with its volume, so it has to be");
-            println!("[agent] relay:   registered again every time. relay.signing_key on the gateway replaces it with one key per person (#59).");
         }
         Signing::None => println!(
             "[agent] relay: commits are NOT signed (commit.gpgsign false); see the warning above"
@@ -992,7 +944,8 @@ mod tests {
         );
         let off = signing_gitconfig(Path::new("/h/.config/git/allowed_signers"), None);
         assert!(
-            !off.contains("signingkey") && off.contains("[commit]\n\tgpgsign = false\n"),
+            off.contains("[user]\n\tsigningkey = \n")
+                && off.contains("[commit]\n\tgpgsign = false\n"),
             "{off}"
         );
     }

@@ -1665,7 +1665,7 @@ if [ -n "${SEKIMORE_SIGNING_SOCK:-}" ]; then
   pub=$(cut -d" " -f1,2 "$k")
   if SSH_AUTH_SOCK=$SEKIMORE_SIGNING_SOCK ssh-add -L 2>/dev/null | cut -d" " -f1,2 | grep -qxF "$pub"; then echo ok; else echo "not offered by the signing socket: $k"; fi
 else
-  echo ok
+  echo "nohost $k"
 fi"#;
 
 fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
@@ -1676,7 +1676,12 @@ fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
     let sig = out.stdout.trim().to_string();
     match sig.as_str() {
         "ok" => ctx.ok("user.signingkey is the key the gateway signs with"),
-        "off" => ctx.note("commit signing is off in dev"),
+        // #756: no host key in use is "not configured", never OK: dev signs with nothing else
+        "off" => ctx.note("commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container"),
+        s if s.starts_with("nohost ") => ctx.warn(&format!(
+            "commit signing: not configured — git signs with {}, and the gateway offers dev no signing socket. On the host: set relay.signing_key in config.yml and ssh-add that key, or sgw refresh to turn signing off",
+            &s["nohost ".len()..]
+        )),
         "inline" => ctx.fail(
             "user.signingkey is an inline key:: value — the host's, copied in by the Dev Containers extension. Recreate with gateway 0.2.31 or later",
         ),
