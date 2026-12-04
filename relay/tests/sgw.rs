@@ -247,6 +247,8 @@ case "$1 $2" in
       "{{{{.Image}}}}") echo "sha256:abc" ;;
       "{{{{.Name}}}}") case "$4" in sc-*|sn-*) echo "/proj-${{4#s?-}}-1" ;; rs?-*) echo "/proj-${{4#rs?-}}-2" ;; *) echo "/proj-sekimore-gw-1" ;; esac ;;
       "{{{{.State.Status}}}}") echo running ;;
+      # #741: the volume at the gateway's /data
+      *Mounts*'"/data"'*) echo "${{FAKE_DATA_VOLUME-gateway-data-sgw-sample}}" ;;
       "{{{{.RestartCount}}}}") case " ${{FAKE_CRASHING:-}} " in *" ${{4#s?-}} "*) echo 3 ;; *) echo 0 ;; esac ;;
       # #760: each container's networks, and dev's environment
       *"println \$k"*) echo "proj_devcontainer_internal-net 172.18.0.2" ;;
@@ -6015,7 +6017,10 @@ fn recreate_with_unsafe_settings_and_no_terminal_refuses_and_says_how_to_approve
             && observe.contains(" approvals observe --project proj --hash "),
         "{observe}"
     );
-    assert!(log.contains("STDIN: [\"dev networks internet\""), "{log}");
+    assert!(
+        log.contains("STDIN: [\"db networks internal-net\""),
+        "{log}"
+    );
 }
 
 #[test]
@@ -6421,4 +6426,34 @@ fn a_huge_file_at_devs_key_path_is_refused() {
             .any(|l| l == "OK   dev: relay token (sekimore whoami) [dev.relay.api]"),
         "{stdout}"
     );
+}
+
+/// The spec's swap case: the running gateway (as a Rebuild left it) has its /data on another
+/// volume than sgw's files name. The approvals are not read at all, though the volume sgw's files
+/// name would answer the hash.
+#[test]
+fn a_running_gateway_on_another_data_volume_is_asked_again() {
+    let full = approved_hash("unsafe-a.json");
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "unsafe-a.json")
+        .env("FAKE_DATA_VOLUME", "other-data")
+        .env("FAKE_APPROVALS", format!("[{{\"hash\":\"{full}\"}}]"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "could not be read, so they are asked again: the running gateway's /data is \
+             other-data, not gateway-data-sgw-sample as sgw's own files say"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("--approve {}", &full[..12])),
+        "{stderr}"
+    );
+    let log = log(&f);
+    assert!(oneshot_line(&log, "list").is_none(), "{log}");
+    assert!(!log.contains(" up -d"), "{log}");
 }

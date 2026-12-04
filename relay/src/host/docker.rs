@@ -422,6 +422,8 @@ pub struct StackFiles {
     pub files: Vec<String>,
     /// `--env-file`, when the stack has one
     pub env_file: Option<String>,
+    /// the gateway's container
+    pub gateway: String,
 }
 
 /// #731: the running stack, as `recreate` and `restart` run compose against it.
@@ -1108,6 +1110,7 @@ impl Docker {
             dir,
             files,
             env_file,
+            gateway: st.gateway,
         })
     }
 

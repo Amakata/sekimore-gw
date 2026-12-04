@@ -117,7 +117,7 @@ isolation is shown, and asked about on this host, before `sgw recreate`, `sgw re
 - dev and every other service: host-sensitive mounts (`/`, `/etc`, `/root`, `/var/run`, `/run`,
   `docker.sock`, your home, a `.ssh` / `.aws` / `.gnupg` / `.docker` / `.kube` directory, a
   directory above the project), the gateway's volumes, `volumes_from`, `privileged`, networks
-  beyond the one dev is on, `network_mode`, `pid` and ports
+  beyond sgw's (every network of a service of your own), `network_mode`, `pid` and ports
 - a network sgw defines, defined otherwise
 
 They are compared with sgw's own files at the project's pins (`docker compose config` of both),
@@ -137,8 +137,9 @@ Approve these settings for example? [y/N]
 - `sgw verify` fails on settings not approved and warns on approved ones
 - Nothing beyond sgw's own files: nothing is shown or asked
 - sgw reads the approvals with a container of its own on the data volume sgw's files give the
-  gateway, never from the running gateway: a `compose.local.yml` that moves the gateway's `/data`
-  brings no approvals with it. One that cannot be read is no approval
+  gateway, never from the running gateway, and only while the running gateway's `/data` is that
+  volume: a `compose.local.yml` that moves the gateway's `/data` brings no approvals with it. One
+  that cannot be read is no approval
 
 ## Worth knowing
 

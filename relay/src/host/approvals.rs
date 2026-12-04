@@ -128,8 +128,6 @@ struct FromBaseline {
     gateway_volumes: BTreeSet<String>,
     /// The gateway's environment variables in the baseline
     gateway_env: BTreeSet<String>,
-    /// The networks dev is on in the baseline: the confined ones, behind the gateway
-    confined: BTreeSet<String>,
 }
 
 impl FromBaseline {
@@ -137,12 +135,6 @@ impl FromBaseline {
         let mut fb = FromBaseline::default();
         if let Some(n) = baseline.get("networks").and_then(Value::as_object) {
             fb.networks = n.keys().cloned().collect();
-        }
-        if let Some(n) = baseline
-            .pointer("/services/dev/networks")
-            .and_then(Value::as_object)
-        {
-            fb.confined = n.keys().cloned().collect();
         }
         if let Some(gw) = baseline.pointer("/services/sekimore-gw") {
             for m in gw
@@ -219,20 +211,15 @@ fn facts(cfg: &Value, fb: &FromBaseline, host: &Host) -> Vec<Fact> {
                 flagged,
             })
         };
-        // networks: any the service has beyond the baseline's ("default" reaches out); for a
-        // service other than the gateway, the network dev is confined to is not one
+        // networks: any the service has beyond the baseline's ("default" reaches out). A
+        // service the baseline does not have has none there, so even dev's network counts
         for n in svc
             .get("networks")
             .and_then(Value::as_object)
             .into_iter()
             .flat_map(|m| m.keys())
         {
-            push(
-                "networks",
-                n.clone(),
-                n.clone(),
-                gw || !fb.confined.contains(n),
-            );
+            push("networks", n.clone(), n.clone(), true);
         }
         if let Some(mode) = svc.get("network_mode").and_then(Value::as_str) {
             // a service sharing another's namespace, the host's or the default bridge's
@@ -473,6 +460,8 @@ pub struct Checked {
     pub volume: Option<String>,
     /// The baseline's gateway image
     pub image: Option<String>,
+    /// The running gateway's container, when there is one
+    pub gateway: Option<String>,
 }
 
 /// The baseline's gateway /data volume and image.
@@ -522,7 +511,7 @@ impl std::error::Error for ComposeUnread {}
 
 /// The settings that weaken isolation in `files`, against sgw's own files.
 pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result<Checked> {
-    let (proj, dir, mut merged, env_file, (gw, base, debian)) = match files {
+    let (proj, dir, mut merged, env_file, (gw, base, debian), gateway) = match files {
         Files::Stack | Files::Running(_) => {
             let gateway = match files {
                 Files::Running(cid) => Some(cid),
@@ -535,6 +524,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 sf.files,
                 sf.env_file,
                 current_pins(project),
+                Some(sf.gateway),
             )
         }
         Files::Next { gw, base, debian } => (
@@ -547,6 +537,8 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 base.to_string(),
                 debian.and_then(|d| super::update::DEBIANS.iter().copied().find(|x| *x == d)),
             ),
+            // a stack not running has no gateway to compare the volume with
+            docker.find_container(GATEWAY).ok(),
         ),
     };
     // sgw's files at the pins, in a directory of this host's own: .devcontainer/ is in the
@@ -598,6 +590,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             unsafe_: unsafe_settings(&m, &b, &Host::of(project)),
             volume,
             image,
+            gateway: gateway.clone(),
         })
     })();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -673,6 +666,22 @@ fn oneshot(
 
 /// The hashes approved in the gateway's data volume.
 fn approved(c: &Checked, docker: &Docker) -> anyhow::Result<BTreeSet<String>> {
+    // the running gateway's /data must be the volume sgw's files name: one the project moved
+    // it to (the files, or the .env they read DEVCONTAINER_ID from) holds no approval of sgw's
+    if let (Some(cid), Some(volume)) = (&c.gateway, &c.volume) {
+        let data = docker
+            .inspect(
+                cid,
+                r#"{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}"#,
+            )
+            .unwrap_or_default();
+        if data != *volume {
+            bail!(tf(
+                "sgw.approvals.other_volume",
+                &[("volume", volume), ("data", &data)]
+            ));
+        }
+    }
     let out = oneshot(c, docker, &["list", "--json"], None)?;
     let rows: Vec<Value> =
         serde_json::from_str(out.trim()).context("approvals list: not a JSON list")?;
@@ -1053,10 +1062,11 @@ mod tests {
         assert!(u
             .diff
             .contains(&"- sekimore-gw environment INTERNET_NETWORK_NAME=internet".to_string()));
-        // not in a category: dev's own data directory; a new service on the confined network
+        // a new service: its networks, dev's included, and nothing outside the categories
+        assert!(u.lines.contains(&"db networks internal-net".to_string()));
         for l in &u.lines {
             assert!(!l.contains("/home/user/proj/data"), "{l}");
-            assert!(!l.starts_with("db "), "{l}");
+            assert!(!l.starts_with("db image"), "{l}");
         }
         assert_eq!(u.hash, crate::gateway::approvals::hash_of(&u.lines));
         assert_eq!(u.short().len(), 12);

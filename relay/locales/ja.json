@@ -693,6 +693,7 @@
   "sgw.approvals.unread": "docker compose config がプロジェクトのファイルを読めないので、隔離を弱める設定を確かめられない。先に compose のファイルを直すこと（読めるまで --approve は使えない）。何もしていない。\n  {error}",
   "sgw.approvals.list_failed": "ゲートウェイのデータボリュームの承認を読めないので、改めて確認する: {error}",
   "sgw.approvals.no_volume": "ゲートウェイのデータボリューム {volume} がまだない",
+  "sgw.approvals.other_volume": "動いているゲートウェイの /data は {data} で、sgw のファイルが示す {volume} ではない",
   "sgw.approvals.approved": "隔離を弱める compose 設定: 承認済み（{hash}）。",
   "sgw.approvals.recorded": "承認した（{hash}）。ゲートウェイのデータボリュームに記録した。",
   "sgw.approvals.record_failed": "承認を記録できなかったので、次回も確認する: {error}",

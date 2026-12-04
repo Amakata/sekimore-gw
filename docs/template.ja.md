@@ -110,8 +110,8 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
   イメージ・entrypoint・command・build
 - dev とほかのサービス: ホストの重要な場所のマウント（`/`、`/etc`、`/root`、`/var/run`、`/run`、
   `docker.sock`、ホーム、`.ssh` / `.aws` / `.gnupg` / `.docker` / `.kube`、プロジェクトより上のディレクトリ）、
-  ゲートウェイのボリューム、`volumes_from`、`privileged`、dev のネットワーク以外のネットワーク、
-  `network_mode`、`pid`、ポート
+  ゲートウェイのボリューム、`volumes_from`、`privileged`、sgw のもの以外のネットワーク（自分で足した
+  サービスのネットワークはすべて）、`network_mode`、`pid`、ポート
 - sgw が定義するネットワークの定義の変更
 
 比べる相手はプロジェクトのピンでの sgw のファイル（両方の `docker compose config`）なので、sgw のファイルを
@@ -130,8 +130,8 @@ Approve these settings for example? [y/N]
 - `sgw verify` は承認されていない設定で FAIL、承認済みの設定で WARN になる
 - sgw のファイル以上のものが無ければ、何も示さず確認もしない
 - sgw は承認を、sgw のファイルがゲートウェイに与えるデータボリュームを自分のコンテナで読む。動いている
-  ゲートウェイからは読まない: ゲートウェイの `/data` を移す `compose.local.yml` は承認を持ち込めない。
-  読めない承認は承認ではない
+  ゲートウェイからは読まず、動いているゲートウェイの `/data` がそのボリュームのときだけ読む:
+  ゲートウェイの `/data` を移す `compose.local.yml` は承認を持ち込めない。読めない承認は承認ではない
 
 ## 知っておくこと
 
