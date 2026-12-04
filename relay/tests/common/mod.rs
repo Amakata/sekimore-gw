@@ -1411,6 +1411,32 @@ pub async fn start_api_with_commands(
     forge: Forge,
     commands: impl FnOnce(Arc<Audit>) -> Commands,
 ) -> ApiFixture {
+    start_api_signing(
+        project,
+        bootstrap,
+        upstream_token,
+        project_boards,
+        declared,
+        forge,
+        commands,
+        None,
+    )
+    .await
+}
+
+/// #756: as `start_api_with_commands`, with the gateway's filtered signing agent, which
+/// `/bootstrap` names to the dev container.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_api_signing(
+    project: Project,
+    bootstrap: BootstrapMode,
+    upstream_token: bool,
+    project_boards: Vec<ResolvedBoard>,
+    declared: Option<Vec<sekimore_relay::config::BoardRef>>,
+    forge: Forge,
+    commands: impl FnOnce(Arc<Audit>) -> Commands,
+    signing: Option<Arc<sekimore_relay::git::agent_proxy::SigningAgent>>,
+) -> ApiFixture {
     let dir = tempfile::tempdir().unwrap();
     let (api_base, recorder) = mock_github().await;
     let graphql = Url::parse(&format!(
@@ -1506,7 +1532,7 @@ pub async fn start_api_with_commands(
             Some(d) => sekimore_relay::api::ProjectBoards::new(d),
             None => sekimore_relay::api::ProjectBoards::already_resolved(project_boards),
         },
-        signing: None,
+        signing,
         commands: commands(audit_for_commands),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

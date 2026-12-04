@@ -132,6 +132,13 @@ pub fn maint_argv(rust: bool, name: &str, args: &[String]) -> Vec<String> {
     argv
 }
 
+/// `sgw signing-key`: the public key dev's commits are signed with — the host's, through the
+/// gateway — or a line on stderr and exit 1 when none is in use (#756).
+pub const SIGNING_KEY_IN_DEV: &str = r#"k=$(git config --get user.signingkey 2>/dev/null)
+if [ "$(git config --get commit.gpgsign 2>/dev/null)" = true ] && [ "$k" = "$HOME/.ssh/sekimore/signing.pub" ] && [ -f "$k" ]; then cat "$k"; exit 0; fi
+echo "commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container" >&2
+exit 1"#;
+
 /// A command in the dev container as the vscode user; empty is a zsh.
 pub fn dev(docker: &Docker, argv: &[String], no_tty: bool) -> anyhow::Result<i32> {
     let argv: Vec<String> = if argv.is_empty() {

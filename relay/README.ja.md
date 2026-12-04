@@ -36,7 +36,7 @@ sekimore-gw のイメージに同梱されており、`config.yml` に `handler:
 エージェントが持つ資格情報は次の 3 つだけで、どれも上流に対しては有効ではありません。
 
 - 使い捨て SSH 鍵（関所への認証用）
-- AI 専用のコミット署名手段（`relay.signing_key` を設定した場合は絞り込んだ agent socket、設定しない場合は dev コンテナ内で生成した署名鍵）
+- コミット署名の手段（`relay.signing_key` を設定した場合、ホストにある運用者の鍵への絞り込んだ agent socket。設定しなければコミットは署名されない）
 - プロジェクトトークン `skm_…`（関所の API 用）
 
 上流の資格情報（運用者の ssh-agent と device flow トークン）は sekimore-gw の外に出ません。
@@ -121,7 +121,6 @@ GitHub の監査ログではエージェントの操作と人間の操作を区�
 | 変数 | 意味 |
 |---|---|
 | `SEKIMORE_BOOTSTRAP=manual` | 鍵の登録とトークンの発行を運用者が行います（`add-key` と `token`）。 |
-| `SEKIMORE_PROJECT` / `SEKIMORE_SIGNING_KEY_COMMENT` | 署名鍵のコメント（GitHub に登録するときの Title） |
 | `SEKIMORE_AGENT_USER` / `SEKIMORE_KEY_DIR` / `SEKIMORE_AGENT_ENV_FILE` | 対象ユーザーと保存先 |
 | `SEKIMORE_GATEWAY_WAIT` | setup がゲートウェイ（port 53）を探し続ける秒数。既定は 90。dev が先に起動していてもゲートウェイの pull や作り直しが終わるのを待てる長さ。使い切ると失敗を告げ、対処（`sgw refresh` か dev コンテナの再起動）を示す |
 
@@ -184,8 +183,11 @@ pack には、上流が持っていないオブジェクトだけが入ります
 1 push あたり 1〜2 回で、その範囲はその push が既に通過した認可の内側に収まります。関所は、答えを得られなければ push を拒否します。
 そのため **`required` では、ゲートウェイの解錠（`sgw unlock`）と login が必要です**。どちらかが欠けているときは、拒否メッセージがその旨を示します。
 
-`relay.signing_key` を設定しなければ、従来の動作になります。`sgw-agent setup` が dev コンテナ内で `~/.ssh/sekimore/signing_ed25519` を生成し、
-人がその公開鍵を GitHub に「Signing Key」として手で登録する必要があります。公開鍵はログに表示されます。
+`relay.signing_key` を設定しなければ、コミットは署名されません（#756）。`sgw-agent setup` は `commit.gpgsign false` にし、
+ホスト側の直し方を添えて警告します。dev コンテナ内で鍵を生成することはありません。`sgw verify` は `commit signing: not configured` と示します。
+
+以前の版が生成した `~/.ssh/sekimore/signing_ed25519` は残りますが、使われません。git はこの鍵を指さなくなり、setup は削除してよいと示します。
+この鍵の名前に使っていた `SEKIMORE_SIGNING_KEY_COMMENT` と `SEKIMORE_PROJECT` は読まれなくなりました。`.env` に残っていても動作は変わりません。
 
 ## 日常の使い方（エージェント）
 
@@ -258,7 +260,7 @@ AI エージェント向けの使い方は `sgw-agent guide` で表示できま�
 | `ssh_config` | 無し | 上流の ssh に `-F` で渡すファイル（上級者向け） |
 | `upstream` / `upstream_ssh_port` / `api_base` / `graphql_base` / `oauth_client_id` | | 既定の上流の設定。handler 側に書くのが新しい書き方です。 |
 | `limits` | | セッション数とタイムアウト |
-| `signing_key` | 無し | 0.2.29（#59）: dev コンテナがコミット署名に使う鍵。絞り込んだ agent socket 経由で提供します。キーは `source`（`agent`）、`fingerprint`（`SHA256:…`）、`namespace`（`git`）、`timeout`（`15s`）、`socket`（`/run/sekimore/signing-agent.sock`）、`socket_uid`（未設定なら dev のユーザーの uid に合わせる。最初は 1000）です。設定しなければ、dev コンテナが自分で鍵を生成します（「署名鍵」を参照）。 |
+| `signing_key` | 無し | 0.2.29（#59）: dev コンテナがコミット署名に使う鍵。絞り込んだ agent socket 経由で提供します。キーは `source`（`agent`）、`fingerprint`（`SHA256:…`）、`namespace`（`git`）、`timeout`（`15s`）、`socket`（`/run/sekimore/signing-agent.sock`）、`socket_uid`（未設定なら dev のユーザーの uid に合わせる。最初は 1000）です。設定しなければ、dev のコミットは署名されません（「署名鍵」を参照）。 |
 | `project` | 必須 | プロジェクト（後述） |
 
 ### `relay.project`

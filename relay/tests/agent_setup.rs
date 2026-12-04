@@ -77,6 +77,16 @@ fn bench() -> Bench {
 }
 
 async fn setup(b: &Bench, api_port: u16, webui_port: u16) -> (i32, String, String) {
+    setup_with(b, api_port, webui_port, &[]).await
+}
+
+/// As `setup`, with more of the environment a project's .env and compose hand dev.
+async fn setup_with(
+    b: &Bench,
+    api_port: u16,
+    webui_port: u16,
+    extra: &[(&str, &str)],
+) -> (i32, String, String) {
     let me = sekimore_relay::agent_setup::files::current_user().unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_sgw-agent"));
     for k in [
@@ -110,6 +120,9 @@ async fn setup(b: &Bench, api_port: u16, webui_port: u16) -> (i32, String, Strin
         .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
         .env("GIT_COMMITTER_EMAIL", "agent@example.invalid")
         .args(["setup", "--gateway", "127.0.0.1"]);
+    for (k, v) in extra {
+        c.env(k, v);
+    }
     let out = tokio::task::spawn_blocking(move || c.output().unwrap())
         .await
         .unwrap();
@@ -118,6 +131,21 @@ async fn setup(b: &Bench, api_port: u16, webui_port: u16) -> (i32, String, Strin
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     )
+}
+
+/// #756: what setup says when the gateway names no signing socket.
+const NO_KEY_WARNING: &str = "[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.\n[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container.\n";
+
+/// What git in dev would use: every config file, includes followed. Empty when unset.
+fn git_get(home: &Path, key: &str) -> String {
+    let o = Command::new("git")
+        .args(["config", "--get", key])
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
 }
 
 fn text(p: &Path) -> String {
@@ -155,7 +183,13 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
         out.contains("[agent] relay: ready — git via github.com:22 → 127.0.0.1"),
         "{out}"
     );
-    assert!(out.contains("commits are signed with"), "{out}");
+    // #756: no signing key from the gateway, so none at all, and the host-side fix is named
+    assert!(out.contains(NO_KEY_WARNING), "{out}");
+    assert!(
+        out.contains("[agent] relay: commits are NOT signed (commit.gpgsign false)"),
+        "{out}"
+    );
+    assert!(!out.contains("no longer used"), "{out}");
 
     // the env file, the way agent-setup.sh wrote it
     let env = text(&b.env_file);
@@ -194,13 +228,11 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
     let keydir = b.home.join(".ssh/sekimore");
     assert_eq!(mode(&keydir.join("id_ed25519")), 0o600);
     assert_eq!(mode(&keydir.join("id_ed25519.pub")), 0o644);
-    let signing_pub = text(&keydir.join("signing_ed25519.pub"));
     assert!(
-        signing_pub
-            .trim()
-            .ends_with("sekimore-agent-signing: case-a"),
-        "{signing_pub}"
+        !keydir.join("signing_ed25519").exists(),
+        "no key is made here"
     );
+    assert!(!keydir.join("signing.pub").exists());
 
     // known_hosts and ~/.ssh/config
     let kh = text(&b.home.join(".ssh/known_hosts"));
@@ -222,16 +254,10 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
         "{cfg}"
     );
 
-    // git signs with the generated key, from a file ~/.gitconfig includes last (#145)
+    // signing off, from a file ~/.gitconfig includes last (#145)
     let gitconfig = text(&b.dir.path().join("etc/gitconfig"));
-    assert!(
-        gitconfig.contains(&format!(
-            "signingkey = {}\n",
-            keydir.join("signing_ed25519.pub").display()
-        )),
-        "{gitconfig}"
-    );
-    assert!(gitconfig.contains("gpgsign = true"), "{gitconfig}");
+    assert!(!gitconfig.contains("signingkey"), "{gitconfig}");
+    assert!(gitconfig.contains("gpgsign = false"), "{gitconfig}");
     let global = text(&b.home.join(".gitconfig"));
     assert!(
         global.trim_end().ends_with(&format!(
@@ -240,12 +266,9 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
         )),
         "{global}"
     );
-    assert!(global.contains("gpgsign = true"), "{global}");
-    let signers = text(&b.home.join(".config/git/allowed_signers"));
-    assert!(
-        signers.starts_with("agent@example.invalid namespaces=\"git\" ssh-ed25519 "),
-        "{signers}"
-    );
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    assert_eq!(git_get(&b.home, "user.signingkey"), "");
+    assert_eq!(text(&b.home.join(".config/git/allowed_signers")), "");
 
     // the guide for Claude Code and Codex
     let skill = text(&b.home.join(".claude/skills/sgw-agent/SKILL.md"));
@@ -312,7 +335,6 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
         gitconfig.clone(),
         agents.clone(),
         text(&keydir.join("id_ed25519.pub")),
-        signing_pub.clone(),
     ];
     let (code, out, err) = setup(&b, f.addr.port(), webui).await;
     assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
@@ -327,7 +349,6 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
         text(&b.dir.path().join("etc/gitconfig")),
         text(&b.home.join(".codex/AGENTS.md")),
         text(&keydir.join("id_ed25519.pub")),
-        text(&keydir.join("signing_ed25519.pub")),
     ];
     assert_eq!(before, after, "a second run must change nothing");
     assert!(
@@ -341,12 +362,8 @@ async fn setup_writes_everything_and_a_second_run_changes_nothing() {
         1,
         "the include is there once: {global}"
     );
-    assert_eq!(
-        text(&b.home.join(".config/git/allowed_signers"))
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(text(&b.home.join(".config/git/allowed_signers")), "");
+    assert!(!keydir.join("signing_ed25519").exists());
     assert!(
         !b.root.join("etc/profile.d/sekimore-proxy.sh").exists(),
         "no proxy any more"
@@ -380,7 +397,10 @@ async fn a_gateway_of_another_version_is_named_with_the_command() {
         .unwrap();
         let (code, out, err) = setup(&b, f.addr.port(), webui).await;
         assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
-        let lines: Vec<&str> = out.lines().filter(|l| l.contains("sgw recreate")).collect();
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.contains("the gateway runs"))
+            .collect();
         if expected {
             assert_eq!(
                 lines,
@@ -1071,4 +1091,385 @@ async fn a_web_ui_that_listens_late_is_waited_for() {
     late.abort();
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("installed the gateway's 9.9.9"), "{out}");
+}
+
+// ---- #756: commits are signed with the host's key or not at all ----
+
+/// What an earlier version left in dev when the gateway offered no signing key: a key it
+/// generated in the key volume, and ~/.gitconfig and the file it includes pointing git at it
+/// with signing on. Returns the private key's path and the two files' contents.
+fn seed_generated_key(b: &Bench) -> (PathBuf, String, String) {
+    let keydir = b.home.join(".ssh/sekimore");
+    std::fs::create_dir_all(&keydir).unwrap();
+    let key = keydir.join("signing_ed25519");
+    let o = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", ""])
+        .args([
+            "-C",
+            "sekimore-agent-signing: case-a / Taro Test <taro@example.com>",
+        ])
+        .arg("-f")
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let public = keydir.join("signing_ed25519.pub");
+    let included = b.dir.path().join("etc/gitconfig");
+    std::fs::create_dir_all(included.parent().unwrap()).unwrap();
+    let block = format!(
+        "[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = {}\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n",
+        public.display()
+    );
+    std::fs::write(&included, &block).unwrap();
+    std::fs::write(
+        b.home.join(".gitconfig"),
+        format!("{block}[include]\n\tpath = {}\n", included.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        git_get(&b.home, "user.signingkey"),
+        public.display().to_string()
+    );
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "true");
+    (key.clone(), text(&key), text(&public))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_generated_key_stays_on_disk_unused_without_a_signing_socket() {
+    let f = start_api(project_case_a(&["pr:create"]), BootstrapMode::Auto, true).await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(false))).await;
+    let b = bench();
+    let (key, private, public) = seed_generated_key(&b);
+    // a .env from before still sets the variables that named the generated key: nothing breaks
+    let (code, out, err) = setup_with(
+        &b,
+        f.addr.port(),
+        webui,
+        &[("SEKIMORE_SIGNING_KEY_COMMENT", "my agent key")],
+    )
+    .await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(out.contains(NO_KEY_WARNING), "{out}");
+    assert!(
+        out.contains(&format!(
+            "[agent] relay: NOTE: {} was generated by an earlier sgw-agent setup and is no longer used; it may be deleted.\n",
+            key.display()
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("WARNING: relay setup failed"), "{out}");
+    // left as it was, and no longer what git signs with
+    assert_eq!(text(&key), private);
+    assert_eq!(text(&key.with_extension("pub")), public);
+    assert_eq!(git_get(&b.home, "user.signingkey"), "");
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    assert_eq!(git_get(&b.home, "tag.gpgsign"), "false");
+    assert!(!text(&b.home.join(".gitconfig")).contains("signing_ed25519"));
+    assert!(!text(&b.dir.path().join("etc/gitconfig")).contains("signing_ed25519"));
+    assert!(!text(&b.env_file).contains("SSH_AUTH_SOCK="));
+
+    // a user.signingkey that is not one of ours (the host's, copied in) is left to its owner
+    let set = Command::new("git")
+        .args([
+            "config",
+            "--global",
+            "user.signingkey",
+            "key::ssh-ed25519 AAAAHOST",
+        ])
+        .env("HOME", &b.home)
+        .status()
+        .unwrap();
+    assert!(set.success());
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert_eq!(
+        git_get(&b.home, "user.signingkey"),
+        "key::ssh-ed25519 AAAAHOST"
+    );
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+}
+
+/// A real ssh-agent standing in for the host's, killed when dropped.
+struct HostAgent {
+    _dir: tempfile::TempDir,
+    sock: PathBuf,
+    pid: String,
+    /// the operator's signing key, for the test to add to the agent; dev never sees this path
+    key: PathBuf,
+    public: String,
+}
+
+impl Drop for HostAgent {
+    fn drop(&mut self) {
+        let _ = Command::new("ssh-agent")
+            .arg("-k")
+            .env("SSH_AGENT_PID", &self.pid)
+            .output();
+    }
+}
+
+impl HostAgent {
+    fn ssh_add(&self, args: &[&str]) {
+        let o = Command::new("ssh-add")
+            .args(args)
+            .env("SSH_AUTH_SOCK", &self.sock)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+}
+
+fn host_agent() -> Option<HostAgent> {
+    for tool in ["ssh-agent", "ssh-add", "ssh-keygen"] {
+        let found = Command::new("sh")
+            .args(["-c", &format!("command -v {tool}")])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !found {
+            assert!(
+                std::env::var_os("SEKIMORE_E2E_REQUIRED").is_none(),
+                "{tool} is not available and SEKIMORE_E2E_REQUIRED is set"
+            );
+            eprintln!("skipped: {tool} is not available");
+            return None;
+        }
+    }
+    // a Unix socket path is limited to ~100 bytes, so not under a long TMPDIR
+    let dir = tempfile::Builder::new()
+        .prefix("ha")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock = dir.path().join("agent.sock");
+    let key = dir.path().join("operator_ed25519");
+    let o = Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "operator signing key",
+            "-f",
+        ])
+        .arg(&key)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new("ssh-agent")
+        .arg("-a")
+        .arg(&sock)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let pid = String::from_utf8_lossy(&o.stdout)
+        .split("SSH_AGENT_PID=")
+        .nth(1)
+        .and_then(|r| r.split(';').next())
+        .expect("ssh-agent prints its pid")
+        .to_string();
+    Some(HostAgent {
+        public: text(&dir.path().join("operator_ed25519.pub"))
+            .trim()
+            .to_string(),
+        sock,
+        pid,
+        key,
+        _dir: dir,
+    })
+}
+
+/// The gateway's filtered socket in front of `host`, as `relay.signing_key` sets it up.
+fn filtered_socket(host: &HostAgent) -> Arc<sekimore_relay::git::agent_proxy::SigningAgent> {
+    use sekimore_relay::config::{SigningKeyConfig, SigningKeySource};
+    let o = Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(host.key.with_extension("pub"))
+        .output()
+        .unwrap();
+    let fingerprint = String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let cfg = SigningKeyConfig {
+        source: SigningKeySource::Agent,
+        fingerprint,
+        namespace: "git".into(),
+        timeout: std::time::Duration::from_secs(15),
+        socket: host.sock.with_file_name("signing-agent.sock"),
+        // the test runs as whoever it runs as; chown to another uid would need root
+        socket_uid: Some(
+            sekimore_relay::agent_setup::files::current_user()
+                .unwrap()
+                .uid,
+        ),
+    };
+    cfg.validate().unwrap();
+    Arc::new(sekimore_relay::git::agent_proxy::SigningAgent::new(
+        &cfg,
+        host.sock.clone(),
+        Arc::new(sekimore_relay::audit::Audit::disabled()),
+    ))
+}
+
+/// A commit made the way the agent makes one: plain `git commit`, the env file's SSH_AUTH_SOCK.
+/// Returns whether the commit carries a signature.
+fn commit_is_signed(b: &Bench) -> bool {
+    let repo = b.dir.path().join(format!(
+        "repo-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&repo).unwrap();
+    let sock = text(&b.env_file)
+        .lines()
+        .find_map(|l| l.strip_prefix("SSH_AUTH_SOCK=").map(str::to_string))
+        .unwrap_or_default();
+    let git = |args: &[&str]| {
+        let mut c = Command::new("git");
+        c.args(args)
+            .current_dir(&repo)
+            .env("HOME", &b.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_AUTHOR_NAME", "agent")
+            .env("GIT_AUTHOR_EMAIL", "agent@example.invalid")
+            .env("GIT_COMMITTER_NAME", "agent")
+            .env("GIT_COMMITTER_EMAIL", "agent@example.invalid")
+            .env("SSH_AUTH_SOCK", &sock);
+        c.output().unwrap()
+    };
+    assert!(git(&["init", "-q"]).status.success());
+    let o = git(&["commit", "-q", "--allow-empty", "-m", "m"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8_lossy(&git(&["cat-file", "commit", "HEAD"]).stdout)
+        .contains("-----BEGIN SSH SIGNATURE-----")
+}
+
+/// The gateway's socket with the host's key in it, and that key leaving the host agent; an old
+/// generated key in the volume all along.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_signs_with_the_hosts_key_through_the_socket_and_with_nothing_else() {
+    let Some(host) = host_agent() else { return };
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    let signing = filtered_socket(&host);
+    let listener = signing.bind().unwrap();
+    let sock = signing.socket().to_path_buf();
+    tokio::spawn(signing.clone().run(listener));
+    let f = start_api_signing(
+        project_case_a(&["pr:create"]),
+        BootstrapMode::Auto,
+        true,
+        vec![board(TEST_BOARD_NUMBER, TEST_BOARD)],
+        None,
+        Forge::BuiltIn,
+        |_| Default::default(),
+        Some(signing),
+    )
+    .await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(false))).await;
+    let b = bench();
+    let (key, private, public) = seed_generated_key(&b);
+    let keydir = b.home.join(".ssh/sekimore");
+
+    // ---- socket with the key ----
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains(&format!(
+            "[agent] relay: commits are signed through the gateway's filtered agent ({})\n[agent] relay:   {}\n",
+            sock.display(),
+            host.public
+        )),
+        "{out}"
+    );
+    assert!(out.contains("no longer used; it may be deleted."), "{out}");
+    assert!(!out.contains("WARNING"), "{out}");
+    assert_eq!(text(&keydir.join("signing.pub")).trim(), host.public);
+    assert_eq!(
+        git_get(&b.home, "user.signingkey"),
+        keydir.join("signing.pub").display().to_string()
+    );
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "true");
+    assert!(text(&b.env_file).contains(&format!("SSH_AUTH_SOCK={}\n", sock.display())));
+    assert_eq!(text(&key), private, "the old key is left as it was");
+    assert_eq!(text(&key.with_extension("pub")), public);
+    assert!(
+        commit_is_signed(&b),
+        "a plain git commit signs through the socket"
+    );
+
+    // ---- the socket without the key: the host agent lost it ----
+    // (this run keeps its token, so it reuses the socket the last one was given)
+    host.ssh_add(&["-D"]);
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains("[agent] relay: WARNING: the gateway's signing socket holds no key (SHA256:"),
+        "{out}"
+    );
+    assert!(
+        out.contains("[agent] relay:   The operator has to ssh-add it on the host. Commits will NOT be signed.\n"),
+        "{out}"
+    );
+    assert!(out.contains("no longer used; it may be deleted."), "{out}");
+    assert_eq!(git_get(&b.home, "user.signingkey"), "");
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    assert!(!text(&b.env_file).contains("SSH_AUTH_SOCK="));
+    assert!(!commit_is_signed(&b), "a commit goes through, unsigned");
+    assert_eq!(text(&key), private);
+}
+
+/// The host agent does not hold the configured key when dev asks: `/bootstrap` names no socket,
+/// which reads the same as a gateway without `relay.signing_key`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configured_key_the_host_has_not_added_is_no_signing_key() {
+    let Some(host) = host_agent() else { return };
+    let signing = filtered_socket(&host);
+    let listener = signing.bind().unwrap();
+    tokio::spawn(signing.clone().run(listener));
+    let f = start_api_signing(
+        project_case_a(&["pr:create"]),
+        BootstrapMode::Auto,
+        true,
+        vec![board(TEST_BOARD_NUMBER, TEST_BOARD)],
+        None,
+        Forge::BuiltIn,
+        |_| Default::default(),
+        Some(signing),
+    )
+    .await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(false))).await;
+    let b = bench();
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(out.contains(NO_KEY_WARNING), "{out}");
+    assert!(!b.home.join(".ssh/sekimore/signing_ed25519").exists());
+    assert_eq!(git_get(&b.home, "user.signingkey"), "");
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    assert!(!commit_is_signed(&b));
+
+    // The operator adds the key on the host. A start that keeps its token does not ask
+    // /bootstrap again, so it does not learn of the socket: the hint names Rebuild Container,
+    // which starts dev without the env file
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains("existing project token is still valid"),
+        "{out}"
+    );
+    assert!(out.contains(NO_KEY_WARNING), "{out}");
+    std::fs::remove_file(&b.env_file).unwrap();
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains("[agent] relay: commits are signed through the gateway's filtered agent"),
+        "{out}"
+    );
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "true");
+    assert!(commit_is_signed(&b));
 }
