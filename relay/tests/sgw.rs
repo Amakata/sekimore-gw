@@ -6076,12 +6076,18 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
     );
     assert!(!stdout.contains("!reset"), "{stdout}");
     assert!(!stdout.contains("NEW=1"), "{stdout}");
+    let local_before = std::fs::read_to_string(dir.join(".devcontainer/compose.local.yml")).ok();
     let (code, _, _) = migrate(&f, &dir, &["update", "--migrate", "--apply"], &env);
     assert_eq!(code, Some(0));
     assert_eq!(
         std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap(),
         edited,
         "a file not moved is left as it is"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".devcontainer/compose.local.yml")).ok(),
+        local_before,
+        "nothing of it reaches compose.local.yml"
     );
 }
 
