@@ -586,7 +586,9 @@ impl Docker {
     /// is an error, not "unpublished".
     pub fn port_bindings(&self, cid: &str, cport: u16) -> anyhow::Result<String> {
         match self.out(&["port", cid, &cport.to_string()]) {
-            Err(e) if format!("{e:#}").contains("No public port") => Ok(String::new()),
+            Err(e) if format!("{e:#}").to_lowercase().contains("no public port") => {
+                Ok(String::new())
+            }
             r => r,
         }
     }

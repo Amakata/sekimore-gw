@@ -1213,17 +1213,16 @@ fn verify_warns_when_the_web_ui_is_published_beyond_loopback() {
         block,
         [
             format!("== {title}"),
-            "WARN: the Web UI is published on 0.0.0.0:8091, [::]:8091: every interface of the host (the LAN too) reaches it, without authentication. In .devcontainer/docker-compose.yml publish it as \"127.0.0.1:8091:8080\", then run: sgw recreate".to_string(),
+            "WARN: the Web UI is published on 0.0.0.0:8091, [::]:8091, beyond this host's loopback, and answers without authentication. In .devcontainer/docker-compose.yml publish it as \"127.0.0.1:8091:8080\", then run: sgw recreate".to_string(),
         ],
         "{stdout}"
     );
     // loopback and a LAN address: only the LAN one is named
     let (stdout, block) = item(Some("127.0.0.1:8080\\n192.168.1.5:8080\\n"));
     assert!(
-        block
-            .get(1)
-            .is_some_and(|l| l
-                .starts_with("WARN: the Web UI is published on 192.168.1.5:8080: every interface")),
+        block.get(1).is_some_and(|l| l.starts_with(
+            "WARN: the Web UI is published on 192.168.1.5:8080, beyond this host's loopback"
+        )),
         "{stdout}"
     );
     // docker failing is not "unpublished": the item fails, saying why
