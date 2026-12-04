@@ -789,13 +789,17 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 _ => None,
             };
             let sf = docker.stack_files(gateway)?;
-            // every file a running container was made with: dev, made by Dev Containers (or
-            // a Rebuild with a file added in devcontainer.json), may have more than the gateway
-            // was made with. One gone is said by verify (`drift`)
+            // every file of the project's a running container was made with: dev, made by a
+            // Rebuild with a file added in devcontainer.json, may have more than the gateway was
+            // made with. Not the files Dev Containers generates outside the project (its build,
+            // a temporary context, that moves every Rebuild): dev writes none of them, and what
+            // they come from (devcontainer.json) is checked against the host's record. One gone
+            // is said by verify (`drift`)
+            let host = Host::of(project);
             let mut files = sf.files.clone();
             for r in docker.running_config_hashes(&sf.proj)? {
                 for f in r.files.split(',').filter(|f| !f.is_empty()) {
-                    if !files.iter().any(|x| x == f) && Path::new(f).is_file() {
+                    if !files.iter().any(|x| x == f) && !host.outside(f) && Path::new(f).is_file() {
                         files.push(f.to_string());
                     }
                 }
@@ -890,7 +894,12 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
         let in_env: BTreeSet<String> = std::fs::read_to_string(&env_path)
             .unwrap_or_default()
             .lines()
-            .filter_map(|l| l.trim().split_once('=').map(|(k, _)| k.trim().to_string()))
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let l = l.strip_prefix("export ").unwrap_or(l);
+                l.split_once('=').map(|(k, _)| k.trim().to_string())
+            })
             .collect();
         let host_vars: BTreeSet<String> = var_names(&raw)
             .into_iter()
