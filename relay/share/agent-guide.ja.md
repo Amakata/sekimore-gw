@@ -6,7 +6,7 @@
 
 ## 前提
 
-- あなたが持つ資格情報は「使い捨て SSH 鍵」「AI 専用の署名鍵」「案件トークン」の 3 つだけです。運用者自身の鍵やトークンはこの環境にありません。探さないでください。
+- あなたが持つ資格情報は「使い捨て SSH 鍵」「案件トークン」と、運用者が設定した場合の「ホストにある運用者の鍵で git のコミットに署名するソケット」の 3 つだけです。運用者自身の鍵やトークンはこの環境にありません。探さないでください。
 - 到達できるのは、案件に登録されたリポジトリだけです。関所は拒否を stderr に `sgw-agent: …` の形で出力します。メッセージ中の理由に、次に取るべき手順が書かれています。
 - 関所の外へ出る通信は制限され（HTTPS の送信量、宛先ポート）、すべて監査されます。制限の回避を試みないでください。試みはすべて記録され、運用者が確認できます。
 - 案件トークンには有効期限があります。`sgw-agent` コマンドが自動で更新します。更新に失敗したら、人間に agent-setup の再実行を依頼してください。
@@ -24,9 +24,10 @@
 - 既定では、関所は `main` などへの直接 push、タグの push、ブランチの削除を拒否します。許可されたリポジトリでのみ成功します。`sgw-agent whoami` で確認してください。
 - 上流に既に存在するタグは移動できません。公開済みの名前を別のコードに向け直すのではなく、新しい版を切ってください。タグの移動には、タグの削除と同じ権限が必要です。
 - fast-forward にならない push（rebase、reset、push 済みコミットの amend）は、リポジトリが許可（`force_push`）していない限り拒否されます。rebase ではなくブランチの先端を merge するか、`refs/for/<base>` で新しいブランチを push してください。`--force` で再試行しても結果は変わりません。
-- コミットは AI 専用の署名鍵で自動的に署名されます。署名の設定を変更しないでください。
-- 署名鍵は、このコンテナではなくゲートウェイが保持している場合があります。その場合、git は git の署名だけを行うソケットを経由して鍵を使います。どちらの場合も、`git commit` に追加の操作は必要ありません。署名に失敗したら、失敗したことを報告してください。`commit.gpgsign` を false にしないでください。
-- 案件によっては、署名が**必須**です。関所は pack を読み、署名のないコミットを含むブランチへの push を拒否します（`commit <sha> carries no signature`）。該当する場合は `sgw-agent whoami` に表示されます。署名を無効にするのではなく、`git commit -S --amend --no-edit` で署名し直してください。
+- コミットに署名するのは、ホストにある運用者の鍵だけです。ゲートウェイが、git の署名だけを行うソケットでその鍵を提供します。提供されていれば、普通の `git commit` で署名され、追加の操作は要りません。
+- 提供されていなければ、`git config --get commit.gpgsign` は `false` で、コミットとタグは署名なしで作られます（`git commit`、`git tag -a` は動きます）。コンテナの起動時に `sgw-agent setup` がその旨を示します。
+- **署名鍵を作らないでください。署名の設定（`commit.gpgsign`、`tag.gpgsign`、`user.signingkey`、`gpg.*`）も変えないでください。** 署名に失敗したとき、または案件が署名を求めているのにここで署名できないときは、運用者に報告して作業を止めてください。
+- 案件によっては、署名が**必須**です。関所は pack を読み、署名のないコミットを含むブランチへの push を拒否します（`commit <sha> carries no signature`）。該当する場合は `sgw-agent whoami` に表示されます。普通の `git commit` で署名される環境なら `git commit -S --amend --no-edit` で署名し直してください。`commit.gpgsign` が `false` なら、運用者に報告して止めてください。
 - リポジトリの HTTPS URL（`https://github.com/…`）では push も clone もできません。SSH の URL を使ってください。
 
 ## PR、CI、Issue（`sgw-agent` コマンド）
@@ -184,8 +185,8 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `branch X already exists upstream` | そのブランチ名は既に使われている | 別の名前で push する。既存のブランチを更新する場合は `refs/heads/<branch>` へ直接 push する |
 | `tag is not allowed for this repository` | タグの push は拒否される | 人間にタグの作成、またはタグの許可を依頼する |
 | `updating refs/tags/vX is not allowed` | そのタグは上流で公開済み | 新しい版を切る。公開済みのタグの移動には、タグの削除と同じ権限が必要 |
-| `pushing refs/tags/vX is not allowed: …` | タグが署名付きの tag オブジェクトではない（軽量タグ、または署名なしで作成されたタグ） | `git tag -s vX -m …` で作り直して再度 push する。dev container は既定でタグに署名するため、この拒否はその設定を迂回してタグが作成されたことを示す |
-| `pushing refs/heads/… is not allowed: commit <sha> carries no signature` | 案件が `signing: required` で、この push に署名のないコミットがある | 先端のコミットには `git commit -S --amend --no-edit`、複数のコミットには `git rebase --exec 'git commit -S --amend --no-edit' <base>` を実行する。`git config commit.gpgsign false` は絶対に実行しない |
+| `pushing refs/tags/vX is not allowed: …` | タグが署名付きの tag オブジェクトではない（軽量タグ、または署名なしで作成されたタグ） | dev container が署名する環境（`git config --get tag.gpgsign` が `true`）なら、`git tag -s vX -m …` で作り直して再度 push する。`false` なら、ここではタグに署名できない。運用者に報告して止める |
+| `pushing refs/heads/… is not allowed: commit <sha> carries no signature` | 案件が `signing: required` で、この push に署名のないコミットがある | 普通の `git commit` で署名される環境（`commit.gpgsign` が `true`）なら、先端のコミットには `git commit -S --amend --no-edit`、複数のコミットには `git rebase --exec 'git commit -S --amend --no-edit' <base>` を実行する。`false` なら、ここでは署名できない。運用者に報告して止める。鍵を作ったり署名の設定を変えたりしない |
 | `… arrived as a delta against another commit in the same pack that this relay did not keep …` | この push に 1 MiB を超えるコミットがあるか、コミットの合計が 64 MiB を超えているため、関所が次のコミットを復元して署名を確認できなかった | `git -c pack.window=0 push …` を実行する。すべてのコミットが差分ではなく完全なオブジェクトとして送られる。`--no-thin` では解決しない |
 | `denied: pr:merge is not allowed by policy` | 権限がない | 人間にマージを依頼する |
 | `denied: token expired` | 案件トークンの有効期限が切れた | トークンは自動で更新される。拒否が続く場合は、人間に agent-setup の再実行を依頼する |
@@ -210,5 +211,5 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 ## 人間に依頼すること
 
 - リポジトリや権限の追加、base ブランチやタグの許可。これらの設定はゲートウェイの config.yml にあり、反映するにはゲートウェイの再作成が必要です。
-- 署名鍵の GitHub への登録。これにより、コミットが Verified と表示されます。
+- コミット署名の設定（`relay.signing_key`、ホストにある運用者の鍵）と、その鍵の GitHub への登録。これにより、コミットが Verified と表示されます。
 - 上流トークンの更新（`sekimore-relay login`）や known_hosts へのエントリの追加。

@@ -434,12 +434,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             &["sh".into(), "-c".into(), ops::SETUP_IN_DEV.into()],
             no_tty,
         ),
+        // #756: the host's key the gateway offers, the only one dev signs with
         SigningKey => ops::dev(
             &docker,
-            &[
-                "cat".into(),
-                "/home/vscode/.ssh/sekimore/signing_ed25519.pub".into(),
-            ],
+            &["sh".into(), "-c".into(), ops::SIGNING_KEY_IN_DEV.into()],
             true,
         ),
         Refresh => ops::refresh(&docker),

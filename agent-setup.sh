@@ -15,8 +15,7 @@ set -ex
 #   - signing key          the gateway's filtered ssh-agent when it offers one (0.2.29, #59): the
 #                          public half lands in <home>/.ssh/sekimore/signing.pub and SSH_AUTH_SOCK
 #                          points at the socket. The private half never enters this container.
-#                          Without it, the old behaviour: <home>/.ssh/sekimore/signing_ed25519,
-#                          generated here — disposable, and therefore unable to stay registered
+#                          Without it, commits are not signed: no key is ever generated here (#756)
 #   - project token        SEKIMORE_TOKEN in /etc/sekimore-agent/env (from POST /bootstrap; reused while still valid)
 #   - known_hosts          the relay's host key registered under <git_domain>
 #   - ~/.ssh/config        Host <git_domain> pointing at the disposable key (a marked block, replaced in place)
@@ -35,48 +34,9 @@ set -ex
 #   SEKIMORE_PROXY_ENV_ROOT  prefix for the two proxy env files (default none, i.e. /etc/...). For tests
 #   SEKIMORE_GIT_DOMAIN      the domain pointed at the relay (default: from the /bootstrap response, else github.com)
 #   SEKIMORE_RELAY_API_PORT / SEKIMORE_RELAY_SSH_PORT  (default 8420 / 22)
-#   SEKIMORE_SIGNING_KEY_COMMENT  comment on the *generated* signing key (the title shown in GitHub). Default: "sekimore-agent-signing: <SEKIMORE_PROJECT> / <git user.name> <user.email>"
-#                            Unused when the gateway offers a signing key: that one is the operator's, named on the host
-#   SEKIMORE_PROJECT         the project name used above (passed from compose; omitted when unset)
+#   SEKIMORE_SIGNING_KEY_COMMENT / SEKIMORE_PROJECT  no longer read (#756): they named the key
+#                            this script used to generate. Left in a .env, they do nothing
 # ---------------------------------------------------------------------------
-# Prepare the signing key. $1 = key directory, $2 = comment. Generated when absent; an old default comment is updated (the fingerprint does not change).
-sekimore_ensure_signing_key() {
-  local keydir=$1 comment=$2 current
-  if [ ! -f "$keydir/signing_ed25519" ]; then
-    ssh-keygen -q -t ed25519 -N '' -C "$comment" -f "$keydir/signing_ed25519"
-    return 0
-  fi
-  current=$(cut -d' ' -f3- "$keydir/signing_ed25519.pub" 2>/dev/null || true)
-  if [ -n "${SEKIMORE_SIGNING_KEY_COMMENT:-}" ]; then
-    # A comment the operator set explicitly is applied to an existing key too (rewritten only when it differs; the key itself is untouched)
-    if [ "$current" != "$comment" ]; then
-      ssh-keygen -q -c -C "$comment" -P '' -f "$keydir/signing_ed25519" >/dev/null 2>&1 || true
-    fi
-  elif [ "${current#sekimore-agent-signing@}" != "$current" ] && [ "${comment#sekimore-agent-signing@}" = "$comment" ]; then
-    # Update the old default (…@<hostname>) to the form that carries the name
-    ssh-keygen -q -c -C "$comment" -P '' -f "$keydir/signing_ed25519" >/dev/null 2>&1 || true
-  fi
-}
-
-
-# Build the signing key comment. $1 = the target user's HOME (its global git config is read)
-sekimore_signing_key_comment() {
-  if [ -n "${SEKIMORE_SIGNING_KEY_COMMENT:-}" ]; then printf '%s' "$SEKIMORE_SIGNING_KEY_COMMENT"; return 0; fi
-  local home=$1 name email project
-  name=$(HOME=$home git config --global --get user.name 2>/dev/null || true)
-  email=$(HOME=$home git config --global --get user.email 2>/dev/null || true)
-  project=${SEKIMORE_PROJECT:-}
-  local who="" c="sekimore-agent-signing"
-  if [ -n "$name" ]; then who=$name; fi
-  if [ -n "$email" ]; then who="${who:+$who }<$email>"; fi
-  if [ -n "$project" ] && [ -n "$who" ]; then c="$c: $project / $who"
-  elif [ -n "$project" ]; then c="$c: $project"
-  elif [ -n "$who" ]; then c="$c: $who"
-  else c="$c@$(hostname)"
-  fi
-  printf '%s' "$c"
-}
-
 # #521: the gateway's version, off the relay's SSH banner that ssh-keyscan prints as a comment
 # ("# <ip>:22 SSH-2.0-sekimore-relay_<version>"; on stderr up to OpenSSH 9, on stdout from 10).
 # Only a SemVer version is printed; nothing else.
@@ -133,17 +93,20 @@ sekimore_agent_instructions() {
 
 ## Signing is required here
 
-Every commit you push has to carry a signature. The relay reads the pack and refuses the push
-otherwise — `pushing refs/heads/... is not allowed: commit <sha> carries no signature`.
+Every commit you push has to carry a signature, made with the operator's key on the host
+through the gateway's signing socket. The relay reads the pack and refuses the push otherwise —
+`pushing refs/heads/... is not allowed: commit <sha> carries no signature`.
 
-This container is already set up to sign: plain `git commit` signs. So if a push is refused for
-this, the commit was made in a way that went around that setup (`-c commit.gpgsign=false`, a
-`--no-gpg-sign`, or a commit written by a tool of its own).
+- If `git config --get commit.gpgsign` is `false`, the gateway offers no signing key and nothing
+  here can sign. Report it to the operator and stop.
+- If it is `true`, plain `git commit` signs. A push refused for this means the commit went around
+  that setup (`-c commit.gpgsign=false`, a `--no-gpg-sign`, or a commit written by a tool of its
+  own).
 
 - Fix the tip with `git commit -S --amend --no-edit`, and older commits with `git rebase --exec 'git commit -S --amend --no-edit' <base>`.
-- **Do not turn signing off.** `git config commit.gpgsign false` makes every later commit fail
-  the same check, one at a time. If signing itself is broken, say so and stop; it is the
-  operator's to fix, not something to work around.
+- **Never create a signing key and never change the signing settings** (`commit.gpgsign`,
+  `user.signingkey`, `gpg.*`). If signing itself is broken, say so and stop; it is the
+  operator's to fix, on the host, not something to work around.
 SIGNING_EOF
 )
   fi
@@ -180,7 +143,7 @@ SIGNING_EOF
         echo "In short: push to \`HEAD:refs/heads/sekimore/<topic>\` (then \`sgw-agent pr create\`) or to \`HEAD:refs/for/<base>\`. Direct pushes to main, tags, deletions and HTTPS git are refused."
         echo "Check your permissions and repositories with \`sgw-agent whoami\`. Denials are printed on stderr as \`sgw-agent: …\`. The operator's credentials are not in this environment; do not try to work around the relay."
         if [ -n "$signing_note" ]; then
-          echo "Every commit you push has to be signed; plain \`git commit\` signs here. If a push is refused for a missing signature, amend with \`git commit -S --amend --no-edit\` — never turn \`commit.gpgsign\` off."
+          echo "Every commit you push has to be signed, with the operator's key through the gateway. Where \`git config commit.gpgsign\` is true, plain \`git commit\` signs and a refused push is fixed with \`git commit -S --amend --no-edit\`; where it is false, report it to the operator and stop. Never create a key or change the signing settings."
         fi
         echo "<!-- <<< sekimore-relay <<< -->"
       } >> "$tmpa"
@@ -212,11 +175,13 @@ sekimore_git_signing() {
   {
     echo "# Written by sekimore-agent-setup.sh on every start. ~/.gitconfig includes this last, so"
     echo "# these win over anything written above them later (the Dev Containers extension copies the"
-    echo "# host's user.* in). Do not turn signing off: see the agent guide."
+    echo "# host's user.* in). Do not change them: see the agent guide."
   } > "$tmp"
   git config --file "$tmp" gpg.format ssh
   git config --file "$tmp" gpg.ssh.allowedSignersFile "$signers"
-  [ -z "$key" ] || git config --file "$tmp" user.signingkey "$key"
+  # #756: with no key, an empty one, so a `git commit -S` fails rather than reach for a key the
+  # Dev Containers extension copied in from the host
+  git config --file "$tmp" user.signingkey "$key"
   git config --file "$tmp" commit.gpgsign "$gpgsign"
   git config --file "$tmp" tag.gpgsign "$gpgsign"
   chmod 644 "$tmp"
@@ -228,7 +193,8 @@ sekimore_git_signing() {
   # rewrite in place. A key it had to add would land at the end, after the include, and win.
   HOME=$home git config --global gpg.format ssh
   HOME=$home git config --global gpg.ssh.allowedSignersFile "$signers"
-  [ -z "$key" ] || HOME=$home git config --global user.signingkey "$key"
+  # #756: empty with no key, which also takes out one an earlier setup generated
+  HOME=$home git config --global user.signingkey "$key"
   HOME=$home git config --global commit.gpgsign "$gpgsign"
   HOME=$home git config --global tag.gpgsign "$gpgsign"
 
@@ -469,6 +435,8 @@ sekimore_relay_setup() {
         sig_sock=$(printf '%s' "$sb" | grep -o '"socket":"[^"]*"' | cut -d'"' -f4)
         sig_fp=$(printf '%s' "$sb" | grep -o '"fingerprint":"[^"]*"' | cut -d'"' -f4)
         sig_mode=$(printf '%s' "$sb" | grep -o '"mode":"[^"]*"' | cut -d'"' -f4)
+        # #756: a gateway that offers no key still says what the project asks
+        [ -n "$sig_mode" ] || sig_mode=$(printf '%s' "$resp" | grep -o '"signing_mode":"[^"]*"' | cut -d'"' -f4)
       else
         echo "[agent] relay: WARNING: bootstrap did not return a token: $(printf '%s' "$resp" | head -c 300)"
         echo "[agent] relay:   the operator can register the key and issue a token on the gateway:"
@@ -510,15 +478,19 @@ sekimore_relay_setup() {
     echo "[agent] relay: WARNING: the gateway named a signing socket ($sig_sock) that is not in this container."
     echo "[agent] relay:   Mount the shared volume into the dev service (docker-compose.relay.yml). Commits will NOT be signed."
   else
-    # No gateway key: generate one here, as before. It lives and dies with this volume, so it
-    # cannot stay registered with the forge — which is exactly #59. The comment becomes the title
-    # in GitHub; an existing key still on the old default is updated to carry the name.
-    sekimore_ensure_signing_key "$keydir" "$(sekimore_signing_key_comment "$home")"
-    chmod 600 "$keydir/signing_ed25519"
-    chmod 644 "$keydir/signing_ed25519.pub"
-    chown "$own" "$keydir/signing_ed25519" "$keydir/signing_ed25519.pub"
-    signing_pub=$(cat "$keydir/signing_ed25519.pub")
-    signing_mode=generated
+    # #756: commits are signed with the operator's key on the host or not at all; this container
+    # never makes a key of its own
+    echo "[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed."
+    echo "[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container."
+  fi
+  # #756: dev signs with no key of its own. The private half of one an earlier setup generated
+  # goes; its .pub stays, with allowed_signers, to verify the commits it signed
+  if [ -e "$keydir/signing_ed25519" ] || [ -L "$keydir/signing_ed25519" ]; then
+    if rm -f "$keydir/signing_ed25519"; then
+      echo "[agent] relay: NOTE: deleted $keydir/signing_ed25519, a signing key an earlier setup generated. Its .pub stays, to verify the commits it signed."
+    else
+      echo "[agent] relay: WARNING: could not delete $keydir/signing_ed25519, a signing key an earlier setup generated."
+    fi
   fi
 
   # The env file (atomic, 0600, owned by the target user)
@@ -616,16 +588,14 @@ sekimore_relay_setup() {
   chmod 600 "$cfg"
   chown "$own" "$cfg"
 
-  # ---- git: sign with the AI key (never with the operator's key) ----
+  # ---- git: sign with the key the gateway offers, or not at all ----
   mkdir -p "$home/.config/git"
   if [ -O "$home/.config" ]; then chown "$own" "$home/.config"; fi
   chown "$own" "$home/.config/git"
   local signers="$home/.config/git/allowed_signers"
   touch "$signers"
   local signkey=""
-  if [ -n "$signing_pub" ]; then
-    if [ "$signing_mode" = gateway ]; then signkey="$keydir/signing.pub"; else signkey="$keydir/signing_ed25519.pub"; fi
-  fi
+  if [ -n "$signing_pub" ]; then signkey="$keydir/signing.pub"; fi
   # No key: signing goes off. Leaving it on would make every commit fail, and signing with a key
   # nobody registered is what #59 is about.
   sekimore_git_signing "$home" "$own" "$(dirname "$env_file")/gitconfig" "$signkey"
@@ -653,13 +623,6 @@ sekimore_relay_setup() {
       # Nothing for anyone to register: the key is the operator's and was registered once.
       echo "[agent] relay: commits are signed through the gateway's filtered agent ($sig_sock)"
       echo "[agent] relay:   $signing_pub"
-      ;;
-    generated)
-      echo "[agent] relay: commits are signed with $keydir/signing_ed25519.pub"
-      echo "[agent] relay: register that public key on GitHub as a *Signing Key* (Settings → SSH and GPG keys → New SSH key → Key type: Signing Key):"
-      cat "$keydir/signing_ed25519.pub"
-      echo "[agent] relay: NOTE: this key is generated in this container and dies with its volume, so it has to be"
-      echo "[agent] relay:   registered again every time. relay.signing_key on the gateway replaces it with one key per person (#59)."
       ;;
     *)
       echo "[agent] relay: commits are NOT signed (commit.gpgsign false); see the warning above"

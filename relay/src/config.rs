@@ -1565,8 +1565,8 @@ pub struct RelayConfig {
     #[serde(default)]
     pub limits: Limits,
     /// 0.2.29 (#59): the signing key dev commits with, offered through a filtered agent socket.
-    /// Absent means the old behaviour — the dev container generates its own key, which is
-    /// disposable and therefore cannot stay registered with the forge
+    /// Absent means commits from dev are not signed: the dev container never makes a key of its
+    /// own (#756)
     #[serde(default)]
     pub signing_key: Option<SigningKeyConfig>,
     /// #329: forge relays that run as sidecars, by name (`github`). One that is not listed runs
