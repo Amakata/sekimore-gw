@@ -11,7 +11,8 @@
 //!   approval, whichever volume it was read from
 //! - the record of the files sgw wrote for a project (`Record`), kept beside the key by the
 //!   project's root, and signed: what was confirmed on this host is compared with it, not with
-//!   files dev can write to match
+//!   files dev can write to match (sgw.toml is the project's: dev can rewrite it together with
+//!   devcontainer.json, and an older signed copy of it could be put back)
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -184,9 +185,11 @@ pub struct Record {
     /// sha256 of each file of sgw's as it wrote it
     #[serde(default)]
     pub files: BTreeMap<String, String>,
-    /// devcontainer.json as the person last confirmed it (`sgw update`, `sgw init`)
+    /// The devcontainer.local.json the person last confirmed devcontainer.json from (`sgw
+    /// update`, `sgw init`); None: none, or nothing confirmed. What a new one changes is shown
+    /// against what this one gives, whatever devcontainer.json on disk says
     #[serde(default)]
-    pub devcontainer_json: Option<String>,
+    pub accepted_local: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -234,6 +237,14 @@ pub fn save_record(root: &Path, mut r: Record) -> anyhow::Result<()> {
     let mac = record_mac(&key, &r)?;
     let text = serde_json::to_string_pretty(&Signed { record: r, mac })?;
     super::update::write_file(&path, text.as_bytes(), false)
+}
+
+/// sha256 of each file, by its path under the project, as sgw wrote it.
+pub fn shas<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> BTreeMap<String, String> {
+    files
+        .into_iter()
+        .map(|(p, b)| (p.to_string(), super::update::sha256_hex(b)))
+        .collect()
 }
 
 /// Changes the record of the project at `root` (a new one when there is none).
