@@ -139,12 +139,38 @@ sgw update --apply    # move to it
    stays plain. A newer line is only offered: `sgw update --to X.Y` moves there, after its UPGRADING
 2. rewrites sgw's files with this version's, and writes `compose.local.yml` when it is missing. It
    never writes the project's own files. A file of sgw's that you edited stops it before anything
-   is written: it names the file and where its change goes (the list above); move it, then
-   `sgw update --apply --force`, which overwrites them. A file that differs only in its tags or
-   its Debian is not an edit
+   is written: it names the file and where its change goes (the list above). `sgw update
+   --migrate` shows what it would move there, and `sgw update --migrate --apply` moves it (below);
+   or move it by hand, then `sgw update --apply --force`, which overwrites them. A file that
+   differs only in its tags or its Debian is not an edit
 3. recreates the gateway, after asking
 4. unlocks the store when the passphrase is stored
 5. lists what only the operator can do: Rebuild Container, the [UPGRADING.md](../UPGRADING.md) sections crossed (`sgw update --notes --since <the version it moved from>`), a commit
+
+### Moving your edits: `sgw update --migrate`
+
+Once, for a project whose files of sgw's were edited before #741. It compares each with this
+version's template (the tags and the Debian aside) and shows what goes where, and each project
+file as it would be. Nothing is written without `--apply`.
+
+```bash
+sgw update --migrate            # what moves, and the files as they would be
+sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild Container, commit
+```
+
+- compose: what you added or changed goes to `compose.local.yml`; a list you changed otherwise
+  than by adding is replaced whole there (`!override`), a key you removed is removed again
+  (`!reset`). ⚠ marks the gateway, networking and privileges. A removal can also be a change of
+  sgw's template you never took: take its line out if so
+- `--apply` first runs `docker compose config` on the old files and on the new ones, and writes
+  nothing unless the effective settings are the same (the Dockerfile dev is built from and
+  `SGW_BASE` aside)
+- devcontainer.json: additions and changes go to `devcontainer.local.json`; a removal, or a
+  change to a setting sgw keeps, is listed and not moved
+- Dockerfile: the whole file goes to `Dockerfile.local` on `FROM ${SGW_BASE}`, selected in
+  `compose.local.yml`
+- post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed
+- the samples and the Squid template: listed, with where the change belongs
 
 A project from before 0.2.52 still has `.devcontainer/sgw/` (the mise layer) and a `mise.toml`
 that includes it; `sgw update --apply` removes the directory and those lines, and keeps your

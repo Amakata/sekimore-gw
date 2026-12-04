@@ -133,10 +133,31 @@ sgw update --apply    # 更新する
    UPGRADING を読んでから `sgw update --to X.Y`
 2. sgw のファイルをこの版のもので書き直し、`compose.local.yml` が無ければ書く。プロジェクト自身のファイルは
    書かない。sgw のファイルを編集してあると、何も書かずに止まり、そのファイルと変更の移し先（上の一覧）を示す。
-   移してから `sgw update --apply --force`（上書きする）。タグや Debian だけの違いは編集とみなさない
+   `sgw update --migrate` が移すものを示し、`sgw update --migrate --apply` が移す（下）。手で移してもよく、
+   そのあと `sgw update --apply --force`（上書きする）。タグや Debian だけの違いは編集とみなさない
 3. 確認のうえ、ゲートウェイを作り直す
 4. パスフレーズが保存されていれば解錠する
 5. 運用者にしかできない作業を表示する: Rebuild Container、またぐ [UPGRADING.ja.md](../UPGRADING.ja.md) の節（`sgw update --notes --since <移る前の版>`）、コミット
+
+### 編集を移す: `sgw update --migrate`
+
+#741 より前に sgw のファイルを編集したプロジェクトで、一度だけ使う。それぞれをこの版の雛形と比べ（タグと Debian は除く）、
+何がどこへ移るかと、移したあとのプロジェクトのファイルを示す。`--apply` が無ければ何も書かない。
+
+```bash
+sgw update --migrate            # 何が移るか、移したあとのファイル
+sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Rebuild Container、コミット
+```
+
+- compose: 足したもの・変えたものは `compose.local.yml` へ。足す以外の形で変えたリストはそこでまるごと置き換え
+  （`!override`）、消したキーは改めて消す（`!reset`）。⚠ はゲートウェイ・ネットワーク・権限。削除は、取り込まなかった
+  sgw の雛形の変更のこともある。そうならその行を外す
+- `--apply` は先に古いファイルと新しいファイルで `docker compose config` を実行し、実際の設定が同じでなければ何も書かない
+  （dev を作る Dockerfile と `SGW_BASE` は除く）
+- devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と sgw が固定する設定の変更は示すだけで移さない
+- Dockerfile: ファイル全体を `FROM ${SGW_BASE}` にして `Dockerfile.local` へ。`compose.local.yml` で選ぶ
+- post-create.sh: 末尾に足した手順は `post-create.local.sh` へ。ほかは示すだけ
+- 見本と Squid のテンプレート: 示すだけ。変更の置き場所も示す
 
 0.2.52 より前のプロジェクトには `.devcontainer/sgw/`（mise の層）と、それを include する `mise.toml` がある。
 `sgw update --apply` がそのディレクトリと行を消し、自分のタスクは残す。
