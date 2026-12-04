@@ -212,9 +212,8 @@ database_path: "/data/security_gateway.db"
 #   https_max_upload_bytes: 1048576   # 0.2.2+ per-connection cap on what dev may send upstream over the 443 passthrough (an exfiltration control). -1 for unlimited
 #   bootstrap: auto               # register the disposable key and issue the project token via POST /bootstrap: auto | manual
 #   token_ttl: 12h
-#   # 0.2.29+ (#59) the key dev commits with. Omit this and the dev container generates its own,
-#   # which dies with its volume and therefore cannot stay registered with the forge — every commit
-#   # it signed before that shows as Unverified, and no one finds out until they look.
+#   # 0.2.29+ (#59) the key dev commits with. Omit this and commits from dev are not signed: the
+#   # dev container never makes a key of its own (#756).
 #   # With it, one key per person: the operator's, held in the host ssh-agent that is already
 #   # mounted into the gateway, registered with the forge once. The private half never enters dev;
 #   # the relay offers a *filtered* agent socket instead, which answers for this one fingerprint

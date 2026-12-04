@@ -147,6 +147,12 @@ if [ -n "${{FAKE_SHIMS:-}}" ] && [ "$1 $3 $4" = "exec -u vscode" ]; then
     set -- "${{a[@]}}" ;;
   esac
 fi
+# #756: dev's git config under FAKE_GIT_HOME (home/ and the env file env): `sgw signing-key`'s
+# script and verify's signing probe run for real there
+if [ -n "${{FAKE_GIT_HOME:-}}" ] && [ "$1 $3 $4" = "exec -u vscode" ]; then
+  case "$*" in *"od -An -tx1"*) ;; *"user.signingkey"*)
+    exec env -u SEKIMORE_SIGNING_SOCK HOME="$FAKE_GIT_HOME/home" GIT_CONFIG_NOSYSTEM=1 /bin/sh -c "${{@: -1}}" ;; esac
+fi
 # #739: verify's dev-side scripts in one exec: each answered between the runner's markers,
 # dev's version as below and the rest with nothing
 case "$*" in *"od -An -tx1"*)
@@ -154,6 +160,9 @@ case "$*" in *"od -An -tx1"*)
   n=0
   for s do
     o=; c=0; case "$s" in "sekimore-relay --version") o="sekimore-relay ${{FAKE_DEV_VERSION:-0.3.0-alpha.8}}\n" ;; esac
+    # #756: the signing probe, for real against FAKE_GIT_HOME
+    case "$s" in *"commit.gpgsign"*) [ -n "${{FAKE_GIT_HOME:-}}" ] && \
+      o="$(env -u SEKIMORE_SIGNING_SOCK HOME="$FAKE_GIT_HOME/home" GIT_CONFIG_NOSYSTEM=1 /bin/sh -c "${{s//\/etc\/sekimore-agent\/env/$FAKE_GIT_HOME/env}}")\n" ;; esac
     # an agent socket that said one key, then hung until the script's limit
     [ "$n" = 0 ] && [ -n "${{FAKE_AGENTS_HUNG:-}}" ] && {{ o="env 1\n"; c=124; }}
     printf '%s %s\n' "$n" "$(printf "$o\n$c" | od -An -tx1 -v | tr -d ' \n')"
@@ -4880,6 +4889,100 @@ fn a_dev_check_cut_short_fails_its_item() {
         "{stdout}"
     );
     assert!(!stdout.contains("exactly one key"), "{stdout}");
+}
+
+/// #756: dev's git config as `sgw-agent setup` leaves it, under `home/` for FAKE_GIT_HOME: signing
+/// off, or on with `signing.pub` and no signing socket in the env file.
+fn git_home(signing: bool) -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let keydir = home.join(".ssh/sekimore");
+    std::fs::create_dir_all(&keydir).unwrap();
+    let key = keydir.join("signing.pub");
+    std::fs::write(
+        &key,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOSTKEY operator signing key\n",
+    )
+    .unwrap();
+    let (gpgsign, signingkey) = if signing {
+        ("true", key.display().to_string())
+    } else {
+        ("false", String::new())
+    };
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!(
+            "[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = {signingkey}\n[commit]\n\tgpgsign = {gpgsign}\n[tag]\n\tgpgsign = {gpgsign}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(t.path().join("env"), "SEKIMORE_IP=10.0.0.2\n").unwrap();
+    t
+}
+
+/// #756: no host key in use is never OK. Off is a note that names the fix on the host; a key
+/// git still signs with while the gateway offers no socket is a warning.
+#[test]
+fn verify_says_commit_signing_is_not_configured_without_a_host_key() {
+    let f = fixture();
+    let off = git_home(false);
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_GIT_HOME", off.path())
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.lines().any(|l| l.starts_with("note dev: git signs with the key it is meant to")
+            && l.ends_with(": commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("OK   dev: git signs"), "{stdout}");
+
+    let on = git_home(true);
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_GIT_HOME", on.path())
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    let key = on.path().join("home/.ssh/sekimore/signing.pub");
+    assert!(
+        stdout.contains(&format!(
+            "WARN: commit signing: not configured — git signs with {}, and the gateway offers dev no signing socket. On the host: set relay.signing_key in config.yml and ssh-add that key, or sgw refresh to turn signing off",
+            key.display()
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("OK   dev: git signs"), "{stdout}");
+}
+
+/// #756: `sgw signing-key` prints the key dev signs with, or says there is none and fails.
+#[test]
+fn signing_key_prints_the_key_in_use_or_says_signing_is_not_configured() {
+    let f = fixture();
+    let on = git_home(true);
+    let out = sgw(&f, &["signing-key"])
+        .env("FAKE_GIT_HOME", on.path())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert_eq!(
+        stdout,
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHOSTKEY operator signing key\n"
+    );
+
+    let off = git_home(false);
+    let out = sgw(&f, &["signing-key"])
+        .env("FAKE_GIT_HOME", off.path())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("commit signing: not configured — on the host, set relay.signing_key"),
+        "{stderr}"
+    );
 }
 
 /// #760: what dev has at the key's path is read as data, and only so much of it: a file root in

@@ -262,8 +262,9 @@ fn it_keeps_signing_when_the_host_gitconfig_is_copied_over_it() {
     // #145: the extension copied the host's user.signingkey over agent-setup's, and commits went
     // to sign with a key the gateway's socket does not hold. The settings the relay needs must
     // survive any later `git config --global` of the same keys.
+    let Some(agent) = signing_agent() else { return };
     let t = tempfile::tempdir().unwrap();
-    let (shim, _) = shims(t.path(), Shims::default());
+    let (shim, _) = signing_shims(t.path(), &agent.sock.display().to_string(), "optional");
     let (o, home) = run(t.path(), &shim, &[]);
     ok(&o);
     let keydir = home.join(".ssh/sekimore");
@@ -284,7 +285,7 @@ fn it_keeps_signing_when_the_host_gitconfig_is_copied_over_it() {
     }
     assert_eq!(
         git_get(&home, "user.signingkey"),
-        format!("{}/signing_ed25519.pub", keydir.display())
+        format!("{}/signing.pub", keydir.display())
     );
     assert_eq!(git_get(&home, "gpg.format"), "ssh");
     assert_eq!(git_get(&home, "commit.gpgsign"), "true");
@@ -301,8 +302,9 @@ fn it_keeps_signing_when_the_host_gitconfig_is_copied_over_it() {
 fn it_keeps_one_include_and_keeps_it_last_across_restarts() {
     // Each start runs agent-setup again. An include left in the middle by the previous start,
     // with the extension's writes below it, would lose to them.
+    let Some(agent) = signing_agent() else { return };
     let t = tempfile::tempdir().unwrap();
-    let (shim, _) = shims(t.path(), Shims::default());
+    let (shim, _) = signing_shims(t.path(), &agent.sock.display().to_string(), "optional");
     let (_, home) = run(t.path(), &shim, &[]);
     as_the_extension(&home, "user.signingkey", "key::ssh-ed25519 AAAAHOST");
     // a key the file did not have: appended at the end
@@ -324,7 +326,7 @@ fn it_keeps_one_include_and_keeps_it_last_across_restarts() {
     assert_eq!(lines.last(), Some(&include), "{lines:?}");
     assert_eq!(
         git_get(&home, "user.signingkey"),
-        format!("{}/.ssh/sekimore/signing_ed25519.pub", home.display())
+        format!("{}/.ssh/sekimore/signing.pub", home.display())
     );
     assert_eq!(git_get(&home, "core.editor"), "vim");
 }
@@ -337,7 +339,7 @@ fn it_puts_the_settings_where_the_agent_cannot_write() {
     let settings = t.path().join("etc/gitconfig");
     assert_eq!(mode(&settings), 0o644);
     assert!(!settings.starts_with(&home));
-    assert!(read(&settings).contains("signingkey = "));
+    assert!(read(&settings).contains("gpgsign = "));
 }
 
 #[test]
@@ -370,10 +372,10 @@ fn it_bootstraps_and_configures_everything_once() {
         assert!(env.contains(&want), "{want} in {env}");
     }
 
-    for k in ["id_ed25519", "signing_ed25519"] {
-        assert!(keydir.join(k).exists() && keydir.join(format!("{k}.pub")).exists());
-        assert_eq!(mode(&keydir.join(k)), 0o600);
-    }
+    assert!(keydir.join("id_ed25519").exists() && keydir.join("id_ed25519.pub").exists());
+    assert_eq!(mode(&keydir.join("id_ed25519")), 0o600);
+    // #756: no signing key is made here
+    assert!(!keydir.join("signing_ed25519").exists());
 
     let kh = read(home.join(".ssh/known_hosts"));
     let kh: Vec<&str> = kh.lines().collect();
@@ -395,15 +397,12 @@ fn it_bootstraps_and_configures_everything_once() {
 
     let gitconfig = read(home.join(".gitconfig"));
     assert!(gitconfig.contains("format = ssh"));
-    assert!(gitconfig.contains(&format!(
-        "signingkey = {}/signing_ed25519.pub",
-        keydir.display()
-    )));
-    assert!(gitconfig.contains("gpgsign = true"));
-    let signers = read(home.join(".config/git/allowed_signers"));
-    let signers: Vec<&str> = signers.lines().collect();
-    assert_eq!(signers.len(), 1);
-    assert!(signers[0].starts_with("agent@example.invalid namespaces=\"git\" ssh-ed25519 "));
+    assert!(
+        gitconfig.contains("[user]\n\tsigningkey = \n"),
+        "{gitconfig}"
+    );
+    assert_eq!(git_get(&home, "commit.gpgsign"), "false");
+    assert_eq!(read(home.join(".config/git/allowed_signers")), "");
 
     let calls = read(&log);
     assert_eq!(calls.matches("bootstrap-called").count(), 1);
@@ -531,7 +530,6 @@ fn it_is_idempotent_and_keeps_a_valid_token() {
     ok(&o);
     let keydir = home.join(".ssh/sekimore");
     let pub_before = read(keydir.join("id_ed25519.pub"));
-    let sign_before = read(keydir.join("signing_ed25519.pub"));
 
     // Second run: the existing token passes /whoami, so bootstrap is skipped, the keys stay put,
     // and nothing is appended again
@@ -548,7 +546,7 @@ fn it_is_idempotent_and_keeps_a_valid_token() {
     ok(&o);
     assert!(out.contains("still valid"));
     assert_eq!(read(keydir.join("id_ed25519.pub")), pub_before);
-    assert_eq!(read(keydir.join("signing_ed25519.pub")), sign_before);
+    assert!(!keydir.join("signing_ed25519").exists());
     assert!(read(t.path().join("etc/env")).contains(&format!("SEKIMORE_TOKEN={}", token())));
     let calls = read(&log);
     assert!(!calls.contains("bootstrap-called") && calls.contains("whoami-ok"));
@@ -559,12 +557,7 @@ fn it_is_idempotent_and_keeps_a_valid_token() {
             .count(),
         1
     );
-    assert_eq!(
-        read(home.join(".config/git/allowed_signers"))
-            .lines()
-            .count(),
-        1
-    );
+    assert_eq!(read(home.join(".config/git/allowed_signers")), "");
     assert!(!out.contains(&token()));
 }
 
@@ -855,19 +848,24 @@ fn it_stops_signing_when_the_socket_stops_holding_the_key() {
     // found in — a key that had silently gone. It has to be said out loud and it must not be
     // replaced by a substitute.
     let Some(agent) = signing_agent() else { return };
+    let t = tempfile::tempdir().unwrap();
+    let (shim, _) = signing_shims(t.path(), &agent.sock.display().to_string(), "optional");
+    // signing first, so the run after the key went has a user.signingkey of its own to take out
+    let (o, home) = run(t.path(), &shim, &[]);
+    ok(&o);
+    assert_eq!(git_get(&home, "commit.gpgsign"), "true");
     let cleared = Command::new("ssh-add")
         .arg("-D")
         .env("SSH_AUTH_SOCK", &agent.sock)
         .output()
         .unwrap();
     assert!(cleared.status.success(), "{}", text(&cleared));
-    let t = tempfile::tempdir().unwrap();
-    let (shim, _) = signing_shims(t.path(), &agent.sock.display().to_string(), "optional");
     let (o, home) = run(t.path(), &shim, &[]);
     let out = text(&o);
     ok(&o);
     assert!(!home.join(".ssh/sekimore/signing_ed25519").exists());
     assert!(read(home.join(".gitconfig")).contains("gpgsign = false"));
+    assert_eq!(git_get(&home, "user.signingkey"), "");
     assert!(out.contains("holds no key"));
     assert!(out.contains("SHA256:opkeyfingerprint"));
 }
@@ -899,96 +897,178 @@ fn it_remembers_the_signing_socket_across_a_run_that_keeps_its_token() {
     assert!(read(home.join(".gitconfig")).contains("gpgsign = true"));
 }
 
-/// `ssh-keygen -c`: change the comment of a key, as the old default did.
-fn recomment(key: &Path, comment: &str) {
+/// #756: what an earlier version left behind: a key it generated in the key volume, and
+/// ~/.gitconfig and the included file pointing git at it with signing on, and its public half in
+/// allowed_signers. Returns the private key's path and the .pub's and allowed_signers' contents.
+fn seed_generated_key(dir: &Path) -> (PathBuf, String, String) {
+    let home = dir.join("home");
+    let keydir = home.join(".ssh/sekimore");
+    std::fs::create_dir_all(&keydir).unwrap();
+    let key = keydir.join("signing_ed25519");
     let o = Command::new("ssh-keygen")
-        .args(["-q", "-c", "-C", comment, "-P", "", "-f"])
-        .arg(key)
+        .args(["-q", "-t", "ed25519", "-N", ""])
+        .args([
+            "-C",
+            "sekimore-agent-signing: case-a / Taro Test <taro@example.com>",
+        ])
+        .arg("-f")
+        .arg(&key)
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", text(&o));
+    let public = keydir.join("signing_ed25519.pub");
+    let settings = dir.join("etc/gitconfig");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let block = format!(
+        "[gpg]\n\tformat = ssh\n[user]\n\tsigningkey = {}\n[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n",
+        public.display()
+    );
+    std::fs::write(&settings, &block).unwrap();
+    std::fs::write(
+        home.join(".gitconfig"),
+        format!("{block}[include]\n\tpath = {}\n", settings.display()),
+    )
+    .unwrap();
+    assert_eq!(
+        git_get(&home, "user.signingkey"),
+        public.display().to_string()
+    );
+    let gitdir = home.join(".config/git");
+    std::fs::create_dir_all(&gitdir).unwrap();
+    let pub_text = read(&public);
+    let signers = format!(
+        "taro@example.com namespaces=\"git\" {}\n",
+        pub_text
+            .split_whitespace()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    std::fs::write(gitdir.join("allowed_signers"), &signers).unwrap();
+    (key, pub_text, signers)
 }
 
-fn key_part(public: &str) -> String {
-    public.split(' ').take(2).collect::<Vec<_>>().join(" ")
+/// #756: the NOTE setup prints when it deletes the private half of a key an earlier one generated.
+fn deleted_note(key: &Path) -> String {
+    format!(
+        "[agent] relay: NOTE: deleted {}, a signing key an earlier setup generated. Its .pub stays, to verify the commits it signed.\n",
+        key.display()
+    )
 }
 
 #[test]
-fn it_names_the_signing_key_after_the_operator_and_project() {
-    // The signing key comment becomes the Title when registered on GitHub. It carries the project
-    // name plus git's user.name / user.email, can be overridden with
-    // SEKIMORE_SIGNING_KEY_COMMENT, and an existing key still on the old default (…@<hostname>)
-    // is updated to the named form.
+fn it_turns_signing_off_with_a_host_side_hint_when_the_gateway_offers_no_key() {
+    // #756: no socket, no key of its own; a .env that still sets the old variables changes nothing
     let t = tempfile::tempdir().unwrap();
     let (shim, _) = shims(t.path(), Shims::default());
-    let home = t.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    as_the_extension(&home, "user.name", "Taro Test");
-    as_the_extension(&home, "user.email", "taro@example.com");
-    let keydir = home.join(".ssh/sekimore");
-    let named = " sekimore-agent-signing: case-a / Taro Test <taro@example.com>";
-
-    let (o, home) = run(t.path(), &shim, &[("SEKIMORE_PROJECT", "case-a")]);
-    ok(&o);
-    let public = read(keydir.join("signing_ed25519.pub"))
-        .trim_end_matches('\n')
-        .to_string();
-    assert!(public.ends_with(named), "{public}");
-    let key = key_part(&public);
-    // allowed_signers holds only the key without the comment (so comments with spaces do not
-    // affect it)
-    let signers = read(home.join(".config/git/allowed_signers"));
-    assert!(signers.contains(&key) && !signers.contains("Taro Test"));
-
-    // A key still carrying the old default comment is updated to the named form on the second
-    // run; the key (fingerprint) is unchanged
-    recomment(
-        &keydir.join("signing_ed25519"),
-        "sekimore-agent-signing@oldhost",
+    let (o, home) = run(
+        t.path(),
+        &shim,
+        &[
+            ("SEKIMORE_PROJECT", "case-a"),
+            ("SEKIMORE_SIGNING_KEY_COMMENT", "my agent key"),
+        ],
     );
+    let out = String::from_utf8_lossy(&o.stdout);
+    ok(&o);
+    assert!(
+        out.contains("[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.\n[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container.\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("commits are NOT signed (commit.gpgsign false)"),
+        "{out}"
+    );
+    assert!(!out.contains("NOTE: deleted"), "{out}");
+    let keydir = home.join(".ssh/sekimore");
+    assert!(!keydir.join("signing_ed25519").exists());
+    assert!(!keydir.join("signing.pub").exists());
+    assert_eq!(git_get(&home, "commit.gpgsign"), "false");
+    assert_eq!(git_get(&home, "tag.gpgsign"), "false");
+    assert_eq!(git_get(&home, "user.signingkey"), "");
+    assert!(!read(t.path().join("etc/env")).contains("SSH_AUTH_SOCK="));
+}
+
+#[test]
+fn an_old_generated_private_key_is_deleted_and_git_stops_pointing_at_it() {
+    // #756: an upgraded project, no signing socket
+    let t = tempfile::tempdir().unwrap();
+    let (key, public, signers) = seed_generated_key(t.path());
+    let (shim, _) = shims(t.path(), Shims::default());
+    let (o, home) = run(t.path(), &shim, &[]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    ok(&o);
+    assert!(out.contains(&deleted_note(&key)), "{out}");
+    assert!(out.contains("the gateway offers no signing key"), "{out}");
+    // the private half gone; the public half and allowed_signers kept, to verify old commits
+    assert!(!key.exists(), "the private key is deleted");
+    assert_eq!(read(key.with_extension("pub")), public);
+    assert_eq!(read(home.join(".config/git/allowed_signers")), signers);
+    assert_eq!(git_get(&home, "user.signingkey"), "");
+    assert_eq!(git_get(&home, "commit.gpgsign"), "false");
+    assert!(!read(home.join(".gitconfig")).contains("signing_ed25519"));
+    assert!(!read(t.path().join("etc/gitconfig")).contains("signing_ed25519"));
+
+    // the host's user.signingkey, copied in after the start: the included empty one wins
+    as_the_extension(&home, "user.signingkey", "key::ssh-ed25519 AAAAHOST");
+    assert_eq!(git_get(&home, "user.signingkey"), "");
+    assert_eq!(git_get(&home, "commit.gpgsign"), "false");
+}
+
+#[test]
+fn a_required_project_without_a_key_is_told_every_push_will_be_refused() {
+    // #756: /bootstrap names no socket but says the project is signing: required
+    let t = tempfile::tempdir().unwrap();
     let (shim, _) = shims(
         t.path(),
         Shims {
-            valid_token: Some(token()),
+            bootstrap_json: Some(default_bootstrap().replace(
+                r#""upstream":"ghe.example.com""#,
+                r#""upstream":"ghe.example.com","signing_mode":"required""#,
+            )),
             ..Shims::default()
         },
     );
-    let (o, _) = run(t.path(), &shim, &[("SEKIMORE_PROJECT", "case-a")]);
+    let (o, home) = run(t.path(), &shim, &[]);
+    let out = String::from_utf8_lossy(&o.stdout);
     ok(&o);
-    let public2 = read(keydir.join("signing_ed25519.pub"))
-        .trim_end_matches('\n')
-        .to_string();
-    assert!(public2.ends_with(named), "{public2}");
-    assert_eq!(key_part(&public2), key);
-
-    // An explicit operator-supplied comment is applied to the existing key too (the key is
-    // unchanged)
-    let (o, _) = run(
-        t.path(),
-        &shim,
-        &[("SEKIMORE_SIGNING_KEY_COMMENT", "my agent key")],
+    assert!(out.contains("the gateway offers no signing key"), "{out}");
+    assert!(
+        out.contains("signing: required and there is no key to sign with"),
+        "{out}"
     );
-    ok(&o);
-    let public3 = read(keydir.join("signing_ed25519.pub"))
-        .trim_end_matches('\n')
-        .to_string();
-    assert!(public3.ends_with(" my agent key"), "{public3}");
-    assert_eq!(key_part(&public3), key);
+    assert!(read(t.path().join("etc/env")).contains("SEKIMORE_SIGNING_MODE=required"));
+    assert!(read(home.join(".claude/skills/sgw-agent/SKILL.md"))
+        .contains("Report it to the operator and stop."));
+    // the include's empty user.signingkey wins over one copied in from the host
+    as_the_extension(&home, "user.signingkey", "key::ssh-ed25519 AAAAHOST");
+    assert_eq!(git_get(&home, "user.signingkey"), "");
 }
 
 #[test]
-fn it_falls_back_to_hostname_when_no_identity_is_known() {
+fn an_old_generated_key_gives_way_to_the_gateway_socket() {
+    // #756: an upgraded project whose gateway now offers the host's key
+    let Some(agent) = signing_agent() else { return };
     let t = tempfile::tempdir().unwrap();
-    let (shim, _) = shims(t.path(), Shims::default());
+    let (key, public, signers) = seed_generated_key(t.path());
+    let (shim, _) = signing_shims(t.path(), &agent.sock.display().to_string(), "optional");
     let (o, home) = run(t.path(), &shim, &[]);
+    let out = String::from_utf8_lossy(&o.stdout);
     ok(&o);
-    let public = read(home.join(".ssh/sekimore/signing_ed25519.pub"));
+    assert!(out.contains(&deleted_note(&key)), "{out}");
     assert!(
-        Regex::new(r" sekimore-agent-signing@\S+$")
-            .unwrap()
-            .is_match(public.trim_end_matches('\n')),
-        "{public}"
+        out.contains("commits are signed through the gateway's filtered agent"),
+        "{out}"
     );
+    assert!(!key.exists(), "the old private key is deleted");
+    assert_eq!(read(key.with_extension("pub")), public);
+    assert!(read(home.join(".config/git/allowed_signers")).starts_with(&signers));
+    let keydir = home.join(".ssh/sekimore");
+    assert_eq!(
+        git_get(&home, "user.signingkey"),
+        keydir.join("signing.pub").display().to_string()
+    );
+    assert_eq!(git_get(&home, "commit.gpgsign"), "true");
 }
 
 #[test]

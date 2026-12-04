@@ -6,7 +6,7 @@ Run `sgw-agent whoami` first. It shows your project, your permissions and the re
 
 ## Ground rules
 
-- You hold exactly three credentials: a disposable SSH key, a signing key for AI commits and a project token. The operator's own keys and tokens are not in this environment. Do not search for them.
+- You hold exactly three credentials: a disposable SSH key, a project token and, when the operator set one up, a socket that signs git commits with the operator's key on the host. The operator's own keys and tokens are not in this environment. Do not search for them.
 - Only the repositories registered for the project are reachable. The relay prints each denial on stderr as `sgw-agent: …`, and the reason in the message states what to do next.
 - Traffic that leaves the relay is limited (HTTPS upload size, destination ports) and fully audited. Do not try to work around these limits. The relay records every attempt, and the operator can see it.
 - The project token expires. The `sgw-agent` command renews it automatically. If renewal fails, ask a human to run agent-setup again.
@@ -24,9 +24,10 @@ Run `sgw-agent whoami` first. It shows your project, your permissions and the re
 - By default, the relay refuses direct pushes to `main` and similar branches, tag pushes and branch deletions. They succeed only for repositories that allow them; check with `sgw-agent whoami`.
 - You cannot move a tag that already exists upstream. Cut a new version instead of pointing a released name at different code. Moving a tag requires the same authority as deleting it.
 - A push that does not fast-forward (a rebase, a reset, an amend of a commit already pushed) is refused unless the repository allows it (`force_push`). Merge the branch's tip instead of rebasing, or push a new branch through `refs/for/<base>`. Do not retry with `--force`; it changes nothing.
-- Commits are signed automatically with the AI signing key. Do not change the signing configuration.
-- The signing key may be held by the gateway instead of this container. In that case, git reaches it through a socket that signs git signatures and nothing else. In either case, `git commit` requires no action from you. If signing fails, report the failure. Do not set `commit.gpgsign` to false.
-- Some projects **require** signed commits. The relay reads the pack and refuses a branch push that contains an unsigned commit (`commit <sha> carries no signature`). `sgw-agent whoami` shows when this applies. Re-sign the commit with `git commit -S --amend --no-edit` instead of turning signing off.
+- Commits are signed only with the operator's key on the host. The gateway offers it through a socket that signs git signatures and nothing else. When it does, plain `git commit` signs and asks nothing of you.
+- When it does not, `git config --get commit.gpgsign` is `false`: commits and tags are made unsigned (`git commit`, `git tag -a` work). `sgw-agent setup` says so when the container starts.
+- **Never create a signing key and never change the signing settings** (`commit.gpgsign`, `tag.gpgsign`, `user.signingkey`, `gpg.*`). If signing fails, or the project needs signatures and nothing here signs, report it to the operator and stop.
+- Some projects **require** signed commits. The relay reads the pack and refuses a branch push that contains an unsigned commit (`commit <sha> carries no signature`). `sgw-agent whoami` shows when this applies. Where plain `git commit` signs, re-sign the commit with `git commit -S --amend --no-edit`; where `commit.gpgsign` is `false`, report it to the operator and stop.
 - You cannot use the HTTPS URL of a repository (`https://github.com/…`) to push or clone. Use the SSH URL.
 
 ## Pull requests, CI and issues (the `sgw-agent` command)
@@ -184,8 +185,8 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `branch X already exists upstream` | The branch name is already in use. | Push to a different name. To update the existing branch, push to `refs/heads/<branch>` directly. |
 | `tag is not allowed for this repository` | Tag pushes are refused. | Ask a human to create the tag or to allow tags. |
 | `updating refs/tags/vX is not allowed` | The tag is already published upstream. | Cut a new version. Moving a released tag requires the same authority as deleting it. |
-| `pushing refs/tags/vX is not allowed: …` | The tag is not a signed tag object (it is a lightweight tag, or it was created without a signature). | Recreate it with `git tag -s vX -m …` and push again. The dev container signs tags by default, so this denial means that the tag was created in a way that bypassed that setup. |
-| `pushing refs/heads/… is not allowed: commit <sha> carries no signature` | The project sets `signing: required`, and a commit in this push has no signature. | For the tip commit, run `git commit -S --amend --no-edit`. For several commits, run `git rebase --exec 'git commit -S --amend --no-edit' <base>`. Never run `git config commit.gpgsign false`. |
+| `pushing refs/tags/vX is not allowed: …` | The tag is not a signed tag object (it is a lightweight tag, or it was created without a signature). | Where the dev container signs (`git config --get tag.gpgsign` is `true`), recreate it with `git tag -s vX -m …` and push again. Where it is `false`, nothing here can sign a tag: report it to the operator and stop. |
+| `pushing refs/heads/… is not allowed: commit <sha> carries no signature` | The project sets `signing: required`, and a commit in this push has no signature. | Where plain `git commit` signs (`commit.gpgsign` is `true`): for the tip commit, run `git commit -S --amend --no-edit`; for several commits, `git rebase --exec 'git commit -S --amend --no-edit' <base>`. Where it is `false`, nothing here can sign: report it to the operator and stop. Never create a key or change the signing settings. |
 | `… arrived as a delta against another commit in the same pack that this relay did not keep …` | A commit in this push is larger than 1 MiB, or the push contains more than 64 MiB of commits, so the relay could not reconstruct the next commit to check its signature. | Run `git -c pack.window=0 push …`, which sends every commit as a whole object. `--no-thin` does not fix this. |
 | `denied: pr:merge is not allowed by policy` | The permission is missing. | Ask a human to merge. |
 | `denied: token expired` | The project token has expired. | The token renews automatically. If the denial persists, ask a human to run agent-setup again. |
@@ -210,5 +211,5 @@ error points to an unrelated cause. Do not run the command; pass the message to 
 ## What to ask a human for
 
 - Adding repositories or permissions, and allowing a base branch or tags. These settings are in the gateway's config.yml, and the gateway must be recreated to apply them.
-- Registering the signing key with GitHub, which makes commits show as Verified.
+- Setting up commit signing (`relay.signing_key`, the operator's key on the host) and registering that key with GitHub, which makes commits show as Verified.
 - Refreshing the upstream token (`sekimore-relay login`) or adding known_hosts entries.

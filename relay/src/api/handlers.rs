@@ -1707,6 +1707,7 @@ pub async fn bootstrap(
         upstream: Some(ctx.upstream.clone()),
         git_domains: ctx.git_domains.clone(),
         signing: signing_block(ctx).await,
+        signing_mode: Some(strictest_signing(&ctx.project).as_str().to_string()),
     })
 }
 

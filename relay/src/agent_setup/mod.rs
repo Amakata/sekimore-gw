@@ -32,8 +32,6 @@ pub struct Settings {
     pub ssh_port: u16,
     pub proxy_root: PathBuf,
     pub git_domain: Option<String>,
-    pub signing_key_comment: Option<String>,
-    pub project: Option<String>,
     pub instructions: String,
     pub guide_lang: Option<String>,
     pub allow_credential_helper: bool,
@@ -63,8 +61,6 @@ impl Settings {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("/")),
             git_domain: var("SEKIMORE_GIT_DOMAIN"),
-            signing_key_comment: var("SEKIMORE_SIGNING_KEY_COMMENT"),
-            project: var("SEKIMORE_PROJECT"),
             instructions: var("SEKIMORE_AGENT_INSTRUCTIONS")
                 .unwrap_or_else(|| "claude,codex".into()),
             guide_lang: var("SEKIMORE_GUIDE_LANG"),
