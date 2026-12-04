@@ -1093,22 +1093,28 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             String::new()
         }
     );
-    // 0.2.29 (#59): the signing key dev commits with, if the gateway offers one. Without one,
-    // `check` says so and what it means (#756)
-    if let Some(sk) = &r.relay.signing_key {
-        println!(
+    // 0.2.29 (#59): the signing key dev commits with, if the gateway offers one
+    match &r.relay.signing_key {
+        Some(sk) => {
+            println!(
+                "{}{}",
+                pad_label(&t("op.check.signing"), 14),
+                tf(
+                    "op.check.signing_on",
+                    &[
+                        ("fingerprint", &sk.fingerprint),
+                        ("namespace", &sk.namespace),
+                        ("socket", &sk.socket.display().to_string()),
+                        ("uid", &sk.socket_uid().to_string()),
+                    ]
+                )
+            );
+        }
+        None => println!(
             "{}{}",
             pad_label(&t("op.check.signing"), 14),
-            tf(
-                "op.check.signing_on",
-                &[
-                    ("fingerprint", &sk.fingerprint),
-                    ("namespace", &sk.namespace),
-                    ("socket", &sk.socket.display().to_string()),
-                    ("uid", &sk.socket_uid().to_string()),
-                ]
-            )
-        );
+            t("op.check.signing_off")
+        ),
     }
     // 0.1.9: tags, deletion and permissions are the project default plus the repo's overrides. The effective per-repo values are listed under repos below
     if let Some(px) = &r.proxy {

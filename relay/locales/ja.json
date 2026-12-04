@@ -339,6 +339,7 @@
   "op.redact_test.summary": "redact-test: モード {mode}、マスク {n} 件（{rules}）。上の出力は、マスクを有効にしたときにエージェントが読む内容です",
   "op.check.signing": "署名鍵:",
   "op.check.signing_on": "{fingerprint} (namespace {namespace}, socket {socket}, uid {uid})",
+  "op.check.signing_off": "未設定 — dev のコミットは署名されない（ホストで relay.signing_key を設定し、その鍵を ssh-add する）",
   "op.check.signing_key_absent": "  署名鍵:          {state} — dev のコミットは署名されない (relay.signing_key)",
   "op.check.word.signing_key_absent": "未設定",
   "op.check.signing_refuses_commits": "  WARNING: signing: required なのに署名鍵がない — ブランチへの push はすべて拒否される: {repos}。ホストで relay.signing_key を設定し、その鍵を ssh-add する",

@@ -339,6 +339,7 @@
   "op.redact_test.summary": "redact-test: mode {mode}; masked {n} ({rules}); the text above is what the agent would read with redact on",
   "op.check.signing": "signing key:",
   "op.check.signing_on": "{fingerprint} (namespace {namespace}, socket {socket}, uid {uid})",
+  "op.check.signing_off": "not configured — commits from dev are not signed (set relay.signing_key and ssh-add that key on the host)",
   "op.check.signing_key_absent": "  signing key:     {state} — commits from dev are not signed (relay.signing_key)",
   "op.check.word.signing_key_absent": "not configured",
   "op.check.signing_refuses_commits": "  WARNING: signing: required and no signing key — every branch push will be refused: {repos}. Set relay.signing_key and ssh-add that key on the host",

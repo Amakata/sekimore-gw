@@ -70,10 +70,9 @@ fn check_warns_of_nothing_when_nothing_needs_a_signature() {
     assert!(!out.contains("WARNING: sign"), "{out}");
 }
 
-/// `sekimore-relay config` (`sgw config`) leaves the missing key to `check`, which says it once
-/// with what it means.
+/// `sekimore-relay config` (`sgw config`) names the missing key once, with the host-side fix.
 #[test]
-fn config_lists_no_signing_key_line_without_one() {
+fn config_says_signing_is_not_configured_without_a_key() {
     let t = tempfile::tempdir().unwrap();
     let out = relay(
         t.path(),
@@ -81,6 +80,10 @@ fn config_lists_no_signing_key_line_without_one() {
         "config",
     );
     assert!(out.contains("Org/app"), "{out}");
-    assert!(!out.contains("signing key:"), "{out}");
-    assert!(!out.contains("not configured"), "{out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("signing key:")
+            && l.ends_with("not configured — commits from dev are not signed (set relay.signing_key and ssh-add that key on the host)")),
+        "{out}"
+    );
+    assert_eq!(out.matches("not configured").count(), 1, "{out}");
 }
