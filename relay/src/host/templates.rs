@@ -176,16 +176,8 @@ pub fn write(
         .collect();
     super::update::refuse_linked(root, &rels)?;
     if local.is_some() {
-        // a link is not read: what it points to is the host's, and is replaced anyway
-        let dcj = root.join(super::local::DEVCONTAINER_JSON);
-        let linked = std::fs::symlink_metadata(&dcj).is_ok_and(|m| m.file_type().is_symlink());
-        let cur = match linked {
-            true => String::new(),
-            false => std::fs::read(&dcj)
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default(),
-        };
-        let change = super::update::line_diff(&cur, &generated);
+        // against what was confirmed on this host, not the devcontainer.json dev can write
+        let change = super::update::line_diff(&super::update::accepted_json(root), &generated);
         if !change.is_empty() {
             super::update::print_local_change(&change, &mut |l| eprintln!("{l}"));
             if !accept_local && !super::update::ask(&crate::i18n::t("sgw.update.ask_local")) {
@@ -248,6 +240,22 @@ pub fn write(
     super::update::write_file(&toml, record.render().as_bytes(), false)
         .with_context(|| format!("write {}", toml.display()))?;
     report.written.push(super::sgwtoml::NAME.to_string());
+    // #741: what this host wrote and the person confirmed, signed beside the host's key
+    let written: Vec<(&str, String)> = FILES
+        .iter()
+        .map(|t| {
+            let content = if t.path == super::local::DEVCONTAINER_JSON {
+                generated.as_str()
+            } else {
+                t.content
+            };
+            (t.path, super::update::with_debian(content, debian))
+        })
+        .collect();
+    super::hostkey::update_record(root, |r| {
+        r.accepted_local = local.clone();
+        r.files = super::hostkey::shas(written.iter().map(|(p, c)| (*p, c.as_bytes())));
+    })?;
     Ok(report)
 }
 

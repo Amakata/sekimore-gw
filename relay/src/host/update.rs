@@ -266,6 +266,38 @@ pub fn local_warnings(root: &Path) -> Vec<String> {
             }
         }
     }
+    // what this host did not confirm or write: dev can write the project's files and sgw.toml
+    // to agree with each other, not the host's record
+    if let Ok(Ok(generated)) = super::local::read_local(root).map(|local| {
+        super::local::generate(templates::template_of(DEVCONTAINER_JSON), local.as_deref())
+    }) {
+        if generated != accepted_json(root) {
+            out.push(tf(
+                "sgw.local.not_confirmed",
+                &[("file", DEVCONTAINER_LOCAL)],
+            ));
+        }
+    }
+    if let Some(rec) = super::hostkey::load_record(root) {
+        let changed: Vec<&str> = rec
+            .files
+            .iter()
+            .filter(|(p, sha)| {
+                std::fs::read(root.join(p))
+                    .map(|b| sha256_hex(&b))
+                    .ok()
+                    .as_ref()
+                    != Some(*sha)
+            })
+            .map(|(p, _)| p.as_str())
+            .collect();
+        if !changed.is_empty() {
+            out.push(tf(
+                "sgw.local.not_written_here",
+                &[("files", &changed.join(", "))],
+            ));
+        }
+    }
     let dcj = std::fs::read_to_string(root.join(DEVCONTAINER_JSON)).unwrap_or_default();
     let compose_local = std::fs::read_to_string(root.join(COMPOSE_LOCAL));
     if super::local::lists_compose_local(&dcj) && compose_local.is_err() {
@@ -864,35 +896,35 @@ pub fn sgw_files(
         .collect()
 }
 
-/// #741: how devcontainer.json changes, line by line (`line_diff`), when the project has a
-/// `devcontainer.local.json` and this run writes devcontainer.json from it (`states`:
-/// `sgw_files`; an edited one only with `force`). Empty otherwise: without the file, what is
-/// written is sgw's template.
-pub fn local_change(
-    root: &Path,
-    states: &[SgwFile],
-    local: Option<&str>,
-    force: bool,
-) -> Vec<String> {
-    if local.is_none() {
-        return Vec::new();
-    }
-    let Some((tpl, st, _, target)) = states
+/// #741: how devcontainer.json changes, line by line (`line_diff`), against what the person last
+/// confirmed on this host (`accepted_json`), when this run writes it or it is there already
+/// (`states`: `sgw_files`; an edited one only with `force`). Not against devcontainer.json on
+/// disk: dev can write that, devcontainer.local.json and sgw.toml to match, and then nothing
+/// would be asked.
+pub fn local_change(root: &Path, states: &[SgwFile], force: bool) -> Vec<String> {
+    let Some((_, st, _, target)) = states
         .iter()
         .find(|(tpl, ..)| tpl.path == super::local::DEVCONTAINER_JSON)
     else {
         return Vec::new();
     };
+    let tpl = templates::template_of(super::local::DEVCONTAINER_JSON);
     match st {
-        FileState::Same => Vec::new(),
         FileState::Edited if !force => Vec::new(),
-        _ => {
-            let cur = std::fs::read(root.join(tpl.path))
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            line_diff(&cur, target)
-        }
+        // the template alone holds nothing of the project's to confirm
+        _ if super::local::generate(tpl, None).ok().as_ref() == Some(target) => Vec::new(),
+        _ => line_diff(&accepted_json(root), target),
     }
+}
+
+/// devcontainer.json from this version's template and the devcontainer.local.json last confirmed
+/// on this host (`hostkey::Record`): the template alone when none was.
+pub fn accepted_json(root: &Path) -> String {
+    let tpl = templates::template_of(super::local::DEVCONTAINER_JSON);
+    let accepted = super::hostkey::load_record(root).and_then(|r| r.accepted_local);
+    super::local::generate(tpl, accepted.as_deref())
+        .or_else(|_| super::local::generate(tpl, None))
+        .unwrap_or_else(|_| tpl.to_string())
 }
 
 /// The lines of `a` that `b` drops (`- `) and the lines it adds (`+ `), in order: a longest
@@ -1563,7 +1595,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         // run that writes it; with no one to ask, the run stops here, before the self-update,
         // unless --accept-local says yes
         use std::io::IsTerminal;
-        let change = local_change(root, &now, local_text.as_deref(), opts.force);
+        let change = local_change(root, &now, opts.force);
         if !change.is_empty() && !opts.accept_local && !std::io::stdin().is_terminal() {
             print_local_change(&change, &mut |l| eprintln!("{l}"));
             eprintln!("{}", t("sgw.update.local_no_tty"));
@@ -1840,7 +1872,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         .map(|(tpl, ..)| tpl.path)
         .collect();
     // #741: what devcontainer.json takes from devcontainer.local.json, shown before it is written
-    let change = local_change(root, &states, local_text.as_deref(), opts.force);
+    let change = local_change(root, &states, opts.force);
     if !change.is_empty() {
         print_local_change(&change, &mut |l| println!("  {l}"));
     }
@@ -2098,6 +2130,15 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             tf("sgw.update.wrote", &[("file", super::sgwtoml::NAME)])
         );
     }
+    // #741: what this host wrote and the person confirmed, signed beside the host's key
+    super::hostkey::update_record(root, |r| {
+        r.accepted_local = local_text.clone();
+        r.files = super::hostkey::shas(
+            states
+                .iter()
+                .map(|(tpl, _, _, target)| (tpl.path, target.as_bytes())),
+        );
+    })?;
     // #378, #741: a language image is pinned in the project's own Dockerfile.local, which sgw
     // never writes: the newer tag is the project's to take
     for (pin, to) in &lang_moves {

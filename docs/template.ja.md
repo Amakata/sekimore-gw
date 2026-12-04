@@ -113,33 +113,49 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
 `compose.local.yml` はゲートウェイを含めて何でも変えられる。そのうち隔離を弱めるものは、`sgw recreate`、
 `sgw restart`、`sgw update --apply` が動く前に示し、このホストで確認する:
 
-- ゲートウェイ（`sekimore-gw`）: ネットワークか `network_mode`、`cap_add`、`privileged`、ループバック以外の
-  ポート、書き込める・ホストの重要な場所のマウント、sgw が設定する環境変数の別の値か新しい `SEKIMORE_*`、
-  イメージ・entrypoint・command・build
-- dev とほかのサービス: ホストの重要な場所のマウント（`/`、`/etc`、`/root`、`/var/run`、`/run`、
-  `docker.sock`、ホーム、`.ssh` / `.aws` / `.gnupg` / `.docker` / `.kube`、プロジェクトより上のディレクトリ）、
-  ゲートウェイのボリューム、`volumes_from`、`privileged`、sgw のもの以外のネットワーク（自分で足した
-  サービスのネットワークはすべて）、`network_mode`、`pid`、ポート
-- sgw が定義するネットワークの定義の変更
+- ゲートウェイ（`sekimore-gw`）: sgw のファイルと違う設定すべて（足したものも、外したものも）
+- dev とほかのサービス:
+  - プロジェクトのルートの外にあるホストのファイル（リンクは辿る）: bind、デバイス上のボリューム、
+    `env_file`、`secrets` / `configs` のファイルや読み込むホストの環境変数、ビルドのコンテキスト・追加の
+    コンテキスト・Dockerfile
+  - `privileged`、`cap_add` / `cap_drop`、デバイス、`pid`、`ipc`、`network_mode`、`security_opt`、
+    `sysctls`、DNS と `extra_hosts`、ポート、`volumes_from`、ネットワーク（エイリアスや固定アドレスも）。
+    外したものも数える
+  - ゲートウェイのボリューム
+- ネットワークの定義
+- 自分で足したサービスが `internal-net` だけにそのままつながり、上のどれも無いなら（データベースなど）、
+  確認しない
 
 比べる相手はプロジェクトのピンでの sgw のファイル（両方の `docker compose config`）なので、sgw のファイルを
-編集しても同じに扱う。1 設定 1 行で、置き換える sgw の行を上に示す:
+編集しても同じに扱う。sgw のファイルはプロジェクトの `.env` の変数を使わずに読む。`DEVCONTAINER_ID` だけは
+使い、それもこのホストが最初に見た値にする: `.env` がゲートウェイに渡す変数（`SEKIMORE_AGENT_SOCK` など）は
+違いとして一度確認する。1 設定 1 行で、消えるもの（`-`）を来るもの（`+`）の上に示す。制御文字は
+`\u{1b}` のように示す:
 
 ```
 Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
-  - sekimore-gw ports 127.0.0.1:8080->8080/tcp
-  + sekimore-gw ports 0.0.0.0:8080->8080/tcp
+  - sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+  + sekimore-gw ports {"mode":"ingress","protocol":"tcp","published":"8080","target":8080}
 Approve these settings for example? [y/N]
 ```
 
-- 承認はゲートウェイのデータボリューム（ほかのテーブルと同じ DB）と監査ログ（承認した人、設定、ハッシュ）に
-  残る。設定が変わったときだけ改めて確認する
+- 承認は、このホストだけが持つ鍵で署名する: `~/.config/sgw/approvals.key`（`$XDG_CONFIG_HOME` があれば
+  `$XDG_CONFIG_HOME/sgw/`）。初めて要るときに作り、モード 0600、どこにもマウントしない。承認はゲートウェイの
+  データボリュームと監査ログ（承認した人、設定、ハッシュ）に残る。設定が変わったときだけ改めて確認する
+- ゲートウェイの DB の行で、このプロジェクトに対するこのホストの署名が無いものは承認ではない: dev はその DB に
+  届き、ハッシュも計算できるが、署名は作れない
 - 端末が無いときは止まり、手順を示す: 同じコマンドに `--approve <hash>`。`sgw update --yes` は承認しない
-- `sgw verify` は承認されていない設定で FAIL、承認済みの設定で WARN になる
+- `sgw verify` は承認されていない設定で FAIL、承認済みの設定で WARN になる。動いているコンテナが、いまの
+  compose のファイルから作られたものでないとき（別のファイルでの Rebuild Container など）も FAIL になる
 - sgw のファイル以上のものが無ければ、何も示さず確認もしない
 - sgw は承認を、sgw のファイルがゲートウェイに与えるデータボリュームを自分のコンテナで読む。動いている
-  ゲートウェイからは読まず、動いているゲートウェイの `/data` がそのボリュームのときだけ読む:
-  ゲートウェイの `/data` を移す `compose.local.yml` は承認を持ち込めない。読めない承認は承認ではない
+  ゲートウェイからは読まず、動いているゲートウェイの `/data` がそのボリュームのときだけ読む。読めない承認は
+  承認ではない
+
+鍵の隣に、sgw はプロジェクトごとに自分が書いたものと、了承した `devcontainer.local.json` も（署名して）
+残す。`sgw update` は変化をそれと比べて示す（ディスクの devcontainer.json とではない）ので、dev の中で
+互いに合うように書いたファイルも示して確認する。`sgw check` と `sgw recreate` は、このホストで了承したもの・
+書いたものと違うときに知らせる。別のホスト（や別の clone）では、最初の `sgw update --apply` で一度確認する。
 
 ゲートウェイの Web UI の「承認」タブは、これを閲覧のみで示す。プロジェクトごとに、sgw が最後に見た sgw の
 ファイルとの差分、承認の記録（日時、記録した人、設定の行）、それがまだ compose にあるか、もう無いか、変わって

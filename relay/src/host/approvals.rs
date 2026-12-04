@@ -1242,24 +1242,53 @@ pub enum Said {
     Drift(Vec<String>),
 }
 
-/// The services whose running container was not made from the stack's files as they are now:
-/// its `com.docker.compose.config-hash` is not the one Compose gives the service today (or the
-/// files have no such service). A Rebuild Container with a compose.local.yml put back since
-/// shows here, not in the files.
+/// The services whose running container was not made from its compose files as they are now:
+/// its `com.docker.compose.config-hash` is not the one Compose gives the service today from the
+/// files, directory and env file the container's own labels name (dev, made by Dev Containers,
+/// has a file of its own among them), or those files cannot be read any more. A Rebuild
+/// Container with a compose.local.yml put back since shows here, not in the files.
 fn drift(docker: &Docker, gateway: &str) -> anyhow::Result<Vec<String>> {
     let sf = docker.stack_files(Some(gateway))?;
-    let said = docker
-        .compose_config_hashes(&sf.proj, &sf.dir, &sf.files, sf.env_file.as_deref())
-        .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
-    let want: BTreeMap<&str, &str> = said
-        .lines()
-        .filter_map(|l| l.trim().split_once(char::is_whitespace))
-        .map(|(s, h)| (s.trim(), h.trim()))
-        .collect();
+    let mut said: BTreeMap<(String, String, String), Option<BTreeMap<String, String>>> =
+        BTreeMap::new();
     let mut out: BTreeSet<String> = BTreeSet::new();
-    for (service, hash) in docker.running_config_hashes(&sf.proj)? {
-        if want.get(service.as_str()) != Some(&hash.as_str()) {
-            out.insert(escape(&service));
+    for r in docker.running_config_hashes(&sf.proj)? {
+        let key = (r.files.clone(), r.dir.clone(), r.env_file.clone());
+        let hashes = said.entry(key).or_insert_with(|| {
+            let files: Vec<String> = match r.files.as_str() {
+                "" => sf.files.clone(),
+                f => f.split(',').map(str::to_string).collect(),
+            };
+            let dir = match r.dir.as_str() {
+                "" => sf.dir.clone(),
+                d => PathBuf::from(d),
+            };
+            let env = match r.env_file.as_str() {
+                "" => sf.env_file.clone(),
+                e => Some(e.to_string()),
+            };
+            docker
+                .compose_config_hashes(&sf.proj, &dir, &files, env.as_deref())
+                .ok()
+                .map(|s| {
+                    s.lines()
+                        .filter_map(|l| l.trim().split_once(char::is_whitespace))
+                        .map(|(s, h)| (s.trim().to_string(), h.trim().to_string()))
+                        .collect()
+                })
+        });
+        match hashes {
+            Some(h) if h.get(&r.service) == Some(&r.hash) => {}
+            Some(_) => {
+                out.insert(escape(&r.service));
+            }
+            None => {
+                out.insert(format!(
+                    "{} ({})",
+                    escape(&r.service),
+                    t("sgw.approvals.files_gone")
+                ));
+            }
         }
     }
     Ok(out.into_iter().collect())

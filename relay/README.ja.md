@@ -507,7 +507,7 @@ Dev Containers 構成では、`sgw tokens` / `sgw revoke-project` / `sgw audit` 
 | `sekimore-relay add-key "ssh-ed25519 AAAA…"` | 公開鍵の手動登録 |
 | `sekimore-relay keyscan <host> [--port N] [--upstream <domain>]` | 上流または踏み台のホスト鍵を known_hosts に追加（fingerprint を表示） |
 | `sekimore-relay login` / `logout` / `whoami` `[--upstream <domain>]` | 上流トークンの管理 |
-| `sekimore-relay approvals list` | ホストで承認した、隔離を弱める compose 設定（sgw が記録し、`sgw verify` に示す） |
+| `sekimore-relay approvals list` | 記録された、隔離を弱める compose 設定の承認（sgw がホストで署名し、署名を確かめる。ここの行は記録されたものにすぎない） |
 | `tail -f /data/relay/audit.jsonl` | すべての操作と拒否の記録の追跡 |
 
 `/data/relay` はゲートウェイの volume（0700）で、AI コンテナからは見えません。

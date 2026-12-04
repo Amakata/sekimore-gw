@@ -121,35 +121,53 @@ Each goes in a file of the project's, beside sgw's; commit them.
 isolation is shown, and asked about on this host, before `sgw recreate`, `sgw restart` and
 `sgw update --apply` act:
 
-- the gateway (`sekimore-gw`): its networks or `network_mode`, `cap_add`, `privileged`, ports
-  beyond loopback, writable or host-sensitive mounts, an environment variable sgw sets with
-  another value or a new `SEKIMORE_*` one, its image, entrypoint, command or build
-- dev and every other service: host-sensitive mounts (`/`, `/etc`, `/root`, `/var/run`, `/run`,
-  `docker.sock`, your home, a `.ssh` / `.aws` / `.gnupg` / `.docker` / `.kube` directory, a
-  directory above the project), the gateway's volumes, `volumes_from`, `privileged`, networks
-  beyond sgw's (every network of a service of your own), `network_mode`, `pid` and ports
-- a network sgw defines, defined otherwise
+- the gateway (`sekimore-gw`): any setting that is not as in sgw's own files, added or removed
+- dev and every other service:
+  - a file of the host's, outside the project's root (links resolved): a bind, a volume on a
+    device, an `env_file`, the file of a `secrets` / `configs` entry or a host environment
+    variable it reads, a build's context, extra context or Dockerfile
+  - `privileged`, `cap_add` / `cap_drop`, devices, `pid`, `ipc`, `network_mode`,
+    `security_opt`, `sysctls`, DNS and `extra_hosts`, ports, `volumes_from`, and its networks
+    (an alias or a fixed address included); a removed one counts too
+  - the gateway's volumes
+- the networks' definitions
+- a service of your own that is only on `internal-net`, as it is, with none of the above (a
+  database, say) is not asked about
 
 They are compared with sgw's own files at the project's pins (`docker compose config` of both),
-so an edit to sgw's files counts the same. One line a setting, the sgw line it replaces above it:
+so an edit to sgw's files counts the same. sgw's files are read with no variable of the project's
+`.env` but `DEVCONTAINER_ID`, and that one as this host first saw it: a variable `.env` sets for
+the gateway (`SEKIMORE_AGENT_SOCK`, say) is a difference, asked once. One line a setting, what
+goes (`-`) above what comes (`+`), control characters shown as `\u{1b}`:
 
 ```
 Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
-  - sekimore-gw ports 127.0.0.1:8080->8080/tcp
-  + sekimore-gw ports 0.0.0.0:8080->8080/tcp
+  - sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+  + sekimore-gw ports {"mode":"ingress","protocol":"tcp","published":"8080","target":8080}
 Approve these settings for example? [y/N]
 ```
 
-- The approval is kept in the gateway's data volume, beside its other tables, and in the audit
-  log (who approved, the settings, the hash). It is asked again only when the settings change
+- The approval is signed with a key only this host has: `~/.config/sgw/approvals.key`
+  (`$XDG_CONFIG_HOME/sgw/` when set), made the first time it is needed, mode 0600, mounted
+  nowhere. It is kept in the gateway's data volume and in the audit log (who approved, the
+  settings, the hash), and asked again only when the settings change
+- A row in the gateway's database without this host's signature for this project is no
+  approval: dev can reach that database, and can work out the hash, but not the signature
 - Without a terminal the command stops and names the step: the same command with
   `--approve <hash>`. `sgw update --yes` does not approve
-- `sgw verify` fails on settings not approved and warns on approved ones
+- `sgw verify` fails on settings not approved, warns on approved ones, and fails when a
+  running container was not made from the compose files as they are now (a Rebuild Container
+  with other files, say)
 - Nothing beyond sgw's own files: nothing is shown or asked
 - sgw reads the approvals with a container of its own on the data volume sgw's files give the
   gateway, never from the running gateway, and only while the running gateway's `/data` is that
-  volume: a `compose.local.yml` that moves the gateway's `/data` brings no approvals with it. One
-  that cannot be read is no approval
+  volume. One that cannot be read is no approval
+
+Beside the key, sgw also keeps (signed) what it wrote for each project and the
+`devcontainer.local.json` you confirmed. `sgw update` shows a change against that, not against
+devcontainer.json on disk, so files written in dev to agree with each other are still shown and
+asked about; `sgw check` and `sgw recreate` say when they are not as confirmed or written on this
+host. On another host (or another clone) the first `sgw update --apply` asks once.
 
 The gateway's Web UI shows them read only, in its Approvals tab: per project, the settings sgw last
 saw against its own files, each recorded approval (when, by whom, its lines) and whether it is still
