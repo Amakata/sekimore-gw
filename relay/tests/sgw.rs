@@ -117,9 +117,10 @@ case "$*" in *SEKIMORE_CONFIG_PATH*) printf '%b' "${{FAKE_CONFIG:-}}"; exit 0 ;;
 case "$*" in *"config --format json"*|*"config --services"*)
   [ -n "${{FAKE_COMPOSE_FAIL:-}}" ] && {{ echo "no configuration file provided: not found" >&2; exit 1; }} ;; esac
 case "$*" in *"config --services"*) printf '%b' "${{FAKE_SERVICES:-}}"; exit 0 ;; esac
-# #741: `sgw update --migrate --apply` compares the files it would write (named .sgw-migrate.*)
-# with the project's own; FAKE_COMPOSE_JSON_AFTER is what compose says of the first
-case "$*" in *".sgw-migrate."*"config --format json"*)
+# #741: `sgw update --migrate --apply` compares the files it would write (in a directory
+# sgw-migrate-* of the host's) with the project's own; FAKE_COMPOSE_JSON_AFTER is what compose
+# says of the first
+case "$*" in *"/sgw-migrate-"*"config --format json"*)
   printf '%b' "${{FAKE_COMPOSE_JSON_AFTER:-${{FAKE_COMPOSE_JSON:-}}}}"; exit 0 ;; esac
 # #731: the compose as JSON; a sidecar's restart that fails
 case "$*" in *"config --format json"*) printf '%b' "${{FAKE_COMPOSE_JSON:-}}"; exit 0 ;; esac
@@ -5208,7 +5209,8 @@ fn migrate_shows_what_moves_and_writes_nothing() {
         "    ports: !override",
         "--- .devcontainer/Dockerfile.local",
         "ARG SGW_BASE\nFROM ${SGW_BASE}\n",
-        "--- .devcontainer/scripts/post-create.local.sh\nmake setup\n",
+        "--- .devcontainer/scripts/post-create.local.sh\n#!/bin/sh\n",
+        "set -e\nmake setup\n",
         "Nothing was written.",
     ] {
         assert!(stdout.contains(want), "missing {want:?} in {stdout}");
@@ -5262,11 +5264,14 @@ fn migrate_apply_writes_the_project_s_files_once_compose_agrees() {
         "{}",
         configs[0]
     );
+    // the new files from a directory of the host's, not the dev-writable workspace
     assert!(
-        configs[1].contains(&format!(
-            "-f {}",
-            dc.join(".sgw-migrate.compose.local.yml").display()
-        )),
+        configs[1].contains("/sgw-migrate-") && configs[1].contains("/compose.local.yml config"),
+        "{}",
+        configs[1]
+    );
+    assert!(
+        !configs[1].contains(&format!("-f {}", dc.join("compose.local.yml").display())),
         "{}",
         configs[1]
     );
@@ -5280,9 +5285,10 @@ fn migrate_apply_writes_the_project_s_files_once_compose_agrees() {
     let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
     assert!(local.contains("- NEW=1"), "{local}");
     assert!(dc.join("Dockerfile.local").is_file());
-    assert_eq!(
-        std::fs::read_to_string(dc.join("scripts/post-create.local.sh")).unwrap(),
-        "make setup\n"
+    let steps = std::fs::read_to_string(dc.join("scripts/post-create.local.sh")).unwrap();
+    assert!(
+        steps.starts_with("#!/bin/sh\n") && steps.ends_with("set -e\nmake setup\n"),
+        "{steps}"
     );
     let dlocal = std::fs::read_to_string(dc.join("devcontainer.local.json")).unwrap();
     assert!(dlocal.contains("\"example | Dev\""), "{dlocal}");
@@ -5431,4 +5437,126 @@ fn migrate_lists_what_it_cannot_move() {
     assert_eq!(code, Some(1));
     assert!(stderr.contains("Nothing was changed."), "{stderr}");
     assert!(!log(&f).contains("config --format json"));
+}
+
+/// What compose is compared on: only the compose file the change moves out of takes this
+/// version's template; an unedited one (an older release's, which `update` rewrites anyway) is
+/// read as it is, so sgw's own changes since are not taken for the project's.
+#[test]
+fn migrate_compares_an_unedited_compose_as_it_is() {
+    let f = fixture();
+    let dir = f._tmp.path().join("mig-dfonly");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let dc = dir.join(".devcontainer");
+    // an older release's compose, as that release recorded it: not an edit
+    let compose = dc.join("docker-compose.yml");
+    let older = std::fs::read_to_string(&compose)
+        .unwrap()
+        .replace("\"127.0.0.1:8080:8080\"", "\"8080:8080\"");
+    std::fs::write(&compose, &older).unwrap();
+    record(&dir, ".devcontainer/docker-compose.yml", &sha(&older));
+    let df = dc.join("Dockerfile");
+    let text = std::fs::read_to_string(&df).unwrap();
+    std::fs::write(&df, format!("{text}RUN echo mine\n")).unwrap();
+    let (code, stdout, stderr) = migrate(
+        &f,
+        &dir,
+        &["update", "--migrate", "--apply"],
+        &[("FAKE_COMPOSE_JSON", COMPOSE_JSON)],
+    );
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let log = log(&f);
+    let after = log
+        .lines()
+        .filter(|l| l.contains("config --format json"))
+        .nth(1)
+        .unwrap_or_else(|| panic!("{log}"))
+        .to_string();
+    assert!(
+        after.contains(&format!("-f {}", compose.display())),
+        "the project's own compose file: {after}"
+    );
+}
+
+/// A change devcontainer.local.json cannot carry (a protected setting) is listed, the rest moves,
+/// and the file stays an edit: the next update stops on it instead of dropping it.
+#[test]
+fn migrate_leaves_a_file_with_an_unmoved_change_as_an_edit() {
+    let f = fixture();
+    let dir = f._tmp.path().join("mig-protected");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let dcj = dir.join(".devcontainer/devcontainer.json");
+    let text = std::fs::read_to_string(&dcj).unwrap();
+    std::fs::write(
+        &dcj,
+        text.replace(
+            "\"sgw-sample | Secure Dev Environment\"",
+            "\"example | Dev\"",
+        )
+        .replace(
+            "\"postStartCommand\": \"sgw-post-start\"",
+            "\"postStartCommand\": \"sgw-post-start && make\"",
+        ),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = migrate(&f, &dir, &["update", "--migrate", "--apply"], &[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("postStartCommand: changed — NOT moved"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(".devcontainer/devcontainer.json stays an edit of sgw's file"),
+        "{stdout}"
+    );
+    assert!(
+        std::fs::read_to_string(dir.join(".devcontainer/devcontainer.local.json"))
+            .unwrap()
+            .contains("example | Dev")
+    );
+    let (code, _, stderr) = migrate(&f, &dir, &["update", "--apply", "--offline"], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(".devcontainer/devcontainer.json"),
+        "{stderr}"
+    );
+    assert!(std::fs::read_to_string(&dcj).unwrap().contains("&& make"));
+}
+
+/// A project whose sgw.toml is from before #740 (one top-level version): the migration writes the
+/// pinned shape, and the update after it goes through.
+#[test]
+fn migrate_on_a_project_from_before_the_pin() {
+    let f = fixture();
+    let dir = f._tmp.path().join("mig-legacy");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    legacy_toml(&dir, env!("CARGO_PKG_VERSION"));
+    let df = dir.join(".devcontainer/Dockerfile");
+    let text = std::fs::read_to_string(&df).unwrap();
+    std::fs::write(&df, format!("{text}RUN echo mine\n")).unwrap();
+    let (code, stdout, stderr) = migrate(
+        &f,
+        &dir,
+        &["update", "--migrate", "--apply"],
+        &[("FAKE_COMPOSE_JSON", COMPOSE_JSON)],
+    );
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    assert!(toml.contains("[sekimore]\nversion = "), "{toml}");
+    let (code, stdout, stderr) = migrate(&f, &dir, &["update", "--apply", "--offline"], &[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let (_, stdout, _) = migrate(&f, &dir, &["update", "--offline"], &[]);
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
 }

@@ -57,6 +57,12 @@ const MARKED: &[&str] = &[
     "image",
     "entrypoint",
     "command",
+    "group_add",
+    "user",
+    "sysctls",
+    "dns_search",
+    "dns_opt",
+    "runtime",
 ];
 
 /// One line of what `--migrate` found.
@@ -146,8 +152,13 @@ fn reset_but_new_in_741(
 fn marked(path: &[String]) -> bool {
     let gw = path.len() >= 2 && path[0] == "services" && path[1] == super::docker::GATEWAY;
     let new_service = path.len() == 2 && path[0] == "services";
+    // a top-level network or volume, at any depth: a driver option can bridge a network out or
+    // bind a host path (`type: none, o: bind, device: /`)
     gw || new_service
-        || (path.len() == 1 && path[0] == "networks")
+        || matches!(
+            path.first().map(String::as_str),
+            Some("networks" | "volumes")
+        )
         || path
             .get(2)
             .is_some_and(|k| path[0] == "services" && MARKED.contains(&k.as_str()))
@@ -224,7 +235,15 @@ fn compose_diff(
                     if extra.is_empty() {
                         return None;
                     }
-                    note(path, Kind::Added, notes);
+                    // a key sgw's file has, with another value, is a change
+                    let changed = extra
+                        .iter()
+                        .any(|v| bk.iter().any(|(k, _)| *k == env_key(v)));
+                    note(
+                        path,
+                        if changed { Kind::Changed } else { Kind::Added },
+                        notes,
+                    );
                     return Some(Value::Sequence(extra));
                 }
             } else if b.iter().all(|v| c.contains(v)) {
@@ -291,16 +310,27 @@ fn json_diff(
             .any(|p| p.len() == path.len() && p.iter().zip(path).all(|(a, b)| a == b))
     };
     let note = |path: &[String], kind: Kind, notes: &mut Vec<Note>| {
-        // dockerComposeFile is sgw's layout, which every project from before #741 differs in
-        if !path_is(path, &["dockerComposeFile"]) {
-            notes.push(Note {
-                path: path.join("."),
-                kind,
-                marked: false,
-            })
-        }
+        notes.push(Note {
+            path: path.join("."),
+            kind,
+            marked: false,
+        })
     };
     if base == cur {
+        return None;
+    }
+    // every project from before #741 lacks compose.local.yml there: that alone is sgw's layout
+    if path_is(path, &["dockerComposeFile"]) {
+        let without: Option<Vec<Value>> = base.as_sequence().map(|b| {
+            b.iter()
+                .filter(|v| v.as_str() != Some(local::COMPOSE_LOCAL_NAME))
+                .cloned()
+                .collect()
+        });
+        if without.as_ref() == cur.as_sequence() {
+            return None;
+        }
+        note(path, Kind::Protected, notes);
         return None;
     }
     if protected(path) {
@@ -365,7 +395,13 @@ pub fn dockerfile_on_sgw_base(text: &str) -> Option<String> {
     let needle = format!("{}:", super::update::BASE_IMAGE);
     let mut out = String::with_capacity(text.len() + 32);
     let mut found = false;
+    // an ARG a FROM reads has to come before the first FROM: after it, it is a stage's own
+    let mut arg_done = false;
     for line in text.split_inclusive('\n') {
+        if !arg_done && line.split_whitespace().next() == Some("FROM") {
+            out.push_str("ARG SGW_BASE\n");
+            arg_done = true;
+        }
         let words: Vec<&str> = line.split_whitespace().collect();
         let image_at = words
             .iter()
@@ -376,9 +412,6 @@ pub fn dockerfile_on_sgw_base(text: &str) -> Option<String> {
             (Some(&"FROM"), Some(i)) if words[i].starts_with(&needle) => {
                 let mut rest: Vec<&str> = words.clone();
                 rest[i] = "${SGW_BASE}";
-                if !found {
-                    out.push_str("ARG SGW_BASE\n");
-                }
                 out.push_str(&rest.join(" "));
                 out.push('\n');
                 found = true;
@@ -406,7 +439,21 @@ fn appended(template: &str, cur: &str) -> Option<String> {
     let c: Vec<&str> = cur.lines().collect();
     let last_shared = c.iter().rposition(|l| t.contains(l))?;
     let (head, tail) = c.split_at(last_shared + 1);
-    if head.iter().any(|l| !t.contains(l)) {
+    // the head is the template's lines in the template's order, none left out but what #741
+    // added (the header and the call of post-create.local.sh), which an older file lacks
+    let mut ti = t.iter().peekable();
+    for l in head {
+        loop {
+            let want = ti.next()?;
+            if want == l {
+                break;
+            }
+            if !new_in_741_line(want) {
+                return None;
+            }
+        }
+    }
+    if ti.any(|l| !new_in_741_line(l) && !l.trim().is_empty()) {
         return None;
     }
     let tail: Vec<&str> = tail.to_vec();
@@ -414,6 +461,20 @@ fn appended(template: &str, cur: &str) -> Option<String> {
         return None;
     }
     Some(tail.join("\n") + "\n")
+}
+
+/// A line of post-create.sh that #741 added: an older file may lack it without having been
+/// edited.
+fn new_in_741_line(line: &str) -> bool {
+    let l = line.trim();
+    l.is_empty()
+        || l.starts_with("# Written by sgw")
+        || l.starts_with("# post-create.local.sh beside it")
+        || l.starts_with("# The project's own steps (#741)")
+        || l.starts_with("# interpreter when it is executable")
+        || l.contains("local_steps")
+        || l == "fi"
+        || l.starts_with("echo \"✅ post-create done")
 }
 
 /// What `--migrate` would do: the project's files as they would be, and what it found.
@@ -492,8 +553,15 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
                     plan.devcontainer_local =
                         Some(format!("{}\n", serde_json::to_string_pretty(&merged)?));
                 }
+                // a change the local file cannot carry stays an edit: the next update stops on
+                // it again rather than drop it without --force
+                let all_moved = !notes
+                    .iter()
+                    .any(|n| matches!(n.kind, Kind::Removed | Kind::Protected));
                 plan.moves.push((path, local::DEVCONTAINER_LOCAL, notes));
-                plan.settled.push(path);
+                if all_moved {
+                    plan.settled.push(path);
+                }
             }
             ".devcontainer/Dockerfile" => {
                 if root.join(local::DOCKERFILE_LOCAL).exists() {
@@ -528,7 +596,9 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
             }
             ".devcontainer/scripts/post-create.sh" => match appended(tpl, &cur) {
                 Some(steps) if !root.join(local::POST_CREATE_LOCAL).exists() => {
-                    plan.post_create_local = Some(steps);
+                    plan.post_create_local = Some(format!(
+                        "#!/bin/sh\n# Moved here from post-create.sh by `sgw update --migrate` (#741); sgw never\n# writes this file. post-create.sh runs it last.\nset -e\n{steps}"
+                    ));
                     plan.moves
                         .push((path, local::POST_CREATE_LOCAL, Vec::new()));
                     plan.settled.push(path);
@@ -562,6 +632,15 @@ pub fn plan(root: &Path, edited: &[&'static str]) -> anyhow::Result<Plan> {
             }
         };
         let only_comments = parsed.is_null();
+        if !only_comments {
+            plan.not_moved.push((
+                local::COMPOSE_LOCAL,
+                crate::i18n::tf(
+                    "sgw.migrate.comments_lost",
+                    &[("file", local::COMPOSE_LOCAL)],
+                ),
+            ));
+        }
         let mut merged = parsed;
         merge_yaml(&mut merged, &fragment);
         let body = serde_yaml_ng::to_string(&merged)?;
@@ -587,6 +666,31 @@ pub fn effective(json: &str) -> anyhow::Result<serde_json::Value> {
             args.remove("SGW_BASE");
             if args.is_empty() {
                 build.remove("args");
+            }
+        }
+    }
+    // lists whose order means nothing to Compose: a project's line in the middle of one comes
+    // out of compose.local.yml at its end
+    const UNORDERED: &[&str] = &[
+        "volumes",
+        "ports",
+        "cap_add",
+        "cap_drop",
+        "devices",
+        "extra_hosts",
+        "security_opt",
+        "group_add",
+        "expose",
+    ];
+    if let Some(services) = v.get_mut("services").and_then(|s| s.as_object_mut()) {
+        for svc in services.values_mut() {
+            let Some(svc) = svc.as_object_mut() else {
+                continue;
+            };
+            for key in UNORDERED {
+                if let Some(list) = svc.get_mut(*key).and_then(|l| l.as_array_mut()) {
+                    list.sort_by_key(|item| item.to_string());
+                }
             }
         }
     }
@@ -640,8 +744,20 @@ fn note_line(n: &Note) -> String {
     format!("{mark}{}: {}", n.path, crate::i18n::t(word))
 }
 
-/// The temporary name a file gets beside the real one while `--apply` compares.
-const TRIAL: &str = ".sgw-migrate.";
+/// A new directory of this host's own (mode 0700) for the files `--apply` compares.
+fn trial_dir() -> anyhow::Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    for n in 0..100u32 {
+        let dir = base.join(format!("sgw-migrate-{}-{n}", std::process::id()));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("no directory for the comparison under {}", base.display())
+}
 
 /// `sgw update --migrate [--apply]`.
 pub fn run(
@@ -699,15 +815,17 @@ pub fn run(
         for n in notes {
             println!("      {}", note_line(n));
         }
+        if !plan.settled.contains(from) {
+            println!("      {}", tf("sgw.migrate.kept_edited", &[("file", from)]));
+        }
     }
     for (_, line) in &plan.not_moved {
         println!("  {line}");
     }
-    if plan
-        .moves
-        .iter()
-        .any(|(_, _, n)| n.iter().any(|n| n.kind == Kind::Reset))
-    {
+    if plan.moves.iter().any(|(_, _, n)| {
+        n.iter()
+            .any(|n| matches!(n.kind, Kind::Reset | Kind::Changed | Kind::Replaced))
+    }) {
         println!("{}", t("sgw.migrate.reset_note"));
     }
     if plan
@@ -750,20 +868,35 @@ pub fn run(
         return Ok(0);
     }
 
-    // ---- apply: the effective compose settings first, with the files side by side ----
+    // ---- apply: the effective compose settings first ----
+    // The files to compare go to a directory of this host's own, not beside the project's:
+    // .devcontainer/ is in the workspace, which dev can write between the write and the read.
+    // Compose reads relative paths in them against --project-directory, so the result is the
+    // same as beside them. Only the files the change moves out of take this version's template:
+    // an unedited one is rewritten by `sgw update` anyway, and its change is sgw's
     if let Some(new_local) = &plan.compose_local {
         let dir = &project.compose_dir;
-        let mut trial: Vec<(std::path::PathBuf, String)> = vec![(
-            dir.join(format!("{TRIAL}{}", local::COMPOSE_LOCAL_NAME)),
-            new_local.clone(),
-        )];
+        let scratch = trial_dir()?;
+        let mut trial: Vec<(std::path::PathBuf, String)> =
+            vec![(scratch.join(local::COMPOSE_LOCAL_NAME), new_local.clone())];
+        let mut after: Vec<String> = Vec::new();
         for name in ["docker-compose.yml", "docker-compose.relay.yml"] {
-            let want = super::templates::template_of(&format!(".devcontainer/{name}"));
-            trial.push((
-                dir.join(format!("{TRIAL}{name}")),
-                render(want, &cur_gw, &cur_base, debian),
-            ));
+            let rel = format!(".devcontainer/{name}");
+            if plan.settled.contains(&rel.as_str()) {
+                let want = super::templates::template_of(&rel);
+                let path = scratch.join(name);
+                after.push(path.display().to_string());
+                trial.push((path, render(want, &cur_gw, &cur_base, debian)));
+            } else if dir.join(name).is_file() {
+                after.push(dir.join(name).display().to_string());
+            }
         }
+        after.push(
+            scratch
+                .join(local::COMPOSE_LOCAL_NAME)
+                .display()
+                .to_string(),
+        );
         let before: Vec<String> = [
             "docker-compose.yml",
             "docker-compose.relay.yml",
@@ -773,14 +906,6 @@ pub fn run(
         .filter(|f| dir.join(f).is_file())
         .map(str::to_string)
         .collect();
-        let after: Vec<String> = [
-            "docker-compose.yml",
-            "docker-compose.relay.yml",
-            local::COMPOSE_LOCAL_NAME,
-        ]
-        .into_iter()
-        .map(|f| format!("{TRIAL}{f}"))
-        .collect();
         let compared = (|| -> anyhow::Result<Vec<String>> {
             for (path, content) in &trial {
                 std::fs::write(path, content)?;
@@ -789,9 +914,7 @@ pub fn run(
             let a = docker.compose_config(dir, &after)?;
             Ok(differences(&effective(&b)?, &effective(&a)?))
         })();
-        for (path, _) in &trial {
-            let _ = std::fs::remove_file(path);
-        }
+        let _ = std::fs::remove_dir_all(&scratch);
         match compared {
             Err(e) => {
                 return refuse(tf(
@@ -876,7 +999,17 @@ mod tests {
             d,
             "services:\n  dev:\n    environment:\n    - B=3\n    - C=4\n"
         );
+        // B is sgw's, with another value: a change
+        assert_eq!(notes[0].kind, Kind::Changed);
+        let (_, notes) = diff(
+            BASE,
+            &BASE.replace("      - B=2\n", "      - B=2\n      - C=4\n"),
+        );
         assert_eq!(notes[0].kind, Kind::Added);
+        // under a top-level network or volume, at any depth: marked
+        let nets = "networks:\n  internet:\n    driver: bridge\n";
+        let (_, notes) = diff(nets, &format!("{nets}    driver_opts:\n      x: y\n"));
+        assert!(notes[0].marked, "{notes:?}");
         // a volume added: only it
         let (d, _) = diff(
             BASE,
@@ -994,6 +1127,17 @@ mod tests {
             !kinds.iter().any(|(p, _)| p == "dockerComposeFile"),
             "{kinds:?}"
         );
+        // a compose file of the project's own in the list: said, not dropped
+        let extra = tpl.replace(", \"compose.local.yml\"]", ", \"docker-compose.db.yml\"]");
+        let mut notes = Vec::new();
+        json_diff(
+            &local::parse_jsonc(tpl).unwrap(),
+            &local::parse_jsonc(&extra).unwrap(),
+            &mut Vec::new(),
+            &mut notes,
+        );
+        assert_eq!(notes[0].path, "dockerComposeFile");
+        assert_eq!(notes[0].kind, Kind::Protected);
         // and what it moves generates cleanly
         let local_text = serde_json::to_string(&d).unwrap();
         assert!(local::generate(tpl, Some(&local_text)).is_ok());
@@ -1004,7 +1148,7 @@ mod tests {
         let df = "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/amakata/sgw-lang-php:8.3.26-1-bookworm AS php\nFROM ghcr.io/amakata/sgw-devcontainer-base:0.3.1-trixie AS dev\nRUN true\n";
         assert_eq!(
             dockerfile_on_sgw_base(df).unwrap(),
-            "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/amakata/sgw-lang-php:8.3.26-1-bookworm AS php\nARG SGW_BASE\nFROM ${SGW_BASE} AS dev\nRUN true\n"
+            "# syntax=docker/dockerfile:1.7\nARG SGW_BASE\nFROM ghcr.io/amakata/sgw-lang-php:8.3.26-1-bookworm AS php\nFROM ${SGW_BASE} AS dev\nRUN true\n"
         );
         assert_eq!(dockerfile_on_sgw_base("FROM debian\n"), None);
         let flags = "FROM --platform=linux/amd64 ghcr.io/amakata/sgw-devcontainer-base:0.3.1\n";
@@ -1016,6 +1160,18 @@ mod tests {
 
     #[test]
     fn steps_appended_to_post_create_move_and_others_do_not() {
+        // a line of the template taken out is not an addition at the end
+        let tpl0 = "#!/bin/zsh\nset -e\necho start\necho done\n";
+        assert_eq!(
+            appended(tpl0, "#!/bin/zsh\necho start\necho done\nmake setup\n"),
+            None
+        );
+        // an older file without what #741 added to the template: its steps still move
+        let tpl741 = "#!/bin/zsh\n# Written by sgw: `sgw update` rewrites this file. Do not edit it.\nset -e\necho start\nlocal_steps=x\nif [ -x \"$local_steps\" ]; then\nfi\n";
+        assert_eq!(
+            appended(tpl741, "#!/bin/zsh\nset -e\necho start\nmake setup\n").as_deref(),
+            Some("make setup\n")
+        );
         let tpl = "#!/bin/zsh\nset -e\necho start\necho done\n";
         assert_eq!(
             appended(
@@ -1037,6 +1193,16 @@ mod tests {
         let before = r#"{"services":{"dev":{"build":{"context":"/p/.devcontainer","dockerfile":"Dockerfile"},"environment":{"A":"1"}}}}"#;
         let after = r#"{"services":{"dev":{"build":{"context":"/p/.devcontainer","dockerfile":"Dockerfile.local","args":{"SGW_BASE":"b"}},"environment":{"A":"1"}}}}"#;
         assert_eq!(effective(before).unwrap(), effective(after).unwrap());
+        // a volume in the middle comes out of compose.local.yml at the end: the same
+        let mid =
+            r#"{"services":{"dev":{"volumes":[{"target":"/a"},{"target":"/b"},{"target":"/c"}]}}}"#;
+        let end =
+            r#"{"services":{"dev":{"volumes":[{"target":"/a"},{"target":"/c"},{"target":"/b"}]}}}"#;
+        assert_eq!(effective(mid).unwrap(), effective(end).unwrap());
+        // dns keeps its order
+        let d1 = r#"{"services":{"dev":{"dns":["1.1.1.1","127.0.0.1"]}}}"#;
+        let d2 = r#"{"services":{"dev":{"dns":["127.0.0.1","1.1.1.1"]}}}"#;
+        assert_ne!(effective(d1).unwrap(), effective(d2).unwrap());
         let other = after.replace("\"A\":\"1\"", "\"A\":\"2\"");
         assert_eq!(
             differences(&effective(before).unwrap(), &effective(&other).unwrap()),

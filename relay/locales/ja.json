@@ -668,7 +668,7 @@
   "sgw.migrate.k_reset": "削除 — 改めて消す（!reset）",
   "sgw.migrate.k_removed": "削除 — 移さない: local のファイルは足すことしかできず、sgw のファイルとともに戻る",
   "sgw.migrate.k_protected": "変更 — 移さない: sgw が固定する設定（docs/template.ja.md）",
-  "sgw.migrate.reset_note": "削除は、あなたのものか、あなたのファイルの版より後の sgw の雛形の変更か、sgw には見分けられない。sgw の変更なら、移したあとで compose.local.yml からその行を外す。",
+  "sgw.migrate.reset_note": "削除や変更は、あなたのものか、あなたのファイルの版より後の sgw の雛形の変更（取り込んでいないもの）か、sgw には見分けられない。sgw の変更なら、移したあとで compose.local.yml からその行を外す。外さないと古い値が残る。",
   "sgw.migrate.marked_note": "⚠ はゲートウェイ・ネットワーク・権限の変更。移す前に読む。",
   "sgw.migrate.next_apply": "何も書いていない。sgw update --migrate --apply が上のファイルを書く（docker compose config で実際の設定が変わらないことを確かめてから）。",
   "sgw.migrate.compare_failed": "実際の compose の設定を比べられなかった（docker compose config）: {error}",
@@ -679,5 +679,7 @@
   "sgw.migrate.dockerfile_no_base": "{file} は sgw-devcontainer-base から作っていない: 手で Dockerfile.local に移す（docs/template.ja.md）",
   "sgw.migrate.post_create_by_hand": "{file}: 末尾以外も変わっている — 移さない: 手順を {local} に手で書く",
   "sgw.migrate.by_hand": "{file}: 移さない — 変更を {local} に手で写す",
-  "sgw.migrate.nowhere": "{file}: 移さない — 代わりになるプロジェクトのファイルは無い。変更が要るなら控えておく"
+  "sgw.migrate.nowhere": "{file}: 移さない — 代わりになるプロジェクトのファイルは無い。変更が要るなら控えておく",
+  "sgw.migrate.kept_edited": "{file} は sgw のファイルの編集のまま残る: 移さない行を読んだら、sgw update --apply --force で上書きする",
+  "sgw.migrate.comments_lost": "{file} にはすでに設定があり、それと移すものとで書き直す。コメントは残らない"
 }

@@ -668,7 +668,7 @@
   "sgw.migrate.k_reset": "removed — removed again (!reset)",
   "sgw.migrate.k_removed": "removed — NOT moved: the local file can only add; it comes back with sgw's file",
   "sgw.migrate.k_protected": "changed — NOT moved: sgw keeps this setting (docs/template.md)",
-  "sgw.migrate.reset_note": "A removal is yours, or a change of sgw's template since the version your file came from: sgw cannot tell. Where it is sgw's, take its line out of compose.local.yml after the move.",
+  "sgw.migrate.reset_note": "A removal or a change is yours, or a change of sgw's template since the version your file came from, which you never took: sgw cannot tell. Where it is sgw's, take its line out of compose.local.yml after the move, or the old value stays.",
   "sgw.migrate.marked_note": "⚠ marks a change to the gateway, to networking or to privileges: read it before you move it.",
   "sgw.migrate.next_apply": "Nothing was written. sgw update --migrate --apply writes the files above, after checking with docker compose config that the effective settings stay the same.",
   "sgw.migrate.compare_failed": "Could not compare the effective compose settings (docker compose config): {error}",
@@ -679,5 +679,7 @@
   "sgw.migrate.dockerfile_no_base": "{file} does not build on sgw-devcontainer-base: move it to Dockerfile.local by hand (docs/template.md)",
   "sgw.migrate.post_create_by_hand": "{file}: changed elsewhere than at its end — NOT moved: put your steps in {local} by hand",
   "sgw.migrate.by_hand": "{file}: NOT moved — copy your change into {local} by hand",
-  "sgw.migrate.nowhere": "{file}: NOT moved — nothing of the project's replaces it; keep a copy of your change if you need it"
+  "sgw.migrate.nowhere": "{file}: NOT moved — nothing of the project's replaces it; keep a copy of your change if you need it",
+  "sgw.migrate.kept_edited": "{file} stays an edit of sgw's file: once you have read the lines NOT moved, sgw update --apply --force overwrites it",
+  "sgw.migrate.comments_lost": "{file} has settings of its own already: it is written again with them and the moved ones, and its comments are not kept"
 }
