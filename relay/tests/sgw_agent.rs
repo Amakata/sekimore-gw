@@ -160,3 +160,64 @@ async fn help_names_the_binary_and_the_alias_prints_the_same() {
     assert_eq!(code, 0);
     assert!(out.contains("Usage: sgw-agent whoami"), "{out}");
 }
+
+/// #760: `sgw verify`'s API probe, the script as it runs in its container, with the real
+/// `sgw-agent`: dev's token, expired, is renewed with the public half of the key that came on
+/// stdin, as dev's own `sgw-agent` would, and the command answers. The private half does not
+/// stay, and the renewed token is written only to the probe's own env file.
+#[cfg(feature = "host")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_verify_api_probe_renews_an_expired_token_as_dev_would() {
+    use sekimore_relay::host::probe::AGENT;
+    use std::io::Write;
+    let f = start_api(project_case_a(&["pr:create"]), BootstrapMode::Auto, true).await;
+    let keys = tempfile::tempdir().unwrap();
+    let key = keys.path().join("id_ed25519");
+    let st = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let private = std::fs::read(&key).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_sgw-agent"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut c = Command::new("/bin/sh");
+    c.args(["-c", AGENT, "sh", "whoami"])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("TMPDIR", tmp.path())
+        .env("HOME", tmp.path())
+        .env("SEKIMORE_LANG", "en")
+        .env("SEKIMORE_ENV_OVERRIDE", "1")
+        .env("SEKIMORE_ENDPOINT", format!("http://{}", f.addr))
+        .env("SEKIMORE_RELAYS_FILE", tmp.path().join("relays.json"))
+        .env("SEKIMORE_TOKEN", "skm_stale")
+        .env("SEKIMORE_TOKEN_EXPIRES", "2020-01-01T00:00:00Z")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = c.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(&private).unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let (said, err) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "stdout: {said}\nstderr: {err}");
+    assert!(
+        err.contains("sgw-agent: project token was expired; obtained a new one"),
+        "{err}"
+    );
+    assert!(said.contains("case-a"), "{said}");
+    assert!(!tmp.path().join("k").exists());
+    let env = std::fs::read_to_string(tmp.path().join("env")).unwrap();
+    assert!(env.contains("SEKIMORE_TOKEN=skm_"), "{env}");
+}

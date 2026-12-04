@@ -326,6 +326,9 @@ pub const IN_CONTAINER_LIMIT: &str =
 pub const READ_GATEWAY_CONFIG: &str =
     r#"f="${SEKIMORE_CONFIG_PATH:-/etc/sekimore/config.yml}"; [ -e "$f" ] || exit 0; cat "$f""#;
 
+/// #760: the most [`Docker::copy_out`] reads: a key or an env file is a few kilobytes.
+pub const COPY_OUT_MAX: u64 = 1024 * 1024;
+
 /// #760: the one regular file in a tar stream as `docker cp … -` writes it (ustar; a pax or GNU
 /// long-name header before it is skipped), or None when its first entry is anything else or the
 /// stream is cut short.
@@ -761,13 +764,27 @@ impl Docker {
     /// container's filesystem from the Docker side and runs nothing in it. Ok(None) when there
     /// is no regular file there: none at all, a directory, or a symbolic link (the archive holds
     /// the link, not what it points at).
+    /// What is there is the container's to choose, so at most [`COPY_OUT_MAX`] of it is read.
     pub fn copy_out(&self, cid: &str, path: &str) -> anyhow::Result<Option<Vec<u8>>> {
-        let o = self
+        use std::io::Read;
+        let mut child = self
             .cmd()
             .args(["cp", &format!("{cid}:{path}"), "-"])
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .with_context(|| format!("run {} cp", self.bin))?;
+        let mut tar = Vec::new();
+        if let Some(out) = child.stdout.take() {
+            out.take(COPY_OUT_MAX + 1).read_to_end(&mut tar)?;
+        }
+        if tar.len() as u64 > COPY_OUT_MAX {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("{path} in the container is larger than {COPY_OUT_MAX} bytes");
+        }
+        let o = child.wait_with_output()?;
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);
             let err_l = err.to_lowercase();
@@ -778,7 +795,7 @@ impl Docker {
             }
             bail!("{} cp {cid}:{path} failed: {}", self.bin, err.trim());
         }
-        Ok(file_in_tar(&o.stdout))
+        Ok(file_in_tar(&tar))
     }
 
     /// The gateway address of a Docker network (the bridge's `.1`), or None.
@@ -1402,6 +1419,16 @@ mod tests {
 
     /// A tar of what is at `name` under `dir`, as `tar` writes it (`format`: ustar, pax, gnu).
     fn tar_of(dir: &Path, name: &str, format: &str) -> Vec<u8> {
+        // bsdtar (macOS) calls GNU's format `gnutar`
+        let gnu = Command::new("tar")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU tar"));
+        let format = if format == "gnu" && !gnu {
+            "gnutar"
+        } else {
+            format
+        };
         let o = Command::new("tar")
             .args(["--format", format, "-cf", "-", "-C"])
             .arg(dir)

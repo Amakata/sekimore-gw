@@ -426,9 +426,26 @@ pub fn not_run(out: &Captured) -> Option<String> {
     })
 }
 
-/// The first line of what [`HTTPS`] got back, `<code> <x-squid-error>` as curl's
-/// `%{http_code} %header{x-squid-error}` wrote it: `000` without a status line.
-pub fn https_answer(response: &str) -> String {
+/// What [`HTTPS`] got back as curl's `%{http_code} %header{x-squid-error}` wrote it, with the
+/// exit status curl would have had. A status line is an answer whatever `openssl` exits with:
+/// it arrives only after the verified handshake, and a server that closes without a TLS
+/// close_notify can make `s_client` exit 1. Without one, `openssl`'s status, or curl's 52 (an
+/// empty reply) when that is 0.
+pub fn https_outcome(out: &Captured) -> (i32, String) {
+    let answer = https_answer(&out.stdout);
+    let code = if !answer.starts_with("000") {
+        0
+    } else if out.code == 0 {
+        52
+    } else {
+        out.code
+    };
+    (code, answer)
+}
+
+/// The status line and headers of [`HTTPS`]'s answer as `<code> <x-squid-error>`: `000`
+/// without a status line.
+fn https_answer(response: &str) -> String {
     let mut lines = response.lines();
     let code = lines
         .next()
@@ -472,6 +489,33 @@ mod tests {
         assert!(targets("").is_err());
         let none = CONFIG.replace("    repos:\n      - { name: o/r, mode: read-only }\n", "");
         assert!(targets(&none).unwrap_err().contains("no repository"));
+    }
+
+    /// The shipped configurations resolve on the host as in the gateway: the relay fixture, and
+    /// a project with an upstream proxy whose credential the host has no environment for; the
+    /// sample (git-relay commented out) and one without a relay section are said as such.
+    #[test]
+    fn the_shipped_configs_give_targets_on_the_host() {
+        let with_proxy = format!(
+            "{CONFIG}proxy:\n  enabled: true\n  upstream_proxy: proxy.example.com:3128\n  upstream_proxy_username: u\n"
+        );
+        for (name, text) in [
+            (
+                "with relay",
+                include_str!("../../tests/fixtures/config_with_relay.yml"),
+            ),
+            ("with an upstream proxy", with_proxy.as_str()),
+        ] {
+            let t = targets(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(plain_name(&t.repo), "{name}: {t:?}");
+            assert!(t.ssh_port > 0 && t.api_port > 0, "{name}: {t:?}");
+        }
+        for text in [
+            include_str!("../../../config/config.sample.yml"),
+            include_str!("../../tests/fixtures/config_without_relay.yml"),
+        ] {
+            assert!(targets(text).unwrap_err().contains("git-relay"));
+        }
     }
 
     #[test]
@@ -622,6 +666,22 @@ mod tests {
             },
         );
         assert!(a.join(" ").contains("--cap-drop ALL --security-opt no-new-privileges -e HOME=/tmp -e SEKIMORE_LANG=en --cap-add NET_ADMIN"));
+    }
+
+    #[test]
+    fn a_status_line_is_an_answer_whatever_openssl_exits_with() {
+        let c = |code, stdout: &str| Captured {
+            code,
+            stdout: stdout.into(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            https_outcome(&c(1, "HTTP/1.1 200 OK\r\n\r\n")),
+            (0, "200 ".to_string())
+        );
+        assert_eq!(https_outcome(&c(0, "")), (52, "000 ".to_string()));
+        assert_eq!(https_outcome(&c(1, "")), (1, "000 ".to_string()));
+        assert_eq!(https_outcome(&c(124, "garbage")), (124, "000 ".to_string()));
     }
 
     #[test]

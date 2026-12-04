@@ -4709,3 +4709,34 @@ fn a_dev_check_cut_short_fails_its_item() {
     );
     assert!(!stdout.contains("exactly one key"), "{stdout}");
 }
+
+/// #760: what dev has at the key's path is read as data, and only so much of it: a file root in
+/// dev made huge is refused, not loaded.
+#[test]
+fn a_huge_file_at_devs_key_path_is_refused() {
+    let f = fixture();
+    let r = dev_root(&f);
+    std::fs::write(
+        r.join("home/.ssh/sekimore/id_ed25519"),
+        vec![b'A'; 2 * 1024 * 1024],
+    )
+    .unwrap();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_FULL", "1")
+        .env("FAKE_DEV_ROOT", &r)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.lines().any(|l| l
+            == "❌ FAIL: /home/vscode/.ssh/sekimore/id_ed25519 in the container is larger than 1048576 bytes"),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l == "OK   dev: relay token (sekimore whoami) [dev.relay.api]"),
+        "{stdout}"
+    );
+}

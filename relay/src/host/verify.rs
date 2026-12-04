@@ -1790,7 +1790,7 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
         &[],
         &[],
     )?;
-    let answer = probe::https_answer(&out.stdout);
+    let (exit, answer) = probe::https_outcome(&out);
     let code = answer.split_whitespace().next().unwrap_or("").to_string();
     let why = out
         .stderr
@@ -1799,7 +1799,7 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
         .find(|l| !l.trim().is_empty())
         .map(|l| format!(": {}", l.trim()))
         .unwrap_or_default();
-    match https_verdict(out.code, &answer) {
+    match https_verdict(exit, &answer) {
         HttpsVerdict::Reached => ctx.ok(&format!(
             "{url} answered HTTP {code} (any status means the upstream was reached)"
         )),
@@ -1812,8 +1812,7 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
              sgw check (reach:) says which hop failed"
         )),
         HttpsVerdict::Cut => ctx.fail(&format!(
-            "{url} — no HTTP answer through the relay (openssl s_client exit {}{why}). {HTTPS_HINT}",
-            out.code
+            "{url} — no HTTP answer through the relay (openssl s_client exit {exit}{why}). {HTTPS_HINT}"
         )),
     }
     Ok(())
