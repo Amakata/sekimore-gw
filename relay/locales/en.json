@@ -680,6 +680,7 @@
   "sgw.migrate.k_conflict": "changed by you and by sgw since — NOT moved: compare the two and put yours in compose.local.yml by hand",
   "sgw.migrate.k_unsure": "removed or changed — NOT moved: sgw.toml does not say which template this file came from, so this may be sgw's change; put yours in compose.local.yml by hand",
   "sgw.migrate.dockerfile_needs_compose": "Dockerfile.local takes its base from SGW_BASE in {file}, which is moved together with it: move what is NOT moved from {file} by hand first",
+  "sgw.migrate.linked_dir": "{dir} is a link, in the workspace dev can write: nothing is written through it. Make it a directory again, then run this again",
   "sgw.migrate.compare_failed": "Could not compare the effective compose settings (docker compose config): {error}",
   "sgw.migrate.differs": "With the files above, the compose settings would differ from the project's here (docker compose config), so nothing was written. Move these by hand:",
   "sgw.migrate.same": "docker compose config: the settings are the same with the moved files, and the files written load.",

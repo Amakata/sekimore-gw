@@ -512,8 +512,10 @@ const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw upda
 /// The compose file at `path` as the template the project was given had it, at this version's
 /// pins: the release sgw.toml's `template` names, when the sha recorded for the file is that
 /// release's (as written, or with the pins moved, as `update::file_state` reads it). None when
-/// there is no record, or no such release here: sgw.toml is in the workspace, and a record that
-/// does not match is not trusted.
+/// there is no record, or no such release here. The check is of consistency, not of who wrote
+/// it: sgw.toml is in the workspace, and dev can name another release with its sha. That moves
+/// what is listed as the project's, which the operator reads before `--apply`; it reaches
+/// nothing compose.local.yml, which dev can write anyway, does not.
 fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
     use super::sgwtoml::sha256_hex;
     let r = recorded?;
@@ -529,6 +531,24 @@ fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<St
     matches.then(|| normalized(text))
 }
 
+/// `keys` taken out of a compose fragment, and the maps left empty by it.
+fn remove_at(v: &mut Value, keys: &[String]) {
+    let Some((first, rest)) = keys.split_first() else {
+        return;
+    };
+    let Value::Mapping(m) = v else { return };
+    if rest.is_empty() {
+        m.remove(first.as_str());
+        return;
+    }
+    if let Some(child) = m.get_mut(first.as_str()) {
+        remove_at(child, rest);
+        if child.as_mapping().is_some_and(|c| c.is_empty()) {
+            m.remove(first.as_str());
+        }
+    }
+}
+
 fn at_keys<'a>(v: &'a Value, keys: &[String]) -> Option<&'a Value> {
     keys.iter().try_fold(v, |v, k| match v {
         Value::Mapping(m) => m.get(k.as_str()),
@@ -542,6 +562,7 @@ pub fn plan(
     root: &Path,
     edited: &[&'static str],
     recorded: Option<&super::sgwtoml::SgwToml>,
+    local_text: Option<&str>,
 ) -> anyhow::Result<Plan> {
     use super::templates::template_of;
     let read = |p: &str| std::fs::read_to_string(root.join(p)).ok();
@@ -567,7 +588,26 @@ pub fn plan(
                     }
                 };
                 let mut notes = Vec::new();
-                let d = compose_diff(&base, &c, &mut Vec::new(), &mut notes);
+                let mut d = compose_diff(&base, &c, &mut Vec::new(), &mut notes);
+                // what the project changed as sgw did since (a port it had narrowed already, a
+                // key both removed) is neither the project's nor a conflict: this version has it
+                if old.is_some() {
+                    notes.retain(|n| {
+                        let same =
+                            !n.keys.is_empty() && at_keys(&c, &n.keys) == at_keys(&new, &n.keys);
+                        if same {
+                            if let Some(d) = d.as_mut() {
+                                remove_at(d, &n.keys);
+                            }
+                        }
+                        !same
+                    });
+                    if d.as_ref()
+                        .is_some_and(|d| d.as_mapping().is_some_and(|m| m.is_empty()))
+                    {
+                        d = None;
+                    }
+                }
                 for n in &mut notes {
                     if old.is_some() {
                         // sgw changed it too between the project's template and this one
@@ -603,8 +643,8 @@ pub fn plan(
                 };
                 let mut notes = Vec::new();
                 let d = json_diff(&b, &c, &mut Vec::new(), &mut notes);
-                let mut merged = match local::read_local(root) {
-                    Ok(Some(text)) => match local::parse_jsonc(&text) {
+                let mut merged = match local_text {
+                    Some(text) => match local::parse_jsonc(text) {
                         Ok(v) => v,
                         Err(e) => {
                             plan.blocked
@@ -612,11 +652,7 @@ pub fn plan(
                             continue;
                         }
                     },
-                    Ok(None) => Value::Mapping(Mapping::new()),
-                    Err(e) => {
-                        plan.blocked.push(e.line());
-                        continue;
-                    }
+                    None => Value::Mapping(Mapping::new()),
                 };
                 if let Some(d) = &d {
                     merge_yaml(&mut merged, d);
@@ -661,7 +697,7 @@ pub fn plan(
                 }
             }
             ".devcontainer/Dockerfile" => {
-                if root.join(local::DOCKERFILE_LOCAL).exists() {
+                if std::fs::symlink_metadata(root.join(local::DOCKERFILE_LOCAL)).is_ok() {
                     plan.blocked.push(crate::i18n::tf(
                         "sgw.migrate.dockerfile_local_exists",
                         &[("file", local::DOCKERFILE_LOCAL), ("from", path)],
@@ -695,7 +731,9 @@ pub fn plan(
                 plan.settled.push(path);
             }
             ".devcontainer/scripts/post-create.sh" => match appended(tpl, &cur) {
-                Some(steps) if !root.join(local::POST_CREATE_LOCAL).exists() => {
+                Some(steps)
+                    if std::fs::symlink_metadata(root.join(local::POST_CREATE_LOCAL)).is_err() =>
+                {
                     plan.post_create_local = Some(format!(
                         "#!/bin/sh\n# Moved here from post-create.sh by `sgw update --migrate` (#741); sgw never\n# writes this file. post-create.sh runs it last.\nset -e\n{steps}"
                     ));
@@ -858,7 +896,34 @@ fn note_line(n: &Note) -> String {
         Kind::Unsure => "sgw.migrate.k_unsure",
     };
     let mark = if n.marked { "⚠ " } else { "" };
-    format!("{mark}{}: {}", n.path, crate::i18n::t(word))
+    format!("{mark}{}: {}", shown(&n.path), crate::i18n::t(word))
+}
+
+/// Text of the project's as the terminal shows it: a control character (an escape sequence
+/// could hide a line the operator reads before `--apply`) as `?`, line breaks kept.
+fn shown(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The first directory between `root` and the file `rel` that is a link, if any.
+fn linked_dir(root: &Path, rel: &str) -> Option<String> {
+    let mut at = root.to_path_buf();
+    let parent = Path::new(rel).parent()?;
+    for part in parent.components() {
+        at.push(part);
+        if std::fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Some(at.strip_prefix(root).unwrap_or(&at).display().to_string());
+        }
+    }
+    None
 }
 
 /// A new directory of this host's own (mode 0700) for the files `--apply` compares.
@@ -929,7 +994,7 @@ pub fn run(
         println!("{}", t("sgw.migrate.none"));
         return Ok(0);
     }
-    let plan = plan(root, &edited, recorded.as_ref())?;
+    let plan = plan(root, &edited, recorded.as_ref(), local_text.as_deref())?;
 
     println!("{}", t("sgw.migrate.hdr"));
     for (from, to, notes) in &plan.moves {
@@ -969,7 +1034,7 @@ pub fn run(
     println!();
     for (path, content) in &writes {
         println!("--- {path}");
-        print!("{content}");
+        print!("{}", shown(content));
         if !content.ends_with('\n') {
             println!();
         }
@@ -1076,7 +1141,7 @@ pub fn run(
             Ok(diffs) if !diffs.is_empty() => {
                 eprintln!("{}", t("sgw.migrate.differs"));
                 for d in &diffs {
-                    eprintln!("  {d}");
+                    eprintln!("  {}", shown(d));
                 }
                 eprintln!("{}", t("sgw.update.unchanged"));
                 return Ok(1);
@@ -1084,13 +1149,17 @@ pub fn run(
             Ok(_) => println!("{}", t("sgw.migrate.same")),
         }
     }
+    // Every file written is in the workspace, which dev can write: none goes under a directory
+    // that is a link (checked before the first write), and each replaces a link at its name
+    // rather than writing where it points (`update::write_file`)
+    let mut dests: Vec<&str> = writes.iter().map(|(p, _)| *p).collect();
+    dests.extend(files.iter().map(|(tpl, ..)| tpl.path));
+    if let Some(link) = dests.iter().find_map(|p| linked_dir(root, p)) {
+        return refuse(tf("sgw.migrate.linked_dir", &[("dir", &link)]));
+    }
     // the project's files, compose.local.yml first (devcontainer.json lists it)
     for (path, content) in &writes {
-        let dest = root.join(path);
-        if let Some(d) = dest.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(&dest, content)?;
+        super::update::write_file(&root.join(path), content.as_bytes(), false)?;
         println!("{}", tf("sgw.update.wrote", &[("file", path)]));
     }
     // then sgw's files they moved out of, as this version has them at the project's pins, and
@@ -1114,12 +1183,7 @@ pub fn run(
             continue;
         };
         let content = render(&want, &cur_gw, &cur_base, debian);
-        let dest = root.join(rel);
-        std::fs::write(&dest, &content)?;
-        if tpl.executable {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
-        }
+        super::update::write_file(&root.join(rel), content.as_bytes(), tpl.executable)?;
         println!("{}", tf("sgw.update.wrote", &[("file", rel)]));
         // the bytes written, as `update::file_state` reads a record: sgw.toml's `template`
         // stays the project's, so a record at this version's pins would not be recognised by
@@ -1136,7 +1200,7 @@ pub fn run(
             local::sha_of(text),
         )]));
     }
-    std::fs::write(&toml_path, toml.render())?;
+    super::update::write_file(&toml_path, toml.render().as_bytes(), false)?;
     println!(
         "{}",
         tf("sgw.update.wrote", &[("file", super::sgwtoml::NAME)])
