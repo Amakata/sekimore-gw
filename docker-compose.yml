@@ -56,8 +56,9 @@ services:
       - INTERNET_NETWORK_NAME=${INTERNET_NETWORK_NAME:-internet}
       # With the relay: - SSH_AUTH_SOCK=/ssh-agent/agent.sock
     ports:
-      # Web UI
-      - "8080:8080"
+      # Web UI, on this host's loopback only: it answers without authentication.
+      # Another host port: "127.0.0.1:8090:8080"
+      - "127.0.0.1:8080:8080"
       # sekimore-relay (git over SSH :22, API :8420, 443 passthrough) is NOT published:
       # agents reach it over internal-net, and publishing 22 would collide with the host sshd.
     healthcheck:

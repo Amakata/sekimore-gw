@@ -327,10 +327,11 @@ pub fn down(docker: &Docker, project: &super::project::Project) -> anyhow::Resul
     docker.down(&project.compose_project_name())
 }
 
-/// The Web UI in a browser, at whatever host port the gateway publishes 8080 on.
+/// The Web UI in a browser, at whatever host port the gateway publishes 8080 on. 127.0.0.1, not
+/// localhost: the template publishes on IPv4 loopback only (#750), and localhost may try ::1 first.
 pub fn web(docker: &Docker) -> anyhow::Result<i32> {
     let port = docker.port(GATEWAY, 8080)?;
-    let url = format!("http://localhost:{port}");
+    let url = format!("http://127.0.0.1:{port}");
     println!("{url}");
     for opener in ["open", "xdg-open"] {
         if let Ok(st) = std::process::Command::new(opener).arg(&url).status() {

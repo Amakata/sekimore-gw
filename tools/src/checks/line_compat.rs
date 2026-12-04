@@ -122,6 +122,13 @@ pub const DELIBERATE: &[Deliberate] = &[
         ],
     },
     Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/docker-compose.yml",
+        why: "#750: the Web UI answers without authentication, so the host publishes it on its \
+              loopback only (\"127.0.0.1:8080:8080\"); `sgw verify` warns on a project that \
+              still publishes it on every interface",
+        lines: &["- \"8080:8080\""],
+    },
+    Deliberate {
         path: "relay/templates/devcontainer/.devcontainer/scripts/post-create.sh",
         why: "#377: 0.3 drops the installs-default restore (0.2.87's comment says so); only a \
               Dockerfile from before 0.2.73's template stages a copy, and UPGRADING's \"What does \

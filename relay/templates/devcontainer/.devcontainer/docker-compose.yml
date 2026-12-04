@@ -31,7 +31,9 @@ services:
       - INTERNAL_NETWORK_NAME=${INTERNAL_NETWORK_NAME:-internal-net}
       - INTERNET_NETWORK_NAME=${INTERNET_NETWORK_NAME:-internet}
     ports:
-      - "8080:8080"
+      # The Web UI, on this host's loopback only: it answers without authentication.
+      # Another host port: "127.0.0.1:8090:8080". sgw verify warns when it is published wider.
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "sh", "-c", "ss -tuln | grep ':53 ' || exit 1"]
       interval: 5s
