@@ -34,6 +34,13 @@ fn fixture() -> Fixture {
 EMPTY='{{"services":{{}}}}'
 l=$*; printf '%s\n' "${{l//$'\n'/\\n}}" >> "{log}"
 printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
+# #741: docker is never run from the project (a `provider:` would run ./compose from there)
+[ "$PWD" = / ] || printf 'CWD=%s\n' "$PWD" >> "{log}"
+# #741: an image's registry digests: its own repository's, or none (FAKE_NO_DIGEST: built here)
+case "$1 $2" in "image inspect")
+  img="${{@: -1}}"
+  if [ -n "${{FAKE_NO_DIGEST:-}}" ]; then echo '[]'; else printf '["%s@sha256:feed"]\n' "${{img%:*}}"; fi
+  exit 0 ;; esac
 # 0.3.0-alpha.5: the relay's maint and ready; a gateway from before has neither (clap's 2)
 case "$*" in *"sekimore-relay maint --help"*|*"sekimore-relay ready"*)
   [ -n "${{FAKE_OLD_GATEWAY:-}}" ] && exit 2; exit 0 ;; esac
@@ -225,7 +232,10 @@ case "$*" in *"config --hash"*)
   case "$*" in *"/gone.yml "*) echo "open gone.yml: no such file or directory" >&2; exit 1 ;; esac
   case "$*" in *"/override.yml "*) printf '%b' "${{FAKE_CONFIG_HASHES_OVERRIDE:-}}"; exit 0 ;; esac
   printf '%b' "${{FAKE_CONFIG_HASHES:-}}"; exit 0 ;; esac
-case "$1 $2" in "ps --filter") printf '%b' "${{FAKE_RUNNING_HASHES:-}}"; exit 0 ;; esac
+# FAKE_RUNNING_HASHES_LATER: what runs once the gateway was recreated or restarted
+case "$1 $2" in "ps --filter")
+  if [ -e "{log}.acted" ] && [ -n "${{FAKE_RUNNING_HASHES_LATER:-}}" ]; then printf '%b' "$FAKE_RUNNING_HASHES_LATER"; exit 0; fi
+  printf '%b' "${{FAKE_RUNNING_HASHES:-}}"; exit 0 ;; esac
 case "$*" in *"/.sgw-baseline."*"config --format json"*)
   printf '%b' "${{FAKE_BASELINE_JSON:-${{FAKE_COMPOSE_JSON:-$EMPTY}}}}"; exit 0 ;; esac
 case "$*" in *"/.sgw-next."*"config --format json"*)
@@ -6542,15 +6552,15 @@ fn recreate_with_unsafe_settings_and_no_terminal_refuses_and_says_how_to_approve
     // nothing was recorded
     assert_eq!(
         oneshot_line(&log, "list").expect(&log),
-        "run --rm --pull always --network none --entrypoint sekimore-relay \
-         -v gateway-data-sgw-sample:/data ghcr.io/amakata/sekimore-gw:0.3.2-beta.6 \
+        "run --rm --pull never --network none --entrypoint sekimore-relay \
+         -v gateway-data-sgw-sample:/data ghcr.io/amakata/sekimore-gw@sha256:feed \
          approvals list --json --db /data/security_gateway.db"
     );
     assert!(oneshot_line(&log, "add").is_none(), "{log}");
     // what was seen is written for the Web UI, with the settings on stdin
     let observe = oneshot_line(&log, "observe").expect(&log);
     assert!(
-        observe.starts_with("run --rm -i --pull always --network none ")
+        observe.starts_with("run --rm -i --pull never --network none ")
             && observe.contains(" approvals observe --project proj --hash "),
         "{observe}"
     );
@@ -6591,8 +6601,8 @@ fn approve_records_the_settings_and_goes_on_and_the_next_run_asks_nothing() {
     let add = oneshot_line(&log, "add").expect(&log);
     assert!(
         add.starts_with(
-            "run --rm -i --pull always --network none --entrypoint sekimore-relay \
-             -v gateway-data-sgw-sample:/data ghcr.io/amakata/sekimore-gw:0.3.2-beta.6 \
+            "run --rm -i --pull never --network none --entrypoint sekimore-relay \
+             -v gateway-data-sgw-sample:/data ghcr.io/amakata/sekimore-gw@sha256:feed \
              approvals add --hash "
         ),
         "{add}"
@@ -7394,12 +7404,17 @@ fn a_file_only_dev_was_made_with_is_checked() {
     };
     let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
         .env("FAKE_RUNNING_HASHES", running(&generated))
+        .env("FAKE_CONFIG_HASHES", "sekimore-gw aaa\n")
         .env("FAKE_COMPOSE_JSON_EXTRA", compose_fixture("unsafe-a.json"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", text(&out).1);
+    // read for its config hash (what runs), never for the settings
     assert!(
-        !log(&f).contains(&generated.display().to_string()),
+        !log(&f)
+            .lines()
+            .any(|l| l.contains(&generated.display().to_string())
+                && l.contains("config --format json")),
         "{}",
         log(&f)
     );
@@ -7480,4 +7495,149 @@ fn a_project_with_no_record_is_warned_about_until_update_apply() {
     assert_eq!(code, Some(0), "{stderr}");
     let (_, _, stderr) = run(&["check"]);
     assert!(!stderr.contains("sgw has no record"), "{stderr}");
+}
+
+/// The baseline with `change` made to it, as Compose would print the project's files.
+fn compose_with(change: impl FnOnce(&mut serde_json::Value)) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(&compose_fixture("baseline.json")).unwrap();
+    change(&mut v);
+    v.to_string()
+}
+
+/// #741 (review): a service of the project's with a key that is not on the list of plain ones
+/// is asked about: `provider:` runs a program on the host at `up`, `use_api_socket:` hands the
+/// container the Docker socket. And docker is never run from the project.
+#[test]
+fn a_provider_or_the_api_socket_is_asked_about() {
+    let f = fixture();
+    let merged = compose_with(|v| {
+        v["services"]["tool"] = serde_json::json!({
+            "provider": {"type": "sh", "options": {"x": ["1"]}}
+        });
+        v["services"]["dev"]["use_api_socket"] = serde_json::json!(true);
+        v["services"]["dev"]["post_start"] =
+            serde_json::json!([{"command": ["id"], "privileged": true}]);
+    });
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_COMPOSE_JSON", &merged)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    for l in [
+        "  + tool provider options={\"x\":[\"1\"]}",
+        "  + tool provider type=sh",
+        "  + dev use_api_socket true",
+        "  + dev post_start {\"command\":[\"id\"],\"privileged\":true}",
+    ] {
+        assert!(stderr.contains(l), "{l}\n{stderr}");
+    }
+    let log = log(&f);
+    assert!(!log.contains(" up -d"), "{log}");
+    assert!(!log.contains("CWD="), "{log}");
+}
+
+/// #741 (review): a value the host's environment puts in (by `${NAME}`, or a bare `NAME`), under a
+/// name that does not look secret, is never shown, nor written to the gateway's database that
+/// dev and the Web UI read: it is there as `(hidden <tag>)` before anyone answers.
+#[test]
+fn a_value_from_the_hosts_environment_is_never_shown_or_stored() {
+    let f = fixture();
+    let secret = "s3cr3t-from-the-host";
+    let bare = "an0ther-host-value";
+    let merged = compose_with(|v| {
+        v["services"]["sekimore-gw"]["environment"]["UPSTREAM_HINT"] = serde_json::json!(secret);
+        v["services"]["tool"] = serde_json::json!({
+            "image": "example.com/tool:1",
+            "network_mode": "host",
+            "environment": {"PLAIN_NAME": bare}
+        });
+    });
+    let raw = r#"{"services":{"sekimore-gw":{"environment":{"UPSTREAM_HINT":"${SGW_TEST_UPSTREAM}"}},"tool":{"environment":["PLAIN_NAME"]}}}"#;
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_COMPOSE_JSON", &merged)
+        .env("FAKE_RAW_JSON", raw)
+        .env("SGW_TEST_UPSTREAM", secret)
+        .env("PLAIN_NAME", bare)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("  + sekimore-gw environment UPSTREAM_HINT=(hidden "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("  + (compose) host variable PLAIN_NAME"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("  + (compose) host variable SGW_TEST_UPSTREAM"),
+        "{stderr}"
+    );
+    let log = log(&f);
+    assert!(log.contains("approvals observe "), "{log}");
+    for v in [secret, bare] {
+        assert!(!stdout.contains(v) && !stderr.contains(v), "{v}: {stderr}");
+        assert!(!log.contains(v), "{v} reached docker: {log}");
+    }
+}
+
+/// #741 (review): files changed between the check and `up`, and put back before the check after
+/// it, are caught: what runs was not made from them.
+#[test]
+fn files_swapped_while_up_ran_fail_the_recreate() {
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env(
+            "FAKE_CONFIG_HASHES",
+            "sekimore-gw aaa\nsekimore-github ccc\n",
+        )
+        .env("FAKE_RUNNING_HASHES", "sekimore-gw\taaa\t\t\t\n")
+        .env(
+            "FAKE_RUNNING_HASHES_LATER",
+            "sekimore-gw\tzzz\t\t\t\ndev\tdrifted\t\t\t\n",
+        )
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "a running container was not made from the compose files as they are now (sekimore-gw)"
+        ),
+        "{stderr}"
+    );
+    // the same, made from these files: nothing said
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_CONFIG_HASHES", "sekimore-gw aaa\n")
+        .env("FAKE_RUNNING_HASHES_LATER", "sekimore-gw\taaa\t\t\t\n")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+}
+
+/// #741 (review): the approvals' image is run by its registry's digest, never pulled at every
+/// check; one with no such digest (built or tagged here) is pulled once, and never run as it is.
+#[test]
+fn the_approvals_image_without_a_registry_digest_is_never_run() {
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "unsafe-a.json")
+        .env("FAKE_NO_DIGEST", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("has no digest of its registry's on this host"),
+        "{stderr}"
+    );
+    let log = log(&f);
+    assert!(
+        log.contains("pull --quiet ghcr.io/amakata/sekimore-gw:0.3.2-beta.6"),
+        "{log}"
+    );
+    assert!(oneshot_line(&log, "list").is_none(), "{log}");
+    assert!(oneshot_line(&log, "observe").is_none(), "{log}");
 }

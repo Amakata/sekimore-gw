@@ -130,13 +130,19 @@ isolation is shown, and asked about on this host, before `sgw recreate`, `sgw re
     that a link takes out of it counts even when sgw's files have it
   - a volume that is not the project's own: one with a `name`, `external`, or on a driver
     (another project's gateway data or Claude login, say)
-  - `privileged`, `cap_add` / `cap_drop`, devices, `pid`, `ipc`, `network_mode`,
-    `security_opt`, `sysctls`, DNS and `extra_hosts`, ports, `volumes_from`, and its networks
-    (an alias or a fixed address included); a removed one counts too
+  - any setting but the plain ones (image, command, entrypoint, environment, user, working
+    directory, labels, restart, healthcheck, `depends_on`, resource limits and the like):
+    `privileged`, capabilities, devices, `gpus`, `pid`, `network_mode`, `security_opt`, DNS and
+    `extra_hosts`, ports, `logging`, `deploy`, `provider` (a program run on the host),
+    `use_api_socket`, `post_start` / `pre_stop`, and any key Compose adds later; a removed one
+    counts too. Of a build: anything but its context, Dockerfile, args, target, labels, tags and
+    platforms
+  - its networks (an alias or a fixed address included)
   - the gateway's volumes
 - the networks' definitions
-- a variable of the host's environment the project's files put in (`${NAME}`), beyond the ones
-  sgw's files use: one set on the host wins over `.env`
+- a variable of the host's environment the project's files put in (`${NAME}`, or a bare `NAME`
+  in `environment` or a build's `args`), beyond the ones sgw's files use: one set on the host
+  wins over `.env`. Its value is shown and recorded only as `(hidden <tag>)`, wherever it lands
 - a service of your own that is only on `internal-net`, as it is, with none of the above (a
   database, say) is not asked about
 
@@ -178,10 +184,25 @@ asked about; `sgw check` and `sgw recreate` say when they are not as confirmed o
 host, and when there is no record (or one this host's key did not sign). On another host (or
 another clone) the first `sgw update --apply` asks once.
 
-Not covered: a change only to a top-level setting a running container's config hash does not
-take in (a network or volume definition) is not seen by `sgw verify`'s drift check, only by the
-next `recreate`; and an approval deleted on the host's side can be put back by dev from the audit
-log or an old copy of the database (it is still signed for the same settings).
+After `recreate` and `restart` act, sgw checks again, and checks that what runs was made from
+the files as they are (files changed while `up` read them, and put back, fail the command).
+Docker is run from `/`, never from the project. The approvals are read with sgw's gateway image
+by its registry's digest (`--pull never`): one built or tagged on this host is pulled once and
+never run as it is.
+
+To withdraw every approval of this host, delete `~/.config/sgw/approvals.key`: no row holds
+without it, and the next `recreate` asks again.
+
+Not covered:
+
+- a change only to a top-level setting a running container's config hash does not take in (a
+  network or volume definition) is not seen by `sgw verify`'s drift check, only by the next
+  `recreate`
+- an approval deleted on the host's side can be put back by dev from the audit log or an old
+  copy of the database (it is still signed for the same settings)
+- a Rebuild Container (which does not go through sgw) with a devcontainer.json or compose file
+  that binds `~/.config/sgw` hands dev the key. sgw warns on a devcontainer.json not as it wrote
+  it (`sgw check`); the macOS keychain is no way out, as it asks at every build without a Team ID
 
 ## Worth knowing
 

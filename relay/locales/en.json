@@ -717,6 +717,8 @@
   "sgw.approvals.other_volume": "the running gateway's /data is {data}, not {volume} as sgw's own files say",
   "sgw.approvals.approved": "Compose settings that weaken isolation: approved ({hash}).",
   "sgw.approvals.recorded": "Approved ({hash}); recorded in the gateway's data volume.",
+  "sgw.approvals.no_digest": "{image} has no digest of its registry's on this host (one built or tagged here is not run): {error}",
+  "sgw.approvals.drift_after": "{cmd}: a running container was not made from the compose files as they are now ({services}): they changed while it was made. Run it again, and check what changed them",
   "sgw.approvals.not_found_after": "the approval was written, but no approval signed by this host is found there afterwards",
   "sgw.approvals.record_failed": "The approval could not be recorded, so it will be asked again next time: {error}",
   "sgw.approvals.changed_before": "The compose settings changed while asking (now {hash}). Nothing was done; run the command again.",

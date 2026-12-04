@@ -122,13 +122,18 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
     あっても数える
   - プロジェクト自身のものでないボリューム: `name` や `external` があるもの、ドライバを使うもの（別の
     プロジェクトのゲートウェイのデータや Claude のログインなど）
-  - `privileged`、`cap_add` / `cap_drop`、デバイス、`pid`、`ipc`、`network_mode`、`security_opt`、
-    `sysctls`、DNS と `extra_hosts`、ポート、`volumes_from`、ネットワーク（エイリアスや固定アドレスも）。
-    外したものも数える
+  - ふつうの設定（イメージ、コマンド、エントリポイント、環境変数、ユーザー、作業ディレクトリ、ラベル、
+    restart、healthcheck、`depends_on`、資源の上限など）以外のすべて: `privileged`、ケーパビリティ、
+    デバイス、`gpus`、`pid`、`network_mode`、`security_opt`、DNS と `extra_hosts`、ポート、`logging`、
+    `deploy`、`provider`（ホストでプログラムを動かす）、`use_api_socket`、`post_start` / `pre_stop`、
+    Compose があとで足すキーも。外したものも数える。ビルドでは、コンテキスト・Dockerfile・args・
+    target・ラベル・タグ・プラットフォーム以外
+  - ネットワーク（エイリアスや固定アドレスも）
   - ゲートウェイのボリューム
 - ネットワークの定義
-- プロジェクトのファイルが入れるホストの環境変数（`${NAME}`）のうち、sgw のファイルが使うもの以外: ホストに
-  あれば `.env` より優先される
+- プロジェクトのファイルが入れるホストの環境変数（`${NAME}`、または `environment` やビルドの `args` に
+  名前だけ書いたもの）のうち、sgw のファイルが使うもの以外: ホストにあれば `.env` より優先される。
+  値は、どこに出ても `(hidden <tag>)` としてだけ示し、記録する
 - 自分で足したサービスが `internal-net` だけにそのままつながり、上のどれも無いなら（データベースなど）、
   確認しない
 
@@ -166,9 +171,22 @@ Approve these settings for example? [y/N]
 書いたものと違うとき、記録が無いとき（このホストの鍵の署名と合わないときも）に知らせる。別のホスト
 （や別の clone）では、最初の `sgw update --apply` で一度確認する。
 
-扱わないもの: 動いているコンテナの config hash に入らない最上位の設定（ネットワークやボリュームの定義）だけの
-変更は、`sgw verify` の作られ方の確認では見えず、次の `recreate` で見える。ホスト側で消した承認は、dev が
-監査ログや DB の古い写しから戻せる（同じ設定への署名のままなので）。
+`recreate` と `restart` は動いたあとにもう一度確かめ、動いているものがいまのファイルから作られたことも
+確かめる（`up` が読む間にファイルを変えて戻したら、コマンドは失敗する）。docker はプロジェクトではなく `/` で
+動かす。承認は sgw のゲートウェイのイメージを、レジストリのダイジェストで（`--pull never`）動かして読む。
+このホストでビルドやタグ付けしたものは一度 pull し、そのままでは動かさない。
+
+このホストの承認をすべて取り消すには `~/.config/sgw/approvals.key` を消す。鍵が無ければどの行も承認では
+なく、次の `recreate` でまた確認する。
+
+扱わないもの:
+
+- 動いているコンテナの config hash に入らない最上位の設定（ネットワークやボリュームの定義）だけの変更は、
+  `sgw verify` の作られ方の確認では見えず、次の `recreate` で見える
+- ホスト側で消した承認は、dev が監査ログや DB の古い写しから戻せる（同じ設定への署名のままなので）
+- sgw を通らない Rebuild Container で、`~/.config/sgw` を bind する devcontainer.json や compose の
+  ファイルを使うと、dev に鍵が渡る。sgw が書いたものと違う devcontainer.json は `sgw check` が知らせる。
+  macOS のキーチェーンは、Team ID が無いとビルドのたびに確認が出るので使えない
 
 ## 知っておくこと
 
