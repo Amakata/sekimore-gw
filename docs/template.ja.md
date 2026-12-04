@@ -149,8 +149,10 @@ sgw update --apply    # 更新する
 
 ### 編集を移す: `sgw update --migrate`
 
-#741 より前に sgw のファイルを編集したプロジェクトで、一度だけ使う。それぞれをこの版の雛形と比べ（タグと Debian は除く）、
-何がどこへ移るかと、移したあとのプロジェクトのファイルを示す。`--apply` が無ければ何も書かない。
+#741 より前に sgw のファイルを編集したプロジェクトで、一度だけ使う。compose のファイルはプロジェクトが受け取った雛形
+（`sgw.toml` が記録する版。そのファイルに記録された sha がその版のものであるとき。sgw は 0.3 の各リリースの compose
+ファイルを持っている）と比べ（タグと Debian は除く）、何がどこへ移るかと、移したあとのプロジェクトのファイルを示す。
+`--apply` が無ければ何も書かない。
 
 ```bash
 sgw update --migrate            # 何が移るか、移したあとのファイル
@@ -158,11 +160,16 @@ sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Reb
 ```
 
 - compose: 足したもの・変えたものは `compose.local.yml` へ。足す以外の形で変えたリストはそこでまるごと置き換え
-  （`!override`）、消したキーは改めて消す（`!reset`）。⚠ はゲートウェイ・ネットワーク・権限。削除は、取り込まなかった
-  sgw の雛形の変更のこともある。そうならその行を外す
-- `--apply` は先に古いファイルと新しいファイルで `docker compose config` を実行し、実際の設定が同じでなければ何も書かない
-  （dev を作る Dockerfile と `SGW_BASE` は除く）
-- devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と sgw が固定する設定の変更は示すだけで移さない
+  （`!override`）、消したキーは改めて消す（`!reset`）。⚠ はゲートウェイ・ネットワーク・権限。受け取った雛形のあとで sgw が
+  変えたものはあなたの変更ではないので移さない。あなたも sgw も変えたキーは示し、そのファイルは移さない（手で移す）。
+  記録が合わないときは足したものだけを移す
+- `--apply` は先にあなたのファイルと、受け取った雛形に新しい `compose.local.yml` を重ねたもので `docker compose config`
+  を実行し、設定が同じでなければ何も書かない（Dockerfile を移すときの dev の Dockerfile は除く）。そのあとあなたの
+  ファイルと、移し元の sgw のファイル（この版のものをプロジェクトのタグで。読み込めることを確かめてから）を書く。
+  次の `sgw update --apply` の前に Rebuild しても、比べたものが作られる
+- devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と、そのファイルに書けない設定は示すだけで移さない
+- `dockerComposeFile` に足した自分の compose ファイルは示すだけで移さない。`sgw update --apply --force` はそれを含まない
+  devcontainer.json を書くので、そのサービスはスタックから消える。先に `compose.local.yml` へ移す
 - Dockerfile: ファイル全体を `FROM ${SGW_BASE}` にして `Dockerfile.local` へ。`compose.local.yml` で選ぶ
 - post-create.sh: 末尾に足した手順は `post-create.local.sh` へ。ほかは示すだけ
 - 見本と Squid のテンプレート: 示すだけ。変更の置き場所も示す

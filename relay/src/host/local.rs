@@ -142,60 +142,131 @@ fn flatten_settings(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
 }
 
 /// What `local` sets that the project may not, against the template `base`, as dotted paths: a
-/// setting outside `ALLOWED` whose value is not the template's, and a denied VS Code setting
-/// whose value is not the template's.
+/// setting outside `ALLOWED` whose value is not the template's, a denied VS Code setting whose
+/// value is not the template's, and a `forwardPorts` that is not port numbers.
 pub fn refused(base: &Value, local: &Value) -> Vec<String> {
-    fn walk(base: &Value, local: &Value, path: &mut Vec<String>, hits: &mut Vec<String>) {
-        if path.as_slice() == SETTINGS_AT {
-            let Value::Mapping(_) = local else {
-                if get_path(base, path) != Some(local) {
-                    hits.push(path.join("."));
-                }
-                return;
-            };
-            let mut theirs = Vec::new();
-            flatten_settings("", local, &mut theirs);
-            let mut ours = Vec::new();
-            if let Some(b) = get_path(base, path) {
-                flatten_settings("", b, &mut ours);
-            }
-            for (key, v) in theirs {
-                let same = ours.iter().any(|(k, bv)| *k == key && *bv == v);
-                if denied_setting(&key) && !same {
-                    hits.push(format!("{}.{key}", SETTINGS_AT.join(".")));
-                }
-            }
-            return;
-        }
-        match access(path) {
-            Access::Yes => {}
-            Access::Inside => match local {
-                Value::Mapping(m) => {
-                    for (k, v) in m {
-                        path.push(key_string(k));
-                        walk(base, v, path, hits);
-                        path.pop();
-                    }
-                }
-                v if get_path(base, path) == Some(v) => {}
-                _ => hits.push(path.join(".")),
-            },
-            Access::No => {
-                if get_path(base, path) != Some(local) {
-                    hits.push(path.join("."));
-                }
-            }
-        }
-    }
     let mut hits = Vec::new();
-    walk(base, local, &mut Vec::new(), &mut hits);
-    // a forwarded port of another service of the stack
-    if let Some(Value::Sequence(ports)) = local.get("forwardPorts") {
-        if ports.iter().any(|p| !matches!(p, Value::Number(_))) {
-            hits.push("forwardPorts".into());
+    split(base, local, &mut Vec::new(), &mut hits, false);
+    hits
+}
+
+/// #741: what of `local` the project may set (`refused` and `host_values` say the rest), and
+/// the paths of what is left out. `--migrate` keeps the first and lists the second.
+pub fn allowed_part(base: &Value, local: &Value) -> (Value, Vec<String>) {
+    let mut hits = Vec::new();
+    let kept = split(base, local, &mut Vec::new(), &mut hits, true)
+        .unwrap_or_else(|| Value::Mapping(serde_yaml_ng::Mapping::new()));
+    (kept, hits)
+}
+
+/// `local` at `path` without what the project may not set, each left out noted in `hits`; with
+/// `host`, also without a unit whose strings name the host (`host_values`).
+fn split(
+    base: &Value,
+    local: &Value,
+    path: &mut Vec<String>,
+    hits: &mut Vec<String>,
+    host: bool,
+) -> Option<Value> {
+    let at = |path: &[String], sub: &str| -> String {
+        let mut p = path.join(".");
+        if !sub.is_empty() {
+            if !p.is_empty() {
+                p.push('.');
+            }
+            p.push_str(sub);
+        }
+        p
+    };
+    let host_hits = |v: &Value, path: &[String]| -> Vec<String> {
+        if !host {
+            return Vec::new();
+        }
+        host_values(v).iter().map(|h| at(path, h)).collect()
+    };
+    let same_as_base = |path: &[String], v: &Value| get_path(base, path) == Some(v);
+    if path.as_slice() == SETTINGS_AT {
+        let Value::Mapping(m) = local else {
+            if same_as_base(path, local) {
+                return Some(local.clone());
+            }
+            hits.push(path.join("."));
+            return None;
+        };
+        let mut ours = Vec::new();
+        if let Some(b) = get_path(base, path) {
+            flatten_settings("", b, &mut ours);
+        }
+        let mut out = serde_yaml_ng::Mapping::new();
+        for (k, v) in m {
+            let key = key_string(k);
+            let mut theirs = Vec::new();
+            flatten_settings(&key, v, &mut theirs);
+            let mut bad: Vec<String> = theirs
+                .iter()
+                .filter(|(dotted, v)| {
+                    denied_setting(dotted) && !ours.iter().any(|(o, ov)| o == dotted && ov == v)
+                })
+                .map(|(dotted, _)| at(path, dotted))
+                .collect();
+            path.push(key);
+            bad.extend(host_hits(v, path));
+            path.pop();
+            if bad.is_empty() {
+                out.insert(k.clone(), v.clone());
+            } else {
+                hits.extend(bad);
+            }
+        }
+        return Some(Value::Mapping(out));
+    }
+    match access(path) {
+        Access::Yes => {
+            // a forwarded port of another service of the stack
+            let ports_ok = !path_is(path, &["forwardPorts"])
+                || local
+                    .as_sequence()
+                    .is_some_and(|s| s.iter().all(|p| matches!(p, Value::Number(_))));
+            if !ports_ok {
+                hits.push(path.join("."));
+                return None;
+            }
+            let h = host_hits(local, path);
+            if h.is_empty() {
+                Some(local.clone())
+            } else {
+                hits.extend(h);
+                None
+            }
+        }
+        Access::Inside => match local {
+            Value::Mapping(m) => {
+                let mut out = serde_yaml_ng::Mapping::new();
+                for (k, v) in m {
+                    path.push(key_string(k));
+                    if let Some(kept) = split(base, v, path, hits, host) {
+                        out.insert(k.clone(), kept);
+                    }
+                    path.pop();
+                }
+                Some(Value::Mapping(out))
+            }
+            v if same_as_base(path, v) => Some(v.clone()),
+            _ => {
+                hits.push(path.join("."));
+                None
+            }
+        },
+        Access::No if same_as_base(path, local) => Some(local.clone()),
+        Access::No => {
+            hits.push(path.join("."));
+            None
         }
     }
-    hits
+}
+
+fn path_is(path: &[String], want: &[&str]) -> bool {
+    path.len() == want.len() && path.iter().zip(want).all(|(a, b)| a == b)
 }
 
 /// The dotted paths of `local` whose string (or key) names one of `HOST_VARIABLES`.

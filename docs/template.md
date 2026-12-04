@@ -159,9 +159,11 @@ sgw update --apply    # move to it
 
 ### Moving your edits: `sgw update --migrate`
 
-Once, for a project whose files of sgw's were edited before #741. It compares each with this
-version's template (the tags and the Debian aside) and shows what goes where, and each project
-file as it would be. Nothing is written without `--apply`.
+Once, for a project whose files of sgw's were edited before #741. It compares each compose file
+with the template the project was given (the release `sgw.toml` records, when the sha recorded
+for the file is that release's; sgw carries the 0.3 releases' compose files), the tags and the
+Debian aside, and shows what goes where, and each project file as it would be. Nothing is
+written without `--apply`.
 
 ```bash
 sgw update --migrate            # what moves, and the files as they would be
@@ -170,13 +172,19 @@ sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild C
 
 - compose: what you added or changed goes to `compose.local.yml`; a list you changed otherwise
   than by adding is replaced whole there (`!override`), a key you removed is removed again
-  (`!reset`). ⚠ marks the gateway, networking and privileges. A removal can also be a change of
-  sgw's template you never took: take its line out if so
-- `--apply` first runs `docker compose config` on the old files and on the new ones, and writes
-  nothing unless the effective settings are the same (the Dockerfile dev is built from and
-  `SGW_BASE` aside)
+  (`!reset`). ⚠ marks the gateway, networking and privileges. What sgw changed since your
+  template is not yours and is not moved. A key you and sgw both changed is listed, and that file
+  is not moved: move it by hand. Without a record that matches, only additions are moved
+- `--apply` first runs `docker compose config` on your files and on the template you were given
+  under the new `compose.local.yml`, and writes nothing unless the settings are the same (the
+  Dockerfile dev is built from aside, when it moves). It then writes your files, and sgw's files
+  it moved out of as this version has them at the project's tags (after checking they load): a
+  Rebuild before the next `sgw update --apply` builds what was compared
 - devcontainer.json: additions and changes go to `devcontainer.local.json`; a removal, or a
-  change to a setting sgw keeps, is listed and not moved
+  setting that file cannot take, is listed and not moved
+- a compose file of your own that you added to `dockerComposeFile` is listed and not moved.
+  `sgw update --apply --force` writes devcontainer.json without it, so its services are gone from
+  the stack: move them into `compose.local.yml` first
 - Dockerfile: the whole file goes to `Dockerfile.local` on `FROM ${SGW_BASE}`, selected in
   `compose.local.yml`
 - post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed

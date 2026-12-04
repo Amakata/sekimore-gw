@@ -1352,10 +1352,10 @@ sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分�
 
 `sgw update` は編集した sgw のファイルと変更の移し先を示し、それがある間 `sgw update --apply` は何も書かずに止まる。順に:
 
-1. `sgw update --migrate`: 何がどこへ移るかと、移したあとのファイル。⚠ の行（ゲートウェイ・ネットワーク・権限）と
-   削除を読む。削除は、取り込まなかった sgw の雛形の変更のこともある
-2. `sgw update --migrate --apply`: `docker compose config` で実際の設定が同じことを確かめてから書く。移さないと
-   示したものは手で移す（または残さない）。イメージのタグや Debian だけの違いは編集とみなさない
+1. `sgw update --migrate`: 何がどこへ移るかと、移したあとのファイル。プロジェクトが受け取った雛形と比べる。
+   ⚠ の行（ゲートウェイ・ネットワーク・権限）と「移さない」ものを読む
+2. `sgw update --migrate --apply`: `docker compose config` で設定が同じことを確かめてから、それらと移し元の sgw の
+   ファイルを書く。移さないと示したものは手で移す（または残さない）。イメージのタグや Debian だけの違いは編集とみなさない
 3. `sgw update --apply`（手で移したものがあれば `--force`）: sgw のファイルがこの版のものになり、
    `compose.local.yml` があり、devcontainer.json がそれを挙げる
 4. Rebuild Container、そのあと `sgw verify`。新しいファイルをコミットする
