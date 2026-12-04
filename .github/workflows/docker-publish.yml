@@ -79,12 +79,22 @@ jobs:
           provenance: false
           # Push only the digest, no manifest. Tagging happens all together in the merge job
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_LC }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
+          # #751: sign the sgw-agent the gateway serves to dev. A BuildKit secret, in no layer; the
+          # build fails without it, or when no key in relay/src/agent_setup/agent_signing_keys.txt
+          # verifies the signature (scripts/sign-sgw-agent.sh). From the environment, not
+          # `secrets:`, which splits its value into lines and so cannot carry a PEM
+          build-args: |
+            SGW_AGENT_SIGNATURE=required
+          secret-envs: |
+            sgw_agent_signing_key=SGW_AGENT_SIGNING_KEY
           # No build cache, deliberately. Measured on 0.2.20's amd64 build: the image built in
           # 4m00s and `cache-to: mode=max` then spent **3m38s** writing layers — for a cache that
           # #97 showed was never read, since this workflow only runs on tags and a GitHub Actions
           # cache is scoped by ref. Even reachable, exporting cost more than the 2m16s of build it
           # could save. The timestamp normalisation above is what keeps the digests stable, which
           # is the part that actually mattered; the build itself is cheap enough to just do.
+        env:
+          SGW_AGENT_SIGNING_KEY: ${{ secrets.SGW_AGENT_SIGNING_KEY }}
 
       - name: Export digest
         run: |
@@ -182,6 +192,8 @@ jobs:
           test -f relay/tests/fixtures/config_with_relay.yml || { echo "fixtures missing (no checkout?)"; exit 1; }
           docker pull --platform linux/amd64 "$IMAGE"
           docker run --rm --platform linux/amd64 "$IMAGE" sekimore-relay --version
+          # #751: the sgw-agent it serves is signed
+          docker run --rm --platform linux/amd64 "$IMAGE" test -s /usr/local/bin/sgw-agent.sig
           docker run --rm --platform linux/amd64 "$IMAGE" sh -c 'ldd /usr/local/bin/sekimore-relay 2>&1 | grep -qi "not a dynamic\|statically"'
           rc=0; docker run --rm --platform linux/amd64 -v "$PWD/relay/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
           test "$rc" -eq 1
