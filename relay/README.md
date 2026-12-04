@@ -523,6 +523,7 @@ Dev Containers setups also provide `sgw tokens` / `sgw revoke-project` / `sgw au
 | `sekimore-relay add-key "ssh-ed25519 AAAA…"` | Register a public key manually |
 | `sekimore-relay keyscan <host> [--port N] [--upstream <domain>]` | Add the host key of an upstream or a bastion to known_hosts (prints the fingerprint) |
 | `sekimore-relay login` / `logout` / `whoami` `[--upstream <domain>]` | Manage upstream tokens |
+| `sekimore-relay approvals list` | The compose settings that weaken isolation approved on the host (sgw records them and shows them on `sgw verify`) |
 | `tail -f /data/relay/audit.jsonl` | Follow the record of every action and every denial |
 
 `/data/relay` is the gateway's volume (0700) and is not visible from the AI container.
