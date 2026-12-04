@@ -5824,12 +5824,16 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
             .status
             .success());
         std::fs::write(dir.join(".devcontainer/docker-compose.yml"), compose).unwrap();
+        // sgw.toml as 0.3.1 wrote it: one version, and the sha of each file
         let toml_path = dir.join("sgw.toml");
         let toml = std::fs::read_to_string(&toml_path).unwrap();
-        let mut out = String::new();
+        let mut out = String::from("version = \"0.3.1\"\n\n[files]\n");
+        let mut in_files = false;
         for line in toml.lines() {
-            if line.starts_with("template = ") {
-                out.push_str("template = \"0.3.1\"\n");
+            if line.starts_with('[') {
+                in_files = line == "[files]";
+            } else if !in_files || line.is_empty() {
+                continue;
             } else if line.starts_with("\".devcontainer/docker-compose.yml\" = ") {
                 out.push_str(&format!(
                     "\".devcontainer/docker-compose.yml\" = \"{recorded}\"\n"
@@ -5895,6 +5899,15 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
         .find(|l| l.contains("/baseline-docker-compose.yml"))
         .expect("the baseline compared");
     assert!(baseline.contains("/compose.local.yml config"), "{baseline}");
+    // recorded as written: the sha of the file on disk, which a later sgw reads as sgw's
+    let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
+    assert!(
+        toml.contains(&format!(
+            "\".devcontainer/docker-compose.yml\" = \"{}\"",
+            sha(&compose)
+        )),
+        "{toml}"
+    );
     let (_, stdout, _) = migrate(&f, &dir, &["update", "--offline"], &[]);
     assert!(!stdout.contains("edited"), "{stdout}");
 

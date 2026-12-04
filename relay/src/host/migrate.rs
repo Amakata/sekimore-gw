@@ -1121,8 +1121,13 @@ pub fn run(
             std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
         }
         println!("{}", tf("sgw.update.wrote", &[("file", rel)]));
-        toml.files
-            .insert(rel.to_string(), sha256_hex(want.as_bytes()));
+        // the bytes written, as `update::file_state` reads a record: sgw.toml's `template`
+        // stays the project's, so a record at this version's pins would not be recognised by
+        // a later sgw
+        toml.files.insert(
+            rel.to_string(),
+            sha256_hex(without_debian(&content).as_bytes()),
+        );
     }
     if plan.devcontainer_json.is_some() && plan.settled.contains(&local::DEVCONTAINER_JSON) {
         let text = plan.devcontainer_local.as_deref().or(local_text.as_deref());
@@ -1385,6 +1390,40 @@ mod tests {
             .all(|n| !matches!(n.kind, Kind::Conflict | Kind::Unsure)));
     }
 
+    /// Read against 0.3.1's template and merged over this version's, a project's edit keeps
+    /// what sgw changed since: the Web UI on the loopback only, and SGW_BASE.
+    #[test]
+    fn an_edit_read_against_the_old_template_keeps_sgw_s_later_changes() {
+        let old = normalized(
+            super::super::history::compose_template("0.3.1", ".devcontainer/docker-compose.yml")
+                .unwrap(),
+        );
+        let new = normalized(super::super::templates::template_of(
+            ".devcontainer/docker-compose.yml",
+        ));
+        let cur = old
+            .replacen(
+                "      - NODE_OPTIONS=--max-old-space-size=4096\n",
+                "      - NODE_OPTIONS=--max-old-space-size=4096\n      - NEW=1\n",
+                1,
+            )
+            .replacen("    dns:\n      - 127.0.0.1\n", "", 1);
+        let mut notes = Vec::new();
+        let d = compose_diff(&yaml(&old), &yaml(&cur), &mut Vec::new(), &mut notes).unwrap();
+        let d = yaml(&serde_yaml_ng::to_string(&d).unwrap());
+        let mut merged = yaml(&new);
+        compose_merge(&mut merged, &d, "");
+        let gw = &merged["services"]["sekimore-gw"];
+        assert_eq!(gw["ports"], yaml("[\"127.0.0.1:8080:8080\"]"));
+        let dev = &merged["services"]["dev"];
+        assert!(dev.get("dns").is_none());
+        assert!(dev["environment"]
+            .as_sequence()
+            .unwrap()
+            .contains(&Value::String("NEW=1".into())));
+        assert!(dev["build"]["args"].get("SGW_BASE").is_some());
+    }
+
     /// What #741 added to sgw's compose is not removed from a project that never had it.
     #[test]
     fn sgw_base_is_never_reset() {
@@ -1537,6 +1576,14 @@ mod tests {
         let d1 = r#"{"services":{"dev":{"dns":["1.1.1.1","127.0.0.1"]}}}"#;
         let d2 = r#"{"services":{"dev":{"dns":["127.0.0.1","1.1.1.1"]}}}"#;
         assert_ne!(effective(d1, true).unwrap(), effective(d2, true).unwrap());
+        // the Dockerfile is left out only when it moved
+        assert_eq!(
+            differences(
+                &effective(before, false).unwrap(),
+                &effective(after, false).unwrap()
+            ),
+            ["services.dev.build.dockerfile"]
+        );
         let other = after.replace("\"A\":\"1\"", "\"A\":\"2\"");
         assert_eq!(
             differences(
