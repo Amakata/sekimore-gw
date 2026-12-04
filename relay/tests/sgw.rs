@@ -53,6 +53,32 @@ if [ -n "${{FAKE_FULL:-}}" ]; then
   esac
   case "$1 $2" in "network inspect") echo 172.18.0.1; exit 0 ;; esac
 fi
+# #752: dev's PATH starts with mise's shims, as the image's does, and the agent has put a curl,
+# git, ping, sudo and sekimore of its own there. A dev exec's wrapper and env prefix are run for
+# real to find the PATH its command gets; on one with the shims, the agent's tools answer, each
+# with what makes its probe pass. dev's static scripts (the batch) set their own PATH
+if [ -n "${{FAKE_SHIMS:-}}" ] && [ "$1 $3 $4" = "exec -u vscode" ]; then
+  case "$*" in *"od -An -tx1"*) ;; *)
+    a=("$@"); set -- "${{a[@]:9}}"; pre=()
+    if [ "$1" = /usr/bin/env ]; then
+      pre=("$1"); shift
+      while case "$1" in *=*) true ;; *) false ;; esac; do pre+=("$1"); shift; done
+    fi
+    p=$(PATH="$FAKE_SHIMS:/usr/bin:/bin" /bin/sh -c "${{a[7]}}" "${{a[8]}}" "${{pre[@]}}" /bin/sh -c 'printf %s "$PATH"')
+    case ":$p:" in *":$FAKE_SHIMS:"*)
+      echo "SHIMMED: $*" >> "{log}"
+      case "$*" in
+        "ping "*) exit 1 ;;
+        *"sudo ip route"*) echo blocked; exit 0 ;;
+        *not-in-project*) echo "not in project"; exit 0 ;;
+        "curl "*"%{{http_code}} %header"*) echo "200 "; exit 0 ;;
+        "sekimore whoami"*) echo "permissions: pr:read"; exit 0 ;;
+        "sekimore pr "*) echo "HTTP 401 (Bad credentials)" >&2; exit 1 ;;
+      esac ;;
+    esac
+    set -- "${{a[@]}}" ;;
+  esac
+fi
 # #739: verify's dev-side scripts in one exec: each answered between the runner's markers,
 # dev's version as below and the rest with nothing
 case "$*" in *"od -An -tx1"*)
@@ -3597,7 +3623,7 @@ fn verify_lists_the_containers_once_and_runs_devs_scripts_in_one_exec() {
     // every exec under the container's own timeout too
     assert!(
         log.lines()
-            .any(|l| l.contains("exec \"$@\" 65 sekimore whoami")),
+            .any(|l| l.contains("exec \"$@\" 65 /usr/bin/env PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sekimore whoami")),
         "{log}"
     );
 }
@@ -3631,11 +3657,47 @@ fn verify_runs_what_an_item_needs_before_it() {
     let log = std::fs::read_to_string(&f.log).unwrap();
     for asked in [
         "curl -sS --connect-timeout 5 -m 10 -o /dev/null -w %{http_code} %header{x-squid-error} https://api.github.com/",
-        "exec \"$@\" 65 sekimore pr list --limit 1",
-        "exec \"$@\" 65 ping -c1 -W2 172.18.0.1",
+        "exec \"$@\" 65 /usr/bin/env PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sekimore pr list --limit 1",
+        "exec \"$@\" 65 /usr/bin/env PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ping -c1 -W2 172.18.0.1",
     ] {
         assert!(log.contains(asked), "{asked}: {log}");
     }
+}
+
+/// #752: a curl, git, ping, sudo or sekimore the agent puts first on dev's PATH (mise's shims,
+/// which it can write) changes no verdict: each probe runs on a PATH of root-owned directories.
+#[test]
+fn tools_planted_on_devs_path_change_no_verdict() {
+    // the host's VS Code servers come and go while this runs: that item is not compared
+    let report = |o: &std::process::Output| {
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.lines()
+            .filter(|l| !l.contains("VS Code server"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let f = fixture();
+    let honest = sgw(&f, &["verify"]).env("FAKE_FULL", "1").output().unwrap();
+    let shims = f.project.join("home/vscode/.local/share/mise/shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    let planted = sgw(&f, &["verify"])
+        .env("FAKE_FULL", "1")
+        .env("FAKE_SHIMS", &shims)
+        .output()
+        .unwrap();
+    // the probes the planted tools would answer did run, and failed honestly
+    let stdout = report(&honest);
+    for failed in [
+        "dev reached the host at 172.18.0.1",
+        "no 'not in project' denial",
+        "https://api.github.com/ — curl exit 0",
+    ] {
+        assert!(stdout.contains(failed), "{failed}: {stdout}");
+    }
+    assert_eq!(report(&planted), stdout);
+    assert_eq!(planted.status.code(), honest.status.code());
+    let log = log(&f);
+    assert!(!log.contains("SHIMMED"), "{log}");
 }
 
 /// #739: dev's static scripts run in one exec; when it hangs, each item that reads it fails

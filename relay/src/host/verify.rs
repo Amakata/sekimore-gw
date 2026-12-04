@@ -315,11 +315,13 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
-    /// A command in dev, as the user the AI runs as
+    /// A command in dev, as the user the AI runs as, on [`DEV_PATH`] ([`on_dev_path`])
     fn dev(&self, argv: &[&str]) -> anyhow::Result<Captured> {
-        self.dev_as(argv, &shown(argv))
+        self.dev_as(&on_dev_path(argv), &shown(argv))
     }
-    /// [`Shared::dev`], named `what` if it does not finish
+    /// A command in dev as the user the AI runs as, on the image's PATH, named `what` if it
+    /// does not finish. Only [`DEV_BATCH_RUNNER`] runs this way: it sets [`DEV_PATH`] itself
+    /// and hands the image's PATH to the AI tools' script
     fn dev_as(&self, argv: &[&str], what: &str) -> anyhow::Result<Captured> {
         let cid = self.find(DEV)?;
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -335,6 +337,26 @@ impl Shared<'_> {
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     }
+}
+
+/// [`DEV_PATH`], as a literal for `concat!`.
+macro_rules! dev_path {
+    () => {
+        "/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    };
+}
+
+/// #752: the PATH dev's probes run with: root-owned directories only, `/opt/sekimore/bin` first
+/// as in the image. The image's own PATH starts with mise's shims, which the agent can write, so
+/// a `curl`, `git`, `ping`, `ssh` or `sekimore` put there would answer for the real one.
+pub const DEV_PATH: &str = dev_path!();
+
+/// #752: `argv` as dev runs it: under `env`, by its full path, with [`DEV_PATH`], so the command
+/// and everything it starts (git's `ssh`, a script's `sudo`, `ip` and `curl`) are looked up there.
+pub fn on_dev_path<'s>(argv: &[&'s str]) -> Vec<&'s str> {
+    let mut out = vec!["/usr/bin/env", concat!("PATH=", dev_path!())];
+    out.extend_from_slice(argv);
+    out
 }
 
 /// #739: a command as an error names it: its first line, cut short (a script is long).
@@ -384,12 +406,14 @@ pub const DEV_SCRIPT_LIMIT: u64 = 10;
 /// is the agent's to choose (its git config, its files), so none of it reaches the line
 /// unencoded: no output can pass for another script's. Each script is given
 /// [`DEV_SCRIPT_LIMIT`] s, so one that hangs does not take the others with it. The runner and
-/// the scripts get a PATH of root-owned directories (the image's, `/opt/sekimore/bin` first as
-/// there) and call its tools by their full path: the image's PATH also has mise's shims, which
-/// the agent can write. The AI tools' script
-/// is about that PATH, and is given it as `SGW_USER_PATH`.
-pub const DEV_BATCH_RUNNER: &str = r#"p0=$PATH
-PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+/// the scripts get [`DEV_PATH`] and call its tools by their full path: the image's PATH also has
+/// mise's shims, which the agent can write. The AI tools' script is about that PATH, and is
+/// given it as `SGW_USER_PATH`.
+pub const DEV_BATCH_RUNNER: &str = concat!(
+    "p0=$PATH
+PATH=",
+    dev_path!(),
+    r#"
 export PATH
 n=0
 t=
@@ -401,7 +425,8 @@ for s do
   printf '%s %s
 ' "$n" "$h"
   n=$((n+1))
-done"#;
+done"#
+);
 
 /// #739: one of [`DEV_BATCH`]'s answers as an item takes it: none of them exits other than 0
 /// when it ran, so a status is an error — the limit (`timeout`'s 124, or 137 for its kill)
@@ -556,7 +581,7 @@ impl<'a> Ctx<'a> {
         self.shared.dev(argv)
     }
     fn dev_sh(&mut self, script: &str) -> anyhow::Result<Captured> {
-        self.dev(&["sh", "-c", script])
+        self.dev(&["/bin/sh", "-c", script])
     }
     /// `curl` in dev, the way the shell did it: the exit code apart from the status it writes.
     fn dev_curl(&mut self, args: &[&str]) -> anyhow::Result<Captured> {
@@ -1854,8 +1879,10 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("the gateway does not report its egress policy (needs gateway 0.2.42 or later)");
         return Ok(());
     };
+    // a login shell, as the AI's: the variable is what its profile leaves. /etc/profile puts the
+    // shims back on PATH, which printf, a builtin, never looks at
     let devproxy = ctx
-        .dev(&["sh", "-lc", "printf %s \"$HTTPS_PROXY\""])?
+        .dev(&["/bin/sh", "-lc", "printf %s \"$HTTPS_PROXY\""])?
         .stdout;
     if devproxy.trim().is_empty() {
         ctx.fail("dev has no HTTPS_PROXY; recreate the dev container / re-run post-start so agent-setup writes it");
@@ -1922,7 +1949,7 @@ fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
         return Ok(());
     };
     // one shell in dev, so the route goes away with it whatever curl does
-    let out = ctx.dev(&["sh", "-c", ROUTE_SCRIPT, "sh", &gw])?;
+    let out = ctx.dev(&["/bin/sh", "-c", ROUTE_SCRIPT, "sh", &gw])?;
     let answer = if out.code == 0 {
         out.stdout.trim().to_string()
     } else {
@@ -2174,6 +2201,40 @@ mod tests {
         .unwrap();
         assert_eq!(got[0].stdout, "env 3\n");
         assert_eq!(got[1].stdout, path);
+    }
+
+    /// #752: a probe run the way dev runs it, in a real shell: under the container's limit, on
+    /// a PATH with the agent's own tools first. Neither the command nor what it starts finds
+    /// them, and the batch runner keeps the same PATH.
+    #[test]
+    fn shims_on_path_do_not_replace_a_probes_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in [
+            "sh", "env", "curl", "git", "ssh", "ping", "sudo", "ip", "sekimore",
+        ] {
+            let p = dir.path().join(tool);
+            std::fs::write(&p, "#!/bin/sh\necho planted\n").unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let probe = on_dev_path(&[
+            "sh",
+            "-c",
+            "for t in curl git ssh ping sudo ip sekimore; do command -v $t; done; echo \"$PATH\"",
+        ]);
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", crate::host::docker::IN_CONTAINER_LIMIT, "5"])
+            .args(&probe)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(!said.contains("planted"), "{said}");
+        assert!(!said.contains(&*dir.path().to_string_lossy()), "{said}");
+        assert_eq!(said.lines().last(), Some(DEV_PATH));
+        assert!(DEV_BATCH_RUNNER.contains(&format!("\nPATH={DEV_PATH}\n")));
     }
 
     /// #739: an answer not exactly the runner's is no answer for any script: a missing or a
