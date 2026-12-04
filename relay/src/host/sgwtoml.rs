@@ -37,6 +37,9 @@ pub struct SgwToml {
     pub plugins: BTreeMap<String, String>,
     /// template path → sha256 of the content sgw wrote
     pub files: BTreeMap<String, String>,
+    /// #741 `[local]`: the project's file → sha256 of it when sgw last generated from it
+    /// (`local::NONE` when it was not there); None when the table is not in the file
+    pub local: Option<BTreeMap<String, String>>,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -73,6 +76,9 @@ impl SgwToml {
             }
             if let Some(name) = line.strip_prefix('[') {
                 section = name.trim_end_matches(']').trim().to_string();
+                if section == "local" {
+                    t.local.get_or_insert_with(BTreeMap::new);
+                }
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else {
@@ -92,6 +98,11 @@ impl SgwToml {
                 }
                 ("files", _) => {
                     t.files.insert(k.to_string(), v.to_string());
+                }
+                ("local", _) => {
+                    t.local
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(k.to_string(), v.to_string());
                 }
                 _ => {}
             }
@@ -128,6 +139,13 @@ impl SgwToml {
         for (p, sha) in &self.files {
             s.push_str(&format!("\"{p}\" = \"{sha}\"\n"));
         }
+        // #741: no key named `version` here: an older sgw reads that from any table but [files]
+        if let Some(local) = &self.local {
+            s.push_str("\n[local]\n");
+            for (p, sha) in local {
+                s.push_str(&format!("\"{p}\" = \"{sha}\"\n"));
+            }
+        }
         s
     }
 
@@ -143,6 +161,10 @@ impl SgwToml {
                 .iter()
                 .map(|t| (t.path.to_string(), sha256_hex(t.content.as_bytes())))
                 .collect(),
+            local: Some(BTreeMap::from([(
+                super::local::DEVCONTAINER_LOCAL.to_string(),
+                super::local::NONE.to_string(),
+            )])),
         }
     }
 }
@@ -164,6 +186,10 @@ mod tests {
             .insert(".devcontainer/Dockerfile".into(), "aa".into());
         t.files
             .insert(".devcontainer/config/config.yml".into(), "bb".into());
+        t.local = Some(BTreeMap::from([(
+            ".devcontainer/devcontainer.local.json".to_string(),
+            "cc".to_string(),
+        )]));
         let text = t.render();
         assert!(text.starts_with("# The project's version (#740)"));
         assert_eq!(SgwToml::parse(&text), t);

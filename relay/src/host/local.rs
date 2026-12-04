@@ -1,0 +1,460 @@
+//! #741: the project's own files beside sgw's.
+//!
+//! sgw writes `.devcontainer/`'s base files (`templates::FILES`) and rewrites them on every
+//! `sgw update`; a project's changes live in files sgw never writes once they exist:
+//!
+//! - `compose.local.yml`: listed last in `dockerComposeFile`, merged over sgw's compose files by
+//!   Compose itself. Always there, because Dev Containers stops on a listed file that is missing.
+//! - `Dockerfile.local`: selected in `compose.local.yml` (`services.dev.build.dockerfile`), in
+//!   place of sgw's Dockerfile; it starts with `ARG SGW_BASE` / `FROM ${SGW_BASE}`, and the value
+//!   comes from sgw's docker-compose.yml.
+//! - `devcontainer.local.json`: devcontainer.json has no override file of its own, so sgw
+//!   generates devcontainer.json from its template and this file (`generate`): objects merged
+//!   key by key, arrays added to, the project's value wins, except at the paths in `PROTECTED`.
+//! - `scripts/post-create.local.sh`: run at the end of sgw's post-create.sh.
+//!
+//! sgw.toml's `[local]` records the sha of the `devcontainer.local.json` devcontainer.json was
+//! last generated from, so a change since is said (`local_drift`).
+
+use std::path::Path;
+
+use serde_yaml_ng::Value;
+
+pub const DEVCONTAINER_JSON: &str = ".devcontainer/devcontainer.json";
+pub const DEVCONTAINER_LOCAL: &str = ".devcontainer/devcontainer.local.json";
+pub const COMPOSE_LOCAL: &str = ".devcontainer/compose.local.yml";
+/// The name a compose file list (a container's `config_files` label) carries it under.
+pub const COMPOSE_LOCAL_NAME: &str = "compose.local.yml";
+pub const DOCKERFILE_LOCAL: &str = ".devcontainer/Dockerfile.local";
+pub const POST_CREATE_LOCAL: &str = ".devcontainer/scripts/post-create.local.sh";
+/// What sgw.toml's `[local]` records for a `devcontainer.local.json` that is not there.
+pub const NONE: &str = "none";
+
+/// The settings a project cannot change from `devcontainer.local.json`: what ties dev to the
+/// gateway's compose stack and to sgw's start-up, and the four settings that keep the host's
+/// credentials out of dev (#392).
+pub const PROTECTED: &[&[&str]] = &[
+    &["dockerComposeFile"],
+    &["service"],
+    &["remoteUser"],
+    &["postStartCommand"],
+    &["waitFor"],
+    &[
+        "customizations",
+        "vscode",
+        "settings",
+        "dev.containers.dockerCredentialHelper",
+    ],
+    &[
+        "customizations",
+        "vscode",
+        "settings",
+        "dev.containers.gitCredentialHelperConfigLocation",
+    ],
+    &[
+        "customizations",
+        "vscode",
+        "settings",
+        "git.terminalAuthentication",
+    ],
+    &[
+        "customizations",
+        "vscode",
+        "settings",
+        "github.gitAuthentication",
+    ],
+];
+
+/// The first lines of a devcontainer.json generated with a `devcontainer.local.json`.
+pub const GENERATED_HEADER: &str = "\
+// Written by sgw from its template and devcontainer.local.json: `sgw update --apply` writes it
+// again. Do not edit it; change devcontainer.local.json instead (docs/template.md).
+";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum GenError {
+    /// the file is not JSON (with comments and trailing commas allowed): the parser's words
+    Unreadable(String),
+    /// not an object at the top
+    NotAnObject,
+    /// the protected settings it sets, as dotted paths
+    Protected(Vec<String>),
+}
+
+impl GenError {
+    /// One line for the operator, naming the file.
+    pub fn line(&self) -> String {
+        match self {
+            GenError::Unreadable(e) => crate::i18n::tf(
+                "sgw.local.unreadable",
+                &[("file", DEVCONTAINER_LOCAL), ("error", e)],
+            ),
+            GenError::NotAnObject => {
+                crate::i18n::tf("sgw.local.not_object", &[("file", DEVCONTAINER_LOCAL)])
+            }
+            GenError::Protected(keys) => crate::i18n::tf(
+                "sgw.local.protected",
+                &[("file", DEVCONTAINER_LOCAL), ("keys", &keys.join(", "))],
+            ),
+        }
+    }
+}
+
+/// JSON with comments (`//`, `/* */`) and trailing commas, as VS Code reads devcontainer.json,
+/// turned into plain JSON. Strings are copied as they are, `//` inside one included.
+pub fn strip_jsonc(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if chars[i - 1] == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if c == ',' {
+            // a trailing comma: the next thing that is not a space or a comment closes
+            let mut j = i + 1;
+            loop {
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'/') && chars.get(j + 1) == Some(&'/') {
+                    while j < chars.len() && chars[j] != '\n' {
+                        j += 1;
+                    }
+                    continue;
+                }
+                if chars.get(j) == Some(&'/') && chars.get(j + 1) == Some(&'*') {
+                    j += 2;
+                    while j < chars.len() && !(chars[j] == '*' && chars.get(j + 1) == Some(&'/')) {
+                        j += 1;
+                    }
+                    j += 2;
+                    continue;
+                }
+                break;
+            }
+            if matches!(chars.get(j), Some('}') | Some(']')) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// A JSONC document as a value whose objects keep their keys' order. Parsed as YAML, of which
+/// JSON is a subset, because the YAML mapping keeps the order and serde_json's map does not.
+pub fn parse_jsonc(text: &str) -> Result<Value, String> {
+    let plain = strip_jsonc(text);
+    if plain.trim().is_empty() {
+        return Err("empty".into());
+    }
+    // JSON only: a document YAML reads but JSON does not (a bare word, a block mapping) is not
+    // what VS Code would read either
+    serde_json::from_str::<serde_json::Value>(&plain).map_err(|e| e.to_string())?;
+    serde_yaml_ng::from_str::<Value>(&plain).map_err(|e| e.to_string())
+}
+
+fn is_protected_prefix(path: &[String]) -> bool {
+    PROTECTED
+        .iter()
+        .any(|p| p.len() >= path.len() && p.iter().zip(path).all(|(a, b)| a == b))
+}
+
+fn is_protected(path: &[String]) -> bool {
+    PROTECTED
+        .iter()
+        .any(|p| p.len() == path.len() && p.iter().zip(path).all(|(a, b)| a == b))
+}
+
+/// `local` merged into `base`: objects key by key, arrays added to (each item once), anything
+/// else replaced. A value that would change a protected setting, or replace an object that
+/// holds one, is not merged and its path goes into `hits`.
+fn merge(base: &mut Value, local: &Value, path: &mut Vec<String>, hits: &mut Vec<String>) {
+    match (base, local) {
+        (Value::Mapping(b), Value::Mapping(l)) => {
+            for (k, v) in l {
+                let key = match k {
+                    Value::String(s) => s.clone(),
+                    other => serde_yaml_ng::to_string(other)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string(),
+                };
+                path.push(key);
+                match b.get_mut(k) {
+                    Some(existing) => {
+                        if is_protected(path) && existing != v {
+                            hits.push(path.join("."));
+                        } else {
+                            merge(existing, v, path, hits);
+                        }
+                    }
+                    None if is_protected(path) => hits.push(path.join(".")),
+                    None => {
+                        b.insert(k.clone(), v.clone());
+                    }
+                }
+                path.pop();
+            }
+        }
+        (Value::Sequence(b), Value::Sequence(l)) => {
+            for item in l {
+                if !b.contains(item) {
+                    b.push(item.clone());
+                }
+            }
+        }
+        (b, l) => {
+            if *b == *l {
+                return;
+            }
+            // replacing an object that holds a protected setting replaces that setting too
+            if matches!(b, Value::Mapping(_)) && is_protected_prefix(path) {
+                hits.push(path.join("."));
+                return;
+            }
+            *b = l.clone();
+        }
+    }
+}
+
+/// devcontainer.json as sgw writes it: the template as it is when the project has no
+/// `devcontainer.local.json` (`local` None), else the two merged, under `GENERATED_HEADER`.
+pub fn generate(template: &str, local: Option<&str>) -> Result<String, GenError> {
+    let Some(local) = local else {
+        return Ok(template.to_string());
+    };
+    let mut base = parse_jsonc(template).map_err(GenError::Unreadable)?;
+    let local = parse_jsonc(local).map_err(GenError::Unreadable)?;
+    if !matches!(local, Value::Mapping(_)) {
+        return Err(GenError::NotAnObject);
+    }
+    let mut hits = Vec::new();
+    merge(&mut base, &local, &mut Vec::new(), &mut hits);
+    if !hits.is_empty() {
+        return Err(GenError::Protected(hits));
+    }
+    let json =
+        serde_json::to_string_pretty(&base).map_err(|e| GenError::Unreadable(e.to_string()))?;
+    Ok(format!("{GENERATED_HEADER}{json}\n"))
+}
+
+/// The project's `devcontainer.local.json`, when it has one.
+pub fn read_local(root: &Path) -> Option<String> {
+    std::fs::read_to_string(root.join(DEVCONTAINER_LOCAL)).ok()
+}
+
+/// What sgw.toml's `[local]` records for the project's `devcontainer.local.json` as it is now.
+pub fn local_sha(root: &Path) -> String {
+    match std::fs::read(root.join(DEVCONTAINER_LOCAL)) {
+        Ok(bytes) => super::sgwtoml::sha256_hex(&bytes),
+        Err(_) => NONE.to_string(),
+    }
+}
+
+/// `devcontainer.local.json` changed since sgw last generated devcontainer.json from it: its sha
+/// against sgw.toml's `[local]`. A project without the record (written before #741, or by an
+/// older sgw) and without the file has nothing to say.
+pub fn local_drift(root: &Path, recorded: Option<&super::sgwtoml::SgwToml>) -> bool {
+    let rec = recorded
+        .and_then(|r| r.local.as_ref())
+        .and_then(|l| l.get(DEVCONTAINER_LOCAL))
+        .map(String::as_str)
+        .unwrap_or(NONE);
+    rec != local_sha(root)
+}
+
+/// The Dockerfile `compose.local.yml` builds dev from (`services.dev.build.dockerfile`), when it
+/// names one. None when the file is not there, does not parse, or leaves sgw's Dockerfile.
+pub fn dev_dockerfile(compose_local: &str) -> Option<String> {
+    let doc: Value = serde_yaml_ng::from_str(compose_local).ok()?;
+    let untag = |v: &Value| -> Value {
+        match v {
+            Value::Tagged(t) => t.value.clone(),
+            v => v.clone(),
+        }
+    };
+    let build = untag(doc.get("services")?.get("dev")?.get("build")?);
+    match untag(build.get("dockerfile")?) {
+        Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEMPLATE: &str =
+        include_str!("../../templates/devcontainer/.devcontainer/devcontainer.json");
+
+    #[test]
+    fn no_local_file_is_the_template_byte_for_byte() {
+        assert_eq!(generate(TEMPLATE, None).unwrap(), TEMPLATE);
+    }
+
+    #[test]
+    fn jsonc_comments_and_trailing_commas_go_and_strings_stay() {
+        let text = "{\n  // a comment\n  \"url\": \"https://example.com/a//b\", /* block */\n  \"list\": [1, 2,],\n  \"s\": \"a \\\" // b\",\n}\n";
+        let v = parse_jsonc(text).unwrap();
+        assert_eq!(v["url"], Value::String("https://example.com/a//b".into()));
+        assert_eq!(v["s"], Value::String("a \" // b".into()));
+        assert_eq!(v["list"].as_sequence().unwrap().len(), 2);
+        assert!(parse_jsonc("name: x\n").is_err(), "YAML is not JSON");
+        assert!(parse_jsonc("").is_err());
+        assert!(parse_jsonc("{\"a\": }").is_err());
+    }
+
+    #[test]
+    fn the_project_s_settings_are_merged_in_and_keep_the_template_s_order() {
+        let local = r#"{
+          // the project's own
+          "name": "example | Dev",
+          "customizations": {
+            "vscode": {
+              "extensions": ["rust-lang.rust-analyzer", "Anthropic.claude-code"],
+              "settings": { "editor.tabSize": 4, "terminal.integrated.visualBell": "none" }
+            }
+          },
+          "forwardPorts": [3000],
+        }"#;
+        let out = generate(TEMPLATE, Some(local)).unwrap();
+        assert!(out.starts_with(GENERATED_HEADER), "{out}");
+        let v = parse_jsonc(&out).unwrap();
+        assert_eq!(v["name"], Value::String("example | Dev".into()));
+        let ext: Vec<&str> = v["customizations"]["vscode"]["extensions"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ext,
+            [
+                "Anthropic.claude-code",
+                "esbenp.prettier-vscode",
+                "rust-lang.rust-analyzer"
+            ]
+        );
+        let settings = &v["customizations"]["vscode"]["settings"];
+        assert_eq!(settings["editor.tabSize"], Value::Number(4.into()));
+        assert_eq!(
+            settings["terminal.integrated.visualBell"],
+            Value::String("none".into())
+        );
+        assert_eq!(
+            settings["dev.containers.dockerCredentialHelper"],
+            Value::Bool(false)
+        );
+        assert_eq!(v["forwardPorts"].as_sequence().unwrap().len(), 1);
+        // the template's keys first, in its order, then the project's new ones
+        let keys: Vec<&str> = v
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .map(|k| k.as_str().unwrap())
+            .collect();
+        assert_eq!(keys.first(), Some(&"name"));
+        assert_eq!(keys.last(), Some(&"forwardPorts"));
+        let dc: Vec<&str> = v["dockerComposeFile"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|e| e.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            dc,
+            [
+                "docker-compose.yml",
+                "docker-compose.relay.yml",
+                "compose.local.yml"
+            ]
+        );
+        // and the same twice: the output is stable
+        assert_eq!(generate(TEMPLATE, Some(local)).unwrap(), out);
+    }
+
+    #[test]
+    fn a_protected_setting_is_refused_by_its_path() {
+        for (local, path) in [
+            (r#"{"postStartCommand": "echo hi"}"#, "postStartCommand"),
+            (
+                r#"{"dockerComposeFile": ["mine.yml"]}"#,
+                "dockerComposeFile",
+            ),
+            (r#"{"remoteUser": "root"}"#, "remoteUser"),
+            (
+                r#"{"customizations": {"vscode": {"settings": {"github.gitAuthentication": true}}}}"#,
+                "customizations.vscode.settings.github.gitAuthentication",
+            ),
+            // replacing the object that holds them
+            (
+                r#"{"customizations": {"vscode": {"settings": "none"}}}"#,
+                "customizations.vscode.settings",
+            ),
+            (r#"{"customizations": []}"#, "customizations"),
+        ] {
+            match generate(TEMPLATE, Some(local)) {
+                Err(GenError::Protected(keys)) => {
+                    assert_eq!(keys, vec![path.to_string()], "{local}")
+                }
+                other => panic!("{local}: {other:?}"),
+            }
+        }
+        // the same value as the template's is no change
+        assert!(generate(
+            TEMPLATE,
+            Some(r#"{"remoteUser": "vscode", "service": "dev"}"#)
+        )
+        .is_ok());
+        assert_eq!(generate(TEMPLATE, Some("[]")), Err(GenError::NotAnObject));
+        assert!(matches!(
+            generate(TEMPLATE, Some("{")),
+            Err(GenError::Unreadable(_))
+        ));
+    }
+
+    #[test]
+    fn the_dev_dockerfile_is_read_through_compose_s_tags() {
+        let with = "services:\n  dev:\n    build:\n      dockerfile: Dockerfile.local\n      args:\n        PYTHON_VERSION: \"3.12.8\"\n";
+        assert_eq!(dev_dockerfile(with).as_deref(), Some("Dockerfile.local"));
+        let tagged = "services:\n  dev:\n    build: !override\n      context: .\n      dockerfile: Dockerfile.local\n    ports: !reset []\n";
+        assert_eq!(dev_dockerfile(tagged).as_deref(), Some("Dockerfile.local"));
+        let template = include_str!("../../templates/devcontainer/.devcontainer/compose.local.yml");
+        assert_eq!(dev_dockerfile(template), None, "comments only");
+        assert_eq!(dev_dockerfile(""), None);
+        assert_eq!(dev_dockerfile("services:\n  dev:\n    build: .\n"), None);
+    }
+}

@@ -66,6 +66,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.8 | [0.3.0-alpha.9](#030-alpha9-a-range-over-1024-addresses-is-refused-prerelease), **only if `allow_ips` or `block_ips` has a range (`a-b`) of more than 1,024 addresses** |
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | [0.3.0-beta.2](#030-beta2-the-templates-dockerfile-keeps-the-languages-of-02-prerelease), **only if your Dockerfile came from a 0.3 template (moved with `sgw update --apply`, or made by `sgw init`): `sgw update --apply` brings back what it lost** |
 | 0.3.0-beta.2 | Nothing: 0.3.0 is 0.3.0-beta.2 with its final version number. `sgw update --apply` |
+| 0.3.0 – 0.3.2-beta.6 | [0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease), **only if you edited a file in `.devcontainer/` that sgw writes (most projects edited the Dockerfile or devcontainer.json)** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1453,3 +1454,30 @@ applied to the whole image instead of the one `mise install` command. This relea
   added Rust yourself after the move, remove your lines when you take the template's.
 
 Then Rebuild Container, and `sgw verify`.
+
+## 0.3.2-beta.7 sgw's files and your own files are apart (prerelease)
+
+**Only if you edited a file in `.devcontainer/` that sgw writes.** Merging `.sgw-new` by hand is
+gone: sgw rewrites its own files on every `sgw update --apply`, and a project's changes live in
+files of its own beside them, which sgw never writes ([docs/template.md](docs/template.md#your-own-changes)).
+
+| sgw's (rewritten) | Your change goes in |
+|---|---|
+| `devcontainer.json` | `devcontainer.local.json` (merged into devcontainer.json by `sgw update --apply`) |
+| `docker-compose.yml`, `docker-compose.relay.yml` | `compose.local.yml` (merged by Compose; always there) |
+| `Dockerfile` | a build arg in `compose.local.yml` for a language version; otherwise `Dockerfile.local`, starting with `ARG SGW_BASE` / `FROM ${SGW_BASE}`, selected in `compose.local.yml` |
+| `scripts/post-create.sh` | `scripts/post-create.local.sh` |
+| `config/config.sample.yml`, `.env.sample` | `config/config.yml`, `.env` (as before) |
+
+`.gitignore` and `zsh-config/rc.d/99-splash.zsh` are yours now; sgw no longer writes them.
+
+`sgw update` names each file of sgw's you edited and where its change goes, and `sgw update
+--apply` stops with nothing written while there is one. In order:
+
+1. `sgw update`: the files marked "edited"
+2. move each change into its file as above. A difference only in the image tags or the Debian is
+   not an edit
+3. `sgw update --apply --force`: sgw's files are this version's, `compose.local.yml` is written
+   when missing, and devcontainer.json lists it
+4. Rebuild Container, then `sgw verify`
+

@@ -1,3 +1,5 @@
+# Written by sgw: `sgw update` rewrites this file. Do not edit it; compose.local.yml is yours.
+#
 # sekimore-relay overlay (the relay that carries git and the GitHub API; shipped inside
 # sekimore-gw since 0.1.2).
 #

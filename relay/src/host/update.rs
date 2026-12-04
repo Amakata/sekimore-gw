@@ -5,16 +5,18 @@
 //! the newest?", and when that is not this sgw the answer is "install that sgw first", never a
 //! file fetched from a tag.
 //!
-//! The project's own files (`mise.toml`, `config.yml`) are never written — not with `--force`
-//! either, because neither is in `templates::FILES`: what they need is said at the end, the way
-//! `upgrade.sh --owned` did. `config.yml` is the one with a template, and the template is the
-//! file beside it, `config.sample.yml` (`templates::FROM_SAMPLE`): `update` keeps the sample
-//! current so a project can diff its own file against this version's menu, and `init` writes
-//! both.
+//! #741: sgw's files (`templates::FILES`) are rewritten with this version's on every `--apply`;
+//! one the project edited stops the run before anything is written, naming where its change goes
+//! (`local_for`), and `--force` overwrites it. devcontainer.json is generated from its template
+//! and the project's `devcontainer.local.json` (`host::local`).
 //!
-//! `devcontainer.json` is not in that list: it is a template file like any other, and `--force`
-//! overwrites an edited one. What `update` does to it of its own accord is the one line a
-//! project owns there, `postStartCommand`, rewritten in place by the migration.
+//! The project's own files (`mise.toml`, `config.yml`, `.env`, `compose.local.yml`,
+//! `Dockerfile.local`, …) are never written — not with `--force` either, because none is in
+//! `templates::FILES`: what they need is said at the end, the way `upgrade.sh --owned` did. The
+//! one exception is a missing `compose.local.yml`, which devcontainer.json lists. `config.yml` is
+//! the one with a template, and the template is the file beside it, `config.sample.yml`
+//! (`templates::FROM_SAMPLE`): `update` keeps the sample current so a project can diff its own
+//! file against this version's menu, and `init` writes both.
 
 use std::io::Write;
 use std::path::Path;
@@ -123,7 +125,12 @@ pub const PINNED_FILES: [&str; 3] = [
 /// on any Debian is on the pin when its version is).
 pub fn pins_off(text: &str, pin: &str) -> Vec<String> {
     let mut off = pins_of(text, GW_IMAGE);
-    off.extend(pins_of(text, BASE_IMAGE));
+    // #741: docker-compose.yml pins both, the gateway and the base (SGW_BASE): a tag once
+    for t in pins_of(text, BASE_IMAGE) {
+        if !off.contains(&t) {
+            off.push(t);
+        }
+    }
     off.retain(|t| split_debian(t).0 != pin);
     off
 }
@@ -195,6 +202,9 @@ pub fn warn_on_pins(project: &Project) {
     if let Some(v) = pin_unreadable(project) {
         warn(tf("sgw.pin_unreadable", &[("version", &v)]));
     }
+    for line in local_warnings(&project.root) {
+        warn(line);
+    }
     if let Some((pin, off)) = pin_drift(project) {
         for o in off {
             warn(tf(
@@ -221,6 +231,25 @@ pub fn warn_on_pins(project: &Project) {
             ));
         }
     }
+}
+
+/// #741: what the project's own files need before the next Rebuild: a compose.local.yml that
+/// devcontainer.json lists and that is not there, and a devcontainer.local.json changed since
+/// devcontainer.json was generated from it.
+pub fn local_warnings(root: &Path) -> Vec<String> {
+    use super::local::{COMPOSE_LOCAL, COMPOSE_LOCAL_NAME, DEVCONTAINER_JSON, DEVCONTAINER_LOCAL};
+    let mut out = Vec::new();
+    let dcj = std::fs::read_to_string(root.join(DEVCONTAINER_JSON)).unwrap_or_default();
+    if dcj.contains(COMPOSE_LOCAL_NAME) && !root.join(COMPOSE_LOCAL).exists() {
+        out.push(tf("sgw.local.compose_missing", &[("file", COMPOSE_LOCAL)]));
+    }
+    let recorded = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
+        .ok()
+        .map(|s| SgwToml::parse(&s));
+    if super::local::local_drift(root, recorded.as_ref()) {
+        out.push(tf("sgw.local.drift", &[("file", DEVCONTAINER_LOCAL)]));
+    }
+    out
 }
 
 /// `FROM [--flag …] <BASE_IMAGE>:X.Y.Z[-debian] [AS name]` in the Dockerfile: the version, without
@@ -703,44 +732,99 @@ pub use super::sgwtoml::{sha256_hex, SgwToml};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileState {
-    /// the file is this version's
+    /// the file is what this run would write
     Same,
-    /// the file is as sgw wrote it and this version changes it: overwritten
+    /// the file is as sgw wrote it, and this version writes it otherwise: overwritten
     Changes,
-    /// the file was edited and this version does not change it: left alone
-    Yours,
-    /// the file was edited and this version changes it too: `.sgw-new` beside it (--force overwrites)
-    Conflict,
-    /// the file is not there (a project may leave one out on purpose): left alone
+    /// #741: the project edited it. sgw rewrites its files on every update, so the edit has to
+    /// go into the project's own file first (`--force` overwrites)
+    Edited,
+    /// the file is not there: written
     Missing,
 }
 
-/// Three shas decide: `recorded` (sgw.toml, what sgw wrote last), `current` (disk), `new` (this
-/// version). No record is read as "this version is the baseline": a project that never had
-/// sgw.toml keeps its files, and only a later change to the template is a conflict.
-/// #300: `old_like` is this version's template with its pins set back to the recorded version —
-/// what the recorded template looked like when the only thing that changed since is the pin.
-/// An edited file whose record equals it is `Yours`, not a conflict with a `.sgw-new` that holds
-/// nothing to take: `--apply` moves the pins in the project's own file (`repin`).
-/// #645: a file as sgw wrote it is `Changes` whenever the template moved, pins alone included:
-/// it is overwritten, and never left behind on a record that names the new template.
+/// #741: what `update` does with one of sgw's files. `current` is the file on disk, `target`
+/// what this run would write (this version's content, the pins at the versions the project
+/// moves to, on its Debian), `want` the same at this version's pins on the plain tag (what
+/// sgw.toml records), `recorded` the sha sgw.toml holds for it and `template` the version that
+/// record is of.
+///
+/// A file is sgw's as written, whatever its pins and Debian, when it is this version's content
+/// with every pin moved to this version, or when its sha (pins moved to the recorded version, or
+/// left as they are) is the one recorded: an older sgw recorded the template of its version, and
+/// moved the pins in the file to the project's version (#645, #740). Anything else is an edit.
+/// No record is read as "edited" unless the file is this version's.
 pub fn file_state(
-    recorded: Option<&str>,
     current: Option<&str>,
-    new: &str,
-    old_like: Option<&str>,
+    target: &str,
+    want: &str,
+    recorded: Option<&str>,
+    template: &str,
 ) -> FileState {
     let Some(cur) = current else {
         return FileState::Missing;
     };
-    if cur == new {
+    if cur == target {
         return FileState::Same;
     }
-    match recorded {
-        None => FileState::Yours,
-        Some(r) if r == cur => FileState::Changes,
-        Some(r) if r == new || Some(r) == old_like => FileState::Yours,
-        Some(_) => FileState::Conflict,
+    let plain = without_debian(cur);
+    if repin(&plain, VERSION, VERSION).0 == want {
+        return FileState::Changes;
+    }
+    if let Some(r) = recorded {
+        if r == sha256_hex(plain.as_bytes())
+            || (ver_key(template).is_some()
+                && r == sha256_hex(repin(&plain, template, template).0.as_bytes()))
+        {
+            return FileState::Changes;
+        }
+    }
+    FileState::Edited
+}
+
+/// #741: `want` (a template file at this version's pins, on the plain tag) as a project on
+/// `gw` / `base` and `debian` has it.
+pub fn render(want: &str, gw: &str, base: &str, debian: Option<&str>) -> String {
+    let pinned = repin(want, gw, base).0;
+    match debian {
+        None => pinned,
+        Some(_) => retag(&pinned, BASE_IMAGE, base, &base_tag(base, debian)),
+    }
+}
+
+/// #741: where a project's change to one of sgw's files goes instead; None for a file that has
+/// no such place (the Squid template), which only `--force` takes.
+pub fn local_for(path: &str) -> Option<&'static str> {
+    Some(match path {
+        ".devcontainer/devcontainer.json" => super::local::DEVCONTAINER_LOCAL,
+        ".devcontainer/docker-compose.yml" | ".devcontainer/docker-compose.relay.yml" => {
+            super::local::COMPOSE_LOCAL
+        }
+        ".devcontainer/Dockerfile" => super::local::DOCKERFILE_LOCAL,
+        ".devcontainer/scripts/post-create.sh" => super::local::POST_CREATE_LOCAL,
+        ".devcontainer/config/config.sample.yml" => ".devcontainer/config/config.yml",
+        ".devcontainer/.env.sample" => ".devcontainer/.env",
+        _ => return None,
+    })
+}
+
+/// The state word of an edited file of sgw's, in the table.
+fn edited_word(path: &str) -> String {
+    match local_for(path) {
+        Some(local) => tf("sgw.update.f_edited", &[("local", local)]),
+        None => t("sgw.update.f_edited_nowhere"),
+    }
+}
+
+/// The line that says where an edited file's change goes.
+fn edited_line(path: &str) -> String {
+    match local_for(path) {
+        Some(local) if path == ".devcontainer/Dockerfile" => tf(
+            "sgw.update.edited_dockerfile",
+            &[("file", path), ("local", local)],
+        ),
+        Some(local) => tf("sgw.update.edited_to", &[("file", path), ("local", local)]),
+        None => tf("sgw.update.edited_nowhere", &[("file", path)]),
     }
 }
 
@@ -765,65 +849,6 @@ pub fn mise_without_sgw(text: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-/// devcontainer.json with a `postStartCommand` that names the removed `.devcontainer/sgw/post-start.sh`
-/// pointed at `sgw-post-start` instead: the file is gone once the mise layer is, so a start that
-/// still named it would fail. A text edit of that one value; None when there is nothing to do.
-pub fn devcontainer_with_sgw_post_start(text: &str) -> Option<String> {
-    let re_value = |s: &str| -> Option<(usize, usize)> {
-        let key = s.find("\"postStartCommand\"")?;
-        let colon = key + s[key..].find(':')?;
-        let open = colon + s[colon..].find('"')?;
-        let close = open + 1 + s[open + 1..].find('"')?;
-        Some((open + 1, close))
-    };
-    let (a, b) = re_value(text)?;
-    if !text[a..b].contains(".devcontainer/sgw/post-start.sh") {
-        return None;
-    }
-    Some(format!("{}sgw-post-start{}", &text[..a], &text[b..]))
-}
-
-/// #405: what the template has after its `FROM`. The base no longer carries Claude Code, Codex
-/// or the Anthropic skills; these lines install them when the project's image is built.
-pub const INSTALL_AI: &str = "\
-# Claude Code, Codex and the Anthropic skills: not in the base image, downloaded here when you
-# build this image. `sgw-install-ai claude codex skills` picks; remove the lines for none of them
-USER root
-RUN sgw-install-ai
-USER vscode
-";
-
-/// The first base without the AI tools.
-pub const BASE_WITHOUT_AI: &str = "0.2.71";
-
-/// The Dockerfile with `INSTALL_AI` after the line that pins the base, when the move from
-/// `cur_base` to `new_base` crosses `BASE_WITHOUT_AI` and the file does not name
-/// `sgw-install-ai`: without it, the project has no `claude` and no `codex` after the move. Only
-/// on that move, so a project that removed the lines later keeps them out. None when there is
-/// nothing to do.
-pub fn dockerfile_with_install_ai(text: &str, cur_base: &str, new_base: &str) -> Option<String> {
-    if !ver_lt(cur_base, BASE_WITHOUT_AI)
-        || ver_lt(new_base, BASE_WITHOUT_AI)
-        || text.contains("sgw-install-ai")
-    {
-        return None;
-    }
-    let mut out = String::with_capacity(text.len() + INSTALL_AI.len() + 2);
-    let mut done = false;
-    for line in text.split_inclusive('\n') {
-        out.push_str(line);
-        if !done && pinned_base(line).is_some() {
-            if !line.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push('\n');
-            out.push_str(INSTALL_AI);
-            done = true;
-        }
-    }
-    done.then_some(out)
 }
 
 /// Only comments, blank lines and table headers: nothing of the project's own.
@@ -1350,11 +1375,18 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         }
         (v.clone(), v)
     };
+    // #741: the Dockerfile dev is built from: Dockerfile.local when compose.local.yml selects it
+    let lang_file = std::fs::read_to_string(root.join(super::local::COMPOSE_LOCAL))
+        .ok()
+        .and_then(|c| super::local::dev_dockerfile(&c))
+        .map(|f| project.compose_dir.join(f))
+        .unwrap_or_else(|| dockerfile_path.clone());
+    let lang_text = std::fs::read_to_string(&lang_file).unwrap_or_default();
     let mut lang_rows: Vec<(LangPin, Option<String>)> = Vec::new();
     if !opts.offline {
         // #378: each language image the Dockerfile copies from, raised within its tracked line
         let tracked = tracked_lines(LANG_VERSIONS);
-        for pin in lang_pins(&dockerfile) {
+        for pin in lang_pins(&lang_text) {
             match rt.block_on(tags_on_ghcr(&pin.image)) {
                 Ok(tags) => {
                     let to = newer_lang_tag(lang_of(&pin.image), &pin.tag, &tags, &tracked);
@@ -1609,49 +1641,64 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     }
     println!();
     println!("{}", t("sgw.update.files_hdr"));
-    // the file, its state, this version's sha, and whether its pins move (#645)
-    let mut states: Vec<(&templates::Template, FileState, String, bool)> = Vec::new();
+    // #741: devcontainer.json is generated from the template and the project's
+    // devcontainer.local.json; one sgw cannot use stops the run before anything is written
+    let generated = match super::local::generate(
+        templates::template_of(super::local::DEVCONTAINER_JSON),
+        super::local::read_local(root).as_deref(),
+    ) {
+        Ok(g) => g,
+        Err(e) => return refuse(e.line()),
+    };
+    let rec_template = recorded
+        .as_ref()
+        .map(|r| r.template.clone())
+        .unwrap_or_default();
+    // the file, its state, what it is at this version (what sgw.toml records), what is written
+    let mut states: Vec<(&templates::Template, FileState, String, String)> = Vec::new();
     for tpl in templates::FILES {
-        let bytes = std::fs::read(root.join(tpl.path)).ok();
-        // #507: both without the Debian, so a project's choice of one is not an edit
-        let current = bytes.as_deref().map(recorded_sha);
-        let pins_move = bytes
-            .as_deref()
-            .and_then(|b| std::str::from_utf8(b).ok())
-            .is_some_and(|text| !repin(text, &new_gw, &new_base).1.is_empty());
-        let new = sha256_hex(tpl.content.as_bytes());
+        let want = if tpl.path == super::local::DEVCONTAINER_JSON {
+            generated.clone()
+        } else {
+            tpl.content.to_string()
+        };
+        let target = render(&want, &new_gw, &new_base, debian);
+        let current = std::fs::read(root.join(tpl.path))
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
         let rec = recorded
             .as_ref()
             .and_then(|r| r.files.get(tpl.path))
             .map(String::as_str);
-        // #300: the template as the recorded version wrote it, when the two differ only in the pins
-        let old_like = recorded
-            .as_ref()
-            .filter(|r| !r.template.is_empty() && r.template != VERSION)
-            .map(|r| sha256_hex(as_of_version(tpl.content, &r.template).as_bytes()));
-        let st = file_state(rec, current.as_deref(), &new, old_like.as_deref());
+        let st = file_state(current.as_deref(), &target, &want, rec, &rec_template);
         let word = match st {
             FileState::Same => t("sgw.update.f_same"),
             FileState::Changes => t("sgw.update.f_changes"),
-            // #634: --apply moves this edited file's pins in place: "this version does not
-            // change it" read as a contradiction
-            FileState::Yours if pins_move => t("sgw.update.f_pins_only"),
-            FileState::Yours => t("sgw.update.f_yours"),
-            FileState::Conflict => {
-                if opts.force {
-                    t("sgw.update.f_forced")
-                } else {
-                    t("sgw.update.f_conflict")
-                }
-            }
+            FileState::Edited if opts.force => t("sgw.update.f_forced"),
+            FileState::Edited => edited_word(tpl.path),
             // a sample of a file the project has, and no sample yet: every project that
             // predates the split is in this state, and the sample is what it diffs against
             FileState::Missing if is_wanted_sample(root, tpl.path) => t("sgw.update.f_sample_new"),
             FileState::Missing => t("sgw.update.f_missing"),
         };
         println!("  {:<46} {word}", tpl.path);
-        states.push((tpl, st, new, pins_move));
+        states.push((tpl, st, want, target));
     }
+    // #741: the project's compose.local.yml, which devcontainer.json lists: written when missing
+    let compose_local = root.join(super::local::COMPOSE_LOCAL);
+    let local_missing = !compose_local.exists();
+    if local_missing {
+        println!(
+            "  {:<46} {}",
+            super::local::COMPOSE_LOCAL,
+            t("sgw.update.f_local_new")
+        );
+    }
+    let edited: Vec<&str> = states
+        .iter()
+        .filter(|(_, st, ..)| *st == FileState::Edited)
+        .map(|(tpl, ..)| tpl.path)
+        .collect();
     // the mise layer, where a project still has it
     let old_dir = project.compose_dir.join("sgw");
     let migrate = old_dir.is_dir();
@@ -1679,26 +1726,6 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     if mise_new.is_some() {
         println!("  {}", t("sgw.update.m_mise"));
     }
-    let dcj_path = project.compose_dir.join("devcontainer.json");
-    let dcj_new = std::fs::read_to_string(&dcj_path)
-        .ok()
-        .and_then(|text| devcontainer_with_sgw_post_start(&text));
-    if dcj_new.is_some() {
-        println!("  {}", t("sgw.update.m_poststart"));
-    }
-    // #405: not when the template is about to replace the Dockerfile, which has the lines already
-    let df_replaced = states.iter().any(|(tpl, st, _, _)| {
-        tpl.path == ".devcontainer/Dockerfile"
-            && (*st == FileState::Changes || (*st == FileState::Conflict && opts.force))
-    });
-    let df_ai = if df_replaced {
-        None
-    } else {
-        dockerfile_with_install_ai(&dockerfile, &cur_base, &new_base)
-    };
-    if df_ai.is_some() {
-        println!("  {}", t("sgw.update.m_install_ai"));
-    }
     if pinned.is_none() {
         println!("  {}", t("sgw.update.m_pin"));
     }
@@ -1714,22 +1741,18 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     }
     println!();
 
-    let to_write: Vec<&templates::Template> = states
+    let to_write: Vec<&(&templates::Template, FileState, String, String)> = states
         .iter()
-        .filter(|(tpl, st, _, _)| {
-            *st == FileState::Changes
-                || (*st == FileState::Conflict && opts.force)
-                || (*st == FileState::Missing && is_wanted_sample(root, tpl.path))
+        .filter(|(_, st, ..)| match st {
+            FileState::Same => false,
+            FileState::Edited => opts.force,
+            FileState::Changes | FileState::Missing => true,
         })
-        .map(|(tpl, _, _, _)| *tpl)
-        .collect();
-    let conflicts: Vec<&templates::Template> = states
-        .iter()
-        .filter(|(_, st, _, _)| *st == FileState::Conflict && !opts.force)
-        .map(|(tpl, _, _, _)| *tpl)
         .collect();
     // #740: the project's version is the gateway's new tag, which every other pin moves to; the
-    // record is of this sgw's template; the plugins are carried over as they are
+    // record is of this sgw's template; the plugins are carried over as they are. #741: every
+    // file of sgw's is recorded as this version has it, and the devcontainer.local.json
+    // devcontainer.json is generated from
     let toml_new = SgwToml {
         version: new_gw.clone(),
         template: VERSION.to_string(),
@@ -1738,27 +1761,32 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             .as_ref()
             .map(|r| r.plugins.clone())
             .unwrap_or_default(),
-        // a file the project left out is not recorded; one `to_write` is about to create is,
-        // because after this run it is on disk as this version wrote it
         files: states
             .iter()
-            .filter(|(tpl, st, _, _)| {
-                *st != FileState::Missing || to_write.iter().any(|w| w.path == tpl.path)
-            })
-            .map(|(tpl, _, new, _)| (tpl.path.to_string(), new.clone()))
+            .map(|(tpl, _, want, _)| (tpl.path.to_string(), sha256_hex(want.as_bytes())))
             .collect(),
+        local: Some(std::collections::BTreeMap::from([(
+            super::local::DEVCONTAINER_LOCAL.to_string(),
+            super::local::local_sha(root),
+        )])),
     };
     let up_to_date = cur_gw == new_gw
         && cur_base == new_base
         && lang_moves.is_empty()
-        && !states.iter().any(|(_, _, _, pins_move)| *pins_move)
         && to_write.is_empty()
-        && conflicts.is_empty()
+        && edited.is_empty()
+        && !local_missing
         && !migrate
         && mise_new.is_none()
-        && dcj_new.is_none()
-        && df_ai.is_none()
         && std::fs::read_to_string(&toml_path).ok().as_deref() == Some(toml_new.render().as_str());
+    // #741: what an edited file of sgw's needs before it is rewritten
+    let edited_lines = |out: &mut dyn FnMut(String)| {
+        out(t("sgw.update.edited_hdr"));
+        for path in &edited {
+            out(format!("  - {}", edited_line(path)));
+        }
+        out(t("sgw.update.edited_next"));
+    };
 
     if opts.mode == Mode::Check {
         let owned = owned_notes(root);
@@ -1767,6 +1795,10 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             for n in &owned {
                 println!("  - {n}");
             }
+            println!();
+        }
+        if !edited.is_empty() && !opts.force {
+            edited_lines(&mut |l| println!("{l}"));
             println!();
         }
         // #390: a newer release first: the project is current only against this sgw
@@ -1795,6 +1827,13 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         eprintln!("{}", t("sgw.update.unchanged"));
         return Ok(1);
     }
+    // #741: an edited file of sgw's would lose the edit: nothing is written until it is moved
+    // into the project's own file, or --force says to overwrite it
+    if !edited.is_empty() && !opts.force {
+        edited_lines(&mut |l| eprintln!("{l}"));
+        eprintln!("{}", t("sgw.update.unchanged"));
+        return Ok(1);
+    }
     if let (Some(v), true) = (&first, cur_gw == new_gw) {
         // nothing this sgw can render is newer than what the project has
         println!(
@@ -1807,113 +1846,32 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     if up_to_date {
         println!("{}", t("sgw.update.all_current"));
     } else {
-        // a template file is written as the project's Debian has it (#507). First: the pins and
-        // the language images below are moved in what is on disk after (#645)
-        for tpl in &to_write {
-            let content = with_debian(tpl.content, debian);
-            write_file(&root.join(tpl.path), content.as_bytes(), tpl.executable)?;
-            println!("{}", tf("sgw.update.wrote", &[("file", tpl.path)]));
-            // the sample moved, so this version's menu differs from what the project's own
-            // file was copied from: say which two files to diff, once, here
-            if let Some((own, _)) = templates::FROM_SAMPLE.iter().find(|(_, s)| *s == tpl.path) {
-                remain.push(tf(
-                    "sgw.update.r_sample",
-                    &[("own", own), ("sample", tpl.path)],
-                ));
-            }
-        }
-        for tpl in &conflicts {
-            let beside = format!("{}.sgw-new", tpl.path);
-            let content = with_debian(tpl.content, debian);
-            write_file(&root.join(&beside), content.as_bytes(), tpl.executable)?;
-            println!("{}", tf("sgw.update.wrote", &[("file", &beside)]));
-            remain.push(tf("sgw.update.r_sgw_new", &[("file", tpl.path)]));
-        }
-        let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
-        let compose_now = read(&compose_path);
-        let compose_new = repin(&compose_now, &new_gw, &new_base).0;
-        if compose_new != compose_now {
-            write_in_place(&compose_path, &compose_new)?;
-        }
-        if cur_gw != new_gw {
+        // first: devcontainer.json lists it, and Dev Containers stops on a listed file that is
+        // not there
+        if local_missing {
+            let tpl = templates::PROJECT
+                .iter()
+                .find(|t| t.path == super::local::COMPOSE_LOCAL)
+                .context("compose.local.yml in the template")?;
+            write_file(&compose_local, tpl.content.as_bytes(), false)?;
             println!(
                 "{}",
-                tf(
-                    "sgw.update.tag",
-                    &[
-                        ("what", "gateway"),
-                        ("from", &cur_gw),
-                        ("to", &new_gw),
-                        ("file", &rel(&compose_path))
-                    ]
-                )
+                tf("sgw.update.wrote", &[("file", super::local::COMPOSE_LOCAL)])
             );
         }
-        // the base and the language images are in one file: rewrite it once. `df_ai` is only
-        // there when the template did not replace the Dockerfile, so it is what is on disk
-        let df_now = read(&dockerfile_path);
-        let mut df = repin(df_ai.as_deref().unwrap_or(&df_now), &new_gw, &new_base).0;
-        for (pin, to) in &lang_moves {
-            let to = to.as_deref().unwrap_or(&pin.tag);
-            df = df.replace(
-                &format!("{}:{}", pin.image, pin.tag),
-                &format!("{}:{to}", pin.image),
-            );
-        }
-        if df != df_now {
-            write_in_place(&dockerfile_path, &df)?;
-        }
-        if df_ai.is_some() {
-            println!("{}", t("sgw.update.m_install_ai_done"));
-        }
-        if cur_base != new_base {
-            println!(
-                "{}",
-                tf(
-                    "sgw.update.tag",
-                    &[
-                        ("what", "base"),
-                        ("from", &base_tag(&cur_base, debian)),
-                        ("to", &base_tag(&new_base, debian)),
-                        ("file", &rel(&dockerfile_path))
-                    ]
-                )
-            );
-        }
-        for (pin, to) in &lang_moves {
-            println!(
-                "{}",
-                tf(
-                    "sgw.update.tag",
-                    &[
-                        ("what", lang_of(&pin.image)),
-                        ("from", &pin.tag),
-                        ("to", to.as_deref().unwrap_or(&pin.tag)),
-                        ("file", &rel(&dockerfile_path))
-                    ]
-                )
-            );
-        }
-        // #645: every other file that pins the gateway's image or the base - the forge
-        // sidecar's in docker-compose.relay.yml - moves with them
-        for (tpl, ..) in &states {
+        for (tpl, _, _, target) in &to_write {
             let path = root.join(tpl.path);
-            if path == compose_path || path == dockerfile_path {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let (out, moved) = repin(&text, &new_gw, &new_base);
-            if moved.is_empty() {
-                continue;
-            }
-            write_in_place(&path, &out)?;
-            for (image, from, to) in &moved {
-                let what = if *image == GW_IMAGE {
-                    "sidecars"
-                } else {
+            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            write_file(&path, target.as_bytes(), tpl.executable)?;
+            println!("{}", tf("sgw.update.wrote", &[("file", tpl.path)]));
+            // the tags the file moved, as the operator reads them
+            for (image, from, to) in repin(&before, &new_gw, &new_base).1 {
+                let what = if image == BASE_IMAGE {
                     "base"
+                } else if tpl.path.ends_with("/docker-compose.yml") {
+                    "gateway"
+                } else {
+                    "sidecars"
                 };
                 println!(
                     "{}",
@@ -1921,12 +1879,22 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                         "sgw.update.tag",
                         &[
                             ("what", what),
-                            ("from", from),
-                            ("to", to),
+                            ("from", &from),
+                            ("to", &to),
                             ("file", tpl.path)
                         ]
                     )
                 );
+            }
+            // the sample moved, so this version's menu differs from what the project's own
+            // file was copied from: say which two files to diff, once, here
+            if let Some((own, _)) = templates::FROM_SAMPLE.iter().find(|(_, s)| *s == tpl.path) {
+                if root.join(own).exists() {
+                    remain.push(tf(
+                        "sgw.update.r_sample",
+                        &[("own", own), ("sample", tpl.path)],
+                    ));
+                }
             }
         }
         if migrate {
@@ -1941,15 +1909,33 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 remain.push(t("sgw.update.r_mise_empty"));
             }
         }
-        if let Some(text) = &dcj_new {
-            write_in_place(&dcj_path, text)?;
-            println!("{}", t("sgw.update.m_poststart_done"));
-        }
         write_file(&toml_path, toml_new.render().as_bytes(), false)?;
         println!(
             "{}",
             tf("sgw.update.wrote", &[("file", super::sgwtoml::NAME)])
         );
+    }
+    // #378, #741: a language image is pinned in the project's own Dockerfile.local, which sgw
+    // never writes: the newer tag is the project's to take
+    for (pin, to) in &lang_moves {
+        remain.push(tf(
+            "sgw.update.r_lang",
+            &[
+                ("image", &pin.image),
+                ("from", &pin.tag),
+                ("to", to.as_deref().unwrap_or(&pin.tag)),
+                ("file", &rel(&lang_file)),
+            ],
+        ));
+    }
+    if cur_base == new_base
+        && to_write.iter().any(|(tpl, ..)| {
+            tpl.path.ends_with("/Dockerfile")
+                || tpl.path == super::local::DEVCONTAINER_JSON
+                || tpl.path.ends_with("/docker-compose.yml")
+        })
+    {
+        remain.push(t("sgw.update.r_rebuild_files"));
     }
     println!();
 
@@ -2779,47 +2765,58 @@ mod tests {
     }
 
     #[test]
-    fn three_shas_decide_what_update_does_with_a_file() {
+    fn a_file_of_sgw_s_is_as_written_or_edited_whatever_its_pins() {
         use FileState::*;
-        assert_eq!(file_state(None, None, "n", None), Missing);
-        assert_eq!(file_state(Some("n"), Some("n"), "n", None), Same);
+        let v = VERSION;
+        let want = format!("image: {GW_IMAGE}:{v}\nFROM {BASE_IMAGE}:{v}\nkeep: 1\n");
+        let target = render(&want, "9.9.9", "9.9.9", Some("trixie"));
         assert_eq!(
-            file_state(Some("old"), Some("old"), "n", None),
+            target,
+            format!("image: {GW_IMAGE}:9.9.9\nFROM {BASE_IMAGE}:9.9.9-trixie\nkeep: 1\n")
+        );
+        assert_eq!(file_state(None, &target, &want, None, ""), Missing);
+        assert_eq!(file_state(Some(&target), &target, &want, None, ""), Same);
+        // this version's content on other pins (ahead of this sgw, behind it, on a Debian):
+        // sgw's, with or without a record
+        for pins in ["0.2.40", "10.0.0", "0.3.0-alpha.1"] {
+            let cur =
+                format!("image: {GW_IMAGE}:{pins}\nFROM {BASE_IMAGE}:{pins}-trixie\nkeep: 1\n");
+            assert_eq!(
+                file_state(Some(&cur), &target, &want, None, ""),
+                Changes,
+                "{pins}"
+            );
+        }
+        // an older template, as the older sgw recorded it: its pins moved later (#645, #740)
+        let old = format!("image: {GW_IMAGE}:0.3.0\nFROM {BASE_IMAGE}:0.3.0\nkeep: 0\n");
+        let rec = sha256_hex(old.as_bytes());
+        let moved = old.replace(":0.3.0", ":0.3.1");
+        assert_eq!(
+            file_state(Some(&old), &target, &want, Some(&rec), "0.3.0"),
+            Changes
+        );
+        assert_eq!(
+            file_state(Some(&moved), &target, &want, Some(&rec), "0.3.0"),
             Changes,
-            "as written, template changed"
+            "the pins moved since the record"
+        );
+        // edited: in more than the pins
+        let mine = old.replace("keep: 0", "keep: mine");
+        assert_eq!(
+            file_state(Some(&mine), &target, &want, Some(&rec), "0.3.0"),
+            Edited
         );
         assert_eq!(
-            file_state(Some("n"), Some("mine"), "n", None),
-            Yours,
-            "edited, template unchanged"
+            file_state(Some(&mine), &target, &want, None, ""),
+            Edited,
+            "no record"
         );
+        // an older sgw recorded this version's sha for a file it left alone as edited
+        let rec_new = sha256_hex(want.as_bytes());
+        let edited = want.replace("keep: 1", "keep: mine");
         assert_eq!(
-            file_state(None, Some("mine"), "n", None),
-            Yours,
-            "no record: this version is the baseline"
-        );
-        assert_eq!(
-            file_state(Some("old"), Some("mine"), "n", None),
-            Conflict,
-            "edited and changed"
-        );
-        // #300: the template changed only in its pin — the recorded sha is what this version's
-        // template looks like with the old pin — so the edited file is the project's
-        assert_eq!(
-            file_state(Some("old"), Some("mine"), "n", Some("old")),
-            Yours,
-            "edited, template changed only in the pin"
-        );
-        assert_eq!(
-            file_state(Some("older"), Some("mine"), "n", Some("old")),
-            Conflict,
-            "edited, and the template changed in more than the pin"
-        );
-        // #645: unedited, and the template changed only in the pin: overwritten, not left behind
-        assert_eq!(
-            file_state(Some("old"), Some("old"), "n", Some("old")),
-            Changes,
-            "as written, template changed only in the pin"
+            file_state(Some(&edited), &target, &want, Some(&rec_new), v),
+            Edited
         );
     }
 
@@ -2877,55 +2874,6 @@ mod tests {
         assert!(sidecar_pins_off(&out, "0.3.2").is_empty());
     }
 
-    /// #405: a project's Dockerfile from before gets the template's lines after the base's FROM,
-    /// once, on the move past the base that dropped the AI tools.
-    #[test]
-    fn the_ai_tools_install_goes_in_after_the_base_s_from_on_the_move() {
-        let df = "# syntax=docker/dockerfile:1.7\nFROM ghcr.io/amakata/sgw-devcontainer-base:0.2.70 AS dev\nUSER root\nRUN apt-get update\n";
-        let out = dockerfile_with_install_ai(df, "0.2.70", BASE_WITHOUT_AI).unwrap();
-        assert_eq!(
-            out,
-            format!("# syntax=docker/dockerfile:1.7\nFROM ghcr.io/amakata/sgw-devcontainer-base:0.2.70 AS dev\n\n{INSTALL_AI}USER root\nRUN apt-get update\n")
-        );
-        // once: the result names the script
-        assert_eq!(
-            dockerfile_with_install_ai(&out, "0.2.70", BASE_WITHOUT_AI),
-            None
-        );
-        // only on the move across: a project already past it removed the lines on purpose
-        assert_eq!(
-            dockerfile_with_install_ai(df, BASE_WITHOUT_AI, BASE_WITHOUT_AI),
-            None
-        );
-        assert_eq!(dockerfile_with_install_ai(df, "0.2.69", "0.2.70"), None);
-        // a FROM without a newline at the end, and a file that pins no base
-        let bare = "FROM ghcr.io/amakata/sgw-devcontainer-base:0.2.60";
-        assert_eq!(
-            dockerfile_with_install_ai(bare, "0.2.60", BASE_WITHOUT_AI).unwrap(),
-            format!("{bare}\n\n{INSTALL_AI}")
-        );
-        assert_eq!(
-            dockerfile_with_install_ai("FROM debian\n", "0.2.60", BASE_WITHOUT_AI),
-            None
-        );
-    }
-
-    /// #405: what the migration adds is what the template has, after the same line.
-    #[test]
-    fn the_template_carries_the_ai_tools_install_the_migration_adds() {
-        let tpl = templates::FILES
-            .iter()
-            .find(|t| t.path == ".devcontainer/Dockerfile")
-            .unwrap()
-            .content;
-        let without = tpl.replacen(&format!("\n{INSTALL_AI}"), "", 1);
-        assert_ne!(without, tpl, "the template has no INSTALL_AI block");
-        assert_eq!(
-            dockerfile_with_install_ai(&without, "0.2.70", BASE_WITHOUT_AI).as_deref(),
-            Some(tpl)
-        );
-    }
-
     #[test]
     fn the_mise_layer_leaves_mise_toml_and_the_projects_tasks_stay() {
         let text = "# mine\n[task_config]\nincludes = [\".devcontainer/sgw/tasks.mise.toml\", \".devcontainer/sgw/gateway.mise.toml\"]\n\n[env]\nSGW = \"{{config_root}}/.devcontainer/sgw/sgw.sh\"\n\n[tasks.mine]\nrun = \"echo\"\n";
@@ -2937,21 +2885,6 @@ mod tests {
         assert!(!mise_has_nothing_own(&out));
         assert!(mise_has_nothing_own("# only\n[task_config]\n\n[env]\n"));
         assert_eq!(mise_without_sgw("[tasks.mine]\nrun = \"echo\"\n"), None);
-    }
-
-    #[test]
-    fn the_start_line_that_named_the_removed_script_becomes_the_one_line() {
-        let dc = "{\n  \"name\": \"x\",\n  \"postStartCommand\": \"sh /workspace/.devcontainer/sgw/post-start.sh\",\n  \"waitFor\": \"postStartCommand\"\n}\n";
-        assert_eq!(
-            devcontainer_with_sgw_post_start(dc).unwrap(),
-            "{\n  \"name\": \"x\",\n  \"postStartCommand\": \"sgw-post-start\",\n  \"waitFor\": \"postStartCommand\"\n}\n"
-        );
-        assert_eq!(
-            devcontainer_with_sgw_post_start("{\"postStartCommand\": \"sgw-post-start\"}"),
-            None
-        );
-        assert_eq!(devcontainer_with_sgw_post_start("{\"postStartCommand\": \"sudo --preserve-env=X /usr/local/bin/sekimore-agent-setup.sh\"}"), None, "the older form is the operator's to change");
-        assert_eq!(devcontainer_with_sgw_post_start("{}"), None);
     }
 
     #[test]

@@ -65,6 +65,7 @@
 | 0.3.0-alpha.8 | 下の 0.3.0-alpha.9。**`allow_ips` か `block_ips` に 1,024 個を超えるアドレスの範囲（`a-b`）がある場合だけ** |
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | 下の 0.3.0-beta.2。**Dockerfile が 0.3 の雛形由来（`sgw update --apply` で 0.3 に移した、または `sgw init` で作った）場合だけ: `sgw update --apply` が失われたものを戻す** |
 | 0.3.0-beta.2 | なし。0.3.0 は 0.3.0-beta.2 の版番号を正式なものにしただけ。`sgw update --apply` |
+| 0.3.0 – 0.3.2-beta.6 | 下の 0.3.2-beta.7。**sgw が書く `.devcontainer/` のファイルを編集していた場合だけ（多くのプロジェクトは Dockerfile か devcontainer.json を編集している）** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1334,3 +1335,28 @@ GitHub の attestation 検証を止める設定（`MISE_PYTHON_GITHUB_ATTESTATIO
   `Dockerfile.sgw-new` を削除します。移行のあとで自分で Rust を足していたなら、雛形のものを取り込むときに自分の行を外します。
 
 そのあと Rebuild Container をして、`sgw verify` を実行します。
+
+## 0.3.2-beta.7 sgw のファイルと自分のファイルを分けた（プレリリース）
+
+**sgw が書く `.devcontainer/` のファイルを編集していた場合だけ。** `.sgw-new` を手で取り込む作業はなくなった。
+sgw は自分のファイルを `sgw update --apply` のたびに書き直し、プロジェクトの変更はその隣の自分のファイルに置く。
+sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分の変更)）。
+
+| sgw のもの（書き直す） | 変更の置き場所 |
+|---|---|
+| `devcontainer.json` | `devcontainer.local.json`（`sgw update --apply` が devcontainer.json に重ねる） |
+| `docker-compose.yml`、`docker-compose.relay.yml` | `compose.local.yml`（Compose が重ねる。常に置く） |
+| `Dockerfile` | 言語の版だけなら `compose.local.yml` の build arg。ほかは `Dockerfile.local`（`ARG SGW_BASE` / `FROM ${SGW_BASE}` で始め、`compose.local.yml` で選ぶ） |
+| `scripts/post-create.sh` | `scripts/post-create.local.sh` |
+| `config/config.sample.yml`、`.env.sample` | `config/config.yml`、`.env`（これまでどおり） |
+
+`.gitignore` と `zsh-config/rc.d/99-splash.zsh` はあなたのものになった。sgw はもう書かない。
+
+`sgw update` は編集した sgw のファイルと変更の移し先を示し、それがある間 `sgw update --apply` は何も書かずに止まる。順に:
+
+1. `sgw update`: 「編集済み」のファイルを見る
+2. 上の表のとおり、それぞれの変更を移す。イメージのタグや Debian だけの違いは編集とみなさない
+3. `sgw update --apply --force`: sgw のファイルがこの版のものになり、`compose.local.yml` が無ければ書かれ、
+   devcontainer.json がそれを挙げる
+4. Rebuild Container、そのあと `sgw verify`
+

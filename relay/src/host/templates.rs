@@ -25,17 +25,14 @@ macro_rules! template {
     };
 }
 
-/// Everything a project starts with. The template's guide is `docs/template.md`, not a file a
-/// project gets.
+/// sgw's files (#741): written by `init`, and rewritten by every `sgw update --apply`, so a
+/// project does not edit them; its own changes go in the files of `PROJECT` and `local`.
+/// devcontainer.json is the template of the one sgw generates (`local::generate`). The
+/// template's guide is `docs/template.md`, not a file a project gets.
 pub const FILES: &[Template] = &[
     Template {
         path: ".devcontainer/.env.sample",
         content: template!(".devcontainer/.env.sample"),
-        executable: false,
-    },
-    Template {
-        path: ".devcontainer/.gitignore",
-        content: template!(".devcontainer/.gitignore"),
         executable: false,
     },
     Template {
@@ -73,6 +70,23 @@ pub const FILES: &[Template] = &[
         content: template!(".devcontainer/scripts/post-create.sh"),
         executable: true,
     },
+];
+
+/// The project's own files that start from a template (#741): written when they are not there,
+/// by `init` (forced or not) and, for `compose.local.yml`, by `update` too, because
+/// devcontainer.json lists it and Dev Containers stops on a listed file that is missing. Never
+/// rewritten, and not recorded in sgw.toml.
+pub const PROJECT: &[Template] = &[
+    Template {
+        path: ".devcontainer/compose.local.yml",
+        content: template!(".devcontainer/compose.local.yml"),
+        executable: false,
+    },
+    Template {
+        path: ".devcontainer/.gitignore",
+        content: template!(".devcontainer/.gitignore"),
+        executable: false,
+    },
     Template {
         path: ".devcontainer/zsh-config/rc.d/99-splash.zsh",
         content: template!(".devcontainer/zsh-config/rc.d/99-splash.zsh"),
@@ -96,6 +110,15 @@ pub const FROM_SAMPLE: &[(&str, &str)] = &[
     ),
 ];
 
+/// The content of sgw's file at `path`; empty for a path that is not one.
+pub fn template_of(path: &str) -> &'static str {
+    FILES
+        .iter()
+        .find(|t| t.path == path)
+        .map(|t| t.content)
+        .unwrap_or_default()
+}
+
 /// What `init` did: written, and what it left alone because it was there.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -114,9 +137,9 @@ pub fn conflicts(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Writes the template into `root`. Refuses when any file exists, unless `force`; the files a
-/// project owns (`FROM_SAMPLE`: `.env` and `config.yml`) are written from their samples only
-/// when absent, force or not. `debian` (#507) puts the base on that Debian's tag
+/// Writes the template into `root`. Refuses when any of sgw's files exists, unless `force`; the
+/// files a project owns (`PROJECT`, and `FROM_SAMPLE`: `.env` and `config.yml` from their
+/// samples) are written only when absent, force or not. `debian` (#507) puts the base on that Debian's tag
 /// (`<version>-trixie`); None keeps the plain tag, and writes the template byte for byte.
 pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<Report> {
     let existing = conflicts(root);
@@ -134,6 +157,19 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
         }
         std::fs::write(&dest, super::update::with_debian(t.content, debian))
             .with_context(|| format!("write {}", dest.display()))?;
+        set_mode(&dest, t.executable)?;
+        report.written.push(t.path.to_string());
+    }
+    for t in PROJECT {
+        let dest = root.join(t.path);
+        if dest.exists() {
+            report.existed.push(t.path.to_string());
+            continue;
+        }
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        std::fs::write(&dest, t.content).with_context(|| format!("write {}", dest.display()))?;
         set_mode(&dest, t.executable)?;
         report.written.push(t.path.to_string());
     }
@@ -202,10 +238,14 @@ mod tests {
         walk(&root, &root, &mut on_disk);
         on_disk.retain(|p| !(p.starts_with("README") && p.ends_with(".md")));
         on_disk.sort();
-        let mut here: Vec<String> = FILES.iter().map(|t| t.path.to_string()).collect();
+        let mut here: Vec<String> = FILES
+            .iter()
+            .chain(PROJECT)
+            .map(|t| t.path.to_string())
+            .collect();
         here.sort();
         assert_eq!(here, on_disk);
-        for t in FILES {
+        for t in FILES.iter().chain(PROJECT) {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(root.join(t.path))
                 .unwrap()
@@ -251,8 +291,8 @@ mod tests {
         let r = write(tmp.path(), false, None).unwrap();
         assert_eq!(
             r.written.len(),
-            FILES.len() + FROM_SAMPLE.len() + 1,
-            ".env, config.yml and sgw.toml included"
+            FILES.len() + PROJECT.len() + FROM_SAMPLE.len() + 1,
+            "compose.local.yml, .env, config.yml and sgw.toml included"
         );
         assert!(r.existed.is_empty());
         assert!(tmp.path().join(".devcontainer/.env").is_file());
@@ -299,11 +339,20 @@ mod tests {
         // config.yml would take the permissions, the repositories and the allowlist with it
         let config = tmp.path().join(".devcontainer/config/config.yml");
         std::fs::write(&config, "name: mine\n").unwrap();
+        let local = tmp.path().join(".devcontainer/compose.local.yml");
+        std::fs::write(&local, "services: {}\n").unwrap();
         let r = write(tmp.path(), true, None).unwrap();
         assert_eq!(
             r.existed,
-            vec![".devcontainer/.env", ".devcontainer/config/config.yml"]
+            vec![
+                ".devcontainer/compose.local.yml",
+                ".devcontainer/.gitignore",
+                ".devcontainer/zsh-config/rc.d/99-splash.zsh",
+                ".devcontainer/.env",
+                ".devcontainer/config/config.yml"
+            ]
         );
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "services: {}\n");
         assert_eq!(
             std::fs::read_to_string(tmp.path().join(".devcontainer/.env")).unwrap(),
             "EDITED=1\n"
