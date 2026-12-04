@@ -1,0 +1,26 @@
+# This project's own compose settings. sgw writes this file once, when it is missing, and never
+# again: what you put here stays through every `sgw update`.
+#
+# devcontainer.json lists it last in dockerComposeFile, after docker-compose.yml and
+# docker-compose.relay.yml (both sgw's, rewritten on update), so what is here is merged over
+# them: a map key replaces theirs, a list is added to theirs (`!override` replaces a list,
+# `!reset` removes a key; Compose 2.24 or later). Keep the file even when it holds nothing:
+# Dev Containers stops when a listed file is missing. docs/template.md has more examples.
+#
+# services:
+#   dev:
+#     environment:
+#       - EXAMPLE_SETTING=1
+#     volumes:
+#       - ../data:/data:ro
+#     build:
+#       # another language version than the Dockerfile's
+#       args:
+#         PYTHON_VERSION: "3.12.8"
+#       # your own Dockerfile, starting with `ARG SGW_BASE` and `FROM ${SGW_BASE}`
+#       dockerfile: Dockerfile.local
+#   # a service of your own: on internal-net only, like dev
+#   db:
+#     image: postgres:17
+#     networks:
+#       internal-net: {}

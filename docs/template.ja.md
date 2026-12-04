@@ -8,32 +8,196 @@
 
 ## ファイル
 
+sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに書き直す。編集しない。
+プロジェクト自身のファイルは、無いときに一度だけ書き、そのあとは書かない（#741）。
+
 ```
 <あなたのプロジェクト>/
-├── sgw.toml                        # プロジェクトの版（[sekimore] version）と、sgw が書いた各ファイルの記録（docs/versions.ja.md）
+├── sgw.toml                        # プロジェクトの版（[sekimore] version）と、sgw が書いたファイルの記録（docs/versions.ja.md）
 └── .devcontainer/
-    ├── devcontainer.json           # VS Code が dev に渡すホストの資格情報も止める（#392）
-    ├── docker-compose.yml          # dev と sekimore-gw の 2 サービス
-    ├── docker-compose.relay.yml    # sekimore-relay 用の overlay（agent ソケットのマウント、鍵のボリューム）
-    ├── Dockerfile                  # FROM sgw-devcontainer-base に、sgw-install-ai（Claude Code・Codex・skills）と /opt/mise に読み取り専用で入れる言語の版
-    ├── .env.sample                 # sgw init が .env に写す
-    ├── .gitignore
+    ├── devcontainer.json           # sgw のもの: 雛形と devcontainer.local.json から作る。VS Code が dev に渡すホストの資格情報も止める（#392）
+    ├── docker-compose.yml          # sgw のもの: dev と sekimore-gw の 2 サービス。SGW_BASE は Dockerfile.local が使うベースイメージ
+    ├── docker-compose.relay.yml    # sgw のもの: sekimore-relay 用の overlay（agent ソケットのマウント、鍵のボリューム）
+    ├── compose.local.yml           # あなたのもの: sgw の 2 ファイルに重ねる compose 設定（常に置く。最初はコメントだけ）
+    ├── Dockerfile                  # sgw のもの: FROM sgw-devcontainer-base に、sgw-install-ai（Claude Code・Codex・skills）と /opt/mise に読み取り専用で入れる言語の版
+    ├── Dockerfile.local            # あなたのもの（任意）: 自分のイメージ。compose.local.yml で選ぶ
+    ├── devcontainer.local.json     # あなたのもの（任意）: devcontainer.json に重ねる
+    ├── .env.sample                 # sgw のもの: sgw init が .env に写す
+    ├── .env                        # あなたのもの
+    ├── .gitignore                  # あなたのもの
     ├── config/
-    │   ├── config.sample.yml       # 全キーと既定値の見本。sgw update が最新に保つ
-    │   ├── config.yml              # あなたのもの。sgw init が見本から写し、update は書かない
+    │   ├── config.sample.yml       # sgw のもの: 全キーと既定値の見本
+    │   ├── config.yml              # あなたのもの: sgw init が見本から写す
     │   └── squid/
-    │       └── squid.conf.template
+    │       └── squid.conf.template # sgw のもの
     ├── scripts/
-    │   └── post-create.sh          # zsh rc.d を展開し、agent 転送を検出する（ERROR で止まる）
+    │   ├── post-create.sh          # sgw のもの: zsh rc.d を展開し、agent 転送を検出する（ERROR で止まる）
+    │   └── post-create.local.sh    # あなたのもの（任意）: post-create.sh の最後に実行する
     └── zsh-config/
-        └── rc.d/                   # プロジェクト自身の zsh 設定
+        └── rc.d/                   # あなたのもの: プロジェクト自身の zsh 設定
 ```
+
+## 自分の変更
+
+それぞれ sgw のファイルの隣の、プロジェクトのファイルに置く。コミットする。
+
+- **compose**（サービス、マウント、環境変数、ポート、ゲートウェイの設定も）: `compose.local.yml`。
+  devcontainer.json の `dockerComposeFile` の最後にあるので、Compose が sgw のファイルの上に重ねる。
+  マップのキーは置き換わり、リストは足される。`!override` はリストを置き換え、`!reset` はキーを消す
+  （Compose 2.24 以降）。中身が無くてもファイルは残す。挙げたファイルが無いと Dev Containers が止まる
+  （`sgw check` が知らせ、`sgw update --apply` が書く）。自分で足すサービスは dev と同じく `internal-net`
+  に置く。`networks` の無いサービスは `default` ネットワークに入り、ゲートウェイを通らずに外へ出られる。
+
+  ```yaml
+  services:
+    dev:
+      environment:
+        - EXAMPLE_SETTING=1
+    sekimore-gw:
+      ports: !override
+        - "127.0.0.1:8090:8080"
+  ```
+
+- **言語の版**: Dockerfile の `ARG` は build arg なので、`compose.local.yml` で決める。
+
+  ```yaml
+  services:
+    dev:
+      build:
+        args:
+          PYTHON_VERSION: "3.12.8"
+  ```
+
+- **イメージ**（PHP、パッケージ、言語イメージ）: `Dockerfile` を `Dockerfile.local` にコピーし、`FROM` の行を
+  `ARG SGW_BASE` と `FROM ${SGW_BASE}` に置き換える（docker-compose.yml がプロジェクトの版のベースを渡す）。
+  `sgw-install-ai` の行は残す。そして選ぶ。
+
+  ```yaml
+  services:
+    dev:
+      build:
+        dockerfile: Dockerfile.local
+  ```
+
+  sgw は `Dockerfile.local` を書かない。そこから写す言語イメージに新しいタグがあれば、`sgw update` が知らせる。
+  変えるのはあなた。
+- **devcontainer.json**（名前、拡張機能、設定）: `devcontainer.local.json` に同じキーで書く。`sgw update --apply`
+  が雛形とこのファイルから devcontainer.json を書く。オブジェクトはキーごとに重ね、リストは足し、あなたの値が勝つ。
+  コメントと末尾のカンマは使える。このファイルは dev から書けるワークスペースにあり、devcontainer.json はホストの
+  VS Code が読む。そのため書けるのは次だけ:
+  - `name`、`forwardPorts`（ポート番号。`"service:port"` は断る）、`portsAttributes`、`otherPortsAttributes`、
+    `remoteEnv`
+  - dev で動くコマンド: `onCreateCommand`、`updateContentCommand`、`postCreateCommand`、`postAttachCommand`
+  - `customizations.vscode.extensions` と `customizations.vscode.settings`。ただし `dev.containers.*` と
+    `remote.*`（ホストで読まれる）と、資格情報の 4 つの設定（#392）のうち Git の 2 つは除く（ドット区切りでも入れ子でも）
+
+  それ以外とコンテナは sgw のもの: `features`（feature は権限やマウントを足せる）、`mounts`、`runArgs`、
+  `containerEnv`、`containerUser` などは `compose.local.yml` か `Dockerfile.local` に書く。ホストの環境変数やパスを
+  指す文字列（`${localEnv:…}`、`${env:…}`、`${localWorkspaceFolder}`）はどこにあっても断る。書いてあれば sgw が
+  止まって示す。編集したら `sgw update` で devcontainer.json の変わり方を見て、`sgw update --apply`（書く前に確認する。
+  端末がないと止まり、`--accept-local` で了承する）、そのあと Rebuild Container（devcontainer.json が古いままだと
+  `sgw check` が知らせる）。
+
+  ```jsonc
+  {
+    "name": "example | Dev",
+    "customizations": { "vscode": { "extensions": ["rust-lang.rust-analyzer"] } }
+  }
+  ```
+
+- **コンテナを作ったあとの手順**: `scripts/post-create.local.sh`。post-create.sh の最後に実行する
+  （実行権があればそのインタプリタで、無ければ `sh` で）。
+
+## 隔離を弱める設定
+
+`compose.local.yml` はゲートウェイを含めて何でも変えられる。そのうち隔離を弱めるものは、`sgw recreate`、
+`sgw restart`、`sgw update --apply` が動く前に示し、このホストで確認する:
+
+- ゲートウェイ（`sekimore-gw`）と、dev 以外の sgw のサービス（`sekimore-github` など）: sgw のファイルと
+  違う設定すべて（足したものも、外したものも）
+- dev とほかのサービス:
+  - プロジェクトのルートの外にあるホストのファイル（リンクは辿る）: bind、デバイス上のボリューム、
+    `env_file`、`secrets` / `configs` のファイルや読み込むホストの環境変数、ビルドのコンテキスト・追加の
+    コンテキスト・Dockerfile。プロジェクトの中への bind でも、リンクで外に出るものは sgw のファイルに
+    あっても数える
+  - プロジェクト自身のものでないボリューム: `name` や `external` があるもの、ドライバを使うもの（別の
+    プロジェクトのゲートウェイのデータや Claude のログインなど）
+  - ふつうの設定（イメージ、コマンド、エントリポイント、環境変数、ユーザー、作業ディレクトリ、ラベル、
+    restart、healthcheck、`depends_on`、資源の上限など）以外のすべて: `privileged`、ケーパビリティ、
+    デバイス、`gpus`、`pid`、`network_mode`、`security_opt`、DNS と `extra_hosts`、ポート、`logging`、
+    `deploy`、`provider`（ホストでプログラムを動かす）、`use_api_socket`、`post_start` / `pre_stop`、
+    `pull_policy`、Compose があとで足すキーも。外したものも数える。ビルドでは、コンテキスト・Dockerfile・args・
+    target・ラベル・タグ・プラットフォーム以外
+  - ネットワーク（エイリアスや固定アドレスも）
+  - sgw のイメージの名前（`ghcr.io/amakata/` 以下）を付けた `image` やビルドのタグ: ここでビルドすると、
+    ゲートウェイがそれから起動する
+  - ゲートウェイのボリューム
+- ネットワークの定義
+- プロジェクトのファイルが入れるホストの環境変数（`${NAME}`、または `environment` やビルドの `args` に
+  名前だけ書いたもの）のうち、sgw のファイルが使うもの以外: ホストにあれば `.env` より優先される。
+  値は、どこに出ても `(hidden <tag>)` としてだけ示し、記録する
+- 自分で足したサービスが `internal-net` だけにそのままつながり、上のどれも無いなら（データベースなど）、
+  確認しない
+
+比べる相手はプロジェクトのピンでの sgw のファイル（両方の `docker compose config`）なので、sgw のファイルを
+編集しても同じに扱う。プロファイルはすべて読み、動いている各コンテナが作られたときのファイル
+（devcontainer.json にファイルを足しての Rebuild Container など）も読む。sgw のファイルはプロジェクトの `.env` の変数を使わずに読む。`DEVCONTAINER_ID` だけは
+使い、それもこのホストが最初に見た値にする: `.env` がゲートウェイに渡す変数（`SEKIMORE_AGENT_SOCK` など）は
+違いとして一度確認する。1 設定 1 行で、消えるもの（`-`）を来るもの（`+`）の上に示す。制御文字は
+`\u{1b}` のように示す:
+
+```
+Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
+  - sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+  + sekimore-gw ports {"mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+Approve these settings for example? [y/N]
+```
+
+- 承認は、このホストだけが持つ鍵で署名する: `~/.config/sgw/approvals.key`（`$XDG_CONFIG_HOME` があれば
+  `$XDG_CONFIG_HOME/sgw/`）。初めて要るときに作り、モード 0600、どこにもマウントしない。承認はゲートウェイの
+  データボリュームと監査ログ（承認した人、設定、ハッシュ）に残る。設定が変わったときだけ改めて確認する
+- ゲートウェイの DB の行で、このプロジェクトに対するこのホストの署名が無いものは承認ではない: dev はその DB に
+  届き、ハッシュも計算できるが、署名は作れない
+- 端末が無いときは止まり、手順を示す: 同じコマンドに `--approve <hash>`（16 進 24 桁かハッシュ全体。見出しの
+  12 桁では足りない）。`sgw update --yes` は承認しない
+- `sgw verify` は承認されていない設定で FAIL、承認済みの設定で WARN になる。動いているコンテナが、いまの
+  compose のファイルから作られたものでないとき（別のファイルでの Rebuild Container など）も FAIL になる
+- sgw のファイル以上のものが無ければ、何も示さず確認もしない
+- sgw は承認を、sgw のファイルがゲートウェイに与えるデータボリュームを自分のコンテナで読む。動いている
+  ゲートウェイからは読まず、動いているゲートウェイの `/data` がそのボリュームのときだけ読む。読めない承認は
+  承認ではない
+
+鍵の隣に、sgw はプロジェクトごとに自分が書いたものと、了承した `devcontainer.local.json` も（署名して）
+残す。`sgw update` は変化をそれと比べて示す（ディスクの devcontainer.json とではない）ので、dev の中で
+互いに合うように書いたファイルも示して確認する。`sgw check` と `sgw recreate` は、このホストで了承したもの・
+書いたものと違うとき、記録が無いとき（このホストの鍵の署名と合わないときも）に知らせる。別のホスト
+（や別の clone）では、最初の `sgw update --apply` で一度確認する。
+
+`recreate` と `restart` は動いたあとにもう一度確かめ、動いているものがいまのファイルから作られたことも
+確かめる（`up` が読む間にファイルを変えて戻したら、コマンドは失敗する）。ゲートウェイとサイドカーが
+レジストリから来たイメージで動いていることも確かめる（このホストでビルドやタグ付けしたものなら失敗する）。
+`sgw verify` も同じことを確かめる。動く前にも、sgw のサービスが使うタグがレジストリのものかを確かめる。
+違えば pull し、それでも戻らなければ何もしない。docker はプロジェクトではなく `/` で
+動かす。承認は sgw のゲートウェイのイメージを、レジストリのダイジェストで（`--pull never`）動かして読む。
+このホストでビルドやタグ付けしたものは一度 pull し、そのままでは動かさない。
+
+このホストの承認をすべて取り消すには `~/.config/sgw/approvals.key` を消す。鍵が無ければどの行も承認では
+なく、次の `recreate` でまた確認する。
+
+扱わないもの:
+
+- 動いているコンテナの config hash に入らない最上位の設定（ネットワークやボリュームの定義）だけの変更は、
+  `sgw verify` の作られ方の確認では見えず、次の `recreate` で見える
+- ホスト側で消した承認は、dev が監査ログや DB の古い写しから戻せる（同じ設定への署名のままなので）
+- sgw を通らない Rebuild Container で、`~/.config/sgw` を bind する devcontainer.json や compose の
+  ファイルを使うと、dev に鍵が渡る。sgw が書いたものと違う devcontainer.json は `sgw check` が知らせる。
+  macOS のキーチェーンは、Team ID が無いとビルドのたびに確認が出るので使えない
 
 ## 知っておくこと
 
 - VS Code は `SSH_AUTH_SOCK` なしで起動する必要がある。`sgw open` がそうする。ふつうに開くと post-create が ERROR で止まる
 - devcontainer.json は、Dev Containers 拡張がホストから dev に渡すもの（docker の資格情報ヘルパー＝ホストのレジストリのログイン、git の資格情報ヘルパー、VS Code の GitHub サインインによる git への応答）を止める。この 4 つの設定は残す。dev からヘルパーに届くと `sgw verify` が警告する
-- gateway の Web UI はホストのループバックにだけ公開する（`127.0.0.1:8080:8080`）。認証なしで応答するため。ホスト側のポートを変えるときは `"127.0.0.1:8090:8080"` にして `sgw recreate`。`sgw web` は公開しているポートを開く。ほかのアドレスに公開していると `sgw verify` が警告する（`"8080:8080"` はすべてのインタフェース、LAN からも届く）。dev からは従来どおり gateway のネットワーク越しに届く。Linux の Docker Engine 28.0 より前は、同じネットワークセグメントのマシンがループバックに公開したポートに届く。28.0 以降を使う
+- gateway の Web UI はホストのループバックにだけ公開する（`127.0.0.1:8080:8080`）。認証なしで応答するため。ホスト側のポートを変えるときは `compose.local.yml` の `sekimore-gw` に `ports: !override ["127.0.0.1:8090:8080"]` と書いて `sgw recreate`。`sgw web` は公開しているポートを開く。ほかのアドレスに公開していると `sgw verify` が警告する（`"8080:8080"` はすべてのインタフェース、LAN からも届く）。dev からは従来どおり gateway のネットワーク越しに届く。Linux の Docker Engine 28.0 より前は、同じネットワークセグメントのマシンがループバックに公開したポートに届く。28.0 以降を使う
 - 止められないもの: `BROWSER` と `code` コマンドは、ホストのブラウザで URL を開く。ホストのブラウザは gateway を通らない。ブラウザに表示されるので人の目には触れ、返事が dev に戻ることもない
 - 秘密ストアは作り直すたびに施錠される。施錠中は関所が GitHub API を使えない。SSH の git は動く
 - `config.yml` に上流を足したり変えたりしたら: `sgw restart`、そのあと `sgw refresh`
@@ -41,15 +205,13 @@
 - コマンドサイドカー `<name>`（`relay.sidecars.<name>`）は compose のサービス `sekimore-<name>` として動かす。`sgw recreate` がゲートウェイと一緒に作り直す（サイドカーがメモリに持つものは消える）。0.3.0 では試験的な機能で、プロトコルは 0.3.x で変わることがあるので、ゲートウェイと一緒に更新する。詳しくは [docs/sidecar-protocol.md](sidecar-protocol.md#configuration)
 - dev のコミットに署名するのはホストにある運用者の鍵だけ（`relay.signing_key`、ホストで `ssh-add`）。設定しなければ署名されない。dev が自分で鍵を生成することはない
 - 案件が終わったら: `sgw revoke-project`
-- ベースの Debian は `FROM` 行のタグで決まる（#507）。無印の `<version>` と `<version>-bookworm` は Debian 12、`<version>-trixie` は Debian 13。`sgw init --debian trixie` は `-trixie` を書く。既存のプロジェクトを移すなら接尾辞を手で付けて Rebuild Container。二つの違いは [UPGRADING.ja.md](../UPGRADING.ja.md) の 0.3.0-alpha.5
+- ベースの Debian は `FROM` 行のタグで決まる（#507）。無印の `<version>` と `<version>-bookworm` は Debian 12、`<version>-trixie` は Debian 13。`sgw init --debian trixie` は `-trixie` を書く。既存のプロジェクトを移すなら `FROM` 行に接尾辞を手で付け、`sgw update --apply`（`SGW_BASE` にも同じ Debian を付ける）、Rebuild Container。二つの違いは [UPGRADING.ja.md](../UPGRADING.ja.md) の 0.3.0-alpha.5
 - 関所の使い方はエージェントに自動で届く。`sgw-agent setup` が起動のたびに Claude Code の skill `~/.claude/skills/sgw-agent/SKILL.md` と `~/.codex/AGENTS.md` に置く。プロジェクトの `CLAUDE.md` / `AGENTS.md` に関所のことを書く必要はない。skill は毎起動で上書きされるので編集しない。他のエージェントツールには `sgw-agent guide` の出力を、そのツールが指示を読む場所に置く
 
 ## 最新への追従
 
-`sgw init` が書いたものはすべてあなたのもので、編集してよい。`sgw.toml` にはプロジェクトの版（イメージの
-タグはすべてこれに従う。[versions.ja.md](versions.ja.md)）と、sgw が書いたものの記録（各ファイルの sha）がある。
-`sgw update` は記録で「あなたが編集したファイル」と「新しい版が変えるファイル」を見分ける。
-sha はベースのタグの Debian の接尾辞を除いたファイルのものなので、Debian を選ぶことは編集とみなされない。
+`sgw.toml` にはプロジェクトの版（イメージのタグはすべてこれに従う。[versions.ja.md](versions.ja.md)）と、
+sgw が書いたものの記録（sgw の各ファイルの sha と、devcontainer.json を作ったときの `devcontainer.local.json` の sha）がある。
 
 ```bash
 sgw update            # 何が新しいか、どのファイルが変わるか、UPGRADING が何を求めるか。何も変更しない
@@ -58,15 +220,44 @@ sgw update --apply    # 更新する
 
 `sgw update --apply` がすること:
 
-1. ゲートウェイの `image:` タグと `FROM` タグを、プロジェクトの系列（`X.Y`、そのタグから読む）の
-   最新リリースに上げる。動いている `sgw` がその版でなければ、先にその版の `sgw` を入れる。`FROM` タグは
-   Debian を保つ（`-trixie` は `-trixie` のまま、無印は無印のまま）。新しい系列は案内だけで、移るのは
+1. ゲートウェイの `image:` タグとベースのタグを、プロジェクトの系列（`X.Y`、そのタグから読む）の
+   最新リリースに上げる。動いている `sgw` がその版でなければ、先にその版の `sgw` を入れる。ベースは
+   `FROM` の Debian を保つ（`-trixie` は `-trixie` のまま、無印は無印のまま）。新しい系列は案内だけで、移るのは
    UPGRADING を読んでから `sgw update --to X.Y`
-2. sgw が書いたままの雛形ファイルをこの版が変えるなら上書きする。あなたが編集したものは触らない。
-   両方なら、この版のファイルを `<file>.sgw-new` として隣に書く（取り込んだら消す。`--force` で上書き）
+2. sgw のファイルをこの版のもので書き直し、`compose.local.yml` が無ければ書く。プロジェクト自身のファイルは
+   書かない。sgw のファイルを編集してあると、何も書かずに止まり、そのファイルと変更の移し先（上の一覧）を示す。
+   `sgw update --migrate` が移すものを示し、`sgw update --migrate --apply` が移す（下）。手で移してもよく、
+   そのあと `sgw update --apply --force`（上書きする）。タグや Debian だけの違いは編集とみなさない
 3. 確認のうえ、ゲートウェイを作り直す
 4. パスフレーズが保存されていれば解錠する
 5. 運用者にしかできない作業を表示する: Rebuild Container、またぐ [UPGRADING.ja.md](../UPGRADING.ja.md) の節（`sgw update --notes --since <移る前の版>`）、コミット
+
+### 編集を移す: `sgw update --migrate`
+
+#741 より前に sgw のファイルを編集したプロジェクトで、一度だけ使う。compose のファイルはプロジェクトが受け取った雛形
+（`sgw.toml` が記録する版。そのファイルに記録された sha がその版のものであるとき。sgw は 0.3 の各リリースの compose
+ファイルを持っている）と比べ（タグと Debian は除く）、何がどこへ移るかと、移したあとのプロジェクトのファイルを示す。
+`--apply` が無ければ何も書かない。
+
+```bash
+sgw update --migrate            # 何が移るか、移したあとのファイル
+sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Rebuild Container、コミット
+```
+
+- compose: 足したもの・変えたものは `compose.local.yml` へ。足す以外の形で変えたリストはそこでまるごと置き換え
+  （`!override`）、消したキーは改めて消す（`!reset`）。⚠ はゲートウェイ・ネットワーク・権限。受け取った雛形のあとで sgw が
+  変えたものはあなたの変更ではないので移さない。あなたも sgw も変えたキーは示し、そのファイルは移さない（手で移す）。
+  記録が合わないときはそのファイルを移さない
+- `--apply` は先にあなたのファイルと、受け取った雛形に新しい `compose.local.yml` を重ねたもので `docker compose config`
+  を実行し、設定が同じでなければ何も書かない（Dockerfile を移すときの dev の Dockerfile は除く）。そのあとあなたの
+  ファイルと、移し元の sgw のファイル（この版のものをプロジェクトのタグで。読み込めることを確かめてから）を書く。
+  次の `sgw update --apply` の前に Rebuild しても、比べたものが作られる
+- devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と、そのファイルに書けない設定は示すだけで移さない
+- `dockerComposeFile` に足した自分の compose ファイルは示すだけで移さない。`sgw update --apply --force` はそれを含まない
+  devcontainer.json を書くので、そのサービスはスタックから消える。先に `compose.local.yml` へ移す
+- Dockerfile: ファイル全体を `FROM ${SGW_BASE}` にして `Dockerfile.local` へ。`compose.local.yml` で選ぶ
+- post-create.sh: 末尾に足した手順は `post-create.local.sh` へ。ほかは示すだけ
+- 見本と Squid のテンプレート: 示すだけ。変更の置き場所も示す
 
 0.2.52 より前のプロジェクトには `.devcontainer/sgw/`（mise の層）と、それを include する `mise.toml` がある。
 `sgw update --apply` がそのディレクトリと行を消し、自分のタスクは残す。

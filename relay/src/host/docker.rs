@@ -277,6 +277,23 @@ pub fn compose_args(
         &exists,
         working_dir.join("docker-compose.relay.yml"),
     );
+    // #741: the project's own compose.local.yml, which devcontainer.json lists after sgw's two;
+    // a container created before it was there has it in no label. Right after the relay
+    // overlay, so it still comes before the files Dev Containers generates and wins over sgw's
+    let local = working_dir.join(super::local::COMPOSE_LOCAL_NAME);
+    if exists(&local) && !files.contains(&local) {
+        let relay = working_dir.join("docker-compose.relay.yml");
+        let at = files
+            .iter()
+            .position(|f| *f == relay)
+            .or_else(|| {
+                files
+                    .iter()
+                    .position(|f| *f == working_dir.join("docker-compose.yml"))
+            })
+            .map_or(files.len(), |i| i + 1);
+        files.insert(at, local);
+    }
     let mut args: Vec<String> = files
         .iter()
         .flat_map(|f| ["-f".to_string(), f.display().to_string()])
@@ -393,6 +410,33 @@ fn running_in(rows: &str, ours: impl Fn(&str) -> bool) -> Vec<String> {
         .collect()
 }
 
+/// #741: a running container of a compose project, as its labels say it was made.
+#[derive(Debug, Clone, Default)]
+pub struct Running {
+    pub service: String,
+    pub hash: String,
+    /// `com.docker.compose.project.config_files`: comma-separated
+    pub files: String,
+    pub dir: String,
+    pub env_file: String,
+}
+
+/// #741: the compose files of the running stack, as `recreate` and `restart` run compose with
+/// them: what the unsafe settings are read from.
+#[derive(Debug, Clone)]
+pub struct StackFiles {
+    /// the compose project (`-p`)
+    pub proj: String,
+    /// `--project-directory`
+    pub dir: PathBuf,
+    /// every `-f`, absolute
+    pub files: Vec<String>,
+    /// `--env-file`, when the stack has one
+    pub env_file: Option<String>,
+    /// the gateway's container
+    pub gateway: String,
+}
+
 /// #731: the running stack, as `recreate` and `restart` run compose against it.
 struct Stack {
     /// the gateway's container
@@ -425,6 +469,9 @@ impl Docker {
         // The Docker CLI's "What's next: Try Docker Debug…" hint after `docker exec` landed in
         // the middle of relay:verify's output (base #102)
         c.env("DOCKER_CLI_HINTS", "false");
+        // never the project as the working directory: a `provider:` of type `sh` runs
+        // `./compose` from it, and dev can write there. Every path sgw gives docker is absolute
+        c.current_dir("/");
         c
     }
 
@@ -445,6 +492,196 @@ impl Docker {
             );
         }
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    /// #741: `docker compose config --format json` of `files` in `dir` (the project directory),
+    /// under a project name of its own: the same for every call, so two sets of files compare.
+    pub fn compose_config(&self, dir: &Path, files: &[String]) -> anyhow::Result<String> {
+        self.compose_config_as("sgw-migrate", dir, files, None)
+    }
+
+    /// #741: [`Docker::compose_config`] under the project name `proj` and with `env_file`: the
+    /// stack's own, so that `${COMPOSE_PROJECT_NAME}` and the `.env` values come out as they do
+    /// when the stack starts.
+    pub fn compose_config_as(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.compose_with(proj, dir, files, env_file, &["config", "--format", "json"])
+    }
+
+    /// `docker compose -p <proj> --project-directory <dir> -f … [--env-file …] <tail…>`, every
+    /// profile on (#741: a service behind a profile still starts when named, so it is read too).
+    fn compose_with(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+        tail: &[&str],
+    ) -> anyhow::Result<String> {
+        // -f is read against the working directory, not --project-directory
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| dir.join(f).display().to_string())
+            .collect();
+        let dir = dir.display().to_string();
+        let mut args: Vec<&str> = vec![
+            "compose",
+            "--profile",
+            "*",
+            "-p",
+            proj,
+            "--project-directory",
+            &dir,
+        ];
+        for f in &paths {
+            args.extend(["-f", f.as_str()]);
+        }
+        if let Some(e) = env_file {
+            args.extend(["--env-file", e]);
+        }
+        args.extend(tail);
+        self.out(&args)
+    }
+
+    /// #741: `docker compose … config --hash '*'`: each service and the hash Compose labels its
+    /// containers with (`com.docker.compose.config-hash`), as `service hash` lines.
+    pub fn compose_config_hashes(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.compose_with(proj, dir, files, env_file, &["config", "--hash", "*"])
+    }
+
+    /// #741: the running containers of compose project `proj`, each with the labels Compose
+    /// made it with: its service, config hash, files, directory and env file.
+    /// #741: each running container of compose project `proj`: its service and its id.
+    pub fn running_containers_of(&self, proj: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let filter = format!("label=com.docker.compose.project={proj}");
+        let out = self.out(&[
+            "ps",
+            "--filter",
+            &filter,
+            "--format",
+            concat!(
+                r#"{{.Label "com.docker.compose.service"}}"#,
+                "\t",
+                "{{.ID}}"
+            ),
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(s, id)| (s.trim().to_string(), id.trim().to_string()))
+            .filter(|(s, id)| !s.is_empty() && !id.is_empty())
+            .collect())
+    }
+
+    pub fn running_config_hashes(&self, proj: &str) -> anyhow::Result<Vec<Running>> {
+        let filter = format!("label=com.docker.compose.project={proj}");
+        let out = self.out(&[
+            "ps",
+            "--filter",
+            &filter,
+            "--format",
+            concat!(
+                r#"{{.Label "com.docker.compose.service"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.config-hash"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.project.config_files"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.project.working_dir"}}"#,
+                "\t",
+                r#"{{.Label "com.docker.compose.project.environment_file"}}"#,
+            ),
+        ])?;
+        Ok(out
+            .lines()
+            .map(|l| {
+                let mut f = l.split('\t').map(|s| s.trim().to_string());
+                let mut next = || f.next().unwrap_or_default();
+                Running {
+                    service: next(),
+                    hash: next(),
+                    files: next(),
+                    dir: next(),
+                    env_file: next(),
+                }
+            })
+            .filter(|r| !r.service.is_empty())
+            .collect())
+    }
+
+    /// #741: `compose_config_as` with no variable put in: what the files take from the
+    /// environment shows as `${NAME}`.
+    pub fn compose_config_raw(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.compose_with(
+            proj,
+            dir,
+            files,
+            env_file,
+            &["config", "--format", "json", "--no-interpolate"],
+        )
+    }
+
+    /// #741: `compose_config_as`, without resolving the services' env files (they stay as files,
+    /// and their variables out): what is read from the host's files shows as the files.
+    pub fn compose_config_unresolved(
+        &self,
+        proj: &str,
+        dir: &Path,
+        files: &[String],
+        env_file: Option<&str>,
+    ) -> anyhow::Result<String> {
+        self.compose_with(
+            proj,
+            dir,
+            files,
+            env_file,
+            &["config", "--format", "json", "--no-env-resolution"],
+        )
+    }
+
+    /// #741: `docker <args…>` with `input` on its stdin (none: stdin closed) and both outputs
+    /// captured: the one-shot container of the approvals, whose pull progress and errors are
+    /// not the person's to read.
+    pub fn run_capture(&self, args: &[String], input: Option<&[u8]>) -> anyhow::Result<Captured> {
+        let mut child = self
+            .cmd()
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("run {} {}", self.bin, args.join(" ")))?;
+        if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+            // a command that refuses before reading closes its end: its exit status says so
+            let _ = stdin.write_all(input);
+        }
+        let o = child.wait_with_output()?;
+        Ok(Captured {
+            code: o.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        })
     }
 
     /// Runs docker with the terminal inherited; the exit status is the result.
@@ -960,6 +1197,11 @@ impl Docker {
     /// `docker compose` call of `recreate` and `restart` is run against.
     fn stack(&self) -> anyhow::Result<Stack> {
         let cid = self.find_container(GATEWAY)?;
+        self.stack_of(cid)
+    }
+
+    /// [`Docker::stack`] of the gateway container `cid`.
+    fn stack_of(&self, cid: String) -> anyhow::Result<Stack> {
         let running = self.inspect(&cid, "{{.Config.Image}}")?;
         let proj = self.label(&cid, "com.docker.compose.project")?;
         let wd = self.label(&cid, "com.docker.compose.project.working_dir")?;
@@ -980,6 +1222,38 @@ impl Docker {
             proj,
             fargs,
             compose,
+        })
+    }
+
+    /// #741: the running stack's compose files, project name and directory, from the gateway's
+    /// labels: the files `recreate` and `restart` act on. `gateway`: its container, when the
+    /// caller has found it already.
+    pub fn stack_files(&self, gateway: Option<&str>) -> anyhow::Result<StackFiles> {
+        let st = match gateway {
+            Some(cid) => self.stack_of(cid.to_string())?,
+            None => self.stack()?,
+        };
+        let mut files = Vec::new();
+        let mut env_file = None;
+        let mut it = st.fargs.iter();
+        while let Some(a) = it.next() {
+            match a.as_str() {
+                "-f" => files.extend(it.next().cloned()),
+                "--env-file" => env_file = it.next().cloned(),
+                _ => {}
+            }
+        }
+        let dir = st
+            .compose
+            .get(4)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.compose_dir.clone());
+        Ok(StackFiles {
+            proj: st.proj,
+            dir,
+            files,
+            env_file,
+            gateway: st.gateway,
         })
     }
 
@@ -1765,6 +2039,53 @@ mod tests {
         // an env file that does not exist is not named
         let args = compose_args(wd, "docker-compose.yml", "/nowhere/.env", exists);
         assert!(!args.contains(&"--env-file".to_string()));
+    }
+
+    /// #741: the project's compose.local.yml comes after sgw's two files and before what Dev
+    /// Containers generates, whether the container's label names it or not.
+    #[test]
+    fn compose_args_put_the_project_s_compose_after_sgw_s() {
+        let wd = Path::new("/p/.devcontainer");
+        let generated =
+            "/Users/me/Library/Application Support/Code/docker-compose.devcontainer.yml";
+        let existing = [
+            "/p/.devcontainer/docker-compose.yml",
+            "/p/.devcontainer/docker-compose.relay.yml",
+            "/p/.devcontainer/compose.local.yml",
+            generated,
+        ];
+        let exists = |p: &Path| existing.contains(&p.to_str().unwrap());
+        let files =
+            |args: Vec<String>| -> Vec<String> { args.into_iter().filter(|a| a != "-f").collect() };
+        let want = vec![
+            "/p/.devcontainer/docker-compose.yml".to_string(),
+            "/p/.devcontainer/docker-compose.relay.yml".to_string(),
+            "/p/.devcontainer/compose.local.yml".to_string(),
+            generated.to_string(),
+        ];
+        // named in the label, in its place
+        let label =
+            format!("docker-compose.yml,docker-compose.relay.yml,compose.local.yml,{generated}");
+        assert_eq!(files(compose_args(wd, &label, "", exists)), want);
+        // a container from before it: added after the relay overlay
+        let label = format!("docker-compose.yml,docker-compose.relay.yml,{generated}");
+        assert_eq!(files(compose_args(wd, &label, "", exists)), want);
+        // and after the relay overlay when that was not in the label either
+        let label = format!("docker-compose.yml,{generated}");
+        let got = files(compose_args(wd, &label, "", exists));
+        assert_eq!(
+            got[2..],
+            [
+                "/p/.devcontainer/docker-compose.relay.yml".to_string(),
+                "/p/.devcontainer/compose.local.yml".to_string()
+            ]
+        );
+        // not there: not named
+        let none = |p: &Path| existing[..2].contains(&p.to_str().unwrap());
+        assert_eq!(
+            files(compose_args(wd, "docker-compose.yml", "", none)).len(),
+            2
+        );
     }
 
     #[test]
