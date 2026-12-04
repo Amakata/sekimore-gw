@@ -12,6 +12,20 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.6 (2026-12-04)
+
+A prerelease of the 0.3 line. After `sgw update --apply`, commit `sgw.toml`: it now holds the project's one pinned version. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.
+
+### Fix
+
+- **Behaviour change** (Jira, Confluence): `page show` and `issue show` print a header line before the body; Jira markdown decodes HTML entities in text (#747)
+
+### Enhancement
+
+- **Behaviour change**: `sgw.toml`'s `[sekimore] version` is the one pin for the gateway, sidecars and base; `sgw update --apply` writes the tags in `.devcontainer/` from it, so commit `sgw.toml` afterwards. A file pinned off it is reported (#740)
+- **Behaviour change**: the gateway serves `sgw-agent`; the dev container installs it root-owned in `/opt/sekimore/bin` and runs the gateway's version, and the image's own copy is the fallback (#742)
+- `sgw check` and `sgw verify` run independent probes side by side (`verify` took 17 s with slow execs, now 2 s); `--timing` prints each step and the total on stderr. Output on stdout is unchanged (#739)
+
 ## 0.3.2-beta.5 (2026-12-03)
 
 A prerelease of the 0.3 line: nothing in it asks anything of a project. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.

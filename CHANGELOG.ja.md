@@ -11,6 +11,20 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.6（2026-12-04）
+
+0.3 系列のプレリリース。`sgw update --apply` のあと `sgw.toml` をコミットする。プロジェクトの版の指定が 1 つになってここに入る。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
+
+### Fix
+
+- **挙動の変更**（Jira、Confluence）: `page show` と `issue show` は本文の前にヘッダ行を 1 行出す。Jira の markdown は文中の HTML エンティティを戻す (#747)
+
+### Enhancement
+
+- **挙動の変更**: `sgw.toml` の `[sekimore] version` がゲートウェイ、サイドカー、base の版の唯一の指定になる。`sgw update --apply` が `.devcontainer/` のタグをそこから書くので、そのあと `sgw.toml` をコミットする。指定とずれたファイルは報告する (#740)
+- **挙動の変更**: ゲートウェイが `sgw-agent` を配る。dev コンテナはそれを root 所有で `/opt/sekimore/bin` に入れ、ゲートウェイの版を動かす。入れられなければイメージ内のものを使う (#742)
+- `sgw check` と `sgw verify` は独立した調べを並べて動かす（`verify` は exec が遅い環境で 17 秒が 2 秒）。`--timing` で各段階と合計を stderr に出す。stdout は変わらない (#739)
+
 ## 0.3.2-beta.5（2026-12-03）
 
 0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
