@@ -1521,13 +1521,15 @@ fn whoami(ctx: &mut Ctx) -> anyhow::Result<()> {
 pub const AGENT_ENV: &str = "/etc/sekimore-agent/env";
 
 /// #752: `git ls-remote` through the relay, given the env file and the repository (empty: the
-/// project's). Everything the agent can write is kept out of it. The env file is read for four
-/// values, never sourced (it could set PATH or define a `git`), and they are refused unless
-/// they are plain names and paths: they end up in a command git hands to a shell. No git
-/// config but the command line's (`~/.gitconfig`, the workspace's `.git/config`: an `insteadOf`
-/// or a `core.sshCommand`), and ssh with no config file (a `ProxyCommand`), set up the way
-/// agent-setup's `~/.ssh/config` block sets it: the relay's port for the domain, the
-/// disposable key, `~/.ssh/known_hosts`.
+/// project's). What the agent writes cannot run code in it or swap its tools: the env file is
+/// read for four values, never sourced (it could set PATH or define a `git`), and they are
+/// refused unless they are plain names and paths, since they end up in a command git hands to a
+/// shell. No git config but the command line's (`~/.gitconfig`, the workspace's `.git/config`:
+/// an `insteadOf` or a `core.sshCommand`), and ssh with no config file (a `ProxyCommand`), set
+/// up the way agent-setup's `~/.ssh/config` block sets it: the relay's port for the domain, the
+/// disposable key, `~/.ssh/known_hosts`. Those values still come from files the agent owns:
+/// the target domain and port (SEKIMORE_GIT_DOMAIN[S]) and the known_hosts file, as
+/// SEKIMORE_ENDPOINT is for the `sekimore` probes. Taking them from the host instead is #760.
 pub const GIT_PROBE_SCRIPT: &str = r#"e=$1
 v() { sed -n "s/^$1=//p" "$e" 2>/dev/null | head -1; }
 d=$(v SEKIMORE_GIT_DOMAIN)
