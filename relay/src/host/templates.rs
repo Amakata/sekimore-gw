@@ -25,17 +25,14 @@ macro_rules! template {
     };
 }
 
-/// Everything a project starts with. The template's guide is `docs/template.md`, not a file a
-/// project gets.
+/// sgw's files (#741): written by `init`, and rewritten by every `sgw update --apply`, so a
+/// project does not edit them; its own changes go in the files of `PROJECT` and `local`.
+/// devcontainer.json is the template of the one sgw generates (`local::generate`). The
+/// template's guide is `docs/template.md`, not a file a project gets.
 pub const FILES: &[Template] = &[
     Template {
         path: ".devcontainer/.env.sample",
         content: template!(".devcontainer/.env.sample"),
-        executable: false,
-    },
-    Template {
-        path: ".devcontainer/.gitignore",
-        content: template!(".devcontainer/.gitignore"),
         executable: false,
     },
     Template {
@@ -73,6 +70,23 @@ pub const FILES: &[Template] = &[
         content: template!(".devcontainer/scripts/post-create.sh"),
         executable: true,
     },
+];
+
+/// The project's own files that start from a template (#741): written when they are not there,
+/// by `init` (forced or not) and, for `compose.local.yml`, by `update` too, because
+/// devcontainer.json lists it and Dev Containers stops on a listed file that is missing. Never
+/// rewritten, and not recorded in sgw.toml.
+pub const PROJECT: &[Template] = &[
+    Template {
+        path: ".devcontainer/compose.local.yml",
+        content: template!(".devcontainer/compose.local.yml"),
+        executable: false,
+    },
+    Template {
+        path: ".devcontainer/.gitignore",
+        content: template!(".devcontainer/.gitignore"),
+        executable: false,
+    },
     Template {
         path: ".devcontainer/zsh-config/rc.d/99-splash.zsh",
         content: template!(".devcontainer/zsh-config/rc.d/99-splash.zsh"),
@@ -96,6 +110,15 @@ pub const FROM_SAMPLE: &[(&str, &str)] = &[
     ),
 ];
 
+/// The content of sgw's file at `path`; empty for a path that is not one.
+pub fn template_of(path: &str) -> &'static str {
+    FILES
+        .iter()
+        .find(|t| t.path == path)
+        .map(|t| t.content)
+        .unwrap_or_default()
+}
+
 /// What `init` did: written, and what it left alone because it was there.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -109,16 +132,26 @@ pub fn conflicts(root: &Path) -> Vec<String> {
         .iter()
         .map(|t| t.path)
         .chain(std::iter::once(super::sgwtoml::NAME))
-        .filter(|p| root.join(p).exists())
+        .filter(|p| std::fs::symlink_metadata(root.join(p)).is_ok())
         .map(str::to_string)
         .collect()
 }
 
-/// Writes the template into `root`. Refuses when any file exists, unless `force`; the files a
-/// project owns (`FROM_SAMPLE`: `.env` and `config.yml`) are written from their samples only
-/// when absent, force or not. `debian` (#507) puts the base on that Debian's tag
+/// Writes the template into `root`. Refuses when any of sgw's files exists, unless `force`; the
+/// files a project owns (`PROJECT`, and `FROM_SAMPLE`: `.env` and `config.yml` from their
+/// samples) are written only when absent, force or not. `debian` (#507) puts the base on that Debian's tag
 /// (`<version>-trixie`); None keeps the plain tag, and writes the template byte for byte.
-pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<Report> {
+///
+/// #741: `init --force` runs over a project, whose files dev can write: nothing is written
+/// under a linked directory or through a link (`update::write_file`), and a devcontainer.json
+/// generated from a `devcontainer.local.json` there is shown and asked about as `update` does
+/// (`accept_local` says yes without asking).
+pub fn write(
+    root: &Path,
+    force: bool,
+    debian: Option<&str>,
+    accept_local: bool,
+) -> anyhow::Result<Report> {
     let existing = conflicts(root);
     if !existing.is_empty() && !force {
         bail!(crate::i18n::tf(
@@ -126,20 +159,62 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
             &[("files", &existing.join(", "))]
         ));
     }
-    let mut report = Report::default();
-    for t in FILES {
-        let dest = root.join(t.path);
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    // #741: a devcontainer.local.json already there (init --force) is merged in, as update does;
+    // one sgw cannot use stops init before anything is written
+    let local = super::local::read_local(root).map_err(|e| anyhow::anyhow!(e.line()))?;
+    let generated = super::local::generate(
+        template_of(super::local::DEVCONTAINER_JSON),
+        local.as_deref(),
+    )
+    .map_err(|e| anyhow::anyhow!(e.line()))?;
+    let rels: Vec<&str> = PROJECT
+        .iter()
+        .chain(FILES)
+        .map(|t| t.path)
+        .chain(FROM_SAMPLE.iter().map(|(own, _)| *own))
+        .chain(std::iter::once(super::sgwtoml::NAME))
+        .collect();
+    super::update::refuse_linked(root, &rels)?;
+    if local.is_some() {
+        // against what was confirmed on this host, not the devcontainer.json dev can write
+        let change = super::update::line_diff(&super::update::accepted_json(root), &generated);
+        if !change.is_empty() {
+            super::update::print_local_change(&change, &mut |l| eprintln!("{l}"));
+            if !accept_local && !super::update::ask(&crate::i18n::t("sgw.update.ask_local")) {
+                bail!(crate::i18n::t("sgw.init.local_not_taken"));
+            }
         }
-        std::fs::write(&dest, super::update::with_debian(t.content, debian))
-            .with_context(|| format!("write {}", dest.display()))?;
-        set_mode(&dest, t.executable)?;
+    }
+    let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let write = |rel: &str, content: &str, executable: bool| -> anyhow::Result<()> {
+        super::update::write_file(&root.join(rel), content.as_bytes(), executable)
+            .with_context(|| format!("write {rel}"))
+    };
+    let mut report = Report::default();
+    // the project's first: devcontainer.json lists compose.local.yml
+    for t in PROJECT {
+        if exists(&root.join(t.path)) {
+            report.existed.push(t.path.to_string());
+            continue;
+        }
+        write(t.path, t.content, t.executable)?;
+        report.written.push(t.path.to_string());
+    }
+    for t in FILES {
+        let content = if t.path == super::local::DEVCONTAINER_JSON {
+            generated.as_str()
+        } else {
+            t.content
+        };
+        write(
+            t.path,
+            &super::update::with_debian(content, debian),
+            t.executable,
+        )?;
         report.written.push(t.path.to_string());
     }
     for (own, sample) in FROM_SAMPLE {
-        let own_path = root.join(own);
-        if own_path.exists() {
+        if exists(&root.join(own)) {
             report.existed.push((*own).to_string());
             continue;
         }
@@ -148,28 +223,40 @@ pub fn write(root: &Path, force: bool, debian: Option<&str>) -> anyhow::Result<R
             .find(|t| t.path == *sample)
             .map(|t| t.content)
             .unwrap_or_default();
-        if let Some(dir) = own_path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        }
-        std::fs::write(&own_path, content)
-            .with_context(|| format!("write {}", own_path.display()))?;
-        set_mode(&own_path, false)?;
+        write(own, content, false)?;
         report.written.push((*own).to_string());
     }
     // the record is of the files without the Debian, so it is the same whichever was chosen
     let toml = root.join(super::sgwtoml::NAME);
-    std::fs::write(&toml, super::sgwtoml::SgwToml::of_template().render())
+    let mut record = super::sgwtoml::SgwToml::of_template();
+    record.files.insert(
+        super::local::DEVCONTAINER_JSON.to_string(),
+        super::sgwtoml::sha256_hex(generated.as_bytes()),
+    );
+    record.local = Some(std::collections::BTreeMap::from([(
+        super::local::DEVCONTAINER_LOCAL.to_string(),
+        super::local::sha_of(local.as_deref()),
+    )]));
+    super::update::write_file(&toml, record.render().as_bytes(), false)
         .with_context(|| format!("write {}", toml.display()))?;
-    set_mode(&toml, false)?;
     report.written.push(super::sgwtoml::NAME.to_string());
+    // #741: what this host wrote and the person confirmed, signed beside the host's key
+    let written: Vec<(&str, String)> = FILES
+        .iter()
+        .map(|t| {
+            let content = if t.path == super::local::DEVCONTAINER_JSON {
+                generated.as_str()
+            } else {
+                t.content
+            };
+            (t.path, super::update::with_debian(content, debian))
+        })
+        .collect();
+    super::hostkey::update_record(root, |r| {
+        r.accepted_local = local.clone();
+        r.files = super::hostkey::shas(written.iter().map(|(p, c)| (*p, c.as_bytes())));
+    })?;
     Ok(report)
-}
-
-fn set_mode(path: &Path, executable: bool) -> anyhow::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = if executable { 0o755 } else { 0o644 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("chmod {}", path.display()))
 }
 
 /// The repository's template directory, for the test that holds the table to the disk.
@@ -202,10 +289,14 @@ mod tests {
         walk(&root, &root, &mut on_disk);
         on_disk.retain(|p| !(p.starts_with("README") && p.ends_with(".md")));
         on_disk.sort();
-        let mut here: Vec<String> = FILES.iter().map(|t| t.path.to_string()).collect();
+        let mut here: Vec<String> = FILES
+            .iter()
+            .chain(PROJECT)
+            .map(|t| t.path.to_string())
+            .collect();
         here.sort();
         assert_eq!(here, on_disk);
-        for t in FILES {
+        for t in FILES.iter().chain(PROJECT) {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(root.join(t.path))
                 .unwrap()
@@ -248,11 +339,11 @@ mod tests {
     fn init_writes_everything_once_and_refuses_the_second_time() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let r = write(tmp.path(), false, None).unwrap();
+        let r = write(tmp.path(), false, None, false).unwrap();
         assert_eq!(
             r.written.len(),
-            FILES.len() + FROM_SAMPLE.len() + 1,
-            ".env, config.yml and sgw.toml included"
+            FILES.len() + PROJECT.len() + FROM_SAMPLE.len() + 1,
+            "compose.local.yml, .env, config.yml and sgw.toml included"
         );
         assert!(r.existed.is_empty());
         assert!(tmp.path().join(".devcontainer/.env").is_file());
@@ -289,7 +380,9 @@ mod tests {
         assert!(!tmp.path().join("mise.toml").exists());
         // again: refused, and nothing changed
         std::fs::write(tmp.path().join(".devcontainer/.env"), "EDITED=1\n").unwrap();
-        let e = write(tmp.path(), false, None).unwrap_err().to_string();
+        let e = write(tmp.path(), false, None, false)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains(".devcontainer/docker-compose.yml"), "{e}");
         assert_eq!(
             std::fs::read_to_string(tmp.path().join(".devcontainer/.env")).unwrap(),
@@ -299,11 +392,20 @@ mod tests {
         // config.yml would take the permissions, the repositories and the allowlist with it
         let config = tmp.path().join(".devcontainer/config/config.yml");
         std::fs::write(&config, "name: mine\n").unwrap();
-        let r = write(tmp.path(), true, None).unwrap();
+        let local = tmp.path().join(".devcontainer/compose.local.yml");
+        std::fs::write(&local, "services: {}\n").unwrap();
+        let r = write(tmp.path(), true, None, false).unwrap();
         assert_eq!(
             r.existed,
-            vec![".devcontainer/.env", ".devcontainer/config/config.yml"]
+            vec![
+                ".devcontainer/compose.local.yml",
+                ".devcontainer/.gitignore",
+                ".devcontainer/zsh-config/rc.d/99-splash.zsh",
+                ".devcontainer/.env",
+                ".devcontainer/config/config.yml"
+            ]
         );
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "services: {}\n");
         assert_eq!(
             std::fs::read_to_string(tmp.path().join(".devcontainer/.env")).unwrap(),
             "EDITED=1\n"

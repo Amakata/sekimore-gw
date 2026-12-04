@@ -111,6 +111,11 @@ pub fn template_problems(
             "the template's Dockerfile pins base",
             all(&BASE_IMAGE, dockerfile),
         ),
+        // #741: the base a Dockerfile.local builds on (build.args.SGW_BASE)
+        (
+            "the template's compose pins base (SGW_BASE)",
+            all(&BASE_IMAGE, compose),
+        ),
     ] {
         if found != want {
             out.push(format!("{name} {found:?}, not {version}"));
