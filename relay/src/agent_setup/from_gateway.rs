@@ -8,8 +8,12 @@
 //! `/usr/local/bin` on PATH (`/opt/sekimore/bin`). Then it hands the rest of the setup to it, so
 //! the guide, the skill and the saved sidecar commands are the gateway's version's too.
 //!
-//! Anything wrong (an older gateway that serves nothing, another arch, a hash or version that does
-//! not match) removes an earlier install, so the base's own copy is the one on PATH again.
+//! #751: before anything it sent is run, the gateway's release signature over the version, the
+//! arch and the sha256 is checked against the keys this binary carries ([`super::signature`]).
+//!
+//! Anything wrong (an older gateway that serves nothing or no signature, another arch, a signature,
+//! hash or version that does not match) removes an earlier install, so the base's own copy is the
+//! one on PATH again.
 
 use std::io::Write as _;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -39,6 +43,9 @@ pub struct Meta {
     pub sha256: String,
     pub size: u64,
     pub arch: String,
+    /// #751: the release signature, base64; absent from a gateway before 0.3.2 or an unsigned build
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 /// What [`ensure`] did.
@@ -245,6 +252,8 @@ async fn fetch(gw: &str, port: u16, own: &str, dir: &Path) -> anyhow::Result<Don
     if meta.version == own {
         return Ok(Done::Same(meta.version));
     }
+    // #751: the sha256 the bytes are held to is the signed one, before anything is run
+    super::signature::verify(&meta, &super::signature::trusted()?)?;
     check_dir(dir)?;
     for e in std::fs::read_dir(dir)?.flatten() {
         if e.file_name().to_string_lossy().starts_with(STAGED) {
@@ -298,6 +307,9 @@ pub async fn ensure(dir: &Path, gw: &str, port: u16, own: &str) -> Option<PathBu
         if let Some(l) = super::relay::version_notice(v, own) {
             println!("{l}");
         }
+        if let Some(l) = older_notice(v, own) {
+            println!("{l}");
+        }
     };
     match fetch(gw, port, own, dir).await {
         Ok(Done::Same(v)) => {
@@ -331,6 +343,15 @@ pub async fn ensure(dir: &Path, gw: &str, port: u16, own: &str) -> Option<PathBu
             None
         }
     }
+}
+
+/// #751: any signed release verifies, an older one too; it is run, and said so on every start.
+pub fn older_notice(gateway: &str, own: &str) -> Option<String> {
+    crate::version::ver_lt(gateway, own).then(|| {
+        format!(
+            "[agent] WARNING: sgw-agent {gateway} from the gateway is older than this image's {own}; it is a signed release and is the agent's command"
+        )
+    })
 }
 
 /// The installed copy run as `setup` by hand (it is first on PATH, `sudo -i`): it neither
@@ -378,6 +399,7 @@ mod tests {
             sha256: hex::encode(Sha256::digest(bytes)),
             size: bytes.len() as u64,
             arch: std::env::consts::ARCH.into(),
+            signature: None,
         }
     }
 

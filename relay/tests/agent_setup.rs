@@ -106,6 +106,7 @@ async fn setup(b: &Bench, api_port: u16, webui_port: u16) -> (i32, String, Strin
         .env("SEKIMORE_PROJECT", "case-a")
         .env("SEKIMORE_ALLOW_CREDENTIAL_HELPER", "1")
         .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env("SEKIMORE_TEST_AGENT_SIGNING_KEYS", test_key_b64())
         .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
         .env("GIT_COMMITTER_EMAIL", "agent@example.invalid")
         .args(["setup", "--gateway", "127.0.0.1"]);
@@ -498,7 +499,49 @@ fn fake_agent(says: &str, code: i32) -> Vec<u8> {
     .into_bytes()
 }
 
+/// #751: the release key of these tests; setup is told to trust it alone
+/// (`SEKIMORE_TEST_AGENT_SIGNING_KEYS`, under test-hooks).
+fn test_key() -> &'static ring::signature::Ed25519KeyPair {
+    static KEY: std::sync::OnceLock<ring::signature::Ed25519KeyPair> = std::sync::OnceLock::new();
+    KEY.get_or_init(another_key)
+}
+
+fn another_key() -> ring::signature::Ed25519KeyPair {
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap()
+}
+
+fn test_key_b64() -> String {
+    use base64::Engine;
+    use ring::signature::KeyPair;
+    base64::engine::general_purpose::STANDARD.encode(test_key().public_key())
+}
+
+/// `/api/agent` as a gateway from 0.3.2 on answers it: version, sha256, size, arch and the
+/// release signature over the version, the arch and the sha256 (`scripts/sign-sgw-agent.sh`).
+fn meta_signed_by(key: &ring::signature::Ed25519KeyPair, bin: &[u8], version: &str) -> String {
+    use base64::Engine;
+    use sha2::Digest;
+    let sha = hex::encode(sha2::Sha256::digest(bin));
+    let arch = std::env::consts::ARCH;
+    let msg = format!(
+        "sekimore-gw sgw-agent signature v1\nversion {version}\narch {arch}\nsha256 {sha}\n"
+    );
+    let sig = base64::engine::general_purpose::STANDARD.encode(key.sign(msg.as_bytes()));
+    format!(
+        r#"{{"version":"{version}","sha256":"{sha}","size":{},"arch":"{arch}","signature":"{sig}"}}"#,
+        bin.len()
+    )
+}
+
 fn meta_for(bin: &[u8], version: &str) -> String {
+    meta_signed_by(test_key(), bin, version)
+}
+
+/// `/api/agent` as a gateway from 0.3.2-beta.5 and before answers it, and as an unsigned build
+/// (local, preview) does: no `signature` field.
+fn meta_unsigned(bin: &[u8], version: &str) -> String {
     use sha2::Digest;
     format!(
         r#"{{"version":"{version}","sha256":"{}","size":{},"arch":"{}"}}"#,
@@ -626,6 +669,227 @@ async fn a_corrupt_or_mismatched_sgw_agent_is_refused_and_the_images_own_is_kept
     }
 }
 
+/// A stand-in for the gateway's sgw-agent that leaves a mark in `ran` whenever it is run at all
+/// (`--version` included, which setup runs with an empty environment).
+fn marking_agent(says: &str, ran: &Path) -> Vec<u8> {
+    format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = --version ]; then echo \"sgw-agent {says}\"; exit 0; fi\nexit 0\n",
+        ran.display()
+    )
+    .into_bytes()
+}
+
+/// #751: a signature that is missing, made with another key, or over other bytes is refused
+/// before anything the gateway sent runs; an earlier install goes, and this image's setup runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsigned_or_badly_signed_sgw_agent_is_never_run() {
+    use sha2::Digest;
+    let probe = tempfile::tempdir().unwrap();
+    let ran = probe.path().join("ran");
+    let evil = marking_agent("9.9.9", &ran);
+    let good = fake_agent("9.9.9", 0);
+    // the signed meta of `good`, its hash and size swapped for `evil`'s
+    let swapped = meta_for(&good, "9.9.9")
+        .replace(
+            &hex::encode(sha2::Sha256::digest(&good)),
+            &hex::encode(sha2::Sha256::digest(&evil)),
+        )
+        .replace(
+            &format!("\"size\":{}", good.len()),
+            &format!("\"size\":{}", evil.len()),
+        );
+    let cases: Vec<(&str, Answer, &str)> = vec![
+        (
+            "unsigned: a gateway from before the signature, or a local or preview build",
+            Some((meta_unsigned(&evil, "9.9.9"), evil.clone())),
+            "the gateway's sgw-agent is not signed",
+        ),
+        (
+            "signed with a key this image does not trust",
+            Some((meta_signed_by(&another_key(), &evil, "9.9.9"), evil.clone())),
+            "does not verify with any key this image trusts",
+        ),
+        (
+            "a signed meta with the hash of other bytes",
+            Some((swapped, evil.clone())),
+            "does not verify with any key this image trusts",
+        ),
+        (
+            "the signature of another version",
+            Some((
+                meta_for(&evil, "9.9.8").replace("\"9.9.8\"", "\"9.9.9\""),
+                evil.clone(),
+            )),
+            "does not verify with any key this image trusts",
+        ),
+    ];
+    for (what, answer, why) in cases {
+        let b = bench();
+        std::fs::create_dir_all(&b.bin).unwrap();
+        std::fs::write(b.bin.join("sgw-agent"), fake_agent("9.9.1", 0)).unwrap();
+        let webui = fake_gateway(Arc::new(std::sync::Mutex::new(answer))).await;
+        let (code, out, err) = setup(&b, 1, webui).await;
+        assert_eq!(code, 0, "{what}: stdout: {out}\nstderr: {err}");
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("[agent] sgw-agent: keeping this image's"))
+            .unwrap_or_else(|| panic!("{what}: {out}"));
+        assert!(line.contains(why), "{what}: {line}");
+        assert!(
+            line.contains("and removed the one installed before"),
+            "{what}: {line}"
+        );
+        assert!(!ran.exists(), "{what}: the gateway's file was run");
+        assert!(!b.bin.join("sgw-agent").exists(), "{what}");
+        assert!(out.contains("[agent] Setup complete"), "{what}: {out}");
+    }
+}
+
+/// #751: an install from an earlier start whose bytes the gateway still serves, but now unsigned
+/// (the gateway was moved to an unsigned build), is not kept on the hash alone, nor run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_install_the_gateway_no_longer_signs_is_removed_without_running_it() {
+    let probe = tempfile::tempdir().unwrap();
+    let ran = probe.path().join("ran");
+    let bin = marking_agent("9.9.9", &ran);
+    let b = bench();
+    std::fs::create_dir_all(&b.bin).unwrap();
+    std::fs::write(b.bin.join("sgw-agent"), &bin).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        b.bin.join("sgw-agent"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+        meta_unsigned(&bin, "9.9.9"),
+        bin,
+    )))))
+    .await;
+    let (code, out, _) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("is not signed"), "{out}");
+    assert!(!ran.exists(), "the installed copy was run");
+    assert!(!b.bin.join("sgw-agent").exists(), "{out}");
+}
+
+/// #751: any signed release verifies, an older one than this image's too: it is installed and
+/// handed the setup, with a WARNING naming both versions on every start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_signed_sgw_agent_is_installed_with_a_warning() {
+    let own = env!("CARGO_PKG_VERSION");
+    let bin = fake_agent("0.2.85", 0);
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+        meta_for(&bin, "0.2.85"),
+        bin,
+    )))))
+    .await;
+    let b = bench();
+    let warning = format!(
+        "[agent] WARNING: sgw-agent 0.2.85 from the gateway is older than this image's {own}; it is a signed release and is the agent's command"
+    );
+    let (code, out, _) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.lines().any(|l| l == warning), "{out}");
+    assert!(out.contains("installed the gateway's 0.2.85"), "{out}");
+    assert!(b.home.join("handed-over").exists(), "{out}");
+    // the next start keeps it, and says so again
+    let (code, out, _) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.lines().any(|l| l == warning), "{out}");
+    assert!(out.contains("the gateway's 0.2.85 is in place"), "{out}");
+}
+
+/// #751: a newer one says nothing of the sort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_signed_sgw_agent_is_installed_without_the_older_warning() {
+    let bin = fake_agent("9.9.9", 0);
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((
+        meta_for(&bin, "9.9.9"),
+        bin,
+    )))))
+    .await;
+    let b = bench();
+    let (code, out, _) = setup(&b, 1, webui).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("installed the gateway's 9.9.9"), "{out}");
+    assert!(!out.contains("is older than this image's"), "{out}");
+}
+
+/// #751: what the release build does, end to end: `scripts/sign-sgw-agent.sh` signs with an
+/// OpenSSL key, refuses a key the list does not hold, and setup accepts what it printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signature_from_the_release_script_is_accepted_by_setup() {
+    let t = tempfile::tempdir().unwrap();
+    let key = t.path().join("key.pem");
+    let run = |c: &mut Command| {
+        let o = c.output().unwrap();
+        assert!(
+            o.status.success(),
+            "{c:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        o.stdout
+    };
+    run(Command::new("openssl")
+        .args(["genpkey", "-algorithm", "ed25519", "-out"])
+        .arg(&key));
+    let der = run(Command::new("openssl")
+        .args(["pkey", "-pubout", "-outform", "DER", "-in"])
+        .arg(&key));
+    let public = {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(&der[der.len() - 32..])
+    };
+    let keys = t.path().join("keys.txt");
+    std::fs::write(&keys, format!("# a comment\n{public}\n")).unwrap();
+    let bin = fake_agent("9.9.9", 0);
+    let file = t.path().join("sgw-agent");
+    std::fs::write(&file, &bin).unwrap();
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/sign-sgw-agent.sh");
+    let sig = run(Command::new(script)
+        .arg(&file)
+        .args(["9.9.9", std::env::consts::ARCH])
+        .arg(&key)
+        .arg(&keys));
+    let sig = String::from_utf8(sig).unwrap().trim().to_string();
+    // a list without the signing key: the build fails rather than ship what no dev accepts
+    let other = t.path().join("other.txt");
+    std::fs::write(&other, format!("{}\n", test_key_b64())).unwrap();
+    let o = Command::new(script)
+        .arg(&file)
+        .args(["9.9.9", std::env::consts::ARCH])
+        .arg(&key)
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("verifies with no key"));
+
+    let meta = meta_unsigned(&bin, "9.9.9").replace('}', &format!(",\"signature\":\"{sig}\"}}"));
+    let webui = fake_gateway(Arc::new(std::sync::Mutex::new(Some((meta, bin))))).await;
+    let b = bench();
+    let me = sekimore_relay::agent_setup::files::current_user().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sgw-agent"))
+        .env("HOME", &b.home)
+        .env("SEKIMORE_LANG", "en")
+        .env("SEKIMORE_AGENT_USER", &me.name)
+        .env("SEKIMORE_AGENT_HOME", &b.home)
+        .env("SEKIMORE_AGENT_ENV_FILE", &b.env_file)
+        .env("SEKIMORE_PROXY_ENV_ROOT", &b.root)
+        .env("SEKIMORE_RELAY_API_PORT", "1")
+        .env("SEKIMORE_WEBUI_PORT", webui.to_string())
+        .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env("SEKIMORE_TEST_AGENT_SIGNING_KEYS", &public)
+        .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
+        .args(["setup", "--gateway", "127.0.0.1"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(stdout.contains("installed the gateway's 9.9.9"), "{stdout}");
+}
+
 /// #742: a gateway on this image's version: nothing to install, and an earlier install goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_gateway_on_this_version_leaves_the_images_own() {
@@ -699,6 +963,7 @@ async fn the_installed_copy_run_by_hand_keeps_itself() {
         .env("SEKIMORE_RELAY_API_PORT", "1")
         .env("SEKIMORE_WEBUI_PORT", webui.to_string())
         .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env("SEKIMORE_TEST_AGENT_SIGNING_KEYS", test_key_b64())
         .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
         .args(["setup", "--gateway", "127.0.0.1"])
         .output()
@@ -720,6 +985,7 @@ async fn the_installed_copy_run_by_hand_keeps_itself() {
         .env("SEKIMORE_RELAY_API_PORT", "1")
         .env("SEKIMORE_WEBUI_PORT", webui.to_string())
         .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env("SEKIMORE_TEST_AGENT_SIGNING_KEYS", test_key_b64())
         .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
         .args(["setup", "--gateway", "127.0.0.1"])
         .output()
@@ -758,6 +1024,7 @@ async fn the_real_sgw_agent_is_installed_and_runs_the_setup() {
         .env("SEKIMORE_RELAY_API_PORT", "1")
         .env("SEKIMORE_WEBUI_PORT", webui.to_string())
         .env("SEKIMORE_AGENT_BIN_DIR", &b.bin)
+        .env("SEKIMORE_TEST_AGENT_SIGNING_KEYS", test_key_b64())
         .env("SEKIMORE_TEST_AGENT_OWN_VERSION", "0.0.1")
         .env_remove("SGW_AGENT_SETUP_HANDED_OVER")
         .args(["setup", "--gateway", "127.0.0.1"])

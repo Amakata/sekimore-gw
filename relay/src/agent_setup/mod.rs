@@ -10,6 +10,7 @@ pub mod from_gateway;
 pub mod instructions;
 pub mod proxy_env;
 pub mod relay;
+pub mod signature;
 
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};

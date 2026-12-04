@@ -368,10 +368,10 @@ edges:
     to: gateway.webui
     proto: http/8080
     resolves: gateway.dns
-    verifies_peer: "none: setup trusts the address it discovered, assuming no other container on the same L2 network can impersonate the gateway; #742 installs and runs the sgw-agent it serves on that assumption (checked for size, sha256 and --version, not a release signature)"
-    presents: none (GET is open by design; no write endpoints since #217; #742 serves the gateway's own sgw-agent, which setup checks and installs)
+    verifies_peer: "none: setup trusts the address it discovered, assuming no other container on the same L2 network can impersonate the gateway. Not for the sgw-agent it serves (#742): setup installs and runs it only with a release signature over its version, arch and sha256 that a key compiled into the base image's sgw-agent verifies (#751); unsigned or unverified, the image's own is kept. Limit: any release ever signed verifies, so an impersonator can serve an older signed sgw-agent; setup installs it with a WARNING naming both versions"
+    presents: none (GET is open by design; no write endpoints since #217; #742 serves the gateway's own sgw-agent and, #751, its release signature)
     audit: none (uvicorn's access log until 0.3.0-alpha.4; serve logs each request at debug)
-    impl: [relay/src/webui/mod.rs, relay/src/webui/agent_bin.rs, relay/src/agent_setup/from_gateway.rs]
+    impl: [relay/src/webui/mod.rs, relay/src/webui/agent_bin.rs, relay/src/agent_setup/from_gateway.rs, relay/src/agent_setup/signature.rs, scripts/sign-sgw-agent.sh]
     tests: [relay/tests/webui.rs, relay/tests/equivalence/webui.rs, relay/tests/agent_setup.rs]
     verify: "the gateway's API must not hand out the upstream proxy password"
 

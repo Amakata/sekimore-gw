@@ -119,6 +119,19 @@ curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/insta
 A push to `main` or `next`, or a pull request, publishes no release tag: the preview image
 (`preview.yml`); the base is built but not pushed (`base.yml`), its files tested (`base-tests.yml`).
 
+## The sgw-agent signature (#751)
+
+The gateway serves its `sgw-agent` to dev, and dev installs it only with a release signature
+that a key compiled into the base's `sgw-agent` verifies. The release build signs it with the
+repository secret `SGW_AGENT_SIGNING_KEY` (an Ed25519 private key, PEM) and fails without it, or
+when no key in `relay/src/agent_setup/agent_signing_keys.txt` verifies the signature. Every other
+build (local, preview, pull requests) is unsigned, and dev keeps its own `sgw-agent` against it.
+
+To rotate the key: generate a new pair, add its public key to that file (the raw 32 bytes in
+base64) and release; then set the secret to the new private key, release, and drop the old public
+key in a later release. A base image that has only the old key keeps its own `sgw-agent` against
+a gateway signed with the new one.
+
 ## Local builds of the base image
 
 ```sh
