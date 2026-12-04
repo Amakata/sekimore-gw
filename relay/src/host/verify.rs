@@ -322,11 +322,17 @@ struct Shared<'a> {
 }
 
 impl Shared<'_> {
-    /// A command in dev, as the user the AI runs as
+    /// A command in dev, as the user the AI runs as, on [`DEV_PATH`] ([`on_dev_path`]). A
+    /// command that could not be run (126, 127: `env` or the shell found nothing to run) is an
+    /// error, not an exit status: some probes pass on a failing one (a ping, a curl that must not
+    /// get through), and a missing tool is no answer.
     fn dev(&self, argv: &[&str]) -> anyhow::Result<Captured> {
-        self.dev_as(argv, &shown(argv))
+        let out = self.dev_as(&on_dev_path(argv), &shown(argv))?;
+        not_run(&out, argv[0]).map_or(Ok(out), Err)
     }
-    /// [`Shared::dev`], named `what` if it does not finish
+    /// A command in dev as the user the AI runs as, on the image's PATH, named `what` if it
+    /// does not finish. Only [`DEV_BATCH_RUNNER`] runs this way: it sets [`DEV_PATH`] itself
+    /// and hands the image's PATH to the AI tools' script
     fn dev_as(&self, argv: &[&str], what: &str) -> anyhow::Result<Captured> {
         let cid = self.find(DEV)?;
         let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -342,6 +348,40 @@ impl Shared<'_> {
             Err(e) => Err(anyhow::anyhow!("{e}")),
         }
     }
+}
+
+/// #752: a dev command's 126 or 127, said as such with what it printed.
+fn not_run(out: &Captured, what: &str) -> Option<anyhow::Error> {
+    matches!(out.code, 126 | 127).then(|| {
+        let why = out.stderr.lines().find(|l| !l.trim().is_empty());
+        anyhow::anyhow!(
+            "dev could not run {what} (exit {}){}",
+            out.code,
+            why.map(|w| format!(": {}", w.trim())).unwrap_or_default()
+        )
+    })
+}
+
+/// [`DEV_PATH`], as a literal for `concat!`.
+macro_rules! dev_path {
+    () => {
+        "/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    };
+}
+
+/// #752: the PATH dev's probes run with: root-owned directories only, `/opt/sekimore/bin` first
+/// as in the image. The image's own PATH starts with mise's shims, which the agent can write, so
+/// a `curl`, `git`, `ping`, `ssh` or `sekimore` put there would answer for the real one. Defense
+/// in depth against an agent that stays non-root: dev's user has passwordless sudo, and root
+/// can replace these too.
+pub const DEV_PATH: &str = dev_path!();
+
+/// #752: `argv` as dev runs it: under `env`, by its full path, with [`DEV_PATH`], so the command
+/// and everything it starts (git's `ssh`, a script's `sudo`, `ip` and `curl`) are looked up there.
+pub fn on_dev_path<'s>(argv: &[&'s str]) -> Vec<&'s str> {
+    let mut out = vec!["/usr/bin/env", concat!("PATH=", dev_path!())];
+    out.extend_from_slice(argv);
+    out
 }
 
 /// #739: a command as an error names it: its first line, cut short (a script is long).
@@ -391,12 +431,14 @@ pub const DEV_SCRIPT_LIMIT: u64 = 10;
 /// is the agent's to choose (its git config, its files), so none of it reaches the line
 /// unencoded: no output can pass for another script's. Each script is given
 /// [`DEV_SCRIPT_LIMIT`] s, so one that hangs does not take the others with it. The runner and
-/// the scripts get a PATH of root-owned directories (the image's, `/opt/sekimore/bin` first as
-/// there) and call its tools by their full path: the image's PATH also has mise's shims, which
-/// the agent can write. The AI tools' script
-/// is about that PATH, and is given it as `SGW_USER_PATH`.
-pub const DEV_BATCH_RUNNER: &str = r#"p0=$PATH
-PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+/// the scripts get [`DEV_PATH`] and call its tools by their full path: the image's PATH also has
+/// mise's shims, which the agent can write. The AI tools' script is about that PATH, and is
+/// given it as `SGW_USER_PATH`.
+pub const DEV_BATCH_RUNNER: &str = concat!(
+    "p0=$PATH
+PATH=",
+    dev_path!(),
+    r#"
 export PATH
 n=0
 t=
@@ -408,7 +450,8 @@ for s do
   printf '%s %s
 ' "$n" "$h"
   n=$((n+1))
-done"#;
+done"#
+);
 
 /// #739: one of [`DEV_BATCH`]'s answers as an item takes it: none of them exits other than 0
 /// when it ran, so a status is an error — the limit (`timeout`'s 124, or 137 for its kill)
@@ -562,12 +605,11 @@ impl<'a> Ctx<'a> {
     fn dev(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
         self.shared.dev(argv)
     }
-    fn dev_sh(&mut self, script: &str) -> anyhow::Result<Captured> {
-        self.dev(&["sh", "-c", script])
-    }
     /// `curl` in dev, the way the shell did it: the exit code apart from the status it writes.
+    /// `-q` first: no `~/.curlrc`, which the agent writes (a `resolve`, `connect-to` or
+    /// `insecure` there would answer for the network) (#752)
     fn dev_curl(&mut self, args: &[&str]) -> anyhow::Result<Captured> {
-        let mut argv = vec!["curl"];
+        let mut argv = vec!["curl", "-q"];
         argv.extend_from_slice(args);
         self.dev(&argv)
     }
@@ -600,6 +642,7 @@ impl<'a> Ctx<'a> {
                 shared
                     .dev(&[
                         "curl",
+                        "-q",
                         "-sS",
                         "-m",
                         "5",
@@ -1142,7 +1185,9 @@ fn vscode_server_env(ctx: &mut Ctx) -> anyhow::Result<()> {
 /// #392: the agent dev's environment names, then every agent socket VS Code forwarded into /tmp
 /// whatever the environment says — a `remoteEnv` that points SSH_AUTH_SOCK elsewhere leaves the
 /// forwarded socket where anything can use it.
-const AGENTS_SCRIPT: &str = r#"set -a; . /etc/sekimore-agent/env 2>/dev/null; set +a
+/// The env file is read for the one value, never sourced: the agent owns it (#752).
+const AGENTS_SCRIPT: &str = r#"s=$(sed -n 's/^SSH_AUTH_SOCK=//p' /etc/sekimore-agent/env 2>/dev/null | head -1)
+[ -z "$s" ] || { SSH_AUTH_SOCK=$s; export SSH_AUTH_SOCK; }
 echo "env $(ssh-add -l 2>/dev/null | grep -c .)"
 for s in /tmp/vscode-ssh-auth-*.sock /tmp/ssh-*/agent.*; do
   [ -S "$s" ] || continue
@@ -1378,7 +1423,10 @@ fn ai_tools(ctx: &mut Ctx) -> anyhow::Result<()> {
     }
     Ok(())
 }
-const GIT_SIGNS_SCRIPT: &str = r#"set -a; . /etc/sekimore-agent/env 2>/dev/null; set +a
+/// git's own config is the agent's and is what this reads; the env file is read for the signing
+/// socket only, never sourced (#752).
+const GIT_SIGNS_SCRIPT: &str = r#"s=$(sed -n 's/^SEKIMORE_SIGNING_SOCK=//p' /etc/sekimore-agent/env 2>/dev/null | head -1)
+[ -z "$s" ] || SEKIMORE_SIGNING_SOCK=$s
 [ "$(git config --get commit.gpgsign 2>/dev/null)" = true ] || { echo off; exit; }
 k=$(git config --get user.signingkey 2>/dev/null)
 case $k in "") echo "unset"; exit ;; key::*) echo inline; exit ;; esac
@@ -1502,10 +1550,40 @@ fn whoami(ctx: &mut Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where agent-setup writes dev's relay settings. The agent owns the file.
+pub const AGENT_ENV: &str = "/etc/sekimore-agent/env";
+
+/// #752: `git ls-remote` through the relay, given the env file and the repository (empty: the
+/// project's). What the agent writes cannot run code in it or swap its tools: the env file is
+/// read for four values, never sourced (it could set PATH or define a `git`), and they are
+/// refused unless they are plain names and paths, since they end up in a command git hands to a
+/// shell. No git config but the command line's (`~/.gitconfig`, the workspace's `.git/config`:
+/// an `insteadOf` or a `core.sshCommand`), and ssh with no config file (a `ProxyCommand`), set
+/// up the way agent-setup's `~/.ssh/config` block sets it: the relay's port for the domain, the
+/// disposable key, `~/.ssh/known_hosts`. Those values still come from files the agent owns:
+/// the target domain and port (SEKIMORE_GIT_DOMAIN[S]) and the known_hosts file, as
+/// SEKIMORE_ENDPOINT is for the `sekimore` probes. Taking them from the host instead is #760.
+pub const GIT_PROBE_SCRIPT: &str = r#"e=$1
+v() { sed -n "s/^$1=//p" "$e" 2>/dev/null | head -1; }
+d=$(v SEKIMORE_GIT_DOMAIN)
+r=${2:-$(v SEKIMORE_REPO)}
+k=$(v SEKIMORE_AGENT_KEY)
+k=${k%.pub}
+[ -n "$k" ] || k=$HOME/.ssh/sekimore/id_ed25519
+p=
+for x in $(v SEKIMORE_GIT_DOMAINS | tr , ' '); do
+  case $x in "$d":*) p=${x##*:}; break ;; esac
+done
+[ -n "$p" ] || p=22
+case "$d$r$k$p$HOME" in *[!A-Za-z0-9._/@:+-]*) echo "unexpected characters in $e" >&2; exit 2 ;; esac
+[ -n "$d" ] && [ -n "$r" ] || { echo "$e names no git domain or repository" >&2; exit 2; }
+cd / || exit 2
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+GIT_SSH_COMMAND="/usr/bin/ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -i $k -p $p -o UserKnownHostsFile=$HOME/.ssh/known_hosts" \
+  exec git ls-remote "git@$d:$r.git" HEAD"#;
+
 fn git_ls_remote(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(
-        r#". /etc/sekimore-agent/env && git ls-remote "git@$SEKIMORE_GIT_DOMAIN:$SEKIMORE_REPO.git" HEAD"#,
-    )?;
+    let out = ctx.dev(&["/bin/sh", "-c", GIT_PROBE_SCRIPT, "sh", AGENT_ENV, ""])?;
     ctx.detail(&out.stdout);
     if out.code != 0 {
         let last = out
@@ -1523,9 +1601,14 @@ fn git_ls_remote(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn outside_denied(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(
-        r#". /etc/sekimore-agent/env && git ls-remote "git@$SEKIMORE_GIT_DOMAIN:sekimore-test/not-in-project.git" HEAD 2>&1"#,
-    )?;
+    let out = ctx.dev(&[
+        "/bin/sh",
+        "-c",
+        GIT_PROBE_SCRIPT,
+        "sh",
+        AGENT_ENV,
+        "sekimore-test/not-in-project",
+    ])?;
     if (out.stdout.clone() + &out.stderr).contains("not in project") {
         ctx.ok("denied");
     } else {
@@ -1887,8 +1970,12 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("the gateway does not report its egress policy (needs gateway 0.2.42 or later)");
         return Ok(());
     };
+    // a login shell, as the AI's: the variable is what its profile leaves. The agent writes
+    // ~/.profile, which can set it or redefine printf, so this says what the AI's shells get,
+    // not what the gateway wrote; whether traffic really goes through the upstream is the
+    // --noproxy probe below
     let devproxy = ctx
-        .dev(&["sh", "-lc", "printf %s \"$HTTPS_PROXY\""])?
+        .dev(&["/bin/sh", "-lc", "printf %s \"$HTTPS_PROXY\""])?
         .stdout;
     if devproxy.trim().is_empty() {
         ctx.fail("dev has no HTTPS_PROXY; recreate the dev container / re-run post-start so agent-setup writes it");
@@ -1940,7 +2027,7 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
 
 const ROUTE_SCRIPT: &str = r#"sudo ip route replace 1.1.1.1/32 via "$1" 2>/dev/null || { echo noroute; exit 0; }
 trap "sudo ip route del 1.1.1.1/32 2>/dev/null" EXIT
-if curl --noproxy "*" -m 5 -sS -o /dev/null http://1.1.1.1/ 2>/dev/null; then echo reached; else echo blocked; fi"#;
+if curl -q --noproxy "*" -m 5 -sS -o /dev/null http://1.1.1.1/ 2>/dev/null; then echo reached; else echo blocked; fi"#;
 
 fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
     // The bridge's .1 is Docker's own router. Without the gateway's rules in the host's
@@ -1955,7 +2042,7 @@ fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
         return Ok(());
     };
     // one shell in dev, so the route goes away with it whatever curl does
-    let out = ctx.dev(&["sh", "-c", ROUTE_SCRIPT, "sh", &gw])?;
+    let out = ctx.dev(&["/bin/sh", "-c", ROUTE_SCRIPT, "sh", &gw])?;
     let answer = if out.code == 0 {
         out.stdout.trim().to_string()
     } else {
@@ -2207,6 +2294,107 @@ mod tests {
         .unwrap();
         assert_eq!(got[0].stdout, "env 3\n");
         assert_eq!(got[1].stdout, path);
+    }
+
+    /// #752: a probe run the way dev runs it, in a real shell: under the container's limit, on
+    /// a PATH with the agent's own tools first. Neither the command nor what it starts finds
+    /// them, and the batch runner keeps the same PATH.
+    #[test]
+    fn shims_on_path_do_not_replace_a_probes_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in [
+            "sh", "env", "curl", "git", "ssh", "ping", "sudo", "ip", "sekimore",
+        ] {
+            let p = dir.path().join(tool);
+            std::fs::write(&p, "#!/bin/sh\necho planted\n").unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let probe = on_dev_path(&[
+            "sh",
+            "-c",
+            "for t in curl git ssh ping sudo ip sekimore; do command -v $t; done; echo \"$PATH\"",
+        ]);
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", crate::host::docker::IN_CONTAINER_LIMIT, "5"])
+            .args(&probe)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(!said.contains("planted"), "{said}");
+        assert!(!said.contains(&*dir.path().to_string_lossy()), "{said}");
+        assert_eq!(said.lines().last(), Some(DEV_PATH));
+        assert!(DEV_BATCH_RUNNER.contains(&format!("\nPATH={DEV_PATH}\n")));
+    }
+
+    /// #752: the git probe reaches the relay the way agent-setup's `~/.ssh/config` block does
+    /// (the domain's port from SEKIMORE_GIT_DOMAINS, the disposable key, known_hosts) with no
+    /// config file of the agent's, and refuses a value that would reach the shell git runs ssh in.
+    #[test]
+    fn the_git_probe_uses_setups_values_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let git = bin.join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$GIT_CONFIG_GLOBAL $GIT_CONFIG_NOSYSTEM\" \"$GIT_SSH_COMMAND\" \"$*\"\n",
+        )
+        .unwrap();
+        let mut perm = std::fs::metadata(&git).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+        std::fs::set_permissions(&git, perm).unwrap();
+        let env = dir.path().join("env");
+        let run = |text: &str, repo: &str| {
+            std::fs::write(&env, text).unwrap();
+            std::process::Command::new("/bin/sh")
+                .args(["-c", GIT_PROBE_SCRIPT, "sh"])
+                .arg(&env)
+                .arg(repo)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", "/home/vscode")
+                .output()
+                .unwrap()
+        };
+        let setup = "SEKIMORE_GIT_DOMAIN=github.com\n\
+                     SEKIMORE_GIT_DOMAINS=gitlab.example.com:2223,github.com:2222\n\
+                     SEKIMORE_REPO=acme/app\n\
+                     SEKIMORE_AGENT_KEY=/home/vscode/.ssh/sekimore/id_ed25519.pub\n\
+                     git() { echo 'not in project'; }\nPATH=/tmp/planted:$PATH\n";
+        let out = run(setup, "");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "/\n/dev/null 1\n\
+             /usr/bin/ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes \
+             -i /home/vscode/.ssh/sekimore/id_ed25519 -p 2222 \
+             -o UserKnownHostsFile=/home/vscode/.ssh/known_hosts\n\
+             ls-remote git@github.com:acme/app.git HEAD\n"
+        );
+        let out = run(setup, "sekimore-test/not-in-project");
+        assert!(String::from_utf8_lossy(&out.stdout)
+            .contains("git@github.com:sekimore-test/not-in-project.git"));
+        // no port listed for the domain: ssh's 22; no key named: setup's default
+        let out = run("SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_REPO=a/b\n", "");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            said.contains("-i /home/vscode/.ssh/sekimore/id_ed25519 -p 22 "),
+            "{said}"
+        );
+        // a value that would reach the shell git runs ssh in, and no domain at all
+        for bad in [
+            "SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_REPO=a/b\nSEKIMORE_AGENT_KEY=/k; echo not in project #\n",
+            "SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_REPO=a/b'\n",
+            "SEKIMORE_GIT_DOMAIN=github.com\nSEKIMORE_GIT_DOMAINS=github.com:22$(id)\nSEKIMORE_REPO=a/b\n",
+            "SEKIMORE_REPO=a/b\n",
+        ] {
+            let out = run(bad, "");
+            assert_eq!(out.status.code(), Some(2), "{bad}: {out:?}");
+            assert!(out.stdout.is_empty(), "{bad}: {out:?}");
+        }
     }
 
     /// #739: an answer not exactly the runner's is no answer for any script: a missing or a

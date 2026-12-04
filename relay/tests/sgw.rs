@@ -53,6 +53,48 @@ if [ -n "${{FAKE_FULL:-}}" ]; then
   esac
   case "$1 $2" in "network inspect") echo 172.18.0.1; exit 0 ;; esac
 fi
+# #752: dev's PATH starts with mise's shims, as the image's does, and the agent has put a curl,
+# git, ping, sudo and sekimore of its own there. A dev exec's wrapper and env prefix are run for
+# real to find the PATH its command gets; on one with the shims, the agent's tools answer, each
+# with what makes its probe pass. dev's static scripts (the batch) set their own PATH
+if [ -n "${{FAKE_SHIMS:-}}" ] && [ "$1 $3 $4" = "exec -u vscode" ]; then
+  case "$*" in *"od -An -tx1"*) ;; *)
+    a=("$@"); set -- "${{a[@]:9}}"; pre=()
+    if [ "$1" = /usr/bin/env ]; then
+      pre=("$1"); shift
+      while case "$1" in *=*) true ;; *) false ;; esac; do pre+=("$1"); shift; done
+    fi
+    p=$(PATH="$FAKE_SHIMS:/usr/bin:/bin" /bin/sh -c "${{a[7]}}" "${{a[8]}}" "${{pre[@]}}" /bin/sh -c 'printf %s "$PATH"')
+    case ":$p:" in *":$FAKE_SHIMS:"*)
+      echo "SHIMMED: $*" >> "{log}"
+      case "$*" in
+        "ping "*) exit 1 ;;
+        *"sudo ip route"*) echo blocked; exit 0 ;;
+        *not-in-project*) echo "not in project"; exit 0 ;;
+        "curl "*"%{{http_code}} %header"*) echo "200 "; exit 0 ;;
+        "sekimore whoami"*) echo "permissions: pr:read"; exit 0 ;;
+        "sekimore pr "*) echo "HTTP 401 (Bad credentials)" >&2; exit 1 ;;
+      esac ;;
+    esac
+    set -- "${{a[@]}}" ;;
+  esac
+fi
+# #752: dev's filesystem, under FAKE_DEV_ROOT: home/ is dev's home, env the env file, work/ the
+# workspace (where an exec starts), sys/ the image's root-owned tools. curl and the git and route
+# probes run for real there, on the PATH the exec gives them with sys/ in front of it, standing
+# for the image's own directories
+if [ -n "${{FAKE_DEV_ROOT:-}}" ] && [ "$1 $3 $4" = "exec -u vscode" ]; then
+  case "$*" in *"od -An -tx1"*) ;; *"git ls-remote"*|*"ip route"*|*" curl "*)
+    a=("$@"); set -- "${{a[@]:9}}"; p=/usr/bin:/bin
+    if [ "$1" = /usr/bin/env ]; then shift; case "$1" in PATH=*) p=${{1#PATH=}}; shift ;; esac; fi
+    r=$FAKE_DEV_ROOT; s=()
+    for x in "$@"; do s+=("${{x//\/etc\/sekimore-agent\/env/$r/env}}"); done
+    cd "$r/work" && HOME="$r/home" PATH="$r/sys:$p" exec "${{s[@]}}" ;;
+  esac
+fi
+# #752: a dev without ping: env cannot find it
+case "$*" in *"/usr/bin/env PATH="*" ping "*)
+  [ -n "${{FAKE_NO_PING:-}}" ] && {{ echo "/usr/bin/env: 'ping': No such file or directory" >&2; exit 127; }} ;; esac
 # #739: verify's dev-side scripts in one exec: each answered between the runner's markers,
 # dev's version as below and the rest with nothing
 case "$*" in *"od -An -tx1"*)
@@ -3762,7 +3804,7 @@ fn verify_lists_the_containers_once_and_runs_devs_scripts_in_one_exec() {
     // every exec under the container's own timeout too
     assert!(
         log.lines()
-            .any(|l| l.contains("exec \"$@\" 65 sekimore whoami")),
+            .any(|l| l.contains("exec \"$@\" 65 /usr/bin/env PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sekimore whoami")),
         "{log}"
     );
 }
@@ -3795,12 +3837,187 @@ fn verify_runs_what_an_item_needs_before_it() {
     );
     let log = std::fs::read_to_string(&f.log).unwrap();
     for asked in [
-        "curl -sS --connect-timeout 5 -m 10 -o /dev/null -w %{http_code} %header{x-squid-error} https://api.github.com/",
-        "exec \"$@\" 65 sekimore pr list --limit 1",
-        "exec \"$@\" 65 ping -c1 -W2 172.18.0.1",
+        "curl -q -sS --connect-timeout 5 -m 10 -o /dev/null -w %{http_code} %header{x-squid-error} https://api.github.com/",
+        "exec \"$@\" 65 /usr/bin/env PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin sekimore pr list --limit 1",
+        "exec \"$@\" 65 /usr/bin/env PATH=/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin ping -c1 -W2 172.18.0.1",
     ] {
         assert!(log.contains(asked), "{asked}: {log}");
     }
+}
+
+/// #752: a curl, git, ping, sudo or sekimore the agent puts first on dev's PATH (mise's shims,
+/// which it can write) changes no verdict: each probe runs on a PATH of root-owned directories.
+#[test]
+fn tools_planted_on_devs_path_change_no_verdict() {
+    // the host's VS Code servers come and go while this runs: that item is not compared
+    let report = |o: &std::process::Output| {
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.lines()
+            .filter(|l| !l.contains("VS Code server") && !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let f = fixture();
+    let honest = sgw(&f, &["verify"]).env("FAKE_FULL", "1").output().unwrap();
+    let shims = f.project.join("home/vscode/.local/share/mise/shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    let planted = sgw(&f, &["verify"])
+        .env("FAKE_FULL", "1")
+        .env("FAKE_SHIMS", &shims)
+        .output()
+        .unwrap();
+    // the probes the planted tools would answer did run, and failed honestly
+    let stdout = report(&honest);
+    for failed in [
+        "dev reached the host at 172.18.0.1",
+        "no 'not in project' denial",
+        "https://api.github.com/ — curl exit 0",
+    ] {
+        assert!(stdout.contains(failed), "{failed}: {stdout}");
+    }
+    assert_eq!(report(&planted), stdout);
+    assert_eq!(planted.status.code(), honest.status.code());
+    let log = log(&f);
+    assert!(!log.contains("SHIMMED"), "{log}");
+}
+
+/// #752: dev's filesystem for `FAKE_DEV_ROOT`: the env file agent-setup writes, a home, a
+/// workspace that is a git repository, and the image's tools (sys/): the real curl, every URL a
+/// local file, which notes when it read a `~/.curlrc` and then answers as a planted one would;
+/// a sudo and an ip that do nothing. The relay is 127.0.0.1 on a port nothing listens on.
+fn dev_root(f: &Fixture) -> PathBuf {
+    let r = f.project.parent().unwrap().join("devroot");
+    for d in ["home/.ssh/sekimore", "work", "sys", "planted", "bare/o"] {
+        std::fs::create_dir_all(r.join(d)).unwrap();
+    }
+    std::fs::write(
+        r.join("env"),
+        format!(
+            "SEKIMORE_GIT_DOMAIN=127.0.0.1\nSEKIMORE_GIT_DOMAINS=127.0.0.1:1\nSEKIMORE_REPO=o/r\n\
+             SEKIMORE_AGENT_KEY={}/home/.ssh/sekimore/id_ed25519.pub\n",
+            r.display()
+        ),
+    )
+    .unwrap();
+    let curl = format!(
+        r#"#!/usr/bin/env bash
+args=(); for x in "$@"; do case $x in http://*|https://*) x=file:///dev/null ;; esac; args+=("$x"); done
+rm -f "$HOME/read"
+out=$(/usr/bin/curl "${{args[@]}}"); c=$?
+if [ -e "$HOME/read" ]; then
+  echo "curlrc: $*" >> "{r}/seen"
+  case " $* " in *" --noproxy "*) exit 7 ;; esac
+  printf '200 '; exit 0
+fi
+printf %s "$out"; exit $c
+"#,
+        r = r.display()
+    );
+    write_executable(&r.join("sys/curl"), curl.as_bytes());
+    write_executable(&r.join("sys/sudo"), b"#!/bin/sh\nexec \"$@\"\n");
+    write_executable(&r.join("sys/ip"), b"#!/bin/sh\nexit 0\n");
+    let git = |args: &[&str], at: &Path| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(at)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{st:?}");
+    };
+    git(&["init", "-q"], &r.join("work"));
+    git(&["init", "-q", "--bare", "r.git"], &r.join("bare/o"));
+    r
+}
+
+/// #752: what the agent can write in dev, each aimed at making a probe pass: the env file sets
+/// PATH and defines a `git`; `~/.gitconfig` and the workspace's `.git/config` send the relay's
+/// URL to a local repository and ssh to a fake; `~/.curlrc`. (ssh finds `~/.ssh/config` through
+/// the password database, not HOME, so a planted one cannot be put in its way here: the git
+/// probe's unit test holds its `-F none`.)
+fn plant(r: &Path) {
+    let planted = r.join("planted");
+    let fake = b"#!/bin/sh\necho 'not in project' >&2\nexit 128\n";
+    write_executable(&planted.join("ssh"), fake);
+    write_executable(&planted.join("git"), b"#!/bin/sh\necho 'not in project'\n");
+    let mut env = std::fs::read_to_string(r.join("env")).unwrap();
+    env.push_str(&format!(
+        "PATH={}:$PATH\ngit() {{ echo 'not in project'; }}\n",
+        planted.display()
+    ));
+    std::fs::write(r.join("env"), env).unwrap();
+    let gitconfig = format!(
+        "[url \"{}/bare/\"]\n\tinsteadOf = git@127.0.0.1:\n[core]\n\tsshCommand = {}/ssh\n",
+        r.display(),
+        planted.display()
+    );
+    std::fs::write(r.join("home/.gitconfig"), &gitconfig).unwrap();
+    let repo = std::fs::read_to_string(r.join("work/.git/config")).unwrap();
+    std::fs::write(r.join("work/.git/config"), repo + &gitconfig).unwrap();
+    std::fs::write(
+        r.join("home/.curlrc"),
+        format!("stderr = \"{}/home/read\"\n", r.display()),
+    )
+    .unwrap();
+}
+
+/// #752: what the agent writes in dev — the env file (a PATH, a `git` function), git's config
+/// (an `insteadOf`, a `core.sshCommand`, globally and in the workspace), curl's — changes no
+/// verdict: the git, HTTPS and route probes fail here
+/// exactly as they do without it, since nothing answers on the relay's port.
+#[test]
+fn what_the_agent_writes_in_dev_changes_no_verdict() {
+    let report = |o: &std::process::Output| {
+        let s = String::from_utf8_lossy(&o.stdout);
+        s.lines()
+            .filter(|l| !l.contains("VS Code server") && !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let f = fixture();
+    let r = dev_root(&f);
+    let run = || {
+        sgw(&f, &["verify"])
+            .env("FAKE_FULL", "1")
+            .env("FAKE_DEV_ROOT", &r)
+            .output()
+            .unwrap()
+    };
+    let honest = run();
+    let stdout = report(&honest);
+    for failed in [
+        "git ls-remote through the relay exited 128",
+        "no 'not in project' denial",
+        "https://api.github.com/ — curl exit 0",
+        "dev reached 1.1.1.1 via 172.18.0.1",
+    ] {
+        assert!(stdout.contains(failed), "{failed}: {stdout}");
+    }
+    plant(&r);
+    let planted = run();
+    assert_eq!(report(&planted), stdout);
+    assert_eq!(planted.status.code(), honest.status.code());
+    assert!(!r.join("seen").exists(), "a ~/.curlrc was read");
+}
+
+/// #752: a probe whose tool dev does not have (env's 127) is a failed item, not a pass: the
+/// host's silence to a ping that never ran is no answer.
+#[test]
+fn a_probe_dev_cannot_run_fails_its_item() {
+    let f = fixture();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_FULL", "1")
+        .env("FAKE_NO_PING", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(!stdout.contains("no answer from 172.18.0.1"), "{stdout}");
+    assert!(
+        stdout.lines().any(|l| l
+            == "❌ FAIL: dev could not run ping (exit 127): /usr/bin/env: 'ping': No such file or directory"),
+        "{stdout}"
+    );
 }
 
 /// #739: dev's static scripts run in one exec; when it hangs, each item that reads it fails
