@@ -85,3 +85,13 @@ bind mount はコンテナ起動時の inode を掴んだままになり、再�
    `host:` の項目が、ソケットが答えるか、VS Code サーバが `SSH_AUTH_SOCK` を持っていないかを言う
 4. プロジェクトをコンテナで開き直す。post-create が通り、VM 側の VS Code ターミナルで
    `echo $SSH_AUTH_SOCK` が空
+
+## Web UI
+
+ゲートウェイは Web UI を VM のループバックにだけ公開する（`127.0.0.1:8080`）。Mac からはポートを転送する:
+
+```
+ssh -N -L 8080:127.0.0.1:8080 devvm
+```
+
+Mac で `http://localhost:8080` を開く。VS Code の Ports ビューで転送してもよい。

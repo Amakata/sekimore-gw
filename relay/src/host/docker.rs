@@ -572,15 +572,23 @@ impl Docker {
     /// number written down drifts the moment that happens.
     pub fn port(&self, service: &str, cport: u16) -> anyhow::Result<u16> {
         let cid = self.find_container(service)?;
-        let out = self
-            .out(&["port", &cid, &cport.to_string()])
-            .unwrap_or_default();
+        let out = self.port_bindings(&cid, cport).unwrap_or_default();
         parse_port(&out).ok_or_else(|| {
             anyhow::anyhow!(tf(
                 "sgw.no_port",
                 &[("service", service), ("port", &cport.to_string())]
             ))
         })
+    }
+
+    /// `docker port <cid> <cport>` as it printed it, one `address:port` a line. Ok("") when the
+    /// port is not published: docker exits 1 then, saying "No public port"; any other failure
+    /// is an error, not "unpublished".
+    pub fn port_bindings(&self, cid: &str, cport: u16) -> anyhow::Result<String> {
+        match self.out(&["port", cid, &cport.to_string()]) {
+            Err(e) if format!("{e:#}").contains("No public port") => Ok(String::new()),
+            r => r,
+        }
     }
 
     pub fn ps(&self) -> anyhow::Result<i32> {

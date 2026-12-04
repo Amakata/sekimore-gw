@@ -77,6 +77,13 @@ pub const ITEMS: &[Item] = &[
         run: vscode_server_env,
     },
     Item {
+        name: "webui_loopback",
+        title: "host: the gateway's Web UI is published on loopback only",
+        edges: &["operator.webui"],
+        applies: always,
+        run: webui_loopback,
+    },
+    Item {
         name: "signing_key_only",
         title: "dev: only the gateway's filtered signing key may be reachable",
         edges: &[paths::DEV_SIGNING],
@@ -787,6 +794,32 @@ for s in /tmp/vscode-ssh-auth-*.sock /tmp/ssh-*/agent.*; do
   [ -S "$s" ] || continue
   echo "forwarded $(SSH_AUTH_SOCK=$s ssh-add -l 2>/dev/null | grep -c .) $s"
 done"#;
+
+/// #750: the Web UI answers without authentication, so the host publishes it on loopback. Read
+/// off the running container, so every way a compose file can spell the port is covered; a
+/// warning, because the project chose it and nothing in dev depends on it.
+fn webui_loopback(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::published::{beyond_loopback, WEBUI_PORT};
+    let cid = ctx.gateway_cid()?;
+    let out = ctx.docker.port_bindings(&cid, WEBUI_PORT)?;
+    let wide = beyond_loopback(&out);
+    if wide.is_empty() {
+        match out.lines().map(str::trim).find(|l| !l.is_empty()) {
+            Some(at) => ctx.ok(&format!("published on {at}")),
+            None => ctx.ok("not published on the host"),
+        }
+        return Ok(());
+    }
+    let host_port = wide
+        .iter()
+        .find_map(|l| super::docker::parse_port(l))
+        .unwrap_or(WEBUI_PORT);
+    ctx.warn(&format!(
+        "the Web UI is published on {}: every interface of the host (the LAN too) reaches it, without authentication. In .devcontainer/docker-compose.yml publish it as \"127.0.0.1:{host_port}:{WEBUI_PORT}\", then run: sgw recreate",
+        wide.join(", ")
+    ));
+    Ok(())
+}
 
 fn signing_key_only(ctx: &mut Ctx) -> anyhow::Result<()> {
     let out = ctx.dev_sh(AGENTS_SCRIPT)?;

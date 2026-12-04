@@ -87,7 +87,13 @@ case "$1 $2" in
       "{{{{.RestartCount}}}}") case " ${{FAKE_CRASHING:-}} " in *" ${{4#s?-}} "*) echo 3 ;; *) echo 0 ;; esac ;;
       *) echo "" ;;
     esac ;;
-  "port cid123") echo "0.0.0.0:8091"; echo "[::]:8091" ;;
+  "port cid123")
+    # #750: FAKE_PORT replaces the bindings; empty, the port is not published (docker exits 1);
+    # "fail", docker itself fails
+    p="${{FAKE_PORT-0.0.0.0:8091\n[::]:8091\n}}"
+    [ "$p" = fail ] && {{ echo "Cannot connect to the Docker daemon" >&2; exit 1; }}
+    [ -z "$p" ] && {{ echo "Error: No public port '8080/tcp' published for cid123" >&2; exit 1; }}
+    printf '%b' "$p" ;;
   "exec -i")
     if [ ! -t 0 ]; then cat | sed 's/^/STDIN: /' >> "{log}"; fi ;;
 esac
@@ -1178,6 +1184,99 @@ fn verify_reports_every_item_with_its_ledger_rows() {
     );
 }
 
+/// #750: the Web UI published beyond the host's loopback is a warning naming the bindings and
+/// the line to write; on loopback, or not published, the item passes. Read off the running
+/// container, so a project's own spelling of the port is covered.
+#[test]
+fn verify_warns_when_the_web_ui_is_published_beyond_loopback() {
+    let f = fixture();
+    let title = "host: the gateway's Web UI is published on loopback only [operator.webui]";
+    let item = |port: Option<&str>| {
+        let mut c = sgw(&f, &["verify"]);
+        if let Some(p) = port {
+            c.env("FAKE_PORT", p);
+        }
+        let out = c.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        // the item's block: its heading to the blank line after it
+        let block: Vec<String> = stdout
+            .lines()
+            .skip_while(|l| *l != format!("== {title}"))
+            .take_while(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        (stdout, block)
+    };
+    // the old template's "8080:8080", as docker reports it (the fake's default, host port 8091)
+    let (stdout, block) = item(None);
+    assert_eq!(
+        block,
+        [
+            format!("== {title}"),
+            "WARN: the Web UI is published on 0.0.0.0:8091, [::]:8091: every interface of the host (the LAN too) reaches it, without authentication. In .devcontainer/docker-compose.yml publish it as \"127.0.0.1:8091:8080\", then run: sgw recreate".to_string(),
+        ],
+        "{stdout}"
+    );
+    // loopback and a LAN address: only the LAN one is named
+    let (stdout, block) = item(Some("127.0.0.1:8080\\n192.168.1.5:8080\\n"));
+    assert!(
+        block
+            .get(1)
+            .is_some_and(|l| l
+                .starts_with("WARN: the Web UI is published on 192.168.1.5:8080: every interface")),
+        "{stdout}"
+    );
+    // docker failing is not "unpublished": the item fails, saying why
+    let (stdout, block) = item(Some("fail"));
+    assert!(
+        block
+            .iter()
+            .any(|l| l.starts_with("❌ FAIL:") && l.contains("Cannot connect to the Docker daemon")),
+        "{stdout}"
+    );
+    // the template's "127.0.0.1:8080:8080", and both loopbacks: one line, passing
+    for port in ["127.0.0.1:8080\\n", "127.0.0.1:8080\\n[::1]:8080\\n", ""] {
+        let (stdout, block) = item(Some(port));
+        assert!(block.is_empty(), "{port}: {stdout}");
+        assert!(
+            stdout.lines().any(|l| l == format!("OK   {title}")),
+            "{port}: {stdout}"
+        );
+    }
+}
+
+/// #750: `sgw web` opens the port the gateway publishes, on loopback as before.
+#[test]
+fn web_opens_the_published_port() {
+    let f = fixture();
+    let opened = f._tmp.path().join("opened");
+    write_executable(
+        &f.bin.join("open"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+            opened.display()
+        )
+        .as_bytes(),
+    );
+    let out = sgw(&f, &["web"])
+        .env("FAKE_PORT", "127.0.0.1:8090\\n")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "http://localhost:8090"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&opened).unwrap().trim(),
+        "http://localhost:8090"
+    );
+}
+
 /// #521: the gateway, its sidecar and dev's base, each against the version the project pins;
 /// an old gateway beside a rebuilt dev fails with `sgw recreate`
 #[test]
@@ -1316,6 +1415,15 @@ fn init_writes_the_template_and_the_project_is_then_found() {
         "no .devcontainer/sgw/"
     );
     assert!(!dir.join("mise.toml").exists(), "no mise.toml");
+    // #750: the Web UI on the host's loopback only
+    let compose = std::fs::read_to_string(dir.join(".devcontainer/docker-compose.yml")).unwrap();
+    assert!(
+        compose
+            .lines()
+            .any(|l| l.trim() == "- \"127.0.0.1:8080:8080\""),
+        "{compose}"
+    );
+    assert!(!compose.contains("\"8080:8080\""), "{compose}");
     // sgw.toml records every template file as written
     let toml = std::fs::read_to_string(dir.join("sgw.toml")).unwrap();
     assert!(
@@ -1402,6 +1510,57 @@ fn record(dir: &Path, path: &str, sha: &str) {
         })
         .collect();
     std::fs::write(&toml, out.join("\n") + "\n").unwrap();
+}
+
+/// #750: an existing project's compose that publishes the Web UI as `"8080:8080"`. As an older
+/// sgw wrote it, `update --apply` moves it to loopback; edited (a moved host port), it is the
+/// project's and the loopback publish comes as `.sgw-new` beside it (`verify` warns on what the
+/// running gateway publishes: verify_warns_when_the_web_ui_is_published_beyond_loopback).
+#[test]
+fn update_moves_an_unedited_compose_to_the_loopback_publish() {
+    let f = fixture();
+    let dir = f._tmp.path().join("wide");
+    let out = sgw(&f, &["init", dir.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success());
+    let compose = dir.join(".devcontainer/docker-compose.yml");
+    let template = std::fs::read_to_string(&compose).unwrap();
+    let loopback = "- \"127.0.0.1:8080:8080\"";
+    assert!(template.contains(loopback), "{template}");
+    let apply = || {
+        let out = sgw(&f, &["update", "--apply", "--offline", "--yes"])
+            .current_dir(&dir)
+            .env("FAKE_WD", dir.join(".devcontainer"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // as an older sgw wrote it: recorded == on disk
+    let older = template.replace(loopback, "- \"8080:8080\"");
+    std::fs::write(&compose, &older).unwrap();
+    record(&dir, ".devcontainer/docker-compose.yml", &sha(&older));
+    let stdout = apply();
+    assert_eq!(
+        std::fs::read_to_string(&compose).unwrap(),
+        template,
+        "{stdout}"
+    );
+    // edited: the host port moved; the project's file stays, the template comes beside it
+    let moved = template.replace(loopback, "- \"8091:8080\"");
+    std::fs::write(&compose, &moved).unwrap();
+    record(&dir, ".devcontainer/docker-compose.yml", &sha(&older));
+    let stdout = apply();
+    assert_eq!(
+        std::fs::read_to_string(&compose).unwrap(),
+        moved,
+        "{stdout}"
+    );
+    let beside = std::fs::read_to_string(compose.with_extension("yml.sgw-new")).unwrap();
+    assert!(beside.contains(loopback), "{beside}");
 }
 
 /// `update` on a project the same sgw wrote: everything current. With older pins: the tags

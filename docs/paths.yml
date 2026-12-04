@@ -378,13 +378,14 @@ edges:
   - id: operator.webui
     from: host
     to: gateway.webui
-    proto: http (the published port)
+    proto: http (the published port, on the host's loopback since #750)
     resolves: n/a
     verifies_peer: none
     presents: none
     audit: none (uvicorn's access log until 0.3.0-alpha.4; serve logs each request at debug)
-    impl: [relay/src/webui/mod.rs]
-    tests: [relay/tests/webui.rs]
+    impl: [relay/src/webui/mod.rs, relay/templates/devcontainer/.devcontainer/docker-compose.yml]
+    tests: [relay/tests/webui.rs, relay/tests/sgw.rs]
+    verify: "the gateway's Web UI is published on loopback only"
 
   - id: dev.signing
     from: dev

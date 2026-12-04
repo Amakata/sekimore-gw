@@ -87,3 +87,14 @@ the gateway starts becomes a directory Docker made.
    The `host:` items say whether the socket answers and whether a VS Code server carries `SSH_AUTH_SOCK`.
 4. Reopen the project in the container. post-create passes, and `echo $SSH_AUTH_SOCK` in the
    VS Code terminal on the VM is empty.
+
+## The Web UI
+
+The gateway publishes its Web UI on the VM's loopback only (`127.0.0.1:8080`). From the Mac,
+forward a port to it:
+
+```
+ssh -N -L 8080:127.0.0.1:8080 devvm
+```
+
+Then open `http://localhost:8080` on the Mac. VS Code's Ports view can forward it the same way.

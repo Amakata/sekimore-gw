@@ -492,7 +492,8 @@ sekimore guide --lang ja                 # ガイドだけを日本語で表示
 ## 運用（運用者）
 
 Web UI の Relay タブで、設定、権限、トークン、アクセス履歴、ブロック履歴を確認できます。このタブは閲覧専用です。
-dev コンテナ構成では `sgw web` で Web UI を開けます。このタスクは、公開しているポートを動いているゲートウェイのコンテナから読み取ります。mise を使わず `docker compose` だけで動かしている場合は、compose ファイルが Web UI 用に公開しているポートを開いてください（ゲートウェイはコンテナ内の 8080 で待ち受け、サンプルの `docker-compose.yml` は `8080:8080` を公開しています）。
+dev コンテナ構成では `sgw web` で Web UI を開けます。このタスクは、公開しているポートを動いているゲートウェイのコンテナから読み取ります。mise を使わず `docker compose` だけで動かしている場合は、compose ファイルが Web UI 用に公開しているポートを開いてください（ゲートウェイはコンテナ内の 8080 で待ち受け、サンプルの `docker-compose.yml` は `127.0.0.1:8080:8080` を公開しています）。
+Web UI は認証なしで応答するため、ホストのループバックにだけ公開します。ほかのアドレスに公開していると `sgw verify` が警告します。
 Dev Containers 構成では、`sgw tokens` / `sgw revoke-project` / `sgw audit` / `sgw relay <args>` も使えます。
 
 | コマンド | 用途 |

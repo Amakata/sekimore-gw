@@ -508,7 +508,8 @@ Denial reasons (`sgw-agent: …`) and the audit log `audit.jsonl` intentionally 
 ## Operations (operator)
 
 The Relay tab of the Web UI shows the configuration, permissions, tokens, access history and blocked attempts. The tab is read-only.
-To open the Web UI in a dev container setup, run `sgw web`, which reads the published port from the running gateway container. With a standalone `docker compose` setup, open the port that your compose file publishes for the Web UI (the gateway listens on 8080 inside the container, and the sample `docker-compose.yml` publishes `8080:8080`).
+To open the Web UI in a dev container setup, run `sgw web`, which reads the published port from the running gateway container. With a standalone `docker compose` setup, open the port that your compose file publishes for the Web UI (the gateway listens on 8080 inside the container, and the sample `docker-compose.yml` publishes `127.0.0.1:8080:8080`).
+The Web UI answers without authentication, so it is published on the host's loopback only; `sgw verify` warns when it is published on any other address.
 Dev Containers setups also provide `sgw tokens` / `sgw revoke-project` / `sgw audit` / `sgw relay <args>`.
 
 | Command | Purpose |
