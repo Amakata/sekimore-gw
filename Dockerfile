@@ -43,10 +43,10 @@ RUN T="$(cat /tmp/t)" \
 # bind-mount the binary from this stage, so it is in no layer of the image (#540). Installed with
 # pip into the image, as it used to be, it was 32 MB that nothing ran after the build, at whatever
 # version PyPI served that day. Pinned here, Dependabot's docker updater moves it with the base image.
-FROM ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f AS uv
+FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 
 # ---- gateway ----
-FROM python:3.14-slim@sha256:a2b82f3c48559aa0a8446d9af49826b6e2b2016f4cd2afabfe6013ec53729170
+FROM python:3.15-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 
 # No bytecode in this image, and none written at runtime. A .pyc carries its source's mtime inside
 # the header, so a layer holding one gets a new digest every build and every deployment re-pulls
