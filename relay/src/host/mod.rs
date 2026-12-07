@@ -11,6 +11,7 @@
 pub mod cli;
 pub mod docker;
 pub mod groups;
+pub mod local;
 pub mod open;
 pub mod ops;
 pub mod passphrase;

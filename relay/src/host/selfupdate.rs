@@ -332,6 +332,11 @@ mod tests {
             without_to(args(&["update", "--apply"]).into_iter()),
             args(&["update", "--apply"])
         );
+        // #741: the second run writes devcontainer.json, and is the one --accept-local is for
+        assert_eq!(
+            without_to(args(&["update", "--apply", "--accept-local", "--to", "0.3"]).into_iter()),
+            args(&["update", "--apply", "--accept-local"])
+        );
     }
 
     #[test]
