@@ -464,6 +464,23 @@ impl Docker {
         Ok(String::from_utf8_lossy(&o.stdout).into_owned())
     }
 
+    /// #741: `docker compose config --format json` of `files` in `dir` (the project directory),
+    /// under a project name of its own: the same for every call, so two sets of files compare.
+    pub fn compose_config(&self, dir: &Path, files: &[String]) -> anyhow::Result<String> {
+        // -f is read against the working directory, not --project-directory
+        let paths: Vec<String> = files
+            .iter()
+            .map(|f| dir.join(f).display().to_string())
+            .collect();
+        let dir = dir.display().to_string();
+        let mut args: Vec<&str> = vec!["compose", "-p", "sgw-migrate", "--project-directory", &dir];
+        for f in &paths {
+            args.extend(["-f", f.as_str()]);
+        }
+        args.extend(["config", "--format", "json"]);
+        self.out(&args)
+    }
+
     /// Runs docker with the terminal inherited; the exit status is the result.
     pub fn run(&self, args: &[String]) -> anyhow::Result<i32> {
         let st = self

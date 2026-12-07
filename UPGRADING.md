@@ -1473,12 +1473,15 @@ files of its own beside them, which sgw never writes ([docs/template.md](docs/te
 `sgw update` names each file of sgw's you edited and where its change goes, and `sgw update
 --apply` stops with nothing written while there is one. In order:
 
-1. `sgw update`: the files marked "edited"
-2. move each change into its file as above. A difference only in the image tags or the Debian is
-   not an edit
-3. `sgw update --apply --force`: sgw's files are this version's, `compose.local.yml` is written
-   when missing, and devcontainer.json lists it
-4. Rebuild Container, then `sgw verify`
+1. `sgw update --migrate`: what moves where, and each of your files as it would be, read against
+   the template your project was given. Read the lines marked ⚠ (the gateway, networking,
+   privileges) and what is NOT moved
+2. `sgw update --migrate --apply`: writes them and sgw's files they come out of, after `docker
+   compose config` says the settings are the same. What it lists as not moved, move by hand (or
+   leave). A difference only in the image tags or the Debian is not an edit
+3. `sgw update --apply` (`--force` when you moved something by hand): sgw's files are this
+   version's, `compose.local.yml` is there, and devcontainer.json lists it
+4. Rebuild Container, then `sgw verify`; commit the new files
 
 Also from this version:
 
