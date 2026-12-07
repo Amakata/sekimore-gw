@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.6 -->
+<!-- reviewed-up-to: 0.3.2-beta.7 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -66,7 +66,7 @@
 | 0.3.0-alpha.8 | 下の 0.3.0-alpha.9。**`allow_ips` か `block_ips` に 1,024 個を超えるアドレスの範囲（`a-b`）がある場合だけ** |
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | 下の 0.3.0-beta.2。**Dockerfile が 0.3 の雛形由来（`sgw update --apply` で 0.3 に移した、または `sgw init` で作った）場合だけ: `sgw update --apply` が失われたものを戻す** |
 | 0.3.0-beta.2 | なし。0.3.0 は 0.3.0-beta.2 の版番号を正式なものにしただけ。`sgw update --apply` |
-| 0.3.0 – 0.3.2-beta.6 | 下の 0.3.2-beta.7。**sgw が書く `.devcontainer/` のファイルを編集していた場合だけ（多くのプロジェクトは Dockerfile か devcontainer.json を編集している）** |
+| 0.3.0 – 0.3.2-beta.6 | 下の 0.3.2-beta.7。**全員（Web UI のポートとコミット署名）。sgw が書く `.devcontainer/` のファイルの編集は、していた場合だけ（多くのプロジェクトは Dockerfile か devcontainer.json を編集している）** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1336,7 +1336,7 @@ GitHub の attestation 検証を止める設定（`MISE_PYTHON_GITHUB_ATTESTATIO
 
 ## 0.3.2-beta.7 sgw のファイルと自分のファイルを分けた（プレリリース）
 
-**sgw が書く `.devcontainer/` のファイルを編集していた場合だけ。** `.sgw-new` を手で取り込む作業はなくなった。
+**全員: 「この版からはほかに」（Web UI のポート、コミット署名）を読む。ほかは sgw が書く `.devcontainer/` のファイルを編集していた場合だけ。** `.sgw-new` を手で取り込む作業はなくなった。
 sgw は自分のファイルを `sgw update --apply` のたびに書き直し、プロジェクトの変更はその隣の自分のファイルに置く。
 sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分の変更)）。
 
@@ -1382,5 +1382,13 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
   `Dockerfile.local` に書く
 - `sgw update --apply` は `devcontainer.local.json` による devcontainer.json の変わり方を示し、書く前に確認する。
   端末のないスクリプトは `--accept-local` を付ける。了承した内容はホストに残るので、ホスト（と clone）ごとに一度確認する
+- Web UI は `127.0.0.1` にだけ公開する。`docker-compose.yml` でポートを編集していたときは、`compose.local.yml` の
+  `sekimore-gw` に `ports: !override ["127.0.0.1:<port>:8080"]` と書く。`"<port>:8080"` はすべてのインタフェースで、
+  `sgw verify` が警告する。`sgw web` は 127.0.0.1 を開く
+- コミットの署名はホストの鍵だけで行う。`config.yml` の `relay.signing_key` を設定する。dev は鍵を作らなくなった
+  （dev に残る古い秘密鍵は `sgw-agent setup` が消す）。`relay.signing_key` が無いとエージェントのコミットは無署名で、
+  `sgw check` が警告し、署名を求めるリポジトリは push を拒む
+- dev の `sgw-agent` は署名されたものをゲートウェイから受け取る（リリースビルド）。この版より古いゲートウェイでは
+  dev がイメージ内のものを使い、そう表示する
 - `sgw check` と `sgw recreate` は手で編集された sgw のファイルを示す。Rebuild Container はそれをそのまま使う
 
