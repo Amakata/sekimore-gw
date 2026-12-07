@@ -255,6 +255,42 @@ fn read_only_repositories_list_no_writes() {
     assert!(dropped > 0);
 }
 
+/// #741 departs from the Web UI's record in the dictionary alone: `/api/i18n` has the Approvals
+/// tab's strings (`tab.approvals`, `approvals.*`), in each language. Every case marked so is the
+/// record with exactly those keys taken out, and every one of them loses some.
+#[test]
+fn the_approvals_tab_adds_only_its_strings() {
+    fn drop_strings(v: &mut Value, dropped: &mut usize) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Object(strings)) = m.get_mut("strings") {
+                    let before = strings.len();
+                    strings.retain(|k, _| k != "tab.approvals" && !k.starts_with("approvals."));
+                    *dropped += before - strings.len();
+                }
+                m.values_mut().for_each(|x| drop_strings(x, dropped));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| drop_strings(x, dropped)),
+            _ => {}
+        }
+    }
+    let cmp = webui::WebUi::new();
+    let record = recorded("webui");
+    let marked: Vec<Case> = webui::cases()
+        .into_iter()
+        .filter(|c| c.ledger.as_deref().is_some_and(|l| l.starts_with("#741")))
+        .collect();
+    assert_eq!(marked.len(), 10);
+    for case in &marked {
+        let mut rust = cmp.normalize(cmp.rust(case, &cmp.request(case)));
+        let mut dropped = 0;
+        drop_strings(&mut rust, &mut dropped);
+        assert!(dropped > 0, "{}", case.id);
+        let differences = diff(&rust, &record[&case.id]);
+        assert!(differences.is_empty(), "{}: {differences:#?}", case.id);
+    }
+}
+
 /// #587, #607 and the escaping of the page's data depart from the Web UI's record on the
 /// dashboard page, and only in its bytes: the page styles the action `UNKNOWN` (#587), writes out
 /// a log field's control characters (#607), and escapes every value from data where it enters
@@ -262,7 +298,8 @@ fn read_only_repositories_list_no_writes() {
 /// less these pieces" to say anything, so this holds the rest of each answer to the record and
 /// the page to the one the 0.2 line serves: its tests pin the same hash
 /// (`tests/unit/test_web_ui.py`, `DASHBOARD_SHA256`), but for #652: the page lists
-/// `issue:milestone` and `pr:milestone`, which the 0.2 line does not have. The response headers the page gained
+/// `issue:milestone` and `pr:milestone`, which the 0.2 line does not have, and for #741: the
+/// Approvals tab, which it does not have either. The response headers the page gained
 /// (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`) are not in the record,
 /// which holds no such header; `webui::tests` checks them.
 #[test]
@@ -270,7 +307,7 @@ fn the_dashboard_departs_only_by_its_page() {
     use sha2::{Digest, Sha256};
     const RECORDED: &str = "2594164411186680f070e391b62d7aad0d3a4ccee5f4c3d0aef2ac21081e68a3";
     const DASHBOARD_SHA256: &str =
-        "ee3312c3b5182688c0ea4cae452869acd04710b0329ebee55952c8a39b2ce722";
+        "094a4864fe79de4e73f62d1120dba0995dcce24a7be59cdf7985fecfb88cf1a5";
     let now = hex::encode(Sha256::digest(include_str!(
         "../../src/webui/dashboard.html"
     )));

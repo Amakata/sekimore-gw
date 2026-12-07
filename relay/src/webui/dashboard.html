@@ -314,6 +314,34 @@
             color: #6e7681;
             margin-top: 3px;
         }
+
+        /* Approvals tab: one line of a settings diff */
+        .approval-block {
+            margin-top: 10px;
+            padding-left: 12px;
+            border-left: 2px solid #30363d;
+        }
+
+        .approval-caption {
+            color: #8b949e;
+            font-size: 12px;
+            margin: 6px 0 4px;
+        }
+
+        .approval-line {
+            font-family: 'SF Mono', Monaco, monospace;
+            font-size: 13px;
+            white-space: pre-wrap;
+            word-break: break-all;
+        }
+
+        .approval-add {
+            color: #f0883e;
+        }
+
+        .approval-del {
+            color: #8b949e;
+        }
     </style>
 </head>
 <body>
@@ -338,6 +366,7 @@
             <button class="tab" data-tab="blocked-ips" data-i18n="tab.blocked_ips">Blocked IPs</button>
             <button class="tab" data-tab="config" data-i18n="tab.config">Config</button>
             <button class="tab" data-tab="relay" data-i18n="tab.relay">Relay</button>
+            <button class="tab" data-tab="approvals" data-i18n="tab.approvals">Approvals</button>
         </div>
 
         <!-- Dashboard tab -->
@@ -577,6 +606,20 @@
                 This view is read-only. Revoke tokens or register keys with the <code>sekimore-relay</code> CLI inside the gateway (tokens / revoke / revoke-project / add-key / bootstrap disable).
             </p>
         </div>
+
+        <!-- Approvals tab (#741): read only; approving is a step of sgw on the host -->
+        <div id="tab-approvals" class="tab-content">
+            <h2 data-i18n="approvals.title" style="color: #58a6ff; margin-bottom: 20px;">Compose settings that weaken isolation</h2>
+            <div class="controls">
+                <button data-i18n="btn.refresh" data-action="loadApprovals">Refresh</button>
+            </div>
+            <p data-i18n="approvals.intro" style="color: #8b949e; font-size: 13px; margin-bottom: 15px;">
+                Read only. For each project: the settings of its compose that weaken isolation, as sgw on the host last saw them against sgw's own files (+ in the compose, - in sgw's files and replaced), and the approvals recorded for them. A recorded approval is a row in the gateway's database, which dev can write too: sgw on the host checks its signature, and approving is a step of sgw on the host.
+            </p>
+            <div class="domain-list" id="approvals-list">
+                <div data-i18n="loading" class="empty-state">Loading...</div>
+            </div>
+        </div>
     </div>
 
     <script>
@@ -802,6 +845,8 @@
                 loadConfig();
             } else if (tabName === 'relay') {
                 loadRelay();
+            } else if (tabName === 'approvals') {
+                loadApprovals();
             }
         }
 
@@ -1343,6 +1388,78 @@
             }
         }
 
+        // ---- Approvals tab (#741) ----
+        // Every row is in reach of dev: a value is shown as text, and nothing is called approved.
+        // Only sgw on the host checks a recorded approval's signature, and only it approves
+        function approvalState(kind, state) {
+            const states = kind === 'project' ? {
+                none: [tr('approvals.state.none'), 'badge-allowed'],
+                in_use: [tr('approvals.state.in_use'), 'badge-mixed'],
+                waiting: [tr('approvals.state.waiting'), 'badge-blocked'],
+                not_observed: [tr('approvals.state.not_observed'), 'badge-ignored'],
+            } : {
+                in_use: [tr('approvals.row.in_use'), 'badge-mixed'],
+                gone: [tr('approvals.row.gone'), 'badge-ignored'],
+                unknown: [tr('approvals.row.unknown'), 'badge-ignored'],
+            };
+            return Object.hasOwn(states, state) ? states[state] : [String(state), 'badge-ignored'];
+        }
+        // A settings diff against sgw's own files: `+` is in the compose and not in sgw's files,
+        // `-` is in sgw's files and replaced
+        function approvalLines(lines) {
+            return lines.map(l => String(l).startsWith('-')
+                ? `<div class="approval-line approval-del">${escapeLog(String(l))}</div>`
+                : `<div class="approval-line approval-add">${escapeLog(String(l))}</div>`).join('');
+        }
+        function approvalRows(approvals) {
+            return approvals.map(a => {
+                const state = approvalState('row', a.state);
+                return `
+                    <div class="approval-block">
+                        <div class="domain-stats" style="align-items: center; flex-wrap: wrap;">
+                            <span class="domain-stat">${tr('approvals.recorded_at')} <strong>${escapeLog(String(a.recorded_at))}</strong></span>
+                            <span class="domain-stat">${tr('approvals.recorded_by')} <strong>${escapeLog(String(a.recorded_by))}</strong></span>
+                            <span class="domain-stat">${tr('approvals.hash')} <strong>${escapeLog(String(a.hash).slice(0, 12))}</strong></span>
+                            ${relayBadge(state[0], state[1])}
+                            ${a.consistent ? '' : relayBadge(tr('approvals.inconsistent'), 'badge-blocked')}
+                        </div>
+                        ${approvalLines(a.settings)}
+                    </div>`;
+            }).join('');
+        }
+        async function loadApprovals() {
+            const listDiv = document.getElementById('approvals-list');
+            try {
+                const response = await fetch('/api/compose-approvals');
+                const projects = await response.json();
+                listDiv.innerHTML = projects.length ? projects.map(p => {
+                    const state = approvalState('project', p.state);
+                    const seen = p.observed;
+                    return `
+                    <div class="domain-item" style="display: block;">
+                        <div style="display: flex; justify-content: space-between; align-items: center;">
+                            <span class="domain-name">${escapeLog(String(p.project))}</span>
+                            ${relayBadge(state[0], state[1])}
+                        </div>
+                        ${seen ? `<div class="domain-stats" style="margin-top: 4px; align-items: center; flex-wrap: wrap;">
+                            <span class="domain-stat">${tr('approvals.observed_at')} <strong>${escapeLog(String(seen.observed_at))}</strong></span>
+                            <span class="domain-stat">${tr('approvals.hash')} <strong>${escapeLog(String(seen.hash).slice(0, 12))}</strong></span>
+                            ${seen.consistent ? '' : relayBadge(tr('approvals.inconsistent'), 'badge-blocked')}
+                        </div>` : ''}
+                        ${p.state === 'waiting' ? `<div class="approval-block">
+                            <div class="approval-caption">${tr('approvals.waiting_caption')}</div>
+                            ${approvalLines(seen.settings)}
+                            <div class="approval-caption">${tr('approvals.waiting_hint')} <code>sgw recreate</code></div>
+                        </div>` : ''}
+                        ${approvalRows(p.approvals)}
+                    </div>`;
+                }).join('') : `<div class="empty-state">${tr('approvals.empty')}</div>`;
+            } catch (error) {
+                console.error('Failed to load approvals:', error);
+                listDiv.innerHTML = `<div class="empty-state">${tr('error.load_data')}</div>`;
+            }
+        }
+
         // Load the gateway info
         async function loadGatewayInfo() {
             try {
@@ -1374,7 +1491,7 @@
 
         // The page's controls, bound here rather than in on* attributes, so the policy can refuse
         // every inline handler
-        const ACTIONS = { clearLogs, refreshStats, loadBlockedDomains, loadUniqueDomains, loadIgnoredDomains, loadBlockedIPs, loadConfig, loadRelay };
+        const ACTIONS = { clearLogs, refreshStats, loadBlockedDomains, loadUniqueDomains, loadIgnoredDomains, loadBlockedIPs, loadConfig, loadRelay, loadApprovals };
         document.getElementById('lang-select').addEventListener('change', e => setLang(e.target.value));
         document.querySelectorAll('.tab[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b)));
         document.querySelectorAll('[data-action]').forEach(b => b.addEventListener('click', () => ACTIONS[b.dataset.action]()));

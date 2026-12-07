@@ -195,6 +195,11 @@ Approve these settings for example? [y/N]
   ファイルを使うと、dev に鍵が渡る。sgw が書いたものと違う devcontainer.json は `sgw check` が知らせる。
   macOS のキーチェーンは、Team ID が無いとビルドのたびに確認が出るので使えない
 
+ゲートウェイの Web UI の「承認」タブは、これを閲覧のみで示す。プロジェクトごとに、sgw が最後に見た sgw の
+ファイルとの差分、承認の記録（日時、記録した人、設定の行）、それがまだ compose にあるか、もう無いか、変わって
+このホストでの承認待ちか。承認はホストの sgw でだけ行う。dev は Web UI に届き、Web UI が読む行も書けるので、
+画面は「記録」と呼び、署名を確かめるのは sgw だけ。
+
 ## 知っておくこと
 
 - VS Code は `SSH_AUTH_SOCK` なしで起動する必要がある。`sgw open` がそうする。ふつうに開くと post-create が ERROR で止まる

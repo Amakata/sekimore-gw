@@ -1,6 +1,8 @@
 //! The gateway's Web UI (the dashboard on :8080), inside `sekimore-relay serve` (0.3.0-alpha.4,
 //! Issue #493). Ported from the Python gateway's `src/web_ui/` with nothing added: the same URLs,
-//! the same JSON, the same `dashboard.html`, `/ws` and `/api/i18n`.
+//! the same JSON, the same `dashboard.html`, `/ws` and `/api/i18n`. Added since: the gateway's
+//! `sgw-agent` (#742, [`agent_bin`]) and the compose settings' recorded approvals, read only
+//! (`/api/compose-approvals`, #741, [`approvals`]).
 //!
 //! # The boundary (0.3.0 plan, "`serve` の中での分離")
 //!
@@ -39,6 +41,7 @@
 )]
 
 pub mod agent_bin;
+pub mod approvals;
 pub mod cfg;
 pub mod config_api;
 pub mod db;
@@ -207,7 +210,7 @@ fn now() -> f64 {
 }
 
 /// The routes, all `GET`. Their own table: none is the API's.
-pub const ROUTES: [&str; 24] = [
+pub const ROUTES: [&str; 25] = [
     "/",
     "/api/gateway-info",
     "/api/proxy-env",
@@ -230,6 +233,8 @@ pub const ROUTES: [&str; 24] = [
     "/api/relay/stats",
     "/api/relay/tokens",
     "/api/relay/audit",
+    // #741: the compose settings that weaken isolation and their recorded approvals, read only
+    "/api/compose-approvals",
     // #742: the gateway's own sgw-agent, for dev's setup
     agent_bin::META_ROUTE,
     agent_bin::BINARY_ROUTE,
@@ -292,6 +297,7 @@ pub fn route(view: &UiView, req: &Req, now: f64) -> Resp {
         "/api/relay/config" => answer(relay_view::config(view)),
         "/api/relay/stats" => answer(relay_view::stats(view, now)),
         "/api/relay/tokens" => answer(relay_view::tokens(view, now)),
+        "/api/compose-approvals" => answer(approvals::compose_approvals(view)),
         agent_bin::META_ROUTE | agent_bin::BINARY_ROUTE => agent_bin::route(&req.path),
         "/api/relay/audit" => match limit() {
             Ok(l) => answer(relay_view::audit(view, l, req.param("kind"))),
