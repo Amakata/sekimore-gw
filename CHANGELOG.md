@@ -19,7 +19,7 @@ A prerelease of the 0.3 line. `sgw update --apply` now stops on a file of sgw's 
 ### Security
 
 - **Behaviour change**: the Web UI is published on `127.0.0.1` only. A project that edited the port writes `"127.0.0.1:<port>:8080"`; `sgw web` opens 127.0.0.1 (#758)
-- **Behaviour change**: commits are signed only with the host's key (`relay.signing_key`); dev makes no key and its old private key is deleted. Without it commits are unsigned, `sgw check` warns, and repositories requiring signatures refuse them (#761)
+- **Behaviour change**: commits are signed only with the host's key (`relay.signing_key`); dev makes no key, its old one is deleted. Without it commits are unsigned, `sgw check` warns, and signature-requiring repositories refuse them (#761)
 - **Behaviour change**: compose settings that weaken isolation need the host's approval, signed with `~/.config/sgw/approvals.key`; `recreate`, `restart` and `update --apply` ask, and `sgw verify` fails on settings not approved (#765)
 - The Web UI's Approvals tab shows the compose settings and their approvals, read only (#766)
 
