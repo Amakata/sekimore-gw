@@ -141,7 +141,9 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
 
 比べる相手はプロジェクトのピンでの sgw のファイル（両方の `docker compose config`）なので、sgw のファイルを
 編集しても同じに扱う。プロファイルはすべて読み、動いている各コンテナが作られたときのファイル
-（devcontainer.json にファイルを足しての Rebuild Container など）も読む。sgw のファイルはプロジェクトの `.env` の変数を使わずに読む。`DEVCONTAINER_ID` だけは
+（devcontainer.json にファイルを足しての Rebuild Container など）も読む。ただし Dev Containers が
+プロジェクトの外に書く overlay（`docker-compose.devcontainer.build-*` と `…containerFeatures-*`）は読まない。
+足すものは devcontainer.json から来て、sgw はそれを自分が書いたものと比べる。パスは Rebuild のたびに変わる。sgw のファイルはプロジェクトの `.env` の変数を使わずに読む。`DEVCONTAINER_ID` だけは
 使い、それもこのホストが最初に見た値にする: `.env` がゲートウェイに渡す変数（`SEKIMORE_AGENT_SOCK` など）は
 違いとして一度確認する。1 設定 1 行で、消えるもの（`-`）を来るもの（`+`）の上に示す。制御文字は
 `\u{1b}` のように示す:

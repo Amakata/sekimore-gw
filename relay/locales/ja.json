@@ -720,6 +720,8 @@
   "sgw.approvals.no_digest": "{image} に、レジストリが与えたダイジェストがこのホストに無い（ここでビルドやタグ付けしたものは動かさない）: {error}",
   "sgw.approvals.drift_after": "{cmd}: 動いているコンテナが、いまの compose のファイルから作られていない（{services}）。作る間にファイルが変わった。もう一度実行し、何が変えたかを確かめる",
   "sgw.approvals.built_here": "イメージがレジストリから来ていない: このホストでビルドやタグ付けされたもの",
+  "sgw.approvals.too_old": "ゲートウェイ（{version}）は承認を保存できない: ゲートウェイを更新する（sgw update --apply）まで、毎回確認する",
+  "sgw.approvals.once": "この実行だけ承認した（{hash}）: 記録していないので、次回も確認する",
   "sgw.approvals.not_found_after": "承認を書いたが、そのあと読み直すと、このホストが署名した承認が見つからない",
   "sgw.approvals.record_failed": "承認を記録できなかったので、次回も確認する: {error}",
   "sgw.approvals.changed_before": "確認のあいだに compose 設定が変わった（いまは {hash}）。何もしていない。もう一度実行すること。",
