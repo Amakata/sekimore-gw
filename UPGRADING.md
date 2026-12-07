@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.6 -->
+<!-- reviewed-up-to: 0.3.2-beta.7 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -67,7 +67,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.8 | [0.3.0-alpha.9](#030-alpha9-a-range-over-1024-addresses-is-refused-prerelease), **only if `allow_ips` or `block_ips` has a range (`a-b`) of more than 1,024 addresses** |
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | [0.3.0-beta.2](#030-beta2-the-templates-dockerfile-keeps-the-languages-of-02-prerelease), **only if your Dockerfile came from a 0.3 template (moved with `sgw update --apply`, or made by `sgw init`): `sgw update --apply` brings back what it lost** |
 | 0.3.0-beta.2 | Nothing: 0.3.0 is 0.3.0-beta.2 with its final version number. `sgw update --apply` |
-| 0.3.0 – 0.3.2-beta.6 | [0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease), **only if you edited a file in `.devcontainer/` that sgw writes (most projects edited the Dockerfile or devcontainer.json)** |
+| 0.3.0 – 0.3.2-beta.6 | [0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease), **everyone (the Web UI port, commit signing); the files of sgw's you edited only if you did (most projects edited the Dockerfile or devcontainer.json)** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1456,7 +1456,7 @@ Then Rebuild Container, and `sgw verify`.
 
 ## 0.3.2-beta.7 sgw's files and your own files are apart (prerelease)
 
-**Only if you edited a file in `.devcontainer/` that sgw writes.** Merging `.sgw-new` by hand is
+**Everyone: read "Also from this version" (the Web UI port, commit signing). The rest only if you edited a file in `.devcontainer/` that sgw writes.** Merging `.sgw-new` by hand is
 gone: sgw rewrites its own files on every `sgw update --apply`, and a project's changes live in
 files of its own beside them, which sgw never writes ([docs/template.md](docs/template.md#your-own-changes)).
 
@@ -1509,6 +1509,15 @@ Also from this version:
 - `sgw update --apply` shows how devcontainer.json changes with `devcontainer.local.json` and
   asks before it writes it; a script without a terminal adds `--accept-local`. What you confirm
   is kept on the host, so on each host (and clone) it is asked once.
+- The Web UI is published on `127.0.0.1` only. If you edited its port in `docker-compose.yml`, write
+  `ports: !override ["127.0.0.1:<port>:8080"]` under `sekimore-gw` in `compose.local.yml`; `"<port>:8080"`
+  is every interface and `sgw verify` warns. `sgw web` opens 127.0.0.1
+- Commits are signed only with the host's key: set `relay.signing_key` in `config.yml`. dev no longer
+  generates a key (an old private key in dev is deleted by `sgw-agent setup`). Without `relay.signing_key`
+  the agent's commits are unsigned, `sgw check` warns, and a repository that requires signed commits
+  refuses the push
+- `sgw-agent` in dev comes signed from the gateway (a release build). With a gateway older than this
+  version, dev keeps the copy in its image and says so
 - `sgw check` and `sgw recreate` name a file of sgw's edited by hand: a Rebuild Container uses it
   as it is.
 

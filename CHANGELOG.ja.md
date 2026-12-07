@@ -11,6 +11,29 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.7（2026-12-07）
+
+0.3 系列のプレリリース。`sgw update --apply` は、編集した sgw のファイルがあると止まる。移し方、Web UI のポート、コミット署名は UPGRADING（0.3.2-beta.7）を読む。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では変わらない。
+
+### Security
+
+- **挙動の変更**: Web UI は `127.0.0.1` にだけ公開する。ポートを編集していたプロジェクトは `"127.0.0.1:<port>:8080"` と書く。`sgw web` は 127.0.0.1 を開く (#758)
+- **挙動の変更**: コミットの署名はホストの鍵（`relay.signing_key`）だけで行う。dev は鍵を作らず、古い秘密鍵は消す。鍵が無いとコミットは無署名で、`sgw check` が警告し、署名を求めるリポジトリは push を拒む (#761)
+- **挙動の変更**: 隔離を弱める compose の設定はホストの承認が要る（`~/.config/sgw/approvals.key` で署名）。`recreate`、`restart`、`update --apply` が確認し、承認されていない設定は `sgw verify` が FAIL にする (#765)
+- Web UI の Approvals タブが compose の設定とその承認を読むだけで示す (#766)
+
+### Fix
+
+- `sgw verify` は dev の調べを root 所有のディレクトリだけの固定 PATH で動かす (#757)
+- `sgw verify` は dev のネットワークを dev の外のコンテナから調べる (#763)
+- 不安定なテストでビルドが落ちないようにした (#755)
+
+### Enhancement
+
+- **挙動の変更**: sgw のファイルとプロジェクト自身のファイルを分けた。`.sgw-new` は無くなり、変更は `compose.local.yml`、`Dockerfile.local`、`devcontainer.local.json`、`scripts/post-create.local.sh` に置く。編集した sgw のファイルがあると `sgw update --apply` は止まる (#762)
+- **挙動の変更**: `sgw update --migrate` はプロジェクトの編集をどこへ移すかを示し、`--migrate --apply` が書く (#764)
+- dev の `sgw-agent` は署名されたものをゲートウェイから受け取る。古いゲートウェイでは dev が自分のものを使い、そう表示する (#759)
+
 ## 0.3.2-beta.6（2026-12-04）
 
 0.3 系列のプレリリース。`sgw update --apply` のあと `sgw.toml` をコミットする。プロジェクトの版の指定が 1 つになってここに入る。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。

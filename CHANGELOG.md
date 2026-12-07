@@ -12,6 +12,29 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.7 (2026-12-07)
+
+A prerelease of the 0.3 line. `sgw update --apply` now stops on a file of sgw's you edited; see UPGRADING (0.3.2-beta.7) for the way across, and for the Web UI port and commit signing. The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes nothing in them.
+
+### Security
+
+- **Behaviour change**: the Web UI is published on `127.0.0.1` only. A project that edited the port writes `"127.0.0.1:<port>:8080"`; `sgw web` opens 127.0.0.1 (#758)
+- **Behaviour change**: commits are signed only with the host's key (`relay.signing_key`); dev makes no key and its old private key is deleted. Without it commits are unsigned, `sgw check` warns, and repositories requiring signatures refuse them (#761)
+- **Behaviour change**: compose settings that weaken isolation need the host's approval, signed with `~/.config/sgw/approvals.key`; `recreate`, `restart` and `update --apply` ask, and `sgw verify` fails on settings not approved (#765)
+- The Web UI's Approvals tab shows the compose settings and their approvals, read only (#766)
+
+### Fix
+
+- `sgw verify` runs dev's probes on a fixed PATH of root-owned directories (#757)
+- `sgw verify` probes dev's network from a container outside dev (#763)
+- A flaky test no longer fails the build (#755)
+
+### Enhancement
+
+- **Behaviour change**: sgw's files and the project's own are apart. `.sgw-new` is gone; changes go in `compose.local.yml`, `Dockerfile.local`, `devcontainer.local.json`, `post-create.local.sh`. An edited sgw file stops `sgw update --apply` (#762)
+- **Behaviour change**: `sgw update --migrate` shows what moves into the project's own files, and `--migrate --apply` writes it (#764)
+- `sgw-agent` in dev comes signed from the gateway; with an older gateway dev keeps its own copy and says so (#759)
+
 ## 0.3.2-beta.6 (2026-12-04)
 
 A prerelease of the 0.3 line. After `sgw update --apply`, commit `sgw.toml`: it now holds the project's one pinned version. The built-in sidecars (Jira, Confluence, Redmine) are experimental, and this release changes how they behave; read the bullets marked **Behaviour change** if you use one.
