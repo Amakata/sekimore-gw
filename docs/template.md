@@ -150,7 +150,10 @@ isolation is shown, and asked about on this host, before `sgw recreate`, `sgw re
 
 They are compared with sgw's own files at the project's pins (`docker compose config` of both),
 so an edit to sgw's files counts the same. Every profile is read, and the files each running
-container was made with too (a Rebuild Container with a file added in devcontainer.json). sgw's files are read with no variable of the project's
+container was made with too (a Rebuild Container with a file added in devcontainer.json), but
+not the overlays Dev Containers writes outside the project (`docker-compose.devcontainer.build-*`
+and `…containerFeatures-*`): what they add comes from devcontainer.json, which sgw checks against
+what it wrote, and their paths change at every Rebuild. sgw's files are read with no variable of the project's
 `.env` but `DEVCONTAINER_ID`, and that one as this host first saw it: a variable `.env` sets for
 the gateway (`SEKIMORE_AGENT_SOCK`, say) is a difference, asked once. One line a setting, what
 goes (`-`) above what comes (`+`), control characters shown as `\u{1b}`:

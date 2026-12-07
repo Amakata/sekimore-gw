@@ -977,6 +977,44 @@ fn current_pins(project: &Project) -> (String, String, Option<&'static str>) {
     (gw, base, debian)
 }
 
+/// A compose file Dev Containers wrote for dev: `docker-compose.devcontainer.build-*.yml` or
+/// `…containerFeatures-*.yml` in its `docker-compose` directory, outside the project (links
+/// resolved) and outside Docker's own storage. One by that name that dev could write is read as
+/// any other.
+fn dev_containers_overlay(file: &str, host: &Host) -> bool {
+    let p = Path::new(file);
+    let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let named = [
+        "docker-compose.devcontainer.build-",
+        "docker-compose.devcontainer.containerFeatures-",
+    ]
+    .iter()
+    .any(|s| name.starts_with(s))
+        && name.ends_with(".yml");
+    let in_its_dir = p
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|d| d == "docker-compose");
+    named
+        && in_its_dir
+        && p.is_absolute()
+        && host.outside(file)
+        && !resolved(p).starts_with("/var/lib/docker")
+}
+
+/// The gateway's image has no `approvals` (one from before this version): nothing can be read
+/// or recorded until the gateway is updated.
+#[derive(Debug)]
+pub struct TooOld(pub String);
+
+impl std::fmt::Display for TooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&tf("sgw.approvals.too_old", &[("version", &self.0)]))
+    }
+}
+
+impl std::error::Error for TooOld {}
+
 /// `docker compose config` could not read the files (or said something that is not a compose):
 /// the settings cannot be checked. Any other error (no stack running) is the command's own.
 #[derive(Debug)]
@@ -1006,7 +1044,15 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             // they come from (devcontainer.json) is checked against the host's record. One gone
             // is said by verify (`drift`)
             let host = Host::of(project);
-            let mut files = sf.files.clone();
+            // not Dev Containers' own overlays (its build with features, its entrypoint and
+            // labels, the `vscode` volume): what they add is made from devcontainer.json, which
+            // is checked against the host's record, and their paths move at every Rebuild
+            let mut files: Vec<String> = sf
+                .files
+                .iter()
+                .filter(|f| !dev_containers_overlay(f, &host))
+                .cloned()
+                .collect();
             for r in docker.running_config_hashes(&sf.proj)? {
                 for f in r.files.split(',').filter(|f| !f.is_empty()) {
                     if !files.iter().any(|x| x == f) && !host.outside(f) && Path::new(f).is_file() {
@@ -1240,6 +1286,14 @@ fn oneshot(
     argv.extend(args.iter().map(|s| s.to_string()));
     argv.extend(["--db".to_string(), DB_IN_VOLUME.to_string()]);
     let out = docker.run_capture(&argv, input)?;
+    // clap's answer to a subcommand it does not have
+    if out.code == 2 && out.stderr.contains("unrecognized subcommand") {
+        let version = match image.rsplit_once(':') {
+            Some((_, tag)) if !tag.contains('/') => tag,
+            _ => image.as_str(),
+        };
+        return Err(anyhow::Error::new(TooOld(version.to_string())));
+    }
     if out.code != 0 {
         let why = out
             .stderr
@@ -1594,10 +1648,13 @@ impl Gate<'_> {
                 return Verdict::Go(u.hash.clone());
             }
             Ok(_) => {}
-            Err(e) => eprintln!(
-                "{}",
-                tf("sgw.approvals.list_failed", &[("error", &format!("{e:#}"))])
-            ),
+            Err(e) => match e.downcast_ref::<TooOld>() {
+                Some(old) => eprintln!("{old}"),
+                None => eprintln!(
+                    "{}",
+                    tf("sgw.approvals.list_failed", &[("error", &format!("{e:#}"))])
+                ),
+            },
         }
         if let Some(given) = self.approve {
             if !approves(given, &u.hash) {
@@ -1627,6 +1684,10 @@ impl Gate<'_> {
         }
         match record(&c, self.docker, &project) {
             Ok(()) => println!("{}", tf("sgw.approvals.recorded", &[("hash", u.short())])),
+            // this run goes on, as approved; the next asks again
+            Err(e) if e.downcast_ref::<TooOld>().is_some() => {
+                eprintln!("{}", tf("sgw.approvals.once", &[("hash", u.short())]))
+            }
             Err(e) => eprintln!(
                 "{}",
                 tf(

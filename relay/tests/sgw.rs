@@ -227,6 +227,9 @@ case "$*" in *"/.sgw-baseline.env "*)
 # the output's form is from memory of Compose, not read off a real one
 # a file only a running container was made with (dev-extra.yml): FAKE_COMPOSE_JSON_EXTRA; the
 # read with no variable put in: FAKE_RAW_JSON
+# Dev Containers' overlays read for the settings: FAKE_COMPOSE_JSON_OVERLAY
+case "$*" in *"docker-compose.devcontainer."*"config --format json"*)
+  [ -n "${{FAKE_COMPOSE_JSON_OVERLAY:-}}" ] && {{ printf '%b' "$FAKE_COMPOSE_JSON_OVERLAY"; exit 0; }} ;; esac
 case "$*" in *"/dev-extra.yml "*"config --format json"*)
   [ -n "${{FAKE_COMPOSE_JSON_EXTRA:-}}" ] && {{ printf '%b' "$FAKE_COMPOSE_JSON_EXTRA"; exit 0; }} ;; esac
 case "$*" in *"config --format json --no-interpolate"*)
@@ -295,7 +298,7 @@ case "$1 $2" in
   "inspect -f")
     case "$3" in
       *working_dir*) echo "{wd}" ;;
-      *config_files*) echo "docker-compose.yml,docker-compose.relay.yml" ;;
+      *config_files*) echo "${{FAKE_CONFIG_FILES:-docker-compose.yml,docker-compose.relay.yml}}" ;;
       *environment_file*) echo "" ;;
       *"compose.project\""*) echo "proj_devcontainer" ;;
       "{{{{.Config.Image}}}}") echo "ghcr.io/amakata/sekimore-gw:0.2.46" ;;
@@ -6817,14 +6820,25 @@ fn an_approval_that_cannot_be_recorded_is_said_and_the_command_goes_on() {
     let (stdout, stderr) = text(&out);
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert!(
-        stderr.contains("could not be read, so they are asked again"),
+        stderr.contains(
+            "The gateway (0.3.2-beta.6) cannot store approvals: they are asked at every run until the gateway is updated (sgw update --apply)"
+        ),
         "{stderr}"
     );
+    assert!(!stderr.contains("could not be read"), "{stderr}");
     assert!(
-        stderr.contains("could not be recorded, so it will be asked again next time"),
+        stderr.contains("for this run only: not recorded, so the next run asks again"),
         "{stderr}"
     );
     assert!(log(&f).contains(" up -d --force-recreate"));
+    // and without --approve and a terminal: asked, never let through
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "unsafe-a.json")
+        .env("FAKE_NO_APPROVALS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out).1);
+    assert!(!log(&f).contains(" up -d"), "{}", log(&f));
 
     // no data volume yet: none is created by asking
     let f = fixture();
@@ -7837,4 +7851,112 @@ fn a_host_value_split_into_a_commands_words_is_hidden() {
         assert!(!stderr.contains(w), "{w}: {stderr}");
         assert!(!log.contains(w), "{w} reached docker: {log}");
     }
+}
+
+/// The overlays Dev Containers writes for dev, as it writes them (VS Code on a Mac, a compose
+/// with features): its build with features, and its entrypoint, labels and `vscode` volume.
+fn dev_containers_overlays(dir: &Path, project: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(dir).unwrap();
+    let build = dir.join("docker-compose.devcontainer.build-1796603289480.yml");
+    std::fs::write(
+        &build,
+        format!(
+            "services:\n  'dev':\n    build:\n      dockerfile: /var/folders/sk/x/T/devcontainercli/container-features/0.91.0-1796603289479/Dockerfile-with-features\n      args:\n        - BUILDKIT_INLINE_CACHE=1\n        - _DEV_CONTAINERS_BASE_IMAGE=dev_container_auto_added_stage_label\n      context: {}\n",
+            project.join(".devcontainer").display()
+        ),
+    )
+    .unwrap();
+    let features = dir.join(
+        "docker-compose.devcontainer.containerFeatures-1796603383225-0d3c5e8a-1111-2222-3333-444455556666.yml",
+    );
+    std::fs::write(
+        &features,
+        format!(
+            "services:\n  'dev':\n    entrypoint: [\"/bin/sh\", \"-c\", \"echo Container started\\n\\\n      trap \\\"exit 0\\\" 15\\n\\\n      exec \\\"$$@\\\"\\n\\\n      while sleep 1 & wait $$!; do :; done\", \"-\"]\n    labels:\n      - devcontainer.local_folder={}\n      - devcontainer.config_file={}/.devcontainer/devcontainer.json\n    volumes:\n      - vscode:/vscode\nvolumes:\n  vscode:\n    external: true\n",
+            project.display(),
+            project.display()
+        ),
+    )
+    .unwrap();
+    (build, features)
+}
+
+/// #741 (operator's check): a stack Dev Containers made lists its own overlays in the gateway's
+/// labels. What they add (a Dockerfile with features in a temporary directory, the `vscode`
+/// volume) is not the project's: `recreate` after a Rebuild asks nothing, run after run. A file
+/// by the same name in the project is read as any other.
+#[test]
+fn dev_containers_own_overlays_ask_nothing() {
+    let f = fixture();
+    let data = f
+        ._tmp
+        .path()
+        .join("Library/Application Support/Code/User/globalStorage/ms-vscode-remote.remote-containers/data/docker-compose");
+    let (build, features) = dev_containers_overlays(&data, &f.project);
+    // what Compose says once they are read: dev's build and the vscode volume
+    let overlaid = compose_with(|v| {
+        v["services"]["dev"]["build"]["dockerfile"] = serde_json::json!(
+            "/var/folders/sk/x/T/devcontainercli/container-features/0.91.0-1796603289479/Dockerfile-with-features"
+        );
+        v["services"]["dev"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"type": "volume", "source": "vscode", "target": "/vscode"}));
+        v["volumes"]["vscode"] = serde_json::json!({"name": "vscode", "external": true});
+    });
+    let labels = |extra: &[&Path]| {
+        let mut l = vec![
+            f.project
+                .join(".devcontainer/docker-compose.yml")
+                .display()
+                .to_string(),
+            f.project
+                .join(".devcontainer/docker-compose.relay.yml")
+                .display()
+                .to_string(),
+        ];
+        l.extend(extra.iter().map(|p| p.display().to_string()));
+        l.join(",")
+    };
+    for run in 0..2 {
+        let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+            .env("FAKE_CONFIG_FILES", labels(&[&build, &features]))
+            .env("FAKE_COMPOSE_JSON_OVERLAY", &overlaid)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "run {run}: {stdout}{stderr}");
+        assert!(!stderr.contains("weaken isolation"), "run {run}: {stderr}");
+        let log = log(&f);
+        assert!(
+            !log.lines()
+                // the check's reads (every profile on); listing the sidecars reads all
+                .any(|l| l.contains("docker-compose.devcontainer.")
+                    && l.contains("--profile *")
+                    && l.contains("config --format json")),
+            "{log}"
+        );
+        // the stack is still brought up with them
+        assert!(
+            log.lines()
+                .any(|l| l.contains(" up -d") && l.contains(&build.display().to_string())),
+            "{log}"
+        );
+        fresh_log(&f);
+    }
+    // the same name in the project: read, and asked about
+    let (inside, _) =
+        dev_containers_overlays(&f.project.join(".devcontainer/docker-compose"), &f.project);
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "baseline.json")
+        .env("FAKE_CONFIG_FILES", labels(&[&inside]))
+        .env("FAKE_COMPOSE_JSON_OVERLAY", &overlaid)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr
+            .contains("  + dev volumes vscode {\"external\":true,\"name\":\"vscode\"}:/vscode:rw"),
+        "{stderr}"
+    );
 }

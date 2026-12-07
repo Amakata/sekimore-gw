@@ -720,6 +720,8 @@
   "sgw.approvals.no_digest": "{image} has no digest of its registry's on this host (one built or tagged here is not run): {error}",
   "sgw.approvals.drift_after": "{cmd}: a running container was not made from the compose files as they are now ({services}): they changed while it was made. Run it again, and check what changed them",
   "sgw.approvals.built_here": "its image did not come from its registry: built or tagged on this host",
+  "sgw.approvals.too_old": "The gateway ({version}) cannot store approvals: they are asked at every run until the gateway is updated (sgw update --apply)",
+  "sgw.approvals.once": "Approved ({hash}) for this run only: not recorded, so the next run asks again",
   "sgw.approvals.not_found_after": "the approval was written, but no approval signed by this host is found there afterwards",
   "sgw.approvals.record_failed": "The approval could not be recorded, so it will be asked again next time: {error}",
   "sgw.approvals.changed_before": "The compose settings changed while asking (now {hash}). Nothing was done; run the command again.",
