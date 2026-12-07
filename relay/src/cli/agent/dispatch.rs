@@ -397,10 +397,12 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                 PrCmd::Comments {
                     number,
                     limit,
+                    last,
                     json,
                 } => {
                     req.number = number;
                     req.first = limit;
+                    req.last = last.unwrap_or(0);
                     return call_and_print(&client, leaf, &req, json).await;
                 }
                 PrCmd::List {
@@ -605,10 +607,12 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                 IssueCmd::Comments {
                     number,
                     limit,
+                    last,
                     json,
                 } => {
                     req.number = number;
                     req.first = limit;
+                    req.last = last.unwrap_or(0);
                     return call_and_print(&client, leaf, &req, json).await;
                 }
                 IssueCmd::List {

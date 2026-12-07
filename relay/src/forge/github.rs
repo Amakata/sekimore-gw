@@ -17,8 +17,8 @@ use super::{Answer, ForgeRelay, Grant, OpenPrError, OpenedPr, Query, ReleaseRef,
 use crate::api::types::{ApiRequest, ApiResponse};
 use crate::api::ApiError;
 use crate::github::{
-    since_timestamp, CiLogPage, CommentItem, GhError, GitHub, ListFilter, MilestoneFilter,
-    SecurityAlert,
+    since_timestamp, CiLogPage, CommentItem, CommentWindow, GhError, GitHub, ListFilter,
+    MilestoneFilter, SecurityAlert, COMMENTS_MAX,
 };
 use crate::policy::{Action, Resource};
 
@@ -284,6 +284,52 @@ fn limit_or(first: u32, default: u32) -> u32 {
     }
 }
 
+/// #778: which comments to read from each source: the newest `--last` when it is given, else the
+/// oldest `--limit`. Not `limit_or`: a comment read is walked page by page, so its ceiling is
+/// [`COMMENTS_MAX`], not one page.
+fn comments_window(req: &ApiRequest) -> CommentWindow {
+    if req.last != 0 {
+        CommentWindow::Newest(req.last.clamp(1, COMMENTS_MAX))
+    } else if req.first == 0 {
+        CommentWindow::Oldest(30)
+    } else {
+        CommentWindow::Oldest(req.first.clamp(1, COMMENTS_MAX))
+    }
+}
+
+/// #778: the comment list, and a closing line when a source held more than was read. Without it
+/// a window reads as the whole discussion, and the comments outside it as missing.
+fn comments_message(
+    items: &[CommentItem],
+    more: bool,
+    window: CommentWindow,
+    none: String,
+) -> String {
+    let mut msg = if items.is_empty() {
+        none
+    } else {
+        comment_lines(items)
+    };
+    if more {
+        let (end, n, flag) = match window {
+            CommentWindow::Oldest(n) => ("oldest", n, "--limit"),
+            CommentWindow::Newest(n) => ("newest", n, "--last"),
+        };
+        msg.push_str(&if n < COMMENTS_MAX {
+            format!(
+                "\n\n(more on GitHub: this is the {end} {n} of each kind; \
+                 read further with {flag}, up to {COMMENTS_MAX})"
+            )
+        } else {
+            format!(
+                "\n\n(more on GitHub: this is the {end} {COMMENTS_MAX} of each kind, \
+                 as far as the relay reads)"
+            )
+        });
+    }
+    msg
+}
+
 /// The list state the gateway already checked (`api::handlers::list_state`); empty is `open`.
 fn state_or_open(state: &str) -> &str {
     if state.is_empty() {
@@ -506,6 +552,14 @@ fn comment_lines(items: &[CommentItem]) -> String {
     // fall outside the page while a reply is inside it, and then the id would never be shown.
     // Only a settled thread is marked; an unmarked one is open.
     let mut seen_threads: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // #778: the reviews that are in this list. A line comment is nested under its review only
+    // when that review is here to hold it; one whose review fell outside the window read is
+    // printed where it falls, or its `#id` would be read and never shown.
+    let reviews: std::collections::HashSet<u64> = items
+        .iter()
+        .filter(|c| c.kind == "review" || c.kind == "review_envelope")
+        .filter_map(|c| c.review_id)
+        .collect();
     let mut inline_tail = |c: &CommentItem| {
         let where_ = match (&c.path, c.line) {
             (Some(p), Some(l)) => format!("{p}:{l}"),
@@ -533,7 +587,7 @@ fn comment_lines(items: &[CommentItem]) -> String {
         match c.kind.as_str() {
             // An inline comment is printed under its review, below; one that belongs to no
             // review (a reply posted on its own) is printed where it falls.
-            "inline" if c.review_id.is_some() => continue,
+            "inline" if c.review_id.is_some_and(|r| reviews.contains(&r)) => continue,
             // A review without an id cannot own anything: matching on None would make every
             // parentless inline comment belong to it, and to every other such review too.
             "review" | "review_envelope"
@@ -629,14 +683,14 @@ async fn pr_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 /// The conversation, the reviews and the comments on the diff, as one ordered list. Each of the
 /// three is a separate GitHub endpoint, and reading one of them misses most of a review.
 async fn pr_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
-    let items = gh
-        .pull_request_comments(g, req.number, limit_or(req.first, 30))
-        .await?;
-    let msg = if items.is_empty() {
-        format!("no comments on PR #{}", req.number)
-    } else {
-        comment_lines(&items)
-    };
+    let window = comments_window(req);
+    let (items, more) = gh.pull_request_comments(g, req.number, window).await?;
+    let msg = comments_message(
+        &items,
+        more,
+        window,
+        format!("no comments on PR #{}", req.number),
+    );
     Ok(ApiResponse {
         number: Some(req.number),
         message: Some(msg),
@@ -905,14 +959,14 @@ async fn issue_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
 }
 
 async fn issue_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
-    let items = gh
-        .issue_comments(g, req.number, limit_or(req.first, 30))
-        .await?;
-    let msg = if items.is_empty() {
-        format!("no comments on issue #{}", req.number)
-    } else {
-        comment_lines(&items)
-    };
+    let window = comments_window(req);
+    let (items, more) = gh.issue_comments(g, req.number, window).await?;
+    let msg = comments_message(
+        &items,
+        more,
+        window,
+        format!("no comments on issue #{}", req.number),
+    );
     Ok(ApiResponse {
         number: Some(req.number),
         message: Some(msg),

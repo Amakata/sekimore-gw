@@ -50,10 +50,25 @@ const PR_FILES_PAGES: u32 = 10;
 /// #173: the most diff lines one `pr diff` page returns, matching the cap on a CI log page.
 const PR_DIFF_MAX_LINES: usize = 2000;
 
-/// The most comments one `pr comments` read returns from each of its three REST sources, and
-/// GitHub's own maximum for a REST page. `pull_request_comments` asks for one page and no more,
-/// so this is the whole window a reader ever sees.
+/// The most comments one page of a comment listing holds: GitHub's own maximum for a REST page.
 const COMMENTS_PER_PAGE: u32 = 100;
+/// #778: how many such pages a comment read walks for each source. A pull request with more
+/// than a hundred line comments is an ordinary long review, and a comment the relay never read
+/// is one the agent cannot answer — `pr reply` takes the id that `pr comments` prints. The walk
+/// ends as soon as the caller's `--limit` is filled or a page comes back short, so a short
+/// conversation still costs one request per source.
+const COMMENTS_PAGES: u32 = 10;
+/// #778: the most comments a read returns from each source, and so the ceiling on `--limit`.
+pub const COMMENTS_MAX: u32 = COMMENTS_PER_PAGE * COMMENTS_PAGES;
+
+/// #778: which end of a discussion a comment read takes, and how many from each source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentWindow {
+    /// The oldest n: `--limit`, and what a read did before there was a choice
+    Oldest(u32),
+    /// The newest n: `--last`, where the comments still to be answered usually are
+    Newest(u32),
+}
 
 /// 0.2.59: review conversations read per `reviewThreads` query. GitHub's own maximum for the
 /// connection, and not derived from a caller's comment limit: the two count different things.
@@ -2636,6 +2651,30 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         path: &str,
         payload: Option<Value>,
     ) -> Result<T, GhError> {
+        let req = self.rest_request(method, path, payload).await?;
+        self.send(req, method, path).await
+    }
+
+    /// #778: a GET of one page of a REST listing, and the page number its `Link` header names
+    /// `rel="last"`. GitHub leaves that out when the page asked for is the last one.
+    async fn rest_page_and_last(&self, path: &str) -> Result<(Value, Option<u32>), GhError> {
+        let req = self.rest_request("GET", path, None).await?;
+        let (body, link) = self.send_raw_link(req, "GET", path).await?;
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|e| GhError::Parse(format!("{e}: {}", truncate(&body))))?
+        };
+        Ok((value, link.as_deref().and_then(last_page)))
+    }
+
+    async fn rest_request(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Option<Value>,
+    ) -> Result<reqwest::RequestBuilder, GhError> {
         let token = self.tokens.token().await?;
         let m = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| GhError::Parse(e.to_string()))?;
@@ -2649,7 +2688,7 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         if let Some(p) = payload {
             req = req.json(&p);
         }
-        self.send(req, method, path).await
+        Ok(req)
     }
 
     /// #730: up to `limit` (at most 100) items of a REST listing, read [`LIST_PAGE`] at a time:
@@ -2689,6 +2728,97 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         }
         out.truncate(limit);
         Ok(out)
+    }
+
+    /// #778: the oldest `limit` (at most [`COMMENTS_MAX`]) comments of a comment listing, walked
+    /// a page at a time, and whether GitHub holds more than that. `path` has no query string.
+    ///
+    /// One more than `limit` is asked for, so "there are more" is told from "that was all"
+    /// without a count GitHub does not give: a source that holds exactly `limit` costs one short
+    /// page more when `limit` fills whole pages, and nothing more otherwise.
+    async fn comment_pages(&self, path: &str, limit: u32) -> Result<(Vec<Value>, bool), GhError> {
+        let limit = limit.clamp(1, COMMENTS_MAX) as usize;
+        // Fixed for the whole walk: `page` counts in pages of this size
+        let per_page = (limit + 1).min(COMMENTS_PER_PAGE as usize);
+        let mut out = Vec::new();
+        for page in 1.. {
+            let answer: Value = self
+                .rest(
+                    "GET",
+                    &format!("{path}?per_page={per_page}&page={page}"),
+                    None,
+                )
+                .await
+                .map_err(GhError::in_list)?;
+            let got = answer.as_array().cloned().unwrap_or_default();
+            let n = got.len();
+            out.extend(got);
+            if n < per_page || out.len() > limit {
+                break;
+            }
+        }
+        let more = out.len() > limit;
+        out.truncate(limit);
+        Ok((out, more))
+    }
+
+    /// #778: one end of a comment listing.
+    async fn comment_window(
+        &self,
+        path: &str,
+        window: CommentWindow,
+    ) -> Result<(Vec<Value>, bool), GhError> {
+        match window {
+            CommentWindow::Oldest(n) => self.comment_pages(path, n).await,
+            CommentWindow::Newest(n) => self.comment_pages_last(path, n).await,
+        }
+    }
+
+    /// #778: the newest `last` (at most [`COMMENTS_MAX`]) comments of a comment listing, oldest
+    /// of them first, and whether GitHub holds older ones. `path` has no query string.
+    ///
+    /// None of the three comment listings can be asked for newest first, so the walk goes from
+    /// the end: the first page says in its `Link` header which page is the last, and the pages
+    /// are read from there back, only as far as `last` (and one more, to tell whether there is
+    /// more) needs. A listing of one page is that one request.
+    async fn comment_pages_last(
+        &self,
+        path: &str,
+        last: u32,
+    ) -> Result<(Vec<Value>, bool), GhError> {
+        let want = last.clamp(1, COMMENTS_MAX) as usize;
+        let per_page = COMMENTS_PER_PAGE;
+        let page_at = |page: u32| format!("{path}?per_page={per_page}&page={page}");
+        let (first, last_page) = self
+            .rest_page_and_last(&page_at(1))
+            .await
+            .map_err(GhError::in_list)?;
+        let first = first.as_array().cloned().unwrap_or_default();
+        // Newest page first; each page itself oldest first
+        let mut pages: Vec<Vec<Value>> = Vec::new();
+        let mut got = 0;
+        let mut page = last_page.unwrap_or(1);
+        // Bounded in requests too, not only by `got`: a run of empty pages (comments deleted
+        // between the reads) must not walk a long listing back one request at a time
+        let mut budget = COMMENTS_PAGES + 1;
+        while page > 1 && got <= want && budget > 0 {
+            budget -= 1;
+            let answer: Value = self
+                .rest("GET", &page_at(page), None)
+                .await
+                .map_err(GhError::in_list)?;
+            let batch = answer.as_array().cloned().unwrap_or_default();
+            got += batch.len();
+            pages.push(batch);
+            page -= 1;
+        }
+        if page == 1 && got <= want {
+            pages.push(first);
+        }
+        let mut out: Vec<Value> = pages.into_iter().rev().flatten().collect();
+        let more = out.len() > want || page > 1;
+        out.drain(..out.len().saturating_sub(want));
+        Ok((out, more))
     }
 
     /// Endpoints that return plain text (Actions job logs and the like).
@@ -2784,7 +2914,22 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         method: &str,
         path: &str,
     ) -> Result<Vec<u8>, GhError> {
+        Ok(self.send_raw_link(req, method, path).await?.0)
+    }
+
+    /// `send_raw`, and the answer's `Link` header: where a listing's other pages are.
+    async fn send_raw_link(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: &str,
+        path: &str,
+    ) -> Result<(Vec<u8>, Option<String>), GhError> {
         let resp = req.send().await?;
+        let link = resp
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let status = resp.status().as_u16();
         // #485: a redirect off the API's origin is not followed (`http::build_client`). No JSON
         // endpoint the relay calls answers with one; say so rather than parse an empty body
@@ -2823,8 +2968,26 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
                 body: truncate(&body),
             });
         }
-        Ok(body)
+        Ok((body, link))
     }
+}
+
+/// #778: the page number of a `Link` header's `rel="last"` target, as GitHub writes it:
+/// `<https://api.github.com/…/comments?per_page=100&page=3>; rel="last"`.
+fn last_page(link: &str) -> Option<u32> {
+    link.split(',').find_map(|part| {
+        let (target, rel) = part.split_once(';')?;
+        if !rel.split(';').any(|r| r.trim() == "rel=\"last\"") {
+            return None;
+        }
+        let url = target.trim().strip_prefix('<')?.strip_suffix('>')?;
+        url.split_once('?')?
+            .1
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("page="))?
+            .parse()
+            .ok()
+    })
 }
 
 /// 0.2.8: read and list operations.
@@ -2870,28 +3033,25 @@ impl GitHub {
     /// Everything said on a pull request, from the three places GitHub keeps it, as one list
     /// ordered by creation time: the conversation, the review submissions, and the comments on the
     /// diff. Reading only one of them misses most of a review.
+    ///
+    /// #778: the oldest or the newest `n` of each source, read page by page, and whether any of
+    /// the three held more than that — so a reader can be told there is more and how to read it,
+    /// instead of seeing the window as the whole review.
     pub async fn pull_request_comments(
         &self,
         auth: &Grant,
         number: u64,
-        limit: u32,
-    ) -> Result<Vec<CommentItem>, GhError> {
+        window: CommentWindow,
+    ) -> Result<(Vec<CommentItem>, bool), GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
         let repo = auth.repo();
-        // One page of each source, oldest first: GitHub orders these ascending and the relay asks
-        // for no other order. `COMMENTS_PER_THREAD` is matched to this cap so that every line
-        // comment this returns is inside the slice of its thread that the join below reads.
-        let per = limit.clamp(1, COMMENTS_PER_PAGE);
+        // Oldest first: GitHub orders these ascending and the relay asks for no other order.
         let mut out: Vec<CommentItem> = Vec::new();
 
-        let conv: Value = self
-            .rest(
-                "GET",
-                &format!("/repos/{repo}/issues/{number}/comments?per_page={per}"),
-                None,
-            )
+        let (conv, conv_more) = self
+            .comment_window(&format!("/repos/{repo}/issues/{number}/comments"), window)
             .await?;
-        for c in conv.as_array().unwrap_or(&Vec::new()) {
+        for c in &conv {
             out.push(CommentItem {
                 kind: "comment".into(),
                 author: pointer_str(c, "/user/login"),
@@ -2908,14 +3068,10 @@ impl GitHub {
             });
         }
 
-        let reviews: Value = self
-            .rest(
-                "GET",
-                &format!("/repos/{repo}/pulls/{number}/reviews?per_page={per}"),
-                None,
-            )
+        let (reviews, reviews_more) = self
+            .comment_window(&format!("/repos/{repo}/pulls/{number}/reviews"), window)
             .await?;
-        for r in reviews.as_array().unwrap_or(&Vec::new()) {
+        for r in &reviews {
             let body = str_at(r, "body");
             let state = str_at(r, "state");
             // A COMMENTED review with no body is just the envelope around the inline comments
@@ -2943,14 +3099,10 @@ impl GitHub {
             });
         }
 
-        let inline: Value = self
-            .rest(
-                "GET",
-                &format!("/repos/{repo}/pulls/{number}/comments?per_page={per}"),
-                None,
-            )
+        let (inline, inline_more) = self
+            .comment_window(&format!("/repos/{repo}/pulls/{number}/comments"), window)
             .await?;
-        for c in inline.as_array().unwrap_or(&Vec::new()) {
+        for c in &inline {
             out.push(CommentItem {
                 kind: "inline".into(),
                 author: pointer_str(c, "/user/login"),
@@ -2984,10 +3136,31 @@ impl GitHub {
             let threads = self
                 .review_threads(auth, number, THREADS_PAGES, THREADS_PER_PAGE)
                 .await?;
+            // #778: the thread read holds both ends of each conversation, and a paged read can
+            // show a comment from its middle. Its reply chain still leads to the conversation's
+            // opening comment, which is always in the thread read: the chain is followed through
+            // the line comments read here. In an oldest-first window every comment on the chain
+            // is older than the one shown, so inside the window too.
+            let parent: HashMap<u64, u64> = out
+                .iter()
+                .filter(|c| c.kind == "inline")
+                .filter_map(|c| Some((c.id?, c.in_reply_to_id?)))
+                .collect();
+            let thread_of = |id: u64| -> Option<(String, bool)> {
+                let mut cur = id;
+                // Bounded by the chain's length, so a loop in what GitHub sent cannot spin
+                for _ in 0..=parent.len() {
+                    if let Some(t) = threads.get(&cur) {
+                        return Some(t.clone());
+                    }
+                    cur = *parent.get(&cur)?;
+                }
+                None
+            };
             for c in out.iter_mut().filter(|c| c.kind == "inline") {
-                if let Some((tid, done)) = c.id.and_then(|id| threads.get(&id)) {
-                    c.thread_id = Some(tid.clone());
-                    c.resolved = Some(*done);
+                if let Some((tid, done)) = c.id.and_then(thread_of) {
+                    c.thread_id = Some(tid);
+                    c.resolved = Some(done);
                 }
             }
         }
@@ -2995,7 +3168,7 @@ impl GitHub {
         // One timeline across the three sources. The timestamps are RFC 3339 in UTC, so they sort
         // as strings; an entry without one (a pending review) sorts first rather than being dropped.
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        Ok(out)
+        Ok((out, conv_more || reviews_more || inline_more))
     }
 
     /// 0.2.59: the review conversations of a pull request, as `comment id -> (thread id, settled)`.
@@ -3047,33 +3220,21 @@ impl GitHub {
             .repo()
             .split_once('/')
             .ok_or_else(|| GhError::Parse(format!("{:?} is not owner/name", auth.repo())))?;
-        /// Comments read per thread, from the start of the conversation — which is the end the
-        /// reader is at, and that is what makes a hundred enough rather than merely generous.
+        /// Comments read per thread, from each end of the conversation. Its first comment is
+        /// the one that opened it, so every thread is in the map whatever this number is — which
+        /// is all `pr resolve` needs.
         ///
-        /// `pull_request_comments` asks REST for a single page of at most `COMMENTS_PER_PAGE`
-        /// line comments and sends neither `sort` nor `direction`, so it gets the *oldest* ones
-        /// on the whole pull request. A comment it displays therefore has fewer than
-        /// `COMMENTS_PER_PAGE` line comments older than it anywhere on the pull request, so it
-        /// has fewer than that many older than it inside its own thread — it is within the first
-        /// `COMMENTS_PER_PAGE` comments of that thread, which is exactly what this asks for.
-        /// Every comment a reader can see carries its thread id, however long the conversation
-        /// ran. Matching the two windows is the point, so this is that constant and not a 100 of
-        /// its own.
-        ///
-        /// What is left out is the tail of a conversation past its hundredth comment. Those
-        /// comments get no thread id here, and they are also comments `pr comments` cannot
-        /// reach, so nothing that is shown is missing one. `pr resolve` does not depend on this
-        /// at all: it needs the thread in the map, and a thread's first comment is the one that
-        /// opened it, so every thread is in the map whatever this number is.
-        ///
-        /// The invariant is the pairing, not the value. If `pull_request_comments` ever pages
-        /// its line comments, or asks for them newest first, the window moves and this has to
-        /// move with it — `a_long_conversation_keeps_a_thread_id_on_what_is_displayed` is the
-        /// guard that fails when it does not.
+        /// #778: `pull_request_comments` pages its line comments and can read from the end, so
+        /// it can show any comment of a conversation of any length. The newest hundred are read
+        /// here as well as the oldest (`latest`), which is where `--last` reads; a comment in
+        /// between is found by following `in_reply_to_id` to one that is here. So this stays one
+        /// page of the connection, and a pull request of short conversations one request.
+        /// `a_comment_past_the_hundredth_of_its_conversation_keeps_its_thread_id` and
+        /// `the_newest_of_a_long_conversation_keep_its_thread_id` are the guards.
         const COMMENTS_PER_THREAD: u32 = COMMENTS_PER_PAGE;
         // `$after` is the cursor of the page before. Null on the first request, which GraphQL
         // reads as "from the start" — the same query serves the whole walk.
-        const Q: &str = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String,$comments:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reviewThreads(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved comments(first:$comments){ nodes{ databaseId } } } } } } }";
+        const Q: &str = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String,$comments:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reviewThreads(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved comments(first:$comments){ nodes{ databaseId } } latest: comments(last:$comments){ nodes{ databaseId } } } } } } }";
         let mut map = HashMap::new();
         let mut after = Value::Null;
         for _ in 0..pages {
@@ -3096,11 +3257,9 @@ impl GitHub {
                     .get("isResolved")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                for c in t
-                    .pointer("/comments/nodes")
-                    .and_then(Value::as_array)
-                    .unwrap_or(&Vec::new())
-                {
+                let oldest = t.pointer("/comments/nodes").and_then(Value::as_array);
+                let newest = t.pointer("/latest/nodes").and_then(Value::as_array);
+                for c in oldest.into_iter().chain(newest).flatten() {
                     if let Some(db) = c.get("databaseId").and_then(Value::as_u64) {
                         map.insert(db, (id.to_string(), done));
                     }
@@ -3261,27 +3420,21 @@ impl GitHub {
     }
 
     /// The conversation on an issue. Issues have only the one kind of comment.
+    /// #778: either end, paged as `pull_request_comments` pages, and whether there are more.
     pub async fn issue_comments(
         &self,
         auth: &Grant,
         number: u64,
-        limit: u32,
-    ) -> Result<Vec<CommentItem>, GhError> {
+        window: CommentWindow,
+    ) -> Result<(Vec<CommentItem>, bool), GhError> {
         auth.ensure(Resource::Issue, Action::Read)?;
-        let out: Value = self
-            .rest(
-                "GET",
-                &format!(
-                    "/repos/{}/issues/{number}/comments?per_page={}",
-                    auth.repo(),
-                    limit.clamp(1, 100)
-                ),
-                None,
+        let (out, more) = self
+            .comment_window(
+                &format!("/repos/{}/issues/{number}/comments", auth.repo()),
+                window,
             )
             .await?;
-        Ok(out
-            .as_array()
-            .unwrap_or(&Vec::new())
+        let items = out
             .iter()
             .map(|c| CommentItem {
                 kind: "comment".into(),
@@ -3297,7 +3450,8 @@ impl GitHub {
                 thread_id: None,
                 resolved: None,
             })
-            .collect())
+            .collect();
+        Ok((items, more))
     }
 
     /// The repository's issues. The endpoint mixes pull requests in; they are dropped here, since
@@ -4168,6 +4322,26 @@ mod tests {
         use crate::policy::parse_permission;
         assert!(parse_permission("pr:read").is_ok());
         assert!(crate::policy::all_permission_keys().contains(&"pr:read".to_string()));
+    }
+
+    /// #778: the shapes GitHub writes: every relation on page 1 of several, none on the only one,
+    /// and `rel="last"` absent on the last page itself.
+    #[test]
+    fn last_page_reads_the_link_header() {
+        let h = "<https://api.github.com/repositories/1/issues/7/comments?per_page=100&page=2>; \
+                 rel=\"next\", \
+                 <https://api.github.com/repositories/1/issues/7/comments?per_page=100&page=11>; \
+                 rel=\"last\"";
+        assert_eq!(last_page(h), Some(11));
+        let on_last = "<https://api.github.com/x?per_page=100&page=10>; rel=\"prev\", \
+                       <https://api.github.com/x?per_page=100&page=1>; rel=\"first\"";
+        assert_eq!(last_page(on_last), None);
+        assert_eq!(last_page(""), None);
+        // `per_page` is not `page`
+        assert_eq!(
+            last_page("<https://h/x?page=3&per_page=100>; rel=\"last\""),
+            Some(3)
+        );
     }
 
     #[test]

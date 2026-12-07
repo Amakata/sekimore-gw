@@ -355,6 +355,8 @@ endpoints! {
             number: u64,
             #[arg(long, default_value_t = 30, help = t("agent.comments.limit"))]
             limit: u32,
+            #[arg(long, conflicts_with = "limit", value_parser = clap::value_parser!(u32).range(1..), help = t("agent.comments.last"))]
+            last: Option<u32>,
             #[arg(long, help = t("agent.json"))]
             json: bool,
         },
@@ -580,6 +582,8 @@ endpoints! {
             number: u64,
             #[arg(long, default_value_t = 30, help = t("agent.comments.limit"))]
             limit: u32,
+            #[arg(long, conflicts_with = "limit", value_parser = clap::value_parser!(u32).range(1..), help = t("agent.comments.last"))]
+            last: Option<u32>,
             #[arg(long, help = t("agent.json"))]
             json: bool,
         },

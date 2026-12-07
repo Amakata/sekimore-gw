@@ -95,20 +95,26 @@ pub async fn mock_github() -> (Url, Recorder) {
                         }
                         // #479: a token GitHub no longer accepts, answered the way GitHub
                         // answers it (pretty-printed, so the error spans lines)
+                        let mut link = None;
                         let (status, text) = if revoked {
                             (StatusCode::UNAUTHORIZED, BAD_CREDENTIALS.to_string())
                         } else if wants_sha && path.contains("/commits/") {
                             (StatusCode::OK, RESOLVED_SHA.to_string())
+                        } else if let Some((json, l)) = paged_listing(&method, &path) {
+                            link = l;
+                            (StatusCode::OK, json.to_string())
                         } else {
                             let (status, json) = canned(&method, &path, &body);
                             (status, json.to_string())
                         };
+                        let mut resp = Response::builder()
+                            .status(status)
+                            .header("content-type", "application/json");
+                        if let Some(l) = link {
+                            resp = resp.header("link", l);
+                        }
                         Ok::<_, std::convert::Infallible>(
-                            Response::builder()
-                                .status(status)
-                                .header("content-type", "application/json")
-                                .body(Full::new(Bytes::from(text)))
-                                .unwrap(),
+                            resp.body(Full::new(Bytes::from(text))).unwrap(),
                         )
                     }
                 });
@@ -282,6 +288,120 @@ fn long_thread_ids() -> impl Iterator<Item = u64> {
     9000..=9150
 }
 
+/// #778: one page of a REST listing, the way GitHub serves one: `per_page` (default 30, at most
+/// 100) items from the `page`th (default 1), counted from 1, an empty array past the end, and the
+/// `Link` header that says where the other pages are — `prev`, `next`, `last`, `first`, each a
+/// full URL with the same `per_page` and its own `page`, and no header at all when everything
+/// fits on one page.
+fn rest_page(decoded: &str, all: Vec<serde_json::Value>) -> (serde_json::Value, Option<String>) {
+    let (path, query) = decoded.split_once('?').unwrap_or((decoded, ""));
+    let param = |key: &str| -> Option<usize> {
+        query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))?
+            .parse()
+            .ok()
+    };
+    let per = param("per_page").unwrap_or(30).clamp(1, 100);
+    let page = param("page").unwrap_or(1).max(1);
+    let last = all.len().div_ceil(per).max(1);
+    let url = |n: usize| format!("<https://api.github.example{path}?per_page={per}&page={n}>");
+    let mut rels = Vec::new();
+    if page > 1 {
+        rels.push(format!("{}; rel=\"prev\"", url(page - 1)));
+    }
+    if page < last {
+        rels.push(format!("{}; rel=\"next\"", url(page + 1)));
+        rels.push(format!("{}; rel=\"last\"", url(last)));
+    }
+    if page > 1 {
+        rels.push(format!("{}; rel=\"first\"", url(1)));
+    }
+    let items = all.into_iter().skip((page - 1) * per).take(per).collect();
+    (
+        serde_json::Value::Array(items),
+        (!rels.is_empty()).then(|| rels.join(", ")),
+    )
+}
+
+/// #778: the listings served a page at a time with their `Link` header, ahead of `canned`.
+fn paged_listing(method: &str, path: &str) -> Option<(serde_json::Value, Option<String>)> {
+    if method != "GET" {
+        return None;
+    }
+    let decoded = percent_decode(path);
+    let p = decoded.split('?').next().unwrap_or(&decoded);
+    let number_before =
+        |suffix: &str| -> Option<u64> { p.strip_suffix(suffix)?.rsplit('/').next()?.parse().ok() };
+    if let Some(n) = number_before("/comments").filter(|n| PAGED_PRS.contains(n)) {
+        return Some(if p.contains("/pulls/") {
+            rest_page(&decoded, paged_line_comments(n - PAGED_PRS.start()))
+        } else {
+            rest_page(&decoded, Vec::new())
+        });
+    }
+    if number_before("/reviews").is_some_and(|n| PAGED_PRS.contains(&n)) {
+        return Some(rest_page(&decoded, Vec::new()));
+    }
+    if let Some(n) = number_before("/comments").filter(|n| PAGED_ISSUES.contains(n)) {
+        let all = (1..=n - PAGED_ISSUES.start())
+            .map(|i| {
+                serde_json::json!({"id": 800_000 + i, "user": {"login": "bob"},
+                    "body": format!("issue comment {i}"),
+                    "created_at": format!("2026-09-18T{:02}:{:02}:{:02}Z", 10 + i / 3600, (i / 60) % 60, i % 60)})
+            })
+            .collect();
+        return Some(rest_page(&decoded, all));
+    }
+    // 0.2.59: #410 is one long review conversation — a root and 150 replies, more than either
+    // window holds. REST serves the oldest ones first, ascending by id, which is what GitHub
+    // does when a caller sends neither `sort` nor `direction`. Every one of them has to come back
+    // with a thread id, because every one of them is a comment a reader is shown.
+    if p.ends_with("/pulls/410/comments") {
+        let all: Vec<serde_json::Value> = long_thread_ids()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id, "user": {"login": "alice"},
+                    "body": format!("reply {id}"),
+                    "created_at": "2026-09-17T10:07:00Z",
+                    "path": "src/main.rs", "line": 120,
+                    // Everything after the first comment is a reply in the same conversation,
+                    // each to the one before it: the longest chain the join can be handed.
+                    // (#778: whether GitHub names the comment answered or the conversation's
+                    // first is a manual check; the join has to hold for either.)
+                    "in_reply_to_id": if id == 9000 { serde_json::Value::Null } else { (id - 1).into() },
+                    "pull_request_review_id": 902
+                })
+            })
+            .collect();
+        return Some(rest_page(&decoded, all));
+    }
+    None
+}
+
+/// #778: the pull requests whose line comments run past one page. #(6000 + n) holds n line
+/// comments, oldest first, each the start of its own conversation and each from a review the
+/// reviews page does not reach — so the renderer has to print it where it falls. Ids are
+/// 600_001 upward, so the 150th is 600_150.
+pub const PAGED_PRS: std::ops::RangeInclusive<u64> = 6000..=7999;
+
+fn paged_line_comments(n: u64) -> Vec<serde_json::Value> {
+    (1..=n)
+        .map(|i| {
+            serde_json::json!({
+                "id": 600_000 + i, "user": {"login": "alice"},
+                "body": format!("line comment {i}"),
+                "created_at": format!("2026-09-18T{:02}:{:02}:{:02}Z", 10 + i / 3600, (i / 60) % 60, i % 60),
+                "path": "src/main.rs", "line": i,
+                "pull_request_review_id": 700_000 + i
+            })
+        })
+        .collect()
+}
+
+/// #778: the issues whose conversation runs past one page: #(8000 + n) holds n comments.
+pub const PAGED_ISSUES: std::ops::RangeInclusive<u64> = 8000..=8999;
+
 fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, serde_json::Value) {
     let decoded = percent_decode(path);
     let p = decoded.split('?').next().unwrap_or(&decoded);
@@ -427,35 +547,6 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                  "pull_request_review_id": 902}
             ]),
         );
-    }
-    // 0.2.59: #410 is one long review conversation — a root and 150 replies, more than either
-    // window holds. REST serves a page of the oldest ones, ascending by id, which is what GitHub
-    // does when a caller sends neither `sort` nor `direction`. Every one of them has to come back
-    // with a thread id, because every one of them is a comment a reader is shown.
-    if method == "GET" && p.ends_with("/pulls/410/comments") {
-        // From `decoded`, not `p`: `p` has the query string cut off, and the page size is the
-        // whole point here — the window the reader opened is what the join has to cover.
-        let per: usize = decoded
-            .split("per_page=")
-            .nth(1)
-            .and_then(|v| v.split('&').next())
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(30);
-        let page: Vec<serde_json::Value> = long_thread_ids()
-            .take(per)
-            .map(|id| {
-                serde_json::json!({
-                    "id": id, "user": {"login": "alice"},
-                    "body": format!("reply {id}"),
-                    "created_at": "2026-09-17T10:07:00Z",
-                    "path": "src/main.rs", "line": 120,
-                    // Everything after the first comment is a reply in the same conversation.
-                    "in_reply_to_id": if id == 9000 { serde_json::Value::Null } else { 9000.into() },
-                    "pull_request_review_id": 902
-                })
-            })
-            .collect();
-        return (StatusCode::OK, serde_json::Value::Array(page));
     }
     if method == "GET" && p.ends_with("/issues/7/comments") {
         return (
@@ -978,22 +1069,27 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                     .and_then(|c| c.as_u64())
                     .unwrap_or(100) as usize;
                 let all: Vec<u64> = long_thread_ids().collect();
-                let slice = if query.contains("comments(last:") {
-                    &all[all.len().saturating_sub(want)..]
-                } else {
-                    &all[..want.min(all.len())]
+                let as_nodes = |slice: &[u64]| -> Vec<serde_json::Value> {
+                    slice
+                        .iter()
+                        .map(|id| serde_json::json!({"databaseId": id}))
+                        .collect()
                 };
-                let nodes: Vec<serde_json::Value> = slice
-                    .iter()
-                    .map(|id| serde_json::json!({"databaseId": id}))
-                    .collect();
+                // #778: `comments(first:)` and, when the query asks for it under `latest`,
+                // `comments(last:)` — each the end it names, so a join that read the wrong one
+                // misses comments here
+                let oldest = as_nodes(&all[..want.min(all.len())]);
+                let newest = as_nodes(&all[all.len().saturating_sub(want)..]);
+                let mut thread = serde_json::json!({"id": "PRRT_long", "isResolved": false,
+                    "comments": {"nodes": oldest}});
+                if query.contains("latest: comments(last:") {
+                    thread["latest"] = serde_json::json!({"nodes": newest});
+                }
                 return (
                     StatusCode::OK,
                     serde_json::json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
                         "pageInfo": {"hasNextPage": false, "endCursor": serde_json::Value::Null},
-                        "nodes": [
-                            {"id": "PRRT_long", "isResolved": false, "comments": {"nodes": nodes}}
-                        ],
+                        "nodes": [thread],
                     }}}}}),
                 );
             }
