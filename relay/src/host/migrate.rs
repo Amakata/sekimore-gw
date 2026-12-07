@@ -917,7 +917,7 @@ fn shown(text: &str) -> String {
 }
 
 /// A new directory of this host's own (mode 0700) for the files `--apply` compares.
-fn trial_dir() -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn trial_dir() -> anyhow::Result<std::path::PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let base = std::env::temp_dir();
     for n in 0..100u32 {
@@ -1163,6 +1163,7 @@ pub fn run(
         pinned: true,
         ..SgwToml::default()
     });
+    let mut settled: Vec<(String, String)> = Vec::new();
     for (tpl, ..) in &files {
         let rel = tpl.path;
         let want = if rel == local::DEVCONTAINER_JSON {
@@ -1177,6 +1178,7 @@ pub fn run(
         };
         let content = render(&want, &cur_gw, &cur_base, debian);
         super::update::write_file(&root.join(rel), content.as_bytes(), tpl.executable)?;
+        settled.push((rel.to_string(), content.clone()));
         println!("{}", tf("sgw.update.wrote", &[("file", rel)]));
         // the bytes written, as `update::file_state` reads a record: sgw.toml's `template`
         // stays the project's, so a record at this version's pins would not be recognised by
@@ -1194,6 +1196,13 @@ pub fn run(
         )]));
     }
     super::update::write_file(&toml_path, toml.render().as_bytes(), false)?;
+    // #741: the files of sgw's it wrote, in the host's record; what devcontainer.local.json gives
+    // is still confirmed by `sgw update`, which shows it
+    super::hostkey::update_record(root, |r| {
+        r.files.extend(super::hostkey::shas(
+            settled.iter().map(|(p, c)| (p.as_str(), c.as_bytes())),
+        ));
+    })?;
     println!(
         "{}",
         tf("sgw.update.wrote", &[("file", super::sgwtoml::NAME)])

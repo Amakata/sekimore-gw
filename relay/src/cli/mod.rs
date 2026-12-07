@@ -47,6 +47,12 @@ pub enum Command {
     },
     #[command(about = t("cli.ready"))]
     Ready,
+    /// #741: the host's approvals of compose settings that weaken isolation (for sgw)
+    #[command(hide = true, about = t("cli.approvals"))]
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsAction,
+    },
     #[command(about = t("cli.sidecar"))]
     Sidecar {
         #[arg(help = t("cli.sidecar.name"))]
@@ -167,6 +173,42 @@ pub enum Command {
     },
 }
 
+/// #741: `sgw` runs these in a one-shot container on the gateway's data volume.
+#[derive(Subcommand, Debug)]
+pub enum ApprovalsAction {
+    #[command(about = t("cli.approvals.list"))]
+    List {
+        #[arg(long, help = t("cli.approvals.json"))]
+        json: bool,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+    },
+    #[command(about = t("cli.approvals.add"))]
+    Add {
+        #[arg(long, help = t("cli.approvals.hash"))]
+        hash: String,
+        #[arg(long, help = t("cli.approvals.mac"))]
+        mac: String,
+        #[arg(long, help = t("cli.approvals.by"))]
+        by: String,
+        #[arg(long, help = t("cli.approvals.project"))]
+        project: String,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_AUDIT, help = t("cli.approvals.audit"))]
+        audit: PathBuf,
+    },
+    #[command(about = t("cli.approvals.observe"))]
+    Observe {
+        #[arg(long, help = t("cli.approvals.project"))]
+        project: String,
+        #[arg(long, help = t("cli.approvals.hash"))]
+        hash: String,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum VarAction {
     #[command(about = t("cli.var.set"))]
@@ -244,6 +286,23 @@ pub async fn run(cli: Cli) -> i32 {
             ))
         }
         Command::Ready => crate::gateway::ready::run().await,
+        Command::Approvals { action } => {
+            use crate::gateway::approvals as ap;
+            match action {
+                ApprovalsAction::List { json, db } => ap::cmd_list(&db, json),
+                ApprovalsAction::Add {
+                    hash,
+                    mac,
+                    by,
+                    project,
+                    db,
+                    audit,
+                } => ap::cmd_add(&db, &audit, &hash, &mac, &by, &project, std::io::stdin()),
+                ApprovalsAction::Observe { project, hash, db } => {
+                    ap::cmd_observe(&db, &project, &hash, std::io::stdin())
+                }
+            }
+        }
         Command::Sidecar {
             name,
             as_name,

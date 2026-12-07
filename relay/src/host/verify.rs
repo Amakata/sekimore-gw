@@ -204,7 +204,49 @@ pub const ITEMS: &[Item] = &[
         applies: on_bridge,
         run: host_input,
     },
+    Item {
+        name: "compose_approvals",
+        title: "compose: settings that weaken isolation are approved on the host (#741)",
+        edges: &[],
+        // the dev container template's compose files are the baseline
+        applies: on_bridge,
+        run: compose_approvals,
+    },
 ];
+
+/// #741: the running stack's compose settings that weaken isolation (`host::approvals`):
+/// unapproved fail, approved warn, none pass.
+fn compose_approvals(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::approvals::{verify, Said};
+    let gateway = ctx.gateway_cid()?;
+    match verify(ctx.docker, ctx.project, &gateway)? {
+        Said::None => ctx.ok("none beyond sgw's own files"),
+        Said::Approved(lines) => {
+            for l in &lines {
+                ctx.detail(&format!("  {l}"));
+            }
+            ctx.warn("approved on this host: the settings above weaken isolation");
+        }
+        Said::Unapproved { diff, how, unread } => {
+            for l in &diff {
+                ctx.detail(&format!("  {l}"));
+            }
+            if let Some(why) = unread {
+                ctx.note(&format!("the approvals could not be read: {why}"));
+            }
+            ctx.fail(&format!(
+                "not approved on this host — approve them with: {how}"
+            ));
+        }
+        Said::Drift(services) => ctx.fail(&format!(
+            "running, but not made from the compose files as they are now: {} (a Rebuild \
+             Container or a compose up since, with other files) — what runs was not checked; \
+             sgw recreate starts it from these files",
+            services.join(", ")
+        )),
+    }
+    Ok(())
+}
 
 /// The items that apply to a target, in order.
 pub fn applicable(target: &Target) -> Vec<&'static Item> {

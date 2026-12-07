@@ -108,6 +108,93 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
 - **コンテナを作ったあとの手順**: `scripts/post-create.local.sh`。post-create.sh の最後に実行する
   （実行権があればそのインタプリタで、無ければ `sh` で）。
 
+## 隔離を弱める設定
+
+`compose.local.yml` はゲートウェイを含めて何でも変えられる。そのうち隔離を弱めるものは、`sgw recreate`、
+`sgw restart`、`sgw update --apply` が動く前に示し、このホストで確認する:
+
+- ゲートウェイ（`sekimore-gw`）と、dev 以外の sgw のサービス（`sekimore-github` など）: sgw のファイルと
+  違う設定すべて（足したものも、外したものも）
+- dev とほかのサービス:
+  - プロジェクトのルートの外にあるホストのファイル（リンクは辿る）: bind、デバイス上のボリューム、
+    `env_file`、`secrets` / `configs` のファイルや読み込むホストの環境変数、ビルドのコンテキスト・追加の
+    コンテキスト・Dockerfile。プロジェクトの中への bind でも、リンクで外に出るものは sgw のファイルに
+    あっても数える
+  - プロジェクト自身のものでないボリューム: `name` や `external` があるもの、ドライバを使うもの（別の
+    プロジェクトのゲートウェイのデータや Claude のログインなど）
+  - ふつうの設定（イメージ、コマンド、エントリポイント、環境変数、ユーザー、作業ディレクトリ、ラベル、
+    restart、healthcheck、`depends_on`、資源の上限など）以外のすべて: `privileged`、ケーパビリティ、
+    デバイス、`gpus`、`pid`、`network_mode`、`security_opt`、DNS と `extra_hosts`、ポート、`logging`、
+    `deploy`、`provider`（ホストでプログラムを動かす）、`use_api_socket`、`post_start` / `pre_stop`、
+    `pull_policy`、Compose があとで足すキーも。外したものも数える。ビルドでは、コンテキスト・Dockerfile・args・
+    target・ラベル・タグ・プラットフォーム以外
+  - ネットワーク（エイリアスや固定アドレスも）
+  - sgw のイメージの名前（`ghcr.io/amakata/` 以下）を付けた `image` やビルドのタグ: ここでビルドすると、
+    ゲートウェイがそれから起動する
+  - ゲートウェイのボリューム
+- ネットワークの定義
+- プロジェクトのファイルが入れるホストの環境変数（`${NAME}`、または `environment` やビルドの `args` に
+  名前だけ書いたもの）のうち、sgw のファイルが使うもの以外: ホストにあれば `.env` より優先される。
+  値は、どこに出ても `(hidden <tag>)` としてだけ示し、記録する
+- 自分で足したサービスが `internal-net` だけにそのままつながり、上のどれも無いなら（データベースなど）、
+  確認しない
+
+比べる相手はプロジェクトのピンでの sgw のファイル（両方の `docker compose config`）なので、sgw のファイルを
+編集しても同じに扱う。プロファイルはすべて読み、動いている各コンテナが作られたときのファイル
+（devcontainer.json にファイルを足しての Rebuild Container など）も読む。ただし Dev Containers が
+プロジェクトの外に書く overlay（`docker-compose.devcontainer.build-*` と `…containerFeatures-*`）は読まない。
+足すものは devcontainer.json から来て、sgw はそれを自分が書いたものと比べる。パスは Rebuild のたびに変わる。sgw のファイルはプロジェクトの `.env` の変数を使わずに読む。`DEVCONTAINER_ID` だけは
+使い、それもこのホストが最初に見た値にする: `.env` がゲートウェイに渡す変数（`SEKIMORE_AGENT_SOCK` など）は
+違いとして一度確認する。1 設定 1 行で、消えるもの（`-`）を来るもの（`+`）の上に示す。制御文字は
+`\u{1b}` のように示す:
+
+```
+Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
+  - sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+  + sekimore-gw ports {"mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+Approve these settings for example? [y/N]
+```
+
+- 承認は、このホストだけが持つ鍵で署名する: `~/.config/sgw/approvals.key`（`$XDG_CONFIG_HOME` があれば
+  `$XDG_CONFIG_HOME/sgw/`）。初めて要るときに作り、モード 0600、どこにもマウントしない。承認はゲートウェイの
+  データボリュームと監査ログ（承認した人、設定、ハッシュ）に残る。設定が変わったときだけ改めて確認する
+- ゲートウェイの DB の行で、このプロジェクトに対するこのホストの署名が無いものは承認ではない: dev はその DB に
+  届き、ハッシュも計算できるが、署名は作れない
+- 端末が無いときは止まり、手順を示す: 同じコマンドに `--approve <hash>`（16 進 24 桁かハッシュ全体。見出しの
+  12 桁では足りない）。`sgw update --yes` は承認しない
+- `sgw verify` は承認されていない設定で FAIL、承認済みの設定で WARN になる。動いているコンテナが、いまの
+  compose のファイルから作られたものでないとき（別のファイルでの Rebuild Container など）も FAIL になる
+- sgw のファイル以上のものが無ければ、何も示さず確認もしない
+- sgw は承認を、sgw のファイルがゲートウェイに与えるデータボリュームを自分のコンテナで読む。動いている
+  ゲートウェイからは読まず、動いているゲートウェイの `/data` がそのボリュームのときだけ読む。読めない承認は
+  承認ではない
+
+鍵の隣に、sgw はプロジェクトごとに自分が書いたものと、了承した `devcontainer.local.json` も（署名して）
+残す。`sgw update` は変化をそれと比べて示す（ディスクの devcontainer.json とではない）ので、dev の中で
+互いに合うように書いたファイルも示して確認する。`sgw check` と `sgw recreate` は、このホストで了承したもの・
+書いたものと違うとき、記録が無いとき（このホストの鍵の署名と合わないときも）に知らせる。別のホスト
+（や別の clone）では、最初の `sgw update --apply` で一度確認する。
+
+`recreate` と `restart` は動いたあとにもう一度確かめ、動いているものがいまのファイルから作られたことも
+確かめる（`up` が読む間にファイルを変えて戻したら、コマンドは失敗する）。ゲートウェイとサイドカーが
+レジストリから来たイメージで動いていることも確かめる（このホストでビルドやタグ付けしたものなら失敗する）。
+`sgw verify` も同じことを確かめる。動く前にも、sgw のサービスが使うタグがレジストリのものかを確かめる。
+違えば pull し、それでも戻らなければ何もしない。docker はプロジェクトではなく `/` で
+動かす。承認は sgw のゲートウェイのイメージを、レジストリのダイジェストで（`--pull never`）動かして読む。
+このホストでビルドやタグ付けしたものは一度 pull し、そのままでは動かさない。
+
+このホストの承認をすべて取り消すには `~/.config/sgw/approvals.key` を消す。鍵が無ければどの行も承認では
+なく、次の `recreate` でまた確認する。
+
+扱わないもの:
+
+- 動いているコンテナの config hash に入らない最上位の設定（ネットワークやボリュームの定義）だけの変更は、
+  `sgw verify` の作られ方の確認では見えず、次の `recreate` で見える
+- ホスト側で消した承認は、dev が監査ログや DB の古い写しから戻せる（同じ設定への署名のままなので）
+- sgw を通らない Rebuild Container で、`~/.config/sgw` を bind する devcontainer.json や compose の
+  ファイルを使うと、dev に鍵が渡る。sgw が書いたものと違う devcontainer.json は `sgw check` が知らせる。
+  macOS のキーチェーンは、Team ID が無いとビルドのたびに確認が出るので使えない
+
 ## 知っておくこと
 
 - VS Code は `SSH_AUTH_SOCK` なしで起動する必要がある。`sgw open` がそうする。ふつうに開くと post-create が ERROR で止まる

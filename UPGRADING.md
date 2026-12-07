@@ -1483,6 +1483,20 @@ files of its own beside them, which sgw never writes ([docs/template.md](docs/te
    version's, `compose.local.yml` is there, and devcontainer.json lists it
 4. Rebuild Container, then `sgw verify`; commit the new files
 
+Settings in `compose.local.yml` (or edits to sgw's compose files) that weaken isolation — any
+change to the gateway or sgw's sidecars; for another service, a file of the host's outside the
+project, another project's volume, privileges, networks, DNS or ports — are shown before `sgw recreate`, `sgw restart` and `sgw update --apply`
+act, and asked about on the host; without a terminal the command stops and prints the
+`--approve <hash>` to add. The approval is signed with a key only the host has
+(`~/.config/sgw/approvals.key`, made on first need) and kept in the gateway's data volume; it is
+asked again only when the settings change. `sgw verify` fails on settings not approved, and on a
+running container not made from the files as they are now
+([docs/template.md](docs/template.md#settings-that-weaken-isolation)). The first time after this
+update, a project whose compose files differ from this version's (an older template, a variable
+in `.env` the gateway reads, or `"8080:8080"` for the Web UI) is asked once, on each host.
+`sgw restart` and `sgw recreate` now stop when `docker compose config` cannot read the project's
+files.
+
 Also from this version:
 
 - A file of sgw's that is missing is written again by `sgw update --apply`. If you removed one on
@@ -1493,7 +1507,8 @@ Also from this version:
   ([docs/template.md](docs/template.md#your-own-changes)). `features` in particular has no place
   there: what a feature installs goes in `Dockerfile.local`.
 - `sgw update --apply` shows how devcontainer.json changes with `devcontainer.local.json` and
-  asks before it writes it; a script without a terminal adds `--accept-local`.
+  asks before it writes it; a script without a terminal adds `--accept-local`. What you confirm
+  is kept on the host, so on each host (and clone) it is asked once.
 - `sgw check` and `sgw recreate` name a file of sgw's edited by hand: a Rebuild Container uses it
   as it is.
 

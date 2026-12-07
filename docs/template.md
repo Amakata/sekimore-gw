@@ -115,6 +115,104 @@ Each goes in a file of the project's, beside sgw's; commit them.
 - **Steps after the container is created**: `scripts/post-create.local.sh`, run at the end of
   post-create.sh (with its own interpreter when it is executable, else with `sh`).
 
+## Settings that weaken isolation
+
+`compose.local.yml` may change anything, the gateway included. What it changes that weakens
+isolation is shown, and asked about on this host, before `sgw recreate`, `sgw restart` and
+`sgw update --apply` act:
+
+- the gateway (`sekimore-gw`) and sgw's other services but dev (`sekimore-github`, say): any
+  setting that is not as in sgw's own files, added or removed
+- dev and every other service:
+  - a file of the host's, outside the project's root (links resolved): a bind, a volume on a
+    device, an `env_file`, the file of a `secrets` / `configs` entry or a host environment
+    variable it reads, a build's context, extra context or Dockerfile. A bind into the project
+    that a link takes out of it counts even when sgw's files have it
+  - a volume that is not the project's own: one with a `name`, `external`, or on a driver
+    (another project's gateway data or Claude login, say)
+  - any setting but the plain ones (image, command, entrypoint, environment, user, working
+    directory, labels, restart, healthcheck, `depends_on`, resource limits and the like):
+    `privileged`, capabilities, devices, `gpus`, `pid`, `network_mode`, `security_opt`, DNS and
+    `extra_hosts`, ports, `logging`, `deploy`, `provider` (a program run on the host),
+    `use_api_socket`, `post_start` / `pre_stop`, `pull_policy`, and any key Compose adds later;
+    a removed one counts too. Of a build: anything but its context, Dockerfile, args, target, labels, tags and
+    platforms
+  - its networks (an alias or a fixed address included)
+  - an `image` or a build tag by the name of one of sgw's images (anything under
+    `ghcr.io/amakata/`): built here, it is what the gateway would start from
+  - the gateway's volumes
+- the networks' definitions
+- a variable of the host's environment the project's files put in (`${NAME}`, or a bare `NAME`
+  in `environment` or a build's `args`), beyond the ones sgw's files use: one set on the host
+  wins over `.env`. Its value is shown and recorded only as `(hidden <tag>)`, wherever it lands
+- a service of your own that is only on `internal-net`, as it is, with none of the above (a
+  database, say) is not asked about
+
+They are compared with sgw's own files at the project's pins (`docker compose config` of both),
+so an edit to sgw's files counts the same. Every profile is read, and the files each running
+container was made with too (a Rebuild Container with a file added in devcontainer.json), but
+not the overlays Dev Containers writes outside the project (`docker-compose.devcontainer.build-*`
+and `…containerFeatures-*`): what they add comes from devcontainer.json, which sgw checks against
+what it wrote, and their paths change at every Rebuild. sgw's files are read with no variable of the project's
+`.env` but `DEVCONTAINER_ID`, and that one as this host first saw it: a variable `.env` sets for
+the gateway (`SEKIMORE_AGENT_SOCK`, say) is a difference, asked once. One line a setting, what
+goes (`-`) above what comes (`+`), control characters shown as `\u{1b}`:
+
+```
+Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
+  - sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+  + sekimore-gw ports {"mode":"ingress","protocol":"tcp","published":"8080","target":8080}
+Approve these settings for example? [y/N]
+```
+
+- The approval is signed with a key only this host has: `~/.config/sgw/approvals.key`
+  (`$XDG_CONFIG_HOME/sgw/` when set), made the first time it is needed, mode 0600, mounted
+  nowhere. It is kept in the gateway's data volume and in the audit log (who approved, the
+  settings, the hash), and asked again only when the settings change
+- A row in the gateway's database without this host's signature for this project is no
+  approval: dev can reach that database, and can work out the hash, but not the signature
+- Without a terminal the command stops and names the step: the same command with
+  `--approve <hash>` (24 hex digits, or the whole hash; the 12 shown in the heading are not
+  enough). `sgw update --yes` does not approve
+- `sgw verify` fails on settings not approved, warns on approved ones, and fails when a
+  running container was not made from the compose files as they are now (a Rebuild Container
+  with other files, say)
+- Nothing beyond sgw's own files: nothing is shown or asked
+- sgw reads the approvals with a container of its own on the data volume sgw's files give the
+  gateway, never from the running gateway, and only while the running gateway's `/data` is that
+  volume. One that cannot be read is no approval
+
+Beside the key, sgw also keeps (signed) what it wrote for each project and the
+`devcontainer.local.json` you confirmed. `sgw update` shows a change against that, not against
+devcontainer.json on disk, so files written in dev to agree with each other are still shown and
+asked about; `sgw check` and `sgw recreate` say when they are not as confirmed or written on this
+host, and when there is no record (or one this host's key did not sign). On another host (or
+another clone) the first `sgw update --apply` asks once.
+
+After `recreate` and `restart` act, sgw checks again, and checks that what runs was made from
+the files as they are (files changed while `up` read them, and put back, fail the command), and
+that the gateway and the sidecars run images their registry gave (one built or tagged on this
+host fails it). `sgw verify` checks the same. Before acting, the tags sgw's services run must be
+their registry's too: one that is not is pulled, and nothing is done when the pull does not put
+it back.
+Docker is run from `/`, never from the project. The approvals are read with sgw's gateway image
+by its registry's digest (`--pull never`): one built or tagged on this host is pulled once and
+never run as it is.
+
+To withdraw every approval of this host, delete `~/.config/sgw/approvals.key`: no row holds
+without it, and the next `recreate` asks again.
+
+Not covered:
+
+- a change only to a top-level setting a running container's config hash does not take in (a
+  network or volume definition) is not seen by `sgw verify`'s drift check, only by the next
+  `recreate`
+- an approval deleted on the host's side can be put back by dev from the audit log or an old
+  copy of the database (it is still signed for the same settings)
+- a Rebuild Container (which does not go through sgw) with a devcontainer.json or compose file
+  that binds `~/.config/sgw` hands dev the key. sgw warns on a devcontainer.json not as it wrote
+  it (`sgw check`); the macOS keychain is no way out, as it asks at every build without a Team ID
+
 ## Worth knowing
 
 - VS Code must start without `SSH_AUTH_SOCK`, which is what `sgw open` does. Opened the usual way, post-create stops with an ERROR

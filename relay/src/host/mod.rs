@@ -8,10 +8,12 @@
 //! Stage 1 of the design (doc: design/sgw-host.md): the skeleton, the operations, the terminal.
 //! `verify`, `init` and `update` follow in their own pull requests.
 
+pub mod approvals;
 pub mod cli;
 pub mod docker;
 pub mod groups;
 pub mod history;
+pub mod hostkey;
 pub mod local;
 pub mod migrate;
 pub mod open;
