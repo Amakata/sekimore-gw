@@ -177,10 +177,15 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   untranslated name. Only custom fields (`customfield_<digits>`). A name Jira does not have, one two
   fields have, or two entries for one field refuse the target's `show` and listings with
   `sgw check`, which says which (with the ids where two fields share a name).
-- `issue show` (every format) adds `Name: value` after the standard fields; each listed issue adds
-  ` | Name: value` before `[type] summary` (one line, `|` as `/`, at most 80 characters).
-  `--json`: `custom_fields`, each `id`, `name`, `value`, `text`, and `outside_target` (a count) when
-  it named issues outside the target.
+- `issue show` (every format) adds `Name: value` after the standard fields. A text field of more
+  than one line, or Cloud's rich text, is a block of its own after the description (`## Field:
+  Name`; in `text`, `field Name:`), rendered as the description is, in `--json` too. Each listed
+  issue adds ` | Name: value` before `[type] summary`; a value longer than 80 characters, with
+  `|` or a control character, is only counted (`(103 characters; issue show has it)`, `(4 lines;
+  …)`): masking runs after the sidecar, on lines, and a value cut or joined could hide a secret
+  from it. `--json`: `custom_fields`, each `id`, `name`, `value`, `text`, and `outside_target` (a
+  count) when it named issues outside the target; a listing gives a value of several lines as
+  `null`, with the count as its text.
 - Values by the field's schema (as remembered; to check on real instances): number, date and text
   as Jira gives them (Cloud's rich text as plain text); an option by its value (`Parent / Child`
   for a cascading one); a person as `name (id)` (Cloud's `accountId`, Data Center's user name); a
@@ -223,7 +228,8 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   JSON object or list (`Team={"id": "10401"}`) is sent as it is, except to an issue field, which
   takes a key only. Text and dates are always sent as text. **Behaviour change:** `parent`, where
   `fields` names it, is held to the target the same way (a key or `{"key": …}`, sent as
-  `{"key": …}`). A cascading select takes JSON (`{"value": "Parent", "child": {"value": "Child"}}`).
+  `{"key": …}`). A `customfield_…` that Jira's field list does not have is refused.
+  A cascading select takes JSON (`{"value": "Parent", "child": {"value": "Child"}}`).
 - A custom field in `fields` is no longer shown by `issue show` through the generic path (its raw
   value could be an issue key outside the target); name it in `read_fields` to see it.
 

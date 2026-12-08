@@ -1041,12 +1041,15 @@ fn listed(issue: &Value, custom: &[(fields::Field, fields::Shown)]) -> Value {
     for (field, shown) in custom {
         line.push_str(&format!(
             " | {}: {}",
-            short(&field.name),
+            name_line(&field.name),
             short(&shown.text)
         ));
     }
     if !custom.is_empty() {
-        v["custom_fields"] = custom_json(custom);
+        v["custom_fields"] = custom_json(custom, &|_, sh| {
+            let lines = sh.text.lines().count();
+            (lines > 1).then(|| (Value::Null, elsewhere(lines, "lines")))
+        });
     }
     line.push_str(&format!(
         " | [{}] {}",
@@ -1056,6 +1059,11 @@ fn listed(issue: &Value, custom: &[(fields::Field, fields::Shown)]) -> Value {
     // one line, whatever a summary or a name holds
     v["line"] = Value::from(line.replace(|c: char| c.is_control(), " "));
     v
+}
+
+/// #720: text without the characters a line drops ([`markdown::hidden`]); line breaks kept.
+fn unhidden_text(v: &str) -> String {
+    v.chars().filter(|c| !markdown::hidden(*c)).collect()
 }
 
 /// #720: a value's strings without the characters a line drops ([`markdown::hidden`]); line
@@ -1083,26 +1091,55 @@ fn custom_value(v: &str) -> String {
     out
 }
 
-/// #720: a custom field's value in a listing's line: one line, no `|` (the line's separator), at
-/// most 80 characters.
+/// #720: a custom field's value in a listing's line, as it is when it is one short line. Masking
+/// runs after the sidecar, on lines (#727): a value cut, joined onto one line or with its `|`
+/// changed could carry a secret the masker no longer finds, so such a value is only counted.
 fn short(v: &str) -> String {
-    let one = one_line(v).replace('|', "/");
-    if one.chars().count() <= 80 {
-        return one;
+    let lines = v.lines().count();
+    if lines > 1 {
+        return elsewhere(lines, "lines");
     }
-    let mut out: String = one.chars().take(79).collect();
-    out.push('…');
-    out
+    let n = v.chars().count();
+    if n > 80 || v.contains('|') || v.chars().any(char::is_control) {
+        return elsewhere(n, "characters");
+    }
+    v.chars().filter(|c| !markdown::hidden(*c)).collect()
 }
 
+/// #720: what a listing says in place of a value `issue show` has.
+fn elsewhere(n: usize, what: &str) -> String {
+    format!("({n} {what}; issue show has it)")
+}
+
+/// #720: a custom field's name in a listing's line: one line, no `|` (the line's separator). A
+/// name is the operator's Jira's, not a value to mask.
+fn name_line(v: &str) -> String {
+    one_line(v).replace('|', "/")
+}
+
+/// #720: whether a custom field's value is shown as a block of its own in `issue show`, as the
+/// description is: rich text (Cloud's ADF) or text of more than one line. Masking reads tables
+/// and code blocks line by line, so such a value is never joined onto one line.
+fn is_block(f: &fields::Field, raw: &Value) -> bool {
+    f.kind == fields::Kind::Text
+        && (raw.is_object() || raw.as_str().is_some_and(|s| s.lines().count() > 1))
+}
+
+/// #720: another value and text for a custom field in `--json` ([`custom_json`]).
+type Instead<'a> = dyn Fn(&fields::Field, &fields::Shown) -> Option<(Value, String)> + 'a;
+
 /// #720: the custom fields of an issue as `--json` has them: id, the name Jira shows, the value
-/// by its type, and the text a line shows.
-fn custom_json(custom: &[(fields::Field, fields::Shown)]) -> Value {
+/// by its type, and its text, line breaks kept. `instead` gives another value and text for a
+/// field (a block as `show` renders it, a count in a listing).
+fn custom_json(custom: &[(fields::Field, fields::Shown)], instead: &Instead<'_>) -> Value {
     Value::Array(
         custom
             .iter()
             .map(|(f, sh)| {
-                let mut v = json!({"id": f.id, "name": f.name, "value": unhidden(&sh.value), "text": one_line(&sh.text)});
+                let (value, text) = instead(f, sh)
+                    .unwrap_or_else(|| (unhidden(&sh.value), unhidden_text(&sh.text)));
+                let mut v =
+                    json!({"id": f.id, "name": one_line(&f.name), "value": value, "text": text});
                 if sh.outside > 0 {
                     v["outside_target"] = json!(sh.outside);
                 }
@@ -2097,8 +2134,10 @@ impl Jira {
             .inside_keys(&api, &t, types.as_ref(), &custom_keys(&[&issue], &read))
             .await?;
         let custom = custom_of(&issue, &read, &inside);
+        let raw_of = |fd: &fields::Field| &f[fd.id.as_str()];
         let custom_rows: Vec<(String, String)> = custom
             .iter()
+            .filter(|(fd, _)| !is_block(fd, raw_of(fd)))
             .map(|(fd, sh)| (one_line(&fd.name), custom_value(&sh.text)))
             .collect();
         let body = |v: &Value| match format {
@@ -2110,6 +2149,12 @@ impl Jira {
             }
             Format::Raw => serde_json::to_string_pretty(v).unwrap_or_default(),
         };
+        // #720: the rich or multi-line text fields, each a block, as the description
+        let custom_blocks: Vec<(String, String)> = custom
+            .iter()
+            .filter(|(fd, _)| is_block(fd, raw_of(fd)))
+            .map(|(fd, _)| (one_line(&fd.name), body(raw_of(fd))))
+            .collect();
         let line = |v: &str| one_line(v);
         let names = |k: &str| {
             f[k].as_array()
@@ -2259,6 +2304,12 @@ impl Jira {
                 "\n## Description\n\n{}\n",
                 body(&f["description"])
             ));
+            for (k, b) in &custom_blocks {
+                text.push_str(&format!(
+                    "\n## Field: {}\n\n{b}\n",
+                    markdown::escape_text(k)
+                ));
+            }
             for (title, xs) in &lists {
                 text.push_str(&format!("\n## {title}\n\n"));
                 for x in xs {
@@ -2314,6 +2365,9 @@ impl Jira {
                 text.push_str(&format!("{k}: {val}\n"));
             }
             text.push_str(&format!("\ndescription:\n{}\n", body(&f["description"])));
+            for (k, b) in &custom_blocks {
+                text.push_str(&format!("\nfield {k}:\n{b}\n"));
+            }
             for (title, xs) in &lists {
                 text.push_str(&format!("\n{}:\n", title.to_lowercase()));
                 for x in xs {
@@ -2356,7 +2410,12 @@ impl Jira {
         });
         data["attachments"] = attachments_value;
         if !custom.is_empty() {
-            data["custom_fields"] = custom_json(&custom);
+            data["custom_fields"] = custom_json(&custom, &|fd, _| {
+                is_block(fd, raw_of(fd)).then(|| {
+                    let b = body(raw_of(fd));
+                    (Value::String(b.clone()), b)
+                })
+            });
         }
         data["text"] = Value::String(text);
         // #701: how to read the comments before and after these: numbers only; the format when
@@ -2735,7 +2794,7 @@ impl Jira {
                 "assignee" => json!({"name": value}),
                 n if rich.iter().any(|r| r == n) => api.body_text(value),
                 // an issue's parent: one in the target, as an Epic Link's; a key, or `{"key": …}`
-                "parent" => {
+                n if n.eq_ignore_ascii_case("parent") => {
                     let given: Value = serde_json::from_str(value)
                         .unwrap_or_else(|_| Value::String(value.trim().to_string()));
                     let key = given
@@ -2756,14 +2815,21 @@ impl Jira {
                     let ty = types.as_ref().and_then(Option::as_ref);
                     let now =
                         Self::issue_in_target(api, t, ty, &key, &format!("--set {set:?}")).await?;
-                    json!({"key": now})
+                    out.insert("parent".into(), json!({"key": now}));
+                    continue;
                 }
                 n if n.starts_with("customfield_") => {
+                    // a field Jira does not list has no type to hold a value to
                     let kind = cat
                         .iter()
                         .find(|f| f.id == n)
                         .map(|f| f.kind.clone())
-                        .unwrap_or_default();
+                        .ok_or_else(|| {
+                            err(
+                                StatusCode::BAD_REQUEST,
+                                format!("--set {set:?}: Jira lists no field {n}; ask a human to check the target's fields with `sgw check`"),
+                            )
+                        })?;
                     let field = cat
                         .iter()
                         .find(|f| f.id == n)

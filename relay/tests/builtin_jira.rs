@@ -4427,14 +4427,23 @@ async fn custom_fields_are_shown_by_name_and_type() {
         };
         let (code, md, err) = sgw_agent(&cli, &show("OPS-1", &[])).await;
         assert_eq!(code, 0, "{err}");
-        let rows = format!("- updated: 2026-12-01T00:00:00.000+0000\n- Story Points: 5.0\n- Epic Link: OPS-3\n- Sprint: Sprint 1 (closed), Sprint 2 (active)\n- チーム: Alpha\n- Reviewer: {rae}\n- Due Day: 2026-12-24\n- Notes: a | b c\n\n## Description");
+        let rows = format!("- updated: 2026-12-01T00:00:00.000+0000\n- Story Points: 5.0\n- Epic Link: OPS-3\n- Sprint: Sprint 1 (closed), Sprint 2 (active)\n- チーム: Alpha\n- Reviewer: {rae}\n- Due Day: 2026-12-24\n\n## Description");
         assert!(md.contains(&rows), "cloud {cloud}: {md}");
+        // a text of two lines: a block of its own, as the description
+        assert!(
+            md.contains("\n## Field: Notes\n\na | b\nc\n"),
+            "cloud {cloud}: {md}"
+        );
         assert_eq!(custom_leak(&md), None, "{md}");
 
         let (code, text, err) = sgw_agent(&cli, &show("OPS-1", &["--format", "text"])).await;
         assert_eq!(code, 0, "{err}");
-        let rows = format!("Story Points: 5.0\nEpic Link: OPS-3\nSprint: Sprint 1 (closed), Sprint 2 (active)\nチーム: Alpha\nReviewer: {rae}\nDue Day: 2026-12-24\nNotes: a | b c\n\ndescription:");
+        let rows = format!("Story Points: 5.0\nEpic Link: OPS-3\nSprint: Sprint 1 (closed), Sprint 2 (active)\nチーム: Alpha\nReviewer: {rae}\nDue Day: 2026-12-24\n\ndescription:");
         assert!(text.contains(&rows), "cloud {cloud}: {text}");
+        assert!(
+            text.contains("\nfield Notes:\na | b\nc\n"),
+            "cloud {cloud}: {text}"
+        );
 
         let (code, js, err) = sgw_agent(&cli, &show("OPS-1", &["--json"])).await;
         assert_eq!(code, 0, "{err}");
@@ -4492,7 +4501,7 @@ async fn custom_fields_are_shown_by_name_and_type() {
         let (code, out, err) =
             sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
         assert_eq!(code, 0, "{err}");
-        let one = format!("OPS-1 Open | Medium | unassigned | updated 2026-12-01T00:00:00.000+0000 | Story Points: 5.0 | Epic Link: OPS-3 | Sprint: Sprint 1 (closed), Sprint 2 (active) | チーム: Alpha | Reviewer: {rae} | Due Day: 2026-12-24 | Notes: a / b c | [Task] summary of OPS-1");
+        let one = format!("OPS-1 Open | Medium | unassigned | updated 2026-12-01T00:00:00.000+0000 | Story Points: 5.0 | Epic Link: OPS-3 | Sprint: Sprint 1 (closed), Sprint 2 (active) | チーム: Alpha | Reviewer: {rae} | Due Day: 2026-12-24 | Notes: (2 lines; issue show has it) | [Task] summary of OPS-1");
         assert!(out.contains(&one), "cloud {cloud}: {out}");
         assert!(
             out.contains("OPS-4 Open | Medium | unassigned | updated 2026-12-01T00:00:00.000+0000 | Story Points:  | Epic Link: an issue outside the target |"),
@@ -5127,7 +5136,7 @@ async fn a_missing_issue_in_a_custom_field_does_not_hide_the_others() {
 #[tokio::test]
 async fn a_parent_is_written_only_within_the_target() {
     for cloud in [true, false] {
-        let extra = "        ops-p: { project: OPS, read_exclude_labels: [secret], fields: [parent, customfield_10303], allow: [read, update] }\n";
+        let extra = "        ops-p: { project: OPS, read_exclude_labels: [secret], fields: [parent, Parent, customfield_10303, customfield_10399], allow: [read, update] }\n";
         let r = custom_run(cloud, extra).await;
         let cli = agent_cli(&r.f).await;
         let cli = &cli;
@@ -5166,10 +5175,123 @@ async fn a_parent_is_written_only_within_the_target() {
             "{answers:?}"
         );
         assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        let (code, _, err) = update("customfield_10399=x".into()).await;
+        assert_ne!(code, 0);
+        assert!(
+            err.contains("Jira lists no field customfield_10399"),
+            "{err}"
+        );
+        let (code, _, err) = update("Parent=OTHER-1".into()).await;
+        assert_ne!(code, 0);
+        assert!(err.contains("not an issue in the target ops-p"), "{err}");
         let (code, _, err) = update("parent=not a key".into()).await;
         assert_ne!(code, 0);
         assert!(err.contains("parent takes an issue key"), "{err}");
         assert_eq!(writes(&r).len(), before);
+    }
+}
+
+/// #720 review: masking runs after the sidecar, line by line (#727). A secret in a listed value
+/// past 80 characters is not cut into a prefix the masker would miss: the value is only counted
+/// there, and `issue show` has it masked. A Cloud paragraph field holding a table with a Password
+/// column is a block of its own in `show` (Markdown, text, `--json`), so the table's rule masks
+/// the cell; a listing only counts its lines.
+#[tokio::test]
+async fn custom_field_secrets_are_masked_where_cut_or_tabled() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    let token = format!(
+        "ghp_{}",
+        "A1b2C3d4E5".repeat(4).chars().take(36).collect::<String>()
+    );
+    for cloud in [true, false] {
+        let r = custom_run(cloud, "  redact: secrets\n").await;
+        {
+            let mut j = r.jira.lock().unwrap();
+            let f = &mut j.issues.get_mut("OPS-1").unwrap()["fields"];
+            // the token from character 60: an 80-character cut would leave its first 20
+            f["customfield_10303"] = json!(format!("{} {token} end", "x".repeat(58)));
+        }
+        let cli = agent_cli(&r.f).await;
+        let (code, out, err) =
+            sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("| Notes: (103 characters; issue show has it) |"),
+            "{out}"
+        );
+        assert!(!out.contains("ghp_"), "{out}");
+        for more in [&[][..], &["--format", "text"], &["--json"]] {
+            let (code, out, err) = sgw_agent(
+                &cli,
+                &[
+                    &[
+                        "jira", "issue", "show", "--target", "ops-cf", "--key", "OPS-1",
+                    ][..],
+                    more,
+                ]
+                .concat(),
+            )
+            .await;
+            assert_eq!(code, 0, "{err}");
+            assert!(
+                !out.contains("A1b2C3d4") && out.contains(PLACEHOLDER),
+                "{more:?}: {out}"
+            );
+        }
+        let (code, out, _) = sgw_agent(
+            &cli,
+            &["jira", "issue", "list", "--target", "ops-cf", "--json"],
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert!(!out.contains("A1b2C3d4"), "{out}");
+    }
+
+    // Cloud: a paragraph field in ADF holding a table, one column a password
+    let r = {
+        let extra = "        ops-acc: { project: OPS, read_fields: [Accounts], allow: [read] }\n";
+        let r2 = custom_run(true, &format!("{extra}  redact: secrets\n")).await;
+        {
+            let mut j = r2.jira.lock().unwrap();
+            j.field_list.push(json!({"id": "customfield_10311", "name": "Accounts", "custom": true,
+                "schema": {"type": "string", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textarea", "customId": 10311}}));
+            let cell = |t: &str, head: bool| {
+                json!({"type": if head { "tableHeader" } else { "tableCell" },
+                "content": [{"type": "paragraph", "content": [{"type": "text", "text": t}]}]})
+            };
+            let row = |a: &str, b: &str, head: bool| json!({"type": "tableRow", "content": [cell(a, head), cell(b, head)]});
+            j.issues.get_mut("OPS-1").unwrap()["fields"]["customfield_10311"] = json!({
+                "type": "doc", "version": 1,
+                "content": [{"type": "table", "content": [
+                    row("User", "Password", true),
+                    row("svc", "Tr0ub4dor&3x", false),
+                ]}]
+            });
+        }
+        r2
+    };
+    let cli = agent_cli(&r.f).await;
+    let show = [
+        "jira", "issue", "show", "--target", "ops-acc", "--key", "OPS-1",
+    ];
+    for more in [&[][..], &["--format", "text"], &["--json"]] {
+        let (code, out, err) = sgw_agent(&cli, &[&show[..], more].concat()).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(!out.contains("Tr0ub4dor"), "{more:?}: {out}");
+        assert!(out.contains("svc"), "{more:?}: {out}");
+    }
+    let (code, md, _) = sgw_agent(&cli, &show).await;
+    assert_eq!(code, 0);
+    assert!(md.contains("\n## Field: Accounts\n"), "{md}");
+    for more in [&[][..], &["--json"]] {
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[&["jira", "issue", "list", "--target", "ops-acc"][..], more].concat(),
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(!out.contains("Tr0ub4dor"), "{out}");
+        assert!(out.contains("lines; issue show has it)"), "{out}");
     }
 }
 
@@ -5455,7 +5577,7 @@ async fn a_custom_field_value_keeps_the_markdown_rules() {
     for cloud in [true, false] {
         let r = custom_run(cloud, "").await;
         r.jira.lock().unwrap().issues.get_mut("OPS-1").unwrap()["fields"]["customfield_10303"] =
-            json!("<b>x</b>\u{202e}y\u{200b}z\n## Comments");
+            json!("<b>x</b>\u{202e}y\u{200b}z ## Comments");
         let cli = agent_cli(&r.f).await;
         let show = [
             "jira", "issue", "show", "--target", "ops-cf", "--key", "OPS-1",
@@ -5478,6 +5600,15 @@ async fn a_custom_field_value_keeps_the_markdown_rules() {
         for o in [&md, &text, &out] {
             assert!(!o.contains('\u{202e}') && !o.contains('\u{200b}'), "{o}");
         }
+        // two lines: a block, which takes no heading of its own
+        r.jira.lock().unwrap().issues.get_mut("OPS-1").unwrap()["fields"]["customfield_10303"] =
+            json!("<b>x</b>\u{202e}y\n## Comments");
+        let (code, md, err) = sgw_agent(&cli, &show).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(md.contains("\n## Field: Notes\n"), "{md}");
+        let sections = md.lines().filter(|l| l.starts_with("## Comments")).count();
+        assert_eq!(sections, 1, "{md}");
+        assert!(!md.contains('\u{202e}'), "{md}");
     }
 }
 

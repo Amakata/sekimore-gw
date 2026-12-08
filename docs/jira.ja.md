@@ -161,10 +161,14 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   （`customfield_<数字>`）だけ。Jira に無い名前、2 つのフィールドが持つ名前、1 つのフィールドを 2 度
   挙げたものは、そのターゲットの `show` と一覧を拒否し、`sgw check` がどれかを言う（名前が重なる
   ときはその id も）。
-- `issue show`（どの形式でも）は標準フィールドのあとに `名前: 値` を出す。一覧の各課題は
-  `[種別] 要約` の前に ` | 名前: 値` を足す（1 行、`|` は `/`、80 文字まで）。`--json` では
-  `custom_fields`: 各 `id`、`name`、`value`、`text`、ターゲット外の課題を指していれば
-  `outside_target`（数）。
+- `issue show`（どの形式でも）は標準フィールドのあとに `名前: 値` を出す。2 行以上のテキストと
+  Cloud のリッチテキストは、説明のあとに独立したブロックにする（`## Field: 名前`、`text` では
+  `field 名前:`）。説明と同じく描画し、`--json` も同じ。一覧の各課題は `[種別] 要約` の前に
+  ` | 名前: 値` を足す。80 文字を超える値、`|` や制御文字を含む値は数だけ出す
+  （`(103 characters; issue show has it)`、`(4 lines; …)`）。マスキングはサイドカーのあとに行単位で
+  かかるので、切ったりつないだりした値では秘密を見落としうるため。`--json` では `custom_fields`:
+  各 `id`、`name`、`value`、`text`、ターゲット外の課題を指していれば `outside_target`（数）。
+  一覧では複数行の値を `null` にし、`text` に数を出す。
 - 値はフィールドのスキーマで読みやすくする（記憶による。実機で確かめる）: 数・日付・テキストは
   Jira のまま（Cloud のリッチテキストはプレーンテキスト）、選択肢はその値（連動は `親 / 子`）、
   人は `名前 (id)`（Cloud は `accountId`、Data Center はユーザー名）、バージョン・グループ・
@@ -205,6 +209,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   値なし（`Reviewer=`）は `null` を送る（消す）。テキストフィールドは除く。JSON のオブジェクトか
   リストに読める値（`チーム={"id": "10401"}`）はそのまま送る。課題フィールドはキーだけを受ける。テキストと日付は常に文字列で送る。**挙動の変更:** `fields` に
   `parent` があれば、同じくターゲットに照らす（キーか `{"key": …}`、送るのは `{"key": …}`）。
+  Jira のフィールド一覧にない `customfield_…` は拒否する。
   連動選択（cascading select）は JSON で渡す（`{"value": "Parent", "child": {"value": "Child"}}`）。
 - `fields` のカスタムフィールドは、`issue show` で汎用の形では出さなくなった（生の値がターゲット外の
   課題キーでありうるため）。見るには `read_fields` に挙げる。
