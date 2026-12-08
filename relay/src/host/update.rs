@@ -279,16 +279,22 @@ pub fn local_warnings(root: &Path) -> Vec<String> {
         }
     }
     use super::hostkey::RecordState;
+    let mut unread = false;
     let rec = match super::hostkey::record_state(root) {
         RecordState::Good(r) => Some(r),
         RecordState::Bad => {
             out.push(t("sgw.local.record_bad"));
             None
         }
+        RecordState::Unread(e) => {
+            out.push(tf("sgw.local.record_unread", &[("error", &e)]));
+            unread = true;
+            None
+        }
         RecordState::None => None,
     };
     // no record of the files sgw wrote here: what is on disk cannot be told from what dev wrote
-    if rec.as_ref().is_none_or(|r| r.files.is_empty()) {
+    if !unread && rec.as_ref().is_none_or(|r| r.files.is_empty()) {
         out.push(t("sgw.local.no_record"));
     }
     if let Some(rec) = rec {
