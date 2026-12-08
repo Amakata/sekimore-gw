@@ -152,15 +152,17 @@ pub const CONFIG_NAME_LINE: &str =
 fn from_sample(own: &str, sample: &str, name: &str) -> String {
     match own {
         ENV => sample.replacen(ENV_NAME_LINE, &format!("DEVCONTAINER_ID={name}\n"), 1),
+        // quoted: a directory named `2024` or `true` is a number or a boolean to YAML, and the
+        // relay reads the name as a string (`check_name`'s characters need no escaping)
         ".devcontainer/config/config.yml" => {
-            sample.replacen(CONFIG_NAME_LINE, &format!("    name: {name}\n"), 1)
+            sample.replacen(CONFIG_NAME_LINE, &format!("    name: \"{name}\"\n"), 1)
         }
         _ => sample.to_string(),
     }
 }
 
 /// The project's `.env`.
-pub const ENV: &str = ".devcontainer/.env";
+const ENV: &str = ".devcontainer/.env";
 
 /// What `init` did: the files, and the project's name.
 #[derive(Debug)]
@@ -404,6 +406,20 @@ mod tests {
         }
     }
 
+    /// #776: a directory YAML would read as a number, a boolean or null still names the relay's
+    /// project as a string: the config.yml init writes loads
+    #[test]
+    fn the_name_in_config_yml_is_read_as_a_string() {
+        for name in ["2024", "1.0", "true", "null", "app"] {
+            let tmp = tempfile::tempdir().unwrap();
+            write(tmp.path(), name, false, None, false).unwrap();
+            let path = tmp.path().join(".devcontainer/config/config.yml");
+            let loaded = crate::config::load(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let relay = loaded.gateway.relay.expect("the sample's relay section");
+            assert_eq!(relay.project.name, name);
+        }
+    }
+
     #[test]
     fn init_writes_everything_once_and_refuses_the_second_time() {
         use std::os::unix::fs::PermissionsExt;
@@ -430,7 +446,7 @@ mod tests {
             std::fs::read_to_string(tmp.path().join(".devcontainer/config/config.yml")).unwrap(),
             std::fs::read_to_string(tmp.path().join(".devcontainer/config/config.sample.yml"))
                 .unwrap()
-                .replace(CONFIG_NAME_LINE, "    name: app\n"),
+                .replace(CONFIG_NAME_LINE, "    name: \"app\"\n"),
         );
         assert_eq!(
             std::fs::read_to_string(tmp.path().join(ENV)).unwrap(),

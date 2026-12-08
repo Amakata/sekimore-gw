@@ -1452,10 +1452,10 @@ fn volumes_own(ctx: &mut Ctx) -> anyhow::Result<()> {
     }
     for f in &foreign {
         ctx.warn(&format!(
-            "volume {} belongs to compose project {}, not to this one ({project}): another project with the same DEVCONTAINER_ID shares it{}. Give this project a DEVCONTAINER_ID of its own in .devcontainer/.env, then: sgw recreate",
+            "volume {} was made by compose project {}, not by this one ({project}){}. If another project with the same DEVCONTAINER_ID uses it, give this project a DEVCONTAINER_ID of its own in .devcontainer/.env, then: sgw recreate (after this project's directory was renamed, it is this project's own)",
             f.volume,
             f.owner,
-            if f.gateway_data { ", and with it the gateway's data" } else { "" }
+            if f.gateway_data { ": it holds the gateway's data" } else { "" }
         ));
     }
     Ok(())

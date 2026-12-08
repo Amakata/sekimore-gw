@@ -2663,7 +2663,7 @@ fn init_on_trixie_differs_from_the_plain_template_only_in_the_base_tag() {
         // #776: the project's name is each directory's own
         assert_eq!(
             read(&plain, p),
-            read(&trixie, p).replace("    name: trixie\n", "    name: plain\n"),
+            read(&trixie, p).replace("    name: \"trixie\"\n", "    name: \"plain\"\n"),
             "{p}"
         );
     }
@@ -8600,7 +8600,11 @@ fn init_gives_each_project_a_name_of_its_own() {
     let relay_name = |dir: &Path| {
         let c = std::fs::read_to_string(dir.join(".devcontainer/config/config.yml")).unwrap();
         let at = c.find("  project:\n    name: ").unwrap() + "  project:\n    name: ".len();
-        c[at..].lines().next().unwrap().to_string()
+        let line = c[at..].lines().next().unwrap();
+        line.strip_prefix('"')
+            .and_then(|l| l.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("quoted: {line}"))
+            .to_string()
     };
     let mut names = Vec::new();
     for (dir, want) in [
@@ -8754,7 +8758,7 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
         block,
         [
             format!("== {title}"),
-            "WARN: volume gateway-data-app belongs to compose project other_devcontainer, not to this one (proj_devcontainer): another project with the same DEVCONTAINER_ID shares it, and with it the gateway's data. Give this project a DEVCONTAINER_ID of its own in .devcontainer/.env, then: sgw recreate".to_string(),
+            "WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data. If another project with the same DEVCONTAINER_ID uses it, give this project a DEVCONTAINER_ID of its own in .devcontainer/.env, then: sgw recreate (after this project's directory was renamed, it is this project's own)".to_string(),
         ],
         "{stdout}"
     );
@@ -8762,8 +8766,8 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
     assert_eq!(block.len(), 2, "{stdout}");
     assert!(
         block[1].starts_with(
-            "WARN: volume docker-store-app belongs to compose project other_devcontainer"
-        ) && block[1].contains("shares it. Give"),
+            "WARN: volume docker-store-app was made by compose project other_devcontainer, not by this one (proj_devcontainer). If another"
+        ),
         "{stdout}"
     );
     // this stack's own, none of compose's, and one gone: the item passes, on one line
@@ -8791,7 +8795,7 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("WARN: volume gateway-data-app belongs to compose project other_devcontainer, not to this one (proj_devcontainer)"),
+        stderr.contains("WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data."),
         "{stderr}"
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("gateway-data-app"));
