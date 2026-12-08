@@ -4300,6 +4300,18 @@ fn custom_field_list(cloud: bool) -> Vec<Value> {
             Some("Helpers"),
             json!({"type": "array", "items": "user", "custom": format!("{sys}multiuserpicker"), "customId": 10308}),
         ),
+        f(
+            "customfield_10309",
+            "Release",
+            None,
+            ty("version", &format!("{sys}version"), 10309),
+        ),
+        f(
+            "customfield_10310",
+            "Home",
+            None,
+            ty("project", &format!("{sys}project"), 10310),
+        ),
     ]
 }
 
@@ -4308,7 +4320,7 @@ const CF_TARGETS: &str = "        ops-cf: { project: OPS, read_exclude_labels: [
         ops-bad: { project: OPS, read_fields: [Nope, dup], allow: [read] }
         ops-w: { project: OPS, fields: [customfield_10106, customfield_10304, customfield_10305], allow: [read, update] }
         ops-multi: { project: OPS, read_fields: [Platforms, Helpers, チーム], allow: [read] }
-        ops-cw: { project: OPS, read_exclude_labels: [secret], fields: [customfield_10106, customfield_10300, customfield_10301, customfield_10302, customfield_10303, customfield_10307, customfield_10308, customfield_10014, customfield_10020], create_types: [Task], allow: [read, update, create] }
+        ops-cw: { project: OPS, read_exclude_labels: [secret], fields: [customfield_10106, customfield_10300, customfield_10301, customfield_10302, customfield_10303, customfield_10307, customfield_10308, customfield_10014, customfield_10020, customfield_10309, customfield_10310], create_types: [Task], allow: [read, update, create] }
 ";
 
 /// #720: OPS-1 with a value in each custom field (shapes as remembered: Cloud's sprints are
@@ -4574,11 +4586,13 @@ async fn read_fields_are_resolved_and_sgw_check_names_what_is_wrong() {
         );
         assert!(!e.message.contains("target ops-cf"), "{}", e.message);
         // the field list is read once for every target
-        let lists = seen(&r)
+        let before = seen(&r).len();
+        r.sidecar.verify("case-jira").await.unwrap_err();
+        let lists = seen(&r)[before..]
             .iter()
             .filter(|s| s.path.ends_with("/field"))
             .count();
-        assert!(lists >= 1);
+        assert_eq!(lists, 1);
     }
 }
 
@@ -4958,6 +4972,8 @@ async fn custom_fields_are_written_in_the_shape_their_type_takes() {
             ("Helpers=ann", "customfield_10308", json!([person("ann")])),
             ("Epic Link=OPS-3", "customfield_10014", json!("OPS-3")),
             ("Sprint=2", "customfield_10020", json!(2)),
+            ("Release=1.0", "customfield_10309", json!({"name": "1.0"})),
+            ("Home=OPS", "customfield_10310", json!({"key": "OPS"})),
         ];
         for (set, id, want) in &cases {
             let (code, _, err) = sgw_agent(
@@ -5034,8 +5050,15 @@ async fn custom_fields_are_written_in_the_shape_their_type_takes() {
         // an Epic Link outside the target (another project, excluded by label, missing): one
         // answer, on update and create
         let mut answers = Vec::new();
-        for key in ["OTHER-1", "OPS-2", "OPS-77"] {
-            let set = format!("Epic Link={key}");
+        for (key, by) in [
+            ("OTHER-1", "Epic Link"),
+            ("OPS-2", "Epic Link"),
+            ("OPS-77", "Epic Link"),
+            ("OTHER-1", "customfield_10014"),
+            ("OPS-2", "customfield_10014"),
+            ("OPS-77", "customfield_10014"),
+        ] {
+            let set = format!("{by}={key}");
             for cmd in [
                 vec![
                     "jira", "issue", "update", "--target", "ops-cw", "--key", "OPS-1",
@@ -5053,14 +5076,14 @@ async fn custom_fields_are_written_in_the_shape_their_type_takes() {
                 ],
             ] {
                 let (code, _, err) = sgw_agent(&cli, &[&cmd[..], &["--set", &set]].concat()).await;
-                answers.push((code, err.replace(key, "K")));
+                answers.push((code, err.replace(key, "K").replace(by, "F")));
             }
         }
         assert_ne!(answers[0].0, 0);
         assert!(
             answers[0]
                 .1
-                .contains("\"Epic Link=K\": not an issue in the target ops-cw"),
+                .contains("\"F=K\": not an issue in the target ops-cw"),
             "{answers:?}"
         );
         assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");

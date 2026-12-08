@@ -43,8 +43,10 @@ pub enum Kind {
     Date,
     Option,
     User,
-    /// A version, a group, a project: an object with a name
+    /// A version, a group: an object with a name
     Named,
+    /// A project: an object with a name, written by its key
+    Project,
     /// An issue (Epic Link, Parent Link): its key, held to the target
     Issue,
     Sprint,
@@ -69,7 +71,8 @@ fn kind_of(type_: &str, custom: &str) -> Kind {
         "date" | "datetime" => Kind::Date,
         "option" | "option-with-child" => Kind::Option,
         "user" => Kind::User,
-        "version" | "group" | "project" => Kind::Named,
+        "version" | "group" => Kind::Named,
+        "project" => Kind::Project,
         _ => Kind::Other,
     }
 }
@@ -315,7 +318,7 @@ pub fn show(kind: &Kind, v: &Value, inside: &dyn Fn(&str) -> bool) -> Shown {
             Value::String(s) => plain(s.clone(), v.clone()),
             _ => plain(NOT_SHOWN.into(), Value::Null),
         },
-        Kind::Named | Kind::Other => named_or_not(v),
+        Kind::Named | Kind::Project | Kind::Other => named_or_not(v),
     }
 }
 
@@ -432,7 +435,7 @@ fn sprint_part(inner: &str, key: &str) -> Option<String> {
 
 /// `--set` of a custom field: what Jira's `fields` gets for `value`, by the field's type (the
 /// shapes as remembered: an option `{"value": …}`, a person Cloud's `{"accountId": …}` or Data
-/// Center's `{"name": …}`, a version or group `{"name": …}`). A value that reads as a JSON object
+/// Center's `{"name": …}`, a version or group `{"name": …}`, a project `{"key": …}`). A value that reads as a JSON object
 /// or array is sent as it is (`customfield_…={"id": "10401"}`), except to an issue field; a JSON
 /// array of strings to a multi-value field is one value each. No value clears the field. An
 /// issue field's key is returned as text, to be held to the target first ([`Kind::issue`]);
@@ -474,6 +477,7 @@ fn one(kind: &Kind, value: &str, cloud: bool) -> Result<Value, String> {
         Kind::Option => json!({"value": v}),
         Kind::User if cloud => json!({"accountId": v}),
         Kind::User | Kind::Named => json!({"name": v}),
+        Kind::Project => json!({"key": v}),
         Kind::Issue => {
             if !valid_issue_key(v) {
                 return Err("takes an issue key (OPS-12)".into());

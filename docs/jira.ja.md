@@ -196,7 +196,8 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   | テキスト、日付 | `Notes=5`、`Due Day=2026-12-31` | `"5"`、`"2026-12-31"`（Cloud の段落フィールドは ADF） |
   | 選択肢 | `チーム=Beta` | `{"value": "Beta"}` |
   | ユーザー | `Reviewer=rae` | Cloud `{"accountId": "rae"}`、Data Center `{"name": "rae"}` |
-  | バージョン、グループ、プロジェクト | `Release=1.0` | `{"name": "1.0"}` |
+  | バージョン、グループ | `Release=1.0` | `{"name": "1.0"}` |
+  | プロジェクト | `Home=OPS` | `{"key": "OPS"}` |
   | 複数選択、複数ユーザー | `Platforms=Linux`、`Platforms=["Linux", "Mac, Intel"]` | 上の形のリスト。1 つずつ（カンマは値の一部） |
   | Epic Link、Parent Link | `Epic Link=OPS-12` | `"OPS-12"`。`--field` と同じく先に読んでターゲットに照らす |
   | スプリント、ほかの型 | `Sprint=2` | JSON に読めれば JSON、それ以外は文字列（これまでどおり） |

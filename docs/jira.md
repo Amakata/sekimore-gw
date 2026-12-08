@@ -213,7 +213,8 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   | text, date | `Notes=5`, `Due Day=2026-12-31` | `"5"`, `"2026-12-31"` (Cloud's paragraph field: ADF) |
   | option | `Team=Beta` | `{"value": "Beta"}` |
   | person | `Reviewer=rae` | Cloud `{"accountId": "rae"}`, Data Center `{"name": "rae"}` |
-  | version, group, project | `Release=1.0` | `{"name": "1.0"}` |
+  | version, group | `Release=1.0` | `{"name": "1.0"}` |
+  | project | `Home=OPS` | `{"key": "OPS"}` |
   | multi-select, multi-person | `Platforms=Linux`, `Platforms=["Linux", "Mac, Intel"]` | a list of the above, one each (a comma is part of a value) |
   | Epic Link, Parent Link | `Epic Link=OPS-12` | `"OPS-12"`, once read and held to the target as `--field`'s |
   | sprint, other types | `Sprint=2` | JSON when it reads as JSON, else text (as before) |
