@@ -403,7 +403,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.number = number;
                     req.first = limit;
                     req.last = last.unwrap_or(0);
-                    return call_and_print(&client, leaf, &req, json).await;
+                    return call_comments(&client, leaf, &req, json).await;
                 }
                 PrCmd::List {
                     state,
@@ -613,7 +613,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.number = number;
                     req.first = limit;
                     req.last = last.unwrap_or(0);
-                    return call_and_print(&client, leaf, &req, json).await;
+                    return call_comments(&client, leaf, &req, json).await;
                 }
                 IssueCmd::List {
                     state,
@@ -943,6 +943,43 @@ fn predates_652(raw: Option<&Value>) -> bool {
 
 /// 0.2.8: the read commands all share one shape — call, then print either the raw JSON or the
 /// human-readable message the relay already rendered.
+/// #778: `pr comments` / `issue comments`. A gateway that predates `--last` ignores it and reads
+/// the oldest: its answer carries no `window`, and printing it would show the oldest comments as
+/// the newest. With `--json` the array is printed as it always was, and a window that left
+/// comments out is said on stderr, where it cannot break what reads stdout.
+async fn call_comments(
+    client: &AgentClient,
+    path: &str,
+    req: &ApiRequest,
+    json: bool,
+) -> anyhow::Result<i32> {
+    let resp = client.call(path, req).await?;
+    if !resp.ok {
+        eprintln!("{NAME}: {}", resp.error.unwrap_or_default());
+        return Ok(1);
+    }
+    if req.last != 0 && resp.window.is_none() {
+        eprintln!("{NAME}: {OLDER_COMMENTS}");
+        return Ok(1);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp.raw)?);
+        if let Some(w) = resp.window.as_ref().filter(|w| w.more) {
+            eprintln!(
+                "{NAME}: more on GitHub: this is the {} {} of each kind",
+                w.end, w.count
+            );
+        }
+    } else if let Some(m) = &resp.message {
+        println!("{m}");
+    }
+    Ok(0)
+}
+
+/// #778: what an agent is told when the gateway would read the oldest comments for `--last`.
+const OLDER_COMMENTS: &str =
+    "the gateway doesn't support --last; it needs sekimore-gw 0.3.2-beta.8 or later";
+
 async fn call_and_print(
     client: &AgentClient,
     path: &str,

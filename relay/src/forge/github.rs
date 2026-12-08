@@ -14,7 +14,7 @@ use serde_json::Value;
 use url::Url;
 
 use super::{Answer, ForgeRelay, Grant, OpenPrError, OpenedPr, Query, ReleaseRef, Resolved};
-use crate::api::types::{ApiRequest, ApiResponse};
+use crate::api::types::{ApiRequest, ApiResponse, CommentPage};
 use crate::api::ApiError;
 use crate::github::{
     since_timestamp, CiLogPage, CommentItem, CommentWindow, GhError, GitHub, ListFilter,
@@ -297,6 +297,19 @@ fn comments_window(req: &ApiRequest) -> CommentWindow {
     }
 }
 
+/// #778: the window a comment read took, as the response carries it to the agent.
+fn comment_page(window: CommentWindow, more: bool) -> CommentPage {
+    let (end, count) = match window {
+        CommentWindow::Oldest(n) => ("oldest", n),
+        CommentWindow::Newest(n) => ("newest", n),
+    };
+    CommentPage {
+        end: end.into(),
+        count,
+        more,
+    }
+}
+
 /// #778: the comment list, and a closing line when a source held more than was read. Without it
 /// a window reads as the whole discussion, and the comments outside it as missing.
 fn comments_message(
@@ -363,9 +376,20 @@ async fn pr_comment(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
 }
 
 async fn pr_reply(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
-    gh.reply_to_review_comment(g, req.number, req.comment_id, &req.body)
+    let root = gh
+        .reply_to_review_comment(g, req.number, req.comment_id, &req.body)
         .await?;
-    Ok(ApiResponse::default())
+    // Said only when the answer went somewhere other than the id given
+    let message = (root != req.comment_id).then(|| {
+        format!(
+            "comment {} is a reply; answered in its conversation, on #{root}",
+            req.comment_id
+        )
+    });
+    Ok(ApiResponse {
+        message,
+        ..Default::default()
+    })
 }
 
 async fn pr_draft(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
@@ -684,17 +708,24 @@ async fn pr_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 /// three is a separate GitHub endpoint, and reading one of them misses most of a review.
 async fn pr_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let window = comments_window(req);
-    let (items, more) = gh.pull_request_comments(g, req.number, window).await?;
-    let msg = comments_message(
-        &items,
-        more,
+    let read = gh.pull_request_comments(g, req.number, window).await?;
+    let mut msg = comments_message(
+        &read.items,
+        read.more,
         window,
         format!("no comments on PR #{}", req.number),
     );
+    if read.threads_cut {
+        msg.push_str(
+            "\n(a line comment without a thread may be in a review conversation past the ones \
+             the relay reads; it can still be answered with pr reply)",
+        );
+    }
     Ok(ApiResponse {
         number: Some(req.number),
         message: Some(msg),
-        raw: serde_json::to_value(&items).ok(),
+        raw: serde_json::to_value(&read.items).ok(),
+        window: Some(comment_page(window, read.more)),
         ..ApiResponse::ok()
     })
 }
@@ -971,6 +1002,7 @@ async fn issue_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiR
         number: Some(req.number),
         message: Some(msg),
         raw: serde_json::to_value(&items).ok(),
+        window: Some(comment_page(window, more)),
         ..ApiResponse::ok()
     })
 }

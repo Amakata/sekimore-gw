@@ -211,6 +211,20 @@ pub struct ApiResponse {
     pub raw: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// #778: the window a comment read took. Its presence is what tells an agent that the
+    /// gateway knows `--last`: one that predates it ignores the field and reads the oldest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<CommentPage>,
+}
+
+/// #778: which end of a discussion a comment read took, how many of each source, and whether
+/// a source held more.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CommentPage {
+    /// `oldest` or `newest`
+    pub end: String,
+    pub count: u32,
+    pub more: bool,
 }
 
 impl ApiResponse {
