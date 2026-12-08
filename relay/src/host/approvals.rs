@@ -2,7 +2,8 @@
 //!
 //! A project's compose.local.yml may change anything, the gateway included. What it changes that
 //! weakens isolation is found by comparing the merged compose configuration (`docker compose
-//! config`) with sgw's own files at the project's pins (the baseline): per service, a list of
+//! config`) with sgw's own files at the project's pins (the baseline; #780: for the stack's
+//! files, as the template the project was given had them): per service, a list of
 //! settings, each one line (`sekimore-gw ports 0.0.0.0:8080->8080/tcp`), and the unsafe set is
 //! the flagged lines of the merged configuration the baseline does not have. `sgw recreate`,
 //! `restart` and `update --apply` show it and ask before acting; the approval is keyed by the
@@ -763,6 +764,9 @@ pub struct Unsafe {
     pub diff: Vec<String>,
     /// sha256 over the lines
     pub hash: String,
+    /// Said with the lines, not part of them: the baseline is not the template the project was
+    /// given, so they may hold sgw's own changes since
+    pub note: Option<String>,
 }
 
 impl Unsafe {
@@ -850,7 +854,12 @@ pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx)
     lines.sort();
     lines.dedup();
     let hash = crate::gateway::approvals::hash_of(&lines);
-    Unsafe { lines, diff, hash }
+    Unsafe {
+        lines,
+        diff,
+        hash,
+        note: None,
+    }
 }
 
 // ---- reading the two configurations ---------------------------------------------------------
@@ -964,6 +973,23 @@ fn approvals_home(baseline: &Value) -> (Option<String>, Option<String>) {
         .and_then(|m| m.get("source").and_then(Value::as_str))
         .map(|src| volume_name(baseline, src));
     (volume, image)
+}
+
+/// What to say when the stack's files are compared with this version's template, not the one
+/// the project was given: nothing when the record names this version (the same template).
+fn baseline_note(recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
+    let version = super::update::VERSION;
+    match recorded.map(|r| r.template.as_str()) {
+        Some(v) if v == version => None,
+        Some(v) if !v.is_empty() => Some(tf(
+            "sgw.approvals.baseline_unknown",
+            &[("given", v), ("version", version)],
+        )),
+        _ => Some(tf(
+            "sgw.approvals.baseline_unrecorded",
+            &[("version", version)],
+        )),
+    }
 }
 
 /// The project's pins, as `update --migrate` reads them: this sgw's version where a file pins
@@ -1090,8 +1116,26 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
         let next = matches!(files, Files::Next { .. });
         let mut baseline_files = Vec::new();
         let mut sgw_texts: Vec<String> = Vec::new();
+        // #780: the stack's files are compared with the template the project was given, or what
+        // sgw changed since reads as the project's. update --apply's next files are this
+        // version's, and so is their baseline. sgw.toml is in the workspace: dev can name an older
+        // release and write its files, and that release's settings are then not asked, as the
+        // pins it can write already make that release's gateway run
+        let recorded = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
+            .ok()
+            .map(|t| super::sgwtoml::SgwToml::parse(&t));
+        let mut note: Option<String> = None;
         for name in ["docker-compose.yml", "docker-compose.relay.yml"] {
-            let want = super::templates::template_of(&format!(".devcontainer/{name}"));
+            let path = format!(".devcontainer/{name}");
+            let given = if next {
+                None
+            } else {
+                super::history::given_template(&path, recorded.as_ref())
+            };
+            if !next && given.is_none() {
+                note = baseline_note(recorded.as_ref());
+            }
+            let want = given.unwrap_or_else(|| super::templates::template_of(&path));
             let text = super::update::render(want, &gw, &base, debian);
             sgw_texts.push(text.clone());
             // update --apply: the same files are what the next start uses, under the
@@ -1221,8 +1265,10 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             host_values,
             sgw_images: sgw_images.clone(),
         };
+        let mut unsafe_ = unsafe_settings(&m, &b, &Host::of(project), &ctx);
+        unsafe_.note = note;
         Ok(Checked {
-            unsafe_: unsafe_settings(&m, &b, &Host::of(project), &ctx),
+            unsafe_,
             volume,
             image,
             gateway: gateway.clone(),
@@ -1591,6 +1637,7 @@ impl Gate<'_> {
     fn print_diff(&self, u: &Unsafe, err: bool) {
         let mut lines = vec![tf("sgw.approvals.header", &[("hash", u.short())])];
         lines.extend(u.diff.iter().map(|d| format!("  {d}")));
+        lines.extend(u.note.clone());
         for l in lines {
             if err {
                 eprintln!("{l}");

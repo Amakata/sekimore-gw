@@ -36,6 +36,10 @@ l=$*; printf '%s\n' "${{l//$'\n'/\\n}}" >> "{log}"
 printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
 # #741: docker is never run from the project (a `provider:` would run ./compose from there)
 [ "$PWD" = / ] || printf 'CWD=%s\n' "$PWD" >> "{log}"
+# #780: the compose read by a real Compose (FAKE_REAL_DOCKER, the real docker): `config` needs
+# no daemon, and the files are the project's and sgw's as written
+[ -n "${{FAKE_REAL_DOCKER:-}}" ] && [ "$1" = compose ] && case "$*" in *" config --format json"*)
+  exec "$FAKE_REAL_DOCKER" "$@" ;; esac
 # #741: an image's registry digests: its own repository's, or none (FAKE_NO_DIGEST: built here)
 case "$1 $2" in "image inspect")
   img="${{@: -1}}"
@@ -7959,4 +7963,210 @@ fn dev_containers_own_overlays_ask_nothing() {
             .contains("  + dev volumes vscode {\"external\":true,\"name\":\"vscode\"}:/vscode:rw"),
         "{stderr}"
     );
+}
+
+// ---- #780: the stack's files against the template the project was given ----------------------
+
+/// 0.3.1's compose files, as that release wrote them.
+const COMPOSE_031: &str = include_str!("../templates/history/0.3.1/docker-compose.yml");
+const RELAY_031: &str = include_str!("../templates/history/0.3.1/docker-compose.relay.yml");
+
+/// The real docker, when it has Compose (found before the fake goes first on PATH). These tests
+/// read the files with it, as sgw does; without it they say so and pass.
+fn real_docker() -> Option<PathBuf> {
+    let docker = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|d| Path::new(d).join("docker"))
+        .find(|p| p.is_file())?;
+    let ok = Command::new(&docker)
+        .args(["compose", "version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("skipped: no docker compose here");
+    }
+    ok.then_some(docker)
+}
+
+/// A project of 0.3.1's old layout (no compose.local.yml), its docker-compose.yml `compose`,
+/// sgw.toml as 0.3.1 wrote it: `version` (here `template`), and 0.3.1's files' shas.
+fn project_031(f: &Fixture, compose: &str, template: &str) {
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(dc.join("docker-compose.yml"), compose).unwrap();
+    std::fs::write(dc.join("docker-compose.relay.yml"), RELAY_031).unwrap();
+    std::fs::write(
+        dc.join("Dockerfile"),
+        "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.1\n",
+    )
+    .unwrap();
+    std::fs::write(dc.join(".env"), "DEVCONTAINER_ID=sample\n").unwrap();
+    std::fs::write(
+        f.project.join("sgw.toml"),
+        format!(
+            "# Written by sgw init and sgw update. Do not edit.\nversion = \"{template}\"\n\n\
+             [files]\n\".devcontainer/docker-compose.relay.yml\" = \"{}\"\n\
+             \".devcontainer/docker-compose.yml\" = \"{}\"\n",
+            sha(RELAY_031),
+            sha(COMPOSE_031)
+        ),
+    )
+    .unwrap();
+}
+
+/// `sgw --no-tty <args…>` on the project, its files read by the real Compose.
+fn real_cmd(f: &Fixture, docker: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let mut all = vec!["--no-tty"];
+    all.extend(args);
+    let out = sgw(f, &all)
+        .env("FAKE_REAL_DOCKER", docker)
+        .env("FAKE_PER_SERVICE", "1")
+        .env("USER", "alice")
+        .env_remove("SEKIMORE_SECRET_ENV")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    (out.status.code(), stdout, stderr)
+}
+
+/// The lines of the diff sgw said.
+fn diff_lines(said: &str) -> Vec<&str> {
+    said.lines()
+        .filter(|l| l.starts_with("  + ") || l.starts_with("  - "))
+        .collect()
+}
+
+#[test]
+fn a_project_on_0_3_1_with_its_files_as_given_asks_nothing() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    project_031(&f, COMPOSE_031, "0.3.1");
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(0), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            !stderr.contains("weaken isolation") && !stdout.contains("weaken isolation"),
+            "{cmd:?}: {stdout}{stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_project_on_0_3_1_with_its_port_edited_lists_the_port_only() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    project_031(
+        &f,
+        &COMPOSE_031.replace("\"8080:8080\"", "\"8090:8080\""),
+        "0.3.1",
+    );
+    let mut hashes = Vec::new();
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert_eq!(
+            diff_lines(&stderr),
+            [
+                "  - sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8080\",\"target\":8080}",
+                "  + sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8090\",\"target\":8080}",
+            ],
+            "{cmd:?}: {stderr}"
+        );
+        assert!(!stderr.contains("compared with this version"), "{stderr}");
+        hashes.push(approve_hash(&stderr));
+    }
+    // restart and recreate compare with the same baseline
+    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn a_project_on_0_3_1_with_an_older_templates_lines_lists_those_and_nothing_of_sgws() {
+    // a gateway mount and env_file from before 0.3 that the project kept: not 0.3.1's, so the
+    // project's. The variables 0.3.1's files read are not listed
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    let compose = COMPOSE_031
+        .replace(
+            "      - ./config/squid:/etc/squid/templates:ro\n",
+            "      - ./config/squid/squid.conf.template:/etc/squid/squid.conf.template:ro\n",
+        )
+        .replace(
+            "    ports:\n      - \"8080:8080\"\n",
+            "    env_file:\n      - ${SEKIMORE_SECRET_ENV:-/dev/null}\n    ports:\n      - \"8090:8080\"\n",
+        );
+    assert!(compose.contains("SEKIMORE_SECRET_ENV") && compose.contains("squid.conf.template"));
+    project_031(&f, &compose, "0.3.1");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let lines = diff_lines(&stderr);
+    assert!(
+        lines.iter().all(|l| l.contains(" sekimore-gw ports ")
+            || l.contains(" sekimore-gw volumes ")
+            || *l == "  + (compose) host variable SEKIMORE_SECRET_ENV"),
+        "{stderr}"
+    );
+    for l in [
+        "  + (compose) host variable SEKIMORE_SECRET_ENV",
+        "\"published\":\"8090\"",
+        "\"target\":\"/etc/squid/squid.conf.template\"",
+    ] {
+        assert!(stderr.contains(l), "{l}: {stderr}");
+    }
+    for not in [
+        "depends_on",
+        "host_ip",
+        "SEKIMORE_AGENT_SOCK",
+        "DEVCONTAINER_ID",
+        "COMPOSE_PROJECT_NAME",
+    ] {
+        assert!(!stderr.contains(not), "{not}: {stderr}");
+    }
+}
+
+#[test]
+fn a_record_of_a_template_this_sgw_does_not_have_compares_with_its_own_and_says_so() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    project_031(&f, COMPOSE_031, "0.2.99");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    // this version's changes since 0.3.1 are listed, and said to be possibly sgw's own
+    assert!(stderr.contains("depends_on"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "  (compared with this version's files ({}): this sgw does not have the template \
+             sgw.toml names (0.2.99) with the shas it records, so some of these may be sgw's \
+             own changes since)",
+            env!("CARGO_PKG_VERSION")
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_project_at_this_version_unchanged_asks_nothing() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    std::fs::remove_dir_all(f.project.join(".devcontainer")).unwrap();
+    let out = sgw(&f, &["init", f.project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    std::fs::write(
+        f.project.join(".devcontainer/.env"),
+        "DEVCONTAINER_ID=sample\n",
+    )
+    .unwrap();
+    let out = sgw(&f, &["--no-tty", "restart"])
+        .env("FAKE_REAL_DOCKER", &docker)
+        .env(
+            "FAKE_CONFIG_FILES",
+            "docker-compose.yml,docker-compose.relay.yml,compose.local.yml",
+        )
+        .env("FAKE_PER_SERVICE", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("weaken isolation"), "{stderr}");
 }

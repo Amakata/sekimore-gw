@@ -509,26 +509,12 @@ pub struct Plan {
 /// The first lines of a compose.local.yml `--migrate` wrote from a comment-only one.
 const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw update --migrate` (#741). sgw never writes\n# this file again. docs/template.md: what goes here.\n";
 
-/// The compose file at `path` as the template the project was given had it, at this version's
-/// pins: the release sgw.toml's `template` names, when the sha recorded for the file is that
-/// release's (as written, or with the pins moved, as `update::file_state` reads it). None when
-/// there is no record, or no such release here. The check is of consistency, not of who wrote
-/// it: sgw.toml is in the workspace, and dev can name another release with its sha. That moves
-/// what is listed as the project's, which the operator reads before `--apply`; it reaches
-/// nothing compose.local.yml, which dev can write anyway, does not.
+/// The compose file at `path` as the template the project was given had it
+/// (`history::given_template`), its pins taken off (`normalized`). The record is in the
+/// workspace, and dev can name another release with its sha. That moves what is listed as the project's, which the operator reads
+/// before `--apply`; it reaches nothing compose.local.yml, which dev can write anyway, does not.
 fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
-    use super::sgwtoml::sha256_hex;
-    let r = recorded?;
-    let sha = r.files.get(path)?;
-    let v = r.template.as_str();
-    let text = if v == VERSION {
-        super::templates::template_of(path)
-    } else {
-        super::history::compose_template(v, path)?
-    };
-    let matches =
-        *sha == sha256_hex(text.as_bytes()) || *sha == sha256_hex(repin(text, v, v).0.as_bytes());
-    matches.then(|| normalized(text))
+    super::history::given_template(path, recorded).map(normalized)
 }
 
 /// `keys` taken out of a compose fragment, and the maps left empty by it.

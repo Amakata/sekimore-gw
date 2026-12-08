@@ -58,6 +58,29 @@ pub fn compose_template(version: &str, path: &str) -> Option<&'static str> {
     }
 }
 
+/// The compose file at `path` as the template the project was given had it: the release
+/// sgw.toml's `template` names (this version's template when it is this version), when the sha
+/// recorded for the file is that release's, as written or with the pins moved (as
+/// `update::file_state` reads it). None when there is no record, or no such release here. The
+/// check is of consistency, not of who wrote it: sgw.toml is in the workspace.
+pub fn given_template(
+    path: &str,
+    recorded: Option<&super::sgwtoml::SgwToml>,
+) -> Option<&'static str> {
+    use super::sgwtoml::sha256_hex;
+    let r = recorded?;
+    let sha = r.files.get(path)?;
+    let v = r.template.as_str();
+    let text = if v == super::update::VERSION {
+        super::templates::template_of(path)
+    } else {
+        compose_template(v, path)?
+    };
+    let matches = *sha == sha256_hex(text.as_bytes())
+        || *sha == sha256_hex(super::update::repin(text, v, v).0.as_bytes());
+    matches.then_some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +95,32 @@ mod tests {
         assert!(compose_template("0.3.1", ".devcontainer/docker-compose.yml").is_some());
         assert!(compose_template("0.2.88", ".devcontainer/docker-compose.yml").is_none());
         assert!(compose_template("0.3.1", ".devcontainer/Dockerfile").is_none());
+    }
+
+    #[test]
+    fn the_given_template_is_the_recorded_release_when_its_sha_is_that_releases() {
+        use crate::host::sgwtoml::{sha256_hex, SgwToml};
+        const P: &str = ".devcontainer/docker-compose.yml";
+        let t031 = compose_template("0.3.1", P).unwrap();
+        let rec = |template: &str, sha: &str| SgwToml {
+            template: template.into(),
+            files: [(P.to_string(), sha.to_string())].into(),
+            ..SgwToml::default()
+        };
+        let sha031 = sha256_hex(t031.as_bytes());
+        assert_eq!(given_template(P, Some(&rec("0.3.1", &sha031))), Some(t031));
+        // another release's sha, a release not here, no record of the file, no sgw.toml
+        let other = sha256_hex(compose_template("0.3.0", P).unwrap().as_bytes());
+        assert_eq!(given_template(P, Some(&rec("0.3.1", &other))), None);
+        assert_eq!(given_template(P, Some(&rec("0.2.99", &sha031))), None);
+        assert_eq!(given_template(P, Some(&SgwToml::default())), None);
+        assert_eq!(given_template(P, None), None);
+        // this version: its own template
+        let own = crate::host::templates::template_of(P);
+        let v = crate::host::update::VERSION;
+        assert_eq!(
+            given_template(P, Some(&rec(v, &sha256_hex(own.as_bytes())))),
+            Some(own)
+        );
     }
 }
