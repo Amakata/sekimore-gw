@@ -209,13 +209,17 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   `customfield_<id>`, the name `show` prints, its untranslated name or a JQL clause name Jira
   lists, quoted or not) is sent as `cf[<id>]`; any other custom field is refused before the
   search, in the same words whether Jira has it or not. A target without `read_fields` refuses
-  every custom field (Sprint, Epic Link and Rank are custom fields) and asks Jira for no field
-  list. Also refused: `text` (it searches every text field, hidden ones too; name `summary`,
-  `description`, `comment`), `filter` (a saved query), a field an app adds (`issueFunction`), an
-  entity property (`issue.property[…]`), a function that is not Jira's own (an app's can hold a
-  query in a string), a field name with a backslash, and a query the sidecar does not read as
-  JQL (conditions joined by `AND`, `OR`, `NOT` and parentheses, each `<field> <operator>
-  <value>`, `IN`, `IS`, `WAS`, `CHANGED`; `&&`, `||` and `!` too).
+  every custom field (Sprint, Epic Link and Rank are custom fields) before Jira is asked. A system
+  field passes by its JQL name (sent bare), unless a custom field the target does not read has
+  that name too: Jira's field list is read for every `--jql` to know. Also refused: `text` (it
+  searches every text field, hidden ones too; name `summary`, `description`, `comment`), `filter`
+  (a saved query), a field an app adds (`issueFunction`, `approvals`), an entity property
+  (`issue.property[…]`), a function that is not Jira's own (an app's can hold a query in a
+  string), a field name with a backslash, a query over 8 KiB or with parentheses more than 32
+  deep, and a query the sidecar does not read as JQL (conditions joined by `AND`, `OR`, `NOT` and
+  parentheses, each `<field> <operator> <value>`, `IN`, `IS`, `WAS`, `CHANGED`; `&&`, `||` and
+  `!` too; only ASCII spaces between words). A Cloud `--next` token's query is checked again
+  against the target as it is now.
 - `issue update --set` and `issue create --set` take a custom field by the name Jira shows as well
   as by its id (`--set "Story Points=5"`); the field must be in `fields`, by id. A name for a field
   `fields` does not allow is refused in the same words whether Jira has one or not; a name two

@@ -141,10 +141,10 @@ fn starts_order_by(chars: &[char], i: usize) -> bool {
     let Some(after) = lower.strip_prefix("order") else {
         return false;
     };
-    if !after.starts_with(char::is_whitespace) {
+    if !after.starts_with(|c: char| c.is_ascii_whitespace()) {
         return false;
     }
-    let after = after.trim_start();
+    let after = after.trim_start_matches(|c: char| c.is_ascii_whitespace());
     after.starts_with("by") && after[2..].chars().next().is_none_or(|c| !word_char(c))
 }
 
@@ -322,7 +322,7 @@ const FUNCTIONS: &[&str] = &[
 
 /// Whether `name` is a system field the agent's query may name.
 pub fn is_system(name: &str) -> bool {
-    SYSTEM.contains(&name.to_lowercase().as_str())
+    name.is_ascii() && SYSTEM.contains(&name.to_ascii_lowercase().as_str())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -358,7 +358,7 @@ fn tokens(s: &str) -> Result<Vec<Spanned>, String> {
     let mut out = Vec::new();
     let mut it = s.char_indices().peekable();
     while let Some(&(i, c)) = it.peek() {
-        if c.is_whitespace() {
+        if c.is_ascii_whitespace() {
             it.next();
             continue;
         }
@@ -430,8 +430,18 @@ pub type Classify<'a> = dyn Fn(&FieldRef, &str) -> Result<Option<String>, String
 /// `classify`, and written again with the replacements it gives. Refused when it is not JQL as
 /// this reads it: a field could hide in what is not read.
 pub fn check_fields(agent: &str, classify: &Classify<'_>) -> Result<String, String> {
-    let (cond, order) = split(agent)?;
-    let mut p = Parser::new(&cond, classify)?;
+    check_within(agent, classify, MAX_DEPTH)
+}
+
+/// [`check_fields`] on a query as it was sent (a Cloud page token's): the agent's inside the
+/// sidecar's parenthesis, one deeper.
+pub fn check_sent(sent: &str, classify: &Classify<'_>) -> Result<String, String> {
+    check_within(sent, classify, MAX_DEPTH + 1)
+}
+
+fn check_within(q: &str, classify: &Classify<'_>, max_depth: usize) -> Result<String, String> {
+    let (cond, order) = split(q)?;
+    let mut p = Parser::new(&cond, classify, max_depth)?;
     if !p.done() {
         p.or()?;
         if !p.done() {
@@ -440,7 +450,7 @@ pub fn check_fields(agent: &str, classify: &Classify<'_>) -> Result<String, Stri
     }
     let mut out = p.rewritten();
     if let Some(order) = order {
-        let mut p = Parser::new(&order, classify)?;
+        let mut p = Parser::new(&order, classify, max_depth)?;
         p.order()?;
         if !out.is_empty() {
             out.push(' ');
@@ -458,16 +468,32 @@ struct Parser<'a> {
     classify: &'a Classify<'a>,
     /// (start, end, replacement), in order
     edits: Vec<(usize, usize, String)>,
+    /// The parentheses open where the parser is, and how many may be
+    depth: usize,
+    max_depth: usize,
 }
 
+/// How deep parentheses may nest in the agent's query: a query a person writes does not reach
+/// it; unbounded, the parser's recursion would overflow the stack.
+const MAX_DEPTH: usize = 32;
+
+/// The longest query the agent may give, in bytes.
+pub const MAX_LEN: usize = 8 * 1024;
+
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, classify: &'a Classify<'a>) -> Result<Parser<'a>, String> {
+    fn new(
+        text: &'a str,
+        classify: &'a Classify<'a>,
+        max_depth: usize,
+    ) -> Result<Parser<'a>, String> {
         Ok(Parser {
             text,
             toks: tokens(text)?,
             at: 0,
             classify,
             edits: Vec::new(),
+            depth: 0,
+            max_depth,
         })
     }
 
@@ -539,14 +565,25 @@ impl<'a> Parser<'a> {
     }
 
     fn not(&mut self) -> Result<(), String> {
-        if self.eat_kw("not") || self.eat_punct("!") {
-            return self.not();
-        }
+        while self.eat_kw("not") || self.eat_punct("!") {}
         if self.eat_punct("(") {
+            self.deeper()?;
             self.or()?;
+            self.depth -= 1;
             return self.expect_punct(")");
         }
         self.clause()
+    }
+
+    /// One parenthesis further in, refused past the limit.
+    fn deeper(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return Err(format!(
+                "the query nests parentheses more than {MAX_DEPTH} deep"
+            ));
+        }
+        Ok(())
     }
 
     /// `field op operand`, and the history forms: `WAS [NOT] [IN] operand [predicates]`,
@@ -600,10 +637,12 @@ impl<'a> Parser<'a> {
     /// A value, a function, or a list of them in parentheses.
     fn operand(&mut self) -> Result<(), String> {
         if self.eat_punct("(") {
+            self.deeper()?;
             self.operand()?;
             while self.eat_punct(",") {
                 self.operand()?;
             }
+            self.depth -= 1;
             return self.expect_punct(")");
         }
         if let (Some(Tok::Word(name)), true) = (self.peek_at(0), self.is_punct(1, "(")) {
@@ -659,7 +698,11 @@ impl<'a> Parser<'a> {
             Tok::Str { text, backslash } => {
                 self.at += 1;
                 // Jira decodes an escape (`Secret`): a name with one is not compared
-                ((!backslash).then(|| name_ref(text.trim())), first.end)
+                (
+                    (!backslash)
+                        .then(|| name_ref(text.trim_matches(|c: char| c.is_ascii_whitespace()))),
+                    first.end,
+                )
             }
             Tok::Punct(_) => return Err(self.unexpected()),
         };
@@ -822,6 +865,112 @@ mod tests {
             wrap_with(&c, "x = 1 ORDER BY key", &[], false).unwrap(),
             r#"project = "OPS" AND (x = 1) ORDER BY key"#
         );
+    }
+
+    /// #792: a classifier as the sidecar's, with one read field (10106, Story Points)
+    fn classify(r: &FieldRef, given: &str) -> Result<Option<String>, String> {
+        match r {
+            FieldRef::Name(n) if is_system(n) => Ok((given != n).then(|| n.clone())),
+            FieldRef::Custom(n) if n == "10106" => Ok(Some("cf[10106]".into())),
+            FieldRef::Name(n) if n.eq_ignore_ascii_case("story points") => {
+                Ok(Some("cf[10106]".into()))
+            }
+            _ => Err(format!("hidden {given}")),
+        }
+    }
+
+    #[test]
+    fn every_field_a_query_names_is_classified() {
+        for (given, sent) in [
+            ("", ""),
+            ("status = Open", "status = Open"),
+            ("\"Story Points\" > 3", "cf[10106] > 3"),
+            ("CF[ 10106 ] > 3", "cf[10106] > 3"),
+            ("customfield_10106 > 3", "cf[10106] > 3"),
+            ("'status' = Open", "status = Open"),
+            (
+                "NOT NOT !(status = Open) AND key in (OPS-1, \"OPS-2\")",
+                "NOT NOT !(status = Open) AND key in (OPS-1, \"OPS-2\")",
+            ),
+            (
+                "assignee was in (a, b) before startOfDay(-1d) by currentUser()",
+                "assignee was in (a, b) before startOfDay(-1d) by currentUser()",
+            ),
+            // a field in a string is data
+            (
+                "summary ~ \"cf[10306] ~ x\" ORDER BY priority",
+                "summary ~ \"cf[10306] ~ x\" ORDER BY priority",
+            ),
+            ("ORDER BY \"Story Points\" DESC", "ORDER BY cf[10106] DESC"),
+        ] {
+            assert_eq!(check_fields(given, &classify).unwrap(), sent, "{given}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_read_as_a_field_is_refused() {
+        for bad in [
+            "cf[10306] ~ x",
+            "cf[010106] ~ x",
+            "cf[10106x] ~ x",
+            "\"cf[10306]\" ~ x",
+            "customfield_10306 ~ x",
+            "\"Secret\" ~ x",
+            "\"st\\u0061tus\" = Open",
+            "\u{212A}ey = OPS-1",
+            "status\u{3000}= Open",
+            "status\u{a0}= Open",
+            "status = Open ORDER BY cf[10306]",
+            "status = Open ORDER BY priority, \"Secret\" DESC",
+            "status = Open || !(cf[10306] ~ x)",
+            "status = Open & cf[10306] ~ x",
+            "issue in subtasksOf(\"cf[10306] ~ x\")",
+            "issue in \"subtasksOf\"(\"x\")",
+            "issue.property[x].y = 1",
+            "cf[10306].x = 1",
+            "status = Open status = Done",
+            "status = Open;",
+            "status",
+            "status =",
+            "status in ()",
+            "(status = Open",
+            "= Open",
+            "status = Open ORDER BY",
+            "status = Open ORDER BY priority priority",
+        ] {
+            assert!(check_fields(bad, &classify).is_err(), "{bad}");
+        }
+    }
+
+    /// Nesting is bounded, so a deep query is an error, not a stack overflow; `NOT` repeated is
+    /// read in a loop. A sent query is one parenthesis deeper than the agent's.
+    #[test]
+    fn nesting_is_bounded() {
+        let nest = |n: usize| format!("{}status = Open{}", "(".repeat(n), ")".repeat(n));
+        assert!(check_fields(&nest(32), &classify).is_ok());
+        let e = check_fields(&nest(33), &classify).unwrap_err();
+        assert!(e.contains("more than 32 deep"), "{e}");
+        assert!(check_fields(&nest(100_000), &classify).is_err());
+        let list = format!("status in {}a{}", "(".repeat(100_000), ")".repeat(100_000));
+        assert!(check_fields(&list, &classify).is_err());
+        let nots = format!("{}status = Open", "NOT ".repeat(100_000));
+        assert!(check_fields(&nots, &classify).is_ok());
+        let c = constraint(
+            "OPS",
+            &Narrowing {
+                exclude_labels: vec!["x".into()],
+                ..Narrowing::default()
+            },
+        );
+        let sent = wrap_with(
+            &c,
+            &nest(32),
+            &["issue in updatedBy(\"u1\", \"-90m\")".into()],
+            false,
+        )
+        .unwrap();
+        assert!(check_fields(&sent, &classify).is_err());
+        assert_eq!(check_sent(&sent, &classify).unwrap(), sent);
     }
 
     #[test]

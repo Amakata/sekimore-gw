@@ -4325,10 +4325,17 @@ fn custom_field_list(cloud: bool) -> Vec<Value> {
         ),
         // #792: read by no target, its name in Japanese
         f(
-            "customfield_10311",
+            "customfield_10320",
             "社外秘",
             Some("Confidential"),
-            ty("string", &format!("{sys}textfield"), 10311),
+            ty("string", &format!("{sys}textfield"), 10320),
+        ),
+        // #792: read by no target, named as a system field is
+        f(
+            "customfield_10321",
+            "Environment",
+            Some("Environment"),
+            ty("string", &format!("{sys}textfield"), 10321),
         ),
     ]
 }
@@ -4763,6 +4770,8 @@ async fn a_query_names_only_the_fields_the_target_reads() {
         let by_updated = "updated DESC, key DESC";
         let mut allowed: Vec<(&str, &str, &str)> = vec![
             ("status = Open", "status = Open", by_updated),
+            // a system field quoted is sent bare, as Jira compares it
+            ("\" status \" = Open", "status = Open", by_updated),
             ("cf[10106] >= 3", "cf[10106] >= 3", by_updated),
             ("customfield_10106 >= 3", "cf[10106] >= 3", by_updated),
             ("\"Story Points\" >= 3", "cf[10106] >= 3", by_updated),
@@ -4811,6 +4820,9 @@ async fn a_query_names_only_the_fields_the_target_reads() {
         );
 
         let not_read = "is not a field the target lets a query name: system fields, and the custom fields the target reads (";
+        // deep enough to overflow the stack were it recursed into, within the length
+        let deep = format!("{}status = Open{}", "(".repeat(4000), ")".repeat(4000));
+        let long = "status = Open AND ".repeat(500) + "status = Open";
         let mut refused: Vec<(&str, &str, &str)> = vec![
             ("ops-cf", "cf[10306] ~ \"abc*\"", not_read),
             ("ops-cf", "CF [ 10306 ] > 1000", not_read),
@@ -4873,6 +4885,29 @@ async fn a_query_names_only_the_fields_the_target_reads() {
                 "';' is not taken outside a quoted string",
             ),
             ("ops-cf", "status =", "the query ends where"),
+            // a system field's name a hidden custom field has too
+            ("ops-cf", "environment ~ x", not_read),
+            ("ops-cf", "\"Environment\" ~ x", not_read),
+            ("ops-cf", "status = Open ORDER BY Environment", not_read),
+            ("ops-plain", "environment ~ x", not_read),
+            // a name only like a system field's: the Kelvin sign, a wide space
+            ("ops-cf", "\u{212A}ey = OPS-1", not_read),
+            (
+                "ops-cf",
+                "status\u{3000}= Open",
+                "is not taken outside a quoted string",
+            ),
+            // deep and long: refused, the sidecar still answering after
+            (
+                "ops-cf",
+                deep.as_str(),
+                "the query nests parentheses more than 32 deep",
+            ),
+            (
+                "ops-cf",
+                long.as_str(),
+                "the query is longer than 8192 bytes",
+            ),
             ("ops-dup", "cf[10305] ~ x", not_read),
             ("ops-plain", "cf[10106] >= 3", "reads (it reads none)"),
             (
@@ -4914,7 +4949,8 @@ async fn a_query_names_only_the_fields_the_target_reads() {
             said("\"No Such\" ~ x", "\"No Such\"").await
         );
 
-        // a target without read_fields asks Jira for no field list
+        // a target without read_fields refuses a custom field before Jira is asked anything;
+        // a query of system fields reads the field list, for a custom field by such a name
         let lists = |r: &Run| {
             seen(r)
                 .iter()
@@ -4922,11 +4958,24 @@ async fn a_query_names_only_the_fields_the_target_reads() {
                 .count()
         };
         let before = lists(&r);
-        let (code, _, err) = search("ops-plain", "status = Open ORDER BY key").await;
-        assert_eq!(code, 0, "{err}");
         let (code, _, _) = search("ops-plain", "Sprint in openSprints()").await;
         assert_ne!(code, 0);
         assert_eq!(lists(&r), before);
+        let (code, _, err) = search("ops-plain", "status = Open ORDER BY key").await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(lists(&r), before + 1);
+
+        // 32 deep is taken; NOT repeated is read without recursing
+        let (code, _, err) = search(
+            "ops-cf",
+            &format!("{}status = Open{}", "(".repeat(32), ")".repeat(32)),
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let nots = format!("{}status = Open", "NOT ".repeat(2000));
+        let (code, _, err) = search("ops-cf", &nots).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(listing_jql(&r).contains(&nots), "{}", listing_jql(&r));
     }
 }
 
