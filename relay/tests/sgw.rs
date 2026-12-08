@@ -385,6 +385,8 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         // #768: the key in its file, as off macOS; never the login Keychain of a Mac running
         // these tests. `keychain()` puts a fake one in
         .env("SGW_TEST_KEYSTORE", "file")
+        // #783: the passphrase likewise: no Keychain unless a test puts a fake one in
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "none")
         .current_dir(&f.project)
         .args(args);
     c
@@ -518,6 +520,176 @@ fn unlock_auto_with_nothing_stored_exits_zero_and_says_where_it_looked() {
         "{stdout}"
     );
     assert!(!log(&f).contains("unlock"), "no unlock was attempted");
+}
+
+/// #783: a `security` that logs its argv and, asked for the passphrase from the login
+/// keychain exactly so, prints `pass`. FAKE_KEYCHAIN: "none" answers as macOS's `security` does
+/// for no item (44), "locked" as for a Keychain it cannot ask (36); both shapes from memory,
+/// as in `keychain()`.
+fn passphrase_security(f: &Fixture, pass: &str) -> PathBuf {
+    let log = f._tmp.path().join("passphrase-security.log");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+printf 'ARGV: %s\n' "$*" >> "{log}"
+[ "$*" = "find-generic-password -s sekimore-gw -a proj -w login.keychain" ] || exit 99
+case "${{FAKE_KEYCHAIN:-}}" in
+  none) echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44 ;;
+  locked) echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2; exit 36 ;;
+esac
+printf '%s\n' '{pass}'
+"#,
+        log = log.display(),
+    );
+    write_executable(&f.bin.join("security"), script.as_bytes());
+    log
+}
+
+/// #783: a `security` earlier on PATH than /usr/bin (a home directory there is dev's to write)
+/// is never run: the Keychain is asked through `/usr/bin/security` by its path. Off macOS there
+/// is no Keychain, and the passphrase comes from the file. Not on a Mac: there this would ask
+/// the real login Keychain.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn unlock_auto_never_runs_a_security_found_on_path() {
+    let f = fixture();
+    let slog = passphrase_security(&f, "from the planted one");
+    let dir = f.project.join("secrets");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("proj.passphrase"), "correct horse\n").unwrap();
+    let out = sgw(&f, &["unlock-auto"])
+        .env_remove("SGW_TEST_PASSPHRASE_KEYCHAIN")
+        .env("SGW_PASSPHRASE_DIR", &dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !slog.exists(),
+        "{}",
+        std::fs::read_to_string(&slog).unwrap()
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("proj.passphrase"), "{stdout}");
+    let log = log(&f);
+    assert!(log.contains("STDIN: correct horse\n"), "{log}");
+    assert!(!log.contains("planted"), "{log}");
+}
+
+/// #783: a `secret-tool` that logs it was run and answers a passphrase.
+fn planted_secret_tool(f: &Fixture) -> PathBuf {
+    let log = f._tmp.path().join("secret-tool.log");
+    let script = format!(
+        "#!/usr/bin/env bash\nprintf 'ARGV: %s\\n' \"$*\" >> \"{}\"\necho from-secret-tool\n",
+        log.display()
+    );
+    write_executable(&f.bin.join("secret-tool"), script.as_bytes());
+    log
+}
+
+/// #783: on a Mac, a `secret-tool` on PATH can only be a planted one: with nothing in the
+/// Keychain it is not run, and unlock-auto says nothing is stored. Off a Mac the same
+/// `secret-tool` is the Secret Service, and is asked.
+#[test]
+fn on_a_mac_a_secret_tool_on_path_is_never_run() {
+    let f = fixture();
+    passphrase_security(&f, "unused");
+    let stlog = planted_secret_tool(&f);
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("FAKE_KEYCHAIN", "none")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("no passphrase stored for 'proj'")
+            && stdout.contains("(asked: the macOS Keychain)"),
+        "{stdout}"
+    );
+    assert!(
+        !stlog.exists(),
+        "{}",
+        std::fs::read_to_string(&stlog).unwrap()
+    );
+    assert!(!log(&f).contains("unlock"), "{}", log(&f));
+
+    // off a Mac: the same secret-tool answers
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(stlog.exists());
+    assert!(log(&f).contains("STDIN: from-secret-tool\n"), "{}", log(&f));
+}
+
+/// #783: a Keychain that did not answer (locked, no way to ask) is not "nothing stored": the
+/// unlock fails and says what `security` said, and nothing else is asked.
+#[test]
+fn unlock_auto_on_a_keychain_that_did_not_answer_fails_and_says_why() {
+    let f = fixture();
+    passphrase_security(&f, "unused");
+    let stlog = planted_secret_tool(&f);
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("FAKE_KEYCHAIN", "locked")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not answer (security: SecKeychainSearchCopyNext: User interaction is not allowed.)"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("no passphrase stored"), "{stdout}");
+    assert!(!stlog.exists());
+    assert!(!log(&f).contains("unlock"), "{}", log(&f));
+}
+
+/// #783: the Keychain's passphrase is read from the login keychain by name, and goes on only
+/// down docker exec's stdin: in no argv, of `security` or of docker.
+#[test]
+fn unlock_auto_reads_the_login_keychain_and_names_the_passphrase_in_no_argv() {
+    let f = fixture();
+    let slog = passphrase_security(&f, "correct horse");
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("unlocking from the macOS Keychain"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&slog).unwrap(),
+        "ARGV: find-generic-password -s sekimore-gw -a proj -w login.keychain\n"
+    );
+    let log = log(&f);
+    assert!(log.contains("STDIN: correct horse\n"), "{log}");
+    assert!(
+        !log.lines()
+            .filter(|l| !l.starts_with("STDIN: "))
+            .any(|l| l.contains("correct horse")),
+        "{log}"
+    );
+    assert!(!stdout.contains("correct horse"), "{stdout}");
 }
 
 #[test]

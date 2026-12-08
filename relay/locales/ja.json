@@ -501,6 +501,8 @@
   "sgw.keychain.empty": "空のパスフレーズは受け付けません。何も保存していません",
   "sgw.keychain.mismatch": "2 回の入力が一致しません。何も保存していません",
   "sgw.keychain.readback": "Secret Service が '{project}' に保存したものを返しませんでした",
+  "sgw.keychain.not_login": "'{project}' のパスフレーズが login キーチェーンにありません。sgw が読むのは login キーチェーンだけです。security は既定のキーチェーンに保存します。既定が別のキーチェーンなら（security default-keychain）そちらに入っています。login キーチェーンを既定に戻し、別のキーチェーンから項目を消して、sgw keychain-set をやり直してください。そのキーチェーンを自分で作った覚えがなければ、パスフレーズを他人に読まれた恐れがあります。先にパスフレーズを変えてください（sgw store passphrase）",
+  "sgw.keychain.unavailable": "macOS の Keychain が答えませんでした（{error}）。ロックされているか、このセッションでは尋ねられません（SSH など）。Keychain を解錠する（security unlock-keychain）か、Mac 本体のセッションで sgw を動かして、もう一度実行してください",
   "sgw.keychain.no_backend": "このホストには macOS の Keychain（security）も Secret Service（secret-tool）も無く、置き場所がありません。サーバーでは {dir} の root 所有ファイルを使ってください（ホスト側のディレクトリ。ゲートウェイにマウントしないこと）:\n\n  sudo install -d -m 0755 {dir}\n  sudo systemd-creds encrypt --name=sekimore-gw - {dir}/{project}.passphrase.cred   （パスフレーズを入力して Ctrl-D）\n\nsystemd-creds が無ければ（ファイルそのものが秘密になる）:\n\n  sudo install -m 0600 /dev/null {dir}/{project}.passphrase\n  sudo tee {dir}/{project}.passphrase >/dev/null   （パスフレーズと Enter、そのあと Ctrl-D）\n\nsgw unlock-auto はどちらも読みます。SGW_PASSPHRASE_DIR で別のディレクトリを指定できます",
   "sgw.refresh.setup": "== dev: ゲートウェイの setup をもう一度実行する（postStart と同じ）",
   "sgw.refresh.failed": "dev の setup が最後まで動きませんでした。ゲートウェイは起動していますか（sgw check）",
