@@ -324,6 +324,7 @@ dev can write `config.yml`: it is in the workspace. From 0.3.2-beta.9 the gatewa
 - `sgw check` shows the version running and the changes waiting, then checks `config.yml` as the request.
 - The Web UI's Approvals tab shows the version running, the versions recorded and what `config.yml` would change, read only.
 - A gateway image from before 0.3.2-beta.9 reads `config.yml` as before, and sgw says so.
+- Only `config.yml` is approved this way. The Squid template under `config/squid/` is still read from the workspace: it is one of sgw's own files (#741), outside this approval.
 
 ## Worth knowing
 

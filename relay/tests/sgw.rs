@@ -9593,3 +9593,40 @@ fn config_check_shows_the_pending_changes() {
         "{stdout}"
     );
 }
+
+/// `sgw verify`'s configuration item: nothing approved here fails, approved and unchanged is ok,
+/// changes waiting warn; a row put back that this host did not approve last fails again.
+#[test]
+fn config_verify_fails_unapproved_and_warns_on_pending_changes() {
+    let item = "configuration: the gateway runs the one approved on the host; config.yml is a request (#793)";
+    let f = fixture();
+    let out = config_cmd(&f, &["verify"], CFG_A).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains(&format!("== {item}")), "{stdout}");
+    assert!(
+        stdout.contains("FAIL: no configuration was approved for this gateway"),
+        "{stdout}"
+    );
+    let sha = approve_config_arg(&text(&config_cmd(&f, &["restart"], CFG_A).output().unwrap()).1);
+    assert!(
+        config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = config_cmd(&f, &["verify"], CFG_A).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert!(stdout.contains(&format!("OK   {item}")), "{stdout}");
+    let out = config_cmd(&f, &["verify"], CFG_B).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.contains("  + allow_domains: \"b.example.com\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("WARN: config.yml has changes that do not apply until approved"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("hunter2"), "{stdout}");
+}

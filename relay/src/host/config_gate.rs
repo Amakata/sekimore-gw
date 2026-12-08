@@ -114,7 +114,15 @@ pub fn trust(c: &Checked, cur: Option<&Current>) -> anyhow::Result<Trust> {
     if !holds {
         return Ok(Trust::NotHere(t("sgw.config.not_signed_here")));
     }
-    if let Some(last) = hostkey::load_record(&c.root).and_then(|r| r.config) {
+    // a record that does not hold, or that the key could not check, says nothing of the last
+    // version: not approved, rather than the last-version check skipped
+    let last = match hostkey::record_state(&c.root) {
+        hostkey::RecordState::Good(r) => r.config,
+        hostkey::RecordState::None => None,
+        hostkey::RecordState::Bad => return Ok(Trust::NotHere(t("sgw.config.record_bad"))),
+        hostkey::RecordState::Unread(e) => return Ok(Trust::NotHere(e)),
+    };
+    if let Some(last) = last {
         if last.version != cur.version || last.sha256 != cur.sha256 {
             return Ok(Trust::NotHere(tf(
                 "sgw.config.not_last",
@@ -135,8 +143,9 @@ fn changes(
     cur: Option<&Current>,
     approved: bool,
     request: &str,
+    create_key: bool,
 ) -> anyhow::Result<Vec<String>> {
-    let key = hostkey::key(&c.root, true)?;
+    let key = hostkey::key(&c.root, create_key)?;
     let hide = |v: &str| match &key {
         Some(k) => format!("(hidden {})", k.tag(v)),
         None => "(hidden)".to_string(),
@@ -193,7 +202,7 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
     };
     let trust = trust(c, cur.as_ref())?;
     let approved = trust == Trust::Approved;
-    let lines = changes(c, cur.as_ref(), approved, &request)?;
+    let lines = changes(c, cur.as_ref(), approved, &request, true)?;
     if lines.is_empty() && (approved || cur.is_none()) {
         return Ok(Outcome::Same);
     }
@@ -245,11 +254,15 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
         return Ok(Outcome::Stop(1));
     }
     match record(gate, c, cur.as_ref(), &request, &sha) {
-        Ok(version) => {
+        Ok((version, warning)) => {
             println!(
                 "{}",
                 tf("sgw.config.recorded", &[("version", &version.to_string())])
             );
+            // written, so the gateway's next start runs it: it is restarted all the same
+            if let Some(w) = warning {
+                eprintln!("{}", tf("sgw.config.recorded_unsure", &[("error", &w)]));
+            }
             // what the person read is what was recorded; a later edit is the next run's
             if read_request(gate.project)
                 .ok()
@@ -260,7 +273,7 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
             }
             Ok(Outcome::Recorded)
         }
-        // the command goes on: the gateway runs what it ran, and the next run asks again
+        // not written: the command goes on, the gateway runs what it ran, the next run asks again
         Err(e) => {
             eprintln!(
                 "{}",
@@ -271,14 +284,15 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
     }
 }
 
-/// Records `text` as the next version, signed, reads it back, and keeps it in the host's record.
+/// Records `text` as the next version, signed, keeps it in the host's record and reads it back.
+/// `Err` only when nothing was written; once written, what went wrong after is the warning.
 fn record(
     gate: &Gate,
     c: &Checked,
     cur: Option<&Current>,
     text: &str,
     sha: &str,
-) -> anyhow::Result<i64> {
+) -> anyhow::Result<(i64, Option<String>)> {
     let key = hostkey::key(&c.root, true)?.context("no key")?;
     let version = cur.map_or(1, |c| c.version + 1);
     let mac = hostkey::config_mac(&key, &c.root, version, sha);
@@ -305,22 +319,25 @@ fn record(
         ],
         Some(text.as_bytes()),
     )?;
-    let back = current(c, gate.docker)?;
-    let ok = back.as_ref().is_some_and(|b| {
-        b.version == version
-            && b.sha256 == sha
-            && hostkey::config_holds(&key, &c.root, b.version, &b.sha256, &b.mac)
-    });
-    if !ok {
-        anyhow::bail!(t("sgw.config.not_found_after"));
-    }
-    hostkey::update_record(&c.root, |r| {
-        r.config = Some(hostkey::ApprovedConfig {
-            version,
-            sha256: sha.to_string(),
-        })
-    })?;
-    Ok(version)
+    let after = || -> anyhow::Result<()> {
+        hostkey::update_record(&c.root, |r| {
+            r.config = Some(hostkey::ApprovedConfig {
+                version,
+                sha256: sha.to_string(),
+            })
+        })?;
+        let back = current(c, gate.docker)?;
+        let ok = back.as_ref().is_some_and(|b| {
+            b.version == version
+                && b.sha256 == sha
+                && hostkey::config_holds(&key, &c.root, b.version, &b.sha256, &b.mac)
+        });
+        if !ok {
+            anyhow::bail!(t("sgw.config.not_found_after"));
+        }
+        Ok(())
+    };
+    Ok((version, after().err().map(|e| format!("{e:#}"))))
 }
 
 /// What `sgw verify` and `sgw check` say of the configuration.
@@ -358,7 +375,8 @@ pub fn said(
     };
     let trust = trust(c, cur.as_ref())?;
     let approved = trust == Trust::Approved;
-    let lines = changes(c, cur.as_ref(), approved, &request)
+    // verify and check make no key: without one, a secret is `(hidden)`
+    let lines = changes(c, cur.as_ref(), approved, &request, false)
         .unwrap_or_else(|e| vec![format!("config.yml: {e:#}")]);
     let Some(cur) = cur.filter(|_| approved) else {
         let why = match trust {

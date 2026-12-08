@@ -2198,7 +2198,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 no_tty: opts.no_tty,
                 cmd: "sgw recreate".to_string(),
                 preapproved: approved_now.as_deref(),
-                approve_config: None,
+                approve_config: opts.approve_config.as_deref(),
                 config_changed: Default::default(),
             };
             let held = if go {

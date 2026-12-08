@@ -772,6 +772,8 @@
   "sgw.config.unread": "The configurations in the gateway's data volume cannot be read or recorded ({error}): nothing is recorded, and the gateway keeps the configuration it has (none on a first start). Once the gateway has started, sgw restart shows config.yml and asks.",
   "sgw.config.too_old": "This gateway reads config.yml directly (it has no approved configurations): a change applies without approval until the gateway is updated (sgw update --apply)",
   "sgw.config.recorded": "Configuration approved as version {version}; recorded in the gateway's data volume. The gateway runs it once restarted.",
+  "sgw.config.record_bad": "this host's record of the project does not hold, so the version it approved last is unknown",
+  "sgw.config.recorded_unsure": "WARNING: the configuration was written, but what came after failed: {error}. The gateway is restarted to run it; run sgw verify.",
   "sgw.config.record_failed": "The configuration could not be recorded, so the gateway goes on running what it ran and the next run asks again: {error}",
   "sgw.config.not_found_after": "the configuration was written, but the newest version there afterwards is not the one this host signed",
   "sgw.config.changed_while": "config.yml changed while you read it: what was shown is what was approved; the next run asks about the rest.",

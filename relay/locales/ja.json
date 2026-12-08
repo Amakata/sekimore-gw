@@ -772,6 +772,8 @@
   "sgw.config.unread": "ゲートウェイのデータボリュームにある設定を読めず、記録もできません ({error})。ゲートウェイは手元の設定で動きます（初回起動では設定なし）。ゲートウェイの起動後に sgw restart で config.yml を表示・確認します。",
   "sgw.config.too_old": "このゲートウェイは config.yml を直接読みます（承認された設定を持てません）。ゲートウェイを更新するまで、変更は承認なしに反映されます (sgw update --apply)",
   "sgw.config.recorded": "設定を版 {version} として承認し、ゲートウェイのデータボリュームに記録しました。ゲートウェイの再起動で使われます。",
+  "sgw.config.record_bad": "このホストのプロジェクトの記録が正しくないため、最後に承認した版が分かりません",
+  "sgw.config.recorded_unsure": "警告: 設定は書き込みましたが、その後の処理に失敗しました: {error}。ゲートウェイを再起動して反映します。sgw verify を実行してください。",
   "sgw.config.record_failed": "設定を記録できませんでした。ゲートウェイはこれまでの設定のまま動き、次回また確認します: {error}",
   "sgw.config.not_found_after": "設定は書き込みましたが、その後の最新版がこのホストの署名したものではありません",
   "sgw.config.changed_while": "確認中に config.yml が変わりました。承認したのは表示した内容です。残りは次回確認します。",
