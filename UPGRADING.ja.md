@@ -1364,8 +1364,9 @@ sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分�
 sgw のサイドカーの変更すべて、ほかのサービスではプロジェクトの外のホストのファイル、別のプロジェクトの
 ボリューム、特権、ネットワーク、DNS、ポート — は、
 `sgw recreate`、`sgw restart`、`sgw update --apply` が動く前に示し、ホストで確認します。端末が無いときは止まり、
-付ける `--approve <hash>` を示します。承認はホストだけが持つ鍵（`~/.config/sgw/approvals.key`、初めて要るときに
-作る）で署名し、ゲートウェイのデータボリュームに残ります。設定が変わったときだけ改めて確認します。
+付ける `--approve <hash>` を示します。承認はホストだけが持つ鍵（初めて要るときに作る。macOS では Keychain、Linux では
+`~/.config/sgw/approvals.key`。macOS では以前の鍵のファイルを使わないので、その承認はもう一度確認し、プロジェクトごとの sgw の記録も
+`sgw update --apply` で書き直すまで正しくないと表示される）で署名し、ゲートウェイのデータボリュームに残ります。設定が変わったときだけ改めて確認します。
 `sgw verify` は承認されていない設定と、いまのファイルから作られていない動いているコンテナで FAIL に
 なります（[docs/template.ja.md](docs/template.ja.md#隔離を弱める設定)）。この更新のあと初めては、compose の
 ファイルがこの版と違うプロジェクト（古い雛形、ゲートウェイが読む `.env` の変数、Web UI の `"8080:8080"`）で、

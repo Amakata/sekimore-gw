@@ -159,9 +159,17 @@ Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
 Approve these settings for example? [y/N]
 ```
 
-- 承認は、このホストだけが持つ鍵で署名する: `~/.config/sgw/approvals.key`（`$XDG_CONFIG_HOME` があれば
-  `$XDG_CONFIG_HOME/sgw/`）。初めて要るときに作り、モード 0600、どこにもマウントしない。承認はゲートウェイの
-  データボリュームと監査ログ（承認した人、設定、ハッシュ）に残る。設定が変わったときだけ改めて確認する
+- 承認は、このホストだけが持つ鍵で署名する。鍵は初めて要るときに作り、どこにもマウントしない。承認は
+  ゲートウェイのデータボリュームと監査ログ（承認した人、設定、ハッシュ）に残る。設定が変わったときだけ
+  改めて確認する。鍵の置き場所:
+  - macOS: ログインの Keychain（検索の並びではなく、毎回名前で指定する）。項目は `sekimore-gw-approvals` /
+    `approvals-key`。`sgw unlock` がパスフレーズを読むのと同じ道具 `/usr/bin/security` で読み書きし、項目を
+    使えるのはこの Apple 署名のバイナリだけにする（sgw を新しくビルドしても確認は出ない）。
+    鍵は初めて要るときに Keychain に作る。`~/.config/sgw/approvals.key` は dev が置いたかもしれないので
+    使わない。実行のたびに一度そう表示する。消してよい。この版より前に鍵のファイルでした承認は有効ではなく、
+    もう一度確認する。Keychain が応えないとき（ロック中、尋ねられない SSH のセッション）はコマンドを止めて
+    知らせる。代わりにファイルへ鍵を置くことはしない
+  - Linux: `~/.config/sgw/approvals.key`（`$XDG_CONFIG_HOME` があれば `$XDG_CONFIG_HOME/sgw/`）、モード 0600
 - ゲートウェイの DB の行で、このプロジェクトに対するこのホストの署名が無いものは承認ではない: dev はその DB に
   届き、ハッシュも計算できるが、署名は作れない
 - 端末が無いときは止まり、手順を示す: 同じコマンドに `--approve <hash>`（16 進 24 桁かハッシュ全体。見出しの
@@ -173,8 +181,8 @@ Approve these settings for example? [y/N]
   ゲートウェイからは読まず、動いているゲートウェイの `/data` がそのボリュームのときだけ読む。読めない承認は
   承認ではない
 
-鍵の隣に、sgw はプロジェクトごとに自分が書いたものと、了承した `devcontainer.local.json` も（署名して）
-残す。`sgw update` は変化をそれと比べて示す（ディスクの devcontainer.json とではない）ので、dev の中で
+sgw はプロジェクトごとに自分が書いたものと、了承した `devcontainer.local.json` も（鍵で署名して、
+macOS でも `~/.config/sgw/projects/` のファイルに）残す。`sgw update` は変化をそれと比べて示す（ディスクの devcontainer.json とではない）ので、dev の中で
 互いに合うように書いたファイルも示して確認する。`sgw check` と `sgw recreate` は、このホストで了承したもの・
 書いたものと違うとき、記録が無いとき（このホストの鍵の署名と合わないときも）に知らせる。別のホスト
 （や別の clone）では、最初の `sgw update --apply` で一度確認する。
@@ -187,8 +195,13 @@ Approve these settings for example? [y/N]
 動かす。承認は sgw のゲートウェイのイメージを、レジストリのダイジェストで（`--pull never`）動かして読む。
 このホストでビルドやタグ付けしたものは一度 pull し、そのままでは動かさない。
 
-このホストの承認をすべて取り消すには `~/.config/sgw/approvals.key` を消す。鍵が無ければどの行も承認では
-なく、次の `recreate` でまた確認する。
+このホストの承認をすべて取り消すには鍵を消す。鍵が無ければどの行も承認ではなく、次の `recreate` で
+また確認する。
+
+```
+security delete-generic-password -s sekimore-gw-approvals -a approvals-key   # macOS
+rm -f ~/.config/sgw/approvals.key                                            # Linux
+```
 
 扱わないもの:
 
@@ -196,8 +209,32 @@ Approve these settings for example? [y/N]
   `sgw verify` の作られ方の確認では見えず、次の `recreate` で見える
 - ホスト側で消した承認は、dev が監査ログや DB の古い写しから戻せる（同じ設定への署名のままなので）
 - sgw を通らない Rebuild Container で、`~/.config/sgw` を bind する devcontainer.json や compose の
-  ファイルを使うと、dev に鍵が渡る。sgw が書いたものと違う devcontainer.json は `sgw check` が知らせる。
-  macOS のキーチェーンは、Team ID が無いとビルドのたびに確認が出るので使えない
+  ファイルを使うと、Linux では dev に鍵が、どちらでも記録が渡る。sgw が書いたものと違う
+  devcontainer.json は `sgw check` が知らせる
+
+### dev は privileged で動く
+
+dev は `privileged` で動く（Docker in Docker）。privileged のコンテナは Docker ホストの root なので、
+compose のファイルに何が書いてあっても dev はホストのファイルに届く:
+
+- Docker Desktop（macOS）: dev は Docker Desktop の VM の root。VM はデーモンと `/Users` の共有を持つ。
+  そこからホームのファイル（`~/.ssh`、`~/.config`、シェルの rc ファイルなど `/Users` の下のすべて）に届く
+  と見込まれる（Docker Desktop の作りからの推測で、dev からはまだ試していない）
+- Docker Engine（Linux）: dev はホストの root。ホストのディスクをマウントして、どのファイルも読み書き
+  できる。`~/.config/sgw/approvals.key` も
+
+macOS で Keychain が守るもの: 承認の鍵はファイルではないので、dev は `/Users` の共有から読めず、承認や
+記録に署名できない。
+
+守らないもの:
+
+- dev はホームに書ける。ホストがあとで動かすファイル（`~/.zshrc`、`PATH` 上のディレクトリ）はあなたとして
+  動き、あなたとして動くものは確認なしに `security` で鍵を読める
+- `~/.config/sgw/projects/` の記録はファイルのまま。dev は消すことも、sgw が署名した古いものに戻すこともできる
+- dev は `~/Library/Keychains` に書ける。鍵は暗号化されているが、keychain のファイルを消したり差し替えたり
+  できる
+- Linux では Keychain を使わない: 鍵は dev が読めるファイルなので、すでに敵対的な dev に対して承認は
+  効かない
 
 ゲートウェイの Web UI の「承認」タブは、これを閲覧のみで示す。プロジェクトごとに、sgw が最後に見た sgw の
 ファイルとの差分、承認の記録（日時、記録した人、設定の行）、それがまだ compose にあるか、もう無いか、変わって

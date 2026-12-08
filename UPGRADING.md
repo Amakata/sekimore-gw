@@ -1488,7 +1488,9 @@ change to the gateway or sgw's sidecars; for another service, a file of the host
 project, another project's volume, privileges, networks, DNS or ports — are shown before `sgw recreate`, `sgw restart` and `sgw update --apply`
 act, and asked about on the host; without a terminal the command stops and prints the
 `--approve <hash>` to add. The approval is signed with a key only the host has
-(`~/.config/sgw/approvals.key`, made on first need) and kept in the gateway's data volume; it is
+(made on first need: in the macOS Keychain on macOS, `~/.config/sgw/approvals.key` on Linux;
+on macOS a key file from before is not used, so its approvals are asked once more, and sgw's
+record of each project shows as not holding until `sgw update --apply` writes it again) and kept in the gateway's data volume; it is
 asked again only when the settings change. `sgw verify` fails on settings not approved, and on a
 running container not made from the files as they are now
 ([docs/template.md](docs/template.md#settings-that-weaken-isolation)). The first time after this

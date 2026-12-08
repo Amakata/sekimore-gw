@@ -382,6 +382,9 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         .env("SGW_TEST_SETTLE_MS", "0")
         // #741: the host's key and records: the fixture's, never the real home's
         .env("XDG_CONFIG_HOME", f._tmp.path().join("host-config"))
+        // #768: the key in its file, as off macOS; never the login Keychain of a Mac running
+        // these tests. `keychain()` puts a fake one in
+        .env("SGW_TEST_KEYSTORE", "file")
         .current_dir(&f.project)
         .args(args);
     c
@@ -6685,6 +6688,252 @@ fn approve_records_the_settings_and_goes_on_and_the_next_run_asks_nothing() {
     assert!(!stdout.contains("+ sekimore-gw"), "{stdout}");
     assert!(!stderr.contains("Approve them"), "{stderr}");
     assert!(oneshot_line(&crate::log(&f), "add").is_none());
+}
+
+/// #768: a fake `security` on the fixture's PATH, its one item in `keychain.item`, every argv
+/// (and what came down `-i`'s stdin, marked) in `security.log`. FAKE_KEYCHAIN_LOCKED: a locked
+/// Keychain that cannot ask (an SSH session). The words and exits are from memory of macOS's
+/// `security`, not taken off a Mac: 44 for no item, 36 for no way to ask.
+#[cfg(feature = "test-hooks")]
+fn keychain(f: &Fixture) -> (PathBuf, PathBuf) {
+    let item = f._tmp.path().join("keychain.item");
+    let log = f._tmp.path().join("security.log");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+printf 'ARGV: %s\n' "$*" >> "{log}"
+if [ -n "${{FAKE_KEYCHAIN_LOCKED:-}}" ]; then
+  echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2; exit 36
+fi
+case "$1" in
+  find-generic-password)
+    [ "$*" = "find-generic-password -s sekimore-gw-approvals -a approvals-key -w login.keychain" ] || exit 99
+    if [ -f "{item}" ]; then cat "{item}"; echo; exit 0; fi
+    echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+    exit 44 ;;
+  -i)
+    while read -r cmd s sv a av t tv w wv kc rest; do
+      printf 'STDIN: %s %s %s %s %s %s %s %s %s\n' "$cmd" "$s" "$sv" "$a" "$av" "$t" "$tv" "$w" "$kc" >> "{log}"
+      printf 'security> '
+      # only /usr/bin/security is trusted (-T), and the login keychain is named
+      [ "$cmd $s $sv $a $av $t $tv $w $kc$rest" = "add-generic-password -s sekimore-gw-approvals -a approvals-key -T /usr/bin/security -w login.keychain" ] || exit 99
+      if [ -f "{item}" ]; then
+        echo "security: SecKeychainItemCreateFromContent (<default>): The specified item already exists in the keychain." >&2
+      else
+        printf '%s' "$wv" > "{item}"
+      fi
+    done
+    exit 0 ;;
+esac
+exit 99
+"#,
+        item = item.display(),
+        log = log.display(),
+    );
+    write_executable(&f.bin.join("security"), script.as_bytes());
+    (item, log)
+}
+
+#[cfg(feature = "test-hooks")]
+fn in_keychain(c: &mut Command) -> &mut Command {
+    c.env("SGW_TEST_KEYSTORE", "keychain")
+}
+
+/// #768: on macOS the approval is signed with a key in the Keychain: no file, never in argv,
+/// and the next run finds the approval.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn on_macos_the_key_is_in_the_keychain_and_the_approval_holds() {
+    let f = fixture();
+    let (item, slog) = keychain(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let h = approve_hash(&text(&out).1);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock", "--approve", &h],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("Approved ("), "{stdout}");
+    let key_file = f._tmp.path().join("host-config/sgw/approvals.key");
+    assert!(!key_file.exists(), "no key file on macOS");
+    let held = std::fs::read_to_string(&item).unwrap();
+    assert_eq!(held.len(), 64, "{held}");
+    let calls = std::fs::read_to_string(&slog).unwrap();
+    assert!(
+        calls
+            .lines()
+            .filter(|l| l.starts_with("ARGV: "))
+            .all(|l| !l.contains(&held)),
+        "the key only ever goes down stdin: {calls}"
+    );
+    assert!(!log(&f).contains(&held), "the key never leaves the host");
+    assert!(!stderr.contains("Keychain"), "{stderr}");
+
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Compose settings that weaken isolation: approved ({}).",
+            &h[..12]
+        )),
+        "{stdout}"
+    );
+    assert!(!key_file.exists());
+}
+
+/// #768: a key file at the old path is never used on macOS (dev can write the home, and could
+/// have put it there): sgw says so once a run and leaves it; what it signed is asked once more,
+/// and approved with a new key in the Keychain.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_key_file_on_macos_is_not_used_and_its_approvals_are_asked_again() {
+    let f = fixture();
+    let (item, _) = keychain(&f);
+    // approved with the file, as before this version (or by dev)
+    approved_hash(&f, "unsafe-a.json");
+    let key_file = f._tmp.path().join("host-config/sgw/approvals.key");
+    let old = std::fs::read(&key_file).unwrap();
+    let unused = format!(
+        "{} is not used: on macOS sgw keeps its approvals key in the Keychain, and a file there may be anyone's (dev can write your home). It may be deleted",
+        key_file.display()
+    );
+
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(stderr.matches(&unused).count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("Nothing was done. Approve them with: sgw recreate --no-unlock --approve "),
+        "{stderr}"
+    );
+    assert!(!log(&f).contains(" up -d"));
+    // left as it was; the Keychain holds a key of its own
+    assert_eq!(std::fs::read(&key_file).unwrap(), old);
+    let held = std::fs::read_to_string(&item).unwrap();
+    assert_eq!(held.len(), 64);
+    assert_ne!(held, hex_of(&old));
+
+    // approved once more, with the Keychain's key: holds at the next run
+    let h = approve_hash(&stderr);
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock", "--approve", &h],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out).1);
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("approved ("), "{stdout}");
+    assert_eq!(stderr.matches(&unused).count(), 1, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&item).unwrap(), held);
+}
+
+/// #768: a Keychain that does not answer (locked, an SSH session that cannot ask) stops the
+/// command before anything runs, and the key is not put in a file instead.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_keychain_that_cannot_answer_stops_and_writes_no_file() {
+    let f = fixture();
+    keychain(&f);
+    let key_file = f._tmp.path().join("host-config/sgw/approvals.key");
+    for args in [
+        &["recreate", "--no-unlock"][..],
+        &[
+            "recreate",
+            "--no-unlock",
+            "--approve",
+            "0123456789abcdef01234567",
+        ][..],
+    ] {
+        fresh_log(&f);
+        let out = in_keychain(&mut unsafe_cmd(&f, args, "unsafe-a.json"))
+            .env("FAKE_KEYCHAIN_LOCKED", "1")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_ne!(out.status.code(), Some(0), "{stdout}{stderr}");
+        assert!(
+            stderr.contains(
+                "the macOS Keychain did not give sgw this host's approvals key (security: SecKeychainSearchCopyNext: User interaction is not allowed.)"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("No key was put in a file instead"),
+            "{stderr}"
+        );
+        let log = log(&f);
+        assert!(!log.contains(" up -d"), "{log}");
+        assert!(oneshot_line(&log, "add").is_none(), "{log}");
+        assert!(!key_file.exists());
+    }
+}
+
+/// #768: sgw's record of a project, checked with the key in the Keychain; a Keychain that cannot
+/// answer is said as such, not as a record that does not hold or no record at all.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_record_the_keychain_cannot_check_is_said_as_such() {
+    let f = fixture();
+    keychain(&f);
+    let dir = f._tmp.path().join("kc-proj");
+    let out = in_keychain(&mut sgw(&f, &["init", dir.to_str().unwrap()]))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(!f._tmp.path().join("host-config/sgw/approvals.key").exists());
+    let check = |locked: bool| {
+        let mut c = sgw(&f, &["check"]);
+        in_keychain(&mut c).current_dir(&dir);
+        if locked {
+            c.env("FAKE_KEYCHAIN_LOCKED", "1");
+        }
+        text(&c.output().unwrap()).1
+    };
+    let stderr = check(false);
+    assert!(!stderr.contains("sgw has no record"), "{stderr}");
+    assert!(!stderr.contains("does not hold"), "{stderr}");
+    let stderr = check(true);
+    assert!(
+        stderr.contains("sgw's record of this project on this host could not be checked: the macOS Keychain did not give sgw"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("does not hold"), "{stderr}");
+    assert!(!stderr.contains("sgw has no record"), "{stderr}");
 }
 
 #[test]
