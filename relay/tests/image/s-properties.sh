@@ -53,6 +53,19 @@ dns() {
     done
 }
 
+# #793: the gateway runs only a configuration approved on the host, from its database. A test
+# approves the file it means: a database with it as version 1 (the signature is checked by sgw on
+# the host, never by the gateway), put in the created gateway's /data
+seed_config() {
+    local gw=$1 file=$2 d
+    d=$(mktemp -d)
+    docker run --rm -i --user "$(id -u):$(id -g)" -v "$d:/data" --entrypoint sekimore-relay "$IMAGE" \
+        config-approvals add --version 1 --sha256 "$(sha256sum <"$file" | cut -d' ' -f1)" \
+        --mac "$(printf '0%.0s' $(seq 64))" --by test --project "$gw" --audit /data/audit.jsonl <"$file" >/dev/null
+    docker cp "$d/security_gateway.db" "$gw:/data/security_gateway.db"
+    rm -rf "$d"
+}
+
 # networks, a target (web, at a non-Docker address), the gateway (created, not started), a client
 setup() {
     local p=$1 config=$2
@@ -68,6 +81,7 @@ setup() {
     docker network connect --ip "$GW_WAN" "${p}_internet" "$p-gw"
     printf '%s\n' "$config" >"$OUT/$p.config.yml"
     docker cp "$OUT/$p.config.yml" "$p-gw:/etc/sekimore/config.yml"
+    seed_config "$p-gw" "$OUT/$p.config.yml"
     docker cp "$ROOT/relay/templates/devcontainer/.devcontainer/config/squid/." "$p-gw:/etc/squid/templates/"
     docker run -d --name "$p-client" --cap-add NET_ADMIN --network "${p}_internal-net" \
         --ip "$LAN.20" --entrypoint sleep "$BUSYBOX" infinity >/dev/null
@@ -182,10 +196,10 @@ sleep 3
     echo "marker in the gateway's log: $(docker logs "$p-gw" 2>&1 | grep -c "$MARKER" || true)"
 
     echo "== S9: the relay misconfigured; serve started again (as after a crash) runs the Web UI alone"
-    docker exec "$p-gw" sed -i 's/repos: \[\]/repos: [{name: noslash}]/' /etc/sekimore/config.yml
+    docker exec "$p-gw" sed -i 's/repos: \[\]/repos: [{name: noslash}]/' /var/lib/sekimore/config.yml
     rc=0; docker exec "$p-gw" sekimore-relay needs-relay >/dev/null 2>&1 || rc=$?
     echo "needs-relay: rc=$rc"
-    docker exec "$p-gw" pkill -f "sekimore-relay --config /etc/sekimore/config.yml serve" || true
+    docker exec "$p-gw" pkill -f "sekimore-relay --config /var/lib/sekimore/config.yml serve" || true
     sleep 5
     rc=0; docker exec "$p-gw" sekimore-relay ready >/dev/null 2>&1 || rc=$?
     echo "ready: rc=$rc"

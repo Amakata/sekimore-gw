@@ -53,6 +53,12 @@ pub enum Command {
         #[command(subcommand)]
         action: ApprovalsAction,
     },
+    /// #793: the approved configurations, in the gateway's database (for sgw and the entrypoint)
+    #[command(name = "config-approvals", hide = true, about = t("cli.config_approvals"))]
+    ConfigApprovals {
+        #[command(subcommand)]
+        action: ConfigApprovalsAction,
+    },
     #[command(about = t("cli.sidecar"))]
     Sidecar {
         #[arg(help = t("cli.sidecar.name"))]
@@ -209,6 +215,52 @@ pub enum ApprovalsAction {
     },
 }
 
+/// #793: `sgw` runs these in a one-shot container on the gateway's data volume; the entrypoint
+/// runs `materialize` before anything reads the configuration.
+#[derive(Subcommand, Debug)]
+pub enum ConfigApprovalsAction {
+    #[command(about = t("cli.config_approvals.current"))]
+    Current {
+        #[arg(long, help = t("cli.approvals.json"))]
+        json: bool,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+    },
+    #[command(about = t("cli.config_approvals.list"))]
+    List {
+        #[arg(long, help = t("cli.approvals.json"))]
+        json: bool,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+    },
+    #[command(about = t("cli.config_approvals.add"))]
+    Add {
+        #[arg(long, help = t("cli.config_approvals.version"))]
+        version: i64,
+        #[arg(long, help = t("cli.config_approvals.sha256"))]
+        sha256: String,
+        #[arg(long, help = t("cli.approvals.mac"))]
+        mac: String,
+        #[arg(long, help = t("cli.approvals.by"))]
+        by: String,
+        #[arg(long, help = t("cli.approvals.project"))]
+        project: String,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_AUDIT, help = t("cli.approvals.audit"))]
+        audit: PathBuf,
+    },
+    #[command(about = t("cli.config_approvals.materialize"))]
+    Materialize {
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+        #[arg(long, default_value = crate::gateway::config_versions::EFFECTIVE, help = t("cli.config_approvals.out"))]
+        out: PathBuf,
+        #[arg(long, default_value = crate::gateway::config_versions::STATE, help = t("cli.config_approvals.state"))]
+        state: PathBuf,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub enum VarAction {
     #[command(about = t("cli.var.set"))]
@@ -300,6 +352,34 @@ pub async fn run(cli: Cli) -> i32 {
                 } => ap::cmd_add(&db, &audit, &hash, &mac, &by, &project, std::io::stdin()),
                 ApprovalsAction::Observe { project, hash, db } => {
                     ap::cmd_observe(&db, &project, &hash, std::io::stdin())
+                }
+            }
+        }
+        Command::ConfigApprovals { action } => {
+            use crate::gateway::config_versions as cv;
+            match action {
+                ConfigApprovalsAction::Current { json, db } => cv::cmd_current(&db, json),
+                ConfigApprovalsAction::List { json, db } => cv::cmd_list(&db, json),
+                ConfigApprovalsAction::Add {
+                    version,
+                    sha256,
+                    mac,
+                    by,
+                    project,
+                    db,
+                    audit,
+                } => cv::cmd_add(
+                    &db,
+                    &audit,
+                    version,
+                    &sha256,
+                    &mac,
+                    &by,
+                    &project,
+                    std::io::stdin(),
+                ),
+                ConfigApprovalsAction::Materialize { db, out, state } => {
+                    cv::cmd_materialize(&db, &out, &state)
                 }
             }
         }

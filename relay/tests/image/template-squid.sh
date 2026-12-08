@@ -84,6 +84,19 @@ network:
   host_enforcement: false
 EOF
 
+# #793: the gateway runs only a configuration approved on the host, from its database. A test
+# approves the file it means: a database with it as version 1 (the signature is checked by sgw on
+# the host, never by the gateway), put in the created gateway's /data
+seed_config() {
+    local gw=$1 file=$2 d
+    d=$(mktemp -d)
+    docker run --rm -i --user "$(id -u):$(id -g)" -v "$d:/data" --entrypoint sekimore-relay "$IMAGE" \
+        config-approvals add --version 1 --sha256 "$(sha256sum <"$file" | cut -d' ' -f1)" \
+        --mac "$(printf '0%.0s' $(seq 64))" --by test --project "$gw" --audit /data/audit.jsonl <"$file" >/dev/null
+    docker cp "$d/security_gateway.db" "$gw:/data/security_gateway.db"
+    rm -rf "$d"
+}
+
 docker network create --subnet "$LAN" "${P}_internal-net" >/dev/null
 docker network create --subnet "$WAN" "${P}_internet" >/dev/null
 listener "$P-inside" "$INSIDE" web "$ALLOWED" "$NOT_ALLOWED"
@@ -96,6 +109,7 @@ docker create --name "$P-gw" --privileged --sysctl net.ipv4.ip_forward=1 \
     --network "${P}_internal-net" --ip "$GW_LAN" "$IMAGE" >/dev/null
 docker network connect --ip "$GW_WAN" "${P}_internet" "$P-gw"
 docker cp "$tmp/config.yml" "$P-gw:/etc/sekimore/config.yml"
+seed_config "$P-gw" "$tmp/config.yml"
 docker cp "$TEMPLATE_CONFIG/squid" "$P-gw:/etc/sekimore/squid"
 docker cp "$TEMPLATE_CONFIG/squid" "$P-gw:/etc/squid/templates"
 docker start "$P-gw" >/dev/null

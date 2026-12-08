@@ -9,7 +9,8 @@
 #   serve is started again if it ever exits — a panic aborts it (panic = "abort"). After a restart
 #   the secret store is locked again until someone runs `sgw unlock`.
 BIN=${SEKIMORE_RELAY_BIN:-/usr/local/bin/sekimore-relay}
-CFG=${SEKIMORE_CONFIG_PATH:-/etc/sekimore/config.yml}
+# #793: the configuration the host approved (entrypoint.sh wrote it), never the request
+CFG=/var/lib/sekimore/config.yml
 
 if [ ! -x "$BIN" ]; then
     echo "[relay] binary $BIN missing, skipping"

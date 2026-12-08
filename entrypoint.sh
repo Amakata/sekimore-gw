@@ -19,6 +19,14 @@ case "${SEKIMORE_CORE:-rust}" in
         ;;
 esac
 
+# #793: config.yml (/etc/sekimore/config.yml, in the workspace) is a request. What runs is the
+# configuration the host approved, kept in the gateway's database: written here to
+# /var/lib/sekimore/config.yml, the file every reader below reads, before any of them starts.
+# The one a previous run left is removed first. None approved: the file is empty (no domain
+# allowed, no relay) and the log says how to approve one.
+rm -f /var/lib/sekimore/config.yml /var/lib/sekimore/config.state.json
+"${SEKIMORE_RELAY_BIN:-/usr/local/bin/sekimore-relay}" config-approvals materialize
+
 # Use iptables-legacy (to avoid compatibility issues with Docker's nf_tables)
 update-alternatives --set iptables /usr/sbin/iptables-legacy
 update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy
