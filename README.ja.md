@@ -70,20 +70,26 @@ dev コンテナから外に出る道はゲートウェイだけです。
    sgw open
    ```
    ⚠️ 必ず `sgw open` で。自分の ssh-agent をコンテナに渡さないため
-5. 秘密ストアを解錠する。VS Code は起動したまま、ホストのターミナルで。初回がパスフレーズを決め、
+5. 設定を承認する。ホストのターミナルで。ゲートウェイはこのホストで承認された `config.yml` でしか動かず、
+   初回起動ではどのドメインも許可せず、リレーも動かさない。ファイルを表示して確認する:
+   ```bash
+   sgw restart
+   ```
+   `config.yml` を変えるたびに同じことをする。保存しただけでは何も反映されない（[docs/template.ja.md](docs/template.ja.md)）
+6. 秘密ストアを解錠する。VS Code は起動したまま、ホストのターミナルで。初回がパスフレーズを決め、
    以後は同じものを聞かれる（`sgw keychain-set` で聞かれなくなる）:
    ```bash
    sgw unlock
    ```
-6. GitHub にログインする。初回だけ。トークンは秘密ストアに入る:
+7. GitHub にログインする。初回だけ。トークンは秘密ストアに入る:
    ```bash
    sgw login
    ```
-7. 確認する:
+8. 確認する:
    ```bash
    sgw verify
    ```
-8. 試す。dev コンテナのターミナルで:
+9. 試す。dev コンテナのターミナルで:
    ```bash
    sgw-agent whoami            # 権限: pr:create … があり pr:merge が無い
    sgw-agent pr merge --number 1
@@ -92,7 +98,7 @@ dev コンテナから外に出る道はゲートウェイだけです。
 
 ## 設定
 
-設定は `.devcontainer/config/config.yml`。全キーの説明は [config.sample.yml](config/config.sample.yml)。
+設定は `.devcontainer/config/config.yml`。全キーの説明は [config.sample.yml](config/config.sample.yml)。このファイルは申請で、変更はホストの `sgw restart` が表示し、承認したときに反映される。
 
 | 設定 | 効果 |
 |---|---|

@@ -338,10 +338,10 @@ pub fn readiness(code: Option<i32>) -> Readiness {
 pub const IN_CONTAINER_LIMIT: &str =
     r#"if [ -x /usr/bin/timeout ]; then exec /usr/bin/timeout -k 5 "$0" "$@"; fi; exec "$@""#;
 
-/// `sh -c` this in the gateway: its config.yml, or nothing when there is none (no file is an
-/// empty configuration to the gateway, `config::load`, and so here).
-pub const READ_GATEWAY_CONFIG: &str =
-    r#"f="${SEKIMORE_CONFIG_PATH:-/etc/sekimore/config.yml}"; [ -e "$f" ] || exit 0; cat "$f""#;
+/// `sh -c` this in the gateway: the configuration it runs (#793: the approved one, written at
+/// start; a gateway from before reads its config.yml), or nothing when there is none (no file is
+/// an empty configuration to the gateway, `config::load`, and so here).
+pub const READ_GATEWAY_CONFIG: &str = r#"f=/var/lib/sekimore/config.yml; [ -e "$f" ] || f="${SEKIMORE_CONFIG_PATH:-/etc/sekimore/config.yml}"; [ -e "$f" ] || exit 0; cat "$f""#;
 
 /// #760: the most [`Docker::copy_out`] reads: a key or an env file is a few kilobytes.
 pub const COPY_OUT_MAX: u64 = 1024 * 1024;

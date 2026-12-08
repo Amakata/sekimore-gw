@@ -219,7 +219,43 @@ pub const ITEMS: &[Item] = &[
         applies: on_bridge,
         run: compose_approvals,
     },
+    Item {
+        name: "config_approval",
+        title: "configuration: the gateway runs the one approved on the host; config.yml is a request (#793)",
+        edges: &[],
+        applies: on_bridge,
+        run: config_approval,
+    },
 ];
+
+/// #793: the configuration the gateway runs against the one approved on this host, and what
+/// config.yml would change: none approved fails, changes waiting warn.
+fn config_approval(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::config_gate::{running_version, said, verdict};
+    let gateway = ctx.gateway_cid()?;
+    let c = super::approvals::check(
+        ctx.docker,
+        ctx.project,
+        super::approvals::Files::Running(&gateway),
+    )?;
+    let s = said(
+        ctx.docker,
+        ctx.project,
+        &c,
+        running_version(ctx.docker, &gateway),
+    )?;
+    let (level, mut lines) = verdict(&s);
+    let last = lines.pop().unwrap_or_default();
+    for l in &lines {
+        ctx.detail(l);
+    }
+    match level {
+        "ok" => ctx.ok(&last),
+        "warn" => ctx.warn(&last),
+        _ => ctx.fail(&last),
+    }
+    Ok(())
+}
 
 /// #741: the running stack's compose settings that weaken isolation (`host::approvals`):
 /// unapproved fail, approved warn, none pass.

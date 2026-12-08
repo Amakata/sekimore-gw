@@ -1332,6 +1332,18 @@ fn oneshot(
     args: &[&str],
     input: Option<&[u8]>,
 ) -> anyhow::Result<String> {
+    oneshot_sub(c, docker, "approvals", args, input)
+}
+
+/// [`oneshot`] for another of the relay's subcommands kept on the data volume (#793:
+/// `config-approvals`).
+pub(super) fn oneshot_sub(
+    c: &Checked,
+    docker: &Docker,
+    sub: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> anyhow::Result<String> {
     let (Some(volume), Some(image)) = (&c.volume, &c.image) else {
         bail!("sgw's own compose gives the gateway no /data volume")
     };
@@ -1367,7 +1379,7 @@ fn oneshot(
     );
     argv.push(format!("{volume}:/data"));
     argv.push(pinned);
-    argv.push("approvals".into());
+    argv.push(sub.into());
     argv.extend(args.iter().map(|s| s.to_string()));
     argv.extend(["--db".to_string(), DB_IN_VOLUME.to_string()]);
     let out = docker.run_capture(&argv, input)?;
@@ -1388,7 +1400,7 @@ fn oneshot(
             .trim()
             .to_string();
         bail!(
-            "docker run {image} approvals {} exited {}: {why}",
+            "docker run {image} {sub} {} exited {}: {why}",
             args.first().unwrap_or(&""),
             out.code
         );
@@ -1508,7 +1520,7 @@ fn approved(c: &Checked, docker: &Docker) -> anyhow::Result<BTreeSet<String>> {
 }
 
 /// Who approves on this host: `$USER`, else `id -un`.
-fn who() -> String {
+pub(super) fn who() -> String {
     if let Some(u) = std::env::var("USER").ok().filter(|u| !u.trim().is_empty()) {
         return u;
     }
@@ -1587,6 +1599,10 @@ pub struct Gate<'a> {
     pub cmd: String,
     /// A hash approved earlier in this run (`update --apply` before its own recreate)
     pub preapproved: Option<&'a str>,
+    /// #793: `--approve-config <sha24>`
+    pub approve_config: Option<&'a str>,
+    /// #793: set when this run recorded a new configuration: the gateway must restart to run it
+    pub config_changed: std::cell::Cell<bool>,
 }
 
 /// The command line this sgw was run with, as a person would type it again, without an
@@ -1599,11 +1615,11 @@ pub fn command_line() -> String {
             skip = false;
             continue;
         }
-        if a == "--approve" {
+        if a == "--approve" || a == "--approve-config" {
             skip = true;
             continue;
         }
-        if a.starts_with("--approve=") {
+        if a.starts_with("--approve=") || a.starts_with("--approve-config=") {
             continue;
         }
         out.push(quote(&a));
@@ -1718,7 +1734,19 @@ impl Gate<'_> {
                 return Ok(Verdict::Stop(1));
             }
         }
-        Ok(self.decide(c))
+        let v = self.decide(c.clone());
+        if !matches!(v, Verdict::Go(_)) {
+            return Ok(v);
+        }
+        // #793: then the configuration: config.yml against the one the gateway runs
+        match super::config_gate::before(self, &c)? {
+            super::config_gate::Outcome::Same => Ok(v),
+            super::config_gate::Outcome::Recorded => {
+                self.config_changed.set(true);
+                Ok(v)
+            }
+            super::config_gate::Outcome::Stop(code) => Ok(Verdict::Stop(code)),
+        }
     }
 
     fn decide(&self, c: Checked) -> Verdict {
@@ -1871,7 +1899,7 @@ impl Gate<'_> {
     }
 }
 
-fn ask(prompt: &str) -> bool {
+pub(super) fn ask(prompt: &str) -> bool {
     use std::io::Write;
     print!("{prompt}");
     std::io::stdout().flush().ok();

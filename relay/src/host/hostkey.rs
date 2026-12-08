@@ -180,11 +180,28 @@ pub fn key(root: &Path, create: bool) -> anyhow::Result<Option<Key>> {
     refuse_link(&dir)?;
     match store() {
         Store::File => file_key(&dir, &path, create),
-        Store::Keychain(program) => keychain_key(
-            &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
-            &path,
-            create,
-        ),
+        Store::Keychain(program) => {
+            // #793: one run reads the Keychain once. A build without a Team ID is asked about at
+            // every read, and a restart checks compose approvals, the record and the
+            // configuration: the key, once read or made, is kept for the rest of the run
+            static READ: std::sync::Mutex<Option<(PathBuf, Zeroizing<Vec<u8>>)>> =
+                std::sync::Mutex::new(None);
+            let mut kept = READ.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((p, k)) = kept.as_ref() {
+                if *p == program {
+                    return Ok(Some(Key(k.to_vec())));
+                }
+            }
+            let k = keychain_key(
+                &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
+                &path,
+                create,
+            )?;
+            if let Some(k) = &k {
+                *kept = Some((program, Zeroizing::new(k.0.clone())));
+            }
+            Ok(k)
+        }
     }
 }
 
@@ -421,6 +438,35 @@ pub fn approval_holds(key: &Key, root: &Path, hash: &str, mac: &str) -> bool {
             == 0
 }
 
+/// #793: the signature of a configuration approved for `root` as `version`, its text's sha256.
+/// The version is signed too: an older approved row put back as the newest does not hold as it.
+pub fn config_mac(key: &Key, root: &Path, version: i64, sha256: &str) -> String {
+    key.mac(&[
+        b"sgw-config-v1",
+        root_id(root).as_bytes(),
+        version.to_string().as_bytes(),
+        sha256.as_bytes(),
+    ])
+}
+
+/// `mac` is `config_mac` of `version` and `sha256` for `root`, compared in constant time.
+pub fn config_holds(key: &Key, root: &Path, version: i64, sha256: &str, mac: &str) -> bool {
+    let want = config_mac(key, root, version, sha256);
+    want.len() == mac.len()
+        && want
+            .bytes()
+            .zip(mac.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// #793: the configuration last approved for a project on this host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedConfig {
+    pub version: i64,
+    pub sha256: String,
+}
+
 /// What sgw wrote for a project on this host, and what the person confirmed there.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -439,6 +485,11 @@ pub struct Record {
     /// against what this one gives, whatever devcontainer.json on disk says
     #[serde(default)]
     pub accepted_local: Option<String>,
+    /// #793: the configuration last approved here. The gateway's newest version must be this
+    /// one: an older approved one put back is not. Left out when none, so a record from before
+    /// is signed as it was
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<ApprovedConfig>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -575,6 +626,28 @@ pub fn update_record(root: &Path, change: impl FnOnce(&mut Record)) -> anyhow::R
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configuration_signature_is_for_one_root_version_and_text() {
+        let k = Key(vec![7; KEY_LEN]);
+        let a = Path::new("/nonexistent/a");
+        let m = config_mac(&k, a, 2, "s");
+        assert!(config_holds(&k, a, 2, "s", &m));
+        assert!(!config_holds(&k, a, 1, "s", &m));
+        assert!(!config_holds(&k, a, 2, "t", &m));
+        assert!(!config_holds(&k, Path::new("/nonexistent/b"), 2, "s", &m));
+        // not a compose approval of the same text
+        assert!(!approval_holds(&k, a, "s", &m));
+    }
+
+    #[test]
+    fn a_record_from_before_793_is_signed_as_it_was() {
+        let r = Record {
+            root: "/r".into(),
+            ..Record::default()
+        };
+        assert!(!serde_json::to_string(&r).unwrap().contains("config"));
+    }
 
     #[test]
     fn a_signature_is_for_one_root_and_one_hash() {
