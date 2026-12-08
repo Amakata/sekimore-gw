@@ -136,7 +136,7 @@ pub fn add(
         tx.query_row("SELECT MAX(version) FROM config_versions", [], |r| r.get(0))?;
     let next = newest.unwrap_or(0) + 1;
     if version != next {
-        bail!("version {version} is not the next one (the newest is {next} - 1); read it again");
+        bail!("version {version} is not the next one ({next}): another approval was recorded meanwhile; run the command again");
     }
     tx.execute(
         &format!("INSERT INTO config_versions ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
