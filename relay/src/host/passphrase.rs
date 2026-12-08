@@ -274,8 +274,9 @@ pub fn keychain_set(project: &str) -> anyhow::Result<i32> {
             bail!(tf("sgw.keychain.none", &[("project", project)]));
         }
         let stored = run_capture(security, &keychain_find_args(project)).map(Zeroizing::new);
+        // the add succeeded: an item the login keychain does not have went to another default
         let Some(stored) = stored else {
-            bail!(tf("sgw.keychain.none", &[("project", project)]));
+            bail!(tf("sgw.keychain.not_login", &[("project", project)]));
         };
         println!(
             "{}",
