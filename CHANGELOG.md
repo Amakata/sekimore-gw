@@ -12,6 +12,31 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.9 (2026-12-08)
+
+A prerelease of the 0.3 line. `config.yml` is now a request: the gateway runs only the configuration approved on the host, so approve it once with `sgw restart` on a terminal, and until then it allows no domain. `sgw` is installed outside the home. See UPGRADING (0.3.2-beta.9). The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes the Jira sidecar's custom fields and `--jql`.
+
+### Security
+
+- **Behaviour change**: `config.yml` is a request. The gateway runs only the configuration approved on the host, kept in its database; until it is approved on a terminal (`sgw restart`), it allows no domain (#797)
+- A reload that follows `config.yml`, and `freeze`, no longer apply anything (#798)
+- `sgw` runs `docker` by a fixed path, with `DOCKER_CONFIG=/var/empty`, against `unix://` daemons only, and pulls anonymously. `SGW_DOCKER` and `SGW_DOCKER_HOST` name the binary and the daemon (#796)
+- On macOS the store passphrase is read and written through `/usr/bin/security` (#787)
+- `keychain-set` writes into `login.keychain` (#794)
+- `sgw` is installed outside the home, root's (`/usr/local/bin`, or `/opt/sgw/bin` through `sudo`). `sgw update` prints the install command for such a directory; `check` and `verify` warn (#801)
+- `sgw check` and `sgw verify` warn about a shared volume (#788)
+
+### Fix
+
+- **Behaviour change**: a loopback port is no longer asked for in the approvals. A set approved before with a loopback port line is asked once more (#786)
+- `sgw init` names the project after the directory, never after the sample (#776)
+- An empty `DEVCONTAINER_ID` stops `docker compose` instead of building a stack with an empty name (#788)
+- Jira: `--jql` takes only the custom fields the target reads. `text~`, `filter` and app fields are refused, and `Sprint`, `Epic Link` and `Rank` need `read_fields`. An old `--next` token is refused (#795)
+
+### Enhancement
+
+- Jira: `issue show` no longer prints a raw `customfield_` from `fields`; add the field to `read_fields` to see it (#732)
+
 ## 0.3.2-beta.8 (2026-12-08)
 
 A prerelease of the 0.3 line. On macOS the approvals key moves to the login Keychain, so every approval is asked once more; see UPGRADING (0.3.2-beta.8). `pr comments` and `issue comments` with `--last` need the gateway of this release. The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes nothing in them.

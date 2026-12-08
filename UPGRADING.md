@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.8 -->
+<!-- reviewed-up-to: 0.3.2-beta.9 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -69,6 +69,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-beta.2 | Nothing: 0.3.0 is 0.3.0-beta.2 with its final version number. `sgw update --apply` |
 | 0.3.0 – 0.3.2-beta.6 | [0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease), **everyone (the Web UI port, commit signing); the files of sgw's you edited only if you did (most projects edited the Dockerfile or devcontainer.json)** |
 | 0.3.2-beta.7 | [0.3.2-beta.8](#032-beta8-the-approvals-key-moves-to-the-macos-keychain-prerelease), **only on macOS: approve once more** |
+| 0.3.2-beta.8 | [0.3.2-beta.9](#032-beta9-configyml-is-a-request-and-sgw-lives-outside-the-home-prerelease), **everyone: reinstall `sgw` outside the home, approve `config.yml` once with `sgw restart`; Jira users: `read_fields`** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1534,3 +1535,25 @@ once more.
 - Run `sgw update --apply` (or `sgw recreate`) and approve what it asks
 - Until `sgw update --apply`, the host record shows invalid; this is expected
 - `pr comments --last N` and `issue comments --last N` need the gateway of this version; with an older gateway the CLI exits 1
+
+## 0.3.2-beta.9 config.yml is a request, and sgw lives outside the home (prerelease)
+
+**Everyone.** Do these in order on the host:
+
+1. Reinstall `sgw` outside the home with the pinned install script, then remove the old copy if there is one:
+   ```
+   curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.9/install.sh | sh -s -- --version 0.3.2-beta.9
+   rm ~/.local/bin/sgw
+   ```
+   (`rm` only if the file exists)
+2. `sgw update --apply --to 0.3.2-beta.9`
+3. On a terminal, run `sgw restart` once and approve `config.yml`. The gateway runs only the configuration approved on the host; until then it allows no domain
+4. Rebuild Container
+5. Jira users: add `Sprint`, `Epic Link` and `Rank` to `read_fields` if you use them in `--jql`. `issue show` no longer prints a raw `customfield_` from `fields`; add the ones you want to `read_fields`
+
+Also from this version:
+
+- A loopback port is no longer asked in the approvals; a set approved with a loopback port line is asked once more
+- `sgw` runs `docker` by a fixed path (`SGW_DOCKER`), against `unix://` daemons only (`SGW_DOCKER_HOST`), with `DOCKER_CONFIG=/var/empty` and anonymous pulls
+- `sgw update` prints the install command when `sgw` is in a directory of root's; `sgw check` and `sgw verify` warn about a copy in the home and about a shared volume
+- Jira `--jql` refuses `text~`, `filter`, app fields and old `--next` tokens

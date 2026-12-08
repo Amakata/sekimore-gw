@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.8 -->
+<!-- reviewed-up-to: 0.3.2-beta.9 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -68,6 +68,7 @@
 | 0.3.0-beta.2 | なし。0.3.0 は 0.3.0-beta.2 の版番号を正式なものにしただけ。`sgw update --apply` |
 | 0.3.0 – 0.3.2-beta.6 | 下の 0.3.2-beta.7。**全員（Web UI のポートとコミット署名）。sgw が書く `.devcontainer/` のファイルの編集は、していた場合だけ（多くのプロジェクトは Dockerfile か devcontainer.json を編集している）** |
 | 0.3.2-beta.7 | 下の 0.3.2-beta.8。**macOS だけ: もう一度承認する** |
+| 0.3.2-beta.8 | 下の 0.3.2-beta.9。**全員: `sgw` をホームの外に入れ直し、`sgw restart` で `config.yml` を一度承認する。Jira を使う人: `read_fields`** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1402,3 +1403,25 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 - `sgw update --apply`（または `sgw recreate`）を実行し、尋ねられたものを承認する
 - `sgw update --apply` までは、ホストの記録は無効と表示される。想定どおり
 - `pr comments --last N` と `issue comments --last N` はこの版のゲートウェイが要る。古いゲートウェイでは CLI が終了コード 1 になる
+
+## 0.3.2-beta.9 config.yml は申請になり、sgw はホームの外に置く（プレリリース）
+
+**全員。** ホストで次の順に行う。
+
+1. 版を固定した install.sh で `sgw` をホームの外に入れ直し、古いコピーがあれば消す:
+   ```
+   curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.9/install.sh | sh -s -- --version 0.3.2-beta.9
+   rm ~/.local/bin/sgw
+   ```
+   （`rm` はファイルがあるときだけ）
+2. `sgw update --apply --to 0.3.2-beta.9`
+3. 端末で `sgw restart` を一度実行し、`config.yml` を承認する。ゲートウェイはホストで承認された設定だけを動かす。それまではどのドメインも許さない
+4. Rebuild Container
+5. Jira を使う人: `--jql` で `Sprint`、`Epic Link`、`Rank` を使うなら `read_fields` に加える。`issue show` は `fields` の生の `customfield_` を表示しなくなったので、見たいものは `read_fields` に加える
+
+この版からほかに:
+
+- ループバックのポートは承認で尋ねなくなった。ループバックのポートの行を含めて承認した組は、もう一度尋ねられる
+- `sgw` は `docker` を固定のパス（`SGW_DOCKER`）で、`unix://` のデーモンにだけ（`SGW_DOCKER_HOST`）、`DOCKER_CONFIG=/var/empty` と匿名の pull で実行する
+- `sgw` が root のディレクトリにあるとき、`sgw update` はインストールのコマンドを表示する。`sgw check` と `sgw verify` はホームにあるコピーと共有ボリュームを警告する
+- Jira の `--jql` は `text~`、`filter`、アプリのフィールド、古い `--next` のトークンを拒む
