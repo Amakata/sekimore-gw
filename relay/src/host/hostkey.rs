@@ -37,13 +37,13 @@ const KEY_FILE: &str = "approvals.key";
 pub const KEYCHAIN_SERVICE: &str = "sekimore-gw-approvals";
 pub const KEYCHAIN_ACCOUNT: &str = "approvals-key";
 /// By its path: a directory on PATH can be one of the home's, which dev can write
-const SECURITY: &str = "/usr/bin/security";
+pub(super) const SECURITY: &str = "/usr/bin/security";
 /// The keychain named on every call: the search list is a preference under `~/Library`, which
 /// dev can write, and a keychain of its own put first there would answer instead
-const LOGIN_KEYCHAIN: &str = "login.keychain";
+pub(super) const LOGIN_KEYCHAIN: &str = "login.keychain";
 /// `security`'s exit for errSecItemNotFound (-25300, its low byte): the only answer that says
 /// there is no key. Any other failure is a Keychain that did not answer
-const SECURITY_NOT_FOUND: i32 = 44;
+pub(super) const SECURITY_NOT_FOUND: i32 = 44;
 const RECORDS_DIR: &str = "projects";
 const KEY_LEN: usize = 32;
 
@@ -238,15 +238,19 @@ fn new_key() -> anyhow::Result<Key> {
 }
 
 /// What `security` answered.
-struct Answer {
+pub(super) struct Answer {
     /// None: ended by a signal
-    code: Option<i32>,
-    out: Zeroizing<String>,
-    err: String,
+    pub(super) code: Option<i32>,
+    pub(super) out: Zeroizing<String>,
+    pub(super) err: String,
 }
 
 /// Runs `security` with `args`, `input` down its stdin (never in argv, which `ps` shows).
-fn security(program: &Path, args: &[&str], input: Option<&[u8]>) -> std::io::Result<Answer> {
+pub(super) fn security(
+    program: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+) -> std::io::Result<Answer> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(program)
         .args(args)
@@ -271,7 +275,7 @@ fn security(program: &Path, args: &[&str], input: Option<&[u8]>) -> std::io::Res
 }
 
 /// The last line `security` said on stderr, else its exit.
-fn said(a: &Answer) -> String {
+pub(super) fn said(a: &Answer) -> String {
     a.err
         .lines()
         .rev()

@@ -523,13 +523,19 @@ fn unlock_auto_with_nothing_stored_exits_zero_and_says_where_it_looked() {
 }
 
 /// #783: a `security` that logs its argv and, asked for the passphrase from the login
-/// keychain exactly so, prints `pass`.
+/// keychain exactly so, prints `pass`. FAKE_KEYCHAIN: "none" answers as macOS's `security` does
+/// for no item (44), "locked" as for a Keychain it cannot ask (36); both shapes from memory,
+/// as in `keychain()`.
 fn passphrase_security(f: &Fixture, pass: &str) -> PathBuf {
     let log = f._tmp.path().join("passphrase-security.log");
     let script = format!(
         r#"#!/usr/bin/env bash
 printf 'ARGV: %s\n' "$*" >> "{log}"
 [ "$*" = "find-generic-password -s sekimore-gw -a proj -w login.keychain" ] || exit 99
+case "${{FAKE_KEYCHAIN:-}}" in
+  none) echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44 ;;
+  locked) echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2; exit 36 ;;
+esac
 printf '%s\n' '{pass}'
 "#,
         log = log.display(),
@@ -570,6 +576,84 @@ fn unlock_auto_never_runs_a_security_found_on_path() {
     let log = log(&f);
     assert!(log.contains("STDIN: correct horse\n"), "{log}");
     assert!(!log.contains("planted"), "{log}");
+}
+
+/// #783: a `secret-tool` that logs it was run and answers a passphrase.
+fn planted_secret_tool(f: &Fixture) -> PathBuf {
+    let log = f._tmp.path().join("secret-tool.log");
+    let script = format!(
+        "#!/usr/bin/env bash\nprintf 'ARGV: %s\\n' \"$*\" >> \"{}\"\necho from-secret-tool\n",
+        log.display()
+    );
+    write_executable(&f.bin.join("secret-tool"), script.as_bytes());
+    log
+}
+
+/// #783: on a Mac, a `secret-tool` on PATH can only be a planted one: with nothing in the
+/// Keychain it is not run, and unlock-auto says nothing is stored. Off a Mac the same
+/// `secret-tool` is the Secret Service, and is asked.
+#[test]
+fn on_a_mac_a_secret_tool_on_path_is_never_run() {
+    let f = fixture();
+    passphrase_security(&f, "unused");
+    let stlog = planted_secret_tool(&f);
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("FAKE_KEYCHAIN", "none")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("no passphrase stored for 'proj'")
+            && stdout.contains("(asked: the macOS Keychain)"),
+        "{stdout}"
+    );
+    assert!(
+        !stlog.exists(),
+        "{}",
+        std::fs::read_to_string(&stlog).unwrap()
+    );
+    assert!(!log(&f).contains("unlock"), "{}", log(&f));
+
+    // off a Mac: the same secret-tool answers
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(stlog.exists());
+    assert!(log(&f).contains("STDIN: from-secret-tool\n"), "{}", log(&f));
+}
+
+/// #783: a Keychain that did not answer (locked, no way to ask) is not "nothing stored": the
+/// unlock fails and says what `security` said, and nothing else is asked.
+#[test]
+fn unlock_auto_on_a_keychain_that_did_not_answer_fails_and_says_why() {
+    let f = fixture();
+    passphrase_security(&f, "unused");
+    let stlog = planted_secret_tool(&f);
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("FAKE_KEYCHAIN", "locked")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not answer (security: SecKeychainSearchCopyNext: User interaction is not allowed.)"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("no passphrase stored"), "{stdout}");
+    assert!(!stlog.exists());
+    assert!(!log(&f).contains("unlock"), "{}", log(&f));
 }
 
 /// #783: the Keychain's passphrase is read from the login keychain by name, and goes on only
