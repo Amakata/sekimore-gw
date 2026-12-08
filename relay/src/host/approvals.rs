@@ -975,23 +975,6 @@ fn approvals_home(baseline: &Value) -> (Option<String>, Option<String>) {
     (volume, image)
 }
 
-/// What to say when the stack's files are compared with this version's template, not the one
-/// the project was given: nothing when the record names this version (the same template).
-fn baseline_note(recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
-    let version = super::update::VERSION;
-    match recorded.map(|r| r.template.as_str()) {
-        Some(v) if v == version => None,
-        Some(v) if !v.is_empty() => Some(tf(
-            "sgw.approvals.baseline_unknown",
-            &[("given", v), ("version", version)],
-        )),
-        _ => Some(tf(
-            "sgw.approvals.baseline_unrecorded",
-            &[("version", version)],
-        )),
-    }
-}
-
 /// The project's pins, as `update --migrate` reads them: this sgw's version where a file pins
 /// none.
 fn current_pins(project: &Project) -> (String, String, Option<&'static str>) {
@@ -1116,13 +1099,9 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
         let next = matches!(files, Files::Next { .. });
         let mut baseline_files = Vec::new();
         let mut sgw_texts: Vec<String> = Vec::new();
-        // #780: the stack's files are compared with the template sgw wrote here, or what sgw
-        // changed since reads as the project's: the one sgw.toml names, when this host's record
-        // says sgw wrote it (sgw.toml is in the workspace). update --apply's next files are this
-        // version's, and so is their baseline
-        let recorded = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
-            .ok()
-            .map(|t| super::sgwtoml::SgwToml::parse(&t));
+        // #780: the stack's files are compared with the template sgw wrote here (this host's
+        // record), or what sgw changed since reads as the project's. update --apply's next files
+        // are this version's, and so is their baseline
         let host_record = super::hostkey::load_record(&project.root);
         let mut note: Option<String> = None;
         for name in ["docker-compose.yml", "docker-compose.relay.yml"] {
@@ -1132,7 +1111,6 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             } else {
                 super::history::written_template(
                     &path,
-                    recorded.as_ref(),
                     host_record
                         .as_ref()
                         .and_then(|r| r.files.get(&path))
@@ -1141,7 +1119,10 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 )
             };
             if !next && given.is_none() {
-                note = baseline_note(recorded.as_ref());
+                note = Some(tf(
+                    "sgw.approvals.baseline_unknown",
+                    &[("version", super::update::VERSION)],
+                ));
             }
             let want = given.unwrap_or_else(|| super::templates::template_of(&path));
             let text = super::update::render(want, &gw, &base, debian);

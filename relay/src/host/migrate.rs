@@ -510,9 +510,10 @@ pub struct Plan {
 const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw update --migrate` (#741). sgw never writes\n# this file again. docs/template.md: what goes here.\n";
 
 /// The compose file at `path` as the template the project was given had it
-/// (`history::given_template`), its pins taken off (`normalized`). The record is in the
-/// workspace, and dev can name another release with its sha. That moves what is listed as the project's, which the operator reads
-/// before `--apply`; it reaches nothing compose.local.yml, which dev can write anyway, does not.
+/// (`history::given_template`), its pins taken off (`normalized`). sgw.toml is in the
+/// workspace, and dev can name another release with its sha. That moves what is listed as the
+/// project's, which the operator reads before `--apply`; it reaches nothing compose.local.yml,
+/// which dev can write anyway, does not.
 fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
     super::history::given_template(path, recorded).map(normalized)
 }

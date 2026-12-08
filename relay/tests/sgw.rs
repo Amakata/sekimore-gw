@@ -8153,6 +8153,129 @@ fn an_older_templates_lines_a_project_kept_are_listed_with_its_host_variable() {
     }
 }
 
+/// The note under the list when no template sgw wrote here is known.
+fn baseline_note() -> String {
+    format!(
+        "  (compared with this version's files ({}): this host has no record of sgw writing \
+         these files here at the pins they have, so some of these may be sgw's own changes since)",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// The host's record of the project, as an older sgw would have signed it: `files` (path, sha)
+/// replace those of the record `sgw init` made here, signed with the host's key as
+/// relay/src/host/hostkey.rs does (`record_mac`: HMAC-SHA256 over the length-prefixed parts
+/// `sgw-record-v1` and the record's JSON, its fields in the struct's order).
+fn sign_record(f: &Fixture, files: &[(&str, &str)]) {
+    use hmac::{Hmac, KeyInit, Mac};
+    let cfg = f._tmp.path().join("host-config/sgw");
+    let key = std::fs::read(cfg.join("approvals.key")).unwrap();
+    let dir = cfg.join("projects");
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .expect("the record sgw init made");
+    let signed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let r = &signed["record"];
+    let mut shas = r["files"].clone();
+    for (p, sha) in files {
+        shas[*p] = serde_json::Value::String(sha.to_string());
+    }
+    let s = |v: &serde_json::Value| serde_json::to_string(v).unwrap();
+    let record = format!(
+        "{{\"root\":{},\"devcontainer_id\":{},\"files\":{},\"accepted_local\":{}}}",
+        s(&r["root"]),
+        s(&r["devcontainer_id"]),
+        s(&shas),
+        s(&r["accepted_local"])
+    );
+    let mut m = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key).unwrap();
+    for part in [&b"sgw-record-v1"[..], record.as_bytes()] {
+        m.update(&(part.len() as u64).to_be_bytes());
+        m.update(part);
+    }
+    let mac = hex::encode(m.finalize().into_bytes());
+    std::fs::write(&path, format!("{{\"record\":{record},\"mac\":\"{mac}\"}}")).unwrap();
+}
+
+/// A project 0.3.1's sgw wrote on this host: its files at 0.3.1's pins (docker-compose.yml
+/// `compose`), and the host's record of them.
+fn written_by_031(f: &Fixture, compose: &str) {
+    init_here(f);
+    project_031(f, compose);
+    sign_record(
+        f,
+        &[
+            (".devcontainer/docker-compose.yml", &sha(COMPOSE_031)),
+            (".devcontainer/docker-compose.relay.yml", &sha(RELAY_031)),
+        ],
+    );
+}
+
+#[test]
+fn a_project_031_wrote_here_unchanged_asks_nothing() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(&f, COMPOSE_031);
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(0), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            !stderr.contains("weaken isolation") && !stdout.contains("weaken isolation"),
+            "{cmd:?}: {stdout}{stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_project_031_wrote_here_with_its_port_edited_lists_the_port_only() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(&f, &COMPOSE_031.replace("\"8080:8080\"", "\"8090:8080\""));
+    let mut hashes = Vec::new();
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert_eq!(
+            diff_lines(&stderr),
+            [
+                "  - sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8080\",\"target\":8080}",
+                "  + sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8090\",\"target\":8080}",
+            ],
+            "{cmd:?}: {stderr}"
+        );
+        assert!(!stderr.contains("compared with this version"), "{stderr}");
+        hashes.push(approve_hash(&stderr));
+    }
+    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn a_project_031_wrote_here_with_its_gateway_raised_is_compared_with_this_version() {
+    // the record is of 0.3.1's files at 0.3.1's pins; the files now pin this version's gateway:
+    // 0.3.1's Web UI on every address under it is asked, with the note
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(
+        &f,
+        &COMPOSE_031.replace(
+            "sekimore-gw:0.3.1",
+            &format!("sekimore-gw:{}", env!("CARGO_PKG_VERSION")),
+        ),
+    );
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\""),
+            "{cmd:?}: {stderr}"
+        );
+        assert!(stderr.contains(&baseline_note()), "{cmd:?}: {stderr}");
+    }
+}
+
 #[test]
 fn dev_naming_0_3_1_in_sgw_toml_where_this_host_wrote_this_version_is_still_asked() {
     // sgw wrote this version here (the host's record); dev rewrites sgw.toml to 0.3.1 with
@@ -8169,15 +8292,7 @@ fn dev_naming_0_3_1_in_sgw_toml_where_this_host_wrote_this_version_is_still_aske
             stderr.contains("  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\""),
             "{cmd:?}: {stderr}"
         );
-        assert!(
-            stderr.contains(&format!(
-                "  (compared with this version's files ({}): this host's record does not say \
-                 sgw wrote these files here at the version sgw.toml names (0.3.1), so some of \
-                 these may be sgw's own changes since)",
-                env!("CARGO_PKG_VERSION")
-            )),
-            "{cmd:?}: {stderr}"
-        );
+        assert!(stderr.contains(&baseline_note()), "{cmd:?}: {stderr}");
     }
 }
 
@@ -8193,8 +8308,7 @@ fn a_project_on_0_3_1_no_sgw_recorded_here_is_compared_with_this_version_and_say
         "depends_on",
         "  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\"",
         "\"published\":\"8090\"",
-        "(compared with this version's files (",
-        "at the version sgw.toml names (0.3.1)",
+        &baseline_note(),
     ] {
         assert!(stderr.contains(l), "{l}: {stderr}");
     }

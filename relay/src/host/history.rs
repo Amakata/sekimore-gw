@@ -61,8 +61,9 @@ pub fn compose_template(version: &str, path: &str) -> Option<&'static str> {
 /// The compose file at `path` as the template the project was given had it: the release
 /// sgw.toml's `template` names (this version's template when it is this version), when the sha
 /// recorded for the file is that release's, as written or with the pins moved (as
-/// `update::file_state` reads it). None when there is no record, or no such release here. The
-/// check is of consistency, not of who wrote it: sgw.toml is in the workspace.
+/// `update::file_state` reads it). None when sgw.toml records no sha for the file, or names a
+/// release this binary does not carry. The check is of consistency, not of who wrote it:
+/// sgw.toml is in the workspace.
 pub fn given_template(
     path: &str,
     recorded: Option<&super::sgwtoml::SgwToml>,
@@ -81,22 +82,29 @@ pub fn given_template(
     matches.then_some(text)
 }
 
-/// [`given_template`], when this host's record (signed with its key, out of dev's reach) says
-/// sgw wrote that template here: `written` is the sha the record holds for `path`, of the file
-/// as written at the pins `gw`, `base` and `debian`. sgw.toml is in the workspace and names any
-/// release dev likes; the record is not, so an older release goes unasked only where sgw itself
-/// wrote it on this host.
+/// The compose file at `path` as sgw wrote it on this host, by this host's record (signed with
+/// its key, out of dev's reach): this version's template or a release's, the one that rendered
+/// at the pins `gw`, `base` and `debian` has the sha `written` the record holds for `path`. None
+/// when there is no record, or no template here gives it (written at other pins, or by a release
+/// this binary does not carry). sgw.toml is not read: dev can write it, and `--migrate` leaves
+/// its `template` at the old release while the record holds this version's shas.
 pub fn written_template(
     path: &str,
-    recorded: Option<&super::sgwtoml::SgwToml>,
     written: Option<&str>,
     (gw, base, debian): (&str, &str, Option<&str>),
 ) -> Option<&'static str> {
     let written = written?;
-    given_template(path, recorded).filter(|t| {
-        let text = super::update::render(t, gw, base, debian);
-        super::sgwtoml::sha256_hex(text.as_bytes()) == written
-    })
+    std::iter::once(super::templates::template_of(path))
+        .chain(
+            RELEASES
+                .iter()
+                .rev()
+                .filter_map(|(v, ..)| compose_template(v, path)),
+        )
+        .find(|t| {
+            let text = super::update::render(t, gw, base, debian);
+            super::sgwtoml::sha256_hex(text.as_bytes()) == written
+        })
 }
 
 #[cfg(test)]
@@ -143,39 +151,52 @@ mod tests {
     }
 
     #[test]
-    fn the_written_template_is_the_given_one_only_where_this_host_wrote_it() {
-        use crate::host::sgwtoml::{sha256_hex, SgwToml};
+    fn the_written_template_is_the_one_whose_sha_at_the_pins_is_the_hosts_record() {
+        use crate::host::sgwtoml::sha256_hex;
         use crate::host::update::{render, VERSION};
-        const P: &str = ".devcontainer/docker-compose.yml";
-        let t031 = compose_template("0.3.1", P).unwrap();
-        let toml = SgwToml {
-            template: "0.3.1".into(),
-            files: [(P.to_string(), sha256_hex(t031.as_bytes()))].into(),
-            ..SgwToml::default()
-        };
-        let pins = ("0.3.1", "0.3.1", None);
-        let as_written = sha256_hex(render(t031, "0.3.1", "0.3.1", None).as_bytes());
-        assert_eq!(
-            written_template(P, Some(&toml), Some(&as_written), pins),
-            Some(t031)
-        );
-        // the record says this version's file was written (sgw.toml rewritten since), or
-        // nothing was: not 0.3.1's
-        let own = templates_own(P);
-        let own_written = sha256_hex(render(own, VERSION, VERSION, None).as_bytes());
-        assert_eq!(
-            written_template(P, Some(&toml), Some(&own_written), pins),
-            None
-        );
-        assert_eq!(written_template(P, Some(&toml), None, pins), None);
-        // written at other pins than the files have now
-        assert_eq!(
-            written_template(P, Some(&toml), Some(&as_written), (VERSION, VERSION, None)),
-            None
-        );
+        for p in [
+            ".devcontainer/docker-compose.yml",
+            ".devcontainer/docker-compose.relay.yml",
+        ] {
+            let t031 = compose_template("0.3.1", p).unwrap();
+            let own = crate::host::templates::template_of(p);
+            let at = |t: &str, v: &str| sha256_hex(render(t, v, v, None).as_bytes());
+            let p031 = ("0.3.1", "0.3.1", None);
+            let pnow = (VERSION, VERSION, None);
+            // written by 0.3.1's sgw at 0.3.1, or by this one at its own pins or at 0.3.1's (a
+            // release whose file is the same at those pins is as good)
+            let found = |sha: String, pins: (&str, &str, Option<&str>)| {
+                written_template(p, Some(&sha), pins).map(|t| render(t, pins.0, pins.1, None))
+            };
+            let want = |t: &str, v: &str| Some(render(t, v, v, None));
+            assert_eq!(found(at(t031, "0.3.1"), p031), want(t031, "0.3.1"));
+            assert_eq!(found(at(own, VERSION), pnow), want(own, VERSION));
+            assert_eq!(found(at(own, "0.3.1"), p031), want(own, "0.3.1"));
+            // the pins moved since (the gateway raised), no record, a sha of nothing here
+            assert_eq!(written_template(p, Some(&at(t031, "0.3.1")), pnow), None);
+            assert_eq!(written_template(p, None, p031), None);
+            assert_eq!(written_template(p, Some(&"0".repeat(64)), p031), None);
+        }
     }
 
-    fn templates_own(path: &str) -> &'static str {
-        crate::host::templates::template_of(path)
+    /// The release before this one is carried here, so a project it wrote keeps its baseline
+    /// under this binary (RELEASING.md, step 3): every 0.3 release in the changelog but this one.
+    #[test]
+    fn every_released_0_3_version_but_this_one_is_carried() {
+        let changelog =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../CHANGELOG.md"))
+                .unwrap();
+        let missing: Vec<&str> = changelog
+            .lines()
+            .filter_map(|l| l.strip_prefix("## "))
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|v| v.starts_with("0.3"))
+            .filter(|v| *v != crate::host::update::VERSION)
+            .filter(|v| !RELEASES.iter().any(|(r, ..)| r == v))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "add these to relay/templates/history/ and RELEASES: {missing:?}"
+        );
     }
 }
