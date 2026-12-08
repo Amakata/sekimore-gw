@@ -430,18 +430,8 @@ pub type Classify<'a> = dyn Fn(&FieldRef, &str) -> Result<Option<String>, String
 /// `classify`, and written again with the replacements it gives. Refused when it is not JQL as
 /// this reads it: a field could hide in what is not read.
 pub fn check_fields(agent: &str, classify: &Classify<'_>) -> Result<String, String> {
-    check_within(agent, classify, MAX_DEPTH)
-}
-
-/// [`check_fields`] on a query as it was sent (a Cloud page token's): the agent's inside the
-/// sidecar's parenthesis, one deeper.
-pub fn check_sent(sent: &str, classify: &Classify<'_>) -> Result<String, String> {
-    check_within(sent, classify, MAX_DEPTH + 1)
-}
-
-fn check_within(q: &str, classify: &Classify<'_>, max_depth: usize) -> Result<String, String> {
-    let (cond, order) = split(q)?;
-    let mut p = Parser::new(&cond, classify, max_depth)?;
+    let (cond, order) = split(agent)?;
+    let mut p = Parser::new(&cond, classify)?;
     if !p.done() {
         p.or()?;
         if !p.done() {
@@ -450,7 +440,7 @@ fn check_within(q: &str, classify: &Classify<'_>, max_depth: usize) -> Result<St
     }
     let mut out = p.rewritten();
     if let Some(order) = order {
-        let mut p = Parser::new(&order, classify, max_depth)?;
+        let mut p = Parser::new(&order, classify)?;
         p.order()?;
         if !out.is_empty() {
             out.push(' ');
@@ -468,9 +458,8 @@ struct Parser<'a> {
     classify: &'a Classify<'a>,
     /// (start, end, replacement), in order
     edits: Vec<(usize, usize, String)>,
-    /// The parentheses open where the parser is, and how many may be
+    /// The parentheses open where the parser is
     depth: usize,
-    max_depth: usize,
 }
 
 /// How deep parentheses may nest in the agent's query: a query a person writes does not reach
@@ -481,11 +470,7 @@ const MAX_DEPTH: usize = 32;
 pub const MAX_LEN: usize = 8 * 1024;
 
 impl<'a> Parser<'a> {
-    fn new(
-        text: &'a str,
-        classify: &'a Classify<'a>,
-        max_depth: usize,
-    ) -> Result<Parser<'a>, String> {
+    fn new(text: &'a str, classify: &'a Classify<'a>) -> Result<Parser<'a>, String> {
         Ok(Parser {
             text,
             toks: tokens(text)?,
@@ -493,7 +478,6 @@ impl<'a> Parser<'a> {
             classify,
             edits: Vec::new(),
             depth: 0,
-            max_depth,
         })
     }
 
@@ -578,7 +562,7 @@ impl<'a> Parser<'a> {
     /// One parenthesis further in, refused past the limit.
     fn deeper(&mut self) -> Result<(), String> {
         self.depth += 1;
-        if self.depth > self.max_depth {
+        if self.depth > MAX_DEPTH {
             return Err(format!(
                 "the query nests parentheses more than {MAX_DEPTH} deep"
             ));
@@ -943,7 +927,7 @@ mod tests {
     }
 
     /// Nesting is bounded, so a deep query is an error, not a stack overflow; `NOT` repeated is
-    /// read in a loop. A sent query is one parenthesis deeper than the agent's.
+    /// read in a loop.
     #[test]
     fn nesting_is_bounded() {
         let nest = |n: usize| format!("{}status = Open{}", "(".repeat(n), ")".repeat(n));
@@ -955,22 +939,6 @@ mod tests {
         assert!(check_fields(&list, &classify).is_err());
         let nots = format!("{}status = Open", "NOT ".repeat(100_000));
         assert!(check_fields(&nots, &classify).is_ok());
-        let c = constraint(
-            "OPS",
-            &Narrowing {
-                exclude_labels: vec!["x".into()],
-                ..Narrowing::default()
-            },
-        );
-        let sent = wrap_with(
-            &c,
-            &nest(32),
-            &["issue in updatedBy(\"u1\", \"-90m\")".into()],
-            false,
-        )
-        .unwrap();
-        assert!(check_fields(&sent, &classify).is_err());
-        assert_eq!(check_sent(&sent, &classify).unwrap(), sent);
     }
 
     #[test]

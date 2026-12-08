@@ -87,6 +87,8 @@ struct Jira {
     lookup_all: bool,
     /// #694 Q8: a Cloud site without `/priority/search`
     no_priority_search: bool,
+    /// #792: `/field` answers 500
+    field_list_fails: bool,
     /// #701 review: (key, total): after the first read of its comments, the issue has this many
     comments_after_read: Option<(String, usize)>,
     /// #720: more entries of `/field`, each as Jira lists a field
@@ -349,6 +351,10 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 .collect();
             (200, Value::Array(list))
         }
+        ("GET", ["field"]) if j.field_list_fails => (
+            500,
+            json!({"errorMessages": ["Internal server error"], "errors": {}}),
+        ),
         ("GET", ["field"]) => {
             let mut list =
                 vec![json!({"id": "summary", "schema": {"type": "string", "system": "summary"}})];
@@ -4976,6 +4982,138 @@ async fn a_query_names_only_the_fields_the_target_reads() {
         let (code, _, err) = search("ops-cf", &nots).await;
         assert_eq!(code, 0, "{err}");
         assert!(listing_jql(&r).contains(&nots), "{}", listing_jql(&r));
+    }
+}
+
+/// #792: a Cloud next page holds the fields the agent chose (`--jql`, `--field`) to the target
+/// as it is now: a token of a page before `read_fields` was narrowed is refused. The sidecar's
+/// own conditions are not checked again: with a custom field named `Labels` the target does not
+/// read, `--label` still pages.
+#[tokio::test]
+async fn a_next_page_is_held_to_the_target_as_it_is_now() {
+    let wide = "        ops-n: { project: OPS, read_fields: [customfield_10106], allow: [read] }\n";
+    let narrow = "        ops-n: { project: OPS, allow: [read] }\n";
+    let hidden_labels = json!({"id": "customfield_10330", "name": "Labels", "custom": true,
+        "clauseNames": ["cf[10330]", "Labels"],
+        "schema": {"type": "string", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textfield", "customId": 10330}});
+    let run = |read: &'static str| {
+        let hidden_labels = hidden_labels.clone();
+        async move {
+            let r = custom_run(true, read).await;
+            {
+                let mut j = r.jira.lock().unwrap();
+                j.paged = Some((1..=3).map(|i| paged_issue(i, true)).collect());
+                j.field_list.push(hidden_labels);
+            }
+            r
+        }
+    };
+    async fn page(r: &Run, path: &str, args: Value) -> (u16, ApiResponse, Option<String>) {
+        let (code, resp) = call(r, path, args, "ops-n").await;
+        let next = resp.message.as_deref().and_then(|m| {
+            m.lines()
+                .last()
+                .and_then(|l| l.strip_prefix("more: --next "))
+                .map(String::from)
+        });
+        (code, resp, next)
+    }
+    let search = "/x/jira/issue/search";
+    let list = "/x/jira/issue/list";
+    let cases: Vec<(&str, Value, Option<&str>)> = vec![
+        // the agent's custom field: in --jql, refused as any query naming it; in --field, by the
+        // token's check (a next page does not read the filters again)
+        (
+            search,
+            json!({"jql": "cf[10106] >= 1", "limit": 1}),
+            Some("--jql: cf[10106] is not a field the target lets a query name"),
+        ),
+        (
+            search,
+            json!({"jql": "status = Open", "field": ["Story Points>=1"], "limit": 1}),
+            Some("--next: the search it continues is not one the target allows now"),
+        ),
+        // system fields of the agent's, and the sidecar's own conditions: paged as before
+        (
+            search,
+            json!({"jql": "priority = High", "label": "x", "limit": 1}),
+            None,
+        ),
+        (list, json!({"label": "x", "limit": 1}), None),
+    ];
+    // the first page, while the target reads Story Points; the next page asked of it then works
+    let before = run(wide).await;
+    let mut tokens = Vec::new();
+    for (path, args, _) in &cases {
+        let (code, resp, next) = page(&before, path, args.clone()).await;
+        assert_eq!(code, 200, "{args}: {:?}", resp.error);
+        let next = next.unwrap_or_else(|| panic!("{args}: no next page"));
+        let mut again = args.clone();
+        again["next"] = json!(next.clone());
+        let (code, resp, _) = page(&before, path, again).await;
+        assert_eq!(code, 200, "{args} --next: {:?}", resp.error);
+        tokens.push(next);
+    }
+    // the same target, its read_fields narrowed: same credentials, so the tokens open
+    let after = run(narrow).await;
+    for ((path, args, refused), token) in cases.iter().zip(&tokens) {
+        let mut again = args.clone();
+        again["next"] = json!(token);
+        let searched = searches(&after);
+        let (code, resp, _) = page(&after, path, again).await;
+        match refused {
+            None => {
+                assert_eq!(code, 200, "{args}: {:?}", resp.error);
+                let q = listing_jql(&after);
+                assert!(q.contains("labels = \"x\""), "{q}");
+            }
+            Some(why) => {
+                assert_eq!(code, 400, "{args}: {:?}", resp.raw);
+                let e = resp.error.unwrap_or_default();
+                assert!(e.contains(why), "{e}");
+                assert_eq!(searches(&after), searched, "{args}");
+            }
+        }
+    }
+}
+
+/// #792: `sgw check` reads Jira's field list for a target without `read_fields` too, since its
+/// `issue search --jql` does, and says when it cannot; so does the search.
+#[tokio::test]
+async fn sgw_check_reads_the_field_list_for_every_target() {
+    for cloud in [true, false] {
+        let r = start(cloud).await;
+        let lists = |r: &Run| {
+            seen(r)
+                .iter()
+                .filter(|s| s.path.ends_with("/field"))
+                .count()
+        };
+        let before = lists(&r);
+        r.sidecar.verify("case-jira").await.unwrap();
+        assert_eq!(lists(&r), before + 1);
+        r.jira.lock().unwrap().field_list_fails = true;
+        let e = r.sidecar.verify("case-jira").await.unwrap_err();
+        assert!(
+            e.message.contains(
+                "target ops: Jira's field list could not be read (500); issue search --jql needs it"
+            ),
+            "{}",
+            e.message
+        );
+        let (code, resp) = call(
+            &r,
+            "/x/jira/issue/search",
+            json!({"jql": "status = Open"}),
+            "ops",
+        )
+        .await;
+        assert_eq!(code, 503, "{:?}", resp.raw);
+        assert!(
+            resp.error
+                .unwrap_or_default()
+                .contains("Jira's field list could not be read, so nothing was done; ask a human to run `sgw check`"),
+        );
     }
 }
 

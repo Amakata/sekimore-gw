@@ -218,8 +218,9 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   string), a field name with a backslash, a query over 8 KiB or with parentheses more than 32
   deep, and a query the sidecar does not read as JQL (conditions joined by `AND`, `OR`, `NOT` and
   parentheses, each `<field> <operator> <value>`, `IN`, `IS`, `WAS`, `CHANGED`; `&&`, `||` and
-  `!` too; only ASCII spaces between words). A Cloud `--next` token's query is checked again
-  against the target as it is now.
+  `!` too; only ASCII spaces between words). On a Cloud `--next` page, the fields the agent
+  chose (`--jql`, `--field`), sealed in the token, are checked again against the target as it
+  is now; a token from before this check is refused.
 - `issue update --set` and `issue create --set` take a custom field by the name Jira shows as well
   as by its id (`--set "Story Points=5"`); the field must be in `fields`, by id. A name for a field
   `fields` does not allow is refused in the same words whether Jira has one or not; a name two
@@ -443,9 +444,10 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
   `issuelinks` in `fields` are not printed that way: they are shown as above, held to the
   target; nor is a `customfield_…` (#720: `read_fields` shows custom fields by their type).
 - `sgw check` signs in, then checks each target: its project exists and the sidecar's account sees
-  it, every issue type it names (by name or id) is in the project, and every `read_fields` entry
-  is one custom field (#720). `transitions` is not
-  checked: Jira lists transitions per issue, and its workflow API needs an administrator.
+  it, every issue type it names (by name or id) is in the project, every `read_fields` entry
+  is one custom field (#720), and Jira's field list can be read (#792, for `--jql`).
+  `transitions` is not checked: Jira lists transitions per issue, and its workflow API needs an
+  administrator.
 - What Jira returns is untrusted text; the agent's guide says so.
 - The credential is in the secret store, sent with each call, and never reaches dev. The sidecar
   reaches only `host`, through the gateway's 443 passthrough. `host` is reachable from dev too,

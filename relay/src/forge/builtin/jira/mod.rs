@@ -1641,8 +1641,16 @@ fn token_aad(api: &Api<'_>, t: &Target) -> Result<Vec<u8>, WireError> {
     Ok(format!("jira next page\0{target}\0{}\0{options}", t.project).into_bytes())
 }
 
-fn seal_token(api: &Api<'_>, t: &Target, raw: &str, jql: &str) -> Result<String, WireError> {
-    let sealed = json!({"t": raw, "q": jql}).to_string();
+/// `parts`: the parts of `jql` the agent chose fields in (#792), to be checked again on the
+/// next page.
+fn seal_token(
+    api: &Api<'_>,
+    t: &Target,
+    raw: &str,
+    jql: &str,
+    parts: &[String],
+) -> Result<String, WireError> {
+    let sealed = json!({"t": raw, "q": jql, "a": parts}).to_string();
     let (nonce, ct) = crypto::seal(&token_key(api), &token_aad(api, t)?, sealed.as_bytes())
         .map_err(|e| {
             err(
@@ -1658,9 +1666,13 @@ fn seal_token(api: &Api<'_>, t: &Target, raw: &str, jql: &str) -> Result<String,
     ))
 }
 
-/// The token Jira gave and the query it goes with, from what the agent passed back; refused
-/// unless the sidecar sealed it for this target and these options.
-fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<(String, String), WireError> {
+/// The token Jira gave, the query it goes with and the agent's parts of it, from what the agent
+/// passed back; refused unless the sidecar sealed it for this target and these options.
+fn open_token(
+    api: &Api<'_>,
+    t: &Target,
+    given: &str,
+) -> Result<(String, String, Vec<String>), WireError> {
     let bad = || {
         err(
             StatusCode::BAD_REQUEST,
@@ -1680,8 +1692,16 @@ fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<(String, String)
     let (nonce, ct) = bytes.split_at(crypto::NONCE_LEN);
     let raw = crypto::open(&token_key(api), &token_aad(api, t)?, nonce, ct).map_err(|_| bad())?;
     let v: Value = serde_json::from_slice(raw.as_bytes()).map_err(|_| bad())?;
-    match (v["t"].as_str(), v["q"].as_str()) {
-        (Some(tok), Some(q)) => Ok((tok.to_string(), q.to_string())),
+    // a token sealed before #792 has no parts: its query was never checked
+    let parts: Option<Vec<String>> = v["a"]
+        .as_array()
+        .and_then(|xs| xs.iter().map(|x| x.as_str().map(String::from)).collect());
+    match (v["t"].as_str(), v["q"].as_str(), parts) {
+        (Some(tok), Some(q), Some(parts)) => Ok((tok.to_string(), q.to_string(), parts)),
+        (Some(_), Some(_), None) => Err(err(
+            StatusCode::BAD_REQUEST,
+            "--next: the token is older than the sidecar's check of queries; search again without --next",
+        )),
         _ => Err(bad()),
     }
 }
@@ -1773,28 +1793,32 @@ impl Jira {
         // #792: and every custom field, when a query is to be checked, for one by a system
         // field's name
         let (read, all) = api
-            .fields_known(&t, !agent_jql.trim().is_empty() || cloud_next.is_some())
+            .fields_known(
+                &t,
+                !agent_jql.trim().is_empty()
+                    || cloud_next.as_ref().is_some_and(|(_, _, p)| !p.is_empty()),
+            )
             .await?;
         let known = Some((read.as_slice(), all.as_slice()));
         // #792: a custom field the target reads is sent as `cf[N]`, whatever name the agent
         // gave it: a name can be another field's too
         let agent_jql = jql::check_fields(agent_jql, &|r, given| agent_field(&t, known, r, given))
             .map_err(refused)?;
-        // a token's query was checked when it was made, against the target as it was then:
-        // checked again, against the target as it is
-        let cloud_next = match cloud_next {
-            Some((token, q)) => {
-                let q = jql::check_sent(&q, &|r, given| agent_field(&t, known, r, given))
-                    .map_err(|e| {
+        // a token's query was checked when it was made, against the target as it was then: the
+        // agent's parts of it, sealed with it, are checked again against the target as it is
+        // (the sidecar's own conditions are not the agent's to choose)
+        if let Some((_, _, parts)) = &cloud_next {
+            for p in parts {
+                jql::check_fields(p, &|r, given| agent_field(&t, known, r, given)).map_err(
+                    |e| {
                         err(
                             StatusCode::BAD_REQUEST,
                             format!("--next: the search it continues is not one the target allows now ({e}); search again without --next"),
                         )
-                    })?;
-                Some((token, q))
+                    },
+                )?;
             }
-            None => None,
-        };
+        }
         let constraint = match &types {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
@@ -1824,25 +1848,34 @@ impl Jira {
             });
         }
         let mut refusals: Vec<String> = Vec::new();
+        // #792: what of the query names fields the agent chose: its condition and `--field`
+        let mut parts: Vec<String> = Vec::new();
+        if !agent_jql.is_empty() {
+            parts.push(agent_jql.clone());
+        }
         if cloud_next.is_none() {
             let (conditions, r) = self.filter_conditions(&api, &t, types.as_ref(), &f).await?;
             extra.extend(conditions);
             refusals = r;
-            extra.extend(
-                self.field_conditions(&api, &t, types.as_ref(), &read)
-                    .await?,
-            );
+            let by_field = self
+                .field_conditions(&api, &t, types.as_ref(), &read)
+                .await?;
+            parts.extend(by_field.iter().cloned());
+            extra.extend(by_field);
         }
         // a next page of Cloud's asks with the first page's query, which its token holds
         let jql = match &cloud_next {
-            Some((_, q)) => q.clone(),
+            Some((_, q, sealed)) => {
+                parts = sealed.clone();
+                q.clone()
+            }
             None => wrap(&constraint, &agent_jql, &extra)?,
         };
         let mut fields: Vec<&str> = BASE_FIELDS.to_vec();
         fields.extend(read.iter().map(|f| f.id.as_str()));
         let (path, body) = if api.cloud {
             let mut body = json!({"jql": jql, "maxResults": max, "fields": fields});
-            if let Some((n, _)) = &cloud_next {
+            if let Some((n, _, _)) = &cloud_next {
                 body["nextPageToken"] = Value::from(n.as_str());
             }
             ("/search/jql", body)
@@ -1910,7 +1943,7 @@ impl Jira {
                     "Jira gave a next-page token the sidecar does not pass on, so the results are not complete; narrow the search, and report it to a human",
                 ));
             } else {
-                Some(seal_token(&api, &t, token, &jql)?)
+                Some(seal_token(&api, &t, token, &jql, &parts)?)
             }
         } else {
             let got = v["issues"].as_array().map_or(0, Vec::len) as i64;
@@ -3687,11 +3720,9 @@ impl Builtin for Jira {
         let api = Api::new(call)?;
         // #739: the targets' projects are read side by side; what is said, in their order
         let api = &api;
-        // #720: Jira's field list, read once when any target names read_fields
-        let field_list: Option<Result<Value, String>> = if targets
-            .iter()
-            .any(|wt| Target::read(&wt.settings).is_ok_and(|t| !t.read_fields.is_empty()))
-        {
+        // #720: Jira's field list, read once; #792: every target's `issue search --jql` reads
+        // it, read_fields or not
+        let field_list: Option<Result<Value, String>> = if !targets.is_empty() {
             let (status, v) = api.send(Method::GET, "/field", None).await?;
             if status == 401 || status == 429 {
                 return Err(upstream_error(status, &v, "the field list"));
@@ -3737,6 +3768,8 @@ impl Builtin for Jira {
                     if let Err(e) = resolved {
                         said.push(format!("target {}: {e}", wt.name));
                     }
+                } else if let Some(Err(e)) = field_list {
+                    said.push(format!("target {}: {e}; issue search --jql needs it", wt.name));
                 }
                 let names = t.type_names(CREATE);
                 if names.is_empty() {
