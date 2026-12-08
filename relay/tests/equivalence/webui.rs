@@ -319,6 +319,7 @@ impl Comparison for WebUi {
         let (_tx, rx) = tokio::sync::watch::channel(credential);
         let view = UiView {
             config_path: m.config.clone(),
+            request_path: m.config.clone(),
             db_path: m.db.clone(),
             squid_config_path: m.squid.clone(),
             iptables: m.bin.join("iptables-legacy"),

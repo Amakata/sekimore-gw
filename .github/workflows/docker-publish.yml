@@ -195,9 +195,9 @@ jobs:
           # #751: the sgw-agent it serves is signed
           docker run --rm --platform linux/amd64 "$IMAGE" test -s /usr/local/bin/sgw-agent.sig
           docker run --rm --platform linux/amd64 "$IMAGE" sh -c 'ldd /usr/local/bin/sekimore-relay 2>&1 | grep -qi "not a dynamic\|statically"'
-          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/relay/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/relay/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay --config /etc/sekimore/config.yml needs-relay || rc=$?
           test "$rc" -eq 1
-          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/relay/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm --platform linux/amd64 -v "$PWD/relay/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay --config /etc/sekimore/config.yml needs-relay || rc=$?
           test "$rc" -eq 0
           # #571: the packages at the versions the Dockerfile names, the CA certificates, no Python
           relay/tests/image/packages.sh "$IMAGE"

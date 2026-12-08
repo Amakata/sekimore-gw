@@ -15,6 +15,9 @@ fn ui_view_is_exactly_these_fields() {
     let UiView {
         // paths: the UI opens them itself, read only
         config_path,
+        // #793: the project's config.yml, which dev writes; its secret-named values are never
+        // served (config_diff::hidden)
+        request_path,
         db_path,
         squid_config_path,
         iptables,
@@ -24,6 +27,7 @@ fn ui_view_is_exactly_these_fields() {
         credential,
     } = view;
     let _: PathBuf = config_path;
+    let _: PathBuf = request_path;
     let _: PathBuf = db_path;
     let _: PathBuf = squid_config_path;
     let _: PathBuf = iptables;
@@ -59,6 +63,13 @@ const ALLOWED: &[&str] = &[
     // #741: the hash sgw keys an approval by, a pure function of the settings, so the page can say
     // which recorded rows sgw did not write
     "gateway::approvals::hash_of",
+    // #793: the per-key diff of the request against the configuration in effect (two YAML
+    // readings, no state), with secret-named values replaced by `hidden`; sha256 of a text; the
+    // request's path, a string constant
+    "config_diff::diff",
+    "config_diff::hidden",
+    "config_diff::sha256",
+    "config_diff::REQUEST_CONFIG_PATH",
 ];
 
 /// What no file of the Web UI may name, whatever the list above says.
@@ -1116,6 +1127,11 @@ fn check_value(e: &str, in_tag: bool, tag: &str, problems: &mut Vec<String>) {
             // #741: the approval rows' helpers, likewise (their templates walked)
             || js.is_call_of("approvalLines")
             || js.is_call_of("approvalRows")
+            // #793: the configuration's helpers, likewise (their templates walked)
+            || js.is_call_of("configLines")
+            || js.is_call_of("configRunning")
+            || js.is_call_of("configPending")
+            || js.is_call_of("configVersions")
             // a string of the dictionary, nothing substituted into it
             || (e.starts_with("tr('") && e.ends_with("')") && !e.contains(','))
             || MARKUP_CONSTANTS.contains(&e)
@@ -1745,7 +1761,13 @@ fn compose_approvals_are_read_only_and_never_called_approved() {
         );
         assert_eq!(r.status, 405, "{m}");
     }
-    assert_eq!(ROUTES.iter().filter(|r| r.contains("approval")).count(), 1);
+    assert_eq!(
+        ROUTES
+            .iter()
+            .filter(|r| r.contains("compose-approval"))
+            .count(),
+        1
+    );
     let section = approvals_script();
     assert_eq!(section.matches("fetch(").count(), 1);
     assert!(section.contains("fetch('/api/compose-approvals')"));
@@ -1761,4 +1783,160 @@ fn compose_approvals_are_read_only_and_never_called_approved() {
         }
     }
     assert!(section.contains("<code>sgw recreate</code>"));
+}
+
+// ---- #793: the configuration in effect and the request, read only ------------------------------
+
+/// A gateway whose database holds `rows` (version, text) as dev could write them, running the
+/// version `running` (its state file and its configuration file), and a request.
+fn config_view(
+    dir: &Path,
+    rows: &[(i64, &str)],
+    running: Option<i64>,
+    request: Option<&str>,
+) -> UiView {
+    let db = dir.join("security_gateway.db");
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    crate::gateway::config_versions::init(&conn).unwrap();
+    for (v, text) in rows {
+        crate::gateway::config_versions::add(
+            &mut conn,
+            *v,
+            &crate::config_diff::sha256(text),
+            &"ab".repeat(32),
+            text,
+            "alice",
+            "proj",
+        )
+        .unwrap();
+    }
+    let lib = dir.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    let effective = lib.join("config.yml");
+    let text = rows
+        .iter()
+        .find(|(v, _)| Some(*v) == running)
+        .map_or("", |(_, t)| *t);
+    std::fs::write(&effective, text).unwrap();
+    let state = match running {
+        Some(v) => serde_json::json!({"version": v, "sha256": crate::config_diff::sha256(text)}),
+        None => serde_json::json!({"version": null, "sha256": null, "reason": "none"}),
+    };
+    std::fs::write(lib.join("config.state.json"), state.to_string()).unwrap();
+    let request_path = dir.join("request.yml");
+    if let Some(r) = request {
+        std::fs::write(&request_path, r).unwrap();
+    }
+    let mut v = view();
+    v.db_path = db;
+    v.config_path = effective;
+    v.request_path = request_path;
+    v
+}
+
+fn get_config(v: &UiView) -> serde_json::Value {
+    let r = dispatch(
+        v,
+        "GET",
+        &Req::new("/api/config-approval", None, None, None, None),
+        0.0,
+        "x",
+    );
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+#[test]
+fn config_approval_with_nothing_approved_says_none_and_shows_the_whole_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = config_view(
+        dir.path(),
+        &[],
+        None,
+        Some("allow_domains: [a.example.com]\n"),
+    );
+    let c = get_config(&v);
+    assert_eq!(c["running"], serde_json::Value::Null);
+    assert_eq!(c["reason"], "none");
+    assert_eq!(c["restart"], false);
+    assert_eq!(c["versions"], serde_json::json!([]));
+    assert_eq!(
+        c["pending"],
+        serde_json::json!(["+ allow_domains: \"a.example.com\""])
+    );
+}
+
+#[test]
+fn config_approval_running_version_pending_diff_and_a_newer_recorded_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "allow_domains: [a.example.com]\nproxy:\n  upstream_proxy_password: hunter2\n";
+    let b = "allow_domains: [b.example.com]\n";
+    let request =
+        "allow_domains: [a.example.com, c.example.com]\nproxy:\n  upstream_proxy_password: hunter3\n";
+    let v = config_view(dir.path(), &[(1, a), (2, b)], Some(1), Some(request));
+    let c = get_config(&v);
+    assert_eq!(c["running"]["version"], 1);
+    // version 2 is recorded but the gateway was not restarted since
+    assert_eq!(c["restart"], true);
+    assert_eq!(c["versions"][0]["version"], 2);
+    assert_eq!(c["versions"][0]["running"], false);
+    assert_eq!(c["versions"][1]["running"], true);
+    assert_eq!(c["versions"][1]["consistent"], true);
+    // against what runs (version 1), the secret hidden
+    assert_eq!(
+        c["pending"],
+        serde_json::json!([
+            "+ allow_domains: \"c.example.com\"",
+            "~ proxy.upstream_proxy_password: (hidden) -> (hidden)"
+        ])
+    );
+    assert!(!c.to_string().contains("hunter"), "{c}");
+}
+
+#[test]
+fn config_approval_shows_a_hostile_row_as_text_and_an_unreadable_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = config_view(dir.path(), &[(1, "allow_domains: []\n")], Some(1), None);
+    let conn = rusqlite::Connection::open(&v.db_path).unwrap();
+    conn.execute(
+        "INSERT INTO config_versions VALUES (2, 'x', 'ab', 'y', '<img src=x onerror=alert(1)>', 'dev', 'p')",
+        [],
+    )
+    .unwrap();
+    let c = get_config(&v);
+    assert_eq!(
+        c["versions"][0]["recorded_at"],
+        "<img src=x onerror=alert(1)>"
+    );
+    assert_eq!(c["versions"][0]["consistent"], false);
+    assert_eq!(c["pending"], serde_json::Value::Null);
+    assert!(c["error"].as_str().unwrap().contains("No such file"), "{c}");
+}
+
+/// Viewing only: GET alone, one fetch with no method, and the step named is the host's.
+#[test]
+fn config_approval_is_read_only() {
+    let v = view();
+    for m in ["POST", "PUT", "DELETE", "PATCH"] {
+        let r = dispatch(
+            &v,
+            m,
+            &Req::new("/api/config-approval", None, None, None, None),
+            0.0,
+            "x",
+        );
+        assert_eq!(r.status, 405, "{m}");
+    }
+    let start = DASHBOARD
+        .find("// ---- Configuration approval (#793) ----")
+        .unwrap();
+    let end = start
+        + DASHBOARD[start..]
+            .find("// ---- Approvals tab (#741) ----")
+            .unwrap();
+    let section = &DASHBOARD[start..end];
+    assert_eq!(section.matches("fetch(").count(), 1);
+    assert!(section.contains("fetch('/api/config-approval')"));
+    assert!(!section.contains("method"), "a fetch that is not a GET");
+    assert!(section.contains("<code>sgw restart</code>"));
 }
