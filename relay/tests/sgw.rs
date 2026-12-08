@@ -6895,7 +6895,7 @@ fn a_keychain_that_cannot_answer_stops_and_writes_no_file() {
             "{stderr}"
         );
         assert!(
-            stderr.contains("no key was put in a file instead"),
+            stderr.contains("No key was put in a file instead"),
             "{stderr}"
         );
         let log = log(&f);

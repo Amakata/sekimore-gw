@@ -178,6 +178,13 @@ pub fn key(root: &Path, create: bool) -> anyhow::Result<Option<Key>> {
 /// The key file at `path`. None: there is none.
 fn read_key_file(path: &Path) -> anyhow::Result<Option<Key>> {
     refuse_link(path)?;
+    // a FIFO or a device there (dev can write the home on macOS) is never opened: it would hang
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.len() != KEY_LEN as u64) {
+        bail!(
+            "{} is not a key of sgw's ({KEY_LEN} bytes): move it away, and approve again",
+            path.display()
+        );
+    }
     match std::fs::read(path) {
         Ok(k) if k.len() == KEY_LEN => Ok(Some(Key(k))),
         Ok(_) => bail!(
@@ -239,7 +246,8 @@ fn security(program: &Path, args: &[&str], input: Option<&[u8]>) -> std::io::Res
         .stderr(Stdio::piped())
         .spawn()?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
-        stdin.write_all(input)?;
+        // a failed write is still waited for (no child left behind); the read back judges it
+        let _ = stdin.write_all(input);
     }
     let o = child.wait_with_output()?;
     Ok(Answer {
@@ -710,6 +718,15 @@ mod tests {
             k.0
         );
         std::fs::remove_file(&file).unwrap();
+        // a FIFO is never opened (it would hang)
+        let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a plain mkfifo on a path of the test's own
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            keychain_key(&with(&kc), &file, true).unwrap().unwrap().0,
+            k.0
+        );
+        std::fs::remove_file(&file).unwrap();
         // the same key left by a move that stopped before the delete: deleted now
         std::fs::write(&file, [1u8; KEY_LEN]).unwrap();
         keychain_key(&with(&kc), &file, false).unwrap().unwrap();
@@ -728,7 +745,7 @@ mod tests {
             let e = keychain_key(&with(&kc), &file, create).err().unwrap();
             let e = format!("{e:#}");
             assert!(e.contains("User interaction is not allowed"), "{e}");
-            assert!(e.contains("no key was put in a file"), "{e}");
+            assert!(e.contains("No key was put in a file"), "{e}");
         }
         assert!(!file.exists());
         assert!(kc.argv.borrow().iter().all(|a| a != "-i"), "nothing added");

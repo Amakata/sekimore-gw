@@ -210,7 +210,7 @@ next `recreate` asks again.
 
 ```
 security delete-generic-password -s sekimore-gw-approvals -a approvals-key   # macOS
-rm ~/.config/sgw/approvals.key                                               # Linux
+rm -f ~/.config/sgw/approvals.key                                            # both
 ```
 
 Not covered:
@@ -245,7 +245,11 @@ What it does not protect:
 - the records under `~/.config/sgw/projects/` stay files: dev can delete them, or put back an
   older one sgw signed
 - a key that was in `~/.config/sgw/approvals.key` before it was moved could have been copied
-  already: to be sure, delete the key (above) and approve again
+  already: to be sure, delete the key and the file (above) and approve again
+- whenever the Keychain has no item (the first run of this version, or after you deleted it), a
+  key file at the old path is moved in: dev could have put it there. Delete the item only
+  together with the file
+- dev can change which keychains `security` searches (its preferences are under `~/Library`)
 - Linux has no Keychain here: the key is a file dev can read, so the approvals do not hold
   against a dev that is already hostile
 
