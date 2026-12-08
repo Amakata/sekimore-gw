@@ -124,8 +124,8 @@ isolation is shown, and asked about on this host, before `sgw recreate`, `sgw re
 - the gateway (`sekimore-gw`) and sgw's other services but dev (`sekimore-github`, say): any
   setting that is not as in sgw's own files, added or removed. The gateway's port published on
   the loopback (`127.0.0.1` or `::1`) with another host port, `127.0.0.1:8090:8080` say, is not
-  asked about; on `0.0.0.0`, a LAN address or no address, or with another target or protocol,
-  it is
+  asked about, nor is a range of host ports or none there; on `0.0.0.0`, a LAN address or no
+  address, or with another target, protocol or mode, it is
 - dev and every other service:
   - a file of the host's, outside the project's root (links resolved): a bind, a volume on a
     device, an `env_file`, the file of a `secrets` / `configs` entry or a host environment
