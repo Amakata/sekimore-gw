@@ -496,6 +496,11 @@ pub fn record_state(root: &Path) -> RecordState {
 }
 
 fn signed_record(key: &Key, root: &Path, path: &Path) -> Option<Record> {
+    signed_any(key, path).filter(|r| r.root == root_id(root))
+}
+
+/// The record in the file at `path` when this host's key signed it, whichever root it is of.
+fn signed_any(key: &Key, path: &Path) -> Option<Record> {
     refuse_link(path).ok()?;
     let text = std::fs::read_to_string(path).ok()?;
     let s: Signed = serde_json::from_str(&text).ok()?;
@@ -506,7 +511,30 @@ fn signed_record(key: &Key, root: &Path, path: &Path) -> Option<Record> {
             .zip(s.mac.bytes())
             .fold(0u8, |a, (x, y)| a | (x ^ y))
             == 0;
-    (same && s.record.root == root_id(root)).then_some(s.record)
+    same.then_some(s.record)
+}
+
+/// #776: the roots of the other projects this host recorded with `DEVCONTAINER_ID` `id`: their
+/// volumes are named by it. Only records signed with this host's key count; none is made.
+pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
+    let Ok(dir) = safe_dir(root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir.join(RECORDS_DIR)) else {
+        return Vec::new();
+    };
+    let Ok(Some(key)) = key(root, false) else {
+        return Vec::new();
+    };
+    let me = root_id(root);
+    let mut out: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| signed_any(&key, &e.path()))
+        .filter(|r| r.devcontainer_id.as_deref() == Some(id) && r.root != me)
+        .map(|r| r.root)
+        .collect();
+    out.sort();
+    out
 }
 
 /// Keeps `r` as the record of the project at `root`, signed (the key is made if need be).

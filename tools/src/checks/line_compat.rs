@@ -188,6 +188,43 @@ pub const DELIBERATE: &[Deliberate] = &[
             "fi",
         ],
     },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/.env.sample",
+        why: "#776: the sample's DEVCONTAINER_ID named every project sgw-sample, so their volumes \
+              collided; `sgw init` writes the project's own name into .env instead",
+        lines: &[
+            "# Replace with a name of this project's own. Volumes are keyed by it.",
+            "DEVCONTAINER_ID=sgw-sample",
+        ],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/docker-compose.yml",
+        why: "#776: an empty DEVCONTAINER_ID named every such project's volumes alike \
+              (gateway-data-); compose now stops on it",
+        lines: &["name: gateway-data-${DEVCONTAINER_ID}"],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/config/config.sample.yml",
+        why: "#776: `sgw init` writes the project's name into config.yml; the line says so, and \
+              the header names no project",
+        lines: &["# Sample Configuration for sgw-sample", "name: sgw-sample"],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/devcontainer.json",
+        why: "#776: sgw's devcontainer.json names no project; a project names its container in \
+              devcontainer.local.json",
+        lines: &["\"name\": \"sgw-sample | Secure Dev Environment\","],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/scripts/post-create.sh",
+        why: "#776: sgw's files name no project",
+        lines: &["echo \"=== sgw-sample devcontainer post-create ===\""],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/zsh-config/rc.d/99-splash.zsh",
+        why: "#776: the template's files name no project",
+        lines: &["echo \"║     sgw-sample Dev Environment          ║\""],
+    },
 ];
 
 static PIN: LazyLock<Regex> = LazyLock::new(|| {

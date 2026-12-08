@@ -1,5 +1,5 @@
 # Sekimore Gateway - AI Agent Security Gateway
-# Sample Configuration for sgw-sample
+# Sample configuration of a project
 #
 # This file is the whole menu. Every key the gateway reads appears here: the ones this sample
 # sets, and the rest commented out with their default and a line on why you would change one.
@@ -216,7 +216,7 @@ relay:
   #   max_sessions: 32                  # concurrent SSH sessions
   #   max_passthrough_conns: 256        # concurrent 443 passthrough connections
   project:
-    name: sgw-sample
+    name: sgw-sample   # sgw init writes the project's name here (DEVCONTAINER_ID in .env)
     repos:
       # Fill in the repositories this project may touch. Everything else is denied.
       - name: Amakata/sgw-devcontainer-base

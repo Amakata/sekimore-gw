@@ -1,6 +1,6 @@
 # Splash screen (project-specific overlay example)
 echo "╔════════════════════════════════════════╗"
-echo "║     sgw-sample Dev Environment          ║"
+echo "║        Secure Dev Environment          ║"
 echo "╚════════════════════════════════════════╝"
 echo ""
 echo "Available tools:"
