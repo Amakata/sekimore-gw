@@ -141,7 +141,9 @@ fn keychain_store(run: SecurityRun, project: &str, pass: &str) -> anyhow::Result
             Some(SECURITY_NOT_FOUND) => Ok(None),
             _ => Err(hostkey::said(&a)),
         });
-    let stored = read_back(found, project, &hostkey::said(&added))?;
+    // what security said is shown: never with the line it may have echoed, passphrase and all
+    let said = hostkey::said(&added).replace(pass, "***");
+    let stored = read_back(found, project, &said)?;
     if stored.trim_end_matches(['\n', '\r']) != pass {
         bail!(tf(
             "sgw.keychain.readback_login",
@@ -768,6 +770,31 @@ mod tests {
             e.contains("write permissions error") && e.contains("'proj'"),
             "{e}"
         );
+    }
+
+    /// #789: a `security -i` that echoes the line it rejected never puts the passphrase in
+    /// sgw's message.
+    #[test]
+    fn keychain_set_never_repeats_the_passphrase_security_echoed() {
+        let run = |args: &[&str], input: Option<&[u8]>| {
+            Ok(hostkey::Answer {
+                code: Some(if args == ["-i"] {
+                    0
+                } else {
+                    SECURITY_NOT_FOUND
+                }),
+                out: Zeroizing::new(String::new()),
+                err: match input {
+                    Some(line) => format!("bad command: {}", String::from_utf8_lossy(line)),
+                    None => String::new(),
+                },
+            })
+        };
+        let e = keychain_store(&run, "proj", "s3cret words")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("s3cret"), "{e}");
+        assert!(e.contains("bad command"), "{e}");
     }
 
     /// The adversarial shape: the passphrase must reach only the command's stdin. An argv that
