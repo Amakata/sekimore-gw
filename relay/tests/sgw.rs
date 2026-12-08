@@ -107,6 +107,8 @@ fi
 # not there when FAKE_GONE does; else by this stack's
 case "$1 $2 $4" in "volume inspect {{{{json .Labels}}}}")
   v="$5"
+  # no volume at all unless the containers mount some (FAKE_MOUNTS) or FAKE_VOLUMES_EXIST says so
+  [ -n "${{FAKE_MOUNTS:-}}${{FAKE_VOLUMES_EXIST:-}}" ] || {{ echo "Error response from daemon: get $v: no such volume" >&2; exit 1; }}
   case " ${{FAKE_GONE:-}} " in *" $v "*) echo "Error response from daemon: get $v: no such volume" >&2; exit 1 ;; esac
   case " ${{FAKE_UNLABELLED:-}} " in *" $v "*) echo null; exit 0 ;; esac
   p=proj_devcontainer
@@ -8810,7 +8812,7 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
         block,
         [
             format!("== {title}"),
-            "WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data. Either another project with the same DEVCONTAINER_ID uses it too, or this project's directory was renamed since (then it is this project's own). The name is DEVCONTAINER_ID in .devcontainer/.env; this host keeps the one it first started with (docs/template.md)".to_string(),
+            "WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data. Either another project with the same DEVCONTAINER_ID uses it too, or this project's directory was renamed since (then it is this project's own). The name is DEVCONTAINER_ID in .devcontainer/.env; this host keeps the one it first started with, and moving a started project to a name of its own is not supported yet (sekimore-gw #791)".to_string(),
         ],
         "{stdout}"
     );
@@ -8901,4 +8903,106 @@ fn init_in_place_names_the_project_and_leaves_its_id_to_the_first_start() {
     // and kept from then on
     std::fs::write(&env, "DEVCONTAINER_ID=later\n").unwrap();
     assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=renamed \n"));
+}
+
+/// #776: `init` refuses a name another project on this host has: one the host recorded for
+/// another directory (the same directory name elsewhere, whose compose project is named alike
+/// too), or one whose gateway data volume another compose project made. The project's own volume,
+/// left from before, and `--name` pass.
+#[test]
+fn init_refuses_a_name_another_project_on_the_host_has() {
+    let f = fixture();
+    let init = |dir: &Path, extra: &[&str], envs: &[(&str, &str)]| {
+        let mut args = vec!["init"];
+        args.extend(extra);
+        args.push(dir.to_str().unwrap());
+        let mut c = sgw(&f, &args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    // the fixture's project, named proj and started on this host: the host records its name
+    let out = init(&f.project, &["--force"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fresh_log(&f);
+    sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
+    assert!(
+        log(&f).contains("BASEENV: DEVCONTAINER_ID=proj \n"),
+        "{}",
+        log(&f)
+    );
+    // another directory named proj
+    let twin = f._tmp.path().join("elsewhere/proj");
+    let out = init(&twin, &[], &[]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "the name proj is this host's project at {}",
+            f.project.canonicalize().unwrap().display()
+        )) && stderr.contains("--name"),
+        "{stderr}"
+    );
+    assert!(!twin.join(".devcontainer").exists());
+    let out = init(&twin, &["--name", "proj-two"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // a gateway data volume another compose project made
+    let web = f._tmp.path().join("web");
+    let shared = [
+        ("FAKE_VOLUMES_EXIST", "1"),
+        ("FAKE_SHARED", "gateway-data-web"),
+    ];
+    let out = init(&web, &[], &shared);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "the name web is taken: the volume gateway-data-web on this host was made by compose project other_devcontainer"
+        ),
+        "{stderr}"
+    );
+    assert!(!web.join(".devcontainer").exists());
+    // made by none of compose's: not another project's
+    let out = init(
+        &web,
+        &[],
+        &[
+            ("FAKE_VOLUMES_EXIST", "1"),
+            ("FAKE_UNLABELLED", "gateway-data-web"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // the project's own volume, left from before (its compose project is proj_devcontainer)
+    let again = f._tmp.path().join("again/proj");
+    std::fs::create_dir_all(&again).unwrap();
+    let out = init(
+        &again,
+        &["--name", "proj-again"],
+        &[("FAKE_VOLUMES_EXIST", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // a kept .env is not checked: its name is not init's to write
+    let out = init(&twin, &["--force"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

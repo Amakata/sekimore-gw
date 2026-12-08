@@ -563,6 +563,35 @@ fn warn_on_foreign_volumes(docker: &Docker) {
     }
 }
 
+/// #776: refuses `name` for the project at `root` when another project on this host has it: the
+/// host recorded it for another root (two directories of the same name, whose compose projects
+/// are named alike too), or the gateway's data volume it would name was made by another compose
+/// project. Docker not answering is not a refusal.
+fn refuse_taken_name(root: &std::path::Path, name: &str) -> anyhow::Result<()> {
+    use crate::i18n::tf;
+    if let Some(other) = super::hostkey::roots_with_id(root, name).first() {
+        anyhow::bail!(tf(
+            "sgw.init.name_recorded",
+            &[("name", name), ("other", other)]
+        ));
+    }
+    let docker = Docker::new(root.join(".devcontainer"));
+    let volume = format!("gateway-data-{name}");
+    let ours = project::devcontainer_project_name(
+        &root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    if let Some(owner) = super::volumes::owner(&docker, &volume).filter(|o| *o != ours) {
+        anyhow::bail!(tf(
+            "sgw.init.name_volume",
+            &[("name", name), ("volume", &volume), ("owner", &owner)]
+        ));
+    }
+    Ok(())
+}
+
 /// `sgw init [--target T] [--debian D] [--name N] [DIR]`: the project template, for the one
 /// target this version knows, on the plain base tag or on the Debian asked for (#507). #776: the
 /// project is named `N`, else after its directory; never the samples' name, which every project
@@ -593,6 +622,10 @@ fn init(
     let name = given
         .clone()
         .unwrap_or_else(|| project::derive_name(&shown));
+    // only a name init is about to write: a kept .env keeps its own
+    if std::fs::symlink_metadata(dir.join(".devcontainer/.env")).is_err() {
+        refuse_taken_name(&shown, &name)?;
+    }
     let written = super::templates::write(dir, &name, force, debian, accept_local)?;
     let report = &written.report;
     println!(

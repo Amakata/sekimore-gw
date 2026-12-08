@@ -85,17 +85,7 @@ pub fn foreign(docker: &Docker, containers: &[&str], gateway: &str) -> (String, 
     }
     let mut out = Vec::new();
     for (volume, gateway_data) in seen {
-        let args: Vec<String> = ["volume", "inspect", "--format", "{{json .Labels}}", &volume]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let Ok(c) = docker.run_capture(&args, None) else {
-            continue;
-        };
-        if c.code != 0 {
-            continue;
-        }
-        if let Some(owner) = owner_of(&c.stdout).filter(|o| *o != project) {
+        if let Some(owner) = owner(docker, &volume).filter(|o| *o != project) {
             out.push(Foreign {
                 volume,
                 owner,
@@ -104,6 +94,17 @@ pub fn foreign(docker: &Docker, containers: &[&str], gateway: &str) -> (String, 
         }
     }
     (project, out)
+}
+
+/// The compose project that made the volume `name`. None: there is no such volume, compose did
+/// not make it, or docker cannot say.
+pub fn owner(docker: &Docker, name: &str) -> Option<String> {
+    let args: Vec<String> = ["volume", "inspect", "--format", "{{json .Labels}}", name]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let c = docker.run_capture(&args, None).ok()?;
+    (c.code == 0).then(|| owner_of(&c.stdout)).flatten()
 }
 
 /// The line `sgw check` prints for each, in the person's language.

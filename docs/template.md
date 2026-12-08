@@ -42,7 +42,8 @@ The project's name (#776) is `DEVCONTAINER_ID` in `.env`. Its volumes are named 
 `sekimore-signing-<name>` and the rest), so two projects with the same name on one host share the
 gateway's data. `sgw init` sets it from the directory's name, made into what a volume name may end in
 (`My Project.v2` → `my-project.v2`; a name with nothing of that left gets `project-<hash of the path>`),
-or from `--name`. It writes the same name as `relay.project.name` in `config.yml`. A project made before
+or from `--name`. It refuses a name another project on this host has (recorded for another
+directory, or a `gateway-data-<name>` made by another compose project). It writes the same name as `relay.project.name` in `config.yml`. A project made before
 keeps its name: `init --force` keeps `.env`, and `update` never writes it. Change the name, if at all,
 before the first start: the host records the one sgw's files were first read with (below), and
 a later change shows as a change to the gateway's volumes. `sgw verify` and `sgw check` warn when
