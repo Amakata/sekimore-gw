@@ -36,6 +36,10 @@ l=$*; printf '%s\n' "${{l//$'\n'/\\n}}" >> "{log}"
 printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
 # #741: docker is never run from the project (a `provider:` would run ./compose from there)
 [ "$PWD" = / ] || printf 'CWD=%s\n' "$PWD" >> "{log}"
+# #780: the compose read by a real Compose (FAKE_REAL_DOCKER, the real docker): `config` needs
+# no daemon, and the files are the project's and sgw's as written
+[ -n "${{FAKE_REAL_DOCKER:-}}" ] && [ "$1" = compose ] && case "$*" in *" config --format json"*)
+  exec "$FAKE_REAL_DOCKER" "$@" ;; esac
 # #741: an image's registry digests: its own repository's, or none (FAKE_NO_DIGEST: built here)
 case "$1 $2" in "image inspect")
   img="${{@: -1}}"
@@ -378,6 +382,9 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         .env("SGW_TEST_SETTLE_MS", "0")
         // #741: the host's key and records: the fixture's, never the real home's
         .env("XDG_CONFIG_HOME", f._tmp.path().join("host-config"))
+        // #768: the key in its file, as off macOS; never the login Keychain of a Mac running
+        // these tests. `keychain()` puts a fake one in
+        .env("SGW_TEST_KEYSTORE", "file")
         .current_dir(&f.project)
         .args(args);
     c
@@ -6683,6 +6690,252 @@ fn approve_records_the_settings_and_goes_on_and_the_next_run_asks_nothing() {
     assert!(oneshot_line(&crate::log(&f), "add").is_none());
 }
 
+/// #768: a fake `security` on the fixture's PATH, its one item in `keychain.item`, every argv
+/// (and what came down `-i`'s stdin, marked) in `security.log`. FAKE_KEYCHAIN_LOCKED: a locked
+/// Keychain that cannot ask (an SSH session). The words and exits are from memory of macOS's
+/// `security`, not taken off a Mac: 44 for no item, 36 for no way to ask.
+#[cfg(feature = "test-hooks")]
+fn keychain(f: &Fixture) -> (PathBuf, PathBuf) {
+    let item = f._tmp.path().join("keychain.item");
+    let log = f._tmp.path().join("security.log");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+printf 'ARGV: %s\n' "$*" >> "{log}"
+if [ -n "${{FAKE_KEYCHAIN_LOCKED:-}}" ]; then
+  echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2; exit 36
+fi
+case "$1" in
+  find-generic-password)
+    [ "$*" = "find-generic-password -s sekimore-gw-approvals -a approvals-key -w login.keychain" ] || exit 99
+    if [ -f "{item}" ]; then cat "{item}"; echo; exit 0; fi
+    echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+    exit 44 ;;
+  -i)
+    while read -r cmd s sv a av t tv w wv kc rest; do
+      printf 'STDIN: %s %s %s %s %s %s %s %s %s\n' "$cmd" "$s" "$sv" "$a" "$av" "$t" "$tv" "$w" "$kc" >> "{log}"
+      printf 'security> '
+      # only /usr/bin/security is trusted (-T), and the login keychain is named
+      [ "$cmd $s $sv $a $av $t $tv $w $kc$rest" = "add-generic-password -s sekimore-gw-approvals -a approvals-key -T /usr/bin/security -w login.keychain" ] || exit 99
+      if [ -f "{item}" ]; then
+        echo "security: SecKeychainItemCreateFromContent (<default>): The specified item already exists in the keychain." >&2
+      else
+        printf '%s' "$wv" > "{item}"
+      fi
+    done
+    exit 0 ;;
+esac
+exit 99
+"#,
+        item = item.display(),
+        log = log.display(),
+    );
+    write_executable(&f.bin.join("security"), script.as_bytes());
+    (item, log)
+}
+
+#[cfg(feature = "test-hooks")]
+fn in_keychain(c: &mut Command) -> &mut Command {
+    c.env("SGW_TEST_KEYSTORE", "keychain")
+}
+
+/// #768: on macOS the approval is signed with a key in the Keychain: no file, never in argv,
+/// and the next run finds the approval.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn on_macos_the_key_is_in_the_keychain_and_the_approval_holds() {
+    let f = fixture();
+    let (item, slog) = keychain(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let h = approve_hash(&text(&out).1);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock", "--approve", &h],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("Approved ("), "{stdout}");
+    let key_file = f._tmp.path().join("host-config/sgw/approvals.key");
+    assert!(!key_file.exists(), "no key file on macOS");
+    let held = std::fs::read_to_string(&item).unwrap();
+    assert_eq!(held.len(), 64, "{held}");
+    let calls = std::fs::read_to_string(&slog).unwrap();
+    assert!(
+        calls
+            .lines()
+            .filter(|l| l.starts_with("ARGV: "))
+            .all(|l| !l.contains(&held)),
+        "the key only ever goes down stdin: {calls}"
+    );
+    assert!(!log(&f).contains(&held), "the key never leaves the host");
+    assert!(!stderr.contains("Keychain"), "{stderr}");
+
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Compose settings that weaken isolation: approved ({}).",
+            &h[..12]
+        )),
+        "{stdout}"
+    );
+    assert!(!key_file.exists());
+}
+
+/// #768: a key file at the old path is never used on macOS (dev can write the home, and could
+/// have put it there): sgw says so once a run and leaves it; what it signed is asked once more,
+/// and approved with a new key in the Keychain.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_key_file_on_macos_is_not_used_and_its_approvals_are_asked_again() {
+    let f = fixture();
+    let (item, _) = keychain(&f);
+    // approved with the file, as before this version (or by dev)
+    approved_hash(&f, "unsafe-a.json");
+    let key_file = f._tmp.path().join("host-config/sgw/approvals.key");
+    let old = std::fs::read(&key_file).unwrap();
+    let unused = format!(
+        "{} is not used: on macOS sgw keeps its approvals key in the Keychain, and a file there may be anyone's (dev can write your home). It may be deleted",
+        key_file.display()
+    );
+
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(stderr.matches(&unused).count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("Nothing was done. Approve them with: sgw recreate --no-unlock --approve "),
+        "{stderr}"
+    );
+    assert!(!log(&f).contains(" up -d"));
+    // left as it was; the Keychain holds a key of its own
+    assert_eq!(std::fs::read(&key_file).unwrap(), old);
+    let held = std::fs::read_to_string(&item).unwrap();
+    assert_eq!(held.len(), 64);
+    assert_ne!(held, hex_of(&old));
+
+    // approved once more, with the Keychain's key: holds at the next run
+    let h = approve_hash(&stderr);
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock", "--approve", &h],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out).1);
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("approved ("), "{stdout}");
+    assert_eq!(stderr.matches(&unused).count(), 1, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&item).unwrap(), held);
+}
+
+/// #768: a Keychain that does not answer (locked, an SSH session that cannot ask) stops the
+/// command before anything runs, and the key is not put in a file instead.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_keychain_that_cannot_answer_stops_and_writes_no_file() {
+    let f = fixture();
+    keychain(&f);
+    let key_file = f._tmp.path().join("host-config/sgw/approvals.key");
+    for args in [
+        &["recreate", "--no-unlock"][..],
+        &[
+            "recreate",
+            "--no-unlock",
+            "--approve",
+            "0123456789abcdef01234567",
+        ][..],
+    ] {
+        fresh_log(&f);
+        let out = in_keychain(&mut unsafe_cmd(&f, args, "unsafe-a.json"))
+            .env("FAKE_KEYCHAIN_LOCKED", "1")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_ne!(out.status.code(), Some(0), "{stdout}{stderr}");
+        assert!(
+            stderr.contains(
+                "the macOS Keychain did not give sgw this host's approvals key (security: SecKeychainSearchCopyNext: User interaction is not allowed.)"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("No key was put in a file instead"),
+            "{stderr}"
+        );
+        let log = log(&f);
+        assert!(!log.contains(" up -d"), "{log}");
+        assert!(oneshot_line(&log, "add").is_none(), "{log}");
+        assert!(!key_file.exists());
+    }
+}
+
+/// #768: sgw's record of a project, checked with the key in the Keychain; a Keychain that cannot
+/// answer is said as such, not as a record that does not hold or no record at all.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_record_the_keychain_cannot_check_is_said_as_such() {
+    let f = fixture();
+    keychain(&f);
+    let dir = f._tmp.path().join("kc-proj");
+    let out = in_keychain(&mut sgw(&f, &["init", dir.to_str().unwrap()]))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(!f._tmp.path().join("host-config/sgw/approvals.key").exists());
+    let check = |locked: bool| {
+        let mut c = sgw(&f, &["check"]);
+        in_keychain(&mut c).current_dir(&dir);
+        if locked {
+            c.env("FAKE_KEYCHAIN_LOCKED", "1");
+        }
+        text(&c.output().unwrap()).1
+    };
+    let stderr = check(false);
+    assert!(!stderr.contains("sgw has no record"), "{stderr}");
+    assert!(!stderr.contains("does not hold"), "{stderr}");
+    let stderr = check(true);
+    assert!(
+        stderr.contains("sgw's record of this project on this host could not be checked: the macOS Keychain did not give sgw"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("does not hold"), "{stderr}");
+    assert!(!stderr.contains("sgw has no record"), "{stderr}");
+}
+
 #[test]
 fn an_approval_on_another_volume_than_sgws_is_not_one() {
     // compose.local.yml puts the gateway's /data on other-data, which holds an approval of
@@ -7959,4 +8212,353 @@ fn dev_containers_own_overlays_ask_nothing() {
             .contains("  + dev volumes vscode {\"external\":true,\"name\":\"vscode\"}:/vscode:rw"),
         "{stderr}"
     );
+}
+
+// ---- #780: the stack's files against the template sgw wrote here ------------------------------
+
+/// 0.3.1's compose files, as that release wrote them.
+const COMPOSE_031: &str = include_str!("../templates/history/0.3.1/docker-compose.yml");
+const RELAY_031: &str = include_str!("../templates/history/0.3.1/docker-compose.relay.yml");
+
+/// The real docker, when it has Compose (found before the fake goes first on PATH). These tests
+/// read the files with it, as sgw does; without it they are skipped, or fail when
+/// `SEKIMORE_E2E_REQUIRED` is set, as CI and `mise run ci` set it.
+fn real_docker() -> Option<PathBuf> {
+    let docker = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|d| Path::new(d).join("docker"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("docker"));
+    let ok = Command::new(&docker)
+        .args(["compose", "version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        if std::env::var("SEKIMORE_E2E_REQUIRED").is_ok() {
+            panic!("no docker compose to read the files with");
+        }
+        eprintln!("skipped: no docker compose here");
+    }
+    ok.then_some(docker)
+}
+
+/// The project as `sgw init` of this version writes it, with this host's record of it.
+fn init_here(f: &Fixture) {
+    std::fs::remove_dir_all(f.project.join(".devcontainer")).unwrap();
+    let out = sgw(f, &["init", f.project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    std::fs::write(
+        f.project.join(".devcontainer/.env"),
+        "DEVCONTAINER_ID=sample\n",
+    )
+    .unwrap();
+}
+
+/// 0.3.1's old layout (no compose.local.yml) over the project, its docker-compose.yml
+/// `compose`, and sgw.toml as 0.3.1 wrote it: one `version`, and 0.3.1's files' shas.
+fn project_031(f: &Fixture, compose: &str) {
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(dc.join("docker-compose.yml"), compose).unwrap();
+    std::fs::write(dc.join("docker-compose.relay.yml"), RELAY_031).unwrap();
+    let _ = std::fs::remove_file(dc.join("compose.local.yml"));
+    std::fs::write(
+        dc.join("Dockerfile"),
+        "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.1\n",
+    )
+    .unwrap();
+    std::fs::write(dc.join(".env"), "DEVCONTAINER_ID=sample\n").unwrap();
+    std::fs::write(
+        f.project.join("sgw.toml"),
+        format!(
+            "# Written by sgw init and sgw update. Do not edit.\nversion = \"0.3.1\"\n\n\
+             [files]\n\".devcontainer/docker-compose.relay.yml\" = \"{}\"\n\
+             \".devcontainer/docker-compose.yml\" = \"{}\"\n",
+            sha(RELAY_031),
+            sha(COMPOSE_031)
+        ),
+    )
+    .unwrap();
+}
+
+/// `sgw --no-tty <args…>` on the project, its files read by the real Compose.
+fn real_cmd(f: &Fixture, docker: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let mut all = vec!["--no-tty"];
+    all.extend(args);
+    let out = sgw(f, &all)
+        .env("FAKE_REAL_DOCKER", docker)
+        .env(
+            "FAKE_CONFIG_FILES",
+            "docker-compose.yml,docker-compose.relay.yml,compose.local.yml",
+        )
+        .env("FAKE_PER_SERVICE", "1")
+        .env("USER", "alice")
+        .env_remove("SEKIMORE_SECRET_ENV")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    (out.status.code(), stdout, stderr)
+}
+
+/// The lines of the diff sgw said.
+fn diff_lines(said: &str) -> Vec<&str> {
+    said.lines()
+        .filter(|l| l.starts_with("  + ") || l.starts_with("  - "))
+        .collect()
+}
+
+/// The project's sgw docker-compose.yml with `from` made `to`.
+fn edit_compose(f: &Fixture, from: &str, to: &str) {
+    let p = f.project.join(".devcontainer/docker-compose.yml");
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(text.contains(from), "{from}");
+    std::fs::write(&p, text.replace(from, to)).unwrap();
+}
+
+#[test]
+fn a_project_sgw_wrote_here_unchanged_asks_nothing() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(0), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            !stderr.contains("weaken isolation") && !stdout.contains("weaken isolation"),
+            "{cmd:?}: {stdout}{stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_project_sgw_wrote_here_with_its_port_edited_lists_the_port_only() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    edit_compose(&f, "\"127.0.0.1:8080:8080\"", "\"8090:8080\"");
+    let mut hashes = Vec::new();
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert_eq!(
+            diff_lines(&stderr),
+            [
+                "  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\",\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8080\",\"target\":8080}",
+                "  + sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8090\",\"target\":8080}",
+            ],
+            "{cmd:?}: {stderr}"
+        );
+        assert!(!stderr.contains("compared with this version"), "{stderr}");
+        hashes.push(approve_hash(&stderr));
+    }
+    // restart and recreate compare with the same baseline
+    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn an_older_templates_lines_a_project_kept_are_listed_with_its_host_variable() {
+    // a gateway mount and env_file from before 0.3 put back in sgw's file: the project's.
+    // SEKIMORE_SECRET_ENV is read by no file of sgw's, so it is a host variable of the
+    // project's; the ones sgw's files read are not listed
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    edit_compose(
+        &f,
+        "      - ./config/squid:/etc/squid/templates:ro\n",
+        "      - ./config/squid/squid.conf.template:/etc/squid/squid.conf.template:ro\n",
+    );
+    edit_compose(
+        &f,
+        "    ports:\n",
+        "    env_file:\n      - ${SEKIMORE_SECRET_ENV:-/dev/null}\n    ports:\n",
+    );
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let lines = diff_lines(&stderr);
+    assert!(
+        lines.iter().all(|l| l.contains(" sekimore-gw volumes ")
+            || *l == "  + (compose) host variable SEKIMORE_SECRET_ENV"),
+        "{stderr}"
+    );
+    for l in [
+        "  + (compose) host variable SEKIMORE_SECRET_ENV",
+        "\"target\":\"/etc/squid/squid.conf.template\"",
+        "\"target\":\"/etc/squid/templates\"",
+    ] {
+        assert!(stderr.contains(l), "{l}: {stderr}");
+    }
+    for not in [
+        "depends_on",
+        "ports",
+        "SEKIMORE_AGENT_SOCK",
+        "DEVCONTAINER_ID",
+        "COMPOSE_PROJECT_NAME",
+        "compared with this version",
+    ] {
+        assert!(!stderr.contains(not), "{not}: {stderr}");
+    }
+}
+
+/// The note under the list when no template sgw wrote here is known.
+fn baseline_note() -> String {
+    format!(
+        "  (compared with this version's files ({}): this host has no record of sgw writing \
+         these files here at the pins they have, so some of these may be sgw's own changes since)",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+/// The host's record of the project, as an older sgw would have signed it: `files` (path, sha)
+/// replace those of the record `sgw init` made here, signed with the host's key as
+/// relay/src/host/hostkey.rs does (`record_mac`: HMAC-SHA256 over the length-prefixed parts
+/// `sgw-record-v1` and the record's JSON, its fields in the struct's order).
+fn sign_record(f: &Fixture, files: &[(&str, &str)]) {
+    use hmac::{Hmac, KeyInit, Mac};
+    let cfg = f._tmp.path().join("host-config/sgw");
+    let key = std::fs::read(cfg.join("approvals.key")).unwrap();
+    let dir = cfg.join("projects");
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .expect("the record sgw init made");
+    let signed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let r = &signed["record"];
+    let mut shas = r["files"].clone();
+    for (p, sha) in files {
+        shas[*p] = serde_json::Value::String(sha.to_string());
+    }
+    let s = |v: &serde_json::Value| serde_json::to_string(v).unwrap();
+    let record = format!(
+        "{{\"root\":{},\"devcontainer_id\":{},\"files\":{},\"accepted_local\":{}}}",
+        s(&r["root"]),
+        s(&r["devcontainer_id"]),
+        s(&shas),
+        s(&r["accepted_local"])
+    );
+    let mut m = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&key).unwrap();
+    for part in [&b"sgw-record-v1"[..], record.as_bytes()] {
+        m.update(&(part.len() as u64).to_be_bytes());
+        m.update(part);
+    }
+    let mac = hex::encode(m.finalize().into_bytes());
+    std::fs::write(&path, format!("{{\"record\":{record},\"mac\":\"{mac}\"}}")).unwrap();
+}
+
+/// A project 0.3.1's sgw wrote on this host: its files at 0.3.1's pins (docker-compose.yml
+/// `compose`), and the host's record of them.
+fn written_by_031(f: &Fixture, compose: &str) {
+    init_here(f);
+    project_031(f, compose);
+    sign_record(
+        f,
+        &[
+            (".devcontainer/docker-compose.yml", &sha(COMPOSE_031)),
+            (".devcontainer/docker-compose.relay.yml", &sha(RELAY_031)),
+        ],
+    );
+}
+
+#[test]
+fn a_project_031_wrote_here_unchanged_asks_nothing() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(&f, COMPOSE_031);
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(0), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            !stderr.contains("weaken isolation") && !stdout.contains("weaken isolation"),
+            "{cmd:?}: {stdout}{stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_project_031_wrote_here_with_its_port_edited_lists_the_port_only() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(&f, &COMPOSE_031.replace("\"8080:8080\"", "\"8090:8080\""));
+    let mut hashes = Vec::new();
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert_eq!(
+            diff_lines(&stderr),
+            [
+                "  - sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8080\",\"target\":8080}",
+                "  + sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8090\",\"target\":8080}",
+            ],
+            "{cmd:?}: {stderr}"
+        );
+        assert!(!stderr.contains("compared with this version"), "{stderr}");
+        hashes.push(approve_hash(&stderr));
+    }
+    assert_eq!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn a_project_031_wrote_here_with_its_gateway_raised_is_compared_with_this_version() {
+    // the record is of 0.3.1's files at 0.3.1's pins; the files now pin this version's gateway:
+    // 0.3.1's Web UI on every address under it is asked, with the note
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(
+        &f,
+        &COMPOSE_031.replace(
+            "sekimore-gw:0.3.1",
+            &format!("sekimore-gw:{}", env!("CARGO_PKG_VERSION")),
+        ),
+    );
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\""),
+            "{cmd:?}: {stderr}"
+        );
+        assert!(stderr.contains(&baseline_note()), "{cmd:?}: {stderr}");
+    }
+}
+
+#[test]
+fn dev_naming_0_3_1_in_sgw_toml_where_this_host_wrote_this_version_is_still_asked() {
+    // sgw wrote this version here (the host's record); dev rewrites sgw.toml to 0.3.1 with
+    // 0.3.1's shas, and the files to 0.3.1's at 0.3.1's gateway: the Web UI off the loopback
+    // is asked, not taken as sgw's
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    project_031(&f, COMPOSE_031);
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\""),
+            "{cmd:?}: {stderr}"
+        );
+        assert!(stderr.contains(&baseline_note()), "{cmd:?}: {stderr}");
+    }
+}
+
+#[test]
+fn a_project_on_0_3_1_no_sgw_recorded_here_is_compared_with_this_version_and_says_so() {
+    // no record on this host (0.3.1 kept none): this version's files, and the note
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    project_031(&f, &COMPOSE_031.replace("\"8080:8080\"", "\"8090:8080\""));
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    for l in [
+        "depends_on",
+        "  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\"",
+        "\"published\":\"8090\"",
+        &baseline_note(),
+    ] {
+        assert!(stderr.contains(l), "{l}: {stderr}");
+    }
 }
