@@ -168,9 +168,10 @@ Approve these settings for example? [y/N]
 - The approval is signed with a key only this host has, made the first time it is needed and
   mounted nowhere. It is kept in the gateway's data volume and in the audit log (who approved,
   the settings, the hash), and asked again only when the settings change. Where the key is:
-  - macOS: the login Keychain, item `sekimore-gw-approvals` / `approvals-key`, written and read
-    with `/usr/bin/security` as `sgw unlock` reads the passphrase (a new build of sgw is not
-    asked about). A key is made there the first time it is needed. A
+  - macOS: the login Keychain (named on every call, not found through the search list), item
+    `sekimore-gw-approvals` / `approvals-key`, written and read with `/usr/bin/security`, the
+    tool `sgw unlock` reads the passphrase with. Only that Apple-signed binary is trusted with
+    the item, so a new build of sgw is not asked about. A key is made there the first time it is needed. A
     `~/.config/sgw/approvals.key` is never used, as dev could have put it there: sgw says so
     once a run, and it may be deleted. Approvals made with a key file before this version do
     not hold: they are asked once more. When the Keychain does not answer (locked, or an SSH
@@ -232,8 +233,9 @@ dev runs `privileged` (Docker in Docker). A privileged container is root on the 
 so dev can reach the host's files whatever the compose files say:
 
 - Docker Desktop (macOS): dev is root in Docker Desktop's VM, which holds the daemon and the
-  `/Users` share. It reaches your home's files: `~/.ssh`, `~/.config`, shell rc files, and
-  anything else under `/Users`
+  `/Users` share. It is expected to reach your home's files through it: `~/.ssh`, `~/.config`,
+  shell rc files, and anything else under `/Users` (inferred from how Docker Desktop works, not
+  yet tried from a dev)
 - Docker Engine (Linux): dev is root on the host. It can mount the host's disk and read or
   write any file, `~/.config/sgw/approvals.key` included
 
@@ -246,7 +248,8 @@ What it does not protect:
   as you, and anything running as you can read the key with `security` without being asked
 - the records under `~/.config/sgw/projects/` stay files: dev can delete them, or put back an
   older one sgw signed
-- dev can change which keychains `security` searches (its preferences are under `~/Library`)
+- dev can write `~/Library/Keychains`: the key there is encrypted, but dev can delete or
+  replace the keychain files
 - Linux has no Keychain here: the key is a file dev can read, so the approvals do not hold
   against a dev that is already hostile
 

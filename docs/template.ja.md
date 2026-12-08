@@ -158,8 +158,9 @@ Approve these settings for example? [y/N]
 - 承認は、このホストだけが持つ鍵で署名する。鍵は初めて要るときに作り、どこにもマウントしない。承認は
   ゲートウェイのデータボリュームと監査ログ（承認した人、設定、ハッシュ）に残る。設定が変わったときだけ
   改めて確認する。鍵の置き場所:
-  - macOS: ログインの Keychain。項目は `sekimore-gw-approvals` / `approvals-key`。`sgw unlock` が
-    パスフレーズを読むのと同じく `/usr/bin/security` で読み書きする（sgw を新しくビルドしても確認は出ない）。
+  - macOS: ログインの Keychain（検索の並びではなく、毎回名前で指定する）。項目は `sekimore-gw-approvals` /
+    `approvals-key`。`sgw unlock` がパスフレーズを読むのと同じ道具 `/usr/bin/security` で読み書きし、項目を
+    使えるのはこの Apple 署名のバイナリだけにする（sgw を新しくビルドしても確認は出ない）。
     鍵は初めて要るときに Keychain に作る。`~/.config/sgw/approvals.key` は dev が置いたかもしれないので
     使わない。実行のたびに一度そう表示する。消してよい。この版より前に鍵のファイルでした承認は有効ではなく、
     もう一度確認する。Keychain が応えないとき（ロック中、尋ねられない SSH のセッション）はコマンドを止めて
@@ -213,7 +214,8 @@ dev は `privileged` で動く（Docker in Docker）。privileged のコンテ�
 compose のファイルに何が書いてあっても dev はホストのファイルに届く:
 
 - Docker Desktop（macOS）: dev は Docker Desktop の VM の root。VM はデーモンと `/Users` の共有を持つ。
-  ホームのファイル（`~/.ssh`、`~/.config`、シェルの rc ファイルなど `/Users` の下のすべて）に届く
+  そこからホームのファイル（`~/.ssh`、`~/.config`、シェルの rc ファイルなど `/Users` の下のすべて）に届く
+  と見込まれる（Docker Desktop の作りからの推測で、dev からはまだ試していない）
 - Docker Engine（Linux）: dev はホストの root。ホストのディスクをマウントして、どのファイルも読み書き
   できる。`~/.config/sgw/approvals.key` も
 
@@ -225,7 +227,8 @@ macOS で Keychain が守るもの: 承認の鍵はファイルではないの�
 - dev はホームに書ける。ホストがあとで動かすファイル（`~/.zshrc`、`PATH` 上のディレクトリ）はあなたとして
   動き、あなたとして動くものは確認なしに `security` で鍵を読める
 - `~/.config/sgw/projects/` の記録はファイルのまま。dev は消すことも、sgw が署名した古いものに戻すこともできる
-- dev は `security` が探す keychain の並びを変えられる（設定は `~/Library` の下にある）
+- dev は `~/Library/Keychains` に書ける。鍵は暗号化されているが、keychain のファイルを消したり差し替えたり
+  できる
 - Linux では Keychain を使わない: 鍵は dev が読めるファイルなので、すでに敵対的な dev に対して承認は
   効かない
 

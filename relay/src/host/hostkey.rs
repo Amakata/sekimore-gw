@@ -5,10 +5,10 @@
 //! without sgw. What sgw must be able to trust later is therefore signed with a key that never
 //! leaves the host, made the first time it is needed and mounted nowhere:
 //!
-//! - on macOS, in the login Keychain (#768), written and read by `/usr/bin/security`, as `sgw
-//!   unlock` reads the store's passphrase: the item trusts that Apple-signed binary, so a new
-//!   build of sgw is not asked about. dev runs privileged and reaches the /Users share through
-//!   Docker Desktop's VM, so a file under `~/.config` would be in its reach. A key file there
+//! - on macOS, in the login Keychain (#768), written and read by `/usr/bin/security` (the tool
+//!   `sgw unlock` reads the store's passphrase with): the item trusts that Apple-signed binary,
+//!   so a new build of sgw is not asked about. dev runs privileged and is expected to reach the
+//!   /Users share through Docker Desktop's VM, so a file under `~/.config` would be in its reach. A key file there
 //!   is never used: dev could have put it there. A Keychain that does not answer (locked, an
 //!   SSH session that cannot ask) stops the command: the key is never put in a file instead
 //! - elsewhere, `~/.config/sgw/approvals.key` (`$XDG_CONFIG_HOME/sgw/` when set), mode 0600
@@ -38,6 +38,9 @@ pub const KEYCHAIN_SERVICE: &str = "sekimore-gw-approvals";
 pub const KEYCHAIN_ACCOUNT: &str = "approvals-key";
 /// By its path: a directory on PATH can be one of the home's, which dev can write
 const SECURITY: &str = "/usr/bin/security";
+/// The keychain named on every call: the search list is a preference under `~/Library`, which
+/// dev can write, and a keychain of its own put first there would answer instead
+const LOGIN_KEYCHAIN: &str = "login.keychain";
 /// `security`'s exit for errSecItemNotFound (-25300, its low byte): the only answer that says
 /// there is no key. Any other failure is a Keychain that did not answer
 const SECURITY_NOT_FOUND: i32 = 44;
@@ -46,6 +49,16 @@ const KEY_LEN: usize = 32;
 
 /// sgw's directory on the host: `$XDG_CONFIG_HOME/sgw`, else `~/.config/sgw`.
 pub fn config_dir() -> Option<PathBuf> {
+    // the unit tests that write a template keep the key and records of their own, never the
+    // real home's, and no test sees another's
+    #[cfg(test)]
+    {
+        thread_local! {
+            static DIR: tempfile::TempDir = tempfile::tempdir().expect("a directory for the test");
+        }
+        return Some(DIR.with(|d| d.path().join("sgw")));
+    }
+    #[allow(unreachable_code)]
     let abs = |v: std::ffi::OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
     if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").and_then(abs) {
         return Some(x.join("sgw"));
@@ -178,7 +191,7 @@ pub fn key(root: &Path, create: bool) -> anyhow::Result<Option<Key>> {
 /// The key file at `path`. None: there is none.
 fn read_key_file(path: &Path) -> anyhow::Result<Option<Key>> {
     refuse_link(path)?;
-    // a FIFO or a device there (dev can write the home on macOS) is never opened: it would hang
+    // a FIFO or a device there is never opened: it would hang
     if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.len() != KEY_LEN as u64) {
         bail!(
             "{} is not a key of sgw's ({KEY_LEN} bytes): move it away, and approve again",
@@ -290,6 +303,7 @@ fn keychain_read(run: Run) -> anyhow::Result<Option<Key>> {
             "-a",
             KEYCHAIN_ACCOUNT,
             "-w",
+            LOGIN_KEYCHAIN,
         ],
         None,
     )
@@ -316,7 +330,7 @@ fn keychain_read(run: Run) -> anyhow::Result<Option<Key>> {
 /// already there is not replaced. Returns what it said, for when the read back finds nothing.
 fn keychain_add(run: Run, k: &Key) -> anyhow::Result<String> {
     let line = Zeroizing::new(format!(
-        "add-generic-password -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {}\n",
+        "add-generic-password -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -T {SECURITY} -w {} {LOGIN_KEYCHAIN}\n",
         hex::encode(&k.0)
     ));
     let a =
@@ -573,7 +587,7 @@ mod tests {
                 ));
             }
             match args {
-                ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w"] => {
+                ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w", LOGIN_KEYCHAIN] => {
                     Ok(match self.held.borrow().as_ref() {
                         Some(v) => answer(0, &format!("{v}\n"), ""),
                         None => answer(
@@ -590,7 +604,8 @@ mod tests {
                         words[..5],
                         ["add-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]
                     );
-                    assert_eq!(words[5], "-w");
+                    assert_eq!(words[5..8], ["-T", "/usr/bin/security", "-w"]);
+                    assert_eq!(words[9..], [LOGIN_KEYCHAIN]);
                     assert!(!words.contains(&"-U"), "an item there is never replaced");
                     if self.held.borrow().is_some() {
                         return Ok(answer(
@@ -600,7 +615,7 @@ mod tests {
                         ));
                     }
                     if !self.drops {
-                        *self.held.borrow_mut() = Some(words[6].to_string());
+                        *self.held.borrow_mut() = Some(words[8].to_string());
                     }
                     Ok(answer(0, "security> ", ""))
                 }

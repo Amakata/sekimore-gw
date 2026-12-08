@@ -6702,15 +6702,16 @@ if [ -n "${{FAKE_KEYCHAIN_LOCKED:-}}" ]; then
 fi
 case "$1" in
   find-generic-password)
-    [ "$*" = "find-generic-password -s sekimore-gw-approvals -a approvals-key -w" ] || exit 99
+    [ "$*" = "find-generic-password -s sekimore-gw-approvals -a approvals-key -w login.keychain" ] || exit 99
     if [ -f "{item}" ]; then cat "{item}"; echo; exit 0; fi
     echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
     exit 44 ;;
   -i)
-    while read -r cmd s sv a av w wv rest; do
-      printf 'STDIN: %s %s %s %s %s %s\n' "$cmd" "$s" "$sv" "$a" "$av" "$w" >> "{log}"
+    while read -r cmd s sv a av t tv w wv kc rest; do
+      printf 'STDIN: %s %s %s %s %s %s %s %s %s\n' "$cmd" "$s" "$sv" "$a" "$av" "$t" "$tv" "$w" "$kc" >> "{log}"
       printf 'security> '
-      [ "$cmd $s $sv $a $av $w" = "add-generic-password -s sekimore-gw-approvals -a approvals-key -w" ] || exit 99
+      # only /usr/bin/security is trusted (-T), and the login keychain is named
+      [ "$cmd $s $sv $a $av $t $tv $w $kc$rest" = "add-generic-password -s sekimore-gw-approvals -a approvals-key -T /usr/bin/security -w login.keychain" ] || exit 99
       if [ -f "{item}" ]; then
         echo "security: SecKeychainItemCreateFromContent (<default>): The specified item already exists in the keychain." >&2
       else
