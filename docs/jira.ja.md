@@ -185,7 +185,24 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   受ける（`--set "Story Points=5"`）。そのフィールドは `fields` に id で挙がっていること。`fields` が
   許さない名前は、Jira にそのフィールドがあってもなくても同じ文で拒否する。2 つのフィールドが持つ
   名前は、`fields` が許す id を添えて拒否する。`create --set` は `summary`、`description`、`labels` を
-  受けない（専用のオプションがある）。値の送り方はこれまでどおり（JSON に読めれば JSON、それ以外は文字列）。
+  受けない（専用のオプションがある）。
+- **挙動の変更:** カスタムフィールドの値は、型が受ける形で送る（記憶による。実機で確かめる）。名前でも
+  id でも、Cloud でも Data Center でも同じ。カスタムフィールドの `--set` では、Data Center でも Jira の
+  フィールド一覧を読む。
+
+  | 型 | `--set` | 送る値 |
+  |---|---|---|
+  | 数値 | `Story Points=5` | `5`（数でなければ拒否） |
+  | テキスト、日付 | `Notes=5`、`Due Day=2026-12-31` | `"5"`、`"2026-12-31"`（Cloud の段落フィールドは ADF） |
+  | 選択肢 | `チーム=Beta` | `{"value": "Beta"}` |
+  | ユーザー | `Reviewer=rae` | Cloud `{"accountId": "rae"}`、Data Center `{"name": "rae"}` |
+  | バージョン、グループ、プロジェクト | `Release=1.0` | `{"name": "1.0"}` |
+  | 複数選択、複数ユーザー | `Platforms=Linux`、`Platforms=["Linux", "Mac, Intel"]` | 上の形のリスト。1 つずつ（カンマは値の一部） |
+  | Epic Link、Parent Link | `Epic Link=OPS-12` | `"OPS-12"`。`--field` と同じく先に読んでターゲットに照らす |
+  | スプリント、ほかの型 | `Sprint=2` | JSON に読めれば JSON、それ以外は文字列（これまでどおり） |
+
+  値なし（`Reviewer=`）は `null` を送る（消す）。テキストフィールドは除く。JSON のオブジェクトか
+  リストに読める値（`チーム={"id": "10401"}`）はそのまま送る。課題フィールドはキーだけを受ける。
 - `fields` のカスタムフィールドは、`issue show` で汎用の形では出さなくなった（生の値がターゲット外の
   課題キーでありうるため）。見るには `read_fields` に挙げる。
 

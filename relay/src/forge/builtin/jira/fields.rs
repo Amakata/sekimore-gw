@@ -99,7 +99,7 @@ impl Kind {
         }
     }
 
-    fn issue(&self) -> bool {
+    pub fn issue(&self) -> bool {
         match self {
             Kind::Issue => true,
             Kind::Array(k) => k.issue(),
@@ -428,6 +428,61 @@ fn sprint_part(inner: &str, key: &str) -> Option<String> {
         .map_or(inner.len(), |p| p - 1);
     let v = &inner[start..end.max(start)];
     (v != "<null>").then(|| v.to_string())
+}
+
+/// `--set` of a custom field: what Jira's `fields` gets for `value`, by the field's type (the
+/// shapes as remembered: an option `{"value": …}`, a person Cloud's `{"accountId": …}` or Data
+/// Center's `{"name": …}`, a version or group `{"name": …}`). A value that reads as a JSON object
+/// or array is sent as it is (`customfield_…={"id": "10401"}`), except to an issue field; a JSON
+/// array of strings to a multi-value field is one value each. No value clears the field. An
+/// issue field's key is returned as text, to be held to the target first ([`Kind::issue`]);
+/// Cloud's rich text is the caller's (ADF). A type not known here: JSON when it reads as JSON,
+/// else text, as before #720.
+pub fn write(kind: &Kind, value: &str, cloud: bool) -> Result<Value, String> {
+    let given: Option<Value> = serde_json::from_str(value)
+        .ok()
+        .filter(|v: &Value| v.is_object() || v.is_array());
+    if value.trim().is_empty() && *kind != Kind::Text {
+        return Ok(Value::Null);
+    }
+    match (kind, given) {
+        (k, Some(_)) if k.issue() => Err("takes an issue key (OPS-12)".into()),
+        (Kind::Array(k), Some(Value::Array(xs))) if xs.iter().all(Value::is_string) => xs
+            .iter()
+            .map(|x| one(k, x.as_str().unwrap_or_default(), cloud))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        (_, Some(v)) => Ok(v),
+        (Kind::Array(k), None) if **k != Kind::Sprint => {
+            Ok(Value::Array(vec![one(k, value, cloud)?]))
+        }
+        (k, None) => one(k, value, cloud),
+    }
+}
+
+/// One value of `kind`, given as text.
+fn one(kind: &Kind, value: &str, cloud: bool) -> Result<Value, String> {
+    let v = value.trim();
+    Ok(match kind {
+        Kind::Text | Kind::Date => Value::String(value.to_string()),
+        Kind::Number => match serde_json::from_str::<Value>(v) {
+            Ok(n @ Value::Number(_)) => n,
+            _ => return Err("takes a number".into()),
+        },
+        Kind::Option => json!({"value": v}),
+        Kind::User if cloud => json!({"accountId": v}),
+        Kind::User | Kind::Named => json!({"name": v}),
+        Kind::Issue => {
+            if !valid_issue_key(v) {
+                return Err("takes an issue key (OPS-12)".into());
+            }
+            Value::String(v.to_string())
+        }
+        // a sprint by its id (a number), and a type not known here: as before #720
+        Kind::Sprint | Kind::Array(_) | Kind::Other => {
+            serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
+        }
+    })
 }
 
 /// One `--field "Name<op>value"`, read against the target's fields.

@@ -202,8 +202,25 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   as by its id (`--set "Story Points=5"`); the field must be in `fields`, by id. A name for a field
   `fields` does not allow is refused in the same words whether Jira has one or not; a name two
   fields have is refused with the ids `fields` allows. `create --set` does not take `summary`,
-  `description` or `labels` (its own options). Values are sent as before: JSON when they read as
-  JSON, else a string.
+  `description` or `labels` (its own options).
+- **Behaviour change:** a custom field's value is sent in the shape its type takes (as remembered;
+  to check on real instances), by name and by id alike, on Cloud and Data Center. Jira's field list
+  is read for every `--set` of a custom field, on Data Center too.
+
+  | Type | `--set` | Sent |
+  |---|---|---|
+  | number | `Story Points=5` | `5` (not a number: refused) |
+  | text, date | `Notes=5`, `Due Day=2026-12-31` | `"5"`, `"2026-12-31"` (Cloud's paragraph field: ADF) |
+  | option | `Team=Beta` | `{"value": "Beta"}` |
+  | person | `Reviewer=rae` | Cloud `{"accountId": "rae"}`, Data Center `{"name": "rae"}` |
+  | version, group, project | `Release=1.0` | `{"name": "1.0"}` |
+  | multi-select, multi-person | `Platforms=Linux`, `Platforms=["Linux", "Mac, Intel"]` | a list of the above, one each (a comma is part of a value) |
+  | Epic Link, Parent Link | `Epic Link=OPS-12` | `"OPS-12"`, once read and held to the target as `--field`'s |
+  | sprint, other types | `Sprint=2` | JSON when it reads as JSON, else text (as before) |
+
+  No value (`Reviewer=`) sends `null` (clears it), except to a text field. A value that reads as a
+  JSON object or list (`Team={"id": "10401"}`) is sent as it is, except to an issue field, which
+  takes a key only.
 - A custom field in `fields` is no longer shown by `issue show` through the generic path (its raw
   value could be an issue key outside the target); name it in `read_fields` to see it.
 

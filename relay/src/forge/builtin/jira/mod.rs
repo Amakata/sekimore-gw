@@ -1867,18 +1867,6 @@ impl Jira {
                 out.push(f.jql(None));
                 continue;
             }
-            let outside = || {
-                err(
-                    StatusCode::FORBIDDEN,
-                    format!(
-                        "--field {g:?}: not an issue in the target {}",
-                        api.call
-                            .target()
-                            .map(|t| t.name.as_str())
-                            .unwrap_or_default()
-                    ),
-                )
-            };
             let key = f.value.trim();
             if !valid_issue_key(key) {
                 return Err(err(
@@ -1889,14 +1877,8 @@ impl Jira {
                     ),
                 ));
             }
-            let issue = api.issue_if_shown(key, &[]).await?.ok_or_else(outside)?;
-            let admitted =
-                scope_of(&issue, types).is_some_and(|sc| t.rule(READ).admits(&sc).is_ok());
-            let now = s(&issue, &["key"]);
-            if !admitted || !valid_issue_key(now) {
-                return Err(outside());
-            }
-            out.push(f.jql(Some(now)));
+            let now = Self::issue_in_target(api, t, types, key, &format!("--field {g:?}")).await?;
+            out.push(f.jql(Some(&now)));
         }
         Ok(out)
     }
@@ -2645,7 +2627,8 @@ impl Jira {
                 "give --set <field>=<value> at least once",
             ));
         }
-        let mut pairs: Vec<(String, &str)> = Vec::new();
+        // (the field's id, the --set given, its value)
+        let mut pairs: Vec<(String, &str, &str)> = Vec::new();
         // Jira's field list, read once and only when needed
         let mut list: Option<Value> = None;
         for set in sets {
@@ -2667,7 +2650,7 @@ impl Jira {
                 ))
             };
             if t.fields.iter().any(|f| f == name) {
-                pairs.push((name.to_string(), value));
+                pairs.push((name.to_string(), set.as_str(), value));
                 continue;
             }
             // #720: a custom field by the name Jira shows, one the target's `fields` names by
@@ -2687,7 +2670,7 @@ impl Jira {
                 .collect();
             match allowed.as_slice() {
                 [] => return Err(not_allowed()?),
-                [id] if found.len() == 1 => pairs.push((id.to_string(), value)),
+                [id] if found.len() == 1 => pairs.push((id.to_string(), set.as_str(), value)),
                 ids => {
                     return Err(err(
                         StatusCode::BAD_REQUEST,
@@ -2700,17 +2683,23 @@ impl Jira {
                 }
             }
         }
-        // #678: Cloud takes a paragraph (multi-line text) custom field in ADF only
-        let rich = if api.cloud && pairs.iter().any(|(n, _)| n.starts_with("customfield_")) {
-            if list.is_none() {
-                list = Some(api.field_list().await?);
-            }
-            rich_text_fields(list.as_ref().unwrap_or(&Value::Null))
+        // #678: Cloud takes a paragraph (multi-line text) custom field in ADF only. #720: every
+        // other custom field by its type, on Cloud and Data Center alike
+        let custom = pairs.iter().any(|(n, ..)| n.starts_with("customfield_"));
+        if custom && list.is_none() {
+            list = Some(api.field_list().await?);
+        }
+        let list = list.unwrap_or(Value::Null);
+        let rich = if api.cloud {
+            rich_text_fields(&list)
         } else {
             Vec::new()
         };
+        let cat = fields::catalog(&list);
+        // the issue types reading is held to, for an issue a field would name
+        let mut types: Option<Option<Types>> = None;
         let mut out = Map::new();
-        for (name, value) in pairs {
+        for (name, set, value) in pairs {
             let v = match name.as_str() {
                 "description" | "environment" => api.body_text(value),
                 "summary" => Value::String(value.to_string()),
@@ -2725,7 +2714,38 @@ impl Jira {
                 "assignee" if api.cloud => json!({"accountId": value}),
                 "assignee" => json!({"name": value}),
                 n if rich.iter().any(|r| r == n) => api.body_text(value),
-                // a custom field: JSON when it reads as JSON, a string otherwise
+                n if n.starts_with("customfield_") => {
+                    let kind = cat
+                        .iter()
+                        .find(|f| f.id == n)
+                        .map(|f| f.kind.clone())
+                        .unwrap_or_default();
+                    let field = cat
+                        .iter()
+                        .find(|f| f.id == n)
+                        .map_or(n, |f| f.name.as_str());
+                    let v = fields::write(&kind, value, api.cloud).map_err(|e| {
+                        err(
+                            StatusCode::BAD_REQUEST,
+                            format!("--set {set:?}: {field} {e}"),
+                        )
+                    })?;
+                    match v.as_str() {
+                        // an issue (Epic Link, Parent Link): one in the target, as `--field`'s
+                        Some(key) if kind.issue() => {
+                            if types.is_none() {
+                                types = Some(api.types(t, READ).await?);
+                            }
+                            let ty = types.as_ref().and_then(Option::as_ref);
+                            Value::String(
+                                Self::issue_in_target(api, t, ty, key, &format!("--set {set:?}"))
+                                    .await?,
+                            )
+                        }
+                        _ => v,
+                    }
+                }
+                // a system field the target names: JSON when it reads as JSON, else text
                 _ => {
                     serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
                 }
@@ -2733,6 +2753,36 @@ impl Jira {
             out.insert(name, v);
         }
         Ok(out)
+    }
+
+    /// #720: `key`'s issue, its key as Jira has it now, when it is in the target (read and held to
+    /// its reading rule); one outside it, excluded or missing is refused alike, in `what`'s words.
+    async fn issue_in_target(
+        api: &Api<'_>,
+        t: &Target,
+        types: Option<&Types>,
+        key: &str,
+        what: &str,
+    ) -> Result<String, WireError> {
+        let outside = || {
+            err(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{what}: not an issue in the target {}",
+                    api.call
+                        .target()
+                        .map(|t| t.name.as_str())
+                        .unwrap_or_default()
+                ),
+            )
+        };
+        let issue = api.issue_if_shown(key, &[]).await?.ok_or_else(outside)?;
+        let admitted = scope_of(&issue, types).is_some_and(|sc| t.rule(READ).admits(&sc).is_ok());
+        let now = s(&issue, &["key"]);
+        if !admitted || !valid_issue_key(now) {
+            return Err(outside());
+        }
+        Ok(now.to_string())
     }
 
     /// Where an issue would be after an update: its labels as the update sets them (its type is
@@ -2927,7 +2977,7 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\
-             - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels; a custom field by its id or the name Jira shows (`--set \"Story Points=5\"`) (target, update)\n\
+             - `sgw-agent {name} issue update --target <t> --key <KEY-1> --set <field>=<value>...` changes fields the target allows; `labels=a,b` replaces the labels; a custom field by its id or the name Jira shows (`--set \"Story Points=5\"`), the value as text: an option by its value, a person by account id (Cloud) or user name (Data Center), several as a JSON list (`--set 'Platforms=[\"A\", \"B\"]'`), an Epic Link a key in the target, no value to clear it (target, update)\n\
              - `sgw-agent {name} issue create --target <t> --type <type or id> --summary <text> [--description <text>] [--label <l>]... [--set <field>=<value>]...` creates an issue of a type the target allows (target, create)\n\n\
              Custom fields the target reads are shown by the name Jira gives them, in `issue show` and in each listed issue (`--json`: `custom_fields`): an option by its value, a person as `name (id)`, a sprint as `name (state)`, an issue by its key when it is in the target, else only counted.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--sort updated` (newest change first, then by key; not with an `ORDER BY` in `--jql`), `--assignee <who>`, `--author <who>` (the reporter), `--updated-by <who>` (has a change by them, within `--since` when given; Jira's `updatedBy()`, not only the last change). `<who>` is `me`, `none` (`--assignee` only), or the `assignee_id` / `reporter_id` an item shows. Jira's listing does not say who made the last change.\n\n\

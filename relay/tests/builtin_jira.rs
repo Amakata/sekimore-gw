@@ -363,6 +363,29 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             200,
             json!({"displayName": "Bot", "name": "bot", "key": "JIRAUSER1"}),
         ),
+        // #720: the lookup of the issues custom fields name, by key: those asked for, whatever
+        // else the query says (the sidecar holds each to the target itself); before the pages,
+        // which a paged listing's lookup is not
+        ("POST", ["search", "jql"] | ["search"]) if jql.contains("issuekey in (") => {
+            let list = jql
+                .split("issuekey in (")
+                .nth(1)
+                .unwrap()
+                .split(')')
+                .next()
+                .unwrap();
+            let keys: Vec<&str> = list.split(',').map(str::trim).collect();
+            let issues: Vec<Value> = keys.iter().filter_map(|k| find(j, k).cloned()).collect();
+            if cloud {
+                (200, json!({"issues": issues, "isLast": true}))
+            } else {
+                let n = issues.len();
+                (
+                    200,
+                    json!({"issues": issues, "startAt": 0, "maxResults": 100, "total": n}),
+                )
+            }
+        }
         ("POST", ["search", "jql"] | ["search"]) if j.paged.is_some() => {
             let all = j.paged.clone().unwrap();
             let max = body["maxResults"].as_u64().unwrap() as usize;
@@ -402,28 +425,6 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             400,
             json!({"errorMessages": ["An issue with key 'OTHER-1' does not exist"], "errors": {}}),
         ),
-        // #720: the lookup of the issues custom fields name, by key: those asked for, whatever
-        // else the query says (the sidecar holds each to the target itself)
-        ("POST", ["search", "jql"] | ["search"]) if jql.contains("issuekey in (") => {
-            let list = jql
-                .split("issuekey in (")
-                .nth(1)
-                .unwrap()
-                .split(')')
-                .next()
-                .unwrap();
-            let keys: Vec<&str> = list.split(',').map(str::trim).collect();
-            let issues: Vec<Value> = keys.iter().filter_map(|k| find(j, k).cloned()).collect();
-            if cloud {
-                (200, json!({"issues": issues, "isLast": true}))
-            } else {
-                let n = issues.len();
-                (
-                    200,
-                    json!({"issues": issues, "startAt": 0, "maxResults": 100, "total": n}),
-                )
-            }
-        }
         ("POST", ["search", "jql"] | ["search"]) if jql.contains("id in (") => {
             let list = jql
                 .split("id in (")
@@ -2396,7 +2397,8 @@ async fn a_data_center_next_is_bounded() {
 }
 
 /// #678: on Cloud, a paragraph (rich text) custom field is sent in ADF; another custom field as
-/// before. Data Center takes text for both, and the field list is not read.
+/// before. Data Center takes text for both. #720: the field list is read on both, for every custom
+/// field's type.
 #[tokio::test]
 async fn a_rich_text_custom_field_is_sent_as_the_deployment_takes_it() {
     both(|cloud| {
@@ -2421,7 +2423,7 @@ async fn a_rich_text_custom_field_is_sent_as_the_deployment_takes_it() {
                 assert_eq!(f["customfield_10050"]["type"], "doc", "{f}");
             } else {
                 assert_eq!(f["customfield_10050"], "line 1\nline 2");
-                assert!(!seen(&r).iter().any(|s| s.path.ends_with("/field")));
+                assert!(seen(&r).iter().any(|s| s.path.ends_with("/field")));
             }
             assert_eq!(f["customfield_10051"], "plain");
         })
@@ -4286,6 +4288,18 @@ fn custom_field_list(cloud: bool) -> Vec<Value> {
             None,
             ty("string", &format!("{sys}textfield"), 10306),
         ),
+        f(
+            "customfield_10307",
+            "Platforms",
+            Some("Platforms"),
+            json!({"type": "array", "items": "option", "custom": format!("{sys}multiselect"), "customId": 10307}),
+        ),
+        f(
+            "customfield_10308",
+            "Helpers",
+            Some("Helpers"),
+            json!({"type": "array", "items": "user", "custom": format!("{sys}multiuserpicker"), "customId": 10308}),
+        ),
     ]
 }
 
@@ -4293,6 +4307,8 @@ const CF_TARGETS: &str = "        ops-cf: { project: OPS, read_exclude_labels: [
         ops-en: { project: OPS, read_fields: [Team], allow: [read] }
         ops-bad: { project: OPS, read_fields: [Nope, dup], allow: [read] }
         ops-w: { project: OPS, fields: [customfield_10106, customfield_10304, customfield_10305], allow: [read, update] }
+        ops-multi: { project: OPS, read_fields: [Platforms, Helpers, チーム], allow: [read] }
+        ops-cw: { project: OPS, read_exclude_labels: [secret], fields: [customfield_10106, customfield_10300, customfield_10301, customfield_10302, customfield_10303, customfield_10307, customfield_10308, customfield_10014, customfield_10020], create_types: [Task], allow: [read, update, create] }
 ";
 
 /// #720: OPS-1 with a value in each custom field (shapes as remembered: Cloud's sprints are
@@ -4300,7 +4316,12 @@ const CF_TARGETS: &str = "        ops-cf: { project: OPS, read_exclude_labels: [
 /// `name`), its Epic Link OPS-3 in the target. OPS-3 links OTHER-1 (another project), OPS-4
 /// links OPS-2 (excluded by its label). A field no target reads holds a value too.
 async fn custom_run(cloud: bool, extra: &str) -> Run {
-    let r = start_with(cloud, None, &format!("{CF_TARGETS}{extra}")).await;
+    custom_run_at(cloud, None, extra).await
+}
+
+/// [`custom_run`], `path` set and the mock served under it ([`start_at`])
+async fn custom_run_at(cloud: bool, under: Option<(&str, &str)>, extra: &str) -> Run {
+    let r = start_with(cloud, under, &format!("{CF_TARGETS}{extra}")).await;
     let mut j = r.jira.lock().unwrap();
     j.field_list = custom_field_list(cloud);
     j.issues
@@ -4331,6 +4352,15 @@ async fn custom_run(cloud: bool, extra: &str) -> Run {
     f["customfield_10302"] = json!("2026-12-24");
     f["customfield_10303"] = json!("a | b\nc");
     f["customfield_10306"] = json!("hidden-value");
+    f["customfield_10307"] = json!([
+        {"self": "https://jira.example.com/o/1", "value": "Linux", "id": "10501"},
+        {"self": "https://jira.example.com/o/2", "value": "Mac, Intel", "id": "10502"}
+    ]);
+    f["customfield_10308"] = if cloud {
+        json!([{"accountId": "acc-ann", "displayName": "Ann"}, {"accountId": "acc-bob", "displayName": "Bob"}])
+    } else {
+        json!([{"name": "ann", "key": "JIRAUSER2", "displayName": "Ann"}, {"name": "bob", "key": "JIRAUSER3", "displayName": "Bob"}])
+    };
     j.issues.get_mut("OPS-3").unwrap()["fields"]["customfield_10014"] = json!("OTHER-1");
     j.issues.get_mut("OPS-4").unwrap()["fields"]["customfield_10014"] = json!("OPS-2");
     drop(j);
@@ -4767,6 +4797,404 @@ async fn a_custom_field_s_secret_is_masked() {
                 "{out}"
             );
         }
+    }
+}
+
+/// #720: a multi-select and a multi-person field, at sgw-agent's terminal on Cloud and Data
+/// Center (shapes as remembered): each value by its name, joined with `, `; the `--json` value a
+/// list.
+#[tokio::test]
+async fn multi_value_custom_fields_are_shown_each() {
+    for cloud in [true, false] {
+        let r = custom_run(cloud, "").await;
+        let cli = agent_cli(&r.f).await;
+        let (ann, bob) = if cloud {
+            ("Ann (acc-ann)", "Bob (acc-bob)")
+        } else {
+            ("Ann (ann)", "Bob (bob)")
+        };
+        let show = [
+            "jira",
+            "issue",
+            "show",
+            "--target",
+            "ops-multi",
+            "--key",
+            "OPS-1",
+        ];
+        let (code, md, err) = sgw_agent(&cli, &show).await;
+        assert_eq!(code, 0, "{err}");
+        let rows =
+            format!("- Platforms: Linux, Mac, Intel\n- Helpers: {ann}, {bob}\n- チーム: Alpha\n");
+        assert!(md.contains(&rows), "cloud {cloud}: {md}");
+        let (code, js, err) = sgw_agent(&cli, &[&show[..], &["--json"]].concat()).await;
+        assert_eq!(code, 0, "{err}");
+        let v: Value = serde_json::from_str(&js).unwrap();
+        let cf = &v["items"][0]["custom_fields"];
+        assert_eq!(cf[0]["value"], json!(["Linux", "Mac, Intel"]), "{cf}");
+        let id = |x: &str| {
+            if cloud {
+                format!("acc-{x}")
+            } else {
+                x.to_string()
+            }
+        };
+        assert_eq!(
+            cf[1]["value"],
+            json!([{"name": "Ann", "id": id("ann")}, {"name": "Bob", "id": id("bob")}]),
+            "{cf}"
+        );
+        let (code, out, err) =
+            sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-multi"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains(&format!(
+                "| Platforms: Linux, Mac, Intel | Helpers: {ann}, {bob} | チーム: Alpha | [Task] summary of OPS-1"
+            )),
+            "{out}"
+        );
+        assert!(!out.contains("hidden-value"), "{out}");
+    }
+}
+
+/// #720: a secret in an option, in a multi-select's value and in a text field is masked in every
+/// form: `show` (Markdown and `--json`) and each listed line, `--json` too.
+#[tokio::test]
+async fn a_secret_in_any_custom_field_is_masked_in_every_form() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    for cloud in [true, false] {
+        let r = custom_run(cloud, "  redact: secrets\n").await;
+        {
+            let mut j = r.jira.lock().unwrap();
+            let f = &mut j.issues.get_mut("OPS-1").unwrap()["fields"];
+            f["customfield_10300"] = json!({"value": "db password: Hunter22x", "id": "10400"});
+            f["customfield_10307"] = json!([{"value": "Linux", "id": "1"}, {"value": "api_key=Zq9Xw2Lm7Kp4", "id": "2"}]);
+        }
+        let cli = agent_cli(&r.f).await;
+        for args in [
+            &[
+                "jira",
+                "issue",
+                "show",
+                "--target",
+                "ops-multi",
+                "--key",
+                "OPS-1",
+            ][..],
+            &[
+                "jira",
+                "issue",
+                "show",
+                "--target",
+                "ops-multi",
+                "--key",
+                "OPS-1",
+                "--json",
+            ],
+            &["jira", "issue", "list", "--target", "ops-multi"],
+            &["jira", "issue", "list", "--target", "ops-multi", "--json"],
+        ] {
+            let (code, out, err) = sgw_agent(&cli, args).await;
+            assert_eq!(code, 0, "{err}");
+            assert!(
+                !out.contains("Hunter22x") && !out.contains("Zq9Xw2Lm7Kp4"),
+                "{args:?}: {out}"
+            );
+            assert!(out.contains(PLACEHOLDER), "{args:?}: {out}");
+        }
+    }
+}
+
+/// #720: `--set` sends each custom field in the shape its type takes on the deployment (as
+/// remembered; to check on real instances), the same by name and by id: a number, an option
+/// `{"value"}`, a person Cloud's `{"accountId"}` / Data Center's `{"name"}`, a date and a text as
+/// text (`5` stays text), a multi-select one option or a JSON list of them (a comma is part of a
+/// value), no value as null, JSON objects as given. An Epic Link is held to the target: one
+/// outside it, excluded or missing is refused alike, and nothing is written.
+#[tokio::test]
+async fn custom_fields_are_written_in_the_shape_their_type_takes() {
+    for cloud in [true, false] {
+        let r = custom_run(cloud, "").await;
+        let cli = agent_cli(&r.f).await;
+        let person = |x: &str| {
+            if cloud {
+                json!({"accountId": x})
+            } else {
+                json!({"name": x})
+            }
+        };
+        let cases: Vec<(&str, &str, Value)> = vec![
+            ("Story Points=5", "customfield_10106", json!(5)),
+            ("customfield_10106=2.5", "customfield_10106", json!(2.5)),
+            ("チーム=Beta", "customfield_10300", json!({"value": "Beta"})),
+            (
+                "customfield_10300=Beta",
+                "customfield_10300",
+                json!({"value": "Beta"}),
+            ),
+            (
+                "customfield_10300={\"id\": \"10401\"}",
+                "customfield_10300",
+                json!({"id": "10401"}),
+            ),
+            ("Reviewer=rae", "customfield_10301", person("rae")),
+            ("Reviewer=", "customfield_10301", Value::Null),
+            (
+                "Due Day=2026-12-31",
+                "customfield_10302",
+                json!("2026-12-31"),
+            ),
+            ("Notes=5", "customfield_10303", json!("5")),
+            (
+                "Platforms=Linux",
+                "customfield_10307",
+                json!([{"value": "Linux"}]),
+            ),
+            (
+                "Platforms=[\"Linux\", \"Mac, Intel\"]",
+                "customfield_10307",
+                json!([{"value": "Linux"}, {"value": "Mac, Intel"}]),
+            ),
+            ("Helpers=ann", "customfield_10308", json!([person("ann")])),
+            ("Epic Link=OPS-3", "customfield_10014", json!("OPS-3")),
+            ("Sprint=2", "customfield_10020", json!(2)),
+        ];
+        for (set, id, want) in &cases {
+            let (code, _, err) = sgw_agent(
+                &cli,
+                &[
+                    "jira", "issue", "update", "--target", "ops-cw", "--key", "OPS-1", "--set", set,
+                ],
+            )
+            .await;
+            assert_eq!(code, 0, "cloud {cloud}: {set}: {err}");
+            let w = writes(&r);
+            let last = w.last().unwrap();
+            assert_eq!(last.method, "PUT");
+            assert_eq!(
+                last.body["fields"],
+                json!({*id: want}),
+                "cloud {cloud}: {set}"
+            );
+        }
+        // create takes the same shapes
+        let (code, _, err) = sgw_agent(
+            &cli,
+            &[
+                "jira",
+                "issue",
+                "create",
+                "--target",
+                "ops-cw",
+                "--type",
+                "Task",
+                "--summary",
+                "s",
+                "--set",
+                "チーム=Beta",
+                "--set",
+                "Helpers=ann",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        let w = writes(&r);
+        let posted = &w.last().unwrap().body["fields"];
+        assert_eq!(
+            posted["customfield_10300"],
+            json!({"value": "Beta"}),
+            "{posted}"
+        );
+        assert_eq!(
+            posted["customfield_10308"],
+            json!([person("ann")]),
+            "{posted}"
+        );
+
+        // refused before anything is written
+        let before = writes(&r).len();
+        for (set, why) in [
+            ("Story Points=five", "Story Points takes a number"),
+            ("Epic Link=not a key", "Epic Link takes an issue key"),
+            (
+                "Epic Link={\"key\": \"OPS-3\"}",
+                "Epic Link takes an issue key",
+            ),
+        ] {
+            let (code, _, err) = sgw_agent(
+                &cli,
+                &[
+                    "jira", "issue", "update", "--target", "ops-cw", "--key", "OPS-1", "--set", set,
+                ],
+            )
+            .await;
+            assert_ne!(code, 0, "{set}");
+            assert!(err.contains(why), "{set}: {err}");
+        }
+        // an Epic Link outside the target (another project, excluded by label, missing): one
+        // answer, on update and create
+        let mut answers = Vec::new();
+        for key in ["OTHER-1", "OPS-2", "OPS-77"] {
+            let set = format!("Epic Link={key}");
+            for cmd in [
+                vec![
+                    "jira", "issue", "update", "--target", "ops-cw", "--key", "OPS-1",
+                ],
+                vec![
+                    "jira",
+                    "issue",
+                    "create",
+                    "--target",
+                    "ops-cw",
+                    "--type",
+                    "Task",
+                    "--summary",
+                    "s",
+                ],
+            ] {
+                let (code, _, err) = sgw_agent(&cli, &[&cmd[..], &["--set", &set]].concat()).await;
+                answers.push((code, err.replace(key, "K")));
+            }
+        }
+        assert_ne!(answers[0].0, 0);
+        assert!(
+            answers[0]
+                .1
+                .contains("\"Epic Link=K\": not an issue in the target ops-cw"),
+            "{answers:?}"
+        );
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        assert_eq!(writes(&r).len(), before);
+    }
+}
+
+/// #720: a `--field` filter pages like any listing: 0, exactly one page, more, and the last page,
+/// on Cloud, Data Center, and Data Center under a context path, for `issue list` and `issue
+/// search`; every page's query carries the filter after the target's condition, and each line
+/// its field. Cloud's token is bound to the filter: given with another, it is refused.
+#[tokio::test]
+async fn field_filtered_pages_lose_and_repeat_nothing() {
+    for (cloud, under) in [
+        (true, None),
+        (false, None),
+        (false, Some(("/jira", "/jira"))),
+    ] {
+        let r = custom_run_at(cloud, under, "").await;
+        let cli = agent_cli(&r.f).await;
+        let base = match (cloud, under) {
+            (true, _) => "/rest/api/3",
+            (false, None) => "/rest/api/2",
+            (false, Some(_)) => "/jira/rest/api/2",
+        };
+        for (cmd, n, want_pages) in [
+            ("list", 0, 1),
+            ("list", 2, 1),
+            ("list", 5, 3),
+            ("list", 4, 2),
+            ("search", 5, 3),
+        ] {
+            r.jira.lock().unwrap().paged = Some(
+                (1..=n)
+                    .map(|i| {
+                        let mut x = paged_issue(i, cloud);
+                        x["fields"]["customfield_10106"] = json!(i + 2);
+                        x["fields"]["customfield_10014"] = json!("OPS-3");
+                        x
+                    })
+                    .collect(),
+            );
+            let mut args: Vec<String> =
+                ["jira", "issue", cmd, "--target", "ops-cf", "--limit", "2"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect();
+            if cmd == "search" {
+                args.extend(["--jql".into(), "status = Open".into()]);
+            }
+            args.extend(["--field".into(), "Story Points>=3".into()]);
+            let mut pages: Vec<Vec<String>> = Vec::new();
+            let mut next: Option<String> = None;
+            loop {
+                let mut a = args.clone();
+                if let Some(t) = &next {
+                    a.extend(["--next".into(), t.clone()]);
+                }
+                let a: Vec<&str> = a.iter().map(String::as_str).collect();
+                let (code, out, err) = sgw_agent(&cli, &a).await;
+                assert_eq!(code, 0, "{a:?}: {err}");
+                let mut keys = Vec::new();
+                for line in out.lines().filter(|l| l.starts_with("OPS-")) {
+                    let k = line.split(' ').next().unwrap().to_string();
+                    let i: usize = k["OPS-".len()..].parse().unwrap();
+                    assert!(
+                        line.contains(&format!("| Story Points: {} | Epic Link: OPS-3 |", i + 2)),
+                        "{line}"
+                    );
+                    keys.push(k);
+                }
+                if keys.is_empty() {
+                    assert!(out.starts_with("(no results)"), "{out}");
+                }
+                pages.push(keys);
+                next = out
+                    .lines()
+                    .find_map(|l| l.strip_prefix("more: --next "))
+                    .map(String::from);
+                if next.is_none() {
+                    break;
+                }
+                // Cloud's token, given with another filter: refused
+                if cloud {
+                    let mut other: Vec<String> = args.clone();
+                    *other.last_mut().unwrap() = "Story Points>=4".into();
+                    other.extend(["--next".into(), next.clone().unwrap()]);
+                    let o: Vec<&str> = other.iter().map(String::as_str).collect();
+                    let (code, _, err) = sgw_agent(&cli, &o).await;
+                    assert_ne!(code, 0);
+                    assert!(err.contains("--next is not a token"), "{err}");
+                }
+                assert!(pages.len() < 10, "{pages:?}");
+            }
+            let want: Vec<String> = (1..=n).map(|i| format!("OPS-{i}")).collect();
+            assert_eq!(pages.concat(), want, "{cloud} {under:?} {cmd} {n}");
+            assert_eq!(pages.len(), want_pages, "{cloud} {under:?} {cmd} {n}");
+        }
+        let target = "project = \"OPS\" AND (labels is EMPTY OR labels not in (\"secret\"))";
+        let listings: Vec<Seen> = seen(&r)
+            .into_iter()
+            .filter(|s| {
+                s.path.contains("/search")
+                    && s.body["jql"]
+                        .as_str()
+                        .is_some_and(|q| !q.contains("issuekey in ("))
+            })
+            .collect();
+        assert!(listings.len() >= 10, "{}", listings.len());
+        for s in &listings {
+            assert!(s.path.starts_with(base), "{}", s.path);
+            let q = s.body["jql"].as_str().unwrap();
+            assert!(q.starts_with(&format!("{target} AND ")), "{q}");
+            assert!(q.contains(" AND cf[10106] >= 3 ORDER BY "), "{q}");
+        }
+        // the field list, and the issues a page names, under the context path too
+        assert!(seen(&r).iter().any(|s| s.path == format!("{base}/field")));
+        // and `show`, and what `sgw check` reads
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira", "issue", "show", "--target", "ops-cf", "--key", "OPS-1",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("\n- Story Points: 5.0\n"), "{out}");
+        let e = r.sidecar.verify("case-jira").await.unwrap_err();
+        assert!(
+            e.message.contains("target ops-bad: read_fields"),
+            "{}",
+            e.message
+        );
+        assert!(seen(&r).iter().all(|s| s.path.starts_with(base)), "{base}");
     }
 }
 
