@@ -8758,7 +8758,7 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
         block,
         [
             format!("== {title}"),
-            "WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data. If another project with the same DEVCONTAINER_ID uses it, give this project a DEVCONTAINER_ID of its own in .devcontainer/.env, then: sgw recreate (after this project's directory was renamed, it is this project's own)".to_string(),
+            "WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data. Either another project with the same DEVCONTAINER_ID uses it too, or this project's directory was renamed since (then it is this project's own). The name is DEVCONTAINER_ID in .devcontainer/.env; this host keeps the one it first started with (docs/template.md)".to_string(),
         ],
         "{stdout}"
     );
@@ -8766,7 +8766,7 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
     assert_eq!(block.len(), 2, "{stdout}");
     assert!(
         block[1].starts_with(
-            "WARN: volume docker-store-app was made by compose project other_devcontainer, not by this one (proj_devcontainer). If another"
+            "WARN: volume docker-store-app was made by compose project other_devcontainer, not by this one (proj_devcontainer). Either another"
         ),
         "{stdout}"
     );
@@ -8804,4 +8804,49 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("WARN"));
+}
+
+/// #776: `sgw init .` names the project after the directory it is run in. A fresh .env forgets the
+/// id this host recorded for an earlier project at the path, and the name is not pinned until the
+/// first start: changed in .env before it, sgw's files are read with the new one.
+#[test]
+fn init_in_place_names_the_project_and_leaves_its_id_to_the_first_start() {
+    let f = fixture();
+    let env = f.project.join(".devcontainer/.env");
+    let recreate = || {
+        fresh_log(&f);
+        sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
+        log(&f)
+    };
+    // an earlier project at this path, started on this host
+    std::fs::write(&env, "DEVCONTAINER_ID=stale\n").unwrap();
+    assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=stale \n"));
+    std::fs::remove_file(&env).unwrap();
+    let out = sgw(&f, &["init", "--force", "."]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("project name: proj (DEVCONTAINER_ID"),
+        "{stdout}"
+    );
+    let text = std::fs::read_to_string(&env).unwrap();
+    assert!(text.contains("\nDEVCONTAINER_ID=proj\n"), "{text}");
+    // renamed before the first start: that is the one recorded
+    std::fs::write(
+        &env,
+        text.replace("DEVCONTAINER_ID=proj", "DEVCONTAINER_ID=renamed"),
+    )
+    .unwrap();
+    let first = recreate();
+    assert!(
+        first.contains("BASEENV: DEVCONTAINER_ID=renamed \n"),
+        "{first}"
+    );
+    // and kept from then on
+    std::fs::write(&env, "DEVCONTAINER_ID=later\n").unwrap();
+    assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=renamed \n"));
 }

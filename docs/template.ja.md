@@ -42,6 +42,7 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
 `sgw init` はディレクトリ名をボリューム名に使える形にして付ける（`My Project.v2` → `my-project.v2`。何も残らない名前は
 `project-<パスのハッシュ>`）。`--name` で指定もできる。同じ名前を `config.yml` の `relay.project.name` にも書く。
 既存のプロジェクトは名前を変えない: `init --force` は `.env` を残し、`update` は `.env` を書かない。
+名前を変えるなら最初の起動の前に。ホストは sgw のファイルを最初に読んだときの名前を記録し（下）、後の変更はゲートウェイのボリュームの変更に見える。
 `sgw verify` と `sgw check` は、ゲートウェイか dev のボリュームを別の compose プロジェクトが作っていれば警告する。
 
 

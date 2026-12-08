@@ -292,10 +292,11 @@ pub fn write(
     super::hostkey::update_record(root, |r| {
         r.accepted_local = local.clone();
         r.files = super::hostkey::shas(written.iter().map(|(p, c)| (*p, c.as_bytes())));
-        // #776: sgw's files are read with the name just written, whatever this host recorded
-        // for an earlier project at this path
+        // #776: a new .env forgets the id this host recorded for an earlier project at this path.
+        // Not pinned to the name just written: the first start records what .env says then, so
+        // the name can still be changed before it
         if !kept_env {
-            r.devcontainer_id = Some(name.to_string());
+            r.devcontainer_id = None;
         }
     })?;
     let name = if kept_env {
