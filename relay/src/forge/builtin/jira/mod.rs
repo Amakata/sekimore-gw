@@ -1118,9 +1118,16 @@ fn name_line(v: &str) -> String {
 }
 
 /// #720: whether a custom field's value is shown as a block of its own in `issue show`, as the
-/// description is: rich text (Cloud's ADF) or text of more than one line. Masking reads tables
-/// and code blocks line by line, so such a value is never joined onto one line.
-fn is_block(f: &fields::Field, raw: &Value) -> bool {
+/// description is: rich text (Cloud's ADF), or a value of any type shown as more than one line.
+/// Masking reads tables and code blocks line by line, so such a value is never joined onto one
+/// line.
+fn is_block(f: &fields::Field, raw: &Value, sh: &fields::Shown) -> bool {
+    sh.text.lines().count() > 1 || (is_rich(f, raw))
+}
+
+/// #720: a text field's value the description's renderer takes: Cloud's ADF, or text of more than
+/// one line (Data Center's wiki markup). Any other block is its shown text, line breaks kept.
+fn is_rich(f: &fields::Field, raw: &Value) -> bool {
     f.kind == fields::Kind::Text
         && (raw.is_object() || raw.as_str().is_some_and(|s| s.lines().count() > 1))
 }
@@ -2137,7 +2144,7 @@ impl Jira {
         let raw_of = |fd: &fields::Field| &f[fd.id.as_str()];
         let custom_rows: Vec<(String, String)> = custom
             .iter()
-            .filter(|(fd, _)| !is_block(fd, raw_of(fd)))
+            .filter(|(fd, sh)| !is_block(fd, raw_of(fd), sh))
             .map(|(fd, sh)| (one_line(&fd.name), custom_value(&sh.text)))
             .collect();
         let body = |v: &Value| match format {
@@ -2149,11 +2156,18 @@ impl Jira {
             }
             Format::Raw => serde_json::to_string_pretty(v).unwrap_or_default(),
         };
-        // #720: the rich or multi-line text fields, each a block, as the description
+        // #720: the rich or multi-line fields, each a block, as the description
+        let block_of = |fd: &fields::Field, sh: &fields::Shown| {
+            if is_rich(fd, raw_of(fd)) {
+                body(raw_of(fd))
+            } else {
+                unhidden_text(&sh.text)
+            }
+        };
         let custom_blocks: Vec<(String, String)> = custom
             .iter()
-            .filter(|(fd, _)| is_block(fd, raw_of(fd)))
-            .map(|(fd, _)| (one_line(&fd.name), body(raw_of(fd))))
+            .filter(|(fd, sh)| is_block(fd, raw_of(fd), sh))
+            .map(|(fd, sh)| (one_line(&fd.name), block_of(fd, sh)))
             .collect();
         let line = |v: &str| one_line(v);
         let names = |k: &str| {
@@ -2410,9 +2424,9 @@ impl Jira {
         });
         data["attachments"] = attachments_value;
         if !custom.is_empty() {
-            data["custom_fields"] = custom_json(&custom, &|fd, _| {
-                is_block(fd, raw_of(fd)).then(|| {
-                    let b = body(raw_of(fd));
+            data["custom_fields"] = custom_json(&custom, &|fd, sh| {
+                is_block(fd, raw_of(fd), sh).then(|| {
+                    let b = block_of(fd, sh);
                     (Value::String(b.clone()), b)
                 })
             });

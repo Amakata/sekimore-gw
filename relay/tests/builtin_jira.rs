@@ -5295,6 +5295,55 @@ async fn custom_field_secrets_are_masked_where_cut_or_tabled() {
     }
 }
 
+/// #720 review: a field of a type not known here (`any`) holding text of several lines, as a
+/// table, is a block in `show` too, on Cloud and Data Center: the table's rule masks the
+/// password in Markdown, text, raw and `--json`; a listing only counts its lines.
+#[tokio::test]
+async fn a_multi_line_value_of_any_type_is_masked_as_a_block() {
+    use sekimore_relay::redact::PLACEHOLDER;
+    for cloud in [true, false] {
+        let extra = "        ops-any: { project: OPS, read_fields: [Anything], allow: [read] }\n  redact: secrets\n";
+        let r = custom_run(cloud, extra).await;
+        {
+            let mut j = r.jira.lock().unwrap();
+            j.field_list.push(json!({"id": "customfield_10312", "name": "Anything", "custom": true,
+                "schema": {"type": "any", "custom": "com.example.jira:anything", "customId": 10312}}));
+            j.issues.get_mut("OPS-1").unwrap()["fields"]["customfield_10312"] =
+                json!("|| User || Password ||\n| svc | Qx7Pl0ugh9 |");
+        }
+        let cli = agent_cli(&r.f).await;
+        let show = [
+            "jira", "issue", "show", "--target", "ops-any", "--key", "OPS-1",
+        ];
+        for more in [
+            &[][..],
+            &["--format", "text"],
+            &["--format", "raw"],
+            &["--json"],
+        ] {
+            let (code, out, err) = sgw_agent(&cli, &[&show[..], more].concat()).await;
+            assert_eq!(code, 0, "{err}");
+            assert!(!out.contains("Qx7Pl0ugh9"), "cloud {cloud} {more:?}: {out}");
+            assert!(
+                out.contains(PLACEHOLDER) && out.contains("svc"),
+                "cloud {cloud} {more:?}: {out}"
+            );
+        }
+        let (_, md, _) = sgw_agent(&cli, &show).await;
+        assert!(md.contains("\n## Field: Anything\n"), "{md}");
+        for more in [&[][..], &["--json"]] {
+            let (code, out, err) = sgw_agent(
+                &cli,
+                &[&["jira", "issue", "list", "--target", "ops-any"][..], more].concat(),
+            )
+            .await;
+            assert_eq!(code, 0, "{err}");
+            assert!(!out.contains("Qx7Pl0ugh9"), "{out}");
+            assert!(out.contains("(2 lines; issue show has it)"), "{out}");
+        }
+    }
+}
+
 /// #720: a `--field` filter pages like any listing: 0, exactly one page, more, and the last page,
 /// on Cloud, Data Center, and Data Center under a context path, for `issue list` and `issue
 /// search`; every page's query carries the filter after the target's condition, and each line
