@@ -577,14 +577,28 @@ impl<'a> Api<'a> {
     /// it names none. A field Jira does not have, or has two of by that name, refuses the call:
     /// the agent is told to ask for `sgw check`, the audit has which.
     async fn read_fields(&self, t: &Target) -> Result<Vec<fields::Field>, WireError> {
-        if t.read_fields.is_empty() {
-            return Ok(Vec::new());
+        Ok(self.fields_known(t, false).await?.0)
+    }
+
+    /// [`Self::read_fields`], and with `all` (#792) every custom field Jira lists, read from one
+    /// field list; with neither, Jira is not asked.
+    async fn fields_known(
+        &self,
+        t: &Target,
+        all: bool,
+    ) -> Result<(Vec<fields::Field>, Vec<fields::Field>), WireError> {
+        if t.read_fields.is_empty() && !all {
+            return Ok((Vec::new(), Vec::new()));
         }
         let refused = |why: &str| {
             self.call.upstream.note(why);
             err(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "the target's read_fields could not be looked up in Jira, so nothing was done; ask a human to run `sgw check`, which says why",
+                if t.read_fields.is_empty() {
+                    "Jira's field list could not be read, so nothing was done; ask a human to run `sgw check`, which says why"
+                } else {
+                    "the target's read_fields could not be looked up in Jira, so nothing was done; ask a human to run `sgw check`, which says why"
+                },
             )
         };
         let (status, v) = self.send(Method::GET, "/field", None).await?;
@@ -594,7 +608,9 @@ impl<'a> Api<'a> {
             }
             return Err(refused(&format!("the field list: {status}")));
         }
-        fields::resolve(&t.read_fields, &fields::catalog(&v)).map_err(|e| refused(&e))
+        let catalog = fields::catalog(&v);
+        let read = fields::resolve(&t.read_fields, &catalog).map_err(|e| refused(&e))?;
+        Ok((read, catalog))
     }
 
     /// #678: the issue types a command needing `permission` is held to, looked up in the
@@ -1390,6 +1406,99 @@ fn relative(minutes: i64) -> String {
     jql::quote(&format!("-{minutes}m"))
 }
 
+/// #792: a field the agent's `--jql` names, held to the target: a system field as it is; a
+/// custom field only one the target reads, sent as `cf[N]`. Any other is refused in one message,
+/// whether or not Jira has it, so that a hidden field's values cannot be searched out. `known`:
+/// the target's fields and every custom field, as Jira has them; `None` before they are looked
+/// up (a name is then let through, to be held to them after).
+fn agent_field(
+    t: &Target,
+    known: Option<(&[fields::Field], &[fields::Field])>,
+    r: &jql::FieldRef,
+    given: &str,
+) -> Result<Option<String>, String> {
+    let not_read = |names: &[String]| {
+        let names = if names.is_empty() {
+            "it reads none".to_string()
+        } else {
+            names.join(", ")
+        };
+        format!(
+            "{given} is not a field the target lets a query name: system fields, and the custom fields the target reads ({names}), by name or cf[N]"
+        )
+    };
+    let read_names =
+        |read: &[fields::Field]| read.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+    if let jql::FieldRef::Name(n) = r {
+        if jql::is_system(n) {
+            // a custom field by a system field's name: which one Jira takes is not known here,
+            // so the name is refused unless that field is read too
+            if let Some((read, all)) = known {
+                let want = fold(n);
+                let hidden = all.iter().any(|f| {
+                    !read.iter().any(|r| r.id == f.id) && names_of_field(f).any(|x| fold(x) == want)
+                });
+                if hidden {
+                    return Err(not_read(&read_names(read)));
+                }
+            }
+            // as a bare word, without the quotes or spaces it was given with
+            return Ok((given != n).then(|| n.clone()));
+        }
+        if n.eq_ignore_ascii_case("text") {
+            return Err(
+                "text searches every text field, those the target does not read too; name the fields instead (summary ~ …, description ~ …, comment ~ …)".into(),
+            );
+        }
+    }
+    if t.read_fields.is_empty() {
+        return Err(not_read(&[]));
+    }
+    let Some((read, _)) = known else {
+        return Ok(None);
+    };
+    let found: Vec<&fields::Field> = match r {
+        jql::FieldRef::Custom(num) => read.iter().filter(|f| &f.num == num).collect(),
+        jql::FieldRef::Name(n) => {
+            let want = fold(n.trim());
+            let by_entry: Vec<&fields::Field> = t
+                .read_fields
+                .iter()
+                .filter(|e| fold(e.trim()) == want)
+                .flat_map(|e| fields::named(read, e))
+                .collect();
+            let mut found: Vec<&fields::Field> = read
+                .iter()
+                .filter(|f| names_of_field(f).any(|x| fold(x) == want))
+                .chain(by_entry)
+                .collect();
+            found.sort_by(|a, b| a.id.cmp(&b.id));
+            found.dedup_by(|a, b| a.id == b.id);
+            found
+        }
+    };
+    match found.as_slice() {
+        [f] => Ok(Some(format!("cf[{}]", f.num))),
+        [] => Err(not_read(&read_names(read))),
+        many => Err(format!(
+            "{given} names {} fields the target reads; write one as cf[N] ({})",
+            many.len(),
+            many.iter()
+                .map(|f| format!("cf[{}]", f.num))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The names JQL may know a custom field by: its name, untranslated name, id and clause names.
+fn names_of_field(f: &fields::Field) -> impl Iterator<Item = &str> {
+    [f.name.as_str(), f.untranslated.as_str(), f.id.as_str()]
+        .into_iter()
+        .chain(f.clauses.iter().map(String::as_str))
+        .filter(|x| !x.is_empty())
+}
+
 /// What [`field_text`] shows for a value it does not know the shape of.
 const NOT_SHOWN: &str = "(not shown)";
 
@@ -1532,8 +1641,16 @@ fn token_aad(api: &Api<'_>, t: &Target) -> Result<Vec<u8>, WireError> {
     Ok(format!("jira next page\0{target}\0{}\0{options}", t.project).into_bytes())
 }
 
-fn seal_token(api: &Api<'_>, t: &Target, raw: &str, jql: &str) -> Result<String, WireError> {
-    let sealed = json!({"t": raw, "q": jql}).to_string();
+/// `parts`: the parts of `jql` the agent chose fields in (#792), to be checked again on the
+/// next page.
+fn seal_token(
+    api: &Api<'_>,
+    t: &Target,
+    raw: &str,
+    jql: &str,
+    parts: &[String],
+) -> Result<String, WireError> {
+    let sealed = json!({"t": raw, "q": jql, "a": parts}).to_string();
     let (nonce, ct) = crypto::seal(&token_key(api), &token_aad(api, t)?, sealed.as_bytes())
         .map_err(|e| {
             err(
@@ -1549,9 +1666,13 @@ fn seal_token(api: &Api<'_>, t: &Target, raw: &str, jql: &str) -> Result<String,
     ))
 }
 
-/// The token Jira gave and the query it goes with, from what the agent passed back; refused
-/// unless the sidecar sealed it for this target and these options.
-fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<(String, String), WireError> {
+/// The token Jira gave, the query it goes with and the agent's parts of it, from what the agent
+/// passed back; refused unless the sidecar sealed it for this target and these options.
+fn open_token(
+    api: &Api<'_>,
+    t: &Target,
+    given: &str,
+) -> Result<(String, String, Vec<String>), WireError> {
     let bad = || {
         err(
             StatusCode::BAD_REQUEST,
@@ -1571,8 +1692,16 @@ fn open_token(api: &Api<'_>, t: &Target, given: &str) -> Result<(String, String)
     let (nonce, ct) = bytes.split_at(crypto::NONCE_LEN);
     let raw = crypto::open(&token_key(api), &token_aad(api, t)?, nonce, ct).map_err(|_| bad())?;
     let v: Value = serde_json::from_slice(raw.as_bytes()).map_err(|_| bad())?;
-    match (v["t"].as_str(), v["q"].as_str()) {
-        (Some(tok), Some(q)) => Ok((tok.to_string(), q.to_string())),
+    // a token sealed before #792 has no parts: its query was never checked
+    let parts: Option<Vec<String>> = v["a"]
+        .as_array()
+        .and_then(|xs| xs.iter().map(|x| x.as_str().map(String::from)).collect());
+    match (v["t"].as_str(), v["q"].as_str(), parts) {
+        (Some(tok), Some(q), Some(parts)) => Ok((tok.to_string(), q.to_string(), parts)),
+        (Some(_), Some(_), None) => Err(err(
+            StatusCode::BAD_REQUEST,
+            "--next: the token is older than the sidecar's check of queries; search again without --next",
+        )),
         _ => Err(bad()),
     }
 }
@@ -1623,13 +1752,22 @@ impl Jira {
         if let Some(w) = &people.author {
             extra.push(format!("reporter = {}", user(w)));
         }
-        let wrap = |constraint: &str, extra: &[String]| {
-            jql::wrap_with(constraint, agent_jql, extra, sort)
-                .map_err(|e| err(StatusCode::BAD_REQUEST, format!("--jql: {e}")))
+        let refused = |e: String| err(StatusCode::BAD_REQUEST, format!("--jql: {e}"));
+        let wrap = |constraint: &str, agent: &str, extra: &[String]| {
+            jql::wrap_with(constraint, agent, extra, sort).map_err(refused)
         };
         // the agent's query, the limit and the token are checked before anything is asked of
-        // Jira, `/myself` and the project's issue types included
-        wrap(&jql::constraint(&t.project, &t.read), &extra)?;
+        // Jira, `/myself` and the project's issue types included; #792: its fields too, but
+        // for a custom field's name, which needs the target's fields as Jira has them
+        if agent_jql.len() > jql::MAX_LEN {
+            return Err(refused(format!(
+                "the query is longer than {} bytes",
+                jql::MAX_LEN
+            )));
+        }
+        wrap(&jql::constraint(&t.project, &t.read), agent_jql, &extra)?;
+        jql::check_fields(agent_jql, &|r, given| agent_field(&t, None, r, given))
+            .map_err(refused)?;
         let max = limit(call)?;
         let next = call.arg_str("next").unwrap_or_default();
         let cloud_next = if api.cloud && !next.is_empty() {
@@ -1652,7 +1790,35 @@ impl Jira {
         };
         let types = api.types(&t, READ).await?;
         // #720: the custom fields the target reads, as Jira has them
-        let read = api.read_fields(&t).await?;
+        // #792: and every custom field, when a query is to be checked, for one by a system
+        // field's name
+        let (read, all) = api
+            .fields_known(
+                &t,
+                !agent_jql.trim().is_empty()
+                    || cloud_next.as_ref().is_some_and(|(_, _, p)| !p.is_empty()),
+            )
+            .await?;
+        let known = Some((read.as_slice(), all.as_slice()));
+        // #792: a custom field the target reads is sent as `cf[N]`, whatever name the agent
+        // gave it: a name can be another field's too
+        let agent_jql = jql::check_fields(agent_jql, &|r, given| agent_field(&t, known, r, given))
+            .map_err(refused)?;
+        // a token's query was checked when it was made, against the target as it was then: the
+        // agent's parts of it, sealed with it, are checked again against the target as it is
+        // (the sidecar's own conditions are not the agent's to choose)
+        if let Some((_, _, parts)) = &cloud_next {
+            for p in parts {
+                jql::check_fields(p, &|r, given| agent_field(&t, known, r, given)).map_err(
+                    |e| {
+                        err(
+                            StatusCode::BAD_REQUEST,
+                            format!("--next: the search it continues is not one the target allows now ({e}); search again without --next"),
+                        )
+                    },
+                )?;
+            }
+        }
         let constraint = match &types {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
@@ -1682,25 +1848,34 @@ impl Jira {
             });
         }
         let mut refusals: Vec<String> = Vec::new();
+        // #792: what of the query names fields the agent chose: its condition and `--field`
+        let mut parts: Vec<String> = Vec::new();
+        if !agent_jql.is_empty() {
+            parts.push(agent_jql.clone());
+        }
         if cloud_next.is_none() {
             let (conditions, r) = self.filter_conditions(&api, &t, types.as_ref(), &f).await?;
             extra.extend(conditions);
             refusals = r;
-            extra.extend(
-                self.field_conditions(&api, &t, types.as_ref(), &read)
-                    .await?,
-            );
+            let by_field = self
+                .field_conditions(&api, &t, types.as_ref(), &read)
+                .await?;
+            parts.extend(by_field.iter().cloned());
+            extra.extend(by_field);
         }
         // a next page of Cloud's asks with the first page's query, which its token holds
         let jql = match &cloud_next {
-            Some((_, q)) => q.clone(),
-            None => wrap(&constraint, &extra)?,
+            Some((_, q, sealed)) => {
+                parts = sealed.clone();
+                q.clone()
+            }
+            None => wrap(&constraint, &agent_jql, &extra)?,
         };
         let mut fields: Vec<&str> = BASE_FIELDS.to_vec();
         fields.extend(read.iter().map(|f| f.id.as_str()));
         let (path, body) = if api.cloud {
             let mut body = json!({"jql": jql, "maxResults": max, "fields": fields});
-            if let Some((n, _)) = &cloud_next {
+            if let Some((n, _, _)) = &cloud_next {
                 body["nextPageToken"] = Value::from(n.as_str());
             }
             ("/search/jql", body)
@@ -1768,7 +1943,7 @@ impl Jira {
                     "Jira gave a next-page token the sidecar does not pass on, so the results are not complete; narrow the search, and report it to a human",
                 ));
             } else {
-                Some(seal_token(&api, &t, token, &jql)?)
+                Some(seal_token(&api, &t, token, &jql, &parts)?)
             }
         } else {
             let got = v["issues"].as_array().map_or(0, Vec::len) as i64;
@@ -3097,7 +3272,7 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue attachments --target <t> --key <KEY-1> [--limit <n>] [--next <n>]` lists an issue's attachments, a line each: id | media type | size | updated <when> by <who> | file name; `more: --next <n>` when there are more (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --key <KEY-1> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed after one line naming it (id, name, size, media type), as it is; anything else is saved under ~/sekimore-files (by its name made safe: `[`, `]` and other characters unsafe in a file name become `_`; or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded; where two attachments share a name, give `--id` (target, attachment)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
-             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
+             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project, and may name system fields and the custom fields the target reads (by name or `cf[N]`), not `text` (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\
@@ -3545,11 +3720,9 @@ impl Builtin for Jira {
         let api = Api::new(call)?;
         // #739: the targets' projects are read side by side; what is said, in their order
         let api = &api;
-        // #720: Jira's field list, read once when any target names read_fields
-        let field_list: Option<Result<Value, String>> = if targets
-            .iter()
-            .any(|wt| Target::read(&wt.settings).is_ok_and(|t| !t.read_fields.is_empty()))
-        {
+        // #720: Jira's field list, read once; #792: every target's `issue search --jql` reads
+        // it, read_fields or not
+        let field_list: Option<Result<Value, String>> = if !targets.is_empty() {
             let (status, v) = api.send(Method::GET, "/field", None).await?;
             if status == 401 || status == 429 {
                 return Err(upstream_error(status, &v, "the field list"));
@@ -3595,6 +3768,8 @@ impl Builtin for Jira {
                     if let Err(e) = resolved {
                         said.push(format!("target {}: {e}", wt.name));
                     }
+                } else if let Some(Err(e)) = field_list {
+                    said.push(format!("target {}: {e}; issue search --jql needs it", wt.name));
                 }
                 let names = t.type_names(CREATE);
                 if names.is_empty() {
