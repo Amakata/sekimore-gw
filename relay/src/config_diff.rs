@@ -22,16 +22,19 @@ use crate::settings::yaml11::{self, PyValue};
 
 pub use crate::config::REQUEST_CONFIG_PATH;
 
-/// The words that make a key's value one not to show (any part of the key, any case).
-const SECRET_WORDS: &[&str] = &[
+/// The keys whose value is not shown: the secrets a configuration can hold (`settings::Secret`:
+/// the upstream proxy's user and password), and a value named only so. Matched as the whole key
+/// of a value, never as part of one or of a parent: `signing_key`, `redact.keys`, `token_ttl` and
+/// `oauth_client_id` are settings to read, not secrets.
+const SECRET_KEYS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
     "secret",
     "token",
-    "credential",
-    "key",
-    "auth",
+    "api_token",
+    "upstream_proxy_password",
+    "upstream_proxy_username",
 ];
 
 /// Why a request cannot be approved: a reader refuses it.
@@ -157,15 +160,14 @@ fn scalar(v: &Value) -> bool {
     !matches!(v, Value::Array(_) | Value::Object(_))
 }
 
-/// Whether a key names a secret. A key that is not a plain word (a domain under
-/// `domain_handlers`, say) names none.
+/// Whether a value's own key names a secret.
 fn secret_key(k: &str) -> bool {
     let k = k.to_ascii_lowercase();
-    segment(&k) == k && SECRET_WORDS.iter().any(|w| k.contains(w))
+    SECRET_KEYS.contains(&k.as_str()) || k.ends_with("_password") || k.ends_with("_secret")
 }
 
-/// Each leaf of `v`, by its path, and whether it is under a key that names a secret. A list of
-/// scalars is one leaf (the items as a set); any other list is indexed (`path[0]`).
+/// Each leaf of `v`, by its path, and whether its own key names a secret. A list of scalars is one
+/// leaf (its items, in order); any other list is indexed (`path[0]`).
 fn leaves(v: &Value, path: &str, hidden: bool, out: &mut BTreeMap<String, (Leaf, bool)>) {
     match v {
         Value::Object(m) => {
@@ -176,14 +178,14 @@ fn leaves(v: &Value, path: &str, hidden: bool, out: &mut BTreeMap<String, (Leaf,
                 );
             }
             for (k, v) in m {
-                leaves(v, &join(path, k), hidden || secret_key(k), out);
+                leaves(v, &join(path, k), secret_key(k), out);
             }
         }
         Value::Array(items) if items.iter().all(scalar) => {
             out.insert(
                 path.to_string(),
                 (
-                    Leaf::Set(items.iter().map(Value::to_string).collect()),
+                    Leaf::List(items.iter().map(Value::to_string).collect()),
                     hidden,
                 ),
             );
@@ -203,8 +205,8 @@ fn leaves(v: &Value, path: &str, hidden: bool, out: &mut BTreeMap<String, (Leaf,
 #[derive(Debug, Clone, PartialEq)]
 enum Leaf {
     One(Value),
-    /// The items, as JSON
-    Set(BTreeSet<String>),
+    /// The items, as JSON, in order
+    List(Vec<String>),
 }
 
 /// How a value is shown: JSON, or a tag for a secret.
@@ -228,12 +230,29 @@ fn lines_of(old: &Value, new: &Value, hide: &dyn Fn(&str) -> String) -> BTreeSet
         let hide_ = |v: &str| shown(s, v, hide);
         match (x.map(|l| &l.0), y.map(|l| &l.0)) {
             (Some(x), Some(y)) if x == y => {}
-            (Some(Leaf::Set(x)), Some(Leaf::Set(y))) => {
-                for i in y.difference(x) {
+            (Some(Leaf::List(x)), Some(Leaf::List(y))) => {
+                // an item added or removed is a line of its own; any other difference (the
+                // order, a repeated item) is the whole list, before and after: every difference
+                // of the bytes' meaning is shown
+                let (xs, ys): (BTreeSet<&String>, BTreeSet<&String>) =
+                    (x.iter().collect(), y.iter().collect());
+                for i in ys.difference(&xs) {
                     out.insert(format!("+ {p}: {}", hide_(i)));
                 }
-                for i in x.difference(y) {
+                for i in xs.difference(&ys) {
                     out.insert(format!("- {p}: {}", hide_(i)));
+                }
+                let kept = |l: &[String], other: &BTreeSet<&String>| -> Vec<String> {
+                    l.iter().filter(|i| other.contains(i)).cloned().collect()
+                };
+                if kept(x, &ys) != kept(y, &xs) {
+                    let list = |l: &[String]| {
+                        format!(
+                            "[{}]",
+                            l.iter().map(|i| hide_(i)).collect::<Vec<_>>().join(",")
+                        )
+                    };
+                    out.insert(format!("~ {p}: {} -> {}", list(x), list(y)));
                 }
             }
             (Some(Leaf::One(x)), Some(Leaf::One(y))) => {
@@ -249,7 +268,7 @@ fn lines_of(old: &Value, new: &Value, hide: &dyn Fn(&str) -> String) -> BTreeSet
                         Some(Leaf::One(v)) => {
                             out.insert(format!("{sign} {p}: {}", hide_(&v.to_string())));
                         }
-                        Some(Leaf::Set(items)) => {
+                        Some(Leaf::List(items)) => {
                             for i in items {
                                 out.insert(format!("{sign} {p}: {}", hide_(i)));
                             }
@@ -311,9 +330,14 @@ mod tests {
                 "+ allow_domains: \"c.example.com\""
             ]
         );
-        // the same items in another order: no change
+        // the same items in another order, or one repeated: shown whole
         let swapped = "allow_domains: [b.example.com, a.example.com]\n";
-        assert!(d(Some(old), swapped).is_empty());
+        assert_eq!(
+            d(Some(old), swapped),
+            ["~ allow_domains: [\"a.example.com\",\"b.example.com\"] -> [\"b.example.com\",\"a.example.com\"]"]
+        );
+        let twice = "allow_domains: [a.example.com, b.example.com, b.example.com]\n";
+        assert_eq!(d(Some(old), twice).len(), 1);
     }
 
     #[test]
@@ -359,6 +383,21 @@ mod tests {
         assert_eq!(
             ui,
             ["~ proxy.upstream_proxy_password: (hidden) -> (hidden)"]
+        );
+    }
+
+    #[test]
+    fn settings_named_like_secrets_are_shown_and_the_proxy_user_is_not() {
+        let old = "relay:\n  signing_key:\n    fingerprint: SHA256:a\n  token_ttl: 1h\nproxy:\n  upstream_proxy_username: alice\n";
+        let new = "relay:\n  signing_key:\n    fingerprint: SHA256:b\n  token_ttl: 9h\nproxy:\n  upstream_proxy_username: mallory\n";
+        let lines = diff(Some(old), new, &hidden).unwrap();
+        assert_eq!(
+            lines,
+            [
+                "~ proxy.upstream_proxy_username: (hidden) -> (hidden)",
+                "~ relay.signing_key.fingerprint: \"SHA256:a\" -> \"SHA256:b\"",
+                "~ relay.token_ttl: \"1h\" -> \"9h\"",
+            ]
         );
     }
 
