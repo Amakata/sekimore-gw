@@ -7965,7 +7965,7 @@ fn dev_containers_own_overlays_ask_nothing() {
     );
 }
 
-// ---- #780: the stack's files against the template the project was given ----------------------
+// ---- #780: the stack's files against the template sgw wrote here ------------------------------
 
 /// 0.3.1's compose files, as that release wrote them.
 const COMPOSE_031: &str = include_str!("../templates/history/0.3.1/docker-compose.yml");
@@ -7994,12 +7994,27 @@ fn real_docker() -> Option<PathBuf> {
     ok.then_some(docker)
 }
 
-/// A project of 0.3.1's old layout (no compose.local.yml), its docker-compose.yml `compose`,
-/// sgw.toml as 0.3.1 wrote it: `version` (here `template`), and 0.3.1's files' shas.
-fn project_031(f: &Fixture, compose: &str, template: &str) {
+/// The project as `sgw init` of this version writes it, with this host's record of it.
+fn init_here(f: &Fixture) {
+    std::fs::remove_dir_all(f.project.join(".devcontainer")).unwrap();
+    let out = sgw(f, &["init", f.project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    std::fs::write(
+        f.project.join(".devcontainer/.env"),
+        "DEVCONTAINER_ID=sample\n",
+    )
+    .unwrap();
+}
+
+/// 0.3.1's old layout (no compose.local.yml) over the project, its docker-compose.yml
+/// `compose`, and sgw.toml as 0.3.1 wrote it: one `version`, and 0.3.1's files' shas.
+fn project_031(f: &Fixture, compose: &str) {
     let dc = f.project.join(".devcontainer");
     std::fs::write(dc.join("docker-compose.yml"), compose).unwrap();
     std::fs::write(dc.join("docker-compose.relay.yml"), RELAY_031).unwrap();
+    let _ = std::fs::remove_file(dc.join("compose.local.yml"));
     std::fs::write(
         dc.join("Dockerfile"),
         "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.1\n",
@@ -8009,7 +8024,7 @@ fn project_031(f: &Fixture, compose: &str, template: &str) {
     std::fs::write(
         f.project.join("sgw.toml"),
         format!(
-            "# Written by sgw init and sgw update. Do not edit.\nversion = \"{template}\"\n\n\
+            "# Written by sgw init and sgw update. Do not edit.\nversion = \"0.3.1\"\n\n\
              [files]\n\".devcontainer/docker-compose.relay.yml\" = \"{}\"\n\
              \".devcontainer/docker-compose.yml\" = \"{}\"\n",
             sha(RELAY_031),
@@ -8025,6 +8040,10 @@ fn real_cmd(f: &Fixture, docker: &Path, args: &[&str]) -> (Option<i32>, String, 
     all.extend(args);
     let out = sgw(f, &all)
         .env("FAKE_REAL_DOCKER", docker)
+        .env(
+            "FAKE_CONFIG_FILES",
+            "docker-compose.yml,docker-compose.relay.yml,compose.local.yml",
+        )
         .env("FAKE_PER_SERVICE", "1")
         .env("USER", "alice")
         .env_remove("SEKIMORE_SECRET_ENV")
@@ -8041,11 +8060,19 @@ fn diff_lines(said: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The project's sgw docker-compose.yml with `from` made `to`.
+fn edit_compose(f: &Fixture, from: &str, to: &str) {
+    let p = f.project.join(".devcontainer/docker-compose.yml");
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(text.contains(from), "{from}");
+    std::fs::write(&p, text.replace(from, to)).unwrap();
+}
+
 #[test]
-fn a_project_on_0_3_1_with_its_files_as_given_asks_nothing() {
+fn a_project_sgw_wrote_here_unchanged_asks_nothing() {
     let Some(docker) = real_docker() else { return };
     let f = fixture();
-    project_031(&f, COMPOSE_031, "0.3.1");
+    init_here(&f);
     for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
         let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
         assert_eq!(code, Some(0), "{cmd:?}: {stdout}{stderr}");
@@ -8057,14 +8084,11 @@ fn a_project_on_0_3_1_with_its_files_as_given_asks_nothing() {
 }
 
 #[test]
-fn a_project_on_0_3_1_with_its_port_edited_lists_the_port_only() {
+fn a_project_sgw_wrote_here_with_its_port_edited_lists_the_port_only() {
     let Some(docker) = real_docker() else { return };
     let f = fixture();
-    project_031(
-        &f,
-        &COMPOSE_031.replace("\"8080:8080\"", "\"8090:8080\""),
-        "0.3.1",
-    );
+    init_here(&f);
+    edit_compose(&f, "\"127.0.0.1:8080:8080\"", "\"8090:8080\"");
     let mut hashes = Vec::new();
     for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
         let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
@@ -8072,7 +8096,7 @@ fn a_project_on_0_3_1_with_its_port_edited_lists_the_port_only() {
         assert_eq!(
             diff_lines(&stderr),
             [
-                "  - sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8080\",\"target\":8080}",
+                "  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\",\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8080\",\"target\":8080}",
                 "  + sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8090\",\"target\":8080}",
             ],
             "{cmd:?}: {stderr}"
@@ -8085,117 +8109,93 @@ fn a_project_on_0_3_1_with_its_port_edited_lists_the_port_only() {
 }
 
 #[test]
-fn a_project_on_0_3_1_with_an_older_templates_lines_lists_those_and_nothing_of_sgws() {
-    // a gateway mount and env_file from before 0.3 that the project kept: not 0.3.1's, so the
-    // project's. The variables 0.3.1's files read are not listed
+fn an_older_templates_lines_a_project_kept_are_listed_with_its_host_variable() {
+    // a gateway mount and env_file from before 0.3 put back in sgw's file: the project's.
+    // SEKIMORE_SECRET_ENV is read by no file of sgw's, so it is a host variable of the
+    // project's; the ones sgw's files read are not listed
     let Some(docker) = real_docker() else { return };
     let f = fixture();
-    let compose = COMPOSE_031
-        .replace(
-            "      - ./config/squid:/etc/squid/templates:ro\n",
-            "      - ./config/squid/squid.conf.template:/etc/squid/squid.conf.template:ro\n",
-        )
-        .replace(
-            "    ports:\n      - \"8080:8080\"\n",
-            "    env_file:\n      - ${SEKIMORE_SECRET_ENV:-/dev/null}\n    ports:\n      - \"8090:8080\"\n",
-        );
-    assert!(compose.contains("SEKIMORE_SECRET_ENV") && compose.contains("squid.conf.template"));
-    project_031(&f, &compose, "0.3.1");
+    init_here(&f);
+    edit_compose(
+        &f,
+        "      - ./config/squid:/etc/squid/templates:ro\n",
+        "      - ./config/squid/squid.conf.template:/etc/squid/squid.conf.template:ro\n",
+    );
+    edit_compose(
+        &f,
+        "    ports:\n",
+        "    env_file:\n      - ${SEKIMORE_SECRET_ENV:-/dev/null}\n    ports:\n",
+    );
     let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
     assert_eq!(code, Some(1), "{stdout}{stderr}");
     let lines = diff_lines(&stderr);
     assert!(
-        lines.iter().all(|l| l.contains(" sekimore-gw ports ")
-            || l.contains(" sekimore-gw volumes ")
+        lines.iter().all(|l| l.contains(" sekimore-gw volumes ")
             || *l == "  + (compose) host variable SEKIMORE_SECRET_ENV"),
         "{stderr}"
     );
     for l in [
         "  + (compose) host variable SEKIMORE_SECRET_ENV",
-        "\"published\":\"8090\"",
         "\"target\":\"/etc/squid/squid.conf.template\"",
+        "\"target\":\"/etc/squid/templates\"",
     ] {
         assert!(stderr.contains(l), "{l}: {stderr}");
     }
     for not in [
         "depends_on",
-        "host_ip",
+        "ports",
         "SEKIMORE_AGENT_SOCK",
         "DEVCONTAINER_ID",
         "COMPOSE_PROJECT_NAME",
+        "compared with this version",
     ] {
         assert!(!stderr.contains(not), "{not}: {stderr}");
     }
 }
 
 #[test]
-fn a_record_of_a_template_this_sgw_does_not_have_compares_with_its_own_and_says_so() {
+fn dev_naming_0_3_1_in_sgw_toml_where_this_host_wrote_this_version_is_still_asked() {
+    // sgw wrote this version here (the host's record); dev rewrites sgw.toml to 0.3.1 with
+    // 0.3.1's shas, and the files to 0.3.1's at 0.3.1's gateway: the Web UI off the loopback
+    // is asked, not taken as sgw's
     let Some(docker) = real_docker() else { return };
     let f = fixture();
-    project_031(&f, COMPOSE_031, "0.2.99");
-    let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
-    assert_eq!(code, Some(1), "{stdout}{stderr}");
-    // this version's changes since 0.3.1 are listed, and said to be possibly sgw's own
-    assert!(stderr.contains("depends_on"), "{stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "  (compared with this version's files ({}): the template sgw.toml names (0.2.99) \
-             is not one this sgw has with the shas it records at the gateway the files pin, so \
-             some of these may be sgw's own changes since)",
-            env!("CARGO_PKG_VERSION")
-        )),
-        "{stderr}"
-    );
+    init_here(&f);
+    project_031(&f, COMPOSE_031);
+    for cmd in [&["restart"][..], &["recreate", "--no-unlock"]] {
+        let (code, stdout, stderr) = real_cmd(&f, &docker, cmd);
+        assert_eq!(code, Some(1), "{cmd:?}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\""),
+            "{cmd:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains(&format!(
+                "  (compared with this version's files ({}): this host's record does not say \
+                 sgw wrote these files here at the version sgw.toml names (0.3.1), so some of \
+                 these may be sgw's own changes since)",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{cmd:?}: {stderr}"
+        );
+    }
 }
 
 #[test]
-fn an_older_release_named_under_a_newer_gateway_is_not_the_baseline() {
-    // sgw.toml (dev can write it) names 0.3.1, and 0.3.1's files run this version's gateway:
-    // the Web UI on every address is asked, not taken as sgw's
+fn a_project_on_0_3_1_no_sgw_recorded_here_is_compared_with_this_version_and_says_so() {
+    // no record on this host (0.3.1 kept none): this version's files, and the note
     let Some(docker) = real_docker() else { return };
     let f = fixture();
-    let v = env!("CARGO_PKG_VERSION");
-    project_031(
-        &f,
-        &COMPOSE_031.replace("sekimore-gw:0.3.1", &format!("sekimore-gw:{v}")),
-        "0.3.1",
-    );
+    project_031(&f, &COMPOSE_031.replace("\"8080:8080\"", "\"8090:8080\""));
     let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
     assert_eq!(code, Some(1), "{stdout}{stderr}");
-    assert!(
-        stderr.contains("  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\""),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("(0.3.1) is not one this sgw has"),
-        "{stderr}"
-    );
-}
-
-#[test]
-fn a_project_at_this_version_unchanged_asks_nothing() {
-    let Some(docker) = real_docker() else { return };
-    let f = fixture();
-    std::fs::remove_dir_all(f.project.join(".devcontainer")).unwrap();
-    let out = sgw(&f, &["init", f.project.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", text(&out).1);
-    std::fs::write(
-        f.project.join(".devcontainer/.env"),
-        "DEVCONTAINER_ID=sample\n",
-    )
-    .unwrap();
-    let out = sgw(&f, &["--no-tty", "restart"])
-        .env("FAKE_REAL_DOCKER", &docker)
-        .env(
-            "FAKE_CONFIG_FILES",
-            "docker-compose.yml,docker-compose.relay.yml,compose.local.yml",
-        )
-        .env("FAKE_PER_SERVICE", "1")
-        .output()
-        .unwrap();
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    assert!(!stderr.contains("weaken isolation"), "{stderr}");
+    for l in [
+        "depends_on",
+        "  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\"",
+        "\"published\":\"8090\"",
+        "(compared with this version's files (",
+        "at the version sgw.toml names (0.3.1)",
+    ] {
+        assert!(stderr.contains(l), "{l}: {stderr}");
+    }
 }

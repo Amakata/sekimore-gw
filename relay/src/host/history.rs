@@ -81,6 +81,24 @@ pub fn given_template(
     matches.then_some(text)
 }
 
+/// [`given_template`], when this host's record (signed with its key, out of dev's reach) says
+/// sgw wrote that template here: `written` is the sha the record holds for `path`, of the file
+/// as written at the pins `gw`, `base` and `debian`. sgw.toml is in the workspace and names any
+/// release dev likes; the record is not, so an older release goes unasked only where sgw itself
+/// wrote it on this host.
+pub fn written_template(
+    path: &str,
+    recorded: Option<&super::sgwtoml::SgwToml>,
+    written: Option<&str>,
+    (gw, base, debian): (&str, &str, Option<&str>),
+) -> Option<&'static str> {
+    let written = written?;
+    given_template(path, recorded).filter(|t| {
+        let text = super::update::render(t, gw, base, debian);
+        super::sgwtoml::sha256_hex(text.as_bytes()) == written
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,5 +140,42 @@ mod tests {
             given_template(P, Some(&rec(v, &sha256_hex(own.as_bytes())))),
             Some(own)
         );
+    }
+
+    #[test]
+    fn the_written_template_is_the_given_one_only_where_this_host_wrote_it() {
+        use crate::host::sgwtoml::{sha256_hex, SgwToml};
+        use crate::host::update::{render, VERSION};
+        const P: &str = ".devcontainer/docker-compose.yml";
+        let t031 = compose_template("0.3.1", P).unwrap();
+        let toml = SgwToml {
+            template: "0.3.1".into(),
+            files: [(P.to_string(), sha256_hex(t031.as_bytes()))].into(),
+            ..SgwToml::default()
+        };
+        let pins = ("0.3.1", "0.3.1", None);
+        let as_written = sha256_hex(render(t031, "0.3.1", "0.3.1", None).as_bytes());
+        assert_eq!(
+            written_template(P, Some(&toml), Some(&as_written), pins),
+            Some(t031)
+        );
+        // the record says this version's file was written (sgw.toml rewritten since), or
+        // nothing was: not 0.3.1's
+        let own = templates_own(P);
+        let own_written = sha256_hex(render(own, VERSION, VERSION, None).as_bytes());
+        assert_eq!(
+            written_template(P, Some(&toml), Some(&own_written), pins),
+            None
+        );
+        assert_eq!(written_template(P, Some(&toml), None, pins), None);
+        // written at other pins than the files have now
+        assert_eq!(
+            written_template(P, Some(&toml), Some(&as_written), (VERSION, VERSION, None)),
+            None
+        );
+    }
+
+    fn templates_own(path: &str) -> &'static str {
+        crate::host::templates::template_of(path)
     }
 }

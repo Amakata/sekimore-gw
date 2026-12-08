@@ -1116,23 +1116,29 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
         let next = matches!(files, Files::Next { .. });
         let mut baseline_files = Vec::new();
         let mut sgw_texts: Vec<String> = Vec::new();
-        // #780: the stack's files are compared with the template the project was given, or what
-        // sgw changed since reads as the project's. update --apply's next files are this
-        // version's, and so is their baseline. sgw.toml is in the workspace, and dev can name an
-        // older release in it: only one the files pin the gateway at is taken, so what goes
-        // unasked is that release's own files with that release's gateway (the pins, which dev
-        // can write, already choose the gateway), never an older file under a newer gateway
+        // #780: the stack's files are compared with the template sgw wrote here, or what sgw
+        // changed since reads as the project's: the one sgw.toml names, when this host's record
+        // says sgw wrote it (sgw.toml is in the workspace). update --apply's next files are this
+        // version's, and so is their baseline
         let recorded = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
             .ok()
             .map(|t| super::sgwtoml::SgwToml::parse(&t));
+        let host_record = super::hostkey::load_record(&project.root);
         let mut note: Option<String> = None;
         for name in ["docker-compose.yml", "docker-compose.relay.yml"] {
             let path = format!(".devcontainer/{name}");
             let given = if next {
                 None
             } else {
-                super::history::given_template(&path, recorded.as_ref())
-                    .filter(|_| recorded.as_ref().is_some_and(|r| r.template == gw))
+                super::history::written_template(
+                    &path,
+                    recorded.as_ref(),
+                    host_record
+                        .as_ref()
+                        .and_then(|r| r.files.get(&path))
+                        .map(String::as_str),
+                    (&gw, &base, debian),
+                )
             };
             if !next && given.is_none() {
                 note = baseline_note(recorded.as_ref());

@@ -140,9 +140,10 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
   確認しない
 
 比べる相手はプロジェクトのピンでの sgw のファイル（両方の `docker compose config`）なので、sgw のファイルを
-編集しても同じに扱う。`recreate` と `restart` は、プロジェクトが受け取った版の sgw のファイル（sgw.toml の
-テンプレートの版。記録された sha がその版のものと一致し、ファイルがその版のゲートウェイを固定しているとき）と比べるので、sgw がその後に変えたところは
-プロジェクトの差にならない。その版を持たないときはこの版のファイルと比べ、そう表示する。`update --apply` は、
+編集しても同じに扱う。`recreate` と `restart` は、sgw がここに書いた版の sgw のファイル（sgw.toml の
+テンプレートの版。sgw がその版のファイルを今のピンでここに書いたと、このホストの記録が示すとき）と
+比べるので、sgw がその後に変えたところはプロジェクトの差にならない。その記録が無いとき（0.3.2 以降の
+sgw がこのホストで書いていないプロジェクト）はこの版のファイルと比べ、そう表示する。`update --apply` は、
 これから書くこの版のファイルと比べる。プロファイルはすべて読み、動いている各コンテナが作られたときのファイル
 （devcontainer.json にファイルを足しての Rebuild Container など）も読む。ただし Dev Containers が
 プロジェクトの外に書く overlay（`docker-compose.devcontainer.build-*` と `…containerFeatures-*`）は読まない。
