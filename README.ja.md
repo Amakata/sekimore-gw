@@ -193,6 +193,8 @@ Issue #412 が決まるまでサポートしません。
 | 起動直後に HTTP 503「the secret store is locked」が返る | 上流 proxy のパスワードが locked のストアにある。`sgw unlock` |
 | 版を上げたのに dev コンテナが古い | VS Code の Rebuild Container。gateway は置き換わらない。プロジェクトを新しい版に移すには `sgw recreate` と Rebuild Container の両方が要る。版が食い違うと dev が起動時に言い（`the gateway runs …, this dev container …`）、`sgw verify` がそれぞれをプロジェクトが固定した版と比べる |
 | スリープ明けや VPN のつなぎ直しの後に `Failed to connect to proxy URL`、または `sgw check` が `reach: UNREACHABLE … 500` | ネットワークが戻る前にゲートウェイが上流 proxy の名前を引いた。数秒で自動で引き直す。戻らなければ `sgw restart` |
+| `sgw does not run this docker` | sgw は docker をホームの外の決まったパスからだけ動かす（PATH からは探さない）。ホームにある docker を使うなら、ホストのシェルで `SGW_DOCKER=/docker/の/絶対パス` を設定する。その場合 sgw は dev コンテナから守れない |
+| `sgw does not reach the Docker daemon at …` | sgw がつなぐのは既定のソケット、Docker Desktop のもの、ホームの外の `unix://` ソケットだけ。colima、OrbStack、リモートのデーモンなら、ホストのシェルで `SGW_DOCKER_HOST`（例: `unix:///Users/me/.colima/default/docker.sock`）を設定する |
 
 ## ライセンス
 

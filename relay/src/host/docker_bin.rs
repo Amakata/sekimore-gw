@@ -1,22 +1,27 @@
-//! #790: which `docker` sgw runs, and which Compose plugin that docker runs.
+//! #790: which `docker` sgw runs, which Compose plugin, which daemon, and with what around it.
 //!
 //! On macOS a privileged dev container can write the user's home through Docker Desktop's
-//! /Users share, and directories of the home are often on PATH (`~/.local/bin`, `~/.docker/bin`).
-//! A `docker` found on PATH could then be dev's, and it would be handed the store's passphrase
-//! (`unlock-auto`, `recreate` send it down `docker exec`'s stdin) and could fake any answer sgw
-//! trusts. The Docker CLI also runs plugins from the home: `~/.docker/cli-plugins`, and whatever
-//! `cliPluginsExtraDirs` in `~/.docker/config.json` names; `docker compose` is such a plugin.
+//! file sharing, and what Docker Desktop shares besides (`/tmp`, `/var/folders`, `/Volumes`).
+//! Directories of the home are often on PATH (`~/.local/bin`, `~/.docker/bin`), so a `docker`
+//! found on PATH could be dev's, and it would be handed the store's passphrase (`unlock-auto`,
+//! `recreate` send it down `docker exec`'s stdin) and could fake any answer sgw trusts. The
+//! Docker CLI's configuration is in the home too: its plugins (`~/.docker/cli-plugins`, and what
+//! `cliPluginsExtraDirs` adds; `docker compose` is one), credential helpers, plugin hooks, and
+//! its contexts, whose endpoint could be pointed at another daemon (`tcp://`) or at `ssh://`,
+//! which runs ssh with the home's `~/.ssh/config`.
 //!
 //! So:
 //!
-//! - docker is one of a few fixed paths outside the home, never looked up on PATH. A docker
-//!   that resolves into the home or sits in a directory anyone can write is refused, unless the
+//! - docker is one of a few fixed paths, never looked up on PATH. One that resolves into the
+//!   home or into a shared directory, or that anyone could replace, is refused unless the
 //!   operator names it in `SGW_DOCKER` (the host's environment, never a project's file)
-//! - docker runs with `DOCKER_CONFIG` set to a directory of sgw's own outside the home, whose
-//!   `config.json` names only trusted plugin directories and keeps the user's current context
-//!   (its `contexts` store is linked in). Credential helpers and plugin hooks from the user's
-//!   configuration are therefore not used either
-//! - the Compose plugin that docker would find is judged like docker itself
+//! - docker runs with `DOCKER_CONFIG` at a root-owned directory that is empty or not there, so
+//!   nothing of the user's configuration is read and nobody else can write one; with `PATH`
+//!   fixed to the system's directories; and with the daemon named in `DOCKER_HOST`, read once
+//!   here: a `unix://` socket outside the home and the shared directories, or Docker Desktop's
+//!   own socket. Any other endpoint needs `SGW_DOCKER_HOST`
+//! - `docker compose` is the plugin in the CLI's system directories, judged like docker; failing
+//!   that, a trusted one outside them (Docker Desktop's app bundle) is run by its path
 
 use std::path::{Path, PathBuf};
 
@@ -35,9 +40,9 @@ const CANDIDATES: &[&str] = &[
 #[cfg(not(target_os = "macos"))]
 const CANDIDATES: &[&str] = &["/usr/bin/docker", "/usr/local/bin/docker"];
 
-/// Plugin directories sgw names in its `config.json` (`cliPluginsExtraDirs`), when they are
-/// there and trusted. Docker Desktop names its bundle's in the user's `~/.docker/config.json`,
-/// which sgw does not use.
+/// Plugin directories outside the CLI's own list where a trusted Compose may be, run by its path
+/// when the CLI's directories have none. Docker Desktop names its bundle's in the user's
+/// `~/.docker/config.json`, which sgw does not read.
 #[cfg(target_os = "macos")]
 const PLUGIN_DIRS: &[&str] = &[
     "/Applications/Docker.app/Contents/Resources/cli-plugins",
@@ -46,14 +51,166 @@ const PLUGIN_DIRS: &[&str] = &[
 #[cfg(not(target_os = "macos"))]
 const PLUGIN_DIRS: &[&str] = &[];
 
-/// The directories the Docker CLI itself searches after the configured ones (its built-in list
-/// on Unix). sgw cannot take them away, only judge what docker would find there.
+/// The directories the Docker CLI itself searches after `$DOCKER_CONFIG/cli-plugins` (its
+/// built-in list on Unix), in its order.
 const SYSTEM_PLUGIN_DIRS: &[&str] = &[
     "/usr/local/lib/docker/cli-plugins",
     "/usr/local/libexec/docker/cli-plugins",
     "/usr/lib/docker/cli-plugins",
     "/usr/libexec/docker/cli-plugins",
 ];
+
+/// What Docker Desktop shares with containers by default besides the home: dev can write there.
+#[cfg(target_os = "macos")]
+const SHARED_DIRS: &[&str] = &[
+    "/Volumes",
+    "/tmp",
+    "/private/tmp",
+    "/var/folders",
+    "/private/var/folders",
+];
+#[cfg(not(target_os = "macos"))]
+const SHARED_DIRS: &[&str] = &[];
+
+/// `DOCKER_CONFIG` for docker: the first that only root can have made, and that is empty.
+const EMPTY_CONFIG: &[&str] = &["/var/empty", "/nonexistent"];
+
+/// `PATH` for docker and Compose: the system's own directories.
+pub const CHILD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The daemon when nothing names another.
+const DEFAULT_HOST: &str = "unix:///var/run/docker.sock";
+
+/// Judges a path: what dev can write, and what anyone can replace.
+#[derive(Debug, Clone)]
+pub struct Judge {
+    /// the user's home, by `HOME` and by the password database
+    pub homes: Vec<PathBuf>,
+    /// directories Docker Desktop shares with containers
+    pub shared: Vec<PathBuf>,
+}
+
+/// The user's home in the password database.
+fn passwd_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: getpwuid_r writes into `pw` and `buf`, both ours and alive for the call; the
+    // strings read after point into `buf`
+    unsafe {
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::geteuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut res,
+        );
+        if rc != 0 || res.is_null() || pw.pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr(pw.pw_dir).to_bytes();
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir))).filter(|p| p.is_absolute())
+    }
+}
+
+fn canon(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+impl Judge {
+    /// This host's: `HOME` and the password database's home, the shared directories.
+    pub fn here() -> Judge {
+        let mut homes: Vec<PathBuf> = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .into_iter()
+            .chain(passwd_home())
+            .collect();
+        homes.dedup();
+        #[cfg(feature = "test-hooks")]
+        if let Some(v) = std::env::var_os("SGW_TEST_SHARED_DIRS") {
+            return Judge {
+                homes,
+                shared: std::env::split_paths(&v)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .collect(),
+            };
+        }
+        Judge {
+            homes,
+            shared: SHARED_DIRS.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    /// The home `p` is in, if any.
+    fn home_of(&self, p: &Path) -> Option<PathBuf> {
+        let resolved = canon(p);
+        self.homes
+            .iter()
+            .map(|h| canon(h))
+            .find(|h| resolved.starts_with(h) || p.starts_with(h))
+    }
+
+    /// Why `path` is not to be run or trusted without the operator naming it: no home is known
+    /// to judge by; it resolves into the home or a shared directory; it, the directory holding
+    /// it, or any directory above that anyone can rename things in, is writable by anyone.
+    pub fn untrusted(&self, path: &Path) -> Option<String> {
+        use std::os::unix::fs::PermissionsExt;
+        if self.homes.is_empty() {
+            return Some(
+                "neither HOME nor the password database names a home directory to judge it by"
+                    .into(),
+            );
+        }
+        let resolved = canon(path);
+        if let Some(home) = self.home_of(path) {
+            return Some(format!(
+                "{} is in the home directory {}, which the dev container can write",
+                resolved.display(),
+                home.display()
+            ));
+        }
+        for s in &self.shared {
+            let sc = canon(s);
+            if resolved.starts_with(&sc) || path.starts_with(s) {
+                return Some(format!(
+                    "{} is in {}, which Docker Desktop shares with containers",
+                    resolved.display(),
+                    s.display()
+                ));
+            }
+        }
+        let mode = |p: &Path| std::fs::metadata(p).map(|m| m.permissions().mode()).ok();
+        for p in [Some(resolved.as_path()), path.parent(), resolved.parent()]
+            .into_iter()
+            .flatten()
+        {
+            if mode(p).is_some_and(|m| m & 0o002 != 0) {
+                return Some(format!("{} is writable by anyone", p.display()));
+            }
+        }
+        // further up, a directory anyone can write and that is not sticky lets anyone rename
+        // what is below it
+        for a in resolved.ancestors().skip(2) {
+            if mode(a).is_some_and(|m| m & 0o002 != 0 && m & 0o1000 == 0) {
+                return Some(format!("{} is writable by anyone", a.display()));
+            }
+        }
+        None
+    }
+}
+
+/// How `docker compose` is run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Compose {
+    /// `docker compose`: the plugin docker finds in its own directories, at this path
+    Docker(PathBuf),
+    /// the plugin by its path, standalone (`<plugin> <args>`): one docker would not find
+    Plugin(PathBuf),
+    /// none found: `docker compose` as it is, and docker says so
+    Missing,
+}
 
 /// The docker sgw runs, and how it runs it.
 #[derive(Debug, Clone)]
@@ -64,45 +221,14 @@ pub struct DockerBin {
     pub path: PathBuf,
     /// named in `SGW_DOCKER`
     pub explicit: bool,
-    /// the plugin directories sgw's `config.json` names
-    pub plugin_dirs: Vec<PathBuf>,
-    /// the Compose plugin docker would run: Ok(None) none found, Err why it is refused
-    pub compose: Result<Option<PathBuf>, String>,
-}
-
-/// Why `path` is not to be run without the operator naming it: it resolves into the home, or it
-/// or the directory holding it (as named, or resolved) is writable by anyone.
-pub fn untrusted(path: &Path, home: Option<&Path>) -> Option<String> {
-    use std::os::unix::fs::PermissionsExt;
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    if let Some(home) = home {
-        let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-        if resolved.starts_with(&home) || path.starts_with(&home) {
-            return Some(format!(
-                "{} is in the home directory {}, which the dev container can write",
-                resolved.display(),
-                home.display()
-            ));
-        }
-    }
-    let writable =
-        |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o002 != 0);
-    for p in [Some(resolved.as_path()), path.parent(), resolved.parent()]
-        .into_iter()
-        .flatten()
-    {
-        if writable(p) {
-            return Some(format!("{} is writable by anyone", p.display()));
-        }
-    }
-    None
-}
-
-/// The user's home, as the judge of what dev can write: `HOME`, absolute.
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+    /// the Compose plugin: Err why it is refused
+    pub compose: Result<Compose, String>,
+    /// `DOCKER_CONFIG`: root's, empty or not there
+    pub config: PathBuf,
+    /// `DOCKER_HOST`
+    pub host: String,
+    /// named in `SGW_DOCKER_HOST`
+    pub host_explicit: bool,
 }
 
 /// The candidates, unless the tests name their own.
@@ -114,13 +240,15 @@ fn candidates() -> Vec<PathBuf> {
     CANDIDATES.iter().map(PathBuf::from).collect()
 }
 
-/// sgw's plugin directories, unless the tests name their own.
-fn plugin_dir_list() -> Vec<PathBuf> {
+/// A list of directories, unless the tests name their own in `hook`.
+fn dir_list(_hook: &str, list: &[&str]) -> Vec<PathBuf> {
     #[cfg(feature = "test-hooks")]
-    if let Some(v) = std::env::var_os("SGW_TEST_DOCKER_PLUGIN_DIRS") {
-        return std::env::split_paths(&v).collect();
+    if let Some(v) = std::env::var_os(_hook) {
+        return std::env::split_paths(&v)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
     }
-    PLUGIN_DIRS.iter().map(PathBuf::from).collect()
+    list.iter().map(PathBuf::from).collect()
 }
 
 /// The docker to run: `explicit` (`SGW_DOCKER`) as named, else the first of `candidates` that is
@@ -128,7 +256,7 @@ fn plugin_dir_list() -> Vec<PathBuf> {
 pub fn choose(
     explicit: Option<&Path>,
     candidates: &[PathBuf],
-    home: Option<&Path>,
+    judge: &Judge,
 ) -> Result<(PathBuf, bool), String> {
     if let Some(p) = explicit {
         if !p.is_absolute() || !p.is_file() {
@@ -141,7 +269,7 @@ pub fn choose(
     }
     let mut refused = Vec::new();
     for c in candidates.iter().filter(|c| c.is_file()) {
-        match untrusted(c, home) {
+        match judge.untrusted(c) {
             None => return Ok((c.clone(), false)),
             Some(why) => refused.push(format!("{}: {why}", c.display())),
         }
@@ -153,166 +281,212 @@ pub fn choose(
     Err(tf("sgw.docker.untrusted", &[("why", &refused.join("; "))]))
 }
 
-/// The plugin directories to name for `docker` (resolved): the `cli-plugins` beside its `bin`
-/// (the app bundle's), then `listed`; each only when it is there and trusted, or when the
-/// operator named this docker and it is the one beside it.
-pub fn plugin_dirs(
+/// How `docker compose` runs with `docker` (resolved): the first `docker-compose` in the CLI's
+/// own `system` directories, as docker would find it with an empty configuration, judged like
+/// docker; else the first in `listed` (and the `cli-plugins` beside docker's `bin`: the app
+/// bundle's) that is trusted, by its path. A docker the operator named takes the plugins beside
+/// it and in the system directories as they are.
+pub fn compose_plugin(
     docker: &Path,
     explicit: bool,
+    system: &[PathBuf],
     listed: &[PathBuf],
-    home: Option<&Path>,
-) -> Vec<PathBuf> {
+    judge: &Judge,
+) -> Result<Compose, String> {
+    let plugin = |d: &Path| Some(d.join("docker-compose")).filter(|p| p.is_file());
+    if let Some(found) = system.iter().find_map(|d| plugin(d)) {
+        return match judge.untrusted(&found) {
+            Some(why) if !explicit => Err(tf(
+                "sgw.docker.compose_untrusted",
+                &[("path", &found.display().to_string()), ("why", &why)],
+            )),
+            _ => Ok(Compose::Docker(found)),
+        };
+    }
     let beside = docker
         .parent()
         .and_then(Path::parent)
         .map(|d| d.join("cli-plugins"));
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(b) = beside.filter(|b| b.is_dir()) {
-        if explicit || untrusted(&b, home).is_none() {
-            dirs.push(b);
+    if let Some(p) = beside.as_deref().and_then(plugin) {
+        if explicit || judge.untrusted(&p).is_none() {
+            return Ok(Compose::Plugin(p));
         }
     }
-    for d in listed {
-        if d.is_dir() && untrusted(d, home).is_none() && !dirs.contains(d) {
-            dirs.push(d.clone());
-        }
-    }
-    dirs
-}
-
-/// The Compose plugin docker would run, given sgw's plugin directories: the first
-/// `docker-compose` in them, then in the CLI's own list. Err: it is not to be trusted.
-pub fn compose_plugin(
-    dirs: &[PathBuf],
-    system: &[PathBuf],
-    explicit: bool,
-    home: Option<&Path>,
-) -> Result<Option<PathBuf>, String> {
-    let Some(found) = dirs
+    Ok(listed
         .iter()
-        .chain(system)
-        .map(|d| d.join("docker-compose"))
-        .find(|p| p.is_file())
-    else {
-        return Ok(None);
+        .filter_map(|d| plugin(d))
+        .find(|p| judge.untrusted(p).is_none())
+        .map(Compose::Plugin)
+        .unwrap_or(Compose::Missing))
+}
+
+/// `DOCKER_CONFIG` for docker: the first of `candidates` only root can have made (owned by root
+/// and writable by no one else, or not there under such a directory) that holds nothing.
+pub fn empty_config(candidates: &[PathBuf]) -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let roots = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
     };
-    match untrusted(&found, home) {
-        Some(why) if !explicit => Err(tf(
-            "sgw.docker.compose_untrusted",
-            &[("path", &found.display().to_string()), ("why", &why)],
-        )),
-        _ => Ok(Some(found)),
+    for c in candidates {
+        let ok = match std::fs::symlink_metadata(c) {
+            Ok(_) => roots(c) && std::fs::read_dir(c).is_ok_and(|mut d| d.next().is_none()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => c.parent().is_some_and(roots),
+            Err(_) => false,
+        };
+        if ok {
+            return Ok(c.clone());
+        }
     }
+    let list: Vec<String> = candidates.iter().map(|c| c.display().to_string()).collect();
+    Err(tf(
+        "sgw.docker.no_empty_config",
+        &[("candidates", &list.join(", "))],
+    ))
 }
 
-/// The docker of this host, resolved as above.
-pub fn resolve() -> Result<DockerBin, String> {
-    let home = home();
-    let explicit = std::env::var_os("SGW_DOCKER")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let (named, explicit) = choose(explicit.as_deref(), &candidates(), home.as_deref())?;
-    let path = named.canonicalize().unwrap_or_else(|_| named.clone());
-    let plugin_dirs = plugin_dirs(&path, explicit, &plugin_dir_list(), home.as_deref());
-    let system: Vec<PathBuf> = SYSTEM_PLUGIN_DIRS.iter().map(PathBuf::from).collect();
-    let compose = compose_plugin(&plugin_dirs, &system, explicit, home.as_deref());
-    Ok(DockerBin {
-        named,
-        path,
-        explicit,
-        plugin_dirs,
-        compose,
-    })
+/// The endpoint a context named `name` has in the configuration at `cfg`.
+fn context_host(cfg: &Path, name: &str) -> Result<String, String> {
+    use sha2::Digest;
+    let id = hex::encode(sha2::Sha256::digest(name.as_bytes()));
+    let meta = cfg.join("contexts/meta").join(id).join("meta.json");
+    let text = std::fs::read_to_string(&meta)
+        .map_err(|e| format!("context {name}: {}: {e}", meta.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("context {name}: {e}"))?;
+    v.pointer("/Endpoints/docker/Host")
+        .and_then(|h| h.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("context {name} names no docker endpoint"))
 }
 
-/// The user's Docker configuration directory: `DOCKER_CONFIG`, else `~/.docker`.
+/// The daemon docker is to reach, read once: `explicit` (`SGW_DOCKER_HOST`) as it is; else
+/// `DOCKER_HOST`, else the current context (`DOCKER_CONTEXT`, else the user's `config.json` in
+/// `cfg`), else the default socket. Only a `unix://` socket is taken, outside the home and the
+/// shared directories, or Docker Desktop's own socket in the home (`~/.docker/run/docker.sock`);
+/// it is returned as resolved. Err: what to tell the operator.
+pub fn endpoint(
+    explicit: Option<&str>,
+    docker_host: Option<&str>,
+    context: Option<&str>,
+    cfg: Option<&Path>,
+    judge: &Judge,
+) -> Result<(String, bool), String> {
+    if let Some(h) = explicit {
+        return Ok((h.to_string(), true));
+    }
+    let context = context.map(str::to_string).or_else(|| {
+        let text = std::fs::read_to_string(cfg?.join("config.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+        v.get("currentContext")?.as_str().map(str::to_string)
+    });
+    let raw = match (docker_host, context.as_deref()) {
+        (Some(h), _) => h.to_string(),
+        (None, None | Some("") | Some("default")) => DEFAULT_HOST.to_string(),
+        (None, Some(name)) => {
+            let Some(cfg) = cfg else {
+                return Err(tf(
+                    "sgw.docker.host_bad",
+                    &[
+                        ("host", name),
+                        ("why", "no Docker configuration to read it from"),
+                    ],
+                ));
+            };
+            context_host(cfg, name)
+                .map_err(|e| tf("sgw.docker.host_bad", &[("host", name), ("why", &e)]))?
+        }
+    };
+    let bad = |why: &str| tf("sgw.docker.host_bad", &[("host", &raw), ("why", why)]);
+    let Some(path) = raw.strip_prefix("unix://").map(PathBuf::from) else {
+        return Err(bad(
+            "only a unix:// socket is reached without SGW_DOCKER_HOST",
+        ));
+    };
+    if !path.is_absolute() {
+        return Err(bad("not an absolute path"));
+    }
+    let resolved = canon(&path);
+    if std::fs::symlink_metadata(&resolved).is_ok() {
+        use std::os::unix::fs::FileTypeExt;
+        if !std::fs::metadata(&resolved).is_ok_and(|m| m.file_type().is_socket()) {
+            return Err(bad("not a socket"));
+        }
+    }
+    // Docker Desktop's socket is in the home; that exact one, as a socket, is taken
+    if let Some(home) = judge.home_of(&path) {
+        if resolved == home.join(".docker/run/docker.sock") {
+            return Ok((format!("unix://{}", resolved.display()), false));
+        }
+    }
+    if let Some(why) = judge.untrusted(&path) {
+        return Err(bad(&why));
+    }
+    Ok((format!("unix://{}", resolved.display()), false))
+}
+
+/// The user's Docker configuration directory: `DOCKER_CONFIG`, else `~/.docker`. Read only for
+/// the current context's endpoint.
 fn user_config_dir() -> Option<PathBuf> {
     std::env::var_os("DOCKER_CONFIG")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| home().map(|h| h.join(".docker")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|h| h.join(".docker"))
+        })
 }
 
-/// sgw's own directory for its Docker configuration; removed when dropped.
-#[derive(Debug)]
-pub struct ConfigDir(PathBuf);
-
-impl ConfigDir {
-    pub fn path(&self) -> &Path {
-        &self.0
+/// The docker of this host, resolved as above.
+pub fn resolve() -> Result<DockerBin, String> {
+    let judge = Judge::here();
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let explicit = env("SGW_DOCKER").map(PathBuf::from);
+    let (named, explicit) = choose(explicit.as_deref(), &candidates(), &judge)?;
+    if explicit && judge.untrusted(&named).is_some() {
+        // said once a run: one command makes several
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!(
+                "{}",
+                tf(
+                    "sgw.docker.explicit_unprotected",
+                    &[("path", &named.display().to_string())]
+                )
+            )
+        });
     }
-}
-
-impl Drop for ConfigDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// A new directory for sgw's Docker configuration, by a name no one had (made, never reused:
-/// one already there fails), 0700, in the temporary directory (a per-user one on macOS), or in
-/// `/tmp` when that is in the home.
-fn private_dir(home: Option<&Path>) -> std::io::Result<ConfigDir> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut base = std::env::temp_dir();
-    let canon = base.canonicalize().unwrap_or_else(|_| base.clone());
-    if home.is_some_and(|h| canon.starts_with(h.canonicalize().unwrap_or_else(|_| h.to_path_buf())))
-    {
-        base = PathBuf::from("/tmp");
-    }
-    let mut r = [0u8; 8];
-    getrandom::fill(&mut r).map_err(std::io::Error::other)?;
-    let dir = base.join(format!(
-        "sgw-docker-{}-{}",
-        std::process::id(),
-        hex::encode(r)
-    ));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(ConfigDir(dir))
-}
-
-/// Writes `dir/config.json` (a new directory): `plugin_dirs` as the only extra plugin
-/// directories, and the current context of the user's configuration in `user`, its `contexts`
-/// linked in so the context still reaches the same daemon. Nothing else of the user's file is
-/// carried over.
-pub fn write_config(
-    dir: &Path,
-    user: Option<&Path>,
-    plugin_dirs: &[PathBuf],
-) -> std::io::Result<()> {
-    let mut cfg = serde_json::Map::new();
-    cfg.insert(
-        "cliPluginsExtraDirs".into(),
-        plugin_dirs
-            .iter()
-            .map(|d| serde_json::Value::String(d.display().to_string()))
-            .collect(),
+    let path = canon(&named);
+    let compose = compose_plugin(
+        &path,
+        explicit,
+        &dir_list("SGW_TEST_SYSTEM_PLUGIN_DIRS", SYSTEM_PLUGIN_DIRS),
+        &dir_list("SGW_TEST_DOCKER_PLUGIN_DIRS", PLUGIN_DIRS),
+        &judge,
     );
-    let context = user
-        .and_then(|u| std::fs::read_to_string(u.join("config.json")).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("currentContext")?.as_str().map(str::to_string))
-        .filter(|c| !c.is_empty());
-    if let Some(c) = context {
-        cfg.insert("currentContext".into(), c.into());
-    }
-    std::fs::write(dir.join("config.json"), serde_json::to_vec_pretty(&cfg)?)?;
-    if let Some(contexts) = user.map(|u| u.join("contexts")).filter(|c| c.is_dir()) {
-        std::os::unix::fs::symlink(contexts, dir.join("contexts"))?;
-    }
-    Ok(())
-}
-
-/// sgw's Docker configuration directory, written for `plugin_dirs`.
-pub fn config_dir(plugin_dirs: &[PathBuf]) -> Result<ConfigDir, String> {
-    let said = |e: std::io::Error| tf("sgw.docker.config_dir", &[("error", &e.to_string())]);
-    let dir = private_dir(home().as_deref()).map_err(said)?;
-    write_config(dir.path(), user_config_dir().as_deref(), plugin_dirs).map_err(said)?;
-    Ok(dir)
+    let config = empty_config(&dir_list("SGW_TEST_EMPTY_CONFIG", EMPTY_CONFIG))?;
+    let (host, host_explicit) = endpoint(
+        env("SGW_DOCKER_HOST").as_deref(),
+        env("DOCKER_HOST").as_deref(),
+        env("DOCKER_CONTEXT").as_deref(),
+        user_config_dir().as_deref(),
+        &judge,
+    )?;
+    Ok(DockerBin {
+        named,
+        path,
+        explicit,
+        compose,
+        config,
+        host,
+        host_explicit,
+    })
 }
 
 impl DockerBin {
-    /// The line `sgw check` says: which docker, and which Compose plugin.
+    /// The line `sgw check` says: which docker, Compose plugin and daemon.
     pub fn describe(&self) -> String {
         let docker = if self.named == self.path {
             self.path.display().to_string()
@@ -325,13 +499,23 @@ impl DockerBin {
             "fixed path"
         };
         let compose = match &self.compose {
-            Ok(Some(p)) => p.display().to_string(),
-            Ok(None) => "none found".to_string(),
+            Ok(Compose::Docker(p)) | Ok(Compose::Plugin(p)) => p.display().to_string(),
+            Ok(Compose::Missing) => "none found".to_string(),
             Err(e) => e.clone(),
+        };
+        let host = if self.host_explicit {
+            format!("{} (SGW_DOCKER_HOST)", self.host)
+        } else {
+            self.host.clone()
         };
         tf(
             "sgw.docker.using",
-            &[("docker", &docker), ("how", how), ("compose", &compose)],
+            &[
+                ("docker", &docker),
+                ("how", how),
+                ("compose", &compose),
+                ("host", &host),
+            ],
         )
     }
 }
@@ -347,6 +531,13 @@ mod tests {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    fn judge(home: &Path) -> Judge {
+        Judge {
+            homes: vec![home.to_path_buf()],
+            shared: vec![],
+        }
+    }
+
     /// The first candidate that is there and trusted; PATH plays no part.
     #[test]
     fn the_first_trusted_candidate_is_chosen() {
@@ -356,7 +547,7 @@ mod tests {
         let sys = t.path().join("sys/docker");
         exe(&sys);
         let missing = t.path().join("nowhere/docker");
-        let (p, explicit) = choose(None, &[missing, sys.clone()], Some(&home)).unwrap();
+        let (p, explicit) = choose(None, &[missing, sys.clone()], &judge(&home)).unwrap();
         assert_eq!(p, sys);
         assert!(!explicit);
     }
@@ -372,7 +563,7 @@ mod tests {
         let link = t.path().join("usr-local-bin/docker");
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&planted, &link).unwrap();
-        let e = choose(None, std::slice::from_ref(&link), Some(&home)).unwrap_err();
+        let e = choose(None, std::slice::from_ref(&link), &judge(&home)).unwrap_err();
         assert!(
             e.contains(&link.display().to_string())
                 && e.contains("home directory")
@@ -382,20 +573,52 @@ mod tests {
         let sys = t.path().join("app/bin/docker");
         exe(&sys);
         assert_eq!(
-            choose(None, &[link, sys.clone()], Some(&home)).unwrap().0,
+            choose(None, &[link, sys.clone()], &judge(&home)).unwrap().0,
             sys
         );
     }
 
-    /// A docker in a directory anyone can write is refused.
+    /// A docker in a directory anyone can write, below one anyone can rename things in, or in a
+    /// directory Docker Desktop shares, is refused; with no home known, everything is.
     #[test]
-    fn a_candidate_in_a_world_writable_directory_is_refused() {
+    fn what_anyone_or_a_container_can_write_is_refused() {
         let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
         let open = t.path().join("open");
         exe(&open.join("docker"));
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let e = choose(None, &[open.join("docker")], None).unwrap_err();
+        let e = choose(None, &[open.join("docker")], &judge(&home)).unwrap_err();
         assert!(e.contains("writable by anyone"), "{e}");
+
+        let up = t.path().join("up");
+        exe(&up.join("a/bin/docker"));
+        std::fs::set_permissions(&up, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let e = choose(None, &[up.join("a/bin/docker")], &judge(&home)).unwrap_err();
+        assert!(
+            e.contains(&format!("{} is writable by anyone", up.display())),
+            "{e}"
+        );
+        // sticky above (as /tmp is): nobody else can rename what is ours there
+        std::fs::set_permissions(&up, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        assert!(choose(None, &[up.join("a/bin/docker")], &judge(&home)).is_ok());
+
+        let shared = t.path().join("shared");
+        exe(&shared.join("bin/docker"));
+        let j = Judge {
+            homes: vec![home.clone()],
+            shared: vec![shared.clone()],
+        };
+        let e = choose(None, &[shared.join("bin/docker")], &j).unwrap_err();
+        assert!(e.contains("shares with containers"), "{e}");
+
+        let sys = t.path().join("sys/docker");
+        exe(&sys);
+        let none = Judge {
+            homes: vec![],
+            shared: vec![],
+        };
+        let e = choose(None, std::slice::from_ref(&sys), &none).unwrap_err();
+        assert!(e.contains("home directory to judge it by"), "{e}");
     }
 
     /// SGW_DOCKER is the operator's choice, in the home too; it must be an absolute path to a
@@ -406,119 +629,211 @@ mod tests {
         let home = t.path().join("home");
         let mine = home.join(".docker/bin/docker");
         exe(&mine);
-        assert_eq!(choose(Some(&mine), &[], Some(&home)).unwrap(), (mine, true));
-        let e = choose(Some(Path::new("docker")), &[], None).unwrap_err();
+        assert_eq!(
+            choose(Some(&mine), &[], &judge(&home)).unwrap(),
+            (mine, true)
+        );
+        let e = choose(Some(Path::new("docker")), &[], &judge(&home)).unwrap_err();
         assert!(e.contains("SGW_DOCKER=docker"), "{e}");
-        let e = choose(None, &[t.path().join("none/docker")], None).unwrap_err();
+        let e = choose(None, &[t.path().join("none/docker")], &judge(&home)).unwrap_err();
         assert!(
             e.contains("none/docker") && e.contains("PATH") && e.contains("SGW_DOCKER"),
             "{e}"
         );
     }
 
-    /// Only trusted plugin directories are named: the app bundle's beside its docker and the
-    /// listed ones, never one in the home, unless the operator named a docker there.
-    #[test]
-    fn plugin_directories_in_the_home_are_not_named() {
-        let t = tempfile::tempdir().unwrap();
-        let home = t.path().join("home");
-        let app = t.path().join("Docker.app/Contents/Resources");
-        exe(&app.join("bin/docker"));
-        std::fs::create_dir_all(app.join("cli-plugins")).unwrap();
-        let brew = t.path().join("brew/lib/docker/cli-plugins");
-        std::fs::create_dir_all(&brew).unwrap();
-        let in_home = home.join(".docker/cli-plugins");
-        std::fs::create_dir_all(&in_home).unwrap();
-        let dirs = plugin_dirs(
-            &app.join("bin/docker"),
-            false,
-            &[in_home.clone(), brew.clone(), t.path().join("absent")],
-            Some(&home),
-        );
-        assert_eq!(dirs, vec![app.join("cli-plugins"), brew]);
-        // a docker the operator named in the home: the plugins beside it come with it
-        exe(&home.join(".docker/bin/docker"));
-        let dirs = plugin_dirs(&home.join(".docker/bin/docker"), true, &[], Some(&home));
-        assert_eq!(dirs, vec![in_home]);
-    }
-
-    /// The Compose plugin docker would find: sgw's directories first, then the system's; one
-    /// that resolves into the home is refused unless the operator named the docker.
+    /// Compose: the system directories' plugin through docker, judged like docker; else a
+    /// trusted one beside docker or listed, by its path; never one in the home unless the
+    /// operator named a docker there.
     #[test]
     fn the_compose_plugin_is_judged_like_docker() {
         let t = tempfile::tempdir().unwrap();
         let home = t.path().join("home");
+        let j = judge(&home);
         let planted = home.join(".docker/cli-plugins/docker-compose");
         exe(&planted);
+        let docker = t.path().join("Docker.app/Contents/Resources/bin/docker");
+        exe(&docker);
         let sys = t.path().join("sys");
+        let empty = t.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        // nothing anywhere
+        assert_eq!(
+            compose_plugin(&docker, false, &[], &[], &j),
+            Ok(Compose::Missing)
+        );
+        // only in the home: never found
+        let in_home = home.join(".docker/cli-plugins");
+        assert_eq!(
+            compose_plugin(&docker, false, &[], std::slice::from_ref(&in_home), &j),
+            Ok(Compose::Missing)
+        );
+        // a listed trusted one, by its path
+        let brew = t.path().join("brew");
+        exe(&brew.join("docker-compose"));
+        assert_eq!(
+            compose_plugin(
+                &docker,
+                false,
+                std::slice::from_ref(&empty),
+                &[in_home.clone(), brew.clone()],
+                &j
+            ),
+            Ok(Compose::Plugin(brew.join("docker-compose")))
+        );
+        // the app bundle's, beside docker, first
+        let bundle = t
+            .path()
+            .join("Docker.app/Contents/Resources/cli-plugins/docker-compose");
+        exe(&bundle);
+        assert_eq!(
+            compose_plugin(&docker, false, &[], std::slice::from_ref(&brew), &j),
+            Ok(Compose::Plugin(bundle))
+        );
+        // the system's, through docker; one there linking into the home is refused
         std::fs::create_dir_all(&sys).unwrap();
         std::os::unix::fs::symlink(&planted, sys.join("docker-compose")).unwrap();
-        let ours = t.path().join("ours");
+        let e = compose_plugin(&docker, false, std::slice::from_ref(&sys), &[], &j).unwrap_err();
+        assert!(e.contains("home directory"), "{e}");
         assert_eq!(
-            compose_plugin(std::slice::from_ref(&ours), &[], false, Some(&home)),
-            Ok(None)
+            compose_plugin(&docker, true, std::slice::from_ref(&sys), &[], &j),
+            Ok(Compose::Docker(sys.join("docker-compose")))
         );
-        let e = compose_plugin(
-            std::slice::from_ref(&ours),
-            std::slice::from_ref(&sys),
-            false,
-            Some(&home),
+    }
+
+    /// DOCKER_CONFIG is a directory only root can have made and that holds nothing, or one that
+    /// is not there under such a directory; one of the user's never is.
+    #[test]
+    fn the_docker_config_is_root_s_and_empty() {
+        let t = tempfile::tempdir().unwrap();
+        let mine = t.path().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        let e = empty_config(&[mine.clone(), mine.join("absent")]).unwrap_err();
+        assert!(e.contains(&mine.display().to_string()), "{e}");
+        // "/" is root's and writable by no one else, here and on CI
+        assert_eq!(
+            empty_config(&[mine, PathBuf::from("/sgw-surely-not-there")]).unwrap(),
+            PathBuf::from("/sgw-surely-not-there")
+        );
+        // root's but not empty
+        assert!(empty_config(&[PathBuf::from("/usr")]).is_err());
+    }
+
+    fn socket(p: &Path) -> std::os::unix::net::UnixListener {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::os::unix::net::UnixListener::bind(p).unwrap()
+    }
+
+    fn context(cfg: &Path, name: &str, host: &str) {
+        use sha2::Digest;
+        let id = hex::encode(sha2::Sha256::digest(name.as_bytes()));
+        let dir = cfg.join("contexts/meta").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("meta.json"),
+            format!(r#"{{"Name":"{name}","Endpoints":{{"docker":{{"Host":"{host}"}}}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("config.json"),
+            format!(r#"{{"currentContext":"{name}"}}"#),
+        )
+        .unwrap();
+    }
+
+    /// The daemon: a context rewritten to tcp:// or ssh://, a socket elsewhere in the home, or
+    /// anything not a socket is refused; Docker Desktop's socket and a system one are taken;
+    /// SGW_DOCKER_HOST names any.
+    #[test]
+    fn only_a_trusted_unix_socket_is_reached() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let cfg = home.join(".docker");
+        let j = judge(&home);
+        // none named: the default, as resolved
+        assert_eq!(
+            endpoint(None, None, None, None, &j).unwrap(),
+            (
+                format!(
+                    "unix://{}",
+                    canon(Path::new("/var/run/docker.sock")).display()
+                ),
+                false
+            )
+        );
+        for h in ["tcp://10.0.0.5:2375", "ssh://me@elsewhere"] {
+            context(&cfg, "desktop-linux", h);
+            let e = endpoint(None, None, None, Some(&cfg), &j).unwrap_err();
+            assert!(e.contains(h) && e.contains("SGW_DOCKER_HOST"), "{e}");
+            let e = endpoint(None, Some(h), None, None, &j).unwrap_err();
+            assert!(e.contains(h), "{e}");
+        }
+        // Docker Desktop's own socket, through its context or the /var/run link
+        let desktop = cfg.join("run/docker.sock");
+        let _l = socket(&desktop);
+        context(
+            &cfg,
+            "desktop-linux",
+            &format!("unix://{}", desktop.display()),
+        );
+        let want = format!("unix://{}", canon(&desktop).display());
+        assert_eq!(endpoint(None, None, None, Some(&cfg), &j).unwrap().0, want);
+        let link = t.path().join("var-run/docker.sock");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&desktop, &link).unwrap();
+        assert_eq!(
+            endpoint(
+                None,
+                Some(&format!("unix://{}", link.display())),
+                None,
+                None,
+                &j
+            )
+            .unwrap()
+            .0,
+            want
+        );
+        // another socket in the home (dev's)
+        let other = home.join("evil/docker.sock");
+        let _o = socket(&other);
+        let e = endpoint(
+            None,
+            Some(&format!("unix://{}", other.display())),
+            None,
+            None,
+            &j,
         )
         .unwrap_err();
         assert!(e.contains("home directory"), "{e}");
-        assert!(compose_plugin(&[], std::slice::from_ref(&sys), true, Some(&home)).is_ok());
-        exe(&ours.join("docker-compose"));
-        assert_eq!(
-            compose_plugin(std::slice::from_ref(&ours), &[sys], false, Some(&home)),
-            Ok(Some(ours.join("docker-compose")))
-        );
-    }
-
-    /// sgw's config.json names only sgw's plugin directories and the user's current context;
-    /// the user's own plugin directories, credential helpers and hooks are not carried over.
-    #[test]
-    fn the_config_keeps_the_context_and_nothing_else_of_the_user_s() {
-        let t = tempfile::tempdir().unwrap();
-        let user = t.path().join("user");
-        std::fs::create_dir_all(user.join("contexts/meta")).unwrap();
-        std::fs::write(
-            user.join("config.json"),
-            r#"{"currentContext":"desktop-linux","cliPluginsExtraDirs":["/home/me/planted"],"credsStore":"desktop","plugins":{"x":{"hooks":"exec"}}}"#,
+        // a socket outside the home; a file that is no socket
+        let sys = t.path().join("run/docker.sock");
+        let _s = socket(&sys);
+        assert!(endpoint(
+            None,
+            Some(&format!("unix://{}", sys.display())),
+            None,
+            None,
+            &j
         )
-        .unwrap();
-        let dir = t.path().join("sgw");
-        std::fs::create_dir_all(&dir).unwrap();
-        write_config(&dir, Some(&user), &[PathBuf::from("/app/cli-plugins")]).unwrap();
-        let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
-                .unwrap();
+        .is_ok());
+        let file = t.path().join("run/file");
+        std::fs::write(&file, "").unwrap();
+        let e = endpoint(
+            None,
+            Some(&format!("unix://{}", file.display())),
+            None,
+            None,
+            &j,
+        )
+        .unwrap_err();
+        assert!(e.contains("not a socket"), "{e}");
+        // DOCKER_CONTEXT over config.json; an unknown context is an error
+        let e = endpoint(None, None, Some("nope"), Some(&cfg), &j).unwrap_err();
+        assert!(e.contains("nope"), "{e}");
+        // the operator's own choice
         assert_eq!(
-            v,
-            serde_json::json!({"cliPluginsExtraDirs":["/app/cli-plugins"],"currentContext":"desktop-linux"})
+            endpoint(Some("tcp://10.0.0.5:2375"), None, None, Some(&cfg), &j).unwrap(),
+            ("tcp://10.0.0.5:2375".to_string(), true)
         );
-        assert_eq!(
-            std::fs::read_link(dir.join("contexts")).unwrap(),
-            user.join("contexts")
-        );
-        // with no user configuration: no context, no link
-        let dir = t.path().join("sgw2");
-        std::fs::create_dir_all(&dir).unwrap();
-        write_config(&dir, None, &[]).unwrap();
-        let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(v, serde_json::json!({"cliPluginsExtraDirs":[]}));
-        assert!(std::fs::symlink_metadata(dir.join("contexts")).is_err());
-    }
-
-    /// sgw's directory is made for this user alone, and goes when sgw is done.
-    #[test]
-    fn the_private_directory_is_this_user_s_alone() {
-        let dir = private_dir(None).unwrap();
-        let path = dir.path().to_path_buf();
-        let m = std::fs::symlink_metadata(&path).unwrap();
-        assert_eq!(m.permissions().mode() & 0o777, 0o700);
-        drop(dir);
-        assert!(!path.exists());
     }
 }

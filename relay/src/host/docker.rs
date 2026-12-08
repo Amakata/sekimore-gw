@@ -454,56 +454,68 @@ struct Stack {
 }
 
 pub struct Docker {
-    /// #790: the docker to run and sgw's `DOCKER_CONFIG` for it, or why there is none. Said
-    /// when docker is first needed, so a command that needs none still runs
-    bin: Result<(DockerBin, docker_bin::ConfigDir), String>,
+    /// #790: the docker to run and how, or why there is none. Said when docker is first
+    /// needed, so a command that needs none still runs
+    bin: Result<DockerBin, String>,
     pub compose_dir: PathBuf,
 }
 
 impl Docker {
     pub fn new(compose_dir: PathBuf) -> Self {
-        let bin = docker_bin::resolve().and_then(|b| {
-            let config = docker_bin::config_dir(&b.plugin_dirs)?;
-            Ok((b, config))
-        });
-        Docker { bin, compose_dir }
+        Docker {
+            bin: docker_bin::resolve(),
+            compose_dir,
+        }
     }
 
-    /// #790: which docker and Compose plugin are run, for `sgw check`; Err why none is.
+    /// #790: which docker, Compose plugin and daemon are used, for `sgw check`; Err why none is.
     pub fn describe(&self) -> Result<String, String> {
         self.bin
             .as_ref()
-            .map(|(b, _)| b.describe())
+            .map(DockerBin::describe)
             .map_err(Clone::clone)
     }
 
     /// The docker run, for messages.
     fn bin(&self) -> String {
         match &self.bin {
-            Ok((b, _)) => b.path.display().to_string(),
+            Ok(b) => b.path.display().to_string(),
             Err(_) => "docker".to_string(),
         }
     }
 
-    /// docker with `args`. #790: never one found on PATH, never with the user's Docker
-    /// configuration (its plugin directories are the home's); a `compose` whose plugin is not
-    /// to be trusted is refused here.
+    /// docker with `args`. #790: never one found on PATH; with no Docker configuration of the
+    /// user's (an empty one of root's), the system's PATH, and the daemon read once; `compose`
+    /// through the plugin judged trusted, by its path when docker would not find it.
     fn command<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> anyhow::Result<Command> {
-        let (bin, config) = self.bin.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-        if args.first().is_some_and(|a| a.as_ref() == "compose") {
-            if let Err(e) = &bin.compose {
-                bail!("{e}");
+        let bin = self.bin.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let compose = args.first().is_some_and(|a| a.as_ref() == "compose");
+        let mut c = match (&bin.compose, compose) {
+            (Err(e), true) => bail!("{e}"),
+            (Ok(docker_bin::Compose::Plugin(p)), true) => {
+                // standalone: the plugin takes compose's arguments without the word
+                let mut c = Command::new(p);
+                c.args(&args[1..]);
+                c
             }
-        }
-        let mut c = Command::new(&bin.path);
-        c.env("DOCKER_CONFIG", config.path());
+            _ => {
+                let mut c = Command::new(&bin.path);
+                c.args(args);
+                c
+            }
+        };
+        c.env("DOCKER_CONFIG", &bin.config)
+            .env("DOCKER_HOST", &bin.host)
+            .env("PATH", docker_bin::CHILD_PATH)
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_TLS_VERIFY")
+            .env_remove("DOCKER_CERT_PATH");
         // The Docker CLI's "What's next: Try Docker Debug…" hint after `docker exec` landed in
         // the middle of relay:verify's output (base #102)
         c.env("DOCKER_CLI_HINTS", "false");
         // never the project as the working directory: a `provider:` of type `sh` runs
         // `./compose` from it, and dev can write there. Every path sgw gives docker is absolute
         c.current_dir("/");
-        c.args(args);
         Ok(c)
     }
 
@@ -1402,7 +1414,7 @@ impl Docker {
             println!("before:  {}", self.inspect(&st.gateway, "{{.Image}}")?);
             let rc = self.run(&["pull".into(), image.clone()])?;
             if rc != 0 {
-                bail!("docker pull {image} failed");
+                bail!(tf("sgw.docker.pull_failed", &[("image", image.as_str())]));
             }
             pulled.push(image.clone());
             // #632: `--remove-orphans` takes away the containers of this compose project whose
