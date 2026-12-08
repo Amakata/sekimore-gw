@@ -1627,7 +1627,7 @@ pub fn command_line() -> String {
     out.join(" ")
 }
 
-fn quote(a: &str) -> String {
+pub(super) fn quote(a: &str) -> String {
     if !a.is_empty()
         && a.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_./=:@,+".contains(c))

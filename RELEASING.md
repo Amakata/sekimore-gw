@@ -13,7 +13,8 @@ of the same tag) and, later, the `sgw` binaries. One version number, `relay/Carg
    relay, the base and sgw (`tools/tests/changelog_style.rs` holds the shape)
 3. Move the base's pins to the new version: `ARG SEKIMORE_GW_IMAGE` in `base/Dockerfile`, the
    template's compose, relay overlay and Dockerfile (`relay/templates/devcontainer/`), the READMEs under
-   `base/`, and the `reviewed-up-to` marker of `UPGRADING.md` / `UPGRADING.ja.md` after
+   `base/`, the pinned install line of `README.md` / `README.ja.md` (`releases/download/vX.Y.Z/install.sh
+   | sh -s -- --version X.Y.Z`: `releases/latest/` is the newest stable release's script, #800), and the `reviewed-up-to` marker of `UPGRADING.md` / `UPGRADING.ja.md` after
    deciding whether the release asks anything of a project.
    `tools/tests/base_versions.rs` (`cargo test` in `tools/`) fails until every one of them says
    the version `relay/Cargo.toml` says. Copy the previous release's compose files

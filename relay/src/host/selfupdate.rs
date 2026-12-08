@@ -13,12 +13,17 @@ use anyhow::{bail, Context};
 
 use crate::i18n::{t, tf};
 
-/// The Releases page; `SGW_RELEASES_URL` points a test at a server of its own.
+/// The Releases page; `SGW_RELEASES_URL` points a test at a server of its own (test-hooks only:
+/// the host's environment can come from rc files dev can write, #800).
 pub fn releases_url() -> String {
-    std::env::var("SGW_RELEASES_URL")
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var("SGW_RELEASES_URL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://github.com/Amakata/sekimore-gw/releases".to_string())
+    {
+        return v;
+    }
+    "https://github.com/Amakata/sekimore-gw/releases".to_string()
 }
 
 /// The release asset built for this machine: the three install.sh knows.
@@ -173,7 +178,7 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
     let Some(target) = target() else {
         bail!(t("sgw.selfupdate.no_build"));
     };
-    let exe = std::env::current_exe().context("where this sgw runs from")?;
+    let exe = current_exe()?;
     let version = match version {
         Some(v) => v.to_string(),
         None => match newest_of_own_line()? {
@@ -187,6 +192,24 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
             }
         },
     };
+    // #800: sgw in a directory only root can write is replaced by the install script, under
+    // sudo; sgw never asks for sudo itself, and never puts the new one anywhere else
+    let dir = exe.parent().context("the binary has no parent directory")?;
+    // one the dev container could replace is said first, whether or not it is replaced here
+    if let Some(w) = super::exposure::sgw_warning() {
+        eprintln!("{w}");
+    }
+    if !writable(dir) {
+        return Err(RootDir(tf(
+            "sgw.selfupdate.root_dir",
+            &[
+                ("path", &exe.display().to_string()),
+                ("dir", &dir.display().to_string()),
+                ("install", &install_into(&version, dir)),
+            ],
+        ))
+        .into());
+    }
     let url = asset_url(&releases_url(), &version, target);
     println!("{}", tf("sgw.selfupdate.fetching", &[("url", &url)]));
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -273,8 +296,47 @@ pub fn already_updated() -> bool {
     std::env::var_os("SGW_SELF_UPDATED").is_some()
 }
 
+/// Where this sgw runs from, links resolved (#800): the file that is replaced, and judged.
 pub fn current_exe() -> anyhow::Result<PathBuf> {
-    std::env::current_exe().context("where this sgw runs from")
+    let exe = std::env::current_exe().context("where this sgw runs from")?;
+    Ok(exe.canonicalize().unwrap_or(exe))
+}
+
+/// #800: this sgw is in a directory only root can write; the message names the install script.
+/// `sgw update --apply` stops on it rather than going on with this sgw.
+#[derive(Debug)]
+pub struct RootDir(pub String);
+
+impl std::fmt::Display for RootDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RootDir {}
+
+/// Whether this user can create files in `dir`.
+pub(super) fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a NUL-terminated path alive for the call
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// install.sh for `version` into `dir`: its own choice of directory (`/usr/local/bin`, or
+/// `/opt/sgw/bin` where that is not root's alone) without `--to`.
+pub fn install_into(version: &str, dir: &Path) -> String {
+    let cmd = super::update::install_cmd(version);
+    if dir == Path::new("/usr/local/bin") || dir == Path::new("/opt/sgw/bin") {
+        cmd
+    } else {
+        format!(
+            "{cmd} --to {}",
+            super::approvals::quote(&dir.display().to_string())
+        )
+    }
 }
 
 #[cfg(test)]

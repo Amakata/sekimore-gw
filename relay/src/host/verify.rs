@@ -93,6 +93,13 @@ pub const ITEMS: &[Item] = &[
         run: volumes_own,
     },
     Item {
+        name: "host_programs",
+        title: "host: sgw and the programs it runs are where the dev container cannot replace them (#800)",
+        edges: &[],
+        applies: always,
+        run: host_programs,
+    },
+    Item {
         name: "webui_loopback",
         title: "host: the gateway's Web UI is published on loopback only",
         edges: &["operator.webui"],
@@ -227,6 +234,26 @@ pub const ITEMS: &[Item] = &[
         run: config_approval,
     },
 ];
+
+/// #800: sgw out of reach of the dev container and of anything running as the operator, and
+/// docker and `security` out of the dev container's. A warning: sgw runs from wherever it is.
+fn host_programs(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::exposure;
+    let mut said = false;
+    if let Some(w) = exposure::sgw_warning() {
+        ctx.warn(&w);
+        said = true;
+    }
+    let judge = super::docker_bin::Judge::here();
+    for l in exposure::program_findings(ctx.docker.docker_bin(), &judge) {
+        ctx.warn(&l);
+        said = true;
+    }
+    if !said {
+        ctx.ok("sgw is root's alone; docker and the tools it runs are outside the home");
+    }
+    Ok(())
+}
 
 /// #793: the configuration the gateway runs against the one approved on this host, and what
 /// config.yml would change: none approved fails, changes waiting warn.

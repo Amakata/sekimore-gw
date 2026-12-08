@@ -33,8 +33,6 @@ pub const GW_IMAGE: &str = "ghcr.io/amakata/sekimore-gw";
 pub const BASE_IMAGE: &str = "ghcr.io/amakata/sgw-devcontainer-base";
 /// The version this sgw moves a project to: its own.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const INSTALL: &str =
-    "curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh";
 
 const UPGRADING_EN: &str = include_str!("../../../UPGRADING.md");
 const UPGRADING_JA: &str = include_str!("../../../UPGRADING.ja.md");
@@ -643,10 +641,15 @@ pub fn upgrading_url(version: &str, lang: &str) -> String {
     format!("https://github.com/Amakata/sekimore-gw/blob/v{version}/{file}")
 }
 
-/// install.sh for one release: without `--version` it takes the newest, which may be a line the
-/// project is not on.
+/// install.sh of this sgw's release, installing `version`. Never `releases/latest/download/`:
+/// that is the newest stable release's script, which during a prerelease line is an older one;
+/// nor the script of `version`, which for one before 0.3.2-beta.9 installs into the home
+/// (#800). `-q` first: curl reads no `~/.curlrc`, which dev can write.
 pub fn install_cmd(version: &str) -> String {
-    format!("{INSTALL} -s -- --version {version}")
+    let v = version.trim_start_matches('v');
+    format!(
+        "curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{VERSION}/install.sh | sh -s -- --version {v}"
+    )
 }
 
 /// What `sgw update` moves a project to (#619).
@@ -1624,6 +1627,13 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             return Ok(1);
         }
     }
+    // #800: an sgw the dev container could replace, said once a run (self-update says it when
+    // it runs): an sgw before 0.3.2-beta.9 updated itself in the home and ran this one there
+    if opts.mode == Mode::Apply && (super::selfupdate::already_updated() || first.is_none()) {
+        if let Some(w) = super::exposure::sgw_warning() {
+            eprintln!("{w}");
+        }
+    }
     if opts.mode == Mode::Apply && !super::selfupdate::already_updated() {
         if let Some(v) = &first {
             println!(
@@ -1640,6 +1650,13 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 Ok(_) => {
                     let to = to_arg.map(|(arg, _)| arg.as_str());
                     return Err(super::selfupdate::reexec(&exe, to));
+                }
+                // #800: root's sgw is replaced by the install script; the command is run again
+                // after it, so nothing goes on with this sgw
+                Err(e) if e.downcast_ref::<super::selfupdate::RootDir>().is_some() => {
+                    eprintln!("{e}");
+                    eprintln!("{}", t("sgw.update.unchanged"));
+                    return Ok(1);
                 }
                 Err(e) if partial => eprintln!(
                     "{}",

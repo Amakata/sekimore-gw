@@ -468,6 +468,11 @@ impl Docker {
         }
     }
 
+    /// #800: the docker chosen, if any, for what `sgw verify` says about where it is.
+    pub fn docker_bin(&self) -> Option<&DockerBin> {
+        self.bin.as_ref().ok()
+    }
+
     /// #790: which docker, Compose plugin and daemon are used, for `sgw check`; Err why none is.
     pub fn describe(&self) -> Result<String, String> {
         self.bin
