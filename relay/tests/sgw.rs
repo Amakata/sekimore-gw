@@ -7240,6 +7240,58 @@ fn verify_fails_on_unapproved_settings_and_warns_on_approved_ones() {
     );
 }
 
+/// #785: compose.local.yml publishes the Web UI on the loopback with another host port
+/// (`127.0.0.1:8090:8080`, with `!override`): nothing is asked and verify is OK. On 0.0.0.0, or
+/// with no host address (`8090:8080`), it is asked. The fixtures are real `docker compose config`.
+#[test]
+fn the_web_ui_on_the_loopback_with_another_port_is_not_asked_and_wider_is() {
+    let item = "compose: settings that weaken isolation are approved on the host (#741)";
+    let f = fixture();
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "port-loopback.json")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("weaken isolation"), "{stderr}");
+    assert!(!stdout.contains("weaken isolation"), "{stdout}");
+    let ran = log(&f);
+    assert!(ran.contains(" up -d"), "{ran}");
+    assert!(oneshot_line(&ran, "add").is_none(), "{ran}");
+    fresh_log(&f);
+    let out = unsafe_cmd(&f, &["verify"], "port-loopback.json")
+        // docker reports the Web UI where compose.local.yml put it
+        .env("FAKE_PORT", "127.0.0.1:8090\\n")
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(stdout.contains(&format!("OK   {item}")), "{stdout}");
+    assert!(!stdout.contains("WARN: approved on this host"), "{stdout}");
+    assert!(!stdout.contains("beyond this host's loopback"), "{stdout}");
+    for (merged, line) in [
+        (
+            "port-any.json",
+            "  + sekimore-gw ports {\"host_ip\":\"0.0.0.0\",\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8090\",\"target\":8080}\n",
+        ),
+        (
+            "port-bare.json",
+            "  + sekimore-gw ports {\"mode\":\"ingress\",\"protocol\":\"tcp\",\"published\":\"8090\",\"target\":8080}\n",
+        ),
+    ] {
+        let f = fixture();
+        let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], merged)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{merged}: {stdout}{stderr}");
+        assert!(stderr.contains(line), "{merged}: {stderr}");
+        assert!(
+            stderr.contains("Nothing was done. Approve them with: sgw recreate --no-unlock --approve "),
+            "{merged}: {stderr}"
+        );
+        assert!(!log(&f).contains(" up -d"), "{merged}: {}", log(&f));
+    }
+}
+
 /// #741 decision 1: a row in the gateway's database is an approval only with the host's
 /// signature for this project. dev can write the database (a Rebuild runs compose.local.yml
 /// without sgw) and can compute the hash, but not the signature.
