@@ -7972,18 +7972,23 @@ const COMPOSE_031: &str = include_str!("../templates/history/0.3.1/docker-compos
 const RELAY_031: &str = include_str!("../templates/history/0.3.1/docker-compose.relay.yml");
 
 /// The real docker, when it has Compose (found before the fake goes first on PATH). These tests
-/// read the files with it, as sgw does; without it they say so and pass.
+/// read the files with it, as sgw does; without it they are skipped, or fail when
+/// `SEKIMORE_E2E_REQUIRED` is set, as CI and `mise run ci` set it.
 fn real_docker() -> Option<PathBuf> {
     let docker = std::env::var("PATH")
         .unwrap_or_default()
         .split(':')
         .map(|d| Path::new(d).join("docker"))
-        .find(|p| p.is_file())?;
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("docker"));
     let ok = Command::new(&docker)
         .args(["compose", "version"])
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
+        if std::env::var("SEKIMORE_E2E_REQUIRED").is_ok() {
+            panic!("no docker compose to read the files with");
+        }
         eprintln!("skipped: no docker compose here");
     }
     ok.then_some(docker)
@@ -8134,11 +8139,35 @@ fn a_record_of_a_template_this_sgw_does_not_have_compares_with_its_own_and_says_
     assert!(stderr.contains("depends_on"), "{stderr}");
     assert!(
         stderr.contains(&format!(
-            "  (compared with this version's files ({}): this sgw does not have the template \
-             sgw.toml names (0.2.99) with the shas it records, so some of these may be sgw's \
-             own changes since)",
+            "  (compared with this version's files ({}): the template sgw.toml names (0.2.99) \
+             is not one this sgw has with the shas it records at the gateway the files pin, so \
+             some of these may be sgw's own changes since)",
             env!("CARGO_PKG_VERSION")
         )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_older_release_named_under_a_newer_gateway_is_not_the_baseline() {
+    // sgw.toml (dev can write it) names 0.3.1, and 0.3.1's files run this version's gateway:
+    // the Web UI on every address is asked, not taken as sgw's
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    let v = env!("CARGO_PKG_VERSION");
+    project_031(
+        &f,
+        &COMPOSE_031.replace("sekimore-gw:0.3.1", &format!("sekimore-gw:{v}")),
+        "0.3.1",
+    );
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("  - sekimore-gw ports {\"host_ip\":\"127.0.0.1\""),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("(0.3.1) is not one this sgw has"),
         "{stderr}"
     );
 }

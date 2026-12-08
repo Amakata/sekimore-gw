@@ -1118,9 +1118,10 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
         let mut sgw_texts: Vec<String> = Vec::new();
         // #780: the stack's files are compared with the template the project was given, or what
         // sgw changed since reads as the project's. update --apply's next files are this
-        // version's, and so is their baseline. sgw.toml is in the workspace: dev can name an older
-        // release and write its files, and that release's settings are then not asked, as the
-        // pins it can write already make that release's gateway run
+        // version's, and so is their baseline. sgw.toml is in the workspace, and dev can name an
+        // older release in it: only one the files pin the gateway at is taken, so what goes
+        // unasked is that release's own files with that release's gateway (the pins, which dev
+        // can write, already choose the gateway), never an older file under a newer gateway
         let recorded = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
             .ok()
             .map(|t| super::sgwtoml::SgwToml::parse(&t));
@@ -1131,6 +1132,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 None
             } else {
                 super::history::given_template(&path, recorded.as_ref())
+                    .filter(|_| recorded.as_ref().is_some_and(|r| r.template == gw))
             };
             if !next && given.is_none() {
                 note = baseline_note(recorded.as_ref());
@@ -1934,7 +1936,12 @@ pub fn verify(docker: &Docker, project: &Project, gateway: &str) -> anyhow::Resu
         Err(e) => Some(format!("{e:#}")),
     };
     Ok(Said::Unapproved {
-        diff: u.diff.clone(),
+        diff: u
+            .diff
+            .iter()
+            .cloned()
+            .chain(u.note.as_deref().map(|n| n.trim().to_string()))
+            .collect(),
         how: format!("sgw recreate --approve {}", approve_arg(u)),
         unread,
     })
