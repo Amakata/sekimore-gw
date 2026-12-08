@@ -53,12 +53,14 @@ You need:
   `pid: host`: the rules that keep the dev container on the gateway live in the host's firewall
 - VS Code with the Dev Containers extension
 
-1. Install `sgw`, one binary at `~/.local/bin/sgw` (put that directory on your PATH). The script checks the sha256 the release
-   publishes; the [Releases page](https://github.com/Amakata/sekimore-gw/releases) has the same
-   archives to install by hand:
+1. Install `sgw`, one binary at `/usr/local/bin/sgw`, outside your home: sudo asks for your
+   password ([why](docs/template.md#sgw-lives-outside-your-home)). The script checks the sha256
+   the release publishes; the [Releases page](https://github.com/Amakata/sekimore-gw/releases)
+   has the same archives to install by hand:
    ```bash
    curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh
    ```
+   An older `sgw` in `~/.local/bin`: remove it afterwards (the script names it).
 2. Write the template into your repository (a new directory: `sgw init --devcontainer my-project`):
    ```bash
    cd your-project

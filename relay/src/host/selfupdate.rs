@@ -173,7 +173,7 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
     let Some(target) = target() else {
         bail!(t("sgw.selfupdate.no_build"));
     };
-    let exe = std::env::current_exe().context("where this sgw runs from")?;
+    let exe = current_exe()?;
     let version = match version {
         Some(v) => v.to_string(),
         None => match newest_of_own_line()? {
@@ -187,6 +187,23 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
             }
         },
     };
+    // #800: sgw in a directory only root can write is replaced by the install script, under
+    // sudo; sgw never asks for sudo itself, and never puts the new one anywhere else
+    let dir = exe.parent().context("the binary has no parent directory")?;
+    if !writable(dir) {
+        bail!(tf(
+            "sgw.selfupdate.root_dir",
+            &[
+                ("path", &exe.display().to_string()),
+                ("dir", &dir.display().to_string()),
+                ("install", &install_into(&version, dir)),
+            ]
+        ));
+    }
+    // one the dev container could replace is updated where it is, and said
+    if let Some(w) = super::exposure::sgw_warning() {
+        eprintln!("{w}");
+    }
     let url = asset_url(&releases_url(), &version, target);
     println!("{}", tf("sgw.selfupdate.fetching", &[("url", &url)]));
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -273,8 +290,34 @@ pub fn already_updated() -> bool {
     std::env::var_os("SGW_SELF_UPDATED").is_some()
 }
 
+/// Where this sgw runs from, links resolved (#800): the file that is replaced, and judged.
 pub fn current_exe() -> anyhow::Result<PathBuf> {
-    std::env::current_exe().context("where this sgw runs from")
+    let exe = std::env::current_exe().context("where this sgw runs from")?;
+    Ok(exe.canonicalize().unwrap_or(exe))
+}
+
+/// Whether this user can create files in `dir`.
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is a NUL-terminated path alive for the call
+    unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// install.sh for `version` into `dir`: its own choice of directory (`/usr/local/bin`, or
+/// `/opt/sgw/bin` where that is not root's alone) without `--to`.
+pub fn install_into(version: &str, dir: &Path) -> String {
+    let cmd = super::update::install_cmd(version);
+    if dir == Path::new("/usr/local/bin") || dir == Path::new("/opt/sgw/bin") {
+        cmd
+    } else {
+        format!(
+            "{cmd} --to {}",
+            super::approvals::quote(&dir.display().to_string())
+        )
+    }
 }
 
 #[cfg(test)]

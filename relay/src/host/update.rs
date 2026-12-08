@@ -1624,6 +1624,13 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             return Ok(1);
         }
     }
+    // #800: an sgw the dev container could replace, said once a run (self-update says it when
+    // it runs): an sgw before 0.3.2-beta.9 updated itself in the home and ran this one there
+    if opts.mode == Mode::Apply && (super::selfupdate::already_updated() || first.is_none()) {
+        if let Some(w) = super::exposure::sgw_warning() {
+            eprintln!("{w}");
+        }
+    }
     if opts.mode == Mode::Apply && !super::selfupdate::already_updated() {
         if let Some(v) = &first {
             println!(

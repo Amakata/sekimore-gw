@@ -257,9 +257,9 @@ dev runs `privileged` (Docker in Docker). A privileged container is root on the 
 so dev can reach the host's files whatever the compose files say:
 
 - Docker Desktop (macOS): dev is root in Docker Desktop's VM, which holds the daemon and the
-  `/Users` share. It is expected to reach your home's files through it: `~/.ssh`, `~/.config`,
-  shell rc files, and anything else under `/Users` (inferred from how Docker Desktop works, not
-  yet tried from a dev)
+  `/Users` share. dev can mount that share (`mount -t virtiofs virtiofs0`) and read your whole
+  home: `~/.ssh`, `~/.config`, shell rc files, and anything else under `/Users`. Reading was
+  tried from a dev (#800); writing was not, and is expected to work as well
 - Docker Engine (Linux): dev is root on the host. It can mount the host's disk and read or
   write any file, `~/.config/sgw/approvals.key` included
 
@@ -276,6 +276,29 @@ What it does not protect:
   replace the keychain files
 - Linux has no Keychain here: the key is a file dev can read, so the approvals do not hold
   against a dev that is already hostile
+
+### sgw lives outside your home
+
+What sgw checks on the host (approvals, the approved configuration, the Keychain, which docker
+it runs) holds only while sgw itself, its configuration and state, and your shell's startup
+files are out of dev's reach. On Docker Desktop they are not all out of reach (#800):
+
+| | Out of dev's reach | In dev's reach |
+|---|---|---|
+| sgw | `/usr/local/bin/sgw` from install.sh (root's) | an `sgw` in `~/.local/bin` (before 0.3.2-beta.9) |
+| keys | the Keychain items (approvals key, store passphrases) | `~/.ssh`, `~/.config/sgw` (records; the key file on Linux) |
+| what your shell runs | | `~/.zshrc`, `~/.bashrc`, `~/.profile`, directories of the home on `PATH` |
+
+- install.sh puts sgw in `/usr/local/bin` with sudo, or in `/opt/sgw/bin` where `/usr/local/bin`
+  is yours (Homebrew on an Intel Mac). `sgw self-update` and `sgw update --apply` do not ask for
+  sudo: they name the install script and stop
+- `sgw check` and `sgw verify` warn when the sgw running, or a directory above it, is in your
+  home, in what Docker Desktop shares, or writable by you; and when docker named in
+  `SGW_DOCKER` is where dev can write
+- A file in your home that your shell reads can still change which `sgw` runs (`PATH`, an
+  alias, a function). Run `/usr/local/bin/sgw` by its path when it matters, and read your rc
+  files after a dev you do not trust has run
+- On Linux a privileged dev is root on the host: nothing on the host is out of its reach
 
 The gateway's Web UI shows them read only, in its Approvals tab: per project, the settings sgw last
 saw against its own files, each recorded approval (when, by whom, its lines) and whether it is still

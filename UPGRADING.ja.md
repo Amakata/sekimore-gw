@@ -110,7 +110,7 @@
      sgw --version
      ```
      `sgw self-update` は実行中の `sgw` を置き換える（0.2.56 以降）。`install.sh` でも同じものが
-     `~/.local/bin` に入る: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.1`
+     sudo で `/usr/local/bin` に入る（0.3.2-beta.9 から。それより前は `~/.local/bin`）: `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.1`
 2. **`sgw update --to 0.3`**: 下見。まだ何も書かない。0.3 の `sgw` は何が動くかを出す（gateway と
    base のピン、雛形のファイル、またぐ UPGRADING の節。この節が先頭）。0.2 の `sgw` が出すのはピンだけ。0.3 の
    雛形は 0.3 の `sgw` に入っているから（0.2.88 からはそう言ってこのガイドを示す。0.2.87 はピンだけで何も言わない）。

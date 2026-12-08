@@ -348,6 +348,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             if let Ok(line) = docker.describe() {
                 eprintln!("{line}");
             }
+            // #800: an sgw the dev container (or anything running as you) could replace
+            if let Some(w) = super::exposure::sgw_warning() {
+                eprintln!("{w}");
+            }
             super::update::warn_on_pins(&proj);
             // #793: the configuration the gateway runs, and what config.yml would change
             super::config_gate::check_lines(&docker, &proj);

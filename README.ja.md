@@ -52,11 +52,13 @@ dev コンテナから外に出る道はゲートウェイだけです。
   dev コンテナをゲートウェイに縛る規則はホストのファイアウォールにあるため
 - VS Code と Dev Containers 拡張
 
-1. `sgw` を入れる。`~/.local/bin/sgw` にバイナリ 1 つ（そのディレクトリを PATH に通す）。スクリプトはリリースが公開する sha256 を照合する。
+1. `sgw` を入れる。ホームの外の `/usr/local/bin/sgw` にバイナリ 1 つ。sudo がパスワードを求める
+   （[理由](docs/template.ja.md#sgw-はホームの外に置く)）。スクリプトはリリースが公開する sha256 を照合する。
    手で入れるなら [Releases](https://github.com/Amakata/sekimore-gw/releases) に同じアーカイブがある:
    ```bash
    curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh
    ```
+   `~/.local/bin` に古い `sgw` があれば、入れたあとで消す（スクリプトが示す）。
 2. 自分のリポジトリに雛形を書く（新しいディレクトリなら `sgw init --devcontainer my-project`）:
    ```bash
    cd your-project

@@ -233,8 +233,9 @@ dev は `privileged` で動く（Docker in Docker）。privileged のコンテ�
 compose のファイルに何が書いてあっても dev はホストのファイルに届く:
 
 - Docker Desktop（macOS）: dev は Docker Desktop の VM の root。VM はデーモンと `/Users` の共有を持つ。
-  そこからホームのファイル（`~/.ssh`、`~/.config`、シェルの rc ファイルなど `/Users` の下のすべて）に届く
-  と見込まれる（Docker Desktop の作りからの推測で、dev からはまだ試していない）
+  dev はその共有をマウントでき（`mount -t virtiofs virtiofs0`）、ホーム全体（`~/.ssh`、`~/.config`、
+  シェルの rc ファイルなど `/Users` の下のすべて）を読める。読むことは dev から試した（#800）。書くことは
+  試していないが、できると見込まれる
 - Docker Engine（Linux）: dev はホストの root。ホストのディスクをマウントして、どのファイルも読み書き
   できる。`~/.config/sgw/approvals.key` も
 
@@ -250,6 +251,27 @@ macOS で Keychain が守るもの: 承認の鍵はファイルではないの�
   できる
 - Linux では Keychain を使わない: 鍵は dev が読めるファイルなので、すでに敵対的な dev に対して承認は
   効かない
+
+### sgw はホームの外に置く
+
+sgw がホストで確かめること（承認、承認済みの設定、Keychain、どの docker を動かすか）が成り立つのは、
+sgw 自体、その設定と状態、シェルの起動ファイルが dev から届かないあいだだけ。Docker Desktop では
+すべてが届かないわけではない（#800）:
+
+| | dev から届かない | dev から届く |
+|---|---|---|
+| sgw | install.sh が入れる `/usr/local/bin/sgw`（root のもの） | `~/.local/bin` の `sgw`（0.3.2-beta.9 より前） |
+| 鍵 | Keychain の項目（承認の鍵、ストアのパスフレーズ） | `~/.ssh`、`~/.config/sgw`（記録。Linux では鍵のファイルも） |
+| シェルが動かすもの | | `~/.zshrc`、`~/.bashrc`、`~/.profile`、`PATH` 上のホームのディレクトリ |
+
+- install.sh は sudo で sgw を `/usr/local/bin` に入れる。`/usr/local/bin` があなたのもの（Intel Mac の
+  Homebrew）なら `/opt/sgw/bin` に入れる。`sgw self-update` と `sgw update --apply` は sudo を求めない:
+  install スクリプトを示して止まる
+- `sgw check` と `sgw verify` は、動いている sgw かその上のディレクトリが、ホーム、Docker Desktop が共有する
+  場所、あなたが書ける場所にあると警告する。`SGW_DOCKER` が指す docker が dev から書ける場所にあるときも
+- シェルが読むホームのファイルは、どの `sgw` が動くかをまだ変えられる（`PATH`、alias、関数）。大事なときは
+  `/usr/local/bin/sgw` をパスで実行し、信用できない dev を動かしたあとは rc ファイルを確かめる
+- Linux では privileged の dev はホストの root: ホストに dev から届かないものはない
 
 ゲートウェイの Web UI の「承認」タブは、これを閲覧のみで示す。プロジェクトごとに、sgw が最後に見た sgw の
 ファイルとの差分、承認の記録（日時、記録した人、設定の行）、それがまだ compose にあるか、もう無いか、変わって

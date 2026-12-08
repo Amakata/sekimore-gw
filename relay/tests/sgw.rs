@@ -431,6 +431,9 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         .env("SGW_TEST_DOCKER_PLUGIN_DIRS", "")
         .env("SGW_TEST_SYSTEM_PLUGIN_DIRS", "")
         .env("SGW_TEST_SHARED_DIRS", "")
+        // #800: sgw judged as if it were root's, as install.sh puts it: the built one is in
+        // target/, which is the user's
+        .env("SGW_TEST_EXE", "/usr/bin/env")
         .env_remove("SGW_DOCKER")
         .env_remove("SGW_DOCKER_HOST")
         .env_remove("DOCKER_HOST")
@@ -2483,6 +2486,144 @@ fn self_update_replaces_the_running_binary_from_the_release() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("sha256 mismatch"));
     assert_eq!(std::fs::read(&copy2).unwrap(), before);
+}
+
+/// #800: an sgw in a directory this user cannot write (root's, as install.sh puts it) is not
+/// replaced by sgw: it names the install script for that directory and stops before fetching
+/// anything, and writes nothing elsewhere.
+#[test]
+fn self_update_in_root_s_directory_names_the_install_script() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: no preconditions
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let f = fixture();
+    let sgw_binary = std::fs::read(env!("CARGO_BIN_EXE_sgw")).unwrap();
+    let dir = f._tmp.path().join("root-s");
+    std::fs::create_dir_all(&dir).unwrap();
+    let copy = dir.join("sgw");
+    write_executable(&copy, &sgw_binary);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let (base, seen) = release_server(Vec::new(), String::new());
+    let out = Command::new(&copy)
+        .args(["self-update", "--version", "9.9.9"])
+        .env("SGW_RELEASES_URL", &base)
+        .env("SEKIMORE_LANG", "en")
+        .env_remove("DEVCONTAINER")
+        .current_dir(&f.project)
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let dir = dir.canonicalize().unwrap();
+    assert!(stderr.contains("which only root can write"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "/latest/download/install.sh | sh -s -- --version 9.9.9 --to {}",
+            dir.display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&copy).unwrap(), sgw_binary, "left as it was");
+    assert!(seen.lock().unwrap().is_empty(), "nothing fetched");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert_eq!(left.len(), 1, "nothing written beside it");
+}
+
+/// #800: `sgw check` says, on stderr, when sgw is where the dev container (the home) or this
+/// user could replace it, judged by what a link resolves to; nothing when it is root's. The
+/// exit is the relay's either way.
+#[test]
+fn check_warns_when_sgw_is_where_it_can_be_replaced() {
+    let f = fixture();
+    let quiet = sgw(&f, &["check"]).output().unwrap();
+    assert!(quiet.status.success());
+    let stderr = String::from_utf8_lossy(&quiet.stderr);
+    assert!(
+        !stderr.contains("#800"),
+        "root's sgw: nothing said: {stderr}"
+    );
+
+    let home = f._tmp.path().join("home");
+    let exe = home.join(".local/bin/sgw");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    write_executable(&exe, b"#!/bin/sh\n");
+    let exe = exe.canonicalize().unwrap();
+    let link = f._tmp.path().join("elsewhere/sgw");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&exe, &link).unwrap();
+    for judged in [&exe, &link] {
+        let out = sgw(&f, &["check"])
+            .env("HOME", &home)
+            .env("SGW_TEST_EXE", judged)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("WARNING: this sgw ({})", exe.display())),
+            "{stderr}"
+        );
+        assert!(stderr.contains("is in the home directory"), "{stderr}");
+        assert!(
+            stderr.contains("releases/latest/download/install.sh | sh\n"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("  rm {}\n", exe.display())),
+            "{stderr}"
+        );
+    }
+
+    // SAFETY: no preconditions
+    if unsafe { libc::geteuid() } != 0 {
+        let mine = f._tmp.path().join("opt/sgw");
+        std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+        write_executable(&mine, b"#!/bin/sh\n");
+        let out = sgw(&f, &["check"])
+            .env("SGW_TEST_EXE", &mine)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("WARNING: this sgw"), "{stderr}");
+        assert!(stderr.contains("is yours"), "{stderr}");
+    }
+}
+
+/// #800: `sgw verify` has an item for it: OK when sgw is root's, a warning (not a failure)
+/// when it is in the home.
+#[test]
+fn verify_warns_when_sgw_is_in_the_home() {
+    let title =
+        "host: sgw and the programs it runs are where the dev container cannot replace them (#800)";
+    let f = fixture();
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.lines().any(|l| l == format!("OK   {title}")),
+        "{stdout}"
+    );
+    let home = f._tmp.path().join("home");
+    let exe = home.join(".local/bin/sgw");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    write_executable(&exe, b"#!/bin/sh\n");
+    let out = sgw(&f, &["verify"])
+        .env("HOME", &home)
+        .env("SGW_TEST_EXE", &exe)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let at = stdout
+        .find(&format!("== {title}"))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    let section = &stdout[at..];
+    let section = &section[..section.find("\n\n").unwrap_or(section.len())];
+    assert!(section.contains("WARN: WARNING: this sgw"), "{section}");
+    assert!(section.contains("is in the home directory"), "{section}");
+    assert!(!section.contains("FAIL"), "a warning: {section}");
 }
 
 // ---- #300: a template that changed only in its pin ----
