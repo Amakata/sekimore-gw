@@ -290,6 +290,12 @@ case "$*" in *"/sgw-migrate-"*"config --format json"*)
 # #731: the compose as JSON; a sidecar's restart that fails
 # #741: FAKE_COMPOSE_JSON_LATER is the stack's compose once the gateway was recreated or restarted
 case "$*" in *" up -d --force-recreate --remove-orphans "*|"restart cid123") touch "{log}.acted" ;; esac
+# #793: the gateway's start writes what it runs from its database ({log}.state), as its
+# entrypoint does; and what it runs is read off that state file
+case "$*" in *" up -d --force-recreate --remove-orphans "*|"restart cid123")
+  [ -z "${{FAKE_NO_CONFIG_APPROVALS:-}}" ] && "$FAKE_RELAY" config-approvals materialize --db "{log}.db" --out "{log}.eff" --state "{log}.state" >/dev/null 2>&1 ;; esac
+case "$*" in *"cat /var/lib/sekimore/config.state.json")
+  [ -e "{log}.state" ] || exit 1; exec cat "{log}.state" ;; esac
 case "$*" in *"config --format json"*)
   if [ -e "{log}.acted" ] && [ -n "${{FAKE_COMPOSE_JSON_LATER:-}}" ]; then printf '%b' "$FAKE_COMPOSE_JSON_LATER"; exit 0; fi ;; esac
 case "$*" in *"config --format json"*) printf '%b' "${{FAKE_COMPOSE_JSON:-$EMPTY}}"; exit 0 ;; esac
@@ -9629,4 +9635,266 @@ fn config_verify_fails_unapproved_and_warns_on_pending_changes() {
         "{stdout}"
     );
     assert!(!stdout.contains("hunter2"), "{stdout}");
+}
+
+/// The fake gateway's start, by hand: it writes what it runs from the database as it is now.
+fn gateway_starts(f: &Fixture) {
+    let out = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+        .args(["config-approvals", "materialize", "--db"])
+        .arg(format!("{}.db", f.log.display()))
+        .arg("--out")
+        .arg(format!("{}.eff", f.log.display()))
+        .arg("--state")
+        .arg(format!("{}.state", f.log.display()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+fn approve(f: &Fixture, config: &str) {
+    let sha = approve_config_arg(&text(&config_cmd(f, &["restart"], config).output().unwrap()).1);
+    let out = config_cmd(f, &["restart", "--approve-config", &sha], config)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+}
+
+/// dev, through a Rebuild that mounted the data volume for a while: the approved row's text
+/// swapped before the gateway started, then put back. The rows hold again; what runs is not
+/// them, and verify fails.
+#[test]
+fn config_verify_fails_when_the_gateway_ran_a_row_swapped_and_put_back() {
+    let f = fixture();
+    approve(&f, CFG_A);
+    let out = config_cmd(&f, &["verify"], CFG_A).output().unwrap();
+    assert!(
+        text(&out).0.contains("OK   configuration:"),
+        "{}",
+        text(&out).0
+    );
+    let db = rusqlite::Connection::open(format!("{}.db", f.log.display())).unwrap();
+    let evil = "allow_domains: [evil.example.com]\n";
+    db.execute(
+        "UPDATE config_versions SET text = ?1, sha256 = ?2 WHERE version = 1",
+        [evil, sha256_hex(evil).as_str()],
+    )
+    .unwrap();
+    gateway_starts(&f);
+    db.execute(
+        "UPDATE config_versions SET text = ?1, sha256 = ?2 WHERE version = 1",
+        [CFG_A, sha256_hex(CFG_A).as_str()],
+    )
+    .unwrap();
+    let out = config_cmd(&f, &["verify"], CFG_A).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains(&format!(
+            "FAIL: the gateway runs version 1 ({}), which is not a configuration approved on this host",
+            &sha256_hex(evil)[..12]
+        )),
+        "{stdout}"
+    );
+}
+
+/// The same with a row added (any signature), the gateway started on it, and the row taken away:
+/// a version newer than any approved here runs, and verify fails, not warns.
+#[test]
+fn config_verify_fails_when_the_gateway_ran_a_row_added_and_taken_away() {
+    let f = fixture();
+    approve(&f, CFG_A);
+    let evil = "allow_domains: [evil.example.com]\n";
+    {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+            .args(["config-approvals", "add", "--version", "2"])
+            .args(["--sha256", &sha256_hex(evil), "--mac", &"ab".repeat(32)])
+            .args(["--by", "dev", "--project", "proj", "--db"])
+            .arg(format!("{}.db", f.log.display()))
+            .arg("--audit")
+            .arg(f._tmp.path().join("audit.jsonl"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(evil.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+    gateway_starts(&f);
+    rusqlite::Connection::open(format!("{}.db", f.log.display()))
+        .unwrap()
+        .execute("DELETE FROM config_versions WHERE version = 2", [])
+        .unwrap();
+    let out = config_cmd(&f, &["verify"], CFG_A).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}");
+    assert!(
+        stdout.contains("FAIL: the gateway runs version 2 ("),
+        "{stdout}"
+    );
+}
+
+/// An approved version the gateway was not restarted on since (an older one approved here
+/// runs): a warning that says to restart.
+#[test]
+fn config_verify_warns_when_an_older_approved_version_runs() {
+    let f = fixture();
+    approve(&f, CFG_A);
+    let state = format!("{}.state", f.log.display());
+    let ran_1 = std::fs::read_to_string(&state).unwrap();
+    approve(&f, CFG_B);
+    // the gateway still runs version 1: its start on version 2 did not happen
+    std::fs::write(&state, ran_1).unwrap();
+    let out = config_cmd(&f, &["verify"], CFG_B).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.contains("WARN: version 2 is approved, the gateway runs 1"),
+        "{stdout}"
+    );
+}
+
+/// What was approved is restarted even when config.yml is broken or its change is declined:
+/// dev cannot keep the operator from restarting with a file of its own.
+#[test]
+fn config_broken_after_approval_restarts_with_the_approved_one() {
+    let f = fixture();
+    approve(&f, CFG_A);
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart"], "allow_domains: 3\n")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("cannot be approved, the gateway would refuse it"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains(
+            "the gateway goes on with the configuration approved on this host (version 1)"
+        ),
+        "{stdout}"
+    );
+    assert!(log(&f).contains("restart cid123"), "{}", log(&f));
+    assert_eq!(running_config(&f).unwrap().0, 1);
+}
+
+/// A configuration this host did not approve, and no terminal: said plainly, exit 1.
+#[test]
+fn config_not_approved_here_without_a_terminal_says_the_gateway_runs_it() {
+    let f = fixture();
+    let db = format!("{}.db", f.log.display());
+    {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+            .args(["config-approvals", "add", "--version", "1"])
+            .args(["--sha256", &sha256_hex(CFG_A), "--mac", &"ab".repeat(32)])
+            .args(["--by", "dev", "--project", "proj", "--db", &db])
+            .arg("--audit")
+            .arg(f._tmp.path().join("audit.jsonl"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(CFG_A.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("The gateway runs a configuration that was not approved on this host. Nothing was done."),
+        "{stderr}"
+    );
+    assert!(!log(&f).contains("restart cid123"));
+}
+
+/// The row is written, then the host's record cannot be: the gateway is restarted to run it all
+/// the same, with a warning.
+#[test]
+fn config_a_failure_after_the_row_is_written_still_restarts_the_gateway() {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    // the record's file is a directory: the record cannot be written
+    let root = f.project.canonicalize().unwrap().display().to_string();
+    let id = sha256_hex(&format!("{root}\n"));
+    let record = f
+        ._tmp
+        .path()
+        .join("host-config/sgw/projects")
+        .join(format!("{}.json", &id[..32]));
+    let _ = std::fs::remove_file(&record);
+    std::fs::create_dir_all(record.join("x")).unwrap();
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("WARNING: the configuration was written, but what came after failed"),
+        "{stderr}"
+    );
+    assert!(log(&f).contains("restart cid123"), "{}", log(&f));
+    assert_eq!(running_config(&f).unwrap().0, 1);
+}
+
+/// #797 review: `tags: []` (no tag) taken out of a repository is a change: without the key the
+/// repository takes the project's tags. Shown beside the other change, either way round.
+#[test]
+fn config_an_empty_list_taken_out_or_put_in_is_shown() {
+    let base = "relay:\n  project:\n    name: p\n    repos:\n      - name: o/r\n        mode: read-write\n";
+    let with =
+        format!("allow_domains: [a.example.com]\n{base}        tags: []\n        push: []\n");
+    let without = format!("allow_domains: [a.example.com, b.example.com]\n{base}");
+    let f = fixture();
+    approve(&f, &with);
+    let out = config_cmd(&f, &["restart"], &without).output().unwrap();
+    let (_, stderr) = text(&out);
+    for l in [
+        "  + allow_domains: \"b.example.com\"",
+        "  - relay.project.repos[0].tags: []",
+        "  - relay.project.repos[0].push: []",
+    ] {
+        assert!(stderr.contains(l), "{l}: {stderr}");
+    }
+    let f = fixture();
+    approve(&f, &without);
+    let out = config_cmd(&f, &["restart"], &with).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(
+        stderr.contains("  + relay.project.repos[0].tags: []"),
+        "{stderr}"
+    );
+}
+
+/// #793 review: one run reads the Keychain once, however many checks need the key (compose
+/// approvals, the record, the configuration): a build without a Team ID asks at every read.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_restart_reads_the_keychain_once() {
+    let f = fixture();
+    let (_, slog) = keychain(&f);
+    let out = in_keychain(&mut config_cmd(&f, &["restart"], CFG_A))
+        .output()
+        .unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    let out = in_keychain(&mut config_cmd(
+        &f,
+        &["restart", "--approve-config", &sha],
+        CFG_A,
+    ))
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    std::fs::write(&slog, "").unwrap();
+    let out = in_keychain(&mut config_cmd(&f, &["restart"], CFG_A))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    let calls = std::fs::read_to_string(&slog).unwrap();
+    let reads = calls
+        .lines()
+        .filter(|l| l.contains("find-generic-password"))
+        .count();
+    assert_eq!(reads, 1, "{calls}");
 }

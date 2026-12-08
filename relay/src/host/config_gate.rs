@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::config_diff;
 use crate::i18n::{t, tf};
 
-use super::approvals::{Checked, Gate, TooOld, APPROVE_LEN};
+use super::approvals::{Checked, Files, Gate, TooOld, APPROVE_LEN};
 use super::docker::Docker;
 use super::hostkey;
 use super::project::Project;
@@ -136,6 +136,16 @@ pub fn trust(c: &Checked, cur: Option<&Current>) -> anyhow::Result<Trust> {
     Ok(Trust::Approved)
 }
 
+/// The host's record has no version approved last (a record from before #793, or none): the
+/// newest row is believed on its signature alone, so an older one put back would be too. dev
+/// cannot bring this about: the record is the host's.
+pub fn record_note(c: &Checked) -> Option<String> {
+    match hostkey::record_state(&c.root) {
+        hostkey::RecordState::Good(r) if r.config.is_some() => None,
+        _ => Some(t("sgw.config.no_record")),
+    }
+}
+
 /// The diff of `request` against what the gateway runs when it holds (else against nothing),
 /// secrets as tags of the host's key.
 fn changes(
@@ -171,20 +181,6 @@ fn print(lines: &[String], err: bool) {
 /// Before `recreate`, `restart` or `update --apply` acts, after the compose settings were
 /// approved: config.yml against the configuration the gateway runs.
 pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
-    let request = read_request(gate.project)?;
-    if let Err(e) = config_diff::validate(&request) {
-        eprintln!(
-            "{}",
-            tf(
-                "sgw.config.refused",
-                &[
-                    ("file", &request_path(gate.project).display().to_string()),
-                    ("error", &e.0)
-                ]
-            )
-        );
-        return Ok(Outcome::Stop(1));
-    }
     let cur = match current(c, gate.docker) {
         Ok(cur) => cur,
         Err(e) if e.downcast_ref::<TooOld>().is_some() => {
@@ -202,6 +198,45 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
     };
     let trust = trust(c, cur.as_ref())?;
     let approved = trust == Trust::Approved;
+    if approved {
+        if let Some(n) = record_note(c) {
+            println!("{n}");
+        }
+    }
+    // dev writes config.yml: a broken or declined one must not keep the operator from restarting
+    // what was approved. `update --apply` stops, as it does for anything it cannot take
+    let go_on = |why: &str| -> Outcome {
+        if approved && !matches!(gate.files, Files::Next { .. }) {
+            let v = cur.as_ref().map_or(0, |c| c.version);
+            println!(
+                "{}",
+                tf(
+                    "sgw.config.keeps_approved",
+                    &[("version", &v.to_string()), ("why", why)]
+                )
+            );
+            Outcome::Same
+        } else {
+            if let (Some(_), Trust::NotHere(_)) = (&cur, &trust) {
+                eprintln!("{}", t("sgw.config.runs_unapproved"));
+            }
+            Outcome::Stop(1)
+        }
+    };
+    let request = read_request(gate.project)?;
+    if let Err(e) = config_diff::validate(&request) {
+        eprintln!(
+            "{}",
+            tf(
+                "sgw.config.refused",
+                &[
+                    ("file", &request_path(gate.project).display().to_string()),
+                    ("error", &e.0)
+                ]
+            )
+        );
+        return Ok(go_on(&t("sgw.config.why_refused")));
+    }
     let lines = changes(c, cur.as_ref(), approved, &request, true)?;
     if lines.is_empty() && (approved || cur.is_none()) {
         return Ok(Outcome::Same);
@@ -246,11 +281,14 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
         print(&shown, false);
         if !super::approvals::ask(&tf("sgw.config.ask", &[("project", &gate.project.name())])) {
             eprintln!("{}", t("sgw.config.declined"));
-            return Ok(Outcome::Stop(1));
+            return Ok(go_on(&t("sgw.config.why_declined")));
         }
     } else {
         print(&shown, true);
         eprintln!("{how}");
+        if let (Some(_), Trust::NotHere(_)) = (&cur, &trust) {
+            eprintln!("{}", t("sgw.config.runs_unapproved"));
+        }
         return Ok(Outcome::Stop(1));
     }
     match record(gate, c, cur.as_ref(), &request, &sha) {
@@ -294,7 +332,12 @@ fn record(
     sha: &str,
 ) -> anyhow::Result<(i64, Option<String>)> {
     let key = hostkey::key(&c.root, true)?.context("no key")?;
-    let version = cur.map_or(1, |c| c.version + 1);
+    let version = match cur {
+        None => 1,
+        Some(c) => c.version.checked_add(1).ok_or_else(|| {
+            anyhow::anyhow!(crate::gateway::config_versions::too_large(c.version))
+        })?,
+    };
     let mac = hostkey::config_mac(&key, &c.root, version, sha);
     let by = super::approvals::who();
     let project = gate.project.name();
@@ -353,19 +396,28 @@ pub enum Said {
     },
     /// Approved here, and config.yml changes these (not applied)
     Pending { version: i64, lines: Vec<String> },
-    /// Approved here, a newer version than the one the gateway runs
-    Restart { version: i64, running: Option<i64> },
+    /// Approved here, a newer version than the one the gateway runs, which is an older one
+    /// approved here
+    Restart { version: i64, running: i64 },
+    /// The gateway runs something that is not a version approved here (its state: version, sha)
+    Runs {
+        version: Option<i64>,
+        sha256: Option<String>,
+    },
     /// Nothing approved here: why, and what config.yml would be
     Unapproved { why: String, lines: Vec<String> },
 }
 
+/// What the gateway says it runs: the version and sha256 it wrote at start (both None: nothing
+/// approved), or None when that cannot be read.
+pub type Running = Option<(Option<i64>, Option<String>)>;
+
 /// The configuration of the running stack, for `verify` (`c` read with `Files::Running`).
-/// `running`: the version the gateway says it runs (its state file), when it could be read.
 pub fn said(
     docker: &Docker,
     project: &Project,
     c: &Checked,
-    running: Option<Option<i64>>,
+    running: Running,
 ) -> anyhow::Result<Said> {
     let request = read_request(project)?;
     let cur = match current(c, docker) {
@@ -385,19 +437,48 @@ pub fn said(
         };
         return Ok(Said::Unapproved { why, lines });
     };
+    // what runs, by its version and its text's sha256: the newest approved, or an older version
+    // whose row's signature holds here (approved, not restarted since). Anything else ran from a
+    // row that was there at start and is not now, or is not what it was
+    let Some((run_v, run_sha)) = running else {
+        return Ok(Said::Runs {
+            version: None,
+            sha256: None,
+        });
+    };
+    let runs_newest = run_v == Some(cur.version) && run_sha.as_deref() == Some(cur.sha256.as_str());
+    if !runs_newest {
+        let older_here = match (run_v, run_sha.as_deref()) {
+            (Some(v), Some(sha)) if v < cur.version => {
+                let key = hostkey::key(&c.root, false)?;
+                list(c, docker)?.iter().any(|r| {
+                    r.0 == v
+                        && r.1 == sha
+                        && key
+                            .as_ref()
+                            .is_some_and(|k| hostkey::config_holds(k, &c.root, r.0, &r.1, &r.2))
+                })
+            }
+            _ => false,
+        };
+        if !older_here {
+            return Ok(Said::Runs {
+                version: run_v,
+                sha256: run_sha,
+            });
+        }
+        if lines.is_empty() {
+            return Ok(Said::Restart {
+                version: cur.version,
+                running: run_v.unwrap_or_default(),
+            });
+        }
+    }
     if !lines.is_empty() {
         return Ok(Said::Pending {
             version: cur.version,
             lines,
         });
-    }
-    if let Some(r) = running {
-        if r != Some(cur.version) {
-            return Ok(Said::Restart {
-                version: cur.version,
-                running: r,
-            });
-        }
     }
     Ok(Said::Ok {
         version: cur.version,
@@ -406,9 +487,26 @@ pub fn said(
     })
 }
 
-/// The version the running gateway says it runs (its state file): None inside when it runs none,
-/// None outside when that cannot be read (a gateway from before).
-pub fn running_version(docker: &Docker, gateway: &str) -> Option<Option<i64>> {
+/// Every row's (version, sha256, mac), through the one-shot container.
+fn list(c: &Checked, docker: &Docker) -> anyhow::Result<Vec<(i64, String, String)>> {
+    let out =
+        super::approvals::oneshot_sub(c, docker, "config-approvals", &["list", "--json"], None)?;
+    let rows: Vec<Value> =
+        serde_json::from_str(out.trim()).context("config-approvals list: not JSON")?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.get("version")?.as_i64()?,
+                r.get("sha256")?.as_str()?.to_string(),
+                r.get("mac")?.as_str()?.to_string(),
+            ))
+        })
+        .collect())
+}
+
+/// What the running gateway says it runs (its state file), or None when that cannot be read.
+pub fn running_version(docker: &Docker, gateway: &str) -> Running {
     let out = docker
         .exec_capture(
             gateway,
@@ -421,7 +519,10 @@ pub fn running_version(docker: &Docker, gateway: &str) -> Option<Option<i64>> {
         .ok()
         .filter(|o| o.code == 0)?;
     let v: Value = serde_json::from_str(out.stdout.trim()).ok()?;
-    Some(v.get("version").and_then(Value::as_i64))
+    Some((
+        v.get("version").and_then(Value::as_i64),
+        v.get("sha256").and_then(Value::as_str).map(str::to_string),
+    ))
 }
 
 /// The lines `verify` and `check` print for `said`: (level, text) with level ok, warn or fail.
@@ -449,9 +550,22 @@ pub fn verdict(s: &Said) -> (&'static str, Vec<String>) {
                 "sgw.config.restart",
                 &[
                     ("version", &version.to_string()),
+                    ("running", &running.to_string()),
+                ],
+            )],
+        ),
+        Said::Runs { version, sha256 } => (
+            "fail",
+            vec![tf(
+                "sgw.config.runs",
+                &[
                     (
-                        "running",
-                        &running.map_or_else(|| t("sgw.config.running_none"), |r| r.to_string()),
+                        "version",
+                        &version.map_or_else(|| t("sgw.config.running_none"), |v| v.to_string()),
+                    ),
+                    (
+                        "sha",
+                        sha256.as_deref().and_then(|s| s.get(..12)).unwrap_or("?"),
                     ),
                 ],
             )],

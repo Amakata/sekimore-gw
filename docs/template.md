@@ -297,7 +297,7 @@ dev can write `config.yml`: it is in the workspace. From 0.3.2-beta.9 the gatewa
   Run this configuration for proj? [y/N]
   ```
 
-  - A value under a key that names a secret (password, token, key, auth, …) is shown as a tag of the host's key.
+  - A value is hidden only when its own key is a secret: `upstream_proxy_username`, `upstream_proxy_password`, `password`, `passwd`, `passphrase`, `secret`, `token`, `api_token`, or a key ending in `_password` or `_secret`. It is shown as a tag of the host's key. Keys such as `signing_key` or `token_ttl` are shown as they are.
   - A comment or a layout change is not asked about.
   - Each key is read as both of the gateway's YAML readers read it, so a value they read differently (`on`) shows as each reads it.
 - With no terminal, the command refuses and prints how to approve, with the first 24 hex digits of the file's sha256:
@@ -314,6 +314,9 @@ dev can write `config.yml`: it is in the workspace. From 0.3.2-beta.9 the gatewa
   - It allows no domain and runs no relay. Its log and the Web UI say so.
   - Once it has started, `sgw restart` shows the whole of `config.yml` and asks once.
   - The same happens on another host, or on a clone this host's key did not approve.
+- With a configuration this host did not approve, a run without a terminal, or a declined one, says the gateway runs a configuration not approved on this host and exits 1.
+- Once a configuration is approved, a broken or declined `config.yml` does not stop `sgw restart` / `recreate`: the gateway goes on with the approved one, and sgw says so. `update --apply` stops.
+- `sgw verify` checks what the gateway runs (its version and its text's sha256) against the versions approved here: anything else fails.
 - A configuration the host did not approve as the newest is asked about in full again. This covers a row written by anything but sgw, and an older approved version put back.
 - A Rebuild Container that bypasses sgw does not apply a changed `config.yml`.
   - A `compose.local.yml` that mounts the gateway's data volume elsewhere could write the database. That is a compose setting that weakens isolation (above): it is asked about, and `sgw verify` fails. It is found, not prevented.

@@ -180,11 +180,28 @@ pub fn key(root: &Path, create: bool) -> anyhow::Result<Option<Key>> {
     refuse_link(&dir)?;
     match store() {
         Store::File => file_key(&dir, &path, create),
-        Store::Keychain(program) => keychain_key(
-            &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
-            &path,
-            create,
-        ),
+        Store::Keychain(program) => {
+            // #793: one run reads the Keychain once. A build without a Team ID is asked about at
+            // every read, and a restart checks compose approvals, the record and the
+            // configuration: the key, once read or made, is kept for the rest of the run
+            static READ: std::sync::Mutex<Option<(PathBuf, Zeroizing<Vec<u8>>)>> =
+                std::sync::Mutex::new(None);
+            let mut kept = READ.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((p, k)) = kept.as_ref() {
+                if *p == program {
+                    return Ok(Some(Key(k.to_vec())));
+                }
+            }
+            let k = keychain_key(
+                &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
+                &path,
+                create,
+            )?;
+            if let Some(k) = &k {
+                *kept = Some((program, Zeroizing::new(k.0.clone())));
+            }
+            Ok(k)
+        }
     }
 }
 
