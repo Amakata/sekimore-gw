@@ -131,7 +131,8 @@ pub fn build_github_for(
         store.clone(),
         audit,
     )
-    .with_route(paths::github_route(r.proxy.as_ref()));
+    .with_route(paths::github_route(r.proxy.as_ref()))
+    .with_response_cap(r.relay.limits.upstream_body_max_bytes);
     if let Some(f) = fetcher {
         gh = gh.with_fetcher(f);
     }
@@ -1323,6 +1324,35 @@ fn permission_lines(all: &[String], granted: &[String], denied: &[String]) -> Ve
 /// Set by `check` whenever it prints a state in red; its exit code.
 static CHECK_BAD: AtomicBool = AtomicBool::new(false);
 
+/// #756: with no signing key, the pushes this project will refuse: branch pushes to a repository
+/// that requires signed commits, tag pushes to one that allows tags and wants them signed.
+fn unsigned_refusals(project: &crate::policy::Project) -> Vec<String> {
+    let names = |keep: &dyn Fn(&crate::policy::RepoPolicy) -> bool| -> Vec<String> {
+        project
+            .repos
+            .iter()
+            .filter(|r| keep(r))
+            .map(|r| r.full_name.clone())
+            .collect()
+    };
+    let commits = names(&|r| r.signing == crate::policy::SigningMode::Required);
+    let tags = names(&|r| r.signed_tags && !r.tags.is_empty());
+    let mut out = Vec::new();
+    if !commits.is_empty() {
+        out.push(tf(
+            "op.check.signing_refuses_commits",
+            &[("repos", &commits.join(", "))],
+        ));
+    }
+    if !tags.is_empty() {
+        out.push(tf(
+            "op.check.signing_refuses_tags",
+            &[("repos", &tags.join(", "))],
+        ));
+    }
+    out
+}
+
 fn bad_word(s: &str) -> String {
     CHECK_BAD.store(true, Ordering::Relaxed);
     paint(Tone::Bad, s)
@@ -1434,7 +1464,8 @@ fn token_line(acceptance: &TokenAcceptance, scope: &str, when: &str, hint: &str)
 
 /// #355: the state — what the agent, the store, known_hosts and the upstream login are right now.
 /// What the configuration says is `config`.
-pub async fn check(path: &Path) -> anyhow::Result<i32> {
+pub async fn check(path: &Path, timing: bool) -> anyhow::Result<i32> {
+    let started = std::time::Instant::now();
     let r = resolve(path)?;
     let multi = r.upstreams.len() > 1;
     println!(
@@ -1443,14 +1474,58 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
         r.project.name
     );
     println!("{}", t("op.check.state"));
-    if let Some(px) = &r.proxy {
-        // #151: which credential the relay presents — the store's, or the environment's — since
-        // Squid reads the store and the two can disagree
-        crate::proxy_credential::prime(Some(px), &secret_source_via_socket(&r)).await;
+    // #151: which credential the relay presents — the store's, or the environment's — since
+    // Squid reads the store and the two can disagree
+    crate::proxy_credential::prime(r.proxy.as_ref(), &secret_source_via_socket(&r)).await;
+    // #334: read once for every upstream; `check` shows each reference's state, never a value
+    let vars = primed_vars(&r).await;
+    // #739: what goes over the network — the proxy's reach, each upstream's token, each
+    // built-in's `/verify` — is asked at once, and said below in the order it always was
+    let proxy = async {
+        let px = r.proxy.as_ref()?;
+        let target = squid_probe_target(&r.https_targets, px);
+        let (state, reach) = tokio::join!(
+            store_state(&r.paths.control_sock),
+            timed("proxy reach".to_string(), proxy_reach_lines(px, &target))
+        );
+        Some((state, reach))
+    };
+    let tokens = futures_util::future::join_all(r.upstreams.iter().map(|u| {
+        timed(
+            format!("upstream {} token", u.domain),
+            upstream_token_line(&r, u),
+        )
+    }));
+    let sidecars = futures_util::future::join_all(
+        r.relay
+            .sidecars
+            .iter()
+            .filter(|(_, s)| s.builtin.is_some())
+            .map(|(name, s)| {
+                timed(
+                    format!("sidecar {name} /verify"),
+                    builtin_lines(&r, name, s, &vars),
+                )
+            }),
+    );
+    let (proxy, tokens, sidecars) = tokio::join!(proxy, tokens, sidecars);
+    // #739: how long each took, for stderr (`--timing`, or a step over a second)
+    let mut steps: Vec<(String, Duration)> = Vec::new();
+    let proxy = proxy.map(|(state, (label, took, reach))| {
+        steps.push((label, took));
+        (state, reach)
+    });
+    let tokens: Vec<String> = tokens
+        .into_iter()
+        .map(|(label, took, line)| {
+            steps.push((label, took));
+            line
+        })
+        .collect();
+    if let (Some(px), Some((state, reach))) = (&r.proxy, proxy) {
         // #194: `credential_source()` says "none" both for a locked store and an empty one, and
         // the operator's next step differs — sgw unlock against sgw proxy-credential set`. Ask
         // the store which it is, over the same control socket.
-        let state = store_state(&r.paths.control_sock).await;
         println!(
             "{}{}",
             pad_label(&format!("  {}", t("op.check.proxy")), STATE_LABEL),
@@ -1462,7 +1537,9 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
         // #206: until now nothing in `check` ever touched the upstream proxy, so a proxy the
         // relay could not speak TLS to passed every check and surfaced only when real work
         // started. Connect, handshake, say what came back.
-        print_proxy_reach(px, &squid_probe_target(&r.https_targets, px)).await;
+        for l in reach {
+            println!("{l}");
+        }
     }
     let sock = auth_sock_from_env();
     match preflight_agent(sock.as_deref()).await {
@@ -1540,9 +1617,24 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
                 )
             ),
         }
+    } else {
+        // #756: dev makes no key of its own, so without this one nothing is signed, and what
+        // the project demands signed is refused
+        println!(
+            "{}",
+            tf(
+                "op.check.signing_key_absent",
+                &[(
+                    "state",
+                    &paint(Tone::Warn, &t("op.check.word.signing_key_absent"))
+                )]
+            )
+        );
+        for line in unsigned_refusals(&r.project) {
+            println!("{}", paint(Tone::Warn, &line));
+        }
     }
-    // #334: read once for every upstream; `check` shows each reference's state, never a value
-    let vars = primed_vars(&r).await;
+    let mut tokens = tokens.into_iter();
     for u in &r.upstreams {
         if multi {
             println!("  [{}]", u.domain);
@@ -1635,47 +1727,8 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
             };
             println!("{line}");
         }
-        let store = UpstreamTokenStore::new(
-            &u.host,
-            &u.upstream_token,
-            secret_source_via_socket(&r),
-            r.relay.upstream_token_cache_ttl,
-        );
-        let login_hint = if u.is_default {
-            "sgw login".to_string()
-        } else {
-            format!("sgw login --upstream {}", u.domain)
-        };
-        match store.load().await {
-            Ok(Some(tok)) => {
-                // #479: stored is not accepted. One call, the way the relay's own calls go
-                let acceptance = ask_upstream_about_token(&r, u).await;
-                let when = humantime::format_rfc3339_seconds(tok.obtained_at).to_string();
-                println!(
-                    "{}",
-                    token_line(&acceptance, &tok.scope, &when, &login_hint)
-                );
-            }
-            Ok(None) => println!(
-                "{}",
-                tf(
-                    "op.check.token_missing",
-                    &[
-                        ("state", &bad_word(&t("op.check.word.token_missing"))),
-                        ("hint", &login_hint),
-                    ]
-                )
-            ),
-            Err(e) => println!(
-                "{}",
-                tf(
-                    "op.check.token_error",
-                    &[
-                        ("state", &bad_word(&t("op.check.word.error"))),
-                        ("error", &e.to_string()),
-                    ]
-                )
-            ),
+        if let Some(line) = tokens.next() {
+            println!("{line}");
         }
     }
     let keys = AuthorizedKeys::new(&r.paths.authorized_keys, 64);
@@ -1711,58 +1764,13 @@ pub async fn check(path: &Path) -> anyhow::Result<i32> {
     );
     // #596: each built-in sidecar's `/verify` — its host and its credential work. `sgw verify`
     // shows these lines when one is red (its gateway_check item runs this)
-    for (name, s) in &r.relay.sidecars {
-        if s.builtin.is_none() {
-            continue;
+    for (label, took, lines) in sidecars {
+        steps.push((label, took));
+        for l in lines {
+            println!("{l}");
         }
-        let sidecar = crate::forge::command::CommandSidecar::configured(
-            name,
-            s,
-            &r.project,
-            vars.clone(),
-            Arc::new(crate::audit::Audit::disabled()),
-        );
-        // #595: what the sidecar says may carry the service's text (a login): no control
-        // character reaches the terminal
-        let clean = |m: &str| m.chars().filter(|c| !c.is_control()).collect::<String>();
-        let line = match sidecar.verify(&r.project.name).await {
-            Ok(m) => tf(
-                "op.check.sidecar_ok",
-                &[
-                    ("name", name),
-                    ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
-                    ("message", &clean(&m)),
-                ],
-            ),
-            Err(e) => tf(
-                "op.check.sidecar_bad",
-                &[
-                    ("name", name),
-                    ("state", &bad_word(&t("op.check.word.error"))),
-                    ("error", &clean(&e.message)),
-                ],
-            ),
-        };
-        println!("{line}");
-        // #715: the masking it runs with: the mode, and the own rules by name (rules are config,
-        // shown to the operator; values never)
-        let redact = match sidecar.redactor() {
-            Ok(Some(rd)) => tf(
-                "op.check.redact_on",
-                &[("name", name), ("rules", &rd.describe())],
-            ),
-            Ok(None) => tf("op.check.redact_off", &[("name", name)]),
-            Err(e) => tf(
-                "op.check.sidecar_bad",
-                &[
-                    ("name", name),
-                    ("state", &bad_word(&t("op.check.word.error"))),
-                    ("error", &e),
-                ],
-            ),
-        };
-        println!("{redact}");
     }
+    print_timings(&steps, started.elapsed(), timing);
     // #355: a state that needs a human is exit 1, so `sgw verify` can say so without printing
     // every line of a check that passed
     Ok(i32::from(CHECK_BAD.load(Ordering::Relaxed)))
@@ -1833,6 +1841,160 @@ pub fn redact_test(path: &Path, sidecar: Option<&str>, file: &Path) -> anyhow::R
         )
     );
     Ok(0)
+}
+
+/// #739: a future, with what it is called and how long it took.
+async fn timed<T>(
+    label: String,
+    fut: impl std::future::Future<Output = T>,
+) -> (String, Duration, T) {
+    let started = std::time::Instant::now();
+    let out = fut.await;
+    (label, started.elapsed(), out)
+}
+
+/// #739: a step slower than this is said on stderr without `--timing`.
+pub const SLOW_STEP: Duration = Duration::from_secs(1);
+
+/// #739: the `timing:` lines on stderr: each step with `all`, else only the slow ones, then the
+/// total when anything was said. Never stdout: `sgw verify` reads `check`'s stdout.
+pub fn timing_lines(steps: &[(String, Duration)], total: Duration, all: bool) -> Vec<String> {
+    let mut out: Vec<String> = steps
+        .iter()
+        .filter(|(_, d)| all || *d > SLOW_STEP)
+        .map(|(label, d)| format!("timing: {label} {:.1} s", d.as_secs_f64()))
+        .collect();
+    if all || !out.is_empty() {
+        out.push(format!("timing: total {:.1} s", total.as_secs_f64()));
+    }
+    out
+}
+
+/// `check`'s: the slow steps unasked only to a person at a terminal. `sgw verify` captures
+/// check's stderr and shows it when the state needs attention, and an sgw from before #739 does
+/// not know these lines to leave them out.
+fn print_timings(steps: &[(String, Duration)], total: Duration, all: bool) {
+    use std::io::IsTerminal;
+    if !all && !std::io::stderr().is_terminal() {
+        return;
+    }
+    for l in timing_lines(steps, total, all) {
+        eprintln!("{l}");
+    }
+}
+
+/// #479: the `upstream token:` line of one upstream: whether a token is stored, and whether the
+/// upstream takes it.
+async fn upstream_token_line(r: &Resolved, u: &Upstream) -> String {
+    let store = UpstreamTokenStore::new(
+        &u.host,
+        &u.upstream_token,
+        secret_source_via_socket(r),
+        r.relay.upstream_token_cache_ttl,
+    );
+    let login_hint = if u.is_default {
+        "sgw login".to_string()
+    } else {
+        format!("sgw login --upstream {}", u.domain)
+    };
+    match store.load().await {
+        Ok(Some(tok)) => {
+            // #479: stored is not accepted. One call, the way the relay's own calls go
+            let acceptance = ask_upstream_about_token(r, u).await;
+            let when = humantime::format_rfc3339_seconds(tok.obtained_at).to_string();
+            token_line(&acceptance, &tok.scope, &when, &login_hint)
+        }
+        Ok(None) => tf(
+            "op.check.token_missing",
+            &[
+                ("state", &bad_word(&t("op.check.word.token_missing"))),
+                ("hint", &login_hint),
+            ],
+        ),
+        Err(e) => tf(
+            "op.check.token_error",
+            &[
+                ("state", &bad_word(&t("op.check.word.error"))),
+                ("error", &e.to_string()),
+            ],
+        ),
+    }
+}
+
+/// #596: a built-in sidecar's lines in `check`: its `/verify`, then the masking it runs with.
+async fn builtin_lines(
+    r: &Resolved,
+    name: &str,
+    s: &crate::config::SidecarConfig,
+    vars: &crate::vars::Vars,
+) -> Vec<String> {
+    let sidecar = crate::forge::command::CommandSidecar::configured(
+        name,
+        s,
+        &r.project,
+        vars.clone(),
+        Arc::new(crate::audit::Audit::disabled()),
+    )
+    // #717: what the gateway remembers its targets' names resolved to (read only here)
+    .remember_at(&r.paths.state_dir);
+    let (line, bad) = sidecar_line(name, &sidecar, &r.project.name).await;
+    if bad {
+        CHECK_BAD.store(true, Ordering::Relaxed);
+    }
+    // #715: the masking it runs with: the mode, and the own rules by name (rules are config,
+    // shown to the operator; values never)
+    let redact = match sidecar.redactor() {
+        Ok(Some(rd)) => tf(
+            "op.check.redact_on",
+            &[("name", name), ("rules", &rd.describe())],
+        ),
+        Ok(None) => tf("op.check.redact_off", &[("name", name)]),
+        Err(e) => tf(
+            "op.check.sidecar_bad",
+            &[
+                ("name", name),
+                ("state", &bad_word(&t("op.check.word.error"))),
+                ("error", &e),
+            ],
+        ),
+    };
+    vec![line, redact]
+}
+
+/// `check`'s line for a built-in sidecar, from its `/verify`, and whether it is red (`check`
+/// exits 1).
+pub async fn sidecar_line(
+    name: &str,
+    sidecar: &crate::forge::command::CommandSidecar,
+    project: &str,
+) -> (String, bool) {
+    // #595: what the sidecar says may carry the service's text (a login): no control
+    // character reaches the terminal
+    let clean = |m: &str| m.chars().filter(|c| !c.is_control()).collect::<String>();
+    match sidecar.verify(project).await {
+        Ok(m) => (
+            tf(
+                "op.check.sidecar_ok",
+                &[
+                    ("name", name),
+                    ("state", &paint(Tone::Good, &t("op.check.word.ok"))),
+                    ("message", &clean(&m)),
+                ],
+            ),
+            false,
+        ),
+        Err(e) => (
+            tf(
+                "op.check.sidecar_bad",
+                &[
+                    ("name", name),
+                    ("state", &paint(Tone::Bad, &t("op.check.word.error"))),
+                    ("error", &clean(&e.message)),
+                ],
+            ),
+            true,
+        ),
+    }
 }
 
 pub fn token(path: &Path, ttl: Option<&str>) -> anyhow::Result<()> {
@@ -2375,34 +2537,35 @@ fn proxy_egress_line(mode: crate::config::DirectEgress) -> String {
 ///
 /// `store-status` does not get this: it answers a question about the secret store, and a network
 /// round trip does not belong in it. `check` is the place that is meant to try things.
-async fn print_proxy_reach(px: &ProxySpec, target: &str) {
+async fn proxy_reach_lines(px: &ProxySpec, target: &str) -> Vec<String> {
     // #205: on the via-Squid route the relay never speaks TLS to the upstream, so a rustls
     // handshake here would report a HandshakeFailure that no longer matters — and would call a
     // working path UNREACHABLE. Probe what the relay actually does: one CONNECT to the local
     // Squid, end to end through it.
     if let Some(sq) = px.via_squid {
         let outcome = crate::netutil::probe_via_squid(sq, target).await;
-        println!("{}", squid_reach_line(&outcome));
+        let mut out = vec![squid_reach_line(&outcome)];
         // Only when the path is broken is what the upstream offers worth the five seconds: a
         // working route has already proved the question moot.
         if squid_probe_failed(&outcome) {
             CHECK_BAD.store(true, Ordering::Relaxed);
-            print_openssl_offers(px).await;
+            out.extend(openssl_offers_lines(px).await);
         }
-        return;
+        return out;
     }
     let outcome = crate::netutil::probe_proxy(px).await;
-    println!("{}", proxy_reach_line(&outcome));
+    let mut out = vec![proxy_reach_line(&outcome)];
     // #205: the bare alert says only "no". Say what the "no" means and how to get out of it, then
     // let OpenSSL — which does have the RSA key exchange — report what the upstream actually
     // negotiates, so the operator need not run s_client by hand.
     if let Err(e) = &outcome {
         CHECK_BAD.store(true, Ordering::Relaxed);
         if crate::netutil::is_handshake_failure(e) {
-            println!("{}", t("op.check.proxy_handshake_hint"));
-            print_openssl_offers(px).await;
+            out.push(t("op.check.proxy_handshake_hint"));
+            out.extend(openssl_offers_lines(px).await);
         }
     }
+    out
 }
 
 /// The host the via-Squid probe sends its CONNECT to (#205).
@@ -2565,29 +2728,26 @@ fn tls_version_name(v: Option<&str>) -> String {
 /// `HandshakeFailure` this still completes and names the protocol and cipher the proxy chose —
 /// exactly the two lines the reporter got by hand. Best effort: no openssl, a timeout or a
 /// non-zero exit all just leave the section out with a note.
-async fn print_openssl_offers(px: &ProxySpec) {
+async fn openssl_offers_lines(px: &ProxySpec) -> Vec<String> {
     let Ok(url) = url::Url::parse(&px.url) else {
-        return;
+        return Vec::new();
     };
-    let Some(host) = url.host_str() else { return };
+    let Some(host) = url.host_str() else {
+        return Vec::new();
+    };
     let port = url.port_or_known_default().unwrap_or(3128);
     let endpoint = format!("{host}:{port}");
     // Not installed, or it hung: `openssl_brief` gives nothing, and we say where to look instead.
     let lines = crate::netutil::openssl_brief(host, port).await;
     if lines.is_empty() {
-        println!(
-            "{}",
-            tf(
-                "op.check.proxy_offers_none",
-                &[("endpoint", &endpoint), ("host", host)]
-            )
-        );
-        return;
+        return vec![tf(
+            "op.check.proxy_offers_none",
+            &[("endpoint", &endpoint), ("host", host)],
+        )];
     }
-    println!("{}", t("op.check.proxy_offers"));
-    for l in lines {
-        println!("    {l}");
-    }
+    let mut out = vec![t("op.check.proxy_offers")];
+    out.extend(lines.into_iter().map(|l| format!("    {l}")));
+    out
 }
 
 fn store_paths(config: &Path) -> anyhow::Result<PathBuf> {
@@ -2888,6 +3048,32 @@ async fn ask_missing_vars(r: &Resolved) -> anyhow::Result<crate::vars::Vars> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #739: unasked, only the steps over a second and then the total; asked, every step;
+    /// nothing at all when everything was quick.
+    #[test]
+    fn timing_lines_say_the_slow_steps_and_the_total() {
+        let steps = vec![
+            ("proxy reach".to_string(), Duration::from_millis(1500)),
+            (
+                "sidecar jira /verify".to_string(),
+                Duration::from_millis(200),
+            ),
+        ];
+        assert_eq!(
+            timing_lines(&steps, Duration::from_millis(1600), false),
+            ["timing: proxy reach 1.5 s", "timing: total 1.6 s"]
+        );
+        assert_eq!(
+            timing_lines(&steps, Duration::from_millis(1600), true),
+            [
+                "timing: proxy reach 1.5 s",
+                "timing: sidecar jira /verify 0.2 s",
+                "timing: total 1.6 s"
+            ]
+        );
+        assert!(timing_lines(&steps[1..], Duration::from_millis(300), false).is_empty());
+    }
 
     /// #524: `config` (and with it `sgw config` and `sgw verify`) refuses what the gateway
     /// refuses, with the gateway's own words, before a restart finds it.

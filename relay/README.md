@@ -37,7 +37,7 @@ reaches the upstream only through one of the three paths above.
 The agent holds exactly three credentials, and none of them is valid against the upstream:
 
 - A disposable SSH key (for authenticating to the relay)
-- A commit-signing credential reserved for the AI: a filtered agent socket when `relay.signing_key` is set, otherwise a signing key generated in the dev container
+- A commit-signing credential: a filtered agent socket to the operator's key on the host, when `relay.signing_key` is set. Without it, commits are not signed
 - A project token, `skm_…` (for the relay's API)
 
 The upstream credentials — the operator's ssh-agent and the device flow token — never leave sekimore-gw.
@@ -122,7 +122,6 @@ Environment variables for tuning:
 | Variable | Meaning |
 |---|---|
 | `SEKIMORE_BOOTSTRAP=manual` | The operator registers the key and issues the token (`add-key` and `token`). |
-| `SEKIMORE_PROJECT` / `SEKIMORE_SIGNING_KEY_COMMENT` | The signing key's comment (the Title when the key is registered on GitHub) |
 | `SEKIMORE_AGENT_USER` / `SEKIMORE_KEY_DIR` / `SEKIMORE_AGENT_ENV_FILE` | The target user and the storage locations |
 | `SEKIMORE_GATEWAY_WAIT` | How many seconds the setup keeps looking for the gateway (port 53) before it gives up; 90 by default. Long enough for a gateway pulled or recreated while dev is already up; when it runs out, the setup says so and names the remedy (`sgw refresh`, or restart the dev container) |
 
@@ -195,9 +194,19 @@ the authorization that the push has already passed. If the relay cannot get an a
 the push. **`required` therefore requires the gateway to be unlocked (`sgw unlock`) and
 logged in**, and the denial message says so when either is missing.
 
-Without `relay.signing_key`, the previous behavior applies. `sgw-agent setup` generates
-`~/.ssh/sekimore/signing_ed25519` in the dev container, and a person must register its public key
-on GitHub as a "Signing Key" by hand. The public key is printed in the log.
+Without `relay.signing_key`, commits are not signed (#756). `sgw-agent setup` sets
+`commit.gpgsign false`, prints a warning with the fix on the host, and never generates a key in
+the dev container. `sgw verify` reports `commit signing: not configured`. Commits and tags are
+made unsigned (`git commit`, `git tag -a`), and `git commit -S` fails rather than sign with a
+key copied in from the host. What the project demands signed is refused: a branch push where a
+repository is `signing: required`, a tag push where it allows tags with `signed_tags` (the
+default). `sgw check` warns of both, and setup prints an ERROR for `signing: required`.
+
+Setup deletes a `~/.ssh/sekimore/signing_ed25519` that an earlier version generated, and says
+so; git stops pointing at it. Its `.pub` and `allowed_signers` stay, to verify the commits it
+signed.
+`SEKIMORE_SIGNING_KEY_COMMENT` and `SEKIMORE_PROJECT`, which named that key, are no longer read;
+a `.env` that still sets them works as before.
 
 ## Everyday use (agent)
 
@@ -270,7 +279,7 @@ Each key is a fully qualified domain name and must match exactly. Configuring `g
 | `ssh_config` | none | A file passed to the upstream ssh with `-F` (for advanced use) |
 | `upstream` / `upstream_ssh_port` / `api_base` / `graphql_base` / `oauth_client_id` | | Settings for the default upstream. Setting these on the handler is the newer style. |
 | `limits` | | Session counts and timeouts |
-| `signing_key` | none | 0.2.29 (#59): the key that the dev container signs commits with, offered through a filtered agent socket. Its keys are `source` (`agent`), `fingerprint` (`SHA256:…`), `namespace` (`git`), `timeout` (`15s`), `socket` (`/run/sekimore/signing-agent.sock`), and `socket_uid` (unset: follows the dev user's uid, starting at 1000). If it is not set, the dev container generates its own key (see [Signing key](#signing-key-0229-59)). |
+| `signing_key` | none | 0.2.29 (#59): the key that the dev container signs commits with, offered through a filtered agent socket. Its keys are `source` (`agent`), `fingerprint` (`SHA256:…`), `namespace` (`git`), `timeout` (`15s`), `socket` (`/run/sekimore/signing-agent.sock`), and `socket_uid` (unset: follows the dev user's uid, starting at 1000). If it is not set, commits from dev are not signed (see [Signing key](#signing-key-0229-59)). |
 | `project` | required | The project (see below) |
 
 ### `relay.project`
@@ -508,7 +517,8 @@ Denial reasons (`sgw-agent: …`) and the audit log `audit.jsonl` intentionally 
 ## Operations (operator)
 
 The Relay tab of the Web UI shows the configuration, permissions, tokens, access history and blocked attempts. The tab is read-only.
-To open the Web UI in a dev container setup, run `sgw web`, which reads the published port from the running gateway container. With a standalone `docker compose` setup, open the port that your compose file publishes for the Web UI (the gateway listens on 8080 inside the container, and the sample `docker-compose.yml` publishes `8080:8080`).
+To open the Web UI in a dev container setup, run `sgw web`, which reads the published port from the running gateway container. With a standalone `docker compose` setup, open the port that your compose file publishes for the Web UI (the gateway listens on 8080 inside the container, and the sample `docker-compose.yml` publishes `127.0.0.1:8080:8080`).
+The Web UI answers without authentication, so it is published on the host's loopback only; `sgw verify` warns when it is published on any other address.
 Dev Containers setups also provide `sgw tokens` / `sgw revoke-project` / `sgw audit` / `sgw relay <args>`.
 
 | Command | Purpose |
@@ -522,6 +532,7 @@ Dev Containers setups also provide `sgw tokens` / `sgw revoke-project` / `sgw au
 | `sekimore-relay add-key "ssh-ed25519 AAAA…"` | Register a public key manually |
 | `sekimore-relay keyscan <host> [--port N] [--upstream <domain>]` | Add the host key of an upstream or a bastion to known_hosts (prints the fingerprint) |
 | `sekimore-relay login` / `logout` / `whoami` `[--upstream <domain>]` | Manage upstream tokens |
+| `sekimore-relay approvals list` | The approvals recorded for compose settings that weaken isolation (sgw signs each on the host and checks the signature; a row here is only what was recorded) |
 | `tail -f /data/relay/audit.jsonl` | Follow the record of every action and every denial |
 
 `/data/relay` is the gateway's volume (0700) and is not visible from the AI container.

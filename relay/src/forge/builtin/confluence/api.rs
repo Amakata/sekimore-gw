@@ -22,6 +22,7 @@
 use base64::Engine;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 use super::super::attachment::Listed;
 use super::super::{Call, Download, Upstream};
@@ -144,8 +145,24 @@ pub struct Api<'a> {
     pub deployment: Deployment,
     auth: String,
     /// #714: Cloud's space ids by key, as read in this call: a page that names many pages by
-    /// title looks each up in the same space
-    space_ids: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    /// title looks each up in the same space. #739: read once, however many ask at once
+    space_ids: Once<String, String>,
+    /// #739: within one call, the title lookups and the page reads of resolving titles
+    /// ([`super::titles`]): `/verify` resolves every target's with one `Api`, side by side, and
+    /// their paths often share pages. One read each: a second asker waits for the first
+    titled: Once<(String, String), Vec<String>>,
+    pages: Once<String, Option<Page>>,
+}
+
+/// #739: an answer per key, read once however many ask at the same time; an error is not kept.
+type Once<K, V> = std::sync::Mutex<std::collections::HashMap<K, Arc<tokio::sync::OnceCell<V>>>>;
+
+fn cell<K: std::hash::Hash + Eq, V>(once: &Once<K, V>, key: K) -> Arc<tokio::sync::OnceCell<V>> {
+    once.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default()
+        .clone()
 }
 
 fn id_of(v: &Value) -> Option<String> {
@@ -157,6 +174,9 @@ fn id_of(v: &Value) -> Option<String> {
         _ => None,
     }
 }
+
+/// #717: the most pages one title lookup reads; that many is refused as too many to tell apart
+pub const TITLE_IDS: usize = 25;
 
 /// `+`-free percent-encoding of a query value.
 pub fn enc(s: &str) -> String {
@@ -276,6 +296,8 @@ impl<'a> Api<'a> {
             deployment,
             auth,
             space_ids: Default::default(),
+            titled: Default::default(),
+            pages: Default::default(),
         })
     }
 
@@ -577,20 +599,10 @@ impl<'a> Api<'a> {
 
     /// A Cloud space's id, from its key.
     async fn cloud_space_id(&self, key: &str) -> Result<String, WireError> {
-        if let Some(id) = self
-            .space_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-        {
-            return Ok(id.clone());
-        }
-        let id = self.cloud_space_id_read(key).await?;
-        self.space_ids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string(), id.clone());
-        Ok(id)
+        cell(&self.space_ids, key.to_string())
+            .get_or_try_init(|| self.cloud_space_id_read(key))
+            .await
+            .cloned()
     }
 
     async fn cloud_space_id_read(&self, key: &str) -> Result<String, WireError> {
@@ -632,6 +644,55 @@ impl<'a> Api<'a> {
             .as_array()
             .and_then(|xs| xs.first())
             .and_then(|x| id_of(&x["id"])))
+    }
+
+    /// #717: the ids of the current pages titled `title` in the space `key`, at most
+    /// [`TITLE_IDS`]: the service may match a title more loosely than it is written, and Cloud
+    /// lets a space have a title at more than one place. The caller reads each back.
+    pub async fn page_ids_by_title(
+        &self,
+        key: &str,
+        title: &str,
+    ) -> Result<Vec<String>, WireError> {
+        let path = match self.deployment {
+            Deployment::Cloud => format!(
+                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit={TITLE_IDS}",
+                self.cloud_space_id(key).await?,
+                enc(title)
+            ),
+            Deployment::DataCenter => format!(
+                "/rest/api/content?type=page&spaceKey={}&title={}&limit={TITLE_IDS}",
+                enc(key),
+                enc(title)
+            ),
+        };
+        let v = self.get_ok(&path, "a page by its title").await?;
+        Ok(v["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| id_of(&x["id"]))
+            .collect())
+    }
+
+    /// #739: [`Api::page_ids_by_title`], read once in this call.
+    pub async fn page_ids_by_title_once(
+        &self,
+        key: &str,
+        title: &str,
+    ) -> Result<Vec<String>, WireError> {
+        cell(&self.titled, (key.to_string(), title.to_string()))
+            .get_or_try_init(|| self.page_ids_by_title(key, title))
+            .await
+            .cloned()
+    }
+
+    /// #739: [`Api::page`] without its body, read once in this call.
+    pub async fn page_once(&self, id: &str) -> Result<Option<Page>, WireError> {
+        cell(&self.pages, id.to_string())
+            .get_or_try_init(|| self.page(id, false))
+            .await
+            .cloned()
     }
 
     /// Create a page in the space `key`, under `parent` or at the top. Its id.

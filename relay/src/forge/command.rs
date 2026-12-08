@@ -34,6 +34,9 @@ use crate::paths;
 use crate::policy::{CommandAuthorized, ServiceTarget};
 use crate::vars::{State, VarError, Vars};
 
+/// #717
+mod resolve;
+
 /// The most words a command name may have (`note tag add`).
 pub const MAX_WORDS: usize = 3;
 
@@ -218,6 +221,40 @@ pub struct CommandReply {
     /// #718: a built-in's warning for the gateway's log (its service limited calls repeatedly)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+/// #727: a text file a built-in returns as base64 (its text would have escaped larger) is
+/// masked as text is: decoded, masked, and encoded again. A file that is not text, or not UTF-8,
+/// is left as it is.
+fn mask_text_file(
+    r: &crate::redact::Redactor,
+    item: &mut Value,
+    counts: &mut crate::redact::Counts,
+) {
+    use base64::Engine;
+    let Some(o) = item.as_object_mut() else {
+        return;
+    };
+    let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
+    let media = o.get("media_type").and_then(Value::as_str);
+    if !super::builtin::attachment::is_text_type(media, name) {
+        return;
+    }
+    let Some(b64) = o.get("content_base64").and_then(Value::as_str) else {
+        return;
+    };
+    let engine = base64::engine::general_purpose::STANDARD;
+    let Some(text) = engine
+        .decode(b64)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+    else {
+        return;
+    };
+    let masked = r.mask(&text, counts);
+    if masked != text {
+        o.insert("content_base64".into(), Value::from(engine.encode(masked)));
+    }
 }
 
 /// Holds a sidecar's `/describe` to the configuration. A failure says what is wrong, for the
@@ -526,6 +563,8 @@ pub struct CommandSidecar {
     target_names: Vec<String>,
     /// #675: a built-in's targets in this project, sent with `/verify`
     targets: Vec<WireTarget>,
+    /// #717: targets' settings with their names resolved, and the ids they named before
+    resolved: resolve::Resolving,
     /// #715: a built-in's redact rules; `None` when off. An error (rules that did not compile,
     /// which the configuration check refuses first) refuses every call rather than pass text
     /// through unmasked
@@ -553,6 +592,7 @@ impl CommandSidecar {
             service: None,
             target_names: Vec::new(),
             targets: Vec::new(),
+            resolved: resolve::Resolving::default(),
             redact: Ok(None),
         }
     }
@@ -618,10 +658,13 @@ impl CommandSidecar {
 
     /// #715: an error's text masked, as a reply's is, counted and audited the same way.
     async fn masked_error(&self, spec: &CommandSpec, mut e: ApiError) -> ApiError {
-        let (message, _) = self
-            .mask_reply(spec, None, Some(e.message), Vec::new())
-            .await;
-        e.message = message.unwrap_or_default();
+        // with no data there is nothing to cut, so no error of its own
+        if let Ok((Some(m), _)) = self
+            .mask_reply(spec, None, Some(e.message.clone()), Vec::new())
+            .await
+        {
+            e.message = m;
+        }
         e
     }
 
@@ -684,23 +727,67 @@ impl CommandSidecar {
         target: Option<&str>,
         message: Option<String>,
         data: Vec<Value>,
-    ) -> (Option<String>, Vec<Value>) {
-        let Ok(Some(r)) = &self.redact else {
-            return (message, data);
+    ) -> Result<(Option<String>, Vec<Value>), ApiError> {
+        // #727: a built-in's long text is cut here, after masking, whether masking is on or not
+        let sliced = self.builtin.is_some()
+            && data
+                .iter()
+                .any(|d| d.as_object().is_some_and(|o| o.contains_key("slice")));
+        let r = match &self.redact {
+            Ok(Some(r)) => Some(r.clone()),
+            _ if !sliced => return Ok((message, data)),
+            _ => None,
         };
-        let r = r.clone();
         let (message, data, counts) = match tokio::task::spawn_blocking(move || {
             let mut counts = crate::redact::Counts::default();
-            let message = message.map(|m| r.mask(&m, &mut counts));
+            let mut message = message.map(|m| match &r {
+                Some(r) => r.mask(&m, &mut counts),
+                None => m,
+            });
             let mut data = data;
+            let mut parts: Vec<String> = Vec::new();
             for d in data.iter_mut() {
+                let done = if sliced {
+                    crate::forge::slice::apply(d, r.as_deref(), &mut counts)?
+                } else {
+                    None
+                };
+                let Some(r) = &r else {
+                    parts.extend(done.and_then(|x| x.message));
+                    continue;
+                };
+                // the part is masked already: masked again, a cut piece could read otherwise
+                let held = done
+                    .as_ref()
+                    .and_then(|x| Some((x.key.clone(), d.as_object_mut()?.remove(&x.key)?)));
+                mask_text_file(r, d, &mut counts);
                 r.mask_json(d, &mut counts);
+                if let (Some((k, v)), Some(o)) = (held, d.as_object_mut()) {
+                    o.insert(k, v);
+                }
+                parts.extend(done.and_then(|x| x.message));
             }
-            (message, data, counts)
+            if !parts.is_empty() {
+                let mut all: Vec<String> = message
+                    .take()
+                    .into_iter()
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                all.extend(parts);
+                message = Some(all.join("\n"));
+            }
+            Ok::<_, crate::forge::slice::Error>((message, data, counts))
         })
         .await
         {
-            Ok(done) => done,
+            Ok(Ok(done)) => done,
+            Ok(Err(crate::forge::slice::Error::Agent(e))) => return Err(ApiError::bad_request(e)),
+            Ok(Err(crate::forge::slice::Error::BuiltIn(e))) => {
+                return Err(ApiError {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: format!("the {} sidecar's reply: {e}", self.name),
+                })
+            }
             // the masking panicked: nothing of the reply is shown
             Err(e) => {
                 log::error!("{} sidecar: masking a reply failed: {e}", self.name);
@@ -715,7 +802,7 @@ impl CommandSidecar {
         };
         let n = counts.total();
         if n == 0 {
-            return (message, data);
+            return Ok((message, data));
         }
         let n_text = n.to_string();
         let rules = counts.summary();
@@ -739,7 +826,7 @@ impl CommandSidecar {
             Some(m) if !m.is_empty() => format!("{notice}\n{m}"),
             _ => notice,
         });
-        (message, data)
+        Ok((message, data))
     }
 
     /// #595: the sidecar is the built-in `kind`, configured with `service`; its targets (from
@@ -921,7 +1008,12 @@ impl CommandSidecar {
     }
 
     /// #595: the rule a target's items are held to for `permission`, from the built-in's kind.
-    fn rule(&self, t: &ServiceTarget, permission: &str) -> Result<ScopeRule, ApiError> {
+    fn rule(
+        &self,
+        t: &ServiceTarget,
+        settings: &Map<String, Value>,
+        permission: &str,
+    ) -> Result<ScopeRule, ApiError> {
         let Some(b) = self.builtin else {
             return Err(ApiError {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -931,7 +1023,7 @@ impl CommandSidecar {
                 ),
             });
         };
-        b.scope_rule(&t.settings, permission).map_err(|e| ApiError {
+        b.scope_rule(settings, permission).map_err(|e| ApiError {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("relay.project.permissions.{}.{}: {e}", self.name, t.name),
         })
@@ -1038,10 +1130,25 @@ impl CommandSidecar {
                 ),
             });
         }
+        // #717: the target's settings with what it names by title resolved
+        let settings = match auth.target() {
+            Some(t) => Some(self.settings_of(t, auth.project()).await?),
+            None => None,
+        };
         let rule = auth
             .target()
-            .map(|t| self.rule(t, &spec.permission).map(|r| (t, r)))
+            .zip(settings.as_ref())
+            .map(|(t, s)| self.rule(t, s, &spec.permission).map(|r| (t, r)))
             .transpose()?;
+        if let Some((
+            t,
+            ScopeRule {
+                closed: Some(why), ..
+            },
+        )) = &rule
+        {
+            return Err(self.refuse_closed(t, spec, why));
+        }
         let args = check_args(spec, args).map_err(ApiError::bad_request)?;
         if self.builtin.is_some() {
             if let Err(e) = &self.redact {
@@ -1058,9 +1165,9 @@ impl CommandSidecar {
             project: auth.project().to_string(),
             args,
             credentials: self.credentials()?,
-            target: auth.target().map(|t| WireTarget {
+            target: auth.target().zip(settings).map(|(t, settings)| WireTarget {
                 name: t.name.clone(),
-                settings: t.settings.clone(),
+                settings,
             }),
             service: self.service.clone(),
             targets: Vec::new(),
@@ -1102,7 +1209,7 @@ impl CommandSidecar {
         let Some((t, rule)) = rule else {
             let (message, mut data) = self
                 .mask_reply(spec, None, reply.message, reply.data.into_iter().collect())
-                .await;
+                .await?;
             return Ok(ApiResponse {
                 ok: true,
                 message,
@@ -1145,7 +1252,7 @@ impl CommandSidecar {
         }
         let (message, kept) = self
             .mask_reply(spec, Some(&t.name), reply.message, kept)
-            .await;
+            .await?;
         let mut raw = Map::new();
         raw.insert("target".into(), Value::from(t.name.clone()));
         // what was left out is not counted to the agent: an excluded item is one it does not see
@@ -1184,7 +1291,31 @@ impl CommandSidecar {
             message: format!("encode a request for the {} sidecar: {e}", self.name),
         })?;
         let reply = self.post("/verify", &bytes, "verify").await?;
-        Ok(reply.message.unwrap_or_default())
+        self.verified(reply)
+    }
+
+    /// #717: a command refused because its target is closed: an exclusion it names did not
+    /// resolve, or a narrowing names nothing resolved. The agent is not told which name: an
+    /// excluded title is the operator's; the audit and `sgw check` have it.
+    fn refuse_closed(&self, t: &ServiceTarget, spec: &CommandSpec, why: &str) -> ApiError {
+        self.audit.deny_edge(
+            paths::RELAY_SIDECAR,
+            "target_closed",
+            Actor::System,
+            why,
+            &[
+                ("sidecar", &self.name),
+                ("command", &spec.name),
+                ("target", &t.name),
+            ],
+        );
+        ApiError {
+            status: StatusCode::FORBIDDEN,
+            message: format!(
+                "{} {} is refused: the target {} names a page tree that could not be found, so it is closed until a human fixes it (`sgw check` says which); nothing was done",
+                self.name, spec.name, t.name
+            ),
+        }
     }
 
     /// #595: a command refused because what it would act on is outside its target. Nothing was

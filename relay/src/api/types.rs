@@ -54,6 +54,10 @@ pub struct ApiRequest {
     pub value: Option<Value>,
     #[serde(default, skip_serializing_if = "is_zero32")]
     pub first: u32,
+    /// #778: `pr comments` / `issue comments --last`: the newest this many of each source,
+    /// instead of the oldest `first`
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub last: u32,
     /// #339: the dev container user's uid, for `/signing/owner`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
@@ -207,6 +211,20 @@ pub struct ApiResponse {
     pub raw: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// #778: the window a comment read took. Its presence is what tells an agent that the
+    /// gateway knows `--last`: one that predates it ignores the field and reads the oldest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<CommentPage>,
+}
+
+/// #778: which end of a discussion a comment read took, how many of each source, and whether
+/// a source held more.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CommentPage {
+    /// `oldest` or `newest`
+    pub end: String,
+    pub count: u32,
+    pub more: bool,
 }
 
 impl ApiResponse {
@@ -259,9 +277,14 @@ pub struct BootstrapResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub git_domains: Vec<GitDomain>,
     /// 0.2.29 (#59): the signing key the gateway offers through its filtered agent socket.
-    /// Absent means there is none, and `agent-setup.sh` falls back to generating one
+    /// Absent means there is none, and commits from dev are not signed (#756)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing: Option<SigningBlock>,
+    /// #756: the strictest `signing` the project asks for (`off` / `optional` / `required`),
+    /// whether or not a key is offered: a `required` project with no key refuses every push, and
+    /// dev says so
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_mode: Option<String>,
 }
 
 /// 0.2.29 (#59): what the dev container needs in order to sign with the operator's key without

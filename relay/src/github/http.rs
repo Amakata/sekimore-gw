@@ -126,18 +126,25 @@ pub(crate) fn builder(opts: &HttpOptions<'_>) -> anyhow::Result<reqwest::ClientB
     Ok(b)
 }
 
-/// Read a response body up to a cap, so a huge response cannot eat memory.
+/// Read a response body up to a cap, so a huge response cannot eat memory. What is past the cap
+/// is dropped without a word: for a log, whose tail is what is shown, and an error body, that is
+/// fine. A JSON answer cut this way does not parse; read it with [`read_capped`].
 pub async fn read_limited(resp: reqwest::Response, cap: usize) -> reqwest::Result<Vec<u8>> {
+    Ok(read_capped(resp, cap).await?.0)
+}
+
+/// #730: [`read_limited`], and whether the body went past the cap and was cut.
+pub async fn read_capped(resp: reqwest::Response, cap: usize) -> reqwest::Result<(Vec<u8>, bool)> {
     let mut resp = resp;
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         if out.len() + chunk.len() > cap {
             out.extend_from_slice(&chunk[..cap - out.len()]);
-            break;
+            return Ok((out, true));
         }
         out.extend_from_slice(&chunk);
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 /// Shorten a body for use in an error message.

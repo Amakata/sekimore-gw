@@ -93,11 +93,14 @@ Each is granted per target, on its own; none implies another.
 
 | Name | Commands |
 |---|---|
-| `read` | `meta`, `issue show`, `issue list`, `issue search` |
+| `read` | `meta`, `issue show`, `issue list`, `issue search`, `issue attachments` |
 | `comment` | `issue comment` |
 | `transition` | `issue transitions`, `issue transition` |
 | `update` | `issue update` |
 | `create` | `issue create` |
+| `attachment` | `attachment get` (#685) |
+
+A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 ## Values the filters take (`meta`)
 
@@ -133,7 +136,11 @@ component 30001 API
   headings start at `####`; a body line that reads as `#` to `###` (a space or a tab after it),
   as a fence, or as a `---` / `===` line under text is escaped or set apart, so a body cannot
   forge a section. Link targets and image names are percent-encoded or stripped of what would
-  end them, `<` is printed as `&lt;`, and bidirectional, zero-width and line-separator
+  end them. HTML entities in Data Center's wiki markup (`&lt;`, `&amp;`, `&#39;`, `&#x3C;`) are
+  decoded, outside code, before it is converted (#745); Cloud's ADF text is plain text, an
+  entity in it printed as typed. Then a `<` that could open a tag or an autolink is
+  printed as `&lt;` (`a <- b` stays as written) and an `&` that would read as an entity as `\&`,
+  and bidirectional, zero-width and line-separator
   characters are dropped. A table shows at most 64 columns, and a body at most 200,000
   characters as Markdown, each cut said (`--format raw` has it whole). Issue keys, URLs and
   mentions written in a body are shown as written: they are the issue's own text.
@@ -141,13 +148,19 @@ component 30001 API
 - `raw`: the bodies as Jira stores them: Data Center's wiki markup, Cloud's ADF as JSON.
 - Every format shows Jira's standard fields: resolution and its date, components, fix and
   affects versions, due date, parent, sub-tasks, links (the link type in its direction, then the
-  other issue) and attachments (name, size, author, created). A parent, sub-task or linked issue
+  other issue). A parent, sub-task or linked issue
   is looked up under the target's condition (one search, `id in (…)`) and held to its rule:
   one in the target is shown with its key, status and summary; any other only counted
   (`2 links to issues outside the target`). If Jira refuses the lookup, all are counted.
 - `--json` has them as fields: `resolution`, `resolved`, `components`, `fix_versions`,
   `affects_versions`, `due`, `parent`, `subtasks`, `links`, `outside_target` (counts),
   `attachments`, and `format`.
+- Attachments (#685), as Confluence's `page show` lists them: `Attachments: <count>`, then the
+  first 20 a line each (`name | media type | size`, `| referenced` where the description shows
+  it as an image), then `<n> more: issue attachments --target <t> --key <KEY-1>`. In Markdown
+  under `## Attachments`. `--json`: `attachments` is `{count, more, shown: [{id, name,
+  media_type, size, referenced}]}`. **Changed from #714**, which printed each as `name (size
+  bytes, author, created)` and gave a list.
 - Comment paging (`--comments`, `--comments-offset`) works in every format; the `older:` /
   `newer:` lines carry `--format` when it is not the default. There are no parts or outline.
 
@@ -193,6 +206,50 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   JSON, else a string.
 - A custom field in `fields` is no longer shown by `issue show` through the generic path (its raw
   value could be an issue key outside the target); name it in `read_fields` to see it.
+
+## Attachments (`issue attachments`, `attachment get`)
+
+#685, on the attachment API Confluence's sidecar uses ([confluence.md](confluence.md)).
+
+- `issue attachments --target <t> --key <KEY-1> [--limit <n>] [--next <n>]` (`read`): a line
+  each, `id | media type | size | updated <created> by <name> (<id>) | file name`; 50 a page by
+  default, 1 to 100; `more: --next <n>` while there are more. Jira gives every attachment with
+  the issue (its `attachment` field), so the sidecar pages them itself: the list is read again
+  for each page, and a change between pages can shift it.
+- `attachment get --target <t> --key <KEY-1> (--name <file> | --id <id>) [--out <path>]
+  [--force]` (`attachment`): text is printed after one line naming it (id, name, size, media
+  type), as it is; `--json` gives the whole reply (#745). Anything else is written under
+  `~/sekimore-files` (`SEKIMORE_FILES_DIR`), at `--out` inside it or by its name made safe, as
+  [Confluence's](confluence.md#attachments) (`[`, `]` and other unsafe characters as `_`), and
+  the full path printed. A draw.io file comes as its XML,
+  compressed diagrams expanded; `--name Flow` finds `Flow.drawio`. Jira lets an issue have two
+  attachments of one name: `--name` is then refused, and `--id` picks one.
+- Only the issue's own attachments: the issue is read and held to the target's **reading** rule
+  (a write narrowing does not hold an attachment back), and the attachment is looked up in its
+  list. An issue outside the target, excluded, or missing, another issue's attachment, and a
+  name or id the issue does not have all get one answer, the gateway's
+  (`… is refused: what it would act on is not in the target <t>; nothing was done`, 403), and
+  nothing is downloaded.
+- The download path is made by the sidecar from the id (and, on Data Center, the file name as one
+  percent-encoded path segment), never from the `content` link Jira gives:
+  Cloud `GET /rest/api/3/attachment/content/{id}?redirect=false`, Data Center
+  `GET /secure/attachment/{id}/{name}` (under `path` when set).
+- **No redirect is followed.** Cloud is asked for the content itself (`redirect=false`, as
+  remembered; to check on a real site). A redirect anyway is refused: to another host, said with
+  that host only; to a page of Jira's own (a sign-in page, relative or on its own host), said as
+  the credential's.
+- A file name of dots only (`.`, `..`) cannot be put in Data Center's path (a URL reads it as a
+  step, escaped or not): such an attachment is refused, with nothing asked. Two attachments that
+  `--name` would both find (`Flow.drawio` twice for `--name Flow`) take `--id`.
+- To check on real instances: whether Data Center takes `%2F` in the name segment, and whether it
+  checks the name at all.
+- Size: `relay.sidecars.<name>.attachment_max` (20 MiB by default). One listed larger is refused
+  before the download; one larger when read is refused while read.
+- What comes back is untrusted. Masking (`redact:`) applies to text content: a file returned as
+  `text` (a text type, valid UTF-8). **A binary, and text that is not UTF-8, is written as it is,
+  unmasked**; its `content_base64` is never run through the masker, which would corrupt it. A
+  text file sent as base64 (where escaping it would be larger) is masked only once the gateway
+  decodes it (#729).
 
 ## Recent change and people
 
@@ -386,6 +443,8 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | Show: the related issues in the target | `POST /rest/api/3/search/jql` (`<target> AND id in (…)`) | `POST /rest/api/2/search` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |
+| Attachments, listed (#685) | the issue's `attachment` field (`GET /rest/api/3/issue/{key}?fields=…,attachment`) | the same on `/2` |
+| An attachment's bytes (#685) | `GET /rest/api/3/attachment/content/{id}?redirect=false` | `GET /secure/attachment/{id}/{name}` |
 | Search, list | `POST /rest/api/3/search/jql` (`jql`, `maxResults`, `fields`, `nextPageToken`) | `POST /rest/api/2/search` (`jql`, `startAt`, `maxResults`, `fields`) |
 | Comment | `POST /rest/api/3/issue/{id}/comment` (body in ADF) | `POST /rest/api/2/issue/{id}/comment` (text) |
 | Transitions | `GET`, `POST /rest/api/3/issue/{id}/transitions` | the same on `/2` |

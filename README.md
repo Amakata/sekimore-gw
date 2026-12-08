@@ -116,6 +116,7 @@ The settings are in `.devcontainer/config/config.yml`; [config.sample.yml](confi
 | Check the setup | `sgw verify` |
 | See what the configuration resolves to / the current state | `sgw config` / `sgw check` |
 | Apply a change to `config.yml` | `sgw restart`. When you added or changed an upstream, then `sgw refresh` (it rewrites the agent's ssh config) |
+| Restart or recreate one side only (both do the gateway, then every sidecar). A change to a target's permissions or another relay setting needs the gateway: plain `sgw restart` | `sgw restart --sidecars` / `sgw recreate --gateway` |
 | Move to a newer release | `sgw update --apply`: the newest of the project's line, `X.Y` (it installs that `sgw` first when needed). A newer line is offered, and taken with `sgw update --apply --to X.Y` |
 | See allowed and blocked access in the Web UI | `sgw web` |
 | See what the agent did | `sgw audit` |
@@ -130,7 +131,7 @@ Everything else: `sgw --help`.
 | Reach GitHub through a bastion | `domain_handlers.<host>.ssh_options: [ProxyJump=…]` |
 | Keep a per-person value (a bastion account) out of the shared config.yml | Write `{name}` in the value (`ProxyJump={bastion}`); each person runs `sgw var set bastion` |
 | Use GitHub Enterprise | Add its host to `domain_handlers` (`ssh_port`, `api_base`) |
-| Have the agent's commits show as Verified on GitHub | Register the key `sgw signing-key` prints as a Signing Key |
+| Have the agent's commits show as Verified on GitHub | `relay.signing_key` (a key in your host ssh-agent), registered on GitHub once as a Signing Key. Without it, commits are not signed |
 | Run the dev container on a Linux VM reached by Remote-SSH | [docs/remote-ssh.md](docs/remote-ssh.md) |
 
 ## Fits, does not fit
@@ -165,6 +166,7 @@ sidecar built outside this repository is not supported until Issue #412 is settl
 ## Documentation
 
 - [docs/template.md](docs/template.md) — the files `sgw init` writes
+- [docs/versions.md](docs/versions.md) — one version for a project: `[sekimore] version` in `sgw.toml`, which every image tag follows
 - [docs/languages.md](docs/languages.md) — languages in the dev container: the read-only system directory, prebuilt images, and what a person adds
 - [docs/remote-ssh.md](docs/remote-ssh.md) — run the dev container on a Linux VM reached by Remote-SSH
 - [base/README.md](base/README.md) — what the dev container's image holds

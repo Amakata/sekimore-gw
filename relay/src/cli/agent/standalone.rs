@@ -107,10 +107,14 @@ pub fn with_new_token(text: &str, token: &str, expires: Option<&str>) -> String 
     out.join("\n") + "\n"
 }
 
-/// The label a refreshed token is registered under on the gateway: the hostname, reduced to
-/// characters that need no escaping. Only a display name.
+/// The label a refreshed token is registered under on the gateway: `SEKIMORE_TOKEN_LABEL` when
+/// set (#760: `sgw verify`'s probe, so the audit tells its tokens from dev's), else the hostname,
+/// reduced to characters that need no escaping. Only a display name.
 fn label() -> String {
-    let raw = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+    let raw = std::env::var("SEKIMORE_TOKEN_LABEL")
+        .ok()
+        .filter(|l| !l.trim().is_empty())
+        .unwrap_or_else(|| std::fs::read_to_string("/etc/hostname").unwrap_or_default());
     let s: String = raw
         .trim()
         .chars()
@@ -343,7 +347,40 @@ async fn run_once(argv: &[String]) -> i32 {
     }
 }
 
+/// #730: a bug ends the command with a line and exit 1, as an error does. The release profile
+/// has `panic = "abort"`, so without this a panic is SIGABRT and a core file in the agent's
+/// working directory. The hook runs before the abort; `exit` keeps it from coming.
+fn exit_on_panic() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        // the default hook's report and backtrace, when one was asked for
+        if std::env::var_os("RUST_BACKTRACE").is_some() {
+            default(info);
+        }
+        let at = info
+            .location()
+            .map(|l| format!(" at {}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        // one line: a newline in the message would split it
+        let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
+        // not eprintln!: it panics when stderr is gone, and a panic in the hook aborts
+        let _ = writeln!(
+            std::io::stderr(),
+            "{NAME}: internal error{at}: {what} (a bug in sgw-agent; please report this line)"
+        );
+        std::process::exit(1);
+    }));
+}
+
 pub fn main() -> i32 {
+    exit_on_panic();
     let argv: Vec<String> = std::env::args().collect();
     // --help / --version / a parse error: before anything touches the network or the env file
     // #495: the agent's commands print and speak to the relay over TCP, so a reader that goes
@@ -389,6 +426,10 @@ pub fn main() -> i32 {
         }
     };
     rt.block_on(async {
+        #[cfg(feature = "test-hooks")]
+        if std::env::var_os("SEKIMORE_TEST_AGENT_PANIC").is_some() {
+            panic!("the test asked for a panic");
+        }
         // a refresh that already failed once is not tried again after the command fails
         let mut refresh_failed = false;
         if let Ok(exp) = std::env::var("SEKIMORE_TOKEN_EXPIRES") {

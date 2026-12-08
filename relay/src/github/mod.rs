@@ -30,16 +30,19 @@ use crate::audit::{Actor, Audit};
 use crate::forge::Grant;
 use crate::paths;
 use crate::policy::{Action, Denied, Resource};
-use http::{read_limited, truncate};
+use http::{read_capped, read_limited, truncate};
 use upstream_token::{TokenError, UpstreamTokenStore};
 
 pub const API_VERSION: &str = "2022-11-28";
-const RESPONSE_CAP: usize = 1 << 20;
+/// The largest JSON answer read from the upstream unless the operator says otherwise
+/// (`relay.limits.upstream_body_max_bytes`, `GitHub::with_response_cap`), and its default
+/// there. An answer past it is an error ([`GhError::TooLarge`]), never parsed cut short.
+pub const RESPONSE_CAP: usize = 8 << 20;
 /// CI logs are large. The relay truncates them to the tail before returning, but caps the fetch at 16 MiB.
 pub const CI_LOG_CAP: usize = 16 << 20;
 /// #173: how many files of a pull request are asked for at once. Every file's patch comes with it
-/// whether or not it is wanted, and `rest` truncates at `RESPONSE_CAP` (1 MiB) — a response cut
-/// mid-JSON does not parse — so the page is kept well inside that rather than GitHub's 100.
+/// whether or not it is wanted, and `rest` refuses an answer past `RESPONSE_CAP`, which the
+/// operator may set lower, so the page is kept well inside it rather than GitHub's 100.
 const PR_FILES_PER_PAGE: u32 = 30;
 /// #173: how many such pages are walked. 30 × 10 = 300 files, past which listing a pull request
 /// file by file has stopped being a way to read it.
@@ -47,10 +50,37 @@ const PR_FILES_PAGES: u32 = 10;
 /// #173: the most diff lines one `pr diff` page returns, matching the cap on a CI log page.
 const PR_DIFF_MAX_LINES: usize = 2000;
 
-/// The most comments one `pr comments` read returns from each of its three REST sources, and
-/// GitHub's own maximum for a REST page. `pull_request_comments` asks for one page and no more,
-/// so this is the whole window a reader ever sees.
+/// The most comments one page of a comment listing holds: GitHub's own maximum for a REST page.
 const COMMENTS_PER_PAGE: u32 = 100;
+/// #778: how many such pages a comment read walks for each source. A pull request with more
+/// than a hundred line comments is an ordinary long review, and a comment the relay never read
+/// is one the agent cannot answer — `pr reply` takes the id that `pr comments` prints. The walk
+/// ends as soon as the caller's `--limit` is filled or a page comes back short, so a short
+/// conversation still costs one request per source.
+const COMMENTS_PAGES: u32 = 10;
+/// #778: the most comments a read returns from each source, and so the ceiling on `--limit`.
+pub const COMMENTS_MAX: u32 = COMMENTS_PER_PAGE * COMMENTS_PAGES;
+
+/// #778: what a comment read of a pull request found.
+#[derive(Debug, Default)]
+pub struct CommentsRead {
+    /// Oldest first, across the three sources
+    pub items: Vec<CommentItem>,
+    /// A source held more than the window took
+    pub more: bool,
+    /// A line comment is shown without a thread id, and the review conversations ran past the
+    /// walk: its conversation may be one the relay did not read
+    pub threads_cut: bool,
+}
+
+/// #778: which end of a discussion a comment read takes, and how many from each source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentWindow {
+    /// The oldest n: `--limit`, and what a read did before there was a choice
+    Oldest(u32),
+    /// The newest n: `--last`, where the comments still to be answered usually are
+    Newest(u32),
+}
 
 /// 0.2.59: review conversations read per `reviewThreads` query. GitHub's own maximum for the
 /// connection, and not derived from a caller's comment limit: the two count different things.
@@ -76,6 +106,15 @@ pub enum GhError {
         body: String,
     },
     Parse(String),
+    /// #730: the upstream's answer went past the response cap. Cut short it is not JSON, so it is
+    /// not parsed; the reader is told which cap and what to do instead
+    TooLarge {
+        method: String,
+        path: String,
+        cap: usize,
+        /// A listing, which `--limit` makes smaller ([`GhError::in_list`])
+        list: bool,
+    },
     Graphql(String),
     /// 0.2.34 (#172): the upstream would have allowed it and the relay would not. Its own variant
     /// so the audit can tell "we refused" apart from "GitHub refused"
@@ -121,6 +160,22 @@ impl fmt::Display for GhError {
                 body,
             } => write!(f, "{method} {path}: HTTP {status} ({body})"),
             GhError::Parse(m) => write!(f, "parse upstream response: {m}"),
+            GhError::TooLarge {
+                method,
+                path,
+                cap,
+                list,
+            } => write!(
+                f,
+                "the answer from GitHub to {method} {path} is larger than \
+                 relay.limits.upstream_body_max_bytes ({cap} bytes), which the operator sets in \
+                 the gateway's config.yml{}",
+                if *list {
+                    "; ask for fewer with --limit"
+                } else {
+                    ""
+                }
+            ),
             GhError::Graphql(m) => write!(f, "graphql: {m}"),
             GhError::Refused(m) => write!(f, "{m}"),
             // The query is left out: on a storage host it is a signature
@@ -152,6 +207,21 @@ impl GhError {
     /// so a 401 is about that token and nothing else.
     pub fn rejects_token(&self) -> bool {
         matches!(self, GhError::Status { status: 401, .. })
+    }
+
+    /// #730: an answer too large for a listing, where `--limit` is the agent's own way out.
+    pub fn in_list(self) -> Self {
+        match self {
+            GhError::TooLarge {
+                method, path, cap, ..
+            } => GhError::TooLarge {
+                method,
+                path,
+                cap,
+                list: true,
+            },
+            e => e,
+        }
     }
 }
 
@@ -433,7 +503,7 @@ pub struct PrBrief {
     pub labels: Vec<String>,
     pub milestone: Option<String>,
     pub requested_reviewers: Vec<String>,
-    /// `approved`, `changes_requested` or `none`; null when the upstream did not say
+    /// `approved`, `changes_requested` or `none` (no decision yet, or none required)
     pub review_decision: Option<String>,
     pub updated_at: String,
 }
@@ -477,7 +547,7 @@ pub struct ListFilter {
 }
 
 impl ListFilter {
-    /// Whether a pull request passes. `/pulls` filters on none of these, so the relay does.
+    /// Whether a pull request passes. `pullRequests` filters on none of these, so the relay does.
     fn admits_pr(&self, p: &PrBrief) -> bool {
         let has = |v: &[String], who: &str| v.iter().any(|x| x.eq_ignore_ascii_case(who));
         (self.labels.iter().all(|l| has(&p.labels, l)))
@@ -512,6 +582,12 @@ impl ListFilter {
 
 /// #652: how many pull requests a filtered `pr list` reads at most, as the board's `--all` does.
 pub const PR_SCAN_CAP: usize = 1000;
+/// #730: items asked for at once by a REST listing (`issue list`, `search`). Each carries its
+/// body, up to 64 KiB of text, so a page of GitHub's 100 can go past the response cap.
+const LIST_PAGE: usize = 30;
+/// #730: pull requests asked for at once. A line's fields come to a few hundred bytes, so a page
+/// stays far inside the response cap.
+const PR_PAGE: usize = 50;
 
 pub struct GitHub {
     api_base: Url,
@@ -531,6 +607,8 @@ pub struct GitHub {
     /// #228: the ledger edge every `api_call` is written on — direct, via the upstream proxy,
     /// or via the local Squid — decided once from the proxy config (`paths::github_route`).
     route: &'static str,
+    /// #730: the largest JSON answer read (`relay.limits.api_body_max_bytes` on the gateway)
+    response_cap: usize,
 }
 
 impl GitHub {
@@ -562,7 +640,14 @@ impl GitHub {
             viewer: std::sync::OnceLock::new(),
             fetcher: None,
             route: paths::RELAY_GITHUB_API,
+            response_cap: RESPONSE_CAP,
         }
+    }
+
+    /// #730: read JSON answers up to `cap` bytes instead of [`RESPONSE_CAP`].
+    pub fn with_response_cap(mut self, cap: usize) -> Self {
+        self.response_cap = cap;
+        self
     }
 
     /// #485: follow an answer that leaves the API host with `fetcher` (the gateway's client).
@@ -1230,18 +1315,26 @@ impl GitHub {
     }
 
     /// Resolve a ref (tag name / branch name / SHA) to a SHA. `GET /repos/{repo}/commits/{ref}` accepts all three forms.
+    ///
+    /// #462: asked for in the `sha` media type, which answers the SHA alone. The JSON commit
+    /// carries every file and patch, and a large merge went past the response cap.
     async fn resolve_sha(&self, repo: &str, git_ref: &str) -> Result<String, GhError> {
-        let c: Value = self
-            .rest(
-                "GET",
-                &format!("/repos/{repo}/commits/{}", path_segment(git_ref)),
-                None,
-            )
-            .await?;
-        c.get("sha")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| GhError::Parse(format!("no sha for ref {git_ref:?}")))
+        let path = format!("/repos/{repo}/commits/{}", path_segment(git_ref));
+        let token = self.tokens.token().await?;
+        let req = self
+            .http
+            .get(self.api_url(&path))
+            .bearer_auth(&token)
+            .header(reqwest::header::USER_AGENT, http::USER_AGENT)
+            .header(reqwest::header::ACCEPT, "application/vnd.github.sha")
+            .header("X-GitHub-Api-Version", API_VERSION);
+        let body = self.send_raw(req, "GET", &path).await?;
+        let sha = String::from_utf8_lossy(&body).trim().to_string();
+        if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(sha)
+        } else {
+            Err(GhError::Parse(format!("no sha for ref {git_ref:?}")))
+        }
     }
 
     /// Actions runs attached to a ref, newest first. Used to see runs with no PR, such as Docker Publish on a tag push.
@@ -1446,8 +1539,8 @@ impl GitHub {
     /// asks for one of them.
     ///
     /// `pages` bounds how much is fetched. Every patch of every file arrives on this endpoint, and
-    /// `rest` reads at most `RESPONSE_CAP` and *truncates* — a page cut mid-JSON fails to parse,
-    /// which is exactly what a wide pull request would do. So the list is walked a page at a time
+    /// `rest` refuses an answer past `RESPONSE_CAP` (#730), which is exactly what a wide pull
+    /// request would send. So the list is walked a page at a time
     /// and stops rather than asking for one oversized response.
     async fn pull_request_files_paged(
         &self,
@@ -1823,15 +1916,35 @@ impl GitHub {
         number: u64,
         comment_id: u64,
         body: &str,
-    ) -> Result<(), GhError> {
+    ) -> Result<u64, GhError> {
         auth.ensure(Resource::Pr, Action::Comment)?;
+        // #778: the comment is read first. It has to be a line comment on the pull request the
+        // caller named — an id from another one would put the answer there — and a reply is
+        // answered in its conversation, on the comment that opened it: GitHub takes no reply to
+        // a reply, and REST names a reply's conversation by `in_reply_to_id`.
+        let c: Value = self
+            .rest(
+                "GET",
+                &format!("/repos/{}/pulls/comments/{comment_id}", auth.repo()),
+                None,
+            )
+            .await?;
+        if !pointer_str(&c, "/pull_request_url").ends_with(&format!("/pulls/{number}")) {
+            return Err(GhError::Refused(format!(
+                "comment {comment_id} is not a line comment on #{number}"
+            )));
+        }
+        let root = c
+            .get("in_reply_to_id")
+            .and_then(Value::as_u64)
+            .unwrap_or(comment_id);
         self.rest::<Value>(
             "POST",
             &format!("/repos/{}/pulls/{number}/comments", auth.repo()),
-            Some(json!({"body": body, "in_reply_to": comment_id})),
+            Some(json!({"body": body, "in_reply_to": root})),
         )
         .await?;
-        Ok(())
+        Ok(root)
     }
 
     pub async fn review_pull_request(
@@ -2413,16 +2526,10 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         // `a OR b` over repo: qualifiers is how the search API takes several repositories
         let scoped = format!("{query} {}", scope.join(" "));
         let path = format!(
-            "/search/issues?q={}&per_page={}",
-            url_escape(&scoped),
-            limit.clamp(1, 100)
+            "/search/issues?q={}&per_page={{per_page}}",
+            url_escape(&scoped)
         );
-        let out: Value = self.rest("GET", &path, None).await?;
-        let items = out
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        let items = self.rest_list(&path, Some("items"), limit).await?;
         let mut hits = Vec::new();
         for it in items {
             // repository_url is `…/repos/<owner>/<name>`; the search API gives no plain full name
@@ -2576,6 +2683,30 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         path: &str,
         payload: Option<Value>,
     ) -> Result<T, GhError> {
+        let req = self.rest_request(method, path, payload).await?;
+        self.send(req, method, path).await
+    }
+
+    /// #778: a GET of one page of a REST listing, and its `Link` header. GitHub sends none when
+    /// the listing fits on one page.
+    async fn rest_page_and_link(&self, path: &str) -> Result<(Value, Option<String>), GhError> {
+        let req = self.rest_request("GET", path, None).await?;
+        let (body, link) = self.send_raw_link(req, "GET", path).await?;
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|e| GhError::Parse(format!("{e}: {}", truncate(&body))))?
+        };
+        Ok((value, link))
+    }
+
+    async fn rest_request(
+        &self,
+        method: &str,
+        path: &str,
+        payload: Option<Value>,
+    ) -> Result<reqwest::RequestBuilder, GhError> {
         let token = self.tokens.token().await?;
         let m = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|e| GhError::Parse(e.to_string()))?;
@@ -2589,7 +2720,187 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         if let Some(p) = payload {
             req = req.json(&p);
         }
-        self.send(req, method, path).await
+        Ok(req)
+    }
+
+    /// #730: up to `limit` (at most 100) items of a REST listing, read [`LIST_PAGE`] at a time:
+    /// the same items one page of `limit` would hold, without one answer that large. `path` has
+    /// `{per_page}` where the page size goes; `items` is the key the array is under, or None
+    /// for an answer that is the array.
+    async fn rest_list(
+        &self,
+        path: &str,
+        items: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<Value>, GhError> {
+        let limit = limit.clamp(1, 100) as usize;
+        let per_page = limit.min(LIST_PAGE);
+        let path = path.replace("{per_page}", &per_page.to_string());
+        let mut out = Vec::new();
+        for page in 1.. {
+            // The first page is asked for as it always was
+            let p = if page == 1 {
+                path.clone()
+            } else {
+                format!("{path}&page={page}")
+            };
+            let answer: Value = self.rest("GET", &p, None).await.map_err(GhError::in_list)?;
+            let got = match items {
+                Some(k) => answer.get(k),
+                None => Some(&answer),
+            }
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+            let n = got.len();
+            out.extend(got);
+            if n < per_page || out.len() >= limit {
+                break;
+            }
+        }
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// #778: the oldest `limit` (at most [`COMMENTS_MAX`]) comments of a comment listing, walked
+    /// a page at a time, and whether GitHub holds more than that. `path` has no query string.
+    ///
+    /// One more than `limit` is asked for, so "there are more" is told from "that was all"
+    /// without a count GitHub does not give: a source that holds exactly `limit` costs one short
+    /// page more when `limit` fills whole pages, and nothing more otherwise.
+    async fn comment_pages(&self, path: &str, limit: u32) -> Result<(Vec<Value>, bool), GhError> {
+        let limit = limit.clamp(1, COMMENTS_MAX) as usize;
+        // Fixed for the whole walk: `page` counts in pages of this size
+        let per_page = (limit + 1).min(COMMENTS_PER_PAGE as usize);
+        let mut out = Vec::new();
+        for page in 1.. {
+            let answer: Value = self
+                .rest(
+                    "GET",
+                    &format!("{path}?per_page={per_page}&page={page}"),
+                    None,
+                )
+                .await
+                .map_err(GhError::in_list)?;
+            let got = answer.as_array().cloned().unwrap_or_default();
+            let n = got.len();
+            out.extend(got);
+            if n < per_page || out.len() > limit {
+                break;
+            }
+        }
+        let more = out.len() > limit;
+        out.truncate(limit);
+        Ok((out, more))
+    }
+
+    /// #778: one end of a comment listing.
+    async fn comment_window(
+        &self,
+        path: &str,
+        window: CommentWindow,
+    ) -> Result<(Vec<Value>, bool), GhError> {
+        match window {
+            CommentWindow::Oldest(n) => self.comment_pages(path, n).await,
+            CommentWindow::Newest(n) => self.comment_pages_last(path, n).await,
+        }
+    }
+
+    /// #778: the newest `last` (at most [`COMMENTS_MAX`]) comments of a comment listing, oldest
+    /// of them first, and whether GitHub holds older ones. `path` has no query string.
+    ///
+    /// None of the three comment listings can be asked for newest first, so the walk goes from
+    /// the end: the first page says in its `Link` header which page is the last, and the pages
+    /// are read from there back, only as far as `last` (and one more, to tell whether there is
+    /// more) needs. A listing of one page is that one request.
+    async fn comment_pages_last(
+        &self,
+        path: &str,
+        last: u32,
+    ) -> Result<(Vec<Value>, bool), GhError> {
+        let want = last.clamp(1, COMMENTS_MAX) as usize;
+        let per_page = COMMENTS_PER_PAGE;
+        let page_at = |page: u32| format!("{path}?per_page={per_page}&page={page}");
+        let (first, link) = self
+            .rest_page_and_link(&page_at(1))
+            .await
+            .map_err(GhError::in_list)?;
+        let first = first.as_array().cloned().unwrap_or_default();
+        let Some(last_page) = link.as_deref().and_then(last_page) else {
+            if link.is_none() || first.len() < per_page as usize {
+                // The only page: GitHub sends no `Link` header for it
+                let more = first.len() > want;
+                let skip = first.len().saturating_sub(want);
+                return Ok((first.into_iter().skip(skip).collect(), more));
+            }
+            // A full page with no `rel="last"` to say where the end is. Not labelled newest on
+            // a guess: the listing is read forward to its end, within the budget, and refused
+            // past it.
+            return self.comment_pages_forward_tail(path, first, want).await;
+        };
+        // Newest page first; each page itself oldest first
+        let mut pages: Vec<Vec<Value>> = Vec::new();
+        let mut got = 0;
+        let mut page = last_page;
+        // Bounded in requests too, not only by `got`: a run of empty pages (comments deleted
+        // between the reads) must not walk a long listing back one request at a time
+        let mut budget = COMMENTS_PAGES + 1;
+        while page > 1 && got < want && budget > 0 {
+            budget -= 1;
+            let answer: Value = self
+                .rest("GET", &page_at(page), None)
+                .await
+                .map_err(GhError::in_list)?;
+            let batch = answer.as_array().cloned().unwrap_or_default();
+            got += batch.len();
+            pages.push(batch);
+            page -= 1;
+        }
+        // Page 1 is already in hand, so reaching it costs nothing more
+        if page == 1 {
+            pages.push(first);
+        }
+        let mut out: Vec<Value> = pages.into_iter().rev().flatten().collect();
+        // Pages left unread before the window are a full page 1 at least
+        let more = out.len() > want || page > 1;
+        out.drain(..out.len().saturating_sub(want));
+        Ok((out, more))
+    }
+
+    /// #778: the newest `want` of a listing whose first page gave no `rel="last"`, read from the
+    /// front: every page up to a short one, within [`COMMENTS_PAGES`] more. A listing still
+    /// going at the end of that is refused rather than shown as its newest.
+    async fn comment_pages_forward_tail(
+        &self,
+        path: &str,
+        first: Vec<Value>,
+        want: usize,
+    ) -> Result<(Vec<Value>, bool), GhError> {
+        let per_page = COMMENTS_PER_PAGE as usize;
+        let mut out = first;
+        for page in 2..=COMMENTS_PAGES + 1 {
+            let answer: Value = self
+                .rest(
+                    "GET",
+                    &format!("{path}?per_page={per_page}&page={page}"),
+                    None,
+                )
+                .await
+                .map_err(GhError::in_list)?;
+            let batch = answer.as_array().cloned().unwrap_or_default();
+            let short = batch.len() < per_page;
+            out.extend(batch);
+            if short {
+                let more = out.len() > want;
+                out.drain(..out.len().saturating_sub(want));
+                return Ok((out, more));
+            }
+        }
+        Err(GhError::Parse(format!(
+            "GitHub did not say which page of this listing is the last, and it runs past the \
+             {} comments the relay reads, so its newest cannot be told; use --limit",
+            COMMENTS_MAX + COMMENTS_PER_PAGE
+        )))
     }
 
     /// Endpoints that return plain text (Actions job logs and the like).
@@ -2668,7 +2979,39 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         method: &str,
         path: &str,
     ) -> Result<T, GhError> {
+        let body = self.send_raw(req, method, path).await?;
+        if body.is_empty() {
+            // 204 and similar: yield null if the caller expects a Value.
+            return serde_json::from_value(Value::Null).map_err(|e| GhError::Parse(e.to_string()));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|e| GhError::Parse(format!("{e}: {}", truncate(&body))))
+    }
+
+    /// The body of a successful answer, whole: a redirect, an error status or an answer past the
+    /// response cap is an error here.
+    async fn send_raw(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: &str,
+        path: &str,
+    ) -> Result<Vec<u8>, GhError> {
+        Ok(self.send_raw_link(req, method, path).await?.0)
+    }
+
+    /// `send_raw`, and the answer's `Link` header: where a listing's other pages are.
+    async fn send_raw_link(
+        &self,
+        req: reqwest::RequestBuilder,
+        method: &str,
+        path: &str,
+    ) -> Result<(Vec<u8>, Option<String>), GhError> {
         let resp = req.send().await?;
+        let link = resp
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let status = resp.status().as_u16();
         // #485: a redirect off the API's origin is not followed (`http::build_client`). No JSON
         // endpoint the relay calls answers with one; say so rather than parse an empty body
@@ -2678,10 +3021,19 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
                 to.host_str().unwrap_or("another host")
             )
         });
-        let body = read_limited(resp, RESPONSE_CAP).await?;
+        let (body, cut) = read_capped(resp, self.response_cap).await?;
         // The query string is not worth auditing (the values are long).
         let audit_path = path.split('?').next().unwrap_or(path);
         self.calls.api_call(self.route, method, audit_path, status);
+        // #730: an answer cut at the cap is not JSON. An error body is only shown, so it may be
+        if cut && status < 400 && off_origin.is_none() {
+            return Err(GhError::TooLarge {
+                method: method.to_string(),
+                path: audit_path.to_string(),
+                cap: self.response_cap,
+                list: false,
+            });
+        }
         if let Some(why) = off_origin {
             return Err(GhError::Status {
                 method: method.to_string(),
@@ -2698,13 +3050,26 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
                 body: truncate(&body),
             });
         }
-        if body.is_empty() {
-            // 204 and similar: yield null if the caller expects a Value.
-            return serde_json::from_value(Value::Null).map_err(|e| GhError::Parse(e.to_string()));
-        }
-        serde_json::from_slice(&body)
-            .map_err(|e| GhError::Parse(format!("{e}: {}", truncate(&body))))
+        Ok((body, link))
     }
+}
+
+/// #778: the page number of a `Link` header's `rel="last"` target, as GitHub writes it:
+/// `<https://api.github.com/…/comments?per_page=100&page=3>; rel="last"`.
+fn last_page(link: &str) -> Option<u32> {
+    link.split(',').find_map(|part| {
+        let (target, rel) = part.split_once(';')?;
+        if !rel.split(';').any(|r| r.trim() == "rel=\"last\"") {
+            return None;
+        }
+        let url = target.trim().strip_prefix('<')?.strip_suffix('>')?;
+        url.split_once('?')?
+            .1
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("page="))?
+            .parse()
+            .ok()
+    })
 }
 
 /// 0.2.8: read and list operations.
@@ -2750,28 +3115,25 @@ impl GitHub {
     /// Everything said on a pull request, from the three places GitHub keeps it, as one list
     /// ordered by creation time: the conversation, the review submissions, and the comments on the
     /// diff. Reading only one of them misses most of a review.
+    ///
+    /// #778: the oldest or the newest `n` of each source, read page by page, and whether any of
+    /// the three held more than that — so a reader can be told there is more and how to read it,
+    /// instead of seeing the window as the whole review.
     pub async fn pull_request_comments(
         &self,
         auth: &Grant,
         number: u64,
-        limit: u32,
-    ) -> Result<Vec<CommentItem>, GhError> {
+        window: CommentWindow,
+    ) -> Result<CommentsRead, GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
         let repo = auth.repo();
-        // One page of each source, oldest first: GitHub orders these ascending and the relay asks
-        // for no other order. `COMMENTS_PER_THREAD` is matched to this cap so that every line
-        // comment this returns is inside the slice of its thread that the join below reads.
-        let per = limit.clamp(1, COMMENTS_PER_PAGE);
+        // Oldest first: GitHub orders these ascending and the relay asks for no other order.
         let mut out: Vec<CommentItem> = Vec::new();
 
-        let conv: Value = self
-            .rest(
-                "GET",
-                &format!("/repos/{repo}/issues/{number}/comments?per_page={per}"),
-                None,
-            )
+        let (conv, conv_more) = self
+            .comment_window(&format!("/repos/{repo}/issues/{number}/comments"), window)
             .await?;
-        for c in conv.as_array().unwrap_or(&Vec::new()) {
+        for c in &conv {
             out.push(CommentItem {
                 kind: "comment".into(),
                 author: pointer_str(c, "/user/login"),
@@ -2788,14 +3150,10 @@ impl GitHub {
             });
         }
 
-        let reviews: Value = self
-            .rest(
-                "GET",
-                &format!("/repos/{repo}/pulls/{number}/reviews?per_page={per}"),
-                None,
-            )
+        let (reviews, reviews_more) = self
+            .comment_window(&format!("/repos/{repo}/pulls/{number}/reviews"), window)
             .await?;
-        for r in reviews.as_array().unwrap_or(&Vec::new()) {
+        for r in &reviews {
             let body = str_at(r, "body");
             let state = str_at(r, "state");
             // A COMMENTED review with no body is just the envelope around the inline comments
@@ -2823,14 +3181,10 @@ impl GitHub {
             });
         }
 
-        let inline: Value = self
-            .rest(
-                "GET",
-                &format!("/repos/{repo}/pulls/{number}/comments?per_page={per}"),
-                None,
-            )
+        let (inline, inline_more) = self
+            .comment_window(&format!("/repos/{repo}/pulls/{number}/comments"), window)
             .await?;
-        for c in inline.as_array().unwrap_or(&Vec::new()) {
+        for c in &inline {
             out.push(CommentItem {
                 kind: "inline".into(),
                 author: pointer_str(c, "/user/login"),
@@ -2860,22 +3214,58 @@ impl GitHub {
         // and a comment that came back with no thread beside it reads as one that cannot be
         // resolved. So the walk follows the cursor to its budget rather than being cut to the
         // caller's number, and costs the one request when one page holds them all.
+        //
+        // #778: walked from the end the window was read from, so a `--last` read reaches the
+        // newest conversations however many came before them.
+        let mut threads_cut = false;
         if out.iter().any(|c| c.kind == "inline") {
-            let threads = self
-                .review_threads(auth, number, THREADS_PAGES, THREADS_PER_PAGE)
+            let from_end = matches!(window, CommentWindow::Newest(_));
+            let (threads, cut) = self
+                .review_threads(auth, number, THREADS_PAGES, THREADS_PER_PAGE, from_end)
                 .await?;
+            // #778: the thread read holds both ends of each conversation, and a paged read can
+            // show a comment from its middle. Its reply chain still leads to the conversation's
+            // opening comment, which is always in the thread read: the chain is followed through
+            // the line comments read here. In an oldest-first window every comment on the chain
+            // is older than the one shown, so inside the window too.
+            let parent: HashMap<u64, u64> = out
+                .iter()
+                .filter(|c| c.kind == "inline")
+                .filter_map(|c| Some((c.id?, c.in_reply_to_id?)))
+                .collect();
+            let thread_of = |id: u64| -> Option<(String, bool)> {
+                let mut cur = id;
+                // Bounded by the chain's length, so a loop in what GitHub sent cannot spin
+                for _ in 0..=parent.len() {
+                    if let Some(t) = threads.get(&cur) {
+                        return Some(t.clone());
+                    }
+                    cur = *parent.get(&cur)?;
+                }
+                None
+            };
             for c in out.iter_mut().filter(|c| c.kind == "inline") {
-                if let Some((tid, done)) = c.id.and_then(|id| threads.get(&id)) {
-                    c.thread_id = Some(tid.clone());
-                    c.resolved = Some(*done);
+                if let Some((tid, done)) = c.id.and_then(thread_of) {
+                    c.thread_id = Some(tid);
+                    c.resolved = Some(done);
                 }
             }
+            // A comment shown without a thread id, on a pull request whose conversations ran
+            // past the walk: said, so it is not read as one that cannot be resolved
+            threads_cut = cut
+                && out
+                    .iter()
+                    .any(|c| c.kind == "inline" && c.thread_id.is_none());
         }
 
         // One timeline across the three sources. The timestamps are RFC 3339 in UTC, so they sort
         // as strings; an entry without one (a pending review) sorts first rather than being dropped.
         out.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-        Ok(out)
+        Ok(CommentsRead {
+            items: out,
+            more: conv_more || reviews_more || inline_more,
+            threads_cut,
+        })
     }
 
     /// 0.2.59: the review conversations of a pull request, as `comment id -> (thread id, settled)`.
@@ -2889,20 +3279,20 @@ impl GitHub {
     /// Walked to `pages`. A pull request with more review conversations than the budget covers
     /// has the rest left out, and `fetch_review_threads` reports whether that happened so a
     /// caller that must not guess — the ownership check in `resolve_review_thread` — can say so
-    /// instead of refusing wrongly. A reader has nothing to do with that flag: a thread it did
-    /// not receive is one it simply does not show.
+    /// instead of refusing wrongly. #778: a reader gets the flag too, to say that a comment it
+    /// shows without a thread id may be in a conversation past the walk. `from_end` walks the
+    /// newest conversations first, for a `--last` read.
     pub async fn review_threads(
         &self,
         auth: &Grant,
         number: u64,
         pages: u32,
         per_page: u32,
-    ) -> Result<HashMap<u64, (String, bool)>, GhError> {
+        from_end: bool,
+    ) -> Result<(HashMap<u64, (String, bool)>, bool), GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
-        Ok(self
-            .fetch_review_threads(auth, number, pages, per_page)
-            .await?
-            .0)
+        self.fetch_review_threads(auth, number, pages, per_page, from_end)
+            .await
     }
 
     /// The query behind `review_threads`, without a permission check of its own, and with the
@@ -2922,47 +3312,50 @@ impl GitHub {
         number: u64,
         pages: u32,
         per_page: u32,
+        from_end: bool,
     ) -> Result<(HashMap<u64, (String, bool)>, bool), GhError> {
         let (owner, name) = auth
             .repo()
             .split_once('/')
             .ok_or_else(|| GhError::Parse(format!("{:?} is not owner/name", auth.repo())))?;
-        /// Comments read per thread, from the start of the conversation — which is the end the
-        /// reader is at, and that is what makes a hundred enough rather than merely generous.
+        /// Comments read per thread, from each end of the conversation. Its first comment is
+        /// the one that opened it, so every thread is in the map whatever this number is — which
+        /// is all `pr resolve` needs.
         ///
-        /// `pull_request_comments` asks REST for a single page of at most `COMMENTS_PER_PAGE`
-        /// line comments and sends neither `sort` nor `direction`, so it gets the *oldest* ones
-        /// on the whole pull request. A comment it displays therefore has fewer than
-        /// `COMMENTS_PER_PAGE` line comments older than it anywhere on the pull request, so it
-        /// has fewer than that many older than it inside its own thread — it is within the first
-        /// `COMMENTS_PER_PAGE` comments of that thread, which is exactly what this asks for.
-        /// Every comment a reader can see carries its thread id, however long the conversation
-        /// ran. Matching the two windows is the point, so this is that constant and not a 100 of
-        /// its own.
-        ///
-        /// What is left out is the tail of a conversation past its hundredth comment. Those
-        /// comments get no thread id here, and they are also comments `pr comments` cannot
-        /// reach, so nothing that is shown is missing one. `pr resolve` does not depend on this
-        /// at all: it needs the thread in the map, and a thread's first comment is the one that
-        /// opened it, so every thread is in the map whatever this number is.
-        ///
-        /// The invariant is the pairing, not the value. If `pull_request_comments` ever pages
-        /// its line comments, or asks for them newest first, the window moves and this has to
-        /// move with it — `a_long_conversation_keeps_a_thread_id_on_what_is_displayed` is the
-        /// guard that fails when it does not.
+        /// #778: `pull_request_comments` pages its line comments and can read from the end, so
+        /// it can show any comment of a conversation of any length. The newest hundred are read
+        /// here as well as the oldest (`latest`), which is where `--last` reads; a comment in
+        /// between is found by following `in_reply_to_id` to one that is here. So this stays one
+        /// page of the connection, and a pull request of short conversations one request.
+        /// `a_comment_past_the_hundredth_of_its_conversation_keeps_its_thread_id` and
+        /// `the_newest_of_a_long_conversation_keep_its_thread_id` are the guards.
         const COMMENTS_PER_THREAD: u32 = COMMENTS_PER_PAGE;
         // `$after` is the cursor of the page before. Null on the first request, which GraphQL
         // reads as "from the start" — the same query serves the whole walk.
-        const Q: &str = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String,$comments:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reviewThreads(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved comments(first:$comments){ nodes{ databaseId } } } } } } }";
+        const Q: &str = "query($owner:String!,$name:String!,$number:Int!,$first:Int!,$after:String,$comments:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reviewThreads(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ id isResolved comments(first:$comments){ nodes{ databaseId } } latest: comments(last:$comments){ nodes{ databaseId } } } } } } }";
+        // #778: the same walk from the end: `last`/`before`, and the page before is the next one
+        const Q_FROM_END: &str = "query($owner:String!,$name:String!,$number:Int!,$last:Int!,$before:String,$comments:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reviewThreads(last:$last,before:$before){ pageInfo{ hasPreviousPage startCursor } nodes{ id isResolved comments(first:$comments){ nodes{ databaseId } } latest: comments(last:$comments){ nodes{ databaseId } } } } } } }";
+        let (has_more, cursor) = if from_end {
+            ("hasPreviousPage", "startCursor")
+        } else {
+            ("hasNextPage", "endCursor")
+        };
         let mut map = HashMap::new();
         let mut after = Value::Null;
         for _ in 0..pages {
-            let out = self
-                .graphql(
-                    Q,
-                    json!({"owner": owner, "name": name, "number": number, "first": per_page.clamp(1, 100), "after": after, "comments": COMMENTS_PER_THREAD}),
+            let size = per_page.clamp(1, 100);
+            let (q, vars) = if from_end {
+                (
+                    Q_FROM_END,
+                    json!({"owner": owner, "name": name, "number": number, "last": size, "before": after, "comments": COMMENTS_PER_THREAD}),
                 )
-                .await?;
+            } else {
+                (
+                    Q,
+                    json!({"owner": owner, "name": name, "number": number, "first": size, "after": after, "comments": COMMENTS_PER_THREAD}),
+                )
+            };
+            let out = self.graphql(q, vars).await?;
             let nodes = out
                 .pointer("/data/repository/pullRequest/reviewThreads/nodes")
                 .and_then(Value::as_array)
@@ -2976,11 +3369,9 @@ impl GitHub {
                     .get("isResolved")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                for c in t
-                    .pointer("/comments/nodes")
-                    .and_then(Value::as_array)
-                    .unwrap_or(&Vec::new())
-                {
+                let oldest = t.pointer("/comments/nodes").and_then(Value::as_array);
+                let newest = t.pointer("/latest/nodes").and_then(Value::as_array);
+                for c in oldest.into_iter().chain(newest).flatten() {
                     if let Some(db) = c.get("databaseId").and_then(Value::as_u64) {
                         map.insert(db, (id.to_string(), done));
                     }
@@ -2988,17 +3379,14 @@ impl GitHub {
             }
             let page = out.pointer("/data/repository/pullRequest/reviewThreads/pageInfo");
             let next = page
-                .and_then(|p| p.get("hasNextPage"))
+                .and_then(|p| p.get(has_more))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !next {
                 // The common case, and the cheap one: the first page said it was the only one.
                 return Ok((map, false));
             }
-            match page
-                .and_then(|p| p.get("endCursor"))
-                .and_then(Value::as_str)
-            {
+            match page.and_then(|p| p.get(cursor)).and_then(Value::as_str) {
                 Some(c) => after = Value::from(c),
                 // More to come and nothing to ask with. Not expected — GitHub gives a cursor on
                 // any page that has a next one — but guessing would re-read the same page for
@@ -3028,7 +3416,7 @@ impl GitHub {
     ) -> Result<bool, GhError> {
         auth.ensure(Resource::Pr, Action::Resolve)?;
         let (on_this_pr, more) = self
-            .fetch_review_threads(auth, number, THREADS_PAGES, THREADS_PER_PAGE)
+            .fetch_review_threads(auth, number, THREADS_PAGES, THREADS_PER_PAGE, false)
             .await?;
         if !on_this_pr.values().any(|(id, _)| id == thread_id) {
             // Refusing is the safe direction either way, but the two cases need different words:
@@ -3141,27 +3529,21 @@ impl GitHub {
     }
 
     /// The conversation on an issue. Issues have only the one kind of comment.
+    /// #778: either end, paged as `pull_request_comments` pages, and whether there are more.
     pub async fn issue_comments(
         &self,
         auth: &Grant,
         number: u64,
-        limit: u32,
-    ) -> Result<Vec<CommentItem>, GhError> {
+        window: CommentWindow,
+    ) -> Result<(Vec<CommentItem>, bool), GhError> {
         auth.ensure(Resource::Issue, Action::Read)?;
-        let out: Value = self
-            .rest(
-                "GET",
-                &format!(
-                    "/repos/{}/issues/{number}/comments?per_page={}",
-                    auth.repo(),
-                    limit.clamp(1, 100)
-                ),
-                None,
+        let (out, more) = self
+            .comment_window(
+                &format!("/repos/{}/issues/{number}/comments", auth.repo()),
+                window,
             )
             .await?;
-        Ok(out
-            .as_array()
-            .unwrap_or(&Vec::new())
+        let items = out
             .iter()
             .map(|c| CommentItem {
                 kind: "comment".into(),
@@ -3177,7 +3559,8 @@ impl GitHub {
                 thread_id: None,
                 resolved: None,
             })
-            .collect())
+            .collect();
+        Ok((items, more))
     }
 
     /// The repository's issues. The endpoint mixes pull requests in; they are dropped here, since
@@ -3194,10 +3577,9 @@ impl GitHub {
     ) -> Result<Vec<IssueBrief>, GhError> {
         auth.ensure(Resource::Issue, Action::Read)?;
         let mut path = format!(
-            "/repos/{}/issues?state={}&per_page={}",
+            "/repos/{}/issues?state={}&per_page={{per_page}}",
             auth.repo(),
             url_escape(state),
-            limit.clamp(1, 100)
         );
         if !f.labels.is_empty() {
             path.push_str(&format!("&labels={}", url_escape(&f.labels.join(","))));
@@ -3219,10 +3601,8 @@ impl GitHub {
         if f.sort_updated {
             path.push_str("&sort=updated&direction=desc");
         }
-        let out: Value = self.rest("GET", &path, None).await?;
+        let out = self.rest_list(&path, None, limit).await?;
         Ok(out
-            .as_array()
-            .unwrap_or(&Vec::new())
             .iter()
             .filter(|i| i.get("pull_request").is_none())
             .map(|i| IssueBrief {
@@ -3243,11 +3623,13 @@ impl GitHub {
     /// The repository's pull requests, and whether a filtered listing stopped at
     /// [`PR_SCAN_CAP`] before it found `limit`.
     ///
-    /// #652: `/pulls` filters on the state and the base only. Without any other filter this asks
-    /// what it always asked, one page of `limit`; with one, it reads pages of 100 and keeps what
-    /// passes, up to the cap. The review decision is not on the REST listing: one GraphQL read
-    /// for the listed numbers adds it, and a failure there leaves it null rather than failing
-    /// the listing.
+    /// #730: read over GraphQL, asking for the fields a line shows and nothing else. The REST
+    /// listing carries every body and both repositories in full, and a page of a hundred went
+    /// past the response cap. Pages are [`PR_PAGE`] long and the cursor is followed, so a long
+    /// listing is never one large answer.
+    ///
+    /// #652: `pullRequests` filters on the state and the base only. Without any other filter this
+    /// reads up to `limit`; with one, it reads pages and keeps what passes, up to the cap.
     pub async fn list_pull_requests(
         &self,
         auth: &Grant,
@@ -3257,109 +3639,124 @@ impl GitHub {
         limit: u32,
     ) -> Result<(Vec<PrBrief>, bool), GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
+        let Some((owner, name)) = auth.repo().split_once('/') else {
+            return Ok((Vec::new(), false));
+        };
+        const Q: &str = r#"
+query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullRequestState!],$base:String,$order:IssueOrderField!){
+  repository(owner:$owner,name:$name){
+    pullRequests(first:$first,after:$after,states:$states,baseRefName:$base,orderBy:{field:$order,direction:DESC}){
+      pageInfo{ hasNextPage endCursor }
+      nodes{
+        number title state isDraft url updatedAt headRefName baseRefName reviewDecision
+        author{ __typename login }
+        assignees(first:20){ nodes{ login } }
+        labels(first:100){ nodes{ name } }
+        milestone{ title }
+        reviewRequests(first:50){ nodes{ requestedReviewer{ __typename ... on User{ login } ... on Bot{ login } ... on Mannequin{ login } } } }
+      }
+    }
+  }
+}"#;
         let limit = limit.clamp(1, 100) as usize;
         let scan = f.narrows_prs();
-        let mut path = format!(
-            "/repos/{}/pulls?state={}&per_page={}",
-            auth.repo(),
-            url_escape(state),
-            if scan { 100 } else { limit }
-        );
-        if let Some(b) = base {
-            path.push_str(&format!("&base={}", url_escape(b)));
-        }
-        if f.sort_updated {
-            path.push_str("&sort=updated&direction=desc");
-        }
+        let states = pr_states(state);
+        // #730: with `since`, read newest-updated first and stop at the first one older, then
+        // put them back in the order asked for. Read by creation, `since` passes over every pull
+        // request ever opened that has not moved since
+        let by_updated = f.sort_updated || !f.since.is_empty();
+        let order = if by_updated {
+            "UPDATED_AT"
+        } else {
+            "CREATED_AT"
+        };
+        // Back in creation order, all of them must be in hand before the newest `limit` are kept
+        let gather = by_updated && !f.sort_updated;
         let mut prs = Vec::new();
         let mut capped = false;
-        if !scan {
-            let out: Value = self.rest("GET", &path, None).await?;
-            prs = out
-                .as_array()
-                .unwrap_or(&Vec::new())
-                .iter()
-                .map(pr_brief)
-                .collect();
-        } else {
-            let mut read = 0usize;
-            'pages: for page in 1..=PR_SCAN_CAP / 100 {
-                let out: Value = self
-                    .rest("GET", &format!("{path}&page={page}"), None)
-                    .await?;
-                let items = out.as_array().cloned().unwrap_or_default();
-                for p in items.iter().map(pr_brief) {
-                    read += 1;
-                    // Newest-updated first: past `since`, nothing further can pass
-                    if f.sort_updated && !f.since.is_empty() && p.updated_at < f.since {
+        let mut read = 0usize;
+        let mut after: Option<String> = None;
+        'pages: loop {
+            let first = if scan {
+                PR_PAGE
+            } else {
+                (limit - prs.len()).min(PR_PAGE)
+            };
+            let out = self
+                .graphql(
+                    Q,
+                    json!({"owner": owner, "name": name, "first": first, "after": after,
+                           "states": states, "base": base, "order": order}),
+                )
+                .await
+                .map_err(GhError::in_list)?;
+            let Some(conn) = out.pointer("/data/repository/pullRequests") else {
+                break;
+            };
+            let nodes = conn
+                .get("nodes")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            for node in &nodes {
+                let mut p = pr_brief(node);
+                read += 1;
+                // Newest-updated first: past `since`, nothing further can pass
+                if scan && by_updated && !f.since.is_empty() && p.updated_at < f.since {
+                    break 'pages;
+                }
+                if asks_a_team(node) {
+                    p.requested_reviewers = self.requested_reviewers(auth, p.number).await?;
+                }
+                if !scan {
+                    prs.push(p);
+                    continue;
+                }
+                if f.admits_pr(&p) {
+                    prs.push(p);
+                    if prs.len() == limit && !gather {
                         break 'pages;
                     }
-                    if f.admits_pr(&p) {
-                        prs.push(p);
-                        if prs.len() == limit {
-                            break 'pages;
-                        }
-                    }
                 }
-                if items.len() < 100 {
-                    break;
-                }
-                capped = read >= PR_SCAN_CAP;
+            }
+            let more = conn
+                .pointer("/pageInfo/hasNextPage")
+                .and_then(Value::as_bool)
+                == Some(true);
+            after = conn
+                .pointer("/pageInfo/endCursor")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if !more || after.is_none() || nodes.is_empty() || (prs.len() >= limit && !gather) {
+                break;
+            }
+            if scan && read >= PR_SCAN_CAP {
+                capped = true;
+                break;
             }
         }
-        if !prs.is_empty() {
-            if let Ok(d) = self.review_decisions(auth, &prs).await {
-                for p in &mut prs {
-                    p.review_decision = d.get(&p.number).cloned();
-                }
-            }
+        if gather {
+            // A pull request's number is the order it was opened in
+            prs.sort_by(|a, b| b.number.cmp(&a.number));
+            prs.truncate(limit);
         }
         Ok((prs, capped))
     }
 
-    /// #652: each listed pull request's review decision, in one GraphQL read. A number missing
-    /// from the answer is left out, which the caller shows as unknown.
-    async fn review_decisions(
-        &self,
-        auth: &Grant,
-        prs: &[PrBrief],
-    ) -> Result<HashMap<u64, String>, GhError> {
+    /// #730: whom a pull request waits on, as REST lists them: people, then teams as `@slug`.
+    /// Asked only for a pull request that waits on a team. A team's fields over GraphQL need
+    /// `read:org`, which the relay's token does not carry; this endpoint does not.
+    async fn requested_reviewers(&self, auth: &Grant, number: u64) -> Result<Vec<String>, GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
-        let Some((owner, name)) = auth.repo().split_once('/') else {
-            return Ok(HashMap::new());
-        };
-        // The numbers come from the upstream's own listing, as integers
-        let fields: String = prs
-            .iter()
-            .map(|p| {
-                format!(
-                    " p{n}: pullRequest(number:{n}){{ reviewDecision }}",
-                    n = p.number
-                )
-            })
-            .collect();
-        let q = format!(
-            "query($owner:String!,$name:String!){{ repository(owner:$owner,name:$name){{{fields} }} }}"
-        );
-        let out = self
-            .graphql(&q, json!({"owner": owner, "name": name}))
-            .await?;
-        let mut map = HashMap::new();
-        for p in prs {
-            let Some(node) = out.pointer(&format!("/data/repository/p{}", p.number)) else {
-                continue;
-            };
-            if node.is_null() {
-                continue;
-            }
-            let d = match node.get("reviewDecision").and_then(Value::as_str) {
-                Some("APPROVED") => "approved",
-                Some("CHANGES_REQUESTED") => "changes_requested",
-                _ => "none",
-            };
-            map.insert(p.number, d.to_string());
-        }
-        Ok(map)
+        let out: Value = self
+            .rest(
+                "GET",
+                &format!("/repos/{}/pulls/{number}/requested_reviewers", auth.repo()),
+                None,
+            )
+            .await
+            .map_err(GhError::in_list)?;
+        Ok(reviewers_of(&out))
     }
 
     /// #652: one page of the repository's milestones. Reading them is reading issues; the
@@ -3444,31 +3841,98 @@ impl GitHub {
 
 /// One item of `/pulls`.
 fn pr_brief(p: &Value) -> PrBrief {
-    let mut requested = logins(p.get("requested_reviewers"));
-    if let Some(teams) = p.get("requested_teams").and_then(Value::as_array) {
-        requested.extend(
+    let nodes = |k: &str| {
+        p.pointer(&format!("/{k}/nodes"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let at = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    // As REST names it: an app as `name[bot]`. A team is not asked for here (`asks_a_team`)
+    let login = |v: &Value| match v.get("__typename").and_then(Value::as_str) {
+        Some("Bot") => at(v, "login").map(|l| format!("{l}[bot]")),
+        _ => at(v, "login"),
+    };
+    let state = match p.get("state").and_then(Value::as_str) {
+        Some("OPEN") => "open",
+        Some(_) => "closed",
+        None => "",
+    };
+    PrBrief {
+        number: u64_at(p, "number"),
+        title: str_at(p, "title"),
+        state: state.to_string(),
+        draft: p.get("isDraft").and_then(Value::as_bool).unwrap_or(false),
+        // A deleted account: REST names it `ghost`, GraphQL gives null
+        author: p
+            .get("author")
+            .filter(|a| !a.is_null())
+            .and_then(login)
+            .unwrap_or_else(|| "ghost".to_string()),
+        head: str_at(p, "headRefName"),
+        base: str_at(p, "baseRefName"),
+        assignees: nodes("assignees")
+            .iter()
+            .filter_map(|u| at(u, "login"))
+            .collect(),
+        html_url: str_at(p, "url"),
+        labels: nodes("labels")
+            .iter()
+            .filter_map(|l| at(l, "name"))
+            .collect(),
+        milestone: milestone_title(p),
+        requested_reviewers: nodes("reviewRequests")
+            .iter()
+            .filter_map(|r| r.get("requestedReviewer").and_then(login))
+            .collect(),
+        review_decision: Some(
+            match p.get("reviewDecision").and_then(Value::as_str) {
+                Some("APPROVED") => "approved",
+                Some("CHANGES_REQUESTED") => "changes_requested",
+                _ => "none",
+            }
+            .to_string(),
+        ),
+        updated_at: str_at(p, "updatedAt"),
+    }
+}
+
+/// #730: `pr list --state` as `pullRequests(states:)`. REST's `closed` is closed or merged; `all`
+/// (and anything else, which the API refuses before here) is no filter.
+fn pr_states(state: &str) -> Value {
+    match state {
+        "open" => json!(["OPEN"]),
+        "closed" => json!(["CLOSED", "MERGED"]),
+        _ => Value::Null,
+    }
+}
+
+/// #730: whether a `pullRequests` node waits on a team, whose name GraphQL gives only with
+/// `read:org`. Its node names the type and nothing else, or is null where the reviewer cannot
+/// be seen at all.
+fn asks_a_team(node: &Value) -> bool {
+    node.pointer("/reviewRequests/nodes")
+        .and_then(Value::as_array)
+        .is_some_and(|a| {
+            a.iter().any(|r| match r.get("requestedReviewer") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.get("__typename").and_then(Value::as_str) == Some("Team"),
+            })
+        })
+}
+
+/// #730: `GET /pulls/{n}/requested_reviewers` as REST's listing gave it: people, then teams.
+fn reviewers_of(v: &Value) -> Vec<String> {
+    let mut out = logins(v.get("users"));
+    if let Some(teams) = v.get("teams").and_then(Value::as_array) {
+        out.extend(
             teams
                 .iter()
                 .filter_map(|t| t.get("slug").and_then(Value::as_str))
                 .map(|s| format!("@{s}")),
         );
     }
-    PrBrief {
-        number: p.get("number").and_then(Value::as_u64).unwrap_or(0),
-        title: str_at(p, "title"),
-        state: str_at(p, "state"),
-        draft: p.get("draft").and_then(Value::as_bool).unwrap_or(false),
-        author: pointer_str(p, "/user/login"),
-        head: pointer_str(p, "/head/ref"),
-        base: pointer_str(p, "/base/ref"),
-        assignees: logins(p.get("assignees")),
-        html_url: str_at(p, "html_url"),
-        labels: label_names(p),
-        milestone: milestone_title(p),
-        requested_reviewers: requested,
-        review_decision: None,
-        updated_at: str_at(p, "updated_at"),
-    }
+    out
 }
 
 /// #652: an item's milestone title, or None when it has none.
@@ -3969,6 +4433,26 @@ mod tests {
         assert!(crate::policy::all_permission_keys().contains(&"pr:read".to_string()));
     }
 
+    /// #778: the shapes GitHub writes: every relation on page 1 of several, none on the only one,
+    /// and `rel="last"` absent on the last page itself.
+    #[test]
+    fn last_page_reads_the_link_header() {
+        let h = "<https://api.github.com/repositories/1/issues/7/comments?per_page=100&page=2>; \
+                 rel=\"next\", \
+                 <https://api.github.com/repositories/1/issues/7/comments?per_page=100&page=11>; \
+                 rel=\"last\"";
+        assert_eq!(last_page(h), Some(11));
+        let on_last = "<https://api.github.com/x?per_page=100&page=10>; rel=\"prev\", \
+                       <https://api.github.com/x?per_page=100&page=1>; rel=\"first\"";
+        assert_eq!(last_page(on_last), None);
+        assert_eq!(last_page(""), None);
+        // `per_page` is not `page`
+        assert_eq!(
+            last_page("<https://h/x?page=3&per_page=100>; rel=\"last\""),
+            Some(3)
+        );
+    }
+
     #[test]
     fn api_url_joins_without_double_slash() {
         let g = gh();
@@ -4065,5 +4549,117 @@ mod tests {
         assert!(e.contains("elsewhere.example.net"), "{e}");
         assert!(e.contains("does not follow"), "{e}");
         assert!(!e.contains("sig=S"), "the query is not repeated: {e}");
+    }
+
+    /// #730: an answer of exactly the cap is read; one byte more is an error naming the cap,
+    /// never a parse of the cut JSON.
+    #[tokio::test]
+    async fn an_answer_past_the_response_cap_is_an_error_naming_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = format!("{{\"login\":\"a\"}}{}", " ".repeat(100));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let answer = body.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                            answer.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(UpstreamTokenStore::in_memory(
+            "upstream.test",
+            &dir.path().join("t"),
+        ));
+        store.save("upstream.test", "gho_x", "repo").await.unwrap();
+        let gh = |cap: usize| {
+            GitHub::new(
+                Url::parse(&format!("http://127.0.0.1:{port}/api/v3")).unwrap(),
+                Url::parse(&format!("http://127.0.0.1:{port}/api/graphql")).unwrap(),
+                http::build_client(&http::HttpOptions {
+                    no_env_proxy: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+                store.clone(),
+                Arc::new(Audit::disabled()),
+            )
+            .with_response_cap(cap)
+        };
+        assert_eq!(gh(body.len()).whoami().await.unwrap(), "a");
+        let e = gh(body.len() - 1).whoami().await.unwrap_err();
+        assert!(matches!(e, GhError::TooLarge { .. }), "{e:?}");
+        let e = e.to_string();
+        assert_eq!(
+            e,
+            format!(
+                "the answer from GitHub to GET /user is larger than \
+                 relay.limits.upstream_body_max_bytes ({} bytes), which the operator sets in \
+                 the gateway's config.yml",
+                body.len() - 1
+            )
+        );
+    }
+
+    /// #730: a `pullRequests` node read as REST's listing read it.
+    #[test]
+    fn a_pull_request_node_reads_as_rest_did() {
+        let p = pr_brief(&json!({
+            "number": 9, "title": "t", "state": "MERGED", "isDraft": false,
+            "url": "https://github.example/pr/9", "updatedAt": "2026-12-01T00:00:00Z",
+            "headRefName": "h", "baseRefName": "b", "reviewDecision": null,
+            "author": {"__typename": "Bot", "login": "dependabot"},
+            "assignees": {"nodes": [{"login": "bob"}]},
+            "labels": {"nodes": [{"name": "bug"}]}, "milestone": {"title": "0.3.2"},
+            "reviewRequests": {"nodes": [
+                {"requestedReviewer": {"__typename": "User", "login": "carol"}},
+                {"requestedReviewer": {"__typename": "Bot", "login": "copilot"}}
+            ]}
+        }));
+        assert_eq!(p.state, "closed", "merged is closed, as REST says");
+        assert_eq!(p.author, "dependabot[bot]");
+        assert_eq!(p.requested_reviewers, ["carol", "copilot[bot]"]);
+        assert_eq!(p.review_decision.as_deref(), Some("none"));
+        assert_eq!(p.html_url, "https://github.example/pr/9");
+        let open = pr_brief(&json!({"number": 1, "state": "OPEN", "author": null}));
+        assert_eq!(open.state, "open");
+        assert_eq!(open.author, "ghost", "a deleted account, as REST names it");
+        assert_eq!(pr_brief(&json!({"state": "CLOSED"})).state, "closed");
+    }
+
+    #[test]
+    fn pr_list_states_are_rests() {
+        assert_eq!(pr_states("open"), json!(["OPEN"]));
+        assert_eq!(pr_states("closed"), json!(["CLOSED", "MERGED"]));
+        assert_eq!(pr_states("all"), Value::Null);
+    }
+
+    /// #730: a team's name needs `read:org` over GraphQL, so a node that waits on one — or on
+    /// someone the token cannot see — is read again over REST, people first as REST lists them.
+    #[test]
+    fn a_team_reviewer_is_read_over_rest_people_first() {
+        let node = |r: Value| json!({"reviewRequests": {"nodes": [{"requestedReviewer": r}]}});
+        assert!(asks_a_team(&node(json!({"__typename": "Team"}))));
+        assert!(asks_a_team(&node(Value::Null)));
+        assert!(!asks_a_team(&node(
+            json!({"__typename": "User", "login": "a"})
+        )));
+        assert!(!asks_a_team(&json!({"reviewRequests": {"nodes": []}})));
+        assert_eq!(
+            reviewers_of(
+                &json!({"teams": [{"slug": "core"}], "users": [{"login": "carol"}, {"login": "dave"}]})
+            ),
+            ["carol", "dave", "@core"]
+        );
     }
 }

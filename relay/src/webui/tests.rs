@@ -56,6 +56,9 @@ const ALLOWED: &[&str] = &[
     // read-only repository refuses by the relay's own rule; plain values, no state
     "policy::parse_permission",
     "policy::Mode",
+    // #741: the hash sgw keys an approval by, a pure function of the settings, so the page can say
+    // which recorded rows sgw did not write
+    "gateway::approvals::hash_of",
 ];
 
 /// What no file of the Web UI may name, whatever the list above says.
@@ -266,8 +269,11 @@ fn hostile_requests_get_an_answer() {
                 0.0,
                 "x",
             );
+            // #742: no sgw-agent beside a unit test's binary, so its routes answer 404 here
+            // (relay/tests/webui.rs has them answer 200)
+            let missing = agent_bin::AGENT_ROUTES.contains(&route) && r.status == 404;
             assert!(
-                [200, 422, 500].contains(&r.status),
+                [200, 422, 500].contains(&r.status) || missing,
                 "{route}?{}: {}",
                 &q[..q.len().min(40)],
                 r.status
@@ -323,8 +329,9 @@ fn hostile_configs_get_an_answer() {
                 0.0,
                 "x",
             );
+            let missing = agent_bin::AGENT_ROUTES.contains(&route) && r.status == 404;
             assert!(
-                [200, 500].contains(&r.status),
+                [200, 500].contains(&r.status) || missing,
                 "{t:?} {route}: {}",
                 r.status
             );
@@ -597,7 +604,7 @@ fn a_hostile_proxy_line_is_served_inertly() {
         !r.body.iter().any(|&b| b < 0x20),
         "a raw control character in the answer"
     );
-    let body = String::from_utf8(r.body.clone()).unwrap();
+    let body = String::from_utf8(r.body.to_vec()).unwrap();
     assert!(
         body.contains("\\u001b]0;t\\u0007\\u0000\\b</script>"),
         "{}",
@@ -1106,6 +1113,9 @@ fn check_value(e: &str, in_tag: bool, tag: &str, problems: &mut Vec<String>) {
             // the relay rows' helpers, which escape what they are given (their templates walked)
             || js.is_call_of("relayKV")
             || js.is_call_of("relayBadge")
+            // #741: the approval rows' helpers, likewise (their templates walked)
+            || js.is_call_of("approvalLines")
+            || js.is_call_of("approvalRows")
             // a string of the dictionary, nothing substituted into it
             || (e.starts_with("tr('") && e.ends_with("')") && !e.contains(','))
             || MARKUP_CONSTANTS.contains(&e)
@@ -1388,4 +1398,367 @@ fn a_hostile_dns_name_comes_back_as_text() {
     let html = DASHBOARD;
     let f = &html[html.find("function escapeHtml(str)").unwrap()..];
     assert!(f[..200].contains("div.textContent = str;\n            return div.innerHTML;"));
+}
+
+// ---- #741: the compose settings' recorded approvals, read only --------------------------------
+
+/// A gateway database with the two tables of #741, filled with plain SQL as dev could fill them,
+/// not through `gateway::approvals::add`.
+fn approvals_db(dir: &Path, sql: &str) -> UiView {
+    let db = dir.join("security_gateway.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    crate::gateway::approvals::init(&conn).unwrap();
+    conn.execute_batch(sql).unwrap();
+    let mut v = view();
+    v.db_path = db;
+    v
+}
+
+fn get_approvals(v: &UiView) -> serde_json::Value {
+    let r = dispatch(
+        v,
+        "GET",
+        &Req::new("/api/compose-approvals", None, None, None, None),
+        0.0,
+        "x",
+    );
+    assert_eq!(r.status, 200, "{:?}", r.body);
+    assert_eq!(r.content_type, Some("application/json"));
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+/// `hash_of` of the lines, and the lines as the JSON text `sgw` stores.
+fn hashed(lines: &[&str]) -> (String, String) {
+    let v: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    (
+        crate::gateway::approvals::hash_of(&v),
+        serde_json::to_string(&v).unwrap(),
+    )
+}
+
+/// An SQL string literal.
+fn q(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// A stand-in for the host's signature: one per project, as the host signs for a project's root
+/// (the table keys a row by hash and signature).
+fn mac_of(project: &str) -> String {
+    crate::gateway::approvals::hash_of(&[project.to_string()])
+}
+
+fn approval_sql(project: &str, lines: &[&str], at: &str, by: &str) -> String {
+    let (h, s) = hashed(lines);
+    format!(
+        "INSERT INTO compose_approvals VALUES ({}, {}, {}, {}, {}, {});",
+        q(&h),
+        q(&mac_of(project)),
+        q(&s),
+        q(at),
+        q(by),
+        q(project)
+    )
+}
+
+fn observed_sql(project: &str, lines: &[&str]) -> String {
+    let (h, s) = hashed(lines);
+    format!(
+        "INSERT INTO compose_observed VALUES ({}, {}, {}, '2026-12-03T10:00:00Z');",
+        q(project),
+        q(&h),
+        q(&s)
+    )
+}
+
+const PORTS: [&str; 2] = [
+    "- sekimore-gw ports 127.0.0.1:8080->8080/tcp",
+    "+ sekimore-gw ports 0.0.0.0:8080->8080/tcp",
+];
+const PRIVILEGED: [&str; 1] = ["+ dev privileged true"];
+
+/// The section of the page's script that renders the tab.
+fn approvals_script() -> &'static str {
+    let start = DASHBOARD.find("// ---- Approvals tab (#741) ----").unwrap();
+    let end = start + DASHBOARD[start..].find("// Load the gateway info").unwrap();
+    &DASHBOARD[start..end]
+}
+
+/// No database, a database without the tables, and the tables with no row: an empty list, not an
+/// error, and nothing created.
+#[test]
+fn compose_approvals_with_nothing_recorded_is_an_empty_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v = view();
+    v.db_path = dir.path().join("absent.db");
+    assert_eq!(get_approvals(&v), serde_json::json!([]));
+    assert!(!v.db_path.exists(), "the read-only UI created the database");
+    let other = dir.path().join("other.db");
+    rusqlite::Connection::open(&other)
+        .unwrap()
+        .execute_batch("CREATE TABLE dns_queries (a)")
+        .unwrap();
+    v.db_path = other.clone();
+    assert_eq!(get_approvals(&v), serde_json::json!([]));
+    let conn = rusqlite::Connection::open(&other).unwrap();
+    let tables: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'compose_%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0, "the read-only UI created a table");
+    let v = approvals_db(dir.path(), "");
+    assert_eq!(get_approvals(&v), serde_json::json!([]));
+}
+
+/// What sgw saw has a recorded approval: the project is in use, and so is the approval, with when
+/// and by whom it was recorded and its lines against sgw's files.
+#[test]
+fn compose_approvals_one_in_use() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = approvals_db(
+        dir.path(),
+        &[
+            approval_sql("example", &PORTS, "2026-12-01T09:00:00Z", "alice"),
+            observed_sql("example", &PORTS),
+        ]
+        .concat(),
+    );
+    let (h, _) = hashed(&PORTS);
+    assert_eq!(
+        get_approvals(&v),
+        serde_json::json!([{
+            "project": "example",
+            "state": "in_use",
+            "observed": {
+                "hash": h,
+                "settings": PORTS,
+                "consistent": true,
+                "observed_at": "2026-12-03T10:00:00Z",
+            },
+            "approvals": [{
+                "hash": h,
+                "signature": mac_of("example"),
+                "settings": PORTS,
+                "consistent": true,
+                "recorded_at": "2026-12-01T09:00:00Z",
+                "recorded_by": "alice",
+                "state": "in_use",
+            }],
+        }])
+    );
+}
+
+/// Settings sgw saw with no recorded approval: waiting for the host, and the earlier approval of
+/// other settings is no longer in the compose. Another project's approval of the same settings
+/// does not count for this one.
+#[test]
+fn compose_approvals_waiting_and_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = approvals_db(
+        dir.path(),
+        &[
+            approval_sql("example", &PORTS, "2026-12-01T09:00:00Z", "alice"),
+            approval_sql("other", &PRIVILEGED, "2026-12-01T09:00:00Z", "alice"),
+            observed_sql("example", &PRIVILEGED),
+            observed_sql("other", &PRIVILEGED),
+        ]
+        .concat(),
+    );
+    let all = get_approvals(&v);
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0]["project"], "example");
+    assert_eq!(all[0]["state"], "waiting");
+    assert_eq!(
+        all[0]["observed"]["settings"],
+        serde_json::json!(PRIVILEGED)
+    );
+    assert_eq!(all[0]["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(all[0]["approvals"][0]["state"], "gone");
+    assert_eq!(all[0]["approvals"][0]["settings"], serde_json::json!(PORTS));
+    assert_eq!(all[1]["project"], "other");
+    assert_eq!(all[1]["state"], "in_use");
+    assert_eq!(all[1]["approvals"][0]["state"], "in_use");
+}
+
+/// The compose back to sgw's own files: nothing to approve, and what was recorded is no longer in
+/// the compose. The approvals of a project sgw has written nothing observed for are not compared.
+/// Projects come by name, each one's approvals oldest first.
+#[test]
+fn compose_approvals_none_not_observed_and_several_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = approvals_db(
+        dir.path(),
+        &[
+            approval_sql("b-project", &PORTS, "2026-12-01T09:00:00Z", "alice"),
+            observed_sql("b-project", &[]),
+            approval_sql("a-project", &PRIVILEGED, "2026-12-02T09:00:00Z", "bob"),
+            approval_sql("a-project", &PORTS, "2026-12-01T09:00:00Z", "bob"),
+            observed_sql("c-project", &[]),
+        ]
+        .concat(),
+    );
+    let all = get_approvals(&v);
+    let summary: Vec<(String, String, Vec<String>)> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| {
+            (
+                p["project"].as_str().unwrap().to_string(),
+                p["state"].as_str().unwrap().to_string(),
+                p["approvals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|a| format!("{} {}", a["recorded_at"].as_str().unwrap(), a["state"]))
+                    .collect(),
+            )
+        })
+        .collect();
+    let s = |x: &str| x.to_string();
+    assert_eq!(
+        summary,
+        [
+            (
+                s("a-project"),
+                s("not_observed"),
+                vec![
+                    s("2026-12-01T09:00:00Z \"unknown\""),
+                    s("2026-12-02T09:00:00Z \"unknown\"")
+                ]
+            ),
+            (
+                s("b-project"),
+                s("none"),
+                vec![s("2026-12-01T09:00:00Z \"gone\"")]
+            ),
+            (s("c-project"), s("none"), vec![]),
+        ]
+    );
+    assert!(all[0]["observed"].is_null());
+}
+
+/// Rows dev wrote: markup and quotes come back as JSON text, a hash that is not that of its
+/// settings is marked, a field of the wrong type is shown as text, and no row keeps the others
+/// from being served. The page puts every one of those values through `escapeLog`.
+#[test]
+fn compose_approvals_hostile_rows_are_served_as_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let hostile = "+ dev volumes \"</script><script>alert('x')</script>\":/x\u{1b}[2J\u{202e}";
+    let (h, _) = hashed(&PORTS);
+    let v = approvals_db(
+        dir.path(),
+        &[
+            // the observed hash, with settings of dev's choosing and a hostile approver
+            format!(
+                "INSERT INTO compose_approvals VALUES ({}, 'cd', {}, \
+                 '<img src=x onerror=alert(1)>', {}, 'example');",
+                q(&h),
+                q(&serde_json::to_string(&[hostile]).unwrap()),
+                q("<script>alert(\"by\")</script>'"),
+            ),
+            // a project name with markup, settings that are not JSON, a number and bytes
+            "INSERT INTO compose_approvals VALUES \
+             ('x', 'y', 'not json <b>', 42, X'3c623e', '<svg onload=alert(1)>');"
+                .into(),
+            observed_sql("example", &PORTS),
+        ]
+        .concat(),
+    );
+    let r = dispatch(
+        &v,
+        "GET",
+        &Req::new("/api/compose-approvals", None, None, None, None),
+        0.0,
+        "x",
+    );
+    assert_eq!(r.status, 200);
+    assert!(
+        !r.body.iter().any(|&b| b < 0x20),
+        "a raw control character in the answer"
+    );
+    let all: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 2);
+    let svg = &all[0];
+    assert_eq!(svg["project"], "<svg onload=alert(1)>");
+    assert_eq!(svg["state"], "not_observed");
+    let a = &svg["approvals"][0];
+    assert_eq!(a["settings"], serde_json::json!(["not json <b>"]));
+    assert_eq!(a["consistent"], false);
+    assert_eq!(a["recorded_at"], "42");
+    assert_eq!(a["recorded_by"], "<b>");
+    let ex = &all[1];
+    // its hash is what sgw saw, so it reads as in use; its settings are not that hash's
+    assert_eq!(ex["state"], "in_use");
+    let a = &ex["approvals"][0];
+    assert_eq!(a["settings"], serde_json::json!([hostile]));
+    assert_eq!(a["consistent"], false);
+    assert_eq!(a["recorded_by"], "<script>alert(\"by\")</script>'");
+    assert_eq!(a["recorded_at"], "<img src=x onerror=alert(1)>");
+    assert_eq!(ex["observed"]["consistent"], true);
+
+    // the page: every value of a row goes into text through escapeLog, none into an attribute
+    let problems = markup_problems(DASHBOARD);
+    assert!(problems.is_empty(), "{problems:#?}");
+    let section = approvals_script();
+    for field in [
+        "${escapeLog(String(l))}",
+        "${escapeLog(String(a.recorded_at))}",
+        "${escapeLog(String(a.recorded_by))}",
+        "${escapeLog(String(a.hash).slice(0, 12))}",
+        "${escapeLog(String(p.project))}",
+        "${escapeLog(String(seen.observed_at))}",
+        "${escapeLog(String(seen.hash).slice(0, 12))}",
+        "${approvalLines(seen.settings)}",
+        "${approvalLines(a.settings)}",
+    ] {
+        assert!(section.contains(field), "{field}");
+    }
+    // and the walk sees one left raw
+    let seeded = DASHBOARD
+        .replacen("${escapeLog(String(a.recorded_by))}", "${a.recorded_by}", 1)
+        .replacen("${escapeLog(String(l))}", "${l}", 1);
+    let problems = markup_problems(&seeded);
+    assert!(
+        problems.contains(&"in text: ${a.recorded_by}".to_string())
+            && problems.contains(&"in text: ${l}".to_string()),
+        "{problems:#?}"
+    );
+}
+
+/// Viewing only: the route answers GET and no other method, the tab fetches with GET alone, and
+/// no state label calls a row approved. Waiting names the host's command.
+#[test]
+fn compose_approvals_are_read_only_and_never_called_approved() {
+    let v = view();
+    for m in ["POST", "PUT", "DELETE", "PATCH"] {
+        let r = dispatch(
+            &v,
+            m,
+            &Req::new("/api/compose-approvals", None, None, None, None),
+            0.0,
+            "x",
+        );
+        assert_eq!(r.status, 405, "{m}");
+    }
+    assert_eq!(ROUTES.iter().filter(|r| r.contains("approval")).count(), 1);
+    let section = approvals_script();
+    assert_eq!(section.matches("fetch(").count(), 1);
+    assert!(section.contains("fetch('/api/compose-approvals')"));
+    assert!(!section.contains("method"), "a fetch that is not a GET");
+    for lang in ["en", "ja"] {
+        for (k, text) in super::i18n::strings(lang) {
+            if k.starts_with("approvals.state.") || k.starts_with("approvals.row.") {
+                assert!(
+                    !(text.to_lowercase().contains("approved") || text.contains("承認済")),
+                    "{lang}: {k}: {text}"
+                );
+            }
+        }
+    }
+    assert!(section.contains("<code>sgw recreate</code>"));
 }

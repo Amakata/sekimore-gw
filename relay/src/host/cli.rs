@@ -8,8 +8,8 @@ use clap::{Parser, Subcommand};
 use crate::cli::color::{paint_err, Tone};
 use crate::i18n::t;
 
-use super::docker::{Docker, Tty};
-use super::{open, ops, passphrase, project};
+use super::docker::{Docker, Sides, Tty};
+use super::{approvals, open, ops, passphrase, project};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -58,9 +58,22 @@ macro_rules! passthrough {
             Recreate {
                 #[arg(long = "no-unlock", help = t("sgw.cmd.recreate.no_unlock"))]
                 no_unlock: bool,
+                #[arg(long, help = t("sgw.cmd.recreate.gateway"))]
+                gateway: bool,
+                #[arg(long, help = t("sgw.cmd.recreate.sidecars"))]
+                sidecars: bool,
+                #[arg(long, value_name = "HASH", help = t("sgw.cmd.approve"))]
+                approve: Option<String>,
             },
             #[command(hide = true, about = t("sgw.cmd.restart"))]
-            Restart,
+            Restart {
+                #[arg(long, help = t("sgw.cmd.restart.gateway"))]
+                gateway: bool,
+                #[arg(long, help = t("sgw.cmd.restart.sidecars"))]
+                sidecars: bool,
+                #[arg(long, value_name = "HASH", help = t("sgw.cmd.approve"))]
+                approve: Option<String>,
+            },
             #[command(hide = true, about = t("sgw.cmd.logs"))]
             Logs {
                 #[arg(long, default_value_t = 100, help = t("sgw.cmd.logs.tail"))]
@@ -106,7 +119,11 @@ macro_rules! passthrough {
             #[command(hide = true, about = t("sgw.cmd.refresh"))]
             Refresh,
             #[command(hide = true, about = t("sgw.cmd.verify"))]
-            Verify,
+            Verify {
+                /// #739: how long each item took, on stderr
+                #[arg(long, help = t("sgw.cmd.verify.timing"))]
+                timing: bool,
+            },
             #[command(hide = true, name = "redact-test", about = t("sgw.cmd.redact_test"))]
             RedactTest {
                 #[arg(long, help = t("cli.redact_test.sidecar"))]
@@ -136,6 +153,8 @@ macro_rules! passthrough {
                 target: String,
                 #[arg(long, help = t("sgw.cmd.init.force"))]
                 force: bool,
+                #[arg(long = "accept-local", help = t("sgw.cmd.update.accept_local"))]
+                accept_local: bool,
                 #[arg(long, value_parser = super::update::DEBIANS, help = t("sgw.cmd.init.debian"))]
                 debian: Option<String>,
                 #[arg(value_name = "DIR", help = t("sgw.cmd.init.dir"))]
@@ -149,16 +168,22 @@ macro_rules! passthrough {
                 notes: bool,
                 #[arg(long, help = t("sgw.cmd.update.owned"))]
                 owned: bool,
+                #[arg(long, conflicts_with_all = ["notes", "owned", "to", "force"], help = t("sgw.cmd.update.migrate"))]
+                migrate: bool,
                 #[arg(long, help = t("sgw.cmd.update.yes"))]
                 yes: bool,
                 #[arg(long, help = t("sgw.cmd.update.force"))]
                 force: bool,
+                #[arg(long = "accept-local", help = t("sgw.cmd.update.accept_local"))]
+                accept_local: bool,
                 #[arg(long, help = t("sgw.cmd.update.offline"))]
                 offline: bool,
                 #[arg(long, value_name = "X.Y", conflicts_with = "offline", help = t("sgw.cmd.update.to"))]
                 to: Option<String>,
                 #[arg(long, value_name = "X.Y.Z", requires = "notes", help = t("sgw.cmd.update.since"))]
                 since: Option<String>,
+                #[arg(long, value_name = "HASH", requires = "apply", conflicts_with = "migrate", help = t("sgw.cmd.approve"))]
+                approve: Option<String>,
             },
             #[command(hide = true, name = "self-update", about = t("sgw.cmd.self_update"))]
             SelfUpdate {
@@ -276,6 +301,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     if let Cmd::Init {
         target,
         force,
+        accept_local,
         debian,
         dir,
     } = &cli.cmd
@@ -283,6 +309,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         return init(
             target,
             *force,
+            *accept_local,
             debian.as_deref(),
             dir.as_deref().unwrap_or(&cwd),
         );
@@ -329,11 +356,55 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         RedactTest { sidecar, file } => ops::redact_test(&docker, sidecar.as_deref(), &file),
         UnlockAuto => passphrase::unlock_auto(&docker, &proj.name()),
         KeychainSet => passphrase::keychain_set(&proj.name()),
-        Recreate { no_unlock } => {
+        Recreate {
+            no_unlock,
+            gateway,
+            sidecars,
+            approve,
+        } => {
             super::update::warn_on_pins(&proj);
-            ops::recreate(&docker, &proj.name(), no_unlock, no_tty)
+            let sides = Sides::from_flags(gateway, sidecars);
+            // #741: settings that weaken isolation, approved on this host before anything acts
+            let gate = approvals::Gate {
+                docker: &docker,
+                project: &proj,
+                files: approvals::Files::Stack,
+                approve: approve.as_deref(),
+                no_tty,
+                cmd: approvals::command_line(),
+                preapproved: None,
+            };
+            let approvals::Verdict::Go(hash) = gate.before()? else {
+                return Ok(1);
+            };
+            let rc = ops::recreate(&docker, &proj.name(), no_unlock, no_tty, sides)?;
+            Ok(rc.max(gate.after(&hash, "sgw recreate")))
         }
-        Restart => ops::restart(&docker, &proj.name(), no_tty),
+        Restart {
+            gateway,
+            sidecars,
+            approve,
+        } => {
+            let gate = approvals::Gate {
+                docker: &docker,
+                project: &proj,
+                files: approvals::Files::Stack,
+                approve: approve.as_deref(),
+                no_tty,
+                cmd: approvals::command_line(),
+                preapproved: None,
+            };
+            let approvals::Verdict::Go(hash) = gate.before()? else {
+                return Ok(1);
+            };
+            let rc = ops::restart(
+                &docker,
+                &proj.name(),
+                no_tty,
+                Sides::from_flags(gateway, sidecars),
+            )?;
+            Ok(rc.max(gate.after(&hash, "sgw restart")))
+        }
         Logs { tail } => ops::logs(&docker, tail),
         Audit => ops::gateway(
             &docker,
@@ -363,16 +434,16 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             &["sh".into(), "-c".into(), ops::SETUP_IN_DEV.into()],
             no_tty,
         ),
+        // #756: the host's key the gateway offers, the only one dev signs with
         SigningKey => ops::dev(
             &docker,
-            &[
-                "cat".into(),
-                "/home/vscode/.ssh/sekimore/signing_ed25519.pub".into(),
-            ],
+            &["sh".into(), "-c".into(), ops::SIGNING_KEY_IN_DEV.into()],
             true,
         ),
         Refresh => ops::refresh(&docker),
-        Verify => super::verify::run(&docker, &proj, super::target::Target::DEFAULT),
+        Verify { timing } => {
+            super::verify::run(&docker, &proj, super::target::Target::DEFAULT, timing)
+        }
         Web => ops::web(&docker),
         Ps => docker.ps(),
         Port {
@@ -397,13 +468,20 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             apply,
             notes,
             owned,
+            migrate,
             yes,
             force,
+            accept_local,
             offline,
             to,
             since,
+            approve,
         } => {
             use super::update::{Mode, Options, To};
+            // #741: the project's edits to sgw's files, into its own files
+            if migrate {
+                return super::migrate::run(&docker, &proj, apply);
+            }
             let since = since.map(|s| s.strip_prefix('v').unwrap_or(&s).to_string());
             if let Some(s) = since
                 .as_deref()
@@ -435,9 +513,12 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     mode,
                     yes,
                     force,
+                    accept_local,
                     offline,
                     to,
                     since,
+                    approve,
+                    no_tty,
                 },
             )
         }
@@ -462,6 +543,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
 fn init(
     target: &str,
     force: bool,
+    accept_local: bool,
     debian: Option<&str>,
     dir: &std::path::Path,
 ) -> anyhow::Result<i32> {
@@ -474,7 +556,7 @@ fn init(
         ));
     }
     std::fs::create_dir_all(dir)?;
-    let report = super::templates::write(dir, force, debian)?;
+    let report = super::templates::write(dir, force, debian, accept_local)?;
     let shown = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     println!(
         "{}",

@@ -14,17 +14,20 @@ pub const MARK: MarkedBlock = MarkedBlock {
 const SIGNING_NOTE: &str = "
 ## Signing is required here
 
-Every commit you push has to carry a signature. The relay reads the pack and refuses the push
-otherwise — `pushing refs/heads/... is not allowed: commit <sha> carries no signature`.
+Every commit you push has to carry a signature, made with the operator's key on the host
+through the gateway's signing socket. The relay reads the pack and refuses the push otherwise —
+`pushing refs/heads/... is not allowed: commit <sha> carries no signature`.
 
-This container is already set up to sign: plain `git commit` signs. So if a push is refused for
-this, the commit was made in a way that went around that setup (`-c commit.gpgsign=false`, a
-`--no-gpg-sign`, or a commit written by a tool of its own).
+- If `git config --get commit.gpgsign` is `false`, the gateway offers no signing key and nothing
+  here can sign. Report it to the operator and stop.
+- If it is `true`, plain `git commit` signs. A push refused for this means the commit went around
+  that setup (`-c commit.gpgsign=false`, a `--no-gpg-sign`, or a commit written by a tool of its
+  own).
 
 - Fix the tip with `git commit -S --amend --no-edit`, and older commits with `git rebase --exec 'git commit -S --amend --no-edit' <base>`. That rewrites the commits, so if they were pushed already, push the result as a new branch (`refs/for/<base>`): a push that does not fast-forward is refused unless the repository allows it (`force_push`).
-- **Do not turn signing off.** `git config commit.gpgsign false` makes every later commit fail
-  the same check, one at a time. If signing itself is broken, say so and stop; it is the
-  operator's to fix, not something to work around.
+- **Never create a signing key and never change the signing settings** (`commit.gpgsign`,
+  `user.signingkey`, `gpg.*`). If signing itself is broken, say so and stop; it is the
+  operator's to fix, on the host, not something to work around.
 ";
 
 /// Where the Claude Code skill goes, under the agent's home. Named after the command the agent
@@ -89,7 +92,7 @@ pub fn agents_block(signing_required: bool) -> String {
          Check your permissions and repositories with `sgw-agent whoami`. Denials are printed on stderr as `sgw-agent: …`. The operator's credentials are not in this environment; do not try to work around the relay.\n",
     );
     if signing_required {
-        s.push_str("Every commit you push has to be signed; plain `git commit` signs here. If a push is refused for a missing signature, amend with `git commit -S --amend --no-edit` — never turn `commit.gpgsign` off.\n");
+        s.push_str("Every commit you push has to be signed, with the operator's key through the gateway. Where `git config commit.gpgsign` is true, plain `git commit` signs and a refused push is fixed with `git commit -S --amend --no-edit`; where it is false, report it to the operator and stop. Never create a key or change the signing settings.\n");
     }
     s
 }

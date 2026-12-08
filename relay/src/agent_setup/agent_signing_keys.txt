@@ -1,0 +1,7 @@
+# #751: the Ed25519 public keys sgw-agent setup accepts a signature of the gateway's sgw-agent
+# from, one per line: the raw 32-byte key in base64. The release build signs with the
+# SGW_AGENT_SIGNING_KEY secret and fails unless the signature verifies with a key here
+# (scripts/sign-sgw-agent.sh). Rotation: add the new key, release, then sign with it; a base image
+# that has only the old key keeps its own sgw-agent against a gateway signed with the new one.
+# 1: from 0.3.2 (2026-12)
+ImI7JgJ+cO4bwaqplR4hKCP/KoMASLbwTLgzBTUzCEA=

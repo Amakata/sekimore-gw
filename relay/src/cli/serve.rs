@@ -472,6 +472,7 @@ async fn relay(
                     crate::forge::sidecar::UpstreamApi {
                         api_base: up.api_base.clone(),
                         graphql_base: up.graphql_base.clone(),
+                        response_cap: Some(r.relay.limits.upstream_body_max_bytes),
                     },
                     upstream_tokens.clone(),
                     audit.clone(),
@@ -554,16 +555,22 @@ async fn relay(
                     s.socket.display(),
                     s.resources.join(" ")
                 );
-                (
-                    name.clone(),
-                    Arc::new(crate::forge::command::CommandSidecar::configured(
-                        name,
-                        s,
-                        &r.project,
-                        vars.clone(),
-                        audit.clone(),
-                    )),
-                )
+                (name.clone(), {
+                    let c = Arc::new(
+                        crate::forge::command::CommandSidecar::configured(
+                            name,
+                            s,
+                            &r.project,
+                            vars.clone(),
+                            audit.clone(),
+                        )
+                        // #717: the ids a target's names resolved to, kept across starts
+                        .remember_at(&r.paths.state_dir),
+                    );
+                    // #717: resolved before the agent's first call on them
+                    c.clone().keep_resolving(r.project.name.clone());
+                    c
+                })
             })
             .collect(),
     });

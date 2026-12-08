@@ -1,9 +1,10 @@
+# Written by sgw: `sgw update` rewrites this file. Do not edit it; compose.local.yml is yours.
+#
 # sekimore-relay overlay (the relay that carries git and the GitHub API; shipped inside
 # sekimore-gw since 0.1.2).
 #
-# List it after docker-compose.yml in devcontainer.json's dockerComposeFile.
-# Without the relay, drop it from there and delete domain_handlers: / relay: from
-# config/config.yml.
+# devcontainer.json lists it after docker-compose.yml. Without the relay, delete
+# domain_handlers: / relay: from config/config.yml; this file stays listed.
 #
 # What it does:
 #   * Hands sekimore-gw the operator's ssh-agent (the relay authenticates to upstream git with
@@ -74,7 +75,7 @@ services:
       - SEKIMORE_SIGNING_KEY_COMMENT=${SEKIMORE_SIGNING_KEY_COMMENT:-}
 
   sekimore-github:
-    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.4
+    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.8
     entrypoint:
       - sekimore-relay
       - sidecar

@@ -95,6 +95,8 @@
 | `fields` | `update` 用: 変えてよい項目（下記）。無ければ何も変えられない |
 | `allow` / `deny` | `read`、`comment`、`status`、`update`、`create`。どれも他を含まない |
 
+対象の変更（`allow`、`deny`、その設定）とほかのリレーの設定は、ゲートウェイが起動するときに読む。`sgw restart`（または `sgw recreate`）を実行する。`sgw restart --sidecars` では反映されない。
+
 プロジェクトの位置（親の連なり）は呼び出しのたびに Redmine から読む。別の親の下へ移した
 プロジェクトは、新しい親に従う。
 

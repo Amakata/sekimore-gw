@@ -1,3 +1,7 @@
+# Written by sgw: `sgw update` rewrites this file. Do not edit it. Your own services, mounts,
+# environment and ports go in compose.local.yml, which devcontainer.json lists after this file
+# (docs/template.md).
+
 networks:
   internal-net:
     driver: bridge
@@ -6,7 +10,7 @@ networks:
 
 services:
   sekimore-gw:
-    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.4
+    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.8
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -31,7 +35,10 @@ services:
       - INTERNAL_NETWORK_NAME=${INTERNAL_NETWORK_NAME:-internal-net}
       - INTERNET_NETWORK_NAME=${INTERNET_NETWORK_NAME:-internet}
     ports:
-      - "8080:8080"
+      # The Web UI, on this host's loopback only: it answers without authentication.
+      # Another host port: `ports: !override ["127.0.0.1:8090:8080"]` under sekimore-gw in
+      # compose.local.yml. sgw verify warns when it is published wider.
+      - "127.0.0.1:8080:8080"
     healthcheck:
       test: ["CMD", "sh", "-c", "ss -tuln | grep ':53 ' || exit 1"]
       interval: 5s
@@ -43,6 +50,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        # The base image, for a Dockerfile.local that starts with `ARG SGW_BASE` / `FROM ${SGW_BASE}`
+        SGW_BASE: ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.8
     command: sleep infinity
     init: true
     volumes:

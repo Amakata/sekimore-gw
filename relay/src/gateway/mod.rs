@@ -41,6 +41,7 @@
     clippy::panic
 )]
 
+pub mod approvals;
 pub mod core;
 pub mod dns;
 pub mod dns_cache;

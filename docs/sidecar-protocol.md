@@ -307,6 +307,7 @@ crossed the gateway's 443 passthrough, which logs it.
 | What | Limit |
 |---|---|
 | The agent's request to the gateway | `relay.limits.api_body_max_bytes` (1 MiB by default) |
+| An answer the gateway, or a GitHub forge sidecar, reads from the GitHub API | `relay.limits.upstream_body_max_bytes` (8 MiB by default; the gateway hands it to the sidecar as `upstream.response_cap`) |
 | A reply the gateway reads | 32 MiB |
 | One exchange, connect to last byte | 120 s |
 | What the sidecar reads | Its own choice. Cap it; the template takes 8 MiB |
@@ -362,8 +363,14 @@ relay:
 
 The compose service runs next to the gateway, on the internal network, with the socket volume.
 It is named `sekimore-<name>`, `<name>` being the key under `relay.sidecars`. `sgw recreate`
-recreates (`docker compose up -d --force-recreate --no-deps`) every such service the compose
-declares, running or not, and no other: not dev, and not a service outside the convention. What
+recreates (`docker compose up -d --force-recreate --no-deps`), after the gateway, every sidecar
+service the compose declares, running or not: such a service, one on the gateway's image with a
+`restart:` policy (a one-shot job is not a sidecar), and one that mounts the volume the gateway
+keeps the sockets in (`/run/sekimore-sidecars`). Never dev. `sgw restart` restarts the same
+services' running containers. Each container is named; one not running a few seconds later, not
+recreated, or crash-looping is named on stderr, and the exit status is 1. `--sidecars` acts on
+them alone: the gateway keeps the relay settings it read, so a change to a target's `allow` /
+`deny` or another relay setting needs `sgw restart` or `sgw recreate` without it. What
 a sidecar keeps in memory is lost then, which is why it keeps nothing it cannot lose. (A
 built-in keeps one thing between calls: its pace, below. That is not data, and a fresh start
 after a recreate is right.) A
@@ -390,6 +397,8 @@ relay:
           allow: [read, comment]     # the names its commands are granted by
           deny: [comment]
 ```
+
+A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 ### The decision
 
@@ -430,6 +439,24 @@ nothing else names one.
    The agent gets `{"target": "ops", "items": [<data>…]}`, without a count of what was left out.
    A refusal at locate tells it the item is not in the target, not why. A reply with `data` is
    refused (502): it could not be held to the target.
+4. #717: a target whose settings name something by other than its id (a Confluence page tree by
+   title; `Builtin::resolves`) is resolved first: the gateway sends the target to `POST /resolve`,
+   and the built-in answers `data: {"settings", "said", "unresolved", "names"}` — the settings
+   with each name it resolved replaced by the id (a string becomes a number under the keys
+   `Builtin::resolved_keys` names, nothing else changes; the gateway refuses any other answer,
+   502), what each resolved to, what did not resolve and why, and each name's place and id
+   (audited `target_resolved` / `target_unresolved`). The gateway makes the rule and sends
+   `/locate` and `/command` from these settings. It resolves every target when it starts and
+   refuses a target's calls (503) until it has; then it asks again on a call 10 minutes later (1
+   minute while a name did not resolve); calls that arrive together wait for one answer. What a
+   name marked `remember` resolved to is kept in the gateway's state directory
+   (`resolved-names.json`); one that resolves to another id later is held to both — an exclusion
+   excludes both, anything else is put back unresolved — audited `target_changed` and failing
+   `sgw check` until `config.yml` changes. `sgw check` records too. A record that cannot be read
+   or written closes the target (503). A rule left with a name it could not
+   resolve is **closed** where the name excludes, or where a narrowing names nothing else: the
+   command is refused (403, audited `target_closed`) before anything is sent, and the agent is
+   told the target is closed, not which name.
 
 ### Who checks what
 
@@ -531,7 +558,7 @@ setting the kind does not have. `host`, `path`, `deployment`, `timezone`, `attac
 out of `path` is not sent.
 
 It runs as its own compose service, only when configured: the operator adds it with the config,
-and `sgw recreate` recreates it like any `sekimore-<name>` service. Put it in
+and `sgw recreate` recreates it like every sidecar service. Put it in
 `docker-compose.relay.yml`, beside `sekimore-github`: `sgw update --apply` moves every
 `sekimore-gw` image pin there with the gateway's, so the sidecar stays on the gateway's version.
 
@@ -561,11 +588,14 @@ The framework (`relay/src/forge/builtin`) gives each kind:
 
 - the describe, with the feature `targets` and a guide that ends by saying what the service
   returns is untrusted text;
-- `/command`, `/locate` and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
+- `/command`, `/locate`, `/resolve` (#717) and `/verify`. `/verify` is the hook for `sgw verify` / `sgw check`: a
   cheap authenticated call that shows the host and the credential work. It names no command and
   no target; it carries the project's targets of that sidecar as `targets: [{name, settings}]`
   (#675), and a kind may check what they name against the service (`Builtin::check_targets`;
-  Redmine: each `project` and `exclude`; Jira: each `project` and the issue types it names). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
+  Redmine: each `project` and `exclude`; Jira: each `project` and the issue types it names;
+  Confluence: each tree written by title, resolved, as `data.targets`; the gateway adds each
+  `title → id` to the line, and fails it, failures first, on a title that does not resolve or
+  names another page than the one it remembers). `sekimore-relay check` (so `sgw check`, and `sgw verify`'s first item) calls it for
   each built-in and prints a line per sidecar; a failure makes it exit 1. `sgw verify`'s item
   `builtin_sidecars` reads those lines and fails on one that is not `ok`;
 - `Upstream::plain_http` and `Server::plain_http` (test builds only), for a kind's tests against a
@@ -591,6 +621,25 @@ The framework (`relay/src/forge/builtin`) gives each kind:
   rest of a redirect can carry a token). A 3xx is not followed. Paced as a read.
 
 A kind writes its commands, how a target's settings become a rule, and the calls.
+
+### A long text in parts (#727)
+
+A built-in that shows a long text a part at a time returns the whole text and says which part
+was asked for, in the item's `slice`. The gateway masks the whole text ([redact.md](redact.md)),
+then cuts the part, so a secret across a cut is masked in every part; with masking off it cuts
+the same way. Offsets count characters of the masked text; a cut never splits a placeholder.
+Read from built-ins only (they ship with the gateway); an item without `slice` is as before.
+
+| Field | | |
+|---|---|---|
+| `key` | yes | The item's field with the whole text (`text`, `storage`); it becomes the part |
+| `offset`, `max` | `max` yes | The part asked for. An offset past the end is refused: `--offset: 0 to <size>, the <noun>'s size in characters` |
+| `label`, `noun` | yes | `page 12`, `page`: the message's words |
+| `next`, `note` | | After `--offset <end>` in the message (` --storage`), and at its end |
+| `outline`, `outline_next`, `headings` | | The headings only: `headings: [{offset, heading}]`, where each starts in the text sent and its words (the kind knows what a heading is); the gateway moves each offset past what masking changed before it, masks the words, and lists the first 500 as `outline`. `outline_next` follows `--offset <offset>` in its message |
+
+The gateway fills `size`, `offset`, `complete` (the part reaches the end), `part: true` (not the whole text) and the message:
+`<label> is <size> characters; this is <a> to <b>; the next part: --offset <b><next><note>`.
 
 ## What the agent sees
 

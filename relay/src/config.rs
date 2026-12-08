@@ -194,6 +194,10 @@ pub struct Limits {
     pub adv_max_bytes: usize,
     #[serde(default = "d_api_body_max")]
     pub api_body_max_bytes: usize,
+    /// #730: the largest JSON answer read from the GitHub API, by the gateway and by a forge
+    /// sidecar it calls. Not `api_body_max_bytes`, which bounds what the agent sends
+    #[serde(default = "d_upstream_body_max")]
+    pub upstream_body_max_bytes: usize,
     #[serde(default = "d_session_timeout", with = "humantime_serde")]
     pub session_timeout: Duration,
     #[serde(default = "d_idle_timeout", with = "humantime_serde")]
@@ -215,6 +219,11 @@ fn d_adv_max() -> usize {
 fn d_api_body_max() -> usize {
     1 << 20
 }
+fn d_upstream_body_max() -> usize {
+    crate::github::RESPONSE_CAP
+}
+/// #730: below this a listing of a few pull requests no longer fits.
+pub const UPSTREAM_BODY_MIN: usize = 64 << 10;
 fn d_session_timeout() -> Duration {
     Duration::from_secs(3600)
 }
@@ -237,6 +246,7 @@ impl Default for Limits {
             cmd_max_bytes: d_cmd_max(),
             adv_max_bytes: d_adv_max(),
             api_body_max_bytes: d_api_body_max(),
+            upstream_body_max_bytes: d_upstream_body_max(),
             session_timeout: d_session_timeout(),
             idle_timeout: d_idle_timeout(),
             adv_timeout: d_adv_timeout(),
@@ -1555,8 +1565,8 @@ pub struct RelayConfig {
     #[serde(default)]
     pub limits: Limits,
     /// 0.2.29 (#59): the signing key dev commits with, offered through a filtered agent socket.
-    /// Absent means the old behaviour — the dev container generates its own key, which is
-    /// disposable and therefore cannot stay registered with the forge
+    /// Absent means commits from dev are not signed: the dev container never makes a key of its
+    /// own (#756)
     #[serde(default)]
     pub signing_key: Option<SigningKeyConfig>,
     /// #329: forge relays that run as sidecars, by name (`github`). One that is not listed runs
@@ -1940,6 +1950,13 @@ impl Loaded {
             .ok_or(ConfigError::NoRelaySection)?;
         for b in &relay.project.boards {
             b.validate().map_err(ConfigError::Invalid)?;
+        }
+        if relay.limits.upstream_body_max_bytes < UPSTREAM_BODY_MIN {
+            return Err(ConfigError::Invalid(format!(
+                "relay.limits.upstream_body_max_bytes: {} is below {UPSTREAM_BODY_MIN} bytes, \
+                 where a listing of a few pull requests no longer fits",
+                relay.limits.upstream_body_max_bytes
+            )));
         }
         // A template is checked here rather than at the first push, so a typo is found by the
         // person who just wrote it.
@@ -4380,8 +4397,8 @@ relay:
           space: HB
           allow: [read, comment, update]
           deny: [update]
-          read: { exclude: { trees: ["123456"], labels: [secret] } }
-          write: { trees: ["777"], own_pages_only: true }
+          read: { exclude: { trees: [123456], labels: [secret] } }
+          write: { trees: [777], own_pages_only: true }
 "#
         );
         let r = resolved(&text).unwrap();
@@ -4502,5 +4519,42 @@ relay:
             };
             assert!(e.contains(says), "{permissions}: {e}");
         }
+    }
+}
+
+/// #730: the cap on what the gateway reads from the GitHub API is its own setting.
+#[cfg(test)]
+mod upstream_body_tests {
+    use super::*;
+
+    fn with_limits(limits: &str) -> Result<Resolved, ConfigError> {
+        let text = format!(
+            "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  project:\n    name: p\n    permissions: [pr:read]\n    repos:\n      - {{ name: Org/App, mode: read-only }}\n{limits}"
+        );
+        parse(Path::new("test.yml"), &text)?.resolve()
+    }
+
+    #[test]
+    fn it_defaults_to_the_clients_cap_and_is_apart_from_the_api_body() {
+        let r = with_limits("").unwrap();
+        assert_eq!(
+            r.relay.limits.upstream_body_max_bytes,
+            crate::github::RESPONSE_CAP
+        );
+        assert_eq!(r.relay.limits.upstream_body_max_bytes, 8 << 20);
+        let r = with_limits("  limits:\n    upstream_body_max_bytes: 65536\n").unwrap();
+        assert_eq!(r.relay.limits.upstream_body_max_bytes, 65536);
+        assert_eq!(r.relay.limits.api_body_max_bytes, 1 << 20);
+    }
+
+    #[test]
+    fn one_below_the_floor_is_refused() {
+        let e = with_limits("  limits:\n    upstream_body_max_bytes: 65535\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("relay.limits.upstream_body_max_bytes: 65535"),
+            "{e}"
+        );
     }
 }

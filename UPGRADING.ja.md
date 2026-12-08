@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.4 -->
+<!-- reviewed-up-to: 0.3.2-beta.8 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -21,7 +21,8 @@
 | `.devcontainer/config/config.yml` | あなた。関所（sekimore-relay）の設定が書かれています。0.2.60 からは `sgw update` が書きません。 |
 | `.devcontainer/config/config.sample.yml` | 0.2.60 からは**あなたのものではありません**。全キーの見本で、`sgw update` が最新に保ちます。自分のものと差分を取るために使います。 |
 | `mise.toml` | あなた。ホスト側のタスクを include し、あなた自身のタスクを置きます。 |
-| `.devcontainer/docker-compose.yml` | あなた。ゲートウェイのイメージタグが書かれています（`sgw update --apply` が書き換えるのはタグだけです）。 |
+| `.devcontainer/docker-compose.yml` | 0.3.2-beta.7 まではあなた（`sgw update --apply` が書き換えるのはタグだけでした）。0.3.2-beta.7 からは**あなたではありません**: sgw が書き直し、compose の設定は `compose.local.yml` に置きます。 |
+| `.devcontainer/compose.local.yml`、`Dockerfile.local`、`devcontainer.local.json`、`scripts/post-create.local.sh` | 0.3.2-beta.7 からあなた。sgw は `compose.local.yml` を一度だけ書き、ほかは書きません（下の 0.3.2-beta.7）。 |
 | `.devcontainer/sgw/` | base 0.2.20 からは**あなたのものではありません**。`upgrade:apply` が入れ替えます。base 0.2.20 より前は、`.devcontainer/scripts/sgw.sh` をあなたが持っていました。 |
 
 ## いまの版から読む場所
@@ -65,6 +66,8 @@
 | 0.3.0-alpha.8 | 下の 0.3.0-alpha.9。**`allow_ips` か `block_ips` に 1,024 個を超えるアドレスの範囲（`a-b`）がある場合だけ** |
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | 下の 0.3.0-beta.2。**Dockerfile が 0.3 の雛形由来（`sgw update --apply` で 0.3 に移した、または `sgw init` で作った）場合だけ: `sgw update --apply` が失われたものを戻す** |
 | 0.3.0-beta.2 | なし。0.3.0 は 0.3.0-beta.2 の版番号を正式なものにしただけ。`sgw update --apply` |
+| 0.3.0 – 0.3.2-beta.6 | 下の 0.3.2-beta.7。**全員（Web UI のポートとコミット署名）。sgw が書く `.devcontainer/` のファイルの編集は、していた場合だけ（多くのプロジェクトは Dockerfile か devcontainer.json を編集している）** |
+| 0.3.2-beta.7 | 下の 0.3.2-beta.8。**macOS だけ: もう一度承認する** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -115,20 +118,18 @@
    プロジェクトで 0.3 の `sgw` は何も書かずにそう言う。
 3. **`sgw update --apply --to 0.3`**: 0.2 の `sgw` は 0.3 の `sgw` を入れてそれで実行し直す。0.3 の
    `sgw` がピンと雛形のファイルを書き換え、ファイルと UPGRADING の節を一覧する（0.3.0-beta.2 からはこの節が先頭）。
-   編集したファイルはそのまま残し、新しいものを `<file>.sgw-new` として隣に置くので取り込む（下）。端末なら最後に
+   0.3.2-beta.7 からは雛形のファイルは sgw のもので、書き直される。編集したファイルがあると何も書かずに止まり、
+   変更の移し先を示す（下の 0.3.2-beta.7）。移してから `--force` を付けてもう一度実行する。端末なら最後に
    `gateway を … で作り直します。…よろしいですか? [y/N]` と聞く。`y` なら手順 4 と 5 をやる。`N` なら自分でやる。
    端末が無いと（`--no-tty`、パイプ）聞かずに、作り直し・アンロック・Rebuild を「残っていること」に挙げて
    終了コード 0 で終わる。
 
-   `<file>.sgw-new` は、移る前の版の雛形を基にした三方向のマージがうまくいく（ここでは 0.2.88。
-   `git show HEAD:<file>` が移る前のあなたのファイル）:
+   ファイルのどこを変えたかは、移る前の版の雛形と比べて見る（ここでは 0.2.88）:
    ```sh
    curl -fsSL -o /tmp/Dockerfile.0.2.88 \
      https://raw.githubusercontent.com/Amakata/sekimore-gw/v0.2.88/relay/templates/devcontainer/.devcontainer/Dockerfile
-   git merge-file .devcontainer/Dockerfile /tmp/Dockerfile.0.2.88 .devcontainer/Dockerfile.sgw-new
-   rm .devcontainer/Dockerfile.sgw-new
+   diff /tmp/Dockerfile.0.2.88 .devcontainer/Dockerfile
    ```
-   `git merge-file` は結果をあなたのファイルに書き、マージできなかったところに `<<<<<<<` の印を付ける。
 
    移行でまたいだ UPGRADING の節の本文: `sgw update --notes --since 0.2.88`（移る前の版。0.3.0-beta.2 以降の
    `sgw`）。移行のあとのただの `sgw update --notes` は何も出さない。ピンがもう新しい版だから。
@@ -137,8 +138,7 @@
 6. **Rebuild Container**（VS Code のコマンドパレット）: dev コンテナを新しい base で作り直す。手順 4 と 6 は
    両方要る。Rebuild Container だけでは古い gateway が動き続ける。
 7. **`sgw verify`**: すべての項目が通り、gateway と dev がどちらもプロジェクトのピンの版を名乗る。
-8. **`git status`** を見てコミットする。`<file>.sgw-new` は追跡されていないので `git diff` には出ない。
-   取り込んだものは `git add -A` の前に消す。
+8. **`git status`** を見てコミットする。新しい `*.local` のファイルも含める（`git add -A`）。
 
 ### 0.2 から引き継がれないもの
 
@@ -1334,3 +1334,71 @@ GitHub の attestation 検証を止める設定（`MISE_PYTHON_GITHUB_ATTESTATIO
   `Dockerfile.sgw-new` を削除します。移行のあとで自分で Rust を足していたなら、雛形のものを取り込むときに自分の行を外します。
 
 そのあと Rebuild Container をして、`sgw verify` を実行します。
+
+## 0.3.2-beta.7 sgw のファイルと自分のファイルを分けた（プレリリース）
+
+**全員: 「この版からはほかに」（Web UI のポート、コミット署名）を読む。ほかは sgw が書く `.devcontainer/` のファイルを編集していた場合だけ。** `.sgw-new` を手で取り込む作業はなくなった。
+sgw は自分のファイルを `sgw update --apply` のたびに書き直し、プロジェクトの変更はその隣の自分のファイルに置く。
+sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分の変更)）。
+
+| sgw のもの（書き直す） | 変更の置き場所 |
+|---|---|
+| `devcontainer.json` | `devcontainer.local.json`（`sgw update --apply` が devcontainer.json に重ねる） |
+| `docker-compose.yml`、`docker-compose.relay.yml` | `compose.local.yml`（Compose が重ねる。常に置く） |
+| `Dockerfile` | 言語の版だけなら `compose.local.yml` の build arg。ほかは `Dockerfile.local`（`ARG SGW_BASE` / `FROM ${SGW_BASE}` で始め、`compose.local.yml` で選ぶ） |
+| `scripts/post-create.sh` | `scripts/post-create.local.sh` |
+| `config/config.sample.yml`、`.env.sample` | `config/config.yml`、`.env`（これまでどおり） |
+
+`.gitignore` と `zsh-config/rc.d/99-splash.zsh` はあなたのものになった。sgw はもう書かない。
+
+`sgw update` は編集した sgw のファイルと変更の移し先を示し、それがある間 `sgw update --apply` は何も書かずに止まる。順に:
+
+1. `sgw update --migrate`: 何がどこへ移るかと、移したあとのファイル。プロジェクトが受け取った雛形と比べる。
+   ⚠ の行（ゲートウェイ・ネットワーク・権限）と「移さない」ものを読む
+2. `sgw update --migrate --apply`: `docker compose config` で設定が同じことを確かめてから、それらと移し元の sgw の
+   ファイルを書く。移さないと示したものは手で移す（または残さない）。イメージのタグや Debian だけの違いは編集とみなさない
+3. `sgw update --apply`（手で移したものがあれば `--force`）: sgw のファイルがこの版のものになり、
+   `compose.local.yml` があり、devcontainer.json がそれを挙げる
+4. Rebuild Container、そのあと `sgw verify`。新しいファイルをコミットする
+
+`compose.local.yml`（または sgw の compose のファイルの編集）のうち隔離を弱める設定 — ゲートウェイや
+sgw のサイドカーの変更すべて、ほかのサービスではプロジェクトの外のホストのファイル、別のプロジェクトの
+ボリューム、特権、ネットワーク、DNS、ポート — は、
+`sgw recreate`、`sgw restart`、`sgw update --apply` が動く前に示し、ホストで確認します。端末が無いときは止まり、
+付ける `--approve <hash>` を示します。承認はホストだけが持つ鍵（初めて要るときに作る。macOS では Keychain、Linux では
+`~/.config/sgw/approvals.key`。macOS では以前の鍵のファイルを使わないので、その承認はもう一度確認し、プロジェクトごとの sgw の記録も
+`sgw update --apply` で書き直すまで正しくないと表示される）で署名し、ゲートウェイのデータボリュームに残ります。設定が変わったときだけ改めて確認します。
+`sgw verify` は承認されていない設定と、いまのファイルから作られていない動いているコンテナで FAIL に
+なります（[docs/template.ja.md](docs/template.ja.md#隔離を弱める設定)）。この更新のあと初めては、compose の
+ファイルがこの版と違うプロジェクト（古い雛形、ゲートウェイが読む `.env` の変数、Web UI の `"8080:8080"`）で、
+ホストごとに一度確認します。`docker compose config` がプロジェクトのファイルを読めないとき、`sgw restart` と
+`sgw recreate` は止まるようになりました。
+
+この版からはほかに:
+
+- 無くなった sgw のファイルは `sgw update --apply` がまた書く。わざと消したもの（`docker-compose.relay.yml`
+  など）も戻るので、それが足すものは `compose.local.yml` で打ち消す
+- `devcontainer.local.json` に書けるのは名前、`forwardPorts`（番号）、`portsAttributes`、`remoteEnv`、
+  dev で動くコマンド、VS Code の拡張機能と設定だけ
+  （[docs/template.ja.md](docs/template.ja.md#自分の変更)）。とくに `features` は書けない。feature が入れるものは
+  `Dockerfile.local` に書く
+- `sgw update --apply` は `devcontainer.local.json` による devcontainer.json の変わり方を示し、書く前に確認する。
+  端末のないスクリプトは `--accept-local` を付ける。了承した内容はホストに残るので、ホスト（と clone）ごとに一度確認する
+- Web UI は `127.0.0.1` にだけ公開する。`docker-compose.yml` でポートを編集していたときは、`compose.local.yml` の
+  `sekimore-gw` に `ports: !override ["127.0.0.1:<port>:8080"]` と書く。`"<port>:8080"` はすべてのインタフェースで、
+  `sgw verify` が警告する。`sgw web` は 127.0.0.1 を開く
+- コミットの署名はホストの鍵だけで行う。`config.yml` の `relay.signing_key` を設定する。dev は鍵を作らなくなった
+  （dev に残る古い秘密鍵は `sgw-agent setup` が消す）。`relay.signing_key` が無いとエージェントのコミットは無署名で、
+  `sgw check` が警告し、署名を求めるリポジトリは push を拒む
+- dev の `sgw-agent` は署名されたものをゲートウェイから受け取る（リリースビルド）。この版より古いゲートウェイでは
+  dev がイメージ内のものを使い、そう表示する
+- `sgw check` と `sgw recreate` は手で編集された sgw のファイルを示す。Rebuild Container はそれをそのまま使う
+
+## 0.3.2-beta.8 承認の鍵が macOS のキーチェーンに移った（プレリリース）
+
+**macOS だけ。** 承認の鍵はログインキーチェーンに置く（`/usr/bin/security` で読み書きする）。
+古い `~/.config/sgw/approvals.key` は無視されるので、すべてをもう一度承認する。
+
+- `sgw update --apply`（または `sgw recreate`）を実行し、尋ねられたものを承認する
+- `sgw update --apply` までは、ホストの記録は無効と表示される。想定どおり
+- `pr comments --last N` と `issue comments --last N` はこの版のゲートウェイが要る。古いゲートウェイでは CLI が終了コード 1 になる

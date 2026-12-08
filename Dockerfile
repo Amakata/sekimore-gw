@@ -37,6 +37,23 @@ RUN T="$(cat /tmp/t)" \
     cargo zigbuild --release --locked --target "$T" \
     && install -m 0755 "target/$T/release/sekimore-relay" /sekimore-relay \
     && install -m 0755 "target/$T/release/sgw-agent" /sgw-agent
+# #751: the release signature of sgw-agent, which dev checks against the keys compiled into its
+# own copy (src/agent_setup/agent_signing_keys.txt). The key comes as a BuildKit secret, so it is in
+# no layer; the release build passes it and SGW_AGENT_SIGNATURE=required, so a release without it
+# fails. Any other build (local, preview, CI) ships an empty sgw-agent.sig: the gateway then
+# publishes no signature, and dev keeps its own sgw-agent.
+COPY scripts/sign-sgw-agent.sh /usr/local/bin/sign-sgw-agent
+ARG SGW_AGENT_SIGNATURE=optional
+RUN --mount=type=secret,id=sgw_agent_signing_key \
+    set -eu; k=/run/secrets/sgw_agent_signing_key; \
+    if [ -s "$k" ]; then v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"; \
+      [ -n "$v" ] || { echo "no version in Cargo.toml to sign sgw-agent with" >&2; exit 1; }; \
+      sign-sgw-agent /sgw-agent "$v" "$(cut -d- -f1 /tmp/t)" "$k" src/agent_setup/agent_signing_keys.txt > /sgw-agent.sig; \
+    elif [ "$SGW_AGENT_SIGNATURE" = required ]; then \
+      echo "SGW_AGENT_SIGNATURE=required, and no sgw_agent_signing_key secret" >&2; exit 1; \
+    else \
+      : > /sgw-agent.sig; \
+    fi
 
 
 # ---- gateway ----
@@ -165,6 +182,8 @@ COPY scripts/no-python.sh /usr/local/bin/python
 COPY --from=relay-builder /sekimore-relay /usr/local/bin/sekimore-relay
 # the AI's command for the dev container (#257); the base image copies it out of here
 COPY --from=relay-builder /sgw-agent /usr/local/bin/sgw-agent
+# its release signature (#751), served in /api/agent; empty in a build without the key
+COPY --from=relay-builder /sgw-agent.sig /usr/local/bin/sgw-agent.sig
 
 # Create data directories (relay state lives under /data/relay on the gateway-data volume)
 RUN mkdir -p /data /data/relay /etc/sekimore /var/spool/squid /var/log/squid /var/log/ulog \

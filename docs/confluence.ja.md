@@ -43,9 +43,9 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
            handbook:                       # AI が指定する名前: --target handbook
              space: HB
              read:
-               exclude: { trees: ["123456"], labels: [secret] }
+               exclude: { trees: [123456, Archive/HR], labels: [secret] }
              write:
-               trees: ["777"]
+               trees: [777]
              body:
                allow: [info, note, code, mermaid]
                mermaid: { macro: mermaid-cloud }   # インスタンスで Mermaid を描くマクロ
@@ -103,11 +103,11 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 | コマンド | 権限 |
 |---|---|
-| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す） | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す）。`--json` なしでは本文の前に 1 行、`<id>  <タイトル>  (v<版>, <size> characters, complete)`、一部分なら `(v<版>, part: characters <開始> to <終わり> of <size>)`、最後の部分には `complete` を付ける（#745）。`--json` ならすべての項目（`parent`、`labels`、`space`、`attachments` など） | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る。日本語・中国語・韓国語の語の直後の `*` は何にも一致しない（Confluence の検索はその文字列を 1 文字ずつに分ける）。全角の `＊` はワイルドカードではない。語そのものかフレーズで探す。結果が空ならそう伝える | `read` |
 | `page children --under <id>` — 直下の子ページ。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`） | `read` |
-| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
+| `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`、`path`: ツリーの上からのタイトルを `/` でつないだもの。対象の `trees` にそのまま書ける）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
 | `page show --page <id> --format raw` — 編集用のストレージ形式（`--storage` も同じ） | `read` |
 | `page attachments --page <id> [--limit <n>] [--cursor <c>]` — ページの添付ファイルを 1 行ずつ: `id \| メディアタイプ \| 大きさ \| updated <日時> by <人> \| ファイル名`。一度に 50（最大 100） | `read` |
 | `attachment get --page <id> (--name <file> \| --id <id>) [--out <path>] [--force]` — そのページの添付ファイル 1 つ。テキストは表示し、それ以外は `--out` が要る（[添付ファイル](#添付ファイル)） | `attachment` |
@@ -115,7 +115,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` を渡すと、その間に変わったページは拒否する | `update` |
 
-権限は対象ごとに 1 つずつ与える（`allow`）。
+権限は対象ごとに 1 つずつ与える（`allow`）。対象の変更（`allow`、`deny`、その設定）とほかのリレーの設定は、ゲートウェイが起動するときに読む。`sgw restart`（または `sgw recreate`）を実行する。`sgw restart --sidecars` では反映されない。
 
 ## 最近の変更と人
 
@@ -154,7 +154,24 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `body.allow` | 作成・更新するページに入れてよいもの（下記） |
 | `body.mermaid.macro` | Mermaid を書くマクロ。アプリのもの（`mermaid-cloud` など）か、コードブロックにする `code` |
 
-- ページ id はページの URL にある数字。文字列で書く: `["123456"]`
+- ツリーはページ id かタイトルのパスで書く:
+  - 数値はページ id（ページの URL にある数字）: `123456`
+  - 文字列はタイトルのパス: `Onboarding`、`Guides/Onboarding`。最初の部分はスペース内のページ、次の部分はその前のページの子。引用符で囲んだ数字もタイトル: `"2026"`
+  - `/` は常に区切り。`/` を含むタイトルは `\/`、`\` は `\\` と書く: YAML の二重引用符なら `"Plans/Q1\\/Q2"`（一重引用符なら `'Plans/Q1\/Q2'`）
+  - タイトルは書いたとおりに（大文字・小文字も、空白も）一致させる。`/` の前後に空白を入れない。同じ場所に同じタイトルのページが 2 つあれば解決しない
+  - `sgw-agent confluence page tree --json` は各ページの `path` をエスケープ済みで出す。そのまま写せる
+- タイトルは、ゲートウェイの起動時（解決するまでその対象は閉じる）、その後は 10 分ごと（解決しないものがある間は 1 分ごと）の呼び出しのとき、それと `sgw check` のたびにページ id に解決する。`sgw check` はタイトル → id を表示し、解決しないものがあれば失敗する。規則は id で判断する
+- 除外と書き込み先（`write.trees`、それが無ければ `read.trees`）が解決した id は、起動時と `sgw check` からゲートウェイの `/data`（`resolved-names.json`）に残す。この記録を読めない・書けないときは対象を閉じ、`sgw check` が理由を示す（ファイルを退避すると記録をやり直す）。後で別のページを指すようになったら（名前の変更、移動、別のページが同じタイトルになった）:
+  - 除外は、前に指したページも新しいページも除く
+  - 書き込み先のツリーには書かない（それを除いて絞る）
+  - `config.yml` が別の書き方（id や別のタイトル）にするまで、`sgw check` は失敗してそれを示し、監査ログには `target_changed` が残る
+- 認証情報のアカウントから見えないページは解決しない。閲覧制限のあるページをタイトルで除外すると、その対象は閉じる。そうしたページは id で書く
+- 解決しないタイトルは:
+  - `read.trees`・`write.trees` では、それを除いて絞る。ほかのツリーが無ければ何も読まない（書かない）
+  - `read.exclude.trees` では、直すまでその対象は何も読まず、何も書かない。除外が黙って外れることはない
+  - `write.exclude.trees` では、直すまでその対象には何も書かない
+  - エージェントには対象が閉じていることだけを伝え、どのタイトルかは伝えない。監査ログ（`target_closed`、`target_unresolved`）と `sgw check` が示す
+- YAML は `0123`（先頭が 0）を文字列として読む。ページ 123 ではなくタイトルになる
 - ページの場所は呼び出しの時点で確かめる。除外したツリーの下へ移されたページは除外される
 - 除外したページは、id で指定すれば拒否し（存在しないページと同じ拒否）、一覧と検索からは除く。
   ほかのページ経由でも読めない。本文はストレージ形式でだけ読み、インクルードはそこでは相手のタイトルで、本文ではない。その添付ファイルも、id でも名前でも、一覧にも取得にも出さない（拒否は同じ）。エクスポートのコマンドはない
@@ -166,7 +183,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 - `attachment get` はそのページ自身の添付ファイルの中から探し（`--id`、または `--name` に完全一致、無ければ `--name` に `.drawio` を付けた名前）、ページと名前からダウンロードする。ほかのページの添付ファイル、存在しない添付ファイル、対象の外のページや存在しないページの添付ファイルは、どれも同じ答え（対象の拒否、403、同じ文言）になる。対象の外へ移されたページの `page show` も同じ（以前は 404）
 - 上限は `relay.sidecars.<name>.attachment_max` バイト（既定 20 MiB、最大 23 MiB）。超えるものは拒否する（413）。一覧が大きさを示していればダウンロードの前に断る
-- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを表示し、それ以外は `~/sekimore-files` の下に保存する（名前を安全にしたもの、または `--out <path>` でそのディレクトリの中）。既存のファイルは `--force` なしでは上書きしない。書いた場所はフルパスで示す。ほかの場所（ワークスペースも）には書かない
+- テキスト（テキストのメディアタイプか拡張子で、UTF-8 として正しいもの）は `text`、それ以外は `content_base64` で返す。`sgw-agent` はテキストを、名前を示す 1 行（`<id>  <名前>  (<サイズ> bytes, <メディアタイプ>)`）に続けて、そのまま表示する。`--json` なら応答全体（#745）。それ以外は `~/sekimore-files` の下に保存する（名前を安全にしたもの、または `--out <path>` でそのディレクトリの中）。安全にした名前: `/` や `\` の後ろの最後の部分だけ。英数字、`.`、`-`、`_`、空白はそのまま、ほか（`[`、`]`、`:` など）は `_`。先頭の `.` と `-` は除き、200 文字まで（`shot [1].png` は `shot _1_.png` に保存する）。既存のファイルは `--force` なしでは上書きしない。書いた場所はフルパスで示す。ほかの場所（ワークスペースも）には書かない
 - Confluence がダウンロードをリダイレクトしたときはたどらない。別のホストならそのホスト名を、Confluence 自身のページ（サインイン画面）なら認証情報の確認を促す
 - draw.io のファイル（`application/vnd.jgraph.mxfile`、`.drawio`、中身が `<mxfile`）は、圧縮された図を展開した XML で返す（`drawio: expanded`）。図形、線、ラベルを読める。draw.io マクロは図の名前を拡張子なしで持つ: `page show` の `[drawio: Login flow]` は `attachment get --name "Login flow"`
 - 中身はアップロードした人のもの。ページの本文と同じく信用しない
@@ -238,6 +255,7 @@ Markdown ではページの文字をマークアップとして読まれない�
 | インクルード先のページ | `GET /wiki/api/v2/pages?space-id=…&title=…&status=current` | `GET /rest/api/content?type=page&spaceKey=…&title=…` |
 | 自分のページ | `authorId` と現在のユーザーの `accountId` | `history.createdBy.userKey` と `userKey` |
 | `sgw check` | `GET /wiki/rest/api/user/current` | `GET /rest/api/user/current` |
+| タイトルで書いたツリー | `GET /wiki/api/v2/pages?space-id=…&title=…`、一致したページを id で読み直す | `GET /rest/api/content?spaceKey=…&title=…`、一致したページを id で読み直す |
 | 添付ファイル（#685） | `GET /wiki/api/v2/pages/{id}/attachments?limit=…[&cursor=…]` | `GET /rest/api/content/{id}/child/attachment?limit=…&expand=version,container[&start=…]` |
 | 添付ファイルの中身 | `GET /wiki/download/attachments/{page}/{name}`（リダイレクトはたどらない） | `GET /download/attachments/{page}/{name}` |
 

@@ -122,6 +122,48 @@ pub const DELIBERATE: &[Deliberate] = &[
         ],
     },
     Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/docker-compose.yml",
+        why: "#750: the Web UI answers without authentication, so the host publishes it on its \
+              loopback only (\"127.0.0.1:8080:8080\"); `sgw verify` warns on a project that \
+              still publishes it on every interface",
+        lines: &["- \"8080:8080\""],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/Dockerfile",
+        why: "#741: sgw rewrites its Dockerfile on every update, so the comments that said to \
+              edit it say where the change goes instead (a build arg in compose.local.yml, or a \
+              Dockerfile.local)",
+        lines: &[
+            "# sgw-sample devcontainer image",
+            "# Builds on sgw-devcontainer-base. Only project-specific extras go here.",
+            "# Base tools (zsh, mise, aws-cli, docker, sekimore agent-setup script, ...)",
+            "# are already baked in.",
+            "# out and should be uncommented together with the PHP install lines below.",
+            "# Uncomment the following lines to enable PHP build deps:",
+            "# Adjust versions to taste (x.y.z, not `latest`), or remove the ones you don't need.",
+            "# Uncomment to enable it (also uncomment the PHP build deps above):",
+            "# Uncomment to enable PHP (and add php@${PHP_VERSION} to `mise use -g` below):",
+            "# rustup on RUSTUP_HOME. Change it here and rebuild. cargo's registry and build cache stay in",
+            "# the user's ~/.cargo.",
+        ],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/docker-compose.relay.yml",
+        why: "#741: devcontainer.json is sgw's and its dockerComposeFile is protected, so the \
+              overlay stays listed; without the relay, config.yml alone changes",
+        lines: &[
+            "# List it after docker-compose.yml in devcontainer.json's dockerComposeFile.",
+            "# Without the relay, drop it from there and delete domain_handlers: / relay: from",
+            "# config/config.yml.",
+        ],
+    },
+    Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/devcontainer.json",
+        why: "#741: the project's own compose settings, compose.local.yml, are listed after \
+              sgw's two files",
+        lines: &["\"dockerComposeFile\": [\"docker-compose.yml\", \"docker-compose.relay.yml\"],"],
+    },
+    Deliberate {
         path: "relay/templates/devcontainer/.devcontainer/scripts/post-create.sh",
         why: "#377: 0.3 drops the installs-default restore (0.2.87's comment says so); only a \
               Dockerfile from before 0.2.73's template stages a copy, and UPGRADING's \"What does \

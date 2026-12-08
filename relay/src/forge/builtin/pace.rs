@@ -255,6 +255,25 @@ impl Pacer {
         Ok(())
     }
 
+    /// #739: how many requests may wait for their turns at once, at most `most`, so that none
+    /// waits past [`MAX_WAIT`] at the rate in force and with the turns already taken (the
+    /// agent's commands share the bucket): at a slow rate, or when it is spent, one at a time.
+    pub fn at_once(&self, most: usize) -> usize {
+        let now = self.clock.now();
+        let mut s = self.lock();
+        s.refill(now);
+        let (per_second, _) = s.effective();
+        let held = s.at.saturating_duration_since(now);
+        // the k-th request now waits held + (k - tokens) / rate
+        let room = MAX_WAIT.saturating_sub(held).as_secs_f64() * per_second;
+        let n = (s.tokens + room).floor();
+        if n.is_finite() && n >= 1.0 {
+            (n as usize).clamp(1, most.max(1))
+        } else {
+            1
+        }
+    }
+
     fn held(&self, wait: Duration) -> WireError {
         too_many(format!(
             "rate limited by {}; retry after {} s",
@@ -453,6 +472,11 @@ impl Paced {
     pub fn observe(&self, status: u16, headers: &HeaderMap) -> Option<(WireError, String)> {
         self.pacer.observe(status, headers)
     }
+
+    /// #739: [`Pacer::at_once`]
+    pub fn at_once(&self, most: usize) -> usize {
+        self.pacer.at_once(most)
+    }
 }
 
 /// The gateway's side, for a command sidecar's reply: a refusal as rate limited is audited
@@ -572,6 +596,44 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// #739: as many requests at once as can each have their turn within [`MAX_WAIT`]: four at
+    /// the default rate, fewer at a slow one, and fewer when the agent has taken the turns
+    /// already; each count is one the bucket then admits, and one more it would refuse.
+    #[test]
+    fn verify_asks_only_as_many_at_once_as_the_bucket_allows() {
+        let c = Manual::new();
+        assert_eq!(pacer(&c, None).at_once(4), 4);
+        let slow = |per_second: f64, burst: u32| pacer(&c, Some(Rate { per_second, burst }));
+        // a fresh bucket of one at one a second: the token, then two that wait 1 s and 2 s
+        assert_eq!(slow(1.0, 1).at_once(4), 3);
+        assert_eq!(slow(0.5, 1).at_once(4), 2);
+        assert_eq!(slow(0.1, 1).at_once(4), 1);
+        let admits_exactly = |p: &Arc<Pacer>, n: usize| {
+            for i in 0..n {
+                assert!(p.admit(MAX_WAIT).is_ok(), "request {i} of {n}");
+            }
+            assert!(p.admit(MAX_WAIT).is_err(), "one past {n}");
+        };
+        let p = slow(1.0, 1);
+        let n = p.at_once(4);
+        admits_exactly(&p, n);
+        // the agent's commands took the default bucket's twenty turns a moment ago
+        let p = pacer(&c, None);
+        for _ in 0..20 {
+            p.admit(MAX_WAIT).unwrap();
+        }
+        let n = p.at_once(4);
+        assert_eq!(n, 4, "two seconds at ten a second is room for twenty more");
+        for _ in 0..16 {
+            p.admit(MAX_WAIT).unwrap();
+        }
+        // four left within the budget, then three, … one
+        let n = p.at_once(4);
+        assert_eq!(n, 4);
+        admits_exactly(&p, n);
+        assert_eq!(p.at_once(4), 1, "spent: one at a time");
     }
 
     /// The default bucket: 20 at once, then a turn every 100 ms; a wait over the budget is

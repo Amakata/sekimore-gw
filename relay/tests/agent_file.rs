@@ -154,11 +154,32 @@ fn text_prints_and_is_written_byte_for_byte_under_the_files_directory() {
     let cwd = tempfile::tempdir().unwrap();
     let o = run(cwd.path(), text_item(), None, &[]);
     assert_eq!(o.code, Some(0), "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("\"name\": \"notes.md\""), "{}", o.stdout);
-    assert!(o.stdout.ends_with("# Notes\nline two\n"), "{:?}", o.stdout);
+    // #745: one line naming it, then the text; not the item's JSON
+    assert_eq!(
+        o.stdout,
+        format!(
+            "att7  notes.md  ({} bytes, text/markdown)\n# Notes\nline two\n",
+            TEXT.len()
+        )
+    );
     assert!(
         files(&cwd.path().join("files")).is_empty(),
         "nothing is written without --out"
+    );
+
+    // an XML file: its markup as it is
+    let xml = "<?xml version=\"1.0\"?>\n<a b=\"c\">&amp;</a>\n";
+    let o = run(
+        cwd.path(),
+        json!([{"id": "att9", "name": "a.xml", "media_type": "application/xml",
+                "size": xml.len(), "text": xml}]),
+        None,
+        &[],
+    );
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        format!("att9  a.xml  ({} bytes, application/xml)\n{xml}", xml.len())
     );
 
     let o = run(cwd.path(), text_item(), Some("note"), &["--out", "n.md"]);

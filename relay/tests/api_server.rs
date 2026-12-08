@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use sekimore_relay::api::types::ApiRequest;
+use sekimore_relay::api::types::{ApiRequest, ApiResponse, CommentPage};
 use sekimore_relay::config::BootstrapMode;
 use sekimore_relay::policy::{Mode, Project, RepoPolicy, SigningMode};
 
@@ -2082,12 +2082,10 @@ async fn a_thread_id_from_the_second_page_reaches_pr_comments() {
 
 /// The inner window and the display window have to be the same size, pointed at the same end.
 ///
-/// `pr comments` asks REST for one page of at most a hundred line comments and sends no ordering,
-/// so it gets the oldest ones on the pull request. The join asks GraphQL for the first hundred
-/// comments of each conversation — the same end. That pairing is why a comment a reader is shown
-/// always carries a thread id, however long the conversation behind it ran: a displayed comment
-/// has fewer than a hundred line comments older than it anywhere on the pull request, so it has
-/// fewer than that many older than it inside its own thread.
+/// `--limit 100` reads the oldest hundred line comments on the pull request, and the join asks
+/// GraphQL for the first hundred comments of each conversation — the same end — so every one of
+/// them is joined directly. (#778: past that window the reply chain carries the join; see
+/// `a_comment_past_the_hundredth_of_its_conversation_keeps_its_thread_id`.)
 ///
 /// #410 is one conversation of 151 comments, longer than either window. The mock honours the
 /// count and the end the query names, so reading the wrong end of it shows up here: every
@@ -2154,6 +2152,596 @@ async fn a_long_conversation_can_still_be_settled() {
         resp.message.unwrap_or_default(),
         "resolved PRRT_long on #410"
     );
+}
+
+// ---- #778: comments past the first page ----
+
+/// The pages the relay asked for at `suffix`, as `page=` values, in order.
+fn pages_read(rec: &[common::Recorded], suffix: &str) -> Vec<String> {
+    rec.iter()
+        .filter(|c| c.method == "GET" && c.path.split('?').next().unwrap().ends_with(suffix))
+        .map(|c| {
+            c.path
+                .split_once('?')
+                .map(|(_, q)| q.to_string())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// `pr comments` on #(6000 + n), which holds n line comments, with `--limit first`.
+async fn paged_comments(n: u64, first: u32) -> (ApiResponse, Vec<String>) {
+    paged_comments_window(n, first, 0).await
+}
+
+/// `pr comments --last last` on #(6000 + n).
+async fn newest_comments(n: u64, last: u32) -> (ApiResponse, Vec<String>) {
+    paged_comments_window(n, 0, last).await
+}
+
+async fn paged_comments_window(n: u64, first: u32, last: u32) -> (ApiResponse, Vec<String>) {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let number = PAGED_PRS.start() + n;
+    let r = ApiRequest {
+        number,
+        first,
+        last,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/comments", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let pages = pages_read(
+        &common::recorded(&f.recorder),
+        &format!("/pulls/{number}/comments"),
+    );
+    (resp, pages)
+}
+
+/// The `#id`s of the line comments `pr comments` printed, in the order printed.
+fn printed_full_ids(resp: &ApiResponse) -> Vec<u64> {
+    resp.message
+        .as_deref()
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            l.split("  #")
+                .nth(1)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+/// Which line comments of a paged pull request `pr comments` printed, by their place in it:
+/// the i-th has the id `paged_comment_id(number, i)`.
+fn printed_ids(resp: &ApiResponse) -> Vec<u64> {
+    printed_full_ids(resp)
+        .iter()
+        .map(|id| id % 10_000)
+        .collect()
+}
+
+#[tokio::test]
+async fn no_comments_is_one_request_and_says_so() {
+    let (resp, pages) = paged_comments(0, 100).await;
+    assert_eq!(
+        resp.message.as_deref(),
+        Some(format!("no comments on PR #{}", PAGED_PRS.start()).as_str())
+    );
+    assert_eq!(pages, ["per_page=100&page=1"]);
+}
+
+/// One full page and nothing after it: every comment printed, no "more" line. Telling a full
+/// last page from one with more behind it costs the one empty page.
+#[tokio::test]
+async fn exactly_one_full_page_is_all_printed_and_not_called_more() {
+    let (resp, pages) = paged_comments(100, 100).await;
+    let ids = printed_ids(&resp);
+    assert_eq!(ids, (1..=100).collect::<Vec<_>>());
+    let msg = resp.message.unwrap_or_default();
+    assert!(!msg.contains("more on GitHub"), "{msg}");
+    assert_eq!(pages, ["per_page=100&page=1", "per_page=100&page=2"]);
+}
+
+/// The 101st is past the window `--limit 100` reads: it is not printed, and the reader is told
+/// there is more and how to read it, rather than shown the window as the whole review.
+#[tokio::test]
+async fn one_past_the_limit_says_there_is_more() {
+    let (resp, _) = paged_comments(101, 100).await;
+    assert_eq!(printed_ids(&resp), (1..=100).collect::<Vec<_>>());
+    let msg = resp.message.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "(more on GitHub: this is the oldest 100 of each kind; read further with --limit, \
+             up to 1000)"
+        ),
+        "{msg}"
+    );
+}
+
+/// And a wider `--limit` reaches it, on the second page.
+#[tokio::test]
+async fn the_101st_comment_is_read_from_the_second_page() {
+    let (resp, pages) = paged_comments(101, 200).await;
+    let ids = printed_ids(&resp);
+    assert_eq!(ids.len(), 101);
+    assert_eq!(ids.last(), Some(&101));
+    assert!(!resp.message.unwrap_or_default().contains("more on GitHub"));
+    // the last page is short, and a short page ends the walk
+    assert_eq!(pages, ["per_page=100&page=1", "per_page=100&page=2"]);
+}
+
+/// The default window: one request of one more than thirty, which is what tells it there is more.
+#[tokio::test]
+async fn the_default_window_is_one_request_and_says_there_is_more() {
+    let (resp, pages) = paged_comments(150, 0).await;
+    assert_eq!(printed_ids(&resp), (1..=30).collect::<Vec<_>>());
+    assert!(resp
+        .message
+        .unwrap_or_default()
+        .contains("this is the oldest 30 of each kind; read further with --limit"));
+    assert_eq!(pages, ["per_page=31&page=1"]);
+}
+
+/// The relay reads no further than `COMMENTS_MAX` of a source, however much is asked for, and
+/// says so in words that do not send the reader to a `--limit` that would not help.
+#[tokio::test]
+async fn the_ceiling_is_a_thousand_and_says_it_is_the_relays() {
+    let (resp, pages) = paged_comments(1001, 5000).await;
+    let ids = printed_ids(&resp);
+    assert_eq!(ids.len(), 1000);
+    assert_eq!(ids.last(), Some(&1000));
+    let msg = resp.message.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "(more on GitHub: this is the oldest 1000 of each kind, as far as the relay reads)"
+        ),
+        "{msg}"
+    );
+    // ten full pages and the one that shows there is more: bounded
+    assert_eq!(pages.len(), 11, "{pages:?}");
+    assert_eq!(pages[10], "per_page=100&page=11");
+}
+
+/// `pr reply` on `number` to `comment_id`: what it answered, and the line comments it posted.
+async fn reply(number: u64, comment_id: u64) -> (u16, ApiResponse, Vec<common::Recorded>) {
+    let f = start_api(project_case_a(&["pr:comment"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number,
+        comment_id,
+        body: "fixed in the next commit".into(),
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/reply", Some(&f.token), &r).await;
+    let posted = common::recorded(&f.recorder)
+        .into_iter()
+        .filter(|c| c.method == "POST")
+        .collect();
+    (code, resp, posted)
+}
+
+/// The operator's report: the 150th line comment of a review is printed with its id, and
+/// `pr reply` with that id posts the answer to it.
+#[tokio::test]
+async fn the_150th_line_comment_can_be_replied_to() {
+    let (resp, _) = paged_comments(150, 200).await;
+    let number = PAGED_PRS.start() + 150;
+    let id = paged_comment_id(number, 150);
+    let msg = resp.message.clone().unwrap_or_default();
+    // printed where it falls, with the id `pr reply` takes
+    assert!(
+        msg.contains(&format!("src/main.rs:150  #{id}\n  line comment 150")),
+        "{msg}"
+    );
+    assert_eq!(printed_full_ids(&resp).last(), Some(&id));
+
+    let (code, resp, posted) = reply(number, id).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(
+        posted[0].path,
+        format!("/api/v3/repos/LibOrg/awesome-lib/pulls/{number}/comments")
+    );
+    assert_eq!(
+        posted[0].body,
+        serde_json::json!({"body": "fixed in the next commit", "in_reply_to": id})
+    );
+    // answered where it was asked: nothing to say
+    assert_eq!(resp.message, None);
+}
+
+/// A reply is answered in its conversation, on the comment that opened it: GitHub takes no reply
+/// to a reply. #412 names the opener in `in_reply_to_id`.
+#[tokio::test]
+async fn a_reply_to_a_reply_is_posted_to_the_conversation() {
+    let ids = long_thread_ids(412);
+    let (code, resp, posted) = reply(412, ids[150]).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].body["in_reply_to"], ids[0]);
+    assert_eq!(
+        resp.message.unwrap_or_default(),
+        format!(
+            "comment {} is a reply; answered in its conversation, on #{}",
+            ids[150], ids[0]
+        )
+    );
+}
+
+/// An id from another pull request is refused before anything is posted: the answer would land
+/// there.
+#[tokio::test]
+async fn a_reply_to_a_comment_on_another_pull_request_is_refused() {
+    let other = paged_comment_id(PAGED_PRS.start() + 3, 2);
+    let (code, resp, posted) = reply(PAGED_PRS.start() + 4, other).await;
+    assert_ne!(code, 200);
+    assert!(resp
+        .error
+        .unwrap_or_default()
+        .contains(&format!("comment {other} is not a line comment on #")),);
+    assert!(posted.is_empty(), "{posted:?}");
+}
+
+/// `pr comments --limit first` on one of the long conversations: its line comments as JSON.
+async fn long_conversation(
+    number: u64,
+    first: u32,
+    last: u32,
+) -> (ApiResponse, Vec<serde_json::Value>, usize) {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number,
+        first,
+        last,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/comments", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let shown: Vec<serde_json::Value> = resp
+        .raw
+        .clone()
+        .expect("raw comments")
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "inline")
+        .cloned()
+        .collect();
+    let threads = reads(&common::recorded(&f.recorder)).len();
+    (resp, shown, threads)
+}
+
+/// #412 and #413 are each one conversation of 250 comments; the thread read holds the first and
+/// the last hundred, so the middle fifty are joined only along their reply chain — whether a
+/// reply names the conversation's opener (#412) or the comment before it (#413). Every one
+/// carries the thread id, from the one thread read.
+#[tokio::test]
+async fn the_middle_of_a_long_conversation_keeps_its_thread_id_along_the_reply_chain() {
+    for number in [412, 413] {
+        let (_, shown, threads) = long_conversation(number, 300, 0).await;
+        assert_eq!(shown.len(), 250, "#{number}");
+        for c in &shown {
+            assert_eq!(c["thread_id"], "PRRT_long", "#{number}: {c}");
+        }
+        assert_eq!(threads, 1, "#{number}");
+    }
+}
+
+/// #410: 151 comments, read whole. The comments past the hundredth carry the thread id too,
+/// and the thread read is still one page of each conversation, from each end.
+#[tokio::test]
+async fn a_comment_past_the_hundredth_of_its_conversation_keeps_its_thread_id() {
+    let (_, shown, threads) = long_conversation(410, 200, 0).await;
+    assert_eq!(shown.len(), 151);
+    assert_eq!(shown.last().unwrap()["id"], 9150);
+    for c in &shown {
+        assert_eq!(c["thread_id"], "PRRT_long", "{c}");
+    }
+    assert_eq!(threads, 1);
+}
+
+/// `issue comments` pages the same way.
+#[tokio::test]
+async fn issue_comments_read_past_the_first_page() {
+    let f = start_api(project_case_a(&["issue:read"]), BootstrapMode::Auto, true).await;
+    let number = PAGED_ISSUES.start() + 150;
+    let r = ApiRequest {
+        number,
+        first: 200,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/issue/comments", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.raw.as_ref().unwrap().as_array().unwrap().len(), 150);
+    let msg = resp.message.unwrap_or_default();
+    assert!(msg.contains("issue comment 150"), "{msg}");
+    assert!(!msg.contains("more on GitHub"), "{msg}");
+
+    let r = ApiRequest {
+        number,
+        first: 100,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (_, resp) = post(f.addr, "/issue/comments", Some(&f.token), &r).await;
+    let msg = resp.message.unwrap_or_default();
+    assert!(!msg.contains("issue comment 101"), "{msg}");
+    assert!(msg.contains("this is the oldest 100 of each kind"), "{msg}");
+}
+
+// ---- #778: the newest comments, `--last` ----
+
+/// Fewer than asked for: all of them, one request (one page carries no `Link` header), no "more".
+#[tokio::test]
+async fn last_with_fewer_comments_than_asked_is_all_of_them() {
+    let (resp, pages) = newest_comments(20, 30).await;
+    assert_eq!(printed_ids(&resp), (1..=20).collect::<Vec<_>>());
+    assert!(!resp.message.unwrap_or_default().contains("more on GitHub"));
+    assert_eq!(pages, ["per_page=100&page=1"]);
+}
+
+/// Exactly one full page: the one request, and nothing called more.
+#[tokio::test]
+async fn last_of_exactly_one_page_is_one_request() {
+    let (resp, pages) = newest_comments(100, 100).await;
+    assert_eq!(printed_ids(&resp), (1..=100).collect::<Vec<_>>());
+    assert!(!resp.message.unwrap_or_default().contains("more on GitHub"));
+    assert_eq!(pages, ["per_page=100&page=1"]);
+}
+
+/// Across a page boundary: the last page is short, so the window takes the tail of the page
+/// before it too, and says the older ones are there.
+#[tokio::test]
+async fn last_across_a_page_boundary_takes_the_tail_of_both() {
+    let (resp, pages) = newest_comments(150, 80).await;
+    assert_eq!(printed_ids(&resp), (71..=150).collect::<Vec<_>>());
+    let msg = resp.message.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "(more on GitHub: this is the newest 80 of each kind; read further with --last, \
+             up to 1000)"
+        ),
+        "{msg}"
+    );
+    assert_eq!(pages, ["per_page=100&page=1", "per_page=100&page=2"]);
+}
+
+/// More asked for than there are: all of them, oldest first, and nothing called more.
+#[tokio::test]
+async fn last_larger_than_the_total_is_all_of_them() {
+    let (resp, _) = newest_comments(150, 500).await;
+    assert_eq!(printed_ids(&resp), (1..=150).collect::<Vec<_>>());
+    assert!(!resp.message.unwrap_or_default().contains("more on GitHub"));
+}
+
+/// A long listing is read from its end: the first page names the last in its `Link` header,
+/// and only the pages the window needs are read after it — not the nine in between.
+#[tokio::test]
+async fn last_reads_from_the_last_page_back() {
+    let (resp, pages) = newest_comments(1001, 30).await;
+    assert_eq!(printed_ids(&resp), (972..=1001).collect::<Vec<_>>());
+    assert!(resp
+        .message
+        .unwrap_or_default()
+        .contains("this is the newest 30 of each kind"));
+    assert_eq!(
+        pages,
+        [
+            "per_page=100&page=1",
+            "per_page=100&page=11",
+            "per_page=100&page=10"
+        ]
+    );
+}
+
+/// The newest comment is printed with the id `pr reply` takes.
+#[tokio::test]
+async fn last_one_is_the_newest_and_can_be_answered() {
+    let (resp, _) = newest_comments(150, 1).await;
+    let id = paged_comment_id(PAGED_PRS.start() + 150, 150);
+    assert_eq!(printed_full_ids(&resp), [id]);
+    let msg = resp.message.unwrap_or_default();
+    assert!(msg.contains(&format!("src/main.rs:150  #{id}")), "{msg}");
+}
+
+/// The newest of a conversation longer than a page of its comments: each reply names the one
+/// before it, so their chain leads out of the window. The thread read's newest page (`latest`)
+/// is what carries their thread id, still in one read.
+#[tokio::test]
+async fn the_newest_of_a_long_conversation_keep_its_thread_id() {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number: 410,
+        last: 30,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/comments", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let raw = resp.raw.clone().expect("raw comments");
+    let shown: Vec<&serde_json::Value> = raw
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "inline")
+        .collect();
+    assert_eq!(shown.len(), 30);
+    assert_eq!(shown[0]["id"], 9121);
+    for c in &shown {
+        assert_eq!(c["thread_id"], "PRRT_long", "{c}");
+    }
+    assert!(resp
+        .message
+        .unwrap_or_default()
+        .contains("thread PRRT_long"));
+    assert_eq!(reads(&common::recorded(&f.recorder)).len(), 1);
+}
+
+/// `issue comments --last` too.
+#[tokio::test]
+async fn issue_comments_last_is_the_newest() {
+    let f = start_api(project_case_a(&["issue:read"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number: PAGED_ISSUES.start() + 150,
+        last: 10,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/issue/comments", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let raw = resp.raw.unwrap();
+    let bodies: Vec<&str> = raw
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["body"].as_str().unwrap())
+        .collect();
+    let want: Vec<String> = (141..=150).map(|i| format!("issue comment {i}")).collect();
+    assert_eq!(bodies, want);
+    assert!(resp
+        .message
+        .unwrap_or_default()
+        .contains("this is the newest 10 of each kind; read further with --last"));
+}
+
+/// The answer says which window it read, so an agent can tell a gateway that knows `--last`
+/// from one that read the oldest instead.
+#[tokio::test]
+async fn the_answer_carries_the_window_it_read() {
+    let (resp, _) = newest_comments(150, 80).await;
+    assert_eq!(
+        resp.window,
+        Some(CommentPage {
+            end: "newest".into(),
+            count: 80,
+            more: true
+        })
+    );
+    let (resp, _) = paged_comments(20, 0).await;
+    assert_eq!(
+        resp.window,
+        Some(CommentPage {
+            end: "oldest".into(),
+            count: 30,
+            more: false
+        })
+    );
+}
+
+/// `pr comments --last` on #(5000 + n), whose `Link` header has `next` but no `last`.
+async fn newest_without_last(n: u64, last: u32) -> (u16, ApiResponse, Vec<String>) {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let number = PAGED_PRS_NO_LAST.start() + n;
+    let r = ApiRequest {
+        number,
+        last,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/comments", Some(&f.token), &r).await;
+    let pages = pages_read(
+        &common::recorded(&f.recorder),
+        &format!("/pulls/{number}/comments"),
+    );
+    (code, resp, pages)
+}
+
+/// A full first page with no `rel="last"`: the end is found by reading forward, not guessed,
+/// so what is shown as the newest is the newest.
+#[tokio::test]
+async fn without_a_last_link_the_newest_are_found_by_reading_forward() {
+    let (code, resp, pages) = newest_without_last(150, 30).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(printed_ids(&resp), (121..=150).collect::<Vec<_>>());
+    assert!(resp
+        .message
+        .unwrap_or_default()
+        .contains("this is the newest 30 of each kind"));
+    assert_eq!(pages, ["per_page=100&page=1", "per_page=100&page=2"]);
+}
+
+/// And past what the relay reads, refused rather than shown as the newest.
+#[tokio::test]
+async fn without_a_last_link_a_listing_past_the_budget_is_refused() {
+    let (code, resp, pages) = newest_without_last(1150, 30).await;
+    assert_ne!(code, 200);
+    let err = resp.error.unwrap_or_default();
+    assert!(
+        err.contains("did not say which page of this listing is the last")
+            && err.contains("--limit"),
+        "{err}"
+    );
+    assert_eq!(pages.len(), 11, "bounded: {pages:?}");
+}
+
+/// #411's one line comment is in the newest of more review conversations than the relay walks
+/// from the front. `--last` walks them from the end, and finds it on the first page it reads
+/// (the mock has one page more before it).
+#[tokio::test]
+async fn last_reads_the_review_conversations_from_the_end() {
+    let (resp, shown, threads) = long_conversation(411, 0, 10).await;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["thread_id"], "PRRT_newest");
+    assert!(resp
+        .message
+        .unwrap_or_default()
+        .contains(&format!("#{FAR_THREAD_COMMENT}  thread PRRT_newest")));
+    assert_eq!(threads, 2);
+}
+
+/// Read from the front, the walk runs out first; the comment is shown without a thread, and the
+/// reader is told why rather than left to think it cannot be settled.
+#[tokio::test]
+async fn a_walk_that_runs_out_says_so() {
+    let (resp, shown, threads) = long_conversation(411, 10, 0).await;
+    assert_eq!(shown.len(), 1);
+    assert!(
+        shown[0].get("thread_id").is_none_or(|t| t.is_null()),
+        "{:?}",
+        shown[0]
+    );
+    let msg = resp.message.unwrap_or_default();
+    assert!(
+        msg.ends_with(
+            "(a line comment without a thread may be in a review conversation past the ones \
+             the relay reads; it can still be answered with pr reply)"
+        ),
+        "{msg}"
+    );
+    assert_eq!(threads, 10);
+}
+
+/// #414 has all three sources, 150 of each, interleaved. `--last 2` takes the newest two of
+/// each and prints them as one timeline, each line comment under its review.
+#[tokio::test]
+async fn last_orders_and_nests_all_three_sources() {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number: MIXED_PR,
+        last: 2,
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/comments", Some(&f.token), &r).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(
+        resp.message.unwrap_or_default(),
+        "2026-09-18 bob    [comment]\n  conversation 149\n\n\
+         2026-09-18 alice  review COMMENTED\n  review 149\n    src/main.rs:149  #41420149\n      line 149\n\n\
+         2026-09-18 bob    [comment]\n  conversation 150\n\n\
+         2026-09-18 alice  review COMMENTED\n  review 150\n    src/main.rs:150  #41420150\n      line 150\n\n\
+         (more on GitHub: this is the newest 2 of each kind; read further with --last, up to 1000)"
+    );
+    // each source read from its last page, back to the page before only where needed
+    let rec = common::recorded(&f.recorder);
+    for source in [
+        "/issues/414/comments",
+        "/pulls/414/reviews",
+        "/pulls/414/comments",
+    ] {
+        assert_eq!(
+            pages_read(&rec, source),
+            ["per_page=100&page=1", "per_page=100&page=2"],
+            "{source}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2383,11 +2971,14 @@ async fn pr_list_shows_the_branches_and_honours_base() {
     assert_eq!(raw[1]["assignees"], serde_json::json!(["bob"]));
     assert_eq!(raw[1]["requested_reviewers"], serde_json::json!(["carol"]));
     assert!(!raw.to_string().contains("avatar"), "{raw}");
-    let path = &recorded(&f.recorder)[0].path;
-    assert!(
-        path.contains("state=open") && path.contains("base=main"),
-        "{path}"
+    // #730: over GraphQL, with the state and the base as variables
+    let call = &recorded(&f.recorder)[0];
+    assert!(call.path.ends_with("/graphql"), "{call:?}");
+    assert_eq!(
+        call.body["variables"]["states"],
+        serde_json::json!(["OPEN"])
     );
+    assert_eq!(call.body["variables"]["base"], "main");
 }
 
 #[tokio::test]
@@ -2399,11 +2990,9 @@ async fn a_limit_is_clamped_rather_than_passed_on() {
     };
     let (code, _) = post(f.addr, "/issue/list", Some(&f.token), &r).await;
     assert_eq!(code, 200);
+    // #730: read 30 at a time, however many are asked for
     let path = &recorded(&f.recorder)[0].path;
-    assert!(
-        path.contains("per_page=100"),
-        "the limit tops out at 100: {path}"
-    );
+    assert!(path.contains("per_page=30"), "{path}");
 }
 
 #[tokio::test]

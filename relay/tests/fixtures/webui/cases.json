@@ -155,6 +155,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "config-missing",
    "requests": [
     "/api/gateway-info",
@@ -182,6 +183,7 @@
    "db": "none"
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "config-empty",
    "config": "",
    "requests": [
@@ -228,6 +230,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "config-comments-only",
    "config": "# nothing here\n",
    "requests": [
@@ -237,6 +240,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "config-a-list",
    "config": "- a\n- b\n",
    "requests": [
@@ -283,6 +287,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "config-a-scalar",
    "config": "just text\n",
    "requests": [
@@ -312,6 +317,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "config-invalid-yaml",
    "config": "allow_domains: [a\nname: : :\n",
    "requests": [
@@ -607,6 +613,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "i18n",
    "config": "name: Example GW\ndescription: An example gateway\nallow_domains: [example.com, .allowed.test, Mixed.Example.org]\nblock_domains: [bad.example.com, .blocked.test]\nignore_domains: [noise.example.com, .ignored.test]\n",
    "requests": [
@@ -656,6 +663,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "i18n-pinned",
    "config": "ui:\n  language: ja\n",
    "requests": [
@@ -670,6 +678,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "i18n-odd-ui",
    "config": "ui: [ja]\n",
    "requests": [
@@ -683,6 +692,7 @@
    ]
   },
   {
+   "ledger": "#741: the dictionary has the Approvals tab's strings (tab.approvals, approvals.*), which the Python UI did not have. the_approvals_tab_adds_only_its_strings holds the rest of the case to the record",
    "name": "i18n-language-null",
    "config": "ui:\n  language: null\n",
    "requests": [

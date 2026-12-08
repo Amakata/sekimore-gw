@@ -1,0 +1,772 @@
+//! #741: the key only the host keeps, and what sgw signs with it.
+//!
+//! Everything in a project (sgw.toml, the compose files, the gateway's data volume) is in reach
+//! of dev: the workspace is mounted into it, and a Dev Containers Rebuild runs compose.local.yml
+//! without sgw. What sgw must be able to trust later is therefore signed with a key that never
+//! leaves the host, made the first time it is needed and mounted nowhere:
+//!
+//! - on macOS, in the login Keychain (#768), written and read by `/usr/bin/security` (the tool
+//!   `sgw unlock` reads the store's passphrase with): the item trusts that Apple-signed binary,
+//!   so a new build of sgw is not asked about. dev runs privileged and is expected to reach the
+//!   /Users share through Docker Desktop's VM, so a file under `~/.config` would be in its reach. A key file there
+//!   is never used: dev could have put it there. A Keychain that does not answer (locked, an
+//!   SSH session that cannot ask) stops the command: the key is never put in a file instead
+//! - elsewhere, `~/.config/sgw/approvals.key` (`$XDG_CONFIG_HOME/sgw/` when set), mode 0600
+//!
+//! - an approval of compose settings is the hash of the settings, signed for the project's root
+//!   on this host (`approval_mac`); a row in the gateway's database without that signature is no
+//!   approval, whichever volume it was read from
+//! - the record of the files sgw wrote for a project (`Record`), kept beside the key by the
+//!   project's root, and signed: what was confirmed on this host is compared with it, not with
+//!   files dev can write to match (sgw.toml is the project's: dev can rewrite it together with
+//!   devcontainer.json, and an older signed copy of it could be put back)
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::i18n::tf;
+
+const KEY_FILE: &str = "approvals.key";
+/// The Keychain item the key is kept in on macOS: no space in either, as `security -i` splits
+/// its line on them. Not the passphrase's service (`sekimore-gw`), whose accounts are projects
+pub const KEYCHAIN_SERVICE: &str = "sekimore-gw-approvals";
+pub const KEYCHAIN_ACCOUNT: &str = "approvals-key";
+/// By its path: a directory on PATH can be one of the home's, which dev can write
+const SECURITY: &str = "/usr/bin/security";
+/// The keychain named on every call: the search list is a preference under `~/Library`, which
+/// dev can write, and a keychain of its own put first there would answer instead
+const LOGIN_KEYCHAIN: &str = "login.keychain";
+/// `security`'s exit for errSecItemNotFound (-25300, its low byte): the only answer that says
+/// there is no key. Any other failure is a Keychain that did not answer
+const SECURITY_NOT_FOUND: i32 = 44;
+const RECORDS_DIR: &str = "projects";
+const KEY_LEN: usize = 32;
+
+/// sgw's directory on the host: `$XDG_CONFIG_HOME/sgw`, else `~/.config/sgw`.
+pub fn config_dir() -> Option<PathBuf> {
+    // the unit tests that write a template keep the key and records of their own, never the
+    // real home's, and no test sees another's
+    #[cfg(test)]
+    {
+        thread_local! {
+            static DIR: tempfile::TempDir = tempfile::tempdir().expect("a directory for the test");
+        }
+        return Some(DIR.with(|d| d.path().join("sgw")));
+    }
+    #[allow(unreachable_code)]
+    let abs = |v: std::ffi::OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME").and_then(abs) {
+        return Some(x.join("sgw"));
+    }
+    std::env::var_os("HOME")
+        .and_then(abs)
+        .map(|h| h.join(".config").join("sgw"))
+}
+
+/// The host's key.
+pub struct Key(Vec<u8>);
+
+impl Key {
+    /// A short tag of a value not to be shown: it moves with the value, and without the key
+    /// it says nothing of it.
+    pub fn tag(&self, value: &str) -> String {
+        let m = self.mac(&[b"sgw-hidden-v1", value.as_bytes()]);
+        m.get(..12).unwrap_or(&m).to_string()
+    }
+
+    fn mac(&self, parts: &[&[u8]]) -> String {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut m = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.0)
+            .expect("hmac takes any key length");
+        // each part with its length, so no two lists of parts sign the same bytes
+        for p in parts {
+            m.update(&(p.len() as u64).to_be_bytes());
+            m.update(p);
+        }
+        hex::encode(m.finalize().into_bytes())
+    }
+}
+
+/// The canonical form of a project's root: what the signatures are bound to.
+pub fn root_id(root: &Path) -> String {
+    root.canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .display()
+        .to_string()
+}
+
+/// sgw's directory, refused where dev could write it: under the project, or through a link.
+fn safe_dir(root: &Path) -> anyhow::Result<PathBuf> {
+    let Some(dir) = config_dir() else {
+        bail!(
+            "neither XDG_CONFIG_HOME nor HOME is an absolute path: sgw has nowhere to keep its key"
+        )
+    };
+    let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut probe = dir.clone();
+    // the nearest directory that is there says where the rest would be made
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    let probe = probe.canonicalize().unwrap_or(probe);
+    if probe.starts_with(&canon_root) || dir.starts_with(root) {
+        bail!(
+            "{} is in the project, which dev can write: set XDG_CONFIG_HOME to a directory of the host's",
+            dir.display()
+        );
+    }
+    Ok(dir)
+}
+
+fn refuse_link(path: &Path) -> anyhow::Result<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "{} is a link: sgw keeps its key and records in files of their own",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn make_dir(dir: &Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    refuse_link(dir)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .with_context(|| format!("create {}", dir.display()))
+}
+
+/// Where this host keeps its key.
+enum Store {
+    File,
+    /// The macOS Keychain, through this `security`
+    Keychain(PathBuf),
+}
+
+fn store() -> Store {
+    // the unit tests that write a template never reach a Mac's login Keychain
+    if cfg!(test) {
+        return Store::File;
+    }
+    // the tests choose: a fake `security` on PATH, or the file, never the real login Keychain
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var_os("SGW_TEST_KEYSTORE") {
+        return if v == "keychain" {
+            Store::Keychain(PathBuf::from("security"))
+        } else {
+            Store::File
+        };
+    }
+    if cfg!(target_os = "macos") {
+        Store::Keychain(PathBuf::from(SECURITY))
+    } else {
+        Store::File
+    }
+}
+
+/// The host's key; made when there is none and `create`. None: there is none yet.
+pub fn key(root: &Path, create: bool) -> anyhow::Result<Option<Key>> {
+    let dir = safe_dir(root)?;
+    let path = dir.join(KEY_FILE);
+    refuse_link(&dir)?;
+    match store() {
+        Store::File => file_key(&dir, &path, create),
+        Store::Keychain(program) => keychain_key(
+            &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
+            &path,
+            create,
+        ),
+    }
+}
+
+/// The key file at `path`. None: there is none.
+fn read_key_file(path: &Path) -> anyhow::Result<Option<Key>> {
+    refuse_link(path)?;
+    // a FIFO or a device there is never opened: it would hang
+    if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.len() != KEY_LEN as u64) {
+        bail!(
+            "{} is not a key of sgw's ({KEY_LEN} bytes): move it away, and approve again",
+            path.display()
+        );
+    }
+    match std::fs::read(path) {
+        Ok(k) if k.len() == KEY_LEN => Ok(Some(Key(k))),
+        Ok(_) => bail!(
+            "{} is not a key of sgw's ({KEY_LEN} bytes): move it away, and approve again",
+            path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// The key in a file of its own (0600), off macOS.
+fn file_key(dir: &Path, path: &Path, create: bool) -> anyhow::Result<Option<Key>> {
+    if let Some(k) = read_key_file(path)? {
+        return Ok(Some(k));
+    }
+    if !create {
+        return Ok(None);
+    }
+    make_dir(dir)?;
+    let k = new_key()?;
+    // written whole beside it, then linked in: a key is never seen half written
+    let tmp = private_tmp(path, &k.0)?;
+    let linked = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(Some(k)),
+        // another sgw made it first: that one is the key
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => file_key(dir, path, false),
+        Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
+    }
+}
+
+fn new_key() -> anyhow::Result<Key> {
+    let mut k = vec![0u8; KEY_LEN];
+    getrandom::fill(&mut k).map_err(|e| anyhow::anyhow!("random bytes for the key: {e}"))?;
+    Ok(Key(k))
+}
+
+/// What `security` answered.
+struct Answer {
+    /// None: ended by a signal
+    code: Option<i32>,
+    out: Zeroizing<String>,
+    err: String,
+}
+
+/// Runs `security` with `args`, `input` down its stdin (never in argv, which `ps` shows).
+fn security(program: &Path, args: &[&str], input: Option<&[u8]>) -> std::io::Result<Answer> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // a failed write is still waited for (no child left behind); the read back judges it
+        let _ = stdin.write_all(input);
+    }
+    let o = child.wait_with_output()?;
+    Ok(Answer {
+        code: o.status.code(),
+        out: Zeroizing::new(String::from_utf8_lossy(&o.stdout).into_owned()),
+        err: String::from_utf8_lossy(&o.stderr).into_owned(),
+    })
+}
+
+/// The last line `security` said on stderr, else its exit.
+fn said(a: &Answer) -> String {
+    a.err
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match a.code {
+            Some(c) => format!("security exited {c}"),
+            None => "security was killed".to_string(),
+        })
+}
+
+fn unavailable(error: &str) -> anyhow::Error {
+    anyhow::anyhow!(tf("sgw.hostkey.keychain_unavailable", &[("error", error)]))
+}
+
+/// Runs `security` with these arguments and this stdin.
+type Run<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> std::io::Result<Answer>;
+
+/// The key in the Keychain; None when the Keychain says it has none. Anything else it answers
+/// (locked, no way to ask, `security` missing) is an error, never "none": "none" would make a
+/// new key.
+fn keychain_read(run: Run) -> anyhow::Result<Option<Key>> {
+    let a = run(
+        &[
+            "find-generic-password",
+            "-s",
+            KEYCHAIN_SERVICE,
+            "-a",
+            KEYCHAIN_ACCOUNT,
+            "-w",
+            LOGIN_KEYCHAIN,
+        ],
+        None,
+    )
+    .map_err(|e| unavailable(&format!("security: {e}")))?;
+    match a.code {
+        Some(0) => {}
+        Some(SECURITY_NOT_FOUND) => return Ok(None),
+        _ => return Err(unavailable(&said(&a))),
+    }
+    let bad = || {
+        anyhow::anyhow!(tf(
+            "sgw.hostkey.keychain_bad",
+            &[("service", KEYCHAIN_SERVICE), ("account", KEYCHAIN_ACCOUNT)]
+        ))
+    };
+    let bytes = Zeroizing::new(hex::decode(a.out.trim()).map_err(|_| bad())?);
+    if bytes.len() != KEY_LEN {
+        return Err(bad());
+    }
+    Ok(Some(Key(bytes.to_vec())))
+}
+
+/// Adds the key to the Keychain, the command on `security -i`'s stdin. Never `-U`: an item
+/// already there is not replaced. Returns what it said, for when the read back finds nothing.
+fn keychain_add(run: Run, k: &Key) -> anyhow::Result<String> {
+    let line = Zeroizing::new(format!(
+        "add-generic-password -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -T {SECURITY} -w {} {LOGIN_KEYCHAIN}\n",
+        hex::encode(&k.0)
+    ));
+    let a =
+        run(&["-i"], Some(line.as_bytes())).map_err(|e| unavailable(&format!("security: {e}")))?;
+    Ok(said(&a))
+}
+
+/// The key in the Keychain (#768), made there when there is none and `create`. A file at the
+/// old path is never read: dev can write the home, so it may be dev's; it is said once to be
+/// unused, and left for the person to delete.
+fn keychain_key(run: Run, file: &Path, create: bool) -> anyhow::Result<Option<Key>> {
+    if std::fs::symlink_metadata(file).is_ok() {
+        file_unused(file);
+    }
+    if let Some(k) = keychain_read(run)? {
+        return Ok(Some(k));
+    }
+    if !create {
+        return Ok(None);
+    }
+    let added = keychain_add(run, &new_key()?)?;
+    // another sgw may have put one there first: whichever the Keychain gives back is the key
+    match keychain_read(run)? {
+        Some(held) => Ok(Some(held)),
+        None => bail!(tf("sgw.hostkey.keychain_not_stored", &[("error", &added)])),
+    }
+}
+
+/// Said once a run: one command asks for the key several times.
+fn file_unused(file: &Path) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "{}",
+            tf(
+                "sgw.hostkey.file_unused",
+                &[("file", &file.display().to_string())]
+            )
+        )
+    });
+}
+
+/// `content` in a new file (0600) beside `path`, by a name of this process's.
+fn private_tmp(path: &Path, content: &[u8]) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    // and of this call's: two threads of one sgw (or of the tests) must not take each other's
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.new", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("create {}", tmp.display()))?;
+    f.write_all(content)
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("write {}", tmp.display()))?;
+    Ok(tmp)
+}
+
+/// The signature of an approval of the settings whose hash is `hash`, for the project at `root`.
+pub fn approval_mac(key: &Key, root: &Path, hash: &str) -> String {
+    key.mac(&[
+        b"sgw-approval-v1",
+        root_id(root).as_bytes(),
+        hash.as_bytes(),
+    ])
+}
+
+/// `mac` is `approval_mac` of `hash` for `root`, compared in constant time.
+pub fn approval_holds(key: &Key, root: &Path, hash: &str, mac: &str) -> bool {
+    let want = approval_mac(key, root, hash);
+    want.len() == mac.len()
+        && want
+            .bytes()
+            .zip(mac.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// What sgw wrote for a project on this host, and what the person confirmed there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The project's root, as the record is filed by
+    pub root: String,
+    /// The `DEVCONTAINER_ID` sgw's own files were first read with: the names of the volumes,
+    /// the gateway's data among them, follow it, and `.env` (which dev can write) does not
+    /// move it afterwards
+    #[serde(default)]
+    pub devcontainer_id: Option<String>,
+    /// sha256 of each file of sgw's as it wrote it
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    /// The devcontainer.local.json the person last confirmed devcontainer.json from (`sgw
+    /// update`, `sgw init`); None: none, or nothing confirmed. What a new one changes is shown
+    /// against what this one gives, whatever devcontainer.json on disk says
+    #[serde(default)]
+    pub accepted_local: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Signed {
+    record: Record,
+    mac: String,
+}
+
+fn record_path(dir: &Path, root: &Path) -> PathBuf {
+    let id = crate::gateway::approvals::hash_of(&[root_id(root)]);
+    dir.join(RECORDS_DIR)
+        .join(format!("{}.json", id.get(..32).unwrap_or(&id)))
+}
+
+fn record_mac(key: &Key, r: &Record) -> anyhow::Result<String> {
+    Ok(key.mac(&[b"sgw-record-v1", serde_json::to_string(r)?.as_bytes()]))
+}
+
+/// The record of the project at `root`. None when there is none on this host, or it is not one
+/// sgw signed for this root (then nothing of it is believed).
+pub fn load_record(root: &Path) -> Option<Record> {
+    match record_state(root) {
+        RecordState::Good(r) => Some(r),
+        _ => None,
+    }
+}
+
+/// What this host keeps for a project.
+pub enum RecordState {
+    /// No record (a new host, a new clone)
+    None,
+    /// A file there, not one sgw signed for this root: nothing of it is believed
+    Bad,
+    /// A file there, and the key to check it with could not be read (the Keychain's words)
+    Unread(String),
+    Good(Record),
+}
+
+/// The record of the project at `root`, said apart from a record that does not hold.
+pub fn record_state(root: &Path) -> RecordState {
+    let Ok(dir) = safe_dir(root) else {
+        return RecordState::None;
+    };
+    let path = record_path(&dir, root);
+    if std::fs::symlink_metadata(&path).is_err() {
+        return RecordState::None;
+    }
+    let key = match key(root, false) {
+        Ok(Some(k)) => k,
+        Ok(None) => return RecordState::Bad,
+        // a Keychain that did not answer says nothing of the record
+        Err(e) => return RecordState::Unread(format!("{e:#}")),
+    };
+    signed_record(&key, root, &path).map_or(RecordState::Bad, RecordState::Good)
+}
+
+fn signed_record(key: &Key, root: &Path, path: &Path) -> Option<Record> {
+    refuse_link(path).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let s: Signed = serde_json::from_str(&text).ok()?;
+    let want = record_mac(key, &s.record).ok()?;
+    let same = want.len() == s.mac.len()
+        && want
+            .bytes()
+            .zip(s.mac.bytes())
+            .fold(0u8, |a, (x, y)| a | (x ^ y))
+            == 0;
+    (same && s.record.root == root_id(root)).then_some(s.record)
+}
+
+/// Keeps `r` as the record of the project at `root`, signed (the key is made if need be).
+pub fn save_record(root: &Path, mut r: Record) -> anyhow::Result<()> {
+    let key = key(root, true)?.context("no key")?;
+    let dir = safe_dir(root)?;
+    let path = record_path(&dir, root);
+    make_dir(path.parent().unwrap_or(&dir))?;
+    r.root = root_id(root);
+    let mac = record_mac(&key, &r)?;
+    let text = serde_json::to_string_pretty(&Signed { record: r, mac })?;
+    refuse_link(&path)?;
+    let tmp = private_tmp(&path, text.as_bytes())?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))
+}
+
+/// sha256 of each file, by its path under the project, as sgw wrote it.
+pub fn shas<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> BTreeMap<String, String> {
+    files
+        .into_iter()
+        .map(|(p, b)| (p.to_string(), super::update::sha256_hex(b)))
+        .collect()
+}
+
+/// Changes the record of the project at `root` (a new one when there is none).
+pub fn update_record(root: &Path, change: impl FnOnce(&mut Record)) -> anyhow::Result<()> {
+    let mut r = match record_state(root) {
+        RecordState::Good(r) => r,
+        // not written over a record that could not be checked
+        RecordState::Unread(e) => bail!(e),
+        RecordState::None | RecordState::Bad => Record::default(),
+    };
+    change(&mut r);
+    save_record(root, r)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signature_is_for_one_root_and_one_hash() {
+        let k = Key(vec![7; KEY_LEN]);
+        let a = Path::new("/nonexistent/a");
+        let b = Path::new("/nonexistent/b");
+        let m = approval_mac(&k, a, "h1");
+        assert!(approval_holds(&k, a, "h1", &m));
+        assert!(!approval_holds(&k, b, "h1", &m));
+        assert!(!approval_holds(&k, a, "h2", &m));
+        assert!(!approval_holds(&Key(vec![8; KEY_LEN]), a, "h1", &m));
+        assert!(!approval_holds(&k, a, "h1", ""));
+        assert!(!approval_holds(&k, a, "h1", &m[..63]));
+    }
+
+    /// A Keychain as `security` answers (#768). The shapes are from memory of macOS's
+    /// `security`, not taken off a Mac: exit 44 and "could not be found" for no item, 36 and
+    /// "User interaction is not allowed" for a locked Keychain with no way to ask (SSH), 45 for
+    /// an item already there; `-w` prints the password and a newline.
+    #[derive(Default)]
+    struct FakeKeychain {
+        held: std::cell::RefCell<Option<String>>,
+        locked: bool,
+        /// the add is taken, and nothing is kept (a Keychain that drops it)
+        drops: bool,
+        argv: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl FakeKeychain {
+        fn run(&self, args: &[&str], input: Option<&[u8]>) -> std::io::Result<Answer> {
+            self.argv.borrow_mut().push(args.join(" "));
+            let answer = |code: i32, out: &str, err: &str| Answer {
+                code: Some(code),
+                out: Zeroizing::new(out.to_string()),
+                err: err.to_string(),
+            };
+            if self.locked {
+                return Ok(answer(
+                    36,
+                    "",
+                    "security: SecKeychainSearchCopyNext: User interaction is not allowed.\n",
+                ));
+            }
+            match args {
+                ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT, "-w", LOGIN_KEYCHAIN] => {
+                    Ok(match self.held.borrow().as_ref() {
+                        Some(v) => answer(0, &format!("{v}\n"), ""),
+                        None => answer(
+                            44,
+                            "",
+                            "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n",
+                        ),
+                    })
+                }
+                ["-i"] => {
+                    let line = String::from_utf8(input.unwrap().to_vec()).unwrap();
+                    let words: Vec<&str> = line.split_whitespace().collect();
+                    assert_eq!(
+                        words[..5],
+                        ["add-generic-password", "-s", KEYCHAIN_SERVICE, "-a", KEYCHAIN_ACCOUNT]
+                    );
+                    assert_eq!(words[5..8], ["-T", "/usr/bin/security", "-w"]);
+                    assert_eq!(words[9..], [LOGIN_KEYCHAIN]);
+                    assert!(!words.contains(&"-U"), "an item there is never replaced");
+                    if self.held.borrow().is_some() {
+                        return Ok(answer(
+                            0,
+                            "security> ",
+                            "security: SecKeychainItemCreateFromContent (<default>): The specified item already exists in the keychain.\n",
+                        ));
+                    }
+                    if !self.drops {
+                        *self.held.borrow_mut() = Some(words[8].to_string());
+                    }
+                    Ok(answer(0, "security> ", ""))
+                }
+                _ => panic!("unexpected security {args:?}"),
+            }
+        }
+    }
+
+    fn with<'a>(
+        kc: &'a FakeKeychain,
+    ) -> impl Fn(&[&str], Option<&[u8]>) -> std::io::Result<Answer> + 'a {
+        move |a, i| kc.run(a, i)
+    }
+
+    #[test]
+    fn a_key_is_made_in_the_keychain_and_never_in_argv_or_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(KEY_FILE);
+        let kc = FakeKeychain::default();
+        assert!(keychain_key(&with(&kc), &file, false).unwrap().is_none());
+        assert!(kc.held.borrow().is_none(), "a read makes nothing");
+        let k = keychain_key(&with(&kc), &file, true).unwrap().unwrap();
+        assert_eq!(
+            kc.held.borrow().as_deref(),
+            Some(hex::encode(&k.0).as_str())
+        );
+        assert!(!file.exists());
+        let again = keychain_key(&with(&kc), &file, true).unwrap().unwrap();
+        assert_eq!(again.0, k.0);
+        let hexkey = hex::encode(&k.0);
+        assert!(kc.argv.borrow().iter().all(|a| !a.contains(&hexkey)));
+    }
+
+    /// A file at the old path is never read, whatever it holds and whether the Keychain has a
+    /// key yet: dev can write the home on macOS.
+    #[test]
+    fn a_key_file_on_macos_is_never_taken_nor_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(KEY_FILE);
+        std::fs::write(&file, [9u8; KEY_LEN]).unwrap();
+        let kc = FakeKeychain::default();
+        // no item yet: a read finds none, and does not take the file
+        assert!(keychain_key(&with(&kc), &file, false).unwrap().is_none());
+        assert!(kc.held.borrow().is_none());
+        // made new
+        let k = keychain_key(&with(&kc), &file, true).unwrap().unwrap();
+        assert_ne!(k.0, vec![9u8; KEY_LEN]);
+        assert_eq!(
+            kc.held.borrow().as_deref(),
+            Some(hex::encode(&k.0).as_str())
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), vec![9u8; KEY_LEN], "left");
+        // not a key, a link, a FIFO (never opened: it would hang): the Keychain's key, nothing
+        // stops
+        std::fs::write(&file, b"short").unwrap();
+        assert_eq!(
+            keychain_key(&with(&kc), &file, true).unwrap().unwrap().0,
+            k.0
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &file).unwrap();
+        assert_eq!(
+            keychain_key(&with(&kc), &file, true).unwrap().unwrap().0,
+            k.0
+        );
+        std::fs::remove_file(&file).unwrap();
+        let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a plain mkfifo on a path of the test's own
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            keychain_key(&with(&kc), &file, true).unwrap().unwrap().0,
+            k.0
+        );
+    }
+
+    /// Two sgw making the key at once: the one the Keychain kept is the key for both.
+    #[test]
+    fn the_key_the_keychain_kept_first_is_the_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(KEY_FILE);
+        let kc = FakeKeychain::default();
+        let first = hex::encode([5u8; KEY_LEN]);
+        // the other sgw's add lands between this one's read and its add
+        let raced = std::cell::Cell::new(false);
+        let run = |a: &[&str], i: Option<&[u8]>| {
+            if a == ["-i"] && !raced.replace(true) {
+                *kc.held.borrow_mut() = Some(first.clone());
+            }
+            kc.run(a, i)
+        };
+        let k = keychain_key(&run, &file, true).unwrap().unwrap();
+        assert_eq!(k.0, vec![5u8; KEY_LEN]);
+        assert_eq!(kc.held.borrow().as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn a_keychain_that_does_not_answer_is_an_error_never_none_and_nothing_is_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(KEY_FILE);
+        let kc = FakeKeychain {
+            locked: true,
+            ..Default::default()
+        };
+        for create in [false, true] {
+            let e = keychain_key(&with(&kc), &file, create).err().unwrap();
+            let e = format!("{e:#}");
+            assert!(e.contains("User interaction is not allowed"), "{e}");
+            assert!(e.contains("No key was put in a file"), "{e}");
+        }
+        assert!(!file.exists());
+        assert!(kc.argv.borrow().iter().all(|a| a != "-i"), "nothing added");
+        // a file at the old path stays as it is
+        std::fs::write(&file, [3u8; KEY_LEN]).unwrap();
+        assert!(keychain_key(&with(&kc), &file, false).is_err());
+        assert!(file.exists());
+        // no security at all: the same
+        let missing = |_: &[&str], _: Option<&[u8]>| -> std::io::Result<Answer> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        assert!(keychain_key(&missing, &file, true).is_err());
+        // an exit that is not "not found" is not "none"
+        let odd = |_: &[&str], _: Option<&[u8]>| -> std::io::Result<Answer> {
+            Ok(Answer {
+                code: Some(1),
+                out: Zeroizing::new(String::new()),
+                err: String::new(),
+            })
+        };
+        let e = format!("{:#}", keychain_key(&odd, &file, true).err().unwrap());
+        assert!(e.contains("security exited 1"), "{e}");
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn a_keychain_that_drops_the_key_or_holds_another_thing_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join(KEY_FILE);
+        let kc = FakeKeychain {
+            drops: true,
+            ..Default::default()
+        };
+        let e = format!("{:#}", keychain_key(&with(&kc), &file, true).err().unwrap());
+        assert!(e.contains("did not keep"), "{e}");
+        let kc = FakeKeychain::default();
+        *kc.held.borrow_mut() = Some("not hex".into());
+        let e = format!("{:#}", keychain_key(&with(&kc), &file, true).err().unwrap());
+        assert!(
+            e.contains(
+                "security delete-generic-password -s sekimore-gw-approvals -a approvals-key"
+            ),
+            "{e}"
+        );
+    }
+}

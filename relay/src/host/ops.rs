@@ -8,7 +8,7 @@ use anyhow::{bail, Context};
 
 use crate::i18n::{t, tf};
 
-use super::docker::{color_env, Docker, Tty, DEV, GATEWAY};
+use super::docker::{color_env, Docker, SidecarReport, Sides, Tty, DEV, GATEWAY};
 
 /// The relay's subcommands that read from the person's terminal — a passphrase, a yes/no —
 /// and so need `-t` whenever stdin is a terminal and refuse a pipe (#230). Everything else
@@ -132,6 +132,13 @@ pub fn maint_argv(rust: bool, name: &str, args: &[String]) -> Vec<String> {
     argv
 }
 
+/// `sgw signing-key`: the public key dev's commits are signed with — the host's, through the
+/// gateway — or a line on stderr and exit 1 when none is in use (#756).
+pub const SIGNING_KEY_IN_DEV: &str = r#"k=$(git config --get user.signingkey 2>/dev/null)
+if [ "$(git config --get commit.gpgsign 2>/dev/null)" = true ] && [ -n "$k" ] && [ -f "$k" ]; then cat "$k"; exit 0; fi
+echo "commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container" >&2
+exit 1"#;
+
 /// A command in the dev container as the vscode user; empty is a zsh.
 pub fn dev(docker: &Docker, argv: &[String], no_tty: bool) -> anyhow::Result<i32> {
     let argv: Vec<String> = if argv.is_empty() {
@@ -168,15 +175,55 @@ pub fn logs(docker: &Docker, tail: u32) -> anyhow::Result<i32> {
     ])
 }
 
-pub fn restart(docker: &Docker, project: &str, no_tty: bool) -> anyhow::Result<i32> {
-    let cid = docker.find_container(GATEWAY)?;
-    let rc = docker.run(&["restart".into(), cid])?;
-    if rc != 0 {
-        return Ok(rc);
+/// #731: `docker restart` the gateway, then each sidecar, naming every container; then the
+/// unlock step when the gateway was restarted. 1 when a sidecar is not running afterwards (named
+/// on stderr), after the rest is done.
+pub fn restart(docker: &Docker, project: &str, no_tty: bool, sides: Sides) -> anyhow::Result<i32> {
+    if sides.gateway {
+        let cid = docker.find_container(GATEWAY)?;
+        let rc = docker.run(&["restart".into(), cid.clone()])?;
+        if rc != 0 {
+            return Ok(rc);
+        }
+        println!("restarted: {GATEWAY} ({})", docker.container_name(&cid));
     }
-    // #362: a restarted gateway comes back with its store locked, and nothing said so
-    unlock_if_locked(docker, project, no_tty);
-    Ok(0)
+    let mut rc = 0;
+    if sides.sidecars {
+        match docker.restart_sidecars(sides.gateway) {
+            Ok(report) => rc = sidecars_outcome(&report, sides),
+            // the gateway was restarted: its unlock still follows
+            Err(e) if sides.gateway => {
+                eprintln!("{e:#}");
+                rc = 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if sides.gateway {
+        // #362: a restarted gateway comes back with its store locked, and nothing said so
+        unlock_if_locked(docker, project, no_tty);
+    }
+    Ok(rc)
+}
+
+/// #731: the exit status once the sidecars are done: 1, with one line naming them, when any is
+/// not running; 1 too when only the sidecars were asked for and compose could not say which
+/// they are (said already).
+fn sidecars_outcome(report: &SidecarReport, sides: Sides) -> i32 {
+    let mut failed: Vec<&str> = Vec::new();
+    for f in &report.failed {
+        if !failed.contains(&f.as_str()) {
+            failed.push(f);
+        }
+    }
+    if !failed.is_empty() {
+        eprintln!(
+            "{}",
+            tf("sgw.sidecars.failed", &[("services", &failed.join(" "))])
+        );
+        return 1;
+    }
+    i32::from(report.compose_unread && !sides.gateway)
 }
 
 /// The store's state word (`unlocked` / `locked` / `not initialised`), waiting a little for a
@@ -247,14 +294,20 @@ pub fn needs_store(sub: &str, args: &[String]) -> bool {
 }
 
 /// `recreate`, then the automatic unlock unless told not to (`--no-unlock`, or
-/// `SGW_NO_AUTO_UNLOCK` in the environment).
+/// `SGW_NO_AUTO_UNLOCK` in the environment). #731: the gateway and the sidecars, or the one side
+/// `sides` names; dev's setup and the unlock follow the gateway's recreate only. 1 when a sidecar
+/// is not running afterwards (named on stderr), after the rest is done.
 pub fn recreate(
     docker: &Docker,
     project: &str,
     no_unlock: bool,
     no_tty: bool,
+    sides: Sides,
 ) -> anyhow::Result<i32> {
-    docker.recreate_gateway()?;
+    let report = docker.recreate(sides)?;
+    if !sides.gateway {
+        return Ok(sidecars_outcome(&report, sides));
+    }
     // #274: a dev container already up keeps the old gateway's address in /etc/resolv.conf and
     // its default route; Docker may hand the new container another one. The setup points dev
     // at whatever answers on port 53 now. Before the unlock, because it needs no store, and a
@@ -268,11 +321,11 @@ pub fn recreate(
     }
     if no_unlock || std::env::var_os("SGW_NO_AUTO_UNLOCK").is_some() {
         println!("{}", t("sgw.recreate.left_locked"));
-        return Ok(0);
+    } else {
+        // #362: the keychain, else this terminal, else the command to run
+        unlock_if_locked(docker, project, no_tty);
     }
-    // #362: the keychain, else this terminal, else the command to run
-    unlock_if_locked(docker, project, no_tty);
-    Ok(0)
+    Ok(sidecars_outcome(&report, sides))
 }
 
 /// The whole stack, dev container included, gone; the volumes stay. Also the way out of a start
@@ -281,10 +334,11 @@ pub fn down(docker: &Docker, project: &super::project::Project) -> anyhow::Resul
     docker.down(&project.compose_project_name())
 }
 
-/// The Web UI in a browser, at whatever host port the gateway publishes 8080 on.
+/// The Web UI in a browser, at whatever host port the gateway publishes 8080 on. 127.0.0.1, not
+/// localhost: the template publishes on IPv4 loopback only (#750), and localhost may try ::1 first.
 pub fn web(docker: &Docker) -> anyhow::Result<i32> {
     let port = docker.port(GATEWAY, 8080)?;
-    let url = format!("http://localhost:{port}");
+    let url = format!("http://127.0.0.1:{port}");
     println!("{url}");
     for opener in ["open", "xdg-open"] {
         if let Ok(st) = std::process::Command::new(opener).arg(&url).status() {

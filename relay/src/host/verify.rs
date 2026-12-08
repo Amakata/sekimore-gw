@@ -6,13 +6,22 @@
 //! items about DNS, the firewall and the host-side rules have nothing to check there.
 //! `tools/tests/paths_ledger.rs` holds the edges named here to the ledger's `verify` attributes.
 //!
+//! #760: dev's network is probed from outside dev ([`super::probe`]): each probe runs in a
+//! container of the gateway's image that shares dev's network namespace and nothing else, to
+//! targets the host worked out. The items that are about dev's own state (its resolv.conf, its
+//! agent sockets, its git config, its AI tools) can only ask dev, with `docker exec`; their
+//! titles say "dev's own answer", since root in dev decides what that is.
+//!
 //! The text is the English of the shell version, deliberately: it is read next to the relay's
 //! own diagnostics and copied into bug reports.
 
 use crate::cli::color::{paint, Tone};
 use crate::paths;
 
-use super::docker::{Captured, Docker, DEV, GATEWAY};
+use std::sync::OnceLock;
+
+use super::docker::{Captured, Containers, Docker, DEV, GATEWAY};
+use super::probe::{self, Probe};
 use super::project::Project;
 use super::target::Target;
 
@@ -57,7 +66,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "dev_dns",
-        title: "dev: /etc/resolv.conf names the gateway",
+        title: "dev: /etc/resolv.conf names the gateway (dev's own answer)",
         edges: &["dev.dns"],
         applies: always,
         run: dev_dns,
@@ -77,22 +86,29 @@ pub const ITEMS: &[Item] = &[
         run: vscode_server_env,
     },
     Item {
+        name: "webui_loopback",
+        title: "host: the gateway's Web UI is published on loopback only",
+        edges: &["operator.webui"],
+        applies: always,
+        run: webui_loopback,
+    },
+    Item {
         name: "signing_key_only",
-        title: "dev: only the gateway's filtered signing key may be reachable",
+        title: "dev: only the gateway's filtered signing key may be reachable (dev's own answer)",
         edges: &[paths::DEV_SIGNING],
         applies: always,
         run: signing_key_only,
     },
     Item {
         name: "no_host_credentials",
-        title: "dev: no credential helper from the host",
+        title: "dev: no credential helper from the host (dev's own answer)",
         edges: &[],
         applies: always,
         run: no_host_credentials,
     },
     Item {
         name: "git_signs",
-        title: "dev: git signs with the key it is meant to",
+        title: "dev: git signs with the key it is meant to (dev's own answer)",
         edges: &[paths::DEV_SIGNING],
         applies: always,
         run: git_signs,
@@ -106,7 +122,7 @@ pub const ITEMS: &[Item] = &[
     },
     Item {
         name: "ai_tools",
-        title: "dev: the AI tools the project asks for come from its image (sgw-install-ai)",
+        title: "dev: the AI tools the project asks for come from its image (sgw-install-ai; dev's own answer)",
         edges: &[],
         applies: always,
         run: ai_tools,
@@ -188,20 +204,519 @@ pub const ITEMS: &[Item] = &[
         applies: on_bridge,
         run: host_input,
     },
+    Item {
+        name: "compose_approvals",
+        title: "compose: settings that weaken isolation are approved on the host (#741)",
+        edges: &[],
+        // the dev container template's compose files are the baseline
+        applies: on_bridge,
+        run: compose_approvals,
+    },
 ];
+
+/// #741: the running stack's compose settings that weaken isolation (`host::approvals`):
+/// unapproved fail, approved warn, none pass.
+fn compose_approvals(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::approvals::{verify, Said};
+    let gateway = ctx.gateway_cid()?;
+    match verify(ctx.docker, ctx.project, &gateway)? {
+        Said::None => ctx.ok("none beyond sgw's own files"),
+        Said::Approved(lines) => {
+            for l in &lines {
+                ctx.detail(&format!("  {l}"));
+            }
+            ctx.warn("approved on this host: the settings above weaken isolation");
+        }
+        Said::Unapproved { diff, how, unread } => {
+            for l in &diff {
+                ctx.detail(&format!("  {l}"));
+            }
+            if let Some(why) = unread {
+                ctx.note(&format!("the approvals could not be read: {why}"));
+            }
+            ctx.fail(&format!(
+                "not approved on this host — approve them with: {how}"
+            ));
+        }
+        Said::Drift(services) => ctx.fail(&format!(
+            "running, but not made from the compose files as they are now: {} (a Rebuild \
+             Container or a compose up since, with other files) — what runs was not checked; \
+             sgw recreate starts it from these files",
+            services.join(", ")
+        )),
+    }
+    Ok(())
+}
 
 /// The items that apply to a target, in order.
 pub fn applicable(target: &Target) -> Vec<&'static Item> {
     ITEMS.iter().filter(|i| (i.applies)(target)).collect()
 }
 
+/// #739: the items that read what an earlier one found, each chain run in its order. Every
+/// other item stands alone, and the chains and the lone items all run side by side.
+/// `gateway_check` reads the relay's configuration and check, which the next two read;
+/// `whoami`'s permissions pick `api_call`'s probe; `route_past_gateway` finds the bridge's
+/// address `host_input` pings.
+pub const CHAINS: &[&[&str]] = &[
+    &["gateway_check", "builtin_sidecars", "https_passthrough"],
+    &["whoami", "api_call"],
+    &["route_past_gateway", "host_input"],
+];
+
+/// #739: the chains started first: they wait the longest (the relay's own check, and the
+/// probes that pass only by timing out).
+const SLOW_FIRST: &[&str] = &["gateway_check", "upstream_proxy_used", "route_past_gateway"];
+
+/// #739: how many items run at once: each is a `docker exec` or two.
+pub const AT_ONCE: usize = 8;
+
+/// #739: the longest a `docker exec` of an item may take; past it, the item fails.
+fn exec_limit() -> std::time::Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SGW_TEST_EXEC_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return std::time::Duration::from_millis(ms);
+    }
+    std::time::Duration::from_secs(60)
+}
+
+/// #739: the relay's `check`, which waits for each built-in sidecar's `/verify` (the gateway
+/// gives a sidecar [`crate::forge::sidecar::CALL_TIMEOUT`]), is given that and more.
+fn check_limit() -> std::time::Duration {
+    exec_limit().max(crate::forge::sidecar::CALL_TIMEOUT + std::time::Duration::from_secs(30))
+}
+
+/// #739: the chains of `items` (indices into it), in the order they are started: every item in
+/// exactly one, a chain's items in its order.
+pub fn chains_of(items: &[&Item]) -> Vec<Vec<usize>> {
+    let at = |name: &str| items.iter().position(|i| i.name == name);
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut taken = vec![false; items.len()];
+    for (k, item) in items.iter().enumerate() {
+        if taken[k] {
+            continue;
+        }
+        let chain: Vec<usize> = match CHAINS.iter().find(|c| c.contains(&item.name)) {
+            Some(c) => c.iter().filter_map(|n| at(n)).collect(),
+            None => vec![k],
+        };
+        for &c in &chain {
+            taken[c] = true;
+        }
+        out.push(chain);
+    }
+    // stable: the slow ones first, the rest in the table's order
+    out.sort_by_key(|c| !c.iter().any(|&k| SLOW_FIRST.contains(&items[k].name)));
+    out
+}
+
+/// #739: `chains` run on at most `at_once` threads, each chain's steps in its order with a
+/// state of its own (`start`); `each` is given every step's answer in index order (0, 1, …),
+/// as soon as it and those before it are in.
+pub fn in_chains<S, T: Send>(
+    chains: &[Vec<usize>],
+    at_once: usize,
+    start: impl Fn() -> S + Sync,
+    step: impl Fn(&mut S, usize) -> T + Sync,
+    mut each: impl FnMut(usize, T),
+) {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::{mpsc, Mutex};
+    let total: usize = chains.iter().map(Vec::len).sum();
+    let queue = Mutex::new(chains.iter().collect::<VecDeque<_>>());
+    let (tx, rx) = mpsc::channel::<(usize, T)>();
+    std::thread::scope(|scope| {
+        for _ in 0..at_once.max(1).min(chains.len()) {
+            let tx = tx.clone();
+            let (queue, start, step) = (&queue, &start, &step);
+            scope.spawn(move || loop {
+                let Some(chain) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                else {
+                    break;
+                };
+                let mut state = start();
+                for &k in chain {
+                    if tx.send((k, step(&mut state, k))).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut held = BTreeMap::new();
+        let mut next = 0;
+        for (k, v) in rx.iter() {
+            held.insert(k, v);
+            while let Some(v) = held.remove(&next) {
+                each(next, v);
+                next += 1;
+            }
+        }
+        debug_assert_eq!(next, total);
+    });
+}
+
+/// #739: what the items share, each asked of Docker once a run.
+struct Shared<'a> {
+    docker: &'a Docker,
+    /// `docker ps -a`, once
+    containers: OnceLock<Result<Containers, String>>,
+    /// the static dev-side scripts, in one `docker exec`
+    dev_batch: OnceLock<Result<Vec<Captured>, String>>,
+    /// #760: the gateway's `/api/config`, asked inside the gateway
+    api_config: OnceLock<Result<Captured, String>>,
+    /// #760: where the network probes go and what they present, worked out once
+    probe: OnceLock<Result<Probe, String>>,
+}
+
+/// `name address` a line: each network a container is on (`docker inspect`).
+const NETWORKS: &str =
+    "{{range $k, $v := .NetworkSettings.Networks}}{{println $k $v.IPAddress}}{{end}}";
+
+impl Shared<'_> {
+    /// #760: what the network probes need, decided on the host ([`super::probe`]): the gateway's
+    /// image and its address on the network dev shares; the relay's ports, first repository and
+    /// host key as the gateway reports them (an error for the relay's items alone when there is
+    /// no relay); from dev, as data only, the disposable key and the token (an error each, when
+    /// missing, for the items that use it).
+    fn probe(&self) -> anyhow::Result<&Probe> {
+        match self
+            .probe
+            .get_or_init(|| self.discover().map_err(|e| format!("{e:#}")))
+        {
+            Ok(p) => Ok(p),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+    fn discover(&self) -> anyhow::Result<Probe> {
+        use anyhow::Context;
+        let gw = self.find(GATEWAY)?;
+        let dev = self.find(DEV)?;
+        let image = self.docker.inspect(&gw, "{{.Image}}")?;
+        if image.is_empty() {
+            anyhow::bail!("could not read the gateway's image (docker inspect)");
+        }
+        let gateway_ip = probe::shared_network_ip(
+            &self.docker.inspect(&gw, NETWORKS)?,
+            &self.docker.inspect(&dev, NETWORKS)?,
+        )
+        .context("the gateway and dev share no Docker network (docker inspect)")?;
+        let (key_path, env_path) = probe::dev_paths(
+            &self
+                .docker
+                .inspect(&dev, "{{range .Config.Env}}{{println .}}{{end}}")?,
+        );
+        let read = |path: &str| {
+            self.docker
+                .copy_out(&dev, path, exec_limit())
+                .map_err(|e| format!("{e:#}"))
+        };
+        Ok(Probe {
+            image,
+            gateway_ip,
+            relay: self.relay(&gw).map_err(|e| format!("{e:#}")),
+            key: read(&key_path).and_then(|b| probe::private_key(b, &key_path)),
+            token: read(&env_path).and_then(|b| probe::token(b, &env_path)),
+            dev,
+        })
+    }
+    /// #760: the relay as the gateway reports it from inside: its own Web UI's
+    /// `/api/relay/config` (the gateway reads its config.yml for it, whatever this `sgw` knows of
+    /// the format), and the host key read off the key file it names.
+    fn relay(&self, gw: &str) -> anyhow::Result<probe::Relay> {
+        use anyhow::Context;
+        let answer = self.in_gateway_get(gw, "/api/relay/config")?;
+        if answer.code != 0 {
+            anyhow::bail!(
+                "the gateway's /api/relay/config did not answer (exit {}): {}",
+                answer.code,
+                answer.stderr.trim()
+            );
+        }
+        let targets = probe::relay_targets(&answer.stdout).map_err(anyhow::Error::msg)?;
+        if !probe::plain_name(&targets.repo) {
+            anyhow::bail!(
+                "the gateway's first repository {:?} is not a plain Org/Repo",
+                targets.repo
+            );
+        }
+        let argv: Vec<String> = ["ssh-keygen", "-y", "-f", &targets.host_key]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let key = self.docker.exec_capture_within(
+            gw,
+            None,
+            &argv,
+            exec_limit(),
+            "the relay's host key",
+        )?;
+        let known_hosts = probe::known_hosts_line(&key.stdout).with_context(|| {
+            format!(
+                "could not read the relay's host key {} in the gateway: {}",
+                targets.host_key,
+                key.stderr.trim()
+            )
+        })?;
+        Ok(probe::Relay {
+            targets,
+            known_hosts,
+        })
+    }
+    /// #760: the gateway's own Web UI at `path`, asked inside the gateway on its loopback: what
+    /// the gateway decided, which root in dev cannot answer for.
+    fn in_gateway_get(&self, gw: &str, path: &str) -> anyhow::Result<Captured> {
+        let argv: Vec<String> = ["sh", "-c", probe::IN_GATEWAY_GET, "sh", probe::PERL, path]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        self.docker.exec_capture_within(
+            gw,
+            None,
+            &argv,
+            exec_limit(),
+            &format!("the gateway's {path}"),
+        )
+    }
+    /// #760: [`Shared::in_gateway_get`] of the gateway this run found.
+    fn gateway_get(&self, path: &str) -> anyhow::Result<Captured> {
+        let gw = self.find(GATEWAY)?;
+        self.in_gateway_get(&gw, path)
+    }
+    /// #760: one network probe in a container of its own in dev's network namespace, `input` on
+    /// its stdin. A probe that did not run is an error ([`probe::not_run`]).
+    fn probe_run(&self, what: &str, run: &probe::Run, input: &[u8]) -> anyhow::Result<Captured> {
+        let p = self.probe()?;
+        let name = probe::container_name();
+        let argv = probe::run_args(p, &name, exec_limit(), run);
+        let out = self
+            .docker
+            .run_capture_within(&argv, &name, input, exec_limit(), what)?;
+        probe::not_run(&out).map_or(Ok(out), |e| Err(anyhow::anyhow!("{what}: {e}")))
+    }
+    /// #760: plain HTTP from dev's network to the gateway's Web UI port, at the gateway's address:
+    /// what dev can read there, not what the gateway decided.
+    fn webui_get(&self, path: &str) -> anyhow::Result<Captured> {
+        let p = self.probe()?;
+        let port = super::published::WEBUI_PORT.to_string();
+        self.probe_run(
+            &format!("GET {path} from dev's network"),
+            &probe::Run {
+                script: probe::HTTP,
+                args: &[probe::PERL, &p.gateway_ip, &port, path],
+                ..probe::Run::default()
+            },
+            &[],
+        )
+    }
+    /// A command in dev, as the user the AI runs as, on [`DEV_PATH`] ([`on_dev_path`]), for what
+    /// only dev can say about itself (#760: the network is probed from outside it). A command
+    /// that could not be run (126, 127: `env` or the shell found nothing to run) is an error, not
+    /// an exit status: a missing tool is no answer.
+    fn dev(&self, argv: &[&str]) -> anyhow::Result<Captured> {
+        let out = self.dev_as(&on_dev_path(argv), &shown(argv))?;
+        not_run(&out, argv[0]).map_or(Ok(out), Err)
+    }
+    /// A command in dev as the user the AI runs as, on the image's PATH, named `what` if it
+    /// does not finish. Only [`DEV_BATCH_RUNNER`] runs this way: it sets [`DEV_PATH`] itself
+    /// and hands the image's PATH to the AI tools' script
+    fn dev_as(&self, argv: &[&str], what: &str) -> anyhow::Result<Captured> {
+        let cid = self.find(DEV)?;
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        self.docker
+            .exec_capture_within(&cid, Some("vscode"), &argv, exec_limit(), what)
+    }
+    fn find(&self, service: &str) -> anyhow::Result<String> {
+        match self
+            .containers
+            .get_or_init(|| self.docker.containers().map_err(|e| format!("{e:#}")))
+        {
+            Ok(all) => self.docker.find_in(all, service),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+}
+
+/// #752: a dev command's 126 or 127, said as such with what it printed.
+fn not_run(out: &Captured, what: &str) -> Option<anyhow::Error> {
+    matches!(out.code, 126 | 127).then(|| {
+        let why = out.stderr.lines().find(|l| !l.trim().is_empty());
+        anyhow::anyhow!(
+            "dev could not run {what} (exit {}){}",
+            out.code,
+            why.map(|w| format!(": {}", w.trim())).unwrap_or_default()
+        )
+    })
+}
+
+/// [`DEV_PATH`], as a literal for `concat!`.
+macro_rules! dev_path {
+    () => {
+        "/opt/sekimore/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    };
+}
+
+/// #752: the PATH the commands run in dev get: root-owned directories only, `/opt/sekimore/bin`
+/// first as in the image. The image's own PATH starts with mise's shims, which the agent can
+/// write, so a tool put there would answer for the real one. Defense in depth against an agent
+/// that stays non-root: dev's user has passwordless sudo, and root can replace these too, which
+/// is why the network probes run outside dev (#760) and what is still asked of dev is labelled
+/// as dev's own answer.
+pub const DEV_PATH: &str = dev_path!();
+
+/// #752: `argv` as dev runs it: under `env`, by its full path, with [`DEV_PATH`], so the command
+/// and everything it starts are looked up there.
+pub fn on_dev_path<'s>(argv: &[&'s str]) -> Vec<&'s str> {
+    let mut out = vec!["/usr/bin/env", concat!("PATH=", dev_path!())];
+    out.extend_from_slice(argv);
+    out
+}
+
+/// #739: a command as an error names it: its first line, cut short (a script is long).
+fn shown(argv: &[&str]) -> String {
+    let all = argv.join(" ");
+    let first = all.lines().next().unwrap_or_default();
+    let mut s: String = first.chars().take(80).collect();
+    if s.len() < all.len() {
+        s.push('…');
+    }
+    s
+}
+
+/// #739: the scripts dev runs that depend on nothing else, run in one `docker exec`: each in a
+/// shell of its own (they `exit`, and source files), its output between markers with its exit
+/// status. What `dev_batch` answers is in this order.
+const DEV_BATCH: &[&str] = &[
+    AGENTS_SCRIPT,
+    HOST_CREDENTIALS_SCRIPT,
+    AI_TOOLS_SCRIPT,
+    GIT_SIGNS_SCRIPT,
+    "cat /etc/resolv.conf",
+    "sekimore-relay --version",
+];
+const BATCH_AGENTS: usize = 0;
+const BATCH_HOST_CREDENTIALS: usize = 1;
+const BATCH_AI_TOOLS: usize = 2;
+const BATCH_GIT_SIGNS: usize = 3;
+const BATCH_RESOLV: usize = 4;
+const BATCH_VERSION: usize = 5;
+
+/// What each of [`DEV_BATCH`] is, for an error about it.
+const DEV_BATCH_NAMES: &[&str] = &[
+    "the agent sockets' keys",
+    "the credential helpers",
+    "the AI tools",
+    "git's signing key",
+    "/etc/resolv.conf",
+    "dev's sekimore-relay --version",
+];
+
+/// How long each of [`DEV_BATCH`] is given, in seconds ([`DEV_BATCH_RUNNER`]).
+pub const DEV_SCRIPT_LIMIT: u64 = 10;
+
+/// The shell that runs [`DEV_BATCH`], given the scripts as its arguments: one line a script,
+/// `<n> <hex>`, the hex being its stdout, a newline and its exit status. What a script writes
+/// is the agent's to choose (its git config, its files), so none of it reaches the line
+/// unencoded: no output can pass for another script's. Each script is given
+/// [`DEV_SCRIPT_LIMIT`] s, so one that hangs does not take the others with it. The runner and
+/// the scripts get [`DEV_PATH`] and call its tools by their full path: the image's PATH also has
+/// mise's shims, which the agent can write. The AI tools' script is about that PATH, and is
+/// given it as `SGW_USER_PATH`.
+pub const DEV_BATCH_RUNNER: &str = concat!(
+    "p0=$PATH
+PATH=",
+    dev_path!(),
+    r#"
+export PATH
+n=0
+t=
+[ -x /usr/bin/timeout ] && t="/usr/bin/timeout -k 2 10"
+for s do
+  h=$( { SGW_USER_PATH=$p0 $t /bin/sh -c "$s" 2>/dev/null; printf '
+%s' "$?"; } | /usr/bin/od -An -tx1 -v | /usr/bin/tr -d ' 
+')
+  printf '%s %s
+' "$n" "$h"
+  n=$((n+1))
+done"#
+);
+
+/// #739: one of [`DEV_BATCH`]'s answers as an item takes it: none of them exits other than 0
+/// when it ran, so a status is an error — the limit (`timeout`'s 124, or 137 for its kill)
+/// said as such. An item that read the output of a script cut short would judge half an answer.
+pub fn settled(c: &Captured, k: usize) -> Result<Captured, String> {
+    let what = DEV_BATCH_NAMES.get(k).copied().unwrap_or("a static check");
+    match c.code {
+        0 => Ok(c.clone()),
+        124 | 137 => Err(format!(
+            "dev's check of {what} did not finish within {DEV_SCRIPT_LIMIT} s"
+        )),
+        n => Err(format!("dev's check of {what} exited {n}")),
+    }
+}
+
+/// #739: each script's answer out of [`DEV_BATCH_RUNNER`]'s output, `n` of them, read
+/// strictly: every script once, in order, and nothing else. Anything else is no answer for any
+/// of them (the exec failed, the shell died, or the output is not the runner's).
+pub fn split_batch(whole: &Captured, n: usize) -> Result<Vec<Captured>, String> {
+    if whole.code != 0 {
+        return Err(format!(
+            "exited {}: {}",
+            whole.code,
+            whole.stderr.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    let lines: Vec<&str> = whole.stdout.split_terminator('\n').collect();
+    if lines.len() != n {
+        return Err(format!("{} answers for {n} scripts", lines.len()));
+    }
+    let mut out = Vec::with_capacity(n);
+    for (k, line) in lines.iter().enumerate() {
+        let hex = line
+            .strip_prefix(&format!("{k} "))
+            .ok_or_else(|| format!("answer {k} is not numbered {k}"))?;
+        let bytes = unhex(hex).ok_or_else(|| format!("answer {k} is not hex"))?;
+        let at = bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .ok_or_else(|| format!("answer {k} has no exit status"))?;
+        let code: i32 = std::str::from_utf8(&bytes[at + 1..])
+            .ok()
+            .and_then(|c| c.parse().ok())
+            .ok_or_else(|| format!("answer {k} has no exit status"))?;
+        out.push(Captured {
+            code,
+            stdout: String::from_utf8_lossy(&bytes[..at]).into_owned(),
+            stderr: String::new(),
+        });
+    }
+    Ok(out)
+}
+
+/// Lowercase hex, as `od -tx1` writes it.
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    hex.as_bytes()
+        .chunks(2)
+        .map(|p| Some(digit(p[0])? << 4 | digit(p[1])?))
+        .collect()
+}
+
 pub struct Ctx<'a> {
     docker: &'a Docker,
     project: &'a Project,
+    shared: &'a Shared<'a>,
     colour: bool,
-    failed: bool,
-    gateway: Option<String>,
-    dev: Option<String>,
     /// `sekimore-relay config`, kept whole: the `443 target:` lines pick the HTTPS probe's domain
     gwconfig: String,
     /// #595: `sekimore-relay check`, kept whole: its `sidecar <name>:` lines are the built-ins'
@@ -218,6 +733,8 @@ pub struct Ctx<'a> {
 struct Item_ {
     lines: Vec<String>,
     bad: bool,
+    /// #739: a FAIL among them: verify fails
+    failed: bool,
     passed: bool,
     note: Option<String>,
     skip: Option<String>,
@@ -233,7 +750,7 @@ impl<'a> Ctx<'a> {
         let l = format!("{} {s}", self.paint(Tone::Bad, "❌ FAIL:"));
         self.item.lines.push(l);
         self.item.bad = true;
-        self.failed = true;
+        self.item.failed = true;
     }
     fn skip(&mut self, s: &str) {
         self.item.lines.push(format!("SKIP: {s}"));
@@ -265,65 +782,159 @@ impl<'a> Ctx<'a> {
     }
 
     fn gateway_cid(&mut self) -> anyhow::Result<String> {
-        if let Some(c) = &self.gateway {
-            return Ok(c.clone());
-        }
-        let c = self.docker.find_container(GATEWAY)?;
-        self.gateway = Some(c.clone());
-        Ok(c)
+        self.shared.find(GATEWAY)
     }
-    fn dev_cid(&mut self) -> anyhow::Result<String> {
-        if let Some(c) = &self.dev {
-            return Ok(c.clone());
-        }
-        let c = self.docker.find_container(DEV)?;
-        self.dev = Some(c.clone());
-        Ok(c)
+    fn gw_within(&mut self, argv: &[&str], limit: std::time::Duration) -> anyhow::Result<Captured> {
+        let cid = self.gateway_cid()?;
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        self.docker
+            .exec_capture_within(&cid, None, &owned, limit, &shown(argv))
     }
     fn gw(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
-        let cid = self.gateway_cid()?;
-        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        self.docker.exec_capture(&cid, None, &argv)
+        self.gw_within(argv, exec_limit())
     }
     fn dev(&mut self, argv: &[&str]) -> anyhow::Result<Captured> {
-        let cid = self.dev_cid()?;
-        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
-        self.docker.exec_capture(&cid, Some("vscode"), &argv)
+        self.shared.dev(argv)
     }
-    fn dev_sh(&mut self, script: &str) -> anyhow::Result<Captured> {
-        self.dev(&["sh", "-c", script])
+    /// #760: `sgw-agent <args>` from dev's network to the relay's API at the gateway's address,
+    /// with dev's token and key on stdin. An expired token is renewed as dev's own `sgw-agent`
+    /// would, under verify's label; the new one stays in the probe's container.
+    fn agent(&mut self, args: &[&str]) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        let p = shared.probe()?;
+        let relay = p.relay.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let token = p.token.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let endpoint = format!("http://{}:{}", p.gateway_ip, relay.targets.api_port);
+        let mut set = vec![
+            ("SEKIMORE_ENV_OVERRIDE", "1"),
+            ("SEKIMORE_ENDPOINT", endpoint.as_str()),
+            ("SEKIMORE_REPO", relay.targets.repo.as_str()),
+            ("SEKIMORE_RELAYS_FILE", "/tmp/relays.json"),
+            ("SEKIMORE_TOKEN_LABEL", probe::AGENT_LABEL),
+        ];
+        if let Some(e) = &token.expires {
+            set.push(("SEKIMORE_TOKEN_EXPIRES", e));
+        }
+        // the token on the first line, the key after it (validated: no newline in the token)
+        let mut input = format!("{}\n", token.value);
+        input.push_str(p.key.as_deref().unwrap_or(""));
+        let what = format!("sekimore {}", args.join(" "));
+        shared.probe_run(
+            &what,
+            &probe::Run {
+                script: probe::AGENT,
+                args,
+                set: &set,
+                ..probe::Run::default()
+            },
+            input.as_bytes(),
+        )
     }
-    /// `curl` in dev, the way the shell did it: the exit code apart from the status it writes.
-    fn dev_curl(&mut self, args: &[&str]) -> anyhow::Result<Captured> {
-        let mut argv = vec!["curl"];
-        argv.extend_from_slice(args);
-        self.dev(&argv)
+    /// #760: `git ls-remote` of `repo` through the relay from dev's network, with dev's key, to
+    /// the relay's port for the project's first repository, trusting the gateway's host key only.
+    fn git_probe(&mut self, repo: &str) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        let p = shared.probe()?;
+        let relay = p.relay.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let key = p.key.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let port = relay.targets.ssh_port.to_string();
+        shared.probe_run(
+            "git ls-remote through the relay",
+            &probe::Run {
+                script: probe::GIT,
+                args: &[relay.known_hosts.as_str(), &p.gateway_ip, &port, repo],
+                ..probe::Run::default()
+            },
+            key.as_bytes(),
+        )
+    }
+    /// #739: one of [`DEV_BATCH`]'s answers; the batch runs once, for whichever item asks first,
+    /// and the others wait for it.
+    fn dev_batch(&mut self, k: usize) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        let all = shared.dev_batch.get_or_init(|| {
+            let mut argv = vec!["/bin/sh", "-c", DEV_BATCH_RUNNER, "sh"];
+            argv.extend_from_slice(DEV_BATCH);
+            shared
+                .dev_as(&argv, "dev's static checks (one sh -c)")
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|whole| {
+                    split_batch(&whole, DEV_BATCH.len())
+                        .map_err(|why| format!("dev's static checks (one sh -c): {why}"))
+                })
+        });
+        match all {
+            Ok(v) => settled(&v[k], k).map_err(anyhow::Error::msg),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+    /// #760: the gateway's `/api/config`, asked inside the gateway, once a run: its policy is
+    /// read where root in dev cannot answer for it.
+    fn api_config(&mut self) -> anyhow::Result<Captured> {
+        let shared = self.shared;
+        shared
+            .api_config
+            .get_or_init(|| {
+                shared
+                    .gateway_get("/api/config")
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .clone()
+            .map_err(|e| anyhow::anyhow!("{e}"))
     }
 }
 
-pub fn run(docker: &Docker, project: &Project, target: Target) -> anyhow::Result<i32> {
+pub fn run(
+    docker: &Docker,
+    project: &Project,
+    target: Target,
+    timing: bool,
+) -> anyhow::Result<i32> {
+    let started = std::time::Instant::now();
     // colour on a terminal; NO_COLOR wins; SEKIMORE_COLOR=always|never forces (color::enabled)
     let colour = crate::cli::color::enabled();
-    let mut ctx = Ctx {
+    let shared = Shared {
+        docker,
+        containers: OnceLock::new(),
+        dev_batch: OnceLock::new(),
+        api_config: OnceLock::new(),
+        probe: OnceLock::new(),
+    };
+    let items = applicable(&target);
+    let chains = chains_of(&items);
+    let new_ctx = || Ctx {
         docker,
         project,
+        shared: &shared,
         colour,
-        failed: false,
-        gateway: None,
-        dev: None,
         gwconfig: String::new(),
         gwcheck: String::new(),
         who: String::new(),
         bridge_gw: None,
         item: Item_::default(),
     };
-    let items = applicable(&target);
-    for item in items {
+    let step = |ctx: &mut Ctx, k: usize| {
+        let item = items[k];
+        let at = std::time::Instant::now();
         ctx.item = Item_::default();
-        if let Err(e) = (item.run)(&mut ctx) {
+        if let Err(e) = (item.run)(ctx) {
             ctx.fail(&format!("{e:#}"));
         }
-        let said = std::mem::take(&mut ctx.item);
+        (std::mem::take(&mut ctx.item), at.elapsed())
+    };
+    let paint_with = |tone: Tone, s: &str| {
+        if colour {
+            paint(tone, s)
+        } else {
+            s.to_string()
+        }
+    };
+    let mut failed = false;
+    let mut took: Vec<(String, std::time::Duration)> = Vec::new();
+    in_chains(&chains, AT_ONCE, new_ctx, step, |k, (said, d)| {
+        let item = items[k];
+        took.push((item.name.to_string(), d));
+        failed |= said.failed;
         let ids = if item.edges.is_empty() {
             String::new()
         } else {
@@ -340,17 +951,22 @@ pub fn run(docker: &Docker, project: &Project, target: Target) -> anyhow::Result
         } else if let Some(s) = said.skip.filter(|_| !said.passed) {
             println!("SKIP {}{ids}: {s}", item.title);
         } else {
-            println!("{}   {}{ids}", ctx.paint(Tone::Good, "OK"), item.title);
+            println!("{}   {}{ids}", paint_with(Tone::Good, "OK"), item.title);
         }
-    }
+    });
     println!();
-    if ctx.failed {
-        println!("{}", ctx.paint(Tone::Bad, "verify: FAILED"));
-        Ok(1)
+    let code = if failed {
+        println!("{}", paint_with(Tone::Bad, "verify: FAILED"));
+        1
     } else {
-        println!("{}", ctx.paint(Tone::Good, "verify: all checks passed"));
-        Ok(0)
+        println!("{}", paint_with(Tone::Good, "verify: all checks passed"));
+        0
+    };
+    // #739: how long each item took, on stderr: stdout is the report
+    for l in crate::cli::operator::timing_lines(&took, started.elapsed(), timing) {
+        eprintln!("{l}");
     }
+    Ok(code)
 }
 
 // ---- the items ---------------------------------------------------------------------------
@@ -368,10 +984,11 @@ fn gateway_check(ctx: &mut Ctx) -> anyhow::Result<()> {
         ));
         return Ok(());
     }
-    let out = ctx.gw(&["sekimore-relay", "check"])?;
+    let out = ctx.gw_within(&["sekimore-relay", "check"], check_limit())?;
     ctx.gwcheck = out.stdout.clone();
     ctx.detail(&out.stdout);
-    ctx.detail(&out.stderr);
+    // #739: check's own timings are for a person at a terminal, not this report
+    ctx.detail(&without_timing(&out.stderr));
     match out.code {
         0 => ctx.ok("configuration loads; the relay's state is good"),
         // check says exit 1 when a state it printed is red (#355)
@@ -379,6 +996,15 @@ fn gateway_check(ctx: &mut Ctx) -> anyhow::Result<()> {
         n => ctx.fail(&format!("sekimore-relay check exited {n}")),
     }
     Ok(())
+}
+
+/// #739: a text without the `timing:` lines `sekimore-relay check` writes on stderr.
+pub fn without_timing(stderr: &str) -> String {
+    stderr
+        .lines()
+        .filter(|l| !l.starts_with("timing: "))
+        .map(|l| format!("{l}\n"))
+        .collect()
 }
 
 /// #595: the `sidecar <name>: <state> — <what>` lines of `sekimore-relay check`, as (name,
@@ -507,8 +1133,21 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     let ask = |c: Captured| (c.code == 0).then(|| relay_version(&c.stdout)).flatten();
     let recreate = "run sgw recreate on the host";
     let mut found = vec![sgw_finding(VERSION, project_pin_above_sgw(ctx.project))];
-    // #645: a sidecar pinned off the gateway runs off it after every recreate
-    if let (Some(gw), Ok(relay)) = (
+    // #740: a file pinned off sgw.toml's version; #645, in a project from before it: a sidecar
+    // pinned off the gateway runs off it after every recreate
+    if let Some(v) = super::update::pin_unreadable(ctx.project) {
+        found.push(Finding::Differs(format!(
+            "sgw.toml's [sekimore] version is not X.Y.Z (\"{v}\"), so the files are not checked against it: write a version there on the host"
+        )));
+    }
+    if let Some((pin, off)) = super::update::pin_drift(ctx.project) {
+        found.extend(off.iter().map(|o| {
+            Finding::Differs(format!(
+                "{}: run sgw update --apply on the host",
+                o.english(&pin)
+            ))
+        }));
+    } else if let (Some(gw), Ok(relay)) = (
         gw_pin.as_deref(),
         std::fs::read_to_string(ctx.project.compose_dir.join("docker-compose.relay.yml")),
     ) {
@@ -525,13 +1164,19 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
     ));
     for name in SIDECARS {
         // a sidecar the project does not run is not looked for
-        let Ok(cid) = ctx.docker.find_container(name) else {
+        let Ok(cid) = ctx.shared.find(name) else {
             continue;
         };
         let argv = ["sekimore-relay".to_string(), "--version".to_string()];
         let v = ctx
             .docker
-            .exec_capture(&cid, None, &argv)
+            .exec_capture_within(
+                &cid,
+                None,
+                &argv,
+                exec_limit(),
+                &format!("sekimore-relay --version in {name}"),
+            )
             .ok()
             .and_then(ask);
         found.push(version_finding(
@@ -542,7 +1187,7 @@ fn versions(ctx: &mut Ctx) -> anyhow::Result<()> {
             recreate,
         ));
     }
-    let dev = ctx.dev(&["sekimore-relay", "--version"]).ok().and_then(ask);
+    let dev = ctx.dev_batch(BATCH_VERSION).ok().and_then(ask);
     found.push(version_finding(
         "dev's base",
         dev.as_deref(),
@@ -610,11 +1255,13 @@ fn dev_dns(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.fail("could not read the gateway container's addresses (docker inspect)");
         return Ok(());
     }
-    let out = ctx.dev(&["cat", "/etc/resolv.conf"])?;
-    if out.code != 0 {
-        ctx.fail("could not read /etc/resolv.conf in dev");
-        return Ok(());
-    }
+    let out = match ctx.dev_batch(BATCH_RESOLV) {
+        Ok(out) => out,
+        Err(e) => {
+            ctx.fail(&format!("could not read /etc/resolv.conf in dev: {e:#}"));
+            return Ok(());
+        }
+    };
     match dns_verdict(&resolv_nameservers(&out.stdout), &ips) {
         Ok(ip) => ctx.ok(&format!("nameserver {ip} (the gateway)")),
         Err(what) => ctx.fail(&format!(
@@ -768,15 +1415,43 @@ fn vscode_server_env(ctx: &mut Ctx) -> anyhow::Result<()> {
 /// #392: the agent dev's environment names, then every agent socket VS Code forwarded into /tmp
 /// whatever the environment says — a `remoteEnv` that points SSH_AUTH_SOCK elsewhere leaves the
 /// forwarded socket where anything can use it.
-const AGENTS_SCRIPT: &str = r#"set -a; . /etc/sekimore-agent/env 2>/dev/null; set +a
+/// The env file is read for the one value, never sourced: the agent owns it (#752).
+const AGENTS_SCRIPT: &str = r#"s=$(sed -n 's/^SSH_AUTH_SOCK=//p' /etc/sekimore-agent/env 2>/dev/null | head -1)
+[ -z "$s" ] || { SSH_AUTH_SOCK=$s; export SSH_AUTH_SOCK; }
 echo "env $(ssh-add -l 2>/dev/null | grep -c .)"
 for s in /tmp/vscode-ssh-auth-*.sock /tmp/ssh-*/agent.*; do
   [ -S "$s" ] || continue
   echo "forwarded $(SSH_AUTH_SOCK=$s ssh-add -l 2>/dev/null | grep -c .) $s"
 done"#;
 
+/// #750: the Web UI answers without authentication, so the host publishes it on loopback. Read
+/// off the running container, so every way a compose file can spell the port is covered; a
+/// warning, because the project chose it and nothing in dev depends on it.
+fn webui_loopback(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::published::{beyond_loopback, WEBUI_PORT};
+    let cid = ctx.gateway_cid()?;
+    let out = ctx.docker.port_bindings(&cid, WEBUI_PORT)?;
+    let wide = beyond_loopback(&out);
+    if wide.is_empty() {
+        match out.lines().map(str::trim).find(|l| !l.is_empty()) {
+            Some(at) => ctx.ok(&format!("published on {at}")),
+            None => ctx.ok("not published on the host"),
+        }
+        return Ok(());
+    }
+    let host_port = wide
+        .iter()
+        .find_map(|l| super::docker::parse_port(l))
+        .unwrap_or(WEBUI_PORT);
+    ctx.warn(&format!(
+        "the Web UI is published on {}, beyond this host's loopback, and answers without authentication. In the gateway's ports in the project's compose file, publish it as \"127.0.0.1:{host_port}:{WEBUI_PORT}\", then run: sgw recreate",
+        wide.join(", ")
+    ));
+    Ok(())
+}
+
 fn signing_key_only(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(AGENTS_SCRIPT)?;
+    let out = ctx.dev_batch(BATCH_AGENTS)?;
     let said = out.stdout;
     let n: usize = said
         .lines()
@@ -818,11 +1493,7 @@ true"#;
 pub const NO_HOST_CREDENTIALS: &str = r#""dev.containers.dockerCredentialHelper": false, "dev.containers.gitCredentialHelperConfigLocation": "none", "git.terminalAuthentication": false, "github.gitAuthentication": false"#;
 
 fn no_host_credentials(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(HOST_CREDENTIALS_SCRIPT)?;
-    if out.code != 0 {
-        ctx.skip("dev unavailable");
-        return Ok(());
-    }
+    let out = ctx.dev_batch(BATCH_HOST_CREDENTIALS)?;
     let found: Vec<&str> = out
         .stdout
         .lines()
@@ -844,7 +1515,8 @@ fn no_host_credentials(ctx: &mut Ctx) -> anyhow::Result<()> {
 /// `claude` lives in ~/.local/bin, which only an interactive shell puts on PATH. First word: the
 /// tools `/etc/sgw-ai-tools` lists (`asked:claude,codex,skills`), or `unrecorded` without the
 /// file (a base before #582); then claude found or missing; then codex's case and where it is.
-const AI_TOOLS_SCRIPT: &str = r#"a=unrecorded
+const AI_TOOLS_SCRIPT: &str = r#"PATH=${SGW_USER_PATH:-$PATH}
+a=unrecorded
 [ -f /etc/sgw-ai-tools ] && a="asked:$(tr -s ' \n' ',,' < /etc/sgw-ai-tools)"
 c=missing
 { command -v claude || [ -x "$HOME/.local/bin/claude" ]; } >/dev/null 2>&1 && c=found
@@ -971,11 +1643,7 @@ fn ai_tools(ctx: &mut Ctx) -> anyhow::Result<()> {
     // before 0.2.67 still holds the codex that base put in the user's node, and the volume wins,
     // so that old copy keeps answering `codex` until someone removes it. Said, not removed: a
     // person may have installed a newer one on purpose.
-    let out = ctx.dev_sh(AI_TOOLS_SCRIPT)?;
-    if out.code != 0 {
-        ctx.skip("dev unavailable");
-        return Ok(());
-    }
+    let out = ctx.dev_batch(BATCH_AI_TOOLS)?;
     for said in ai_tools_verdict(out.stdout.trim()) {
         match said {
             Said::Ok(s) => ctx.ok(&s),
@@ -985,7 +1653,10 @@ fn ai_tools(ctx: &mut Ctx) -> anyhow::Result<()> {
     }
     Ok(())
 }
-const GIT_SIGNS_SCRIPT: &str = r#"set -a; . /etc/sekimore-agent/env 2>/dev/null; set +a
+/// git's own config is the agent's and is what this reads; the env file is read for the signing
+/// socket only, never sourced (#752).
+const GIT_SIGNS_SCRIPT: &str = r#"s=$(sed -n 's/^SEKIMORE_SIGNING_SOCK=//p' /etc/sekimore-agent/env 2>/dev/null | head -1)
+[ -z "$s" ] || SEKIMORE_SIGNING_SOCK=$s
 [ "$(git config --get commit.gpgsign 2>/dev/null)" = true ] || { echo off; exit; }
 k=$(git config --get user.signingkey 2>/dev/null)
 case $k in "") echo "unset"; exit ;; key::*) echo inline; exit ;; esac
@@ -994,22 +1665,23 @@ if [ -n "${SEKIMORE_SIGNING_SOCK:-}" ]; then
   pub=$(cut -d" " -f1,2 "$k")
   if SSH_AUTH_SOCK=$SEKIMORE_SIGNING_SOCK ssh-add -L 2>/dev/null | cut -d" " -f1,2 | grep -qxF "$pub"; then echo ok; else echo "not offered by the signing socket: $k"; fi
 else
-  echo ok
+  echo "nohost $k"
 fi"#;
 
 fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
     // The Dev Containers extension copies the host's user.signingkey over the container's on
     // every start; from gateway 0.2.31 agent-setup's own setting wins. An inline key:: value, or
     // a key the signing socket does not offer, makes every commit fail with "Couldn't find key"
-    let out = ctx.dev_sh(GIT_SIGNS_SCRIPT)?;
-    let sig = if out.code == 0 {
-        out.stdout.trim().to_string()
-    } else {
-        "dev unavailable".to_string()
-    };
+    let out = ctx.dev_batch(BATCH_GIT_SIGNS)?;
+    let sig = out.stdout.trim().to_string();
     match sig.as_str() {
         "ok" => ctx.ok("user.signingkey is the key the gateway signs with"),
-        "off" => ctx.note("commit signing is off in dev"),
+        // #756: no host key in use is "not configured", never OK: dev signs with nothing else
+        "off" => ctx.note("commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container"),
+        s if s.starts_with("nohost ") => ctx.warn(&format!(
+            "commit signing: not configured — git signs with {}, and the gateway offers dev no signing socket. On the host: set relay.signing_key in config.yml and ssh-add that key, or sgw refresh to turn signing off",
+            &s["nohost ".len()..]
+        )),
         "inline" => ctx.fail(
             "user.signingkey is an inline key:: value — the host's, copied in by the Dev Containers extension. Recreate with gateway 0.2.31 or later",
         ),
@@ -1103,7 +1775,7 @@ fn store(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn whoami(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev(&["sekimore", "whoami"])?;
+    let out = ctx.agent(&["whoami"])?;
     ctx.who = out.stdout.clone();
     ctx.detail(&out.stdout);
     ctx.detail(&out.stderr);
@@ -1114,29 +1786,37 @@ fn whoami(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn git_ls_remote(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(
-        r#". /etc/sekimore-agent/env && git ls-remote "git@$SEKIMORE_GIT_DOMAIN:$SEKIMORE_REPO.git" HEAD"#,
-    )?;
-    ctx.detail(&out.stdout);
+    let repo = match &ctx.shared.probe()?.relay {
+        Ok(r) => r.targets.repo.clone(),
+        Err(e) => anyhow::bail!("{e}"),
+    };
+    let out = ctx.git_probe(&repo)?;
+    let last = out
+        .stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
     if out.code != 0 {
-        let last = out
-            .stderr
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("");
         ctx.fail(&format!(
-            "git ls-remote through the relay exited {}: {last}",
+            "git ls-remote {repo} through the relay exited {}: {last}",
             out.code
+        ));
+    } else if !probe::ref_advertisement(&out.stdout) {
+        ctx.fail(&format!(
+            "git ls-remote {repo} through the relay ended without the repository's refs{}",
+            if last.is_empty() {
+                String::new()
+            } else {
+                format!(": {last}")
+            }
         ));
     }
     Ok(())
 }
 
 fn outside_denied(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_sh(
-        r#". /etc/sekimore-agent/env && git ls-remote "git@$SEKIMORE_GIT_DOMAIN:sekimore-test/not-in-project.git" HEAD 2>&1"#,
-    )?;
+    let out = ctx.git_probe("sekimore-test/not-in-project")?;
     if (out.stdout.clone() + &out.stderr).contains("not in project") {
         ctx.ok("denied");
     } else {
@@ -1173,22 +1853,36 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("no 443 target configured");
         return Ok(());
     };
+    if !probe::plain_name(&target) {
+        ctx.fail(&format!("the 443 target {target:?} is not a plain domain"));
+        return Ok(());
+    }
     let url = format!("https://{target}/");
-    // #275: Squid's own answer carries X-Squid-Error; a 503 with the gateway's page name is the
-    // store holding the credential, not the upstream answering
-    let out = ctx.dev_curl(&[
-        "-sS",
-        "-m",
-        "10",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code} %header{x-squid-error}",
-        &url,
-    ])?;
-    let answer = out.stdout.trim().to_string();
+    // #760: to the relay's 443 at the gateway's address with the name in the SNI, where dev's
+    // DNS sends the name; the name is not looked up in dev's network, whose /etc/hosts and
+    // resolv.conf root in dev can write. #275: Squid's own answer carries X-Squid-Error; a 503
+    // with the gateway's page name is the store holding the credential, not the upstream
+    let p = ctx.shared.probe()?;
+    let port = probe::HTTPS_PORT.to_string();
+    let out = ctx.shared.probe_run(
+        &format!("HTTPS to {target} through the relay"),
+        &probe::Run {
+            script: probe::HTTPS,
+            args: &[&p.gateway_ip, &port, &target],
+            ..probe::Run::default()
+        },
+        &[],
+    )?;
+    let (exit, answer) = probe::https_outcome(&out);
     let code = answer.split_whitespace().next().unwrap_or("").to_string();
-    match https_verdict(out.code, &answer) {
+    let why = out
+        .stderr
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| format!(": {}", l.trim()))
+        .unwrap_or_default();
+    match https_verdict(exit, &answer) {
         HttpsVerdict::Reached => ctx.ok(&format!(
             "{url} answered HTTP {code} (any status means the upstream was reached)"
         )),
@@ -1200,7 +1894,9 @@ fn https_passthrough(ctx: &mut Ctx) -> anyhow::Result<()> {
             "{url} — the gateway's Squid answered HTTP {code} ({page}) instead of the upstream. \
              sgw check (reach:) says which hop failed"
         )),
-        HttpsVerdict::Cut => ctx.fail(&format!("{url} — curl exit {}. {HTTPS_HINT}", out.code)),
+        HttpsVerdict::Cut => ctx.fail(&format!(
+            "{url} — no HTTP answer through the relay (openssl s_client exit {exit}{why}). {HTTPS_HINT}"
+        )),
     }
     Ok(())
 }
@@ -1257,9 +1953,7 @@ fn api_call(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("the project grants no read permission to probe with");
         return Ok(());
     };
-    let mut argv = vec!["sekimore"];
-    argv.extend(probe.iter());
-    let out = ctx.dev(&argv)?;
+    let out = ctx.agent(&probe)?;
     let shown = probe.join(" ");
     if out.code == 0 {
         ctx.ok(&format!("sekimore {shown} answered"));
@@ -1345,7 +2039,8 @@ pub fn leaked_login(body: &str) -> Option<String> {
 }
 
 fn no_credential_in_api(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/config"])?;
+    // #760: what dev can read, so through dev's network; the policy items ask the gateway
+    let out = ctx.shared.webui_get("/api/config")?;
     if out.stdout.trim().is_empty() {
         ctx.skip("the gateway's API is not reachable from dev");
         return Ok(());
@@ -1359,9 +2054,11 @@ fn no_credential_in_api(ctx: &mut Ctx) -> anyhow::Result<()> {
 }
 
 fn squid_generated(ctx: &mut Ctx) -> anyhow::Result<()> {
-    let out = ctx.dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/config"])?;
+    let out = ctx.api_config()?;
     match squid_config_verdict(&out.stdout) {
-        SquidConfig::Unknown => ctx.skip("the gateway's API is not reachable from dev"),
+        SquidConfig::Unknown => {
+            ctx.skip("the gateway's /api/config did not answer (asked inside the gateway)")
+        }
         SquidConfig::ProxyOff => ctx.skip("proxy.enabled is false: Squid is not in use"),
         SquidConfig::Generated => ctx.ok("Squid's configuration is the one the gateway generated"),
         SquidConfig::Missing => ctx.fail(
@@ -1447,9 +2144,11 @@ pub fn json_bool_field(text: &str, key: &str) -> Option<bool> {
     v.get(key)?.as_bool()
 }
 
-/// The first allow_domains entry that is a host rather than a wildcard suffix.
-pub fn first_real_domain(text: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+/// The allow_domains entries that are hosts rather than wildcard suffixes, in order.
+pub fn real_domains(text: &str) -> Vec<String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
     fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
         match v {
             serde_json::Value::String(s) => out.push(s.clone()),
@@ -1461,19 +2160,31 @@ pub fn first_real_domain(text: &str) -> Option<String> {
     let mut all = Vec::new();
     walk(&v, &mut all);
     all.into_iter()
-        .find(|s| !s.starts_with('.') && !s.is_empty() && s.contains('.'))
+        .filter(|s| !s.starts_with('.') && !s.is_empty() && s.contains('.'))
+        .collect()
 }
+
+/// The first of [`real_domains`].
+pub fn first_real_domain(text: &str) -> Option<String> {
+    real_domains(text).into_iter().next()
+}
+
+/// #760: how many allow_domains names the direct-egress probe tries before it gives up finding
+/// one the gateway does not relay.
+const EGRESS_TRIES: usize = 3;
 
 fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
     // With upstream_proxy set, everything dev sends ought to go through the gateway's Squid and
     // out through that proxy. This checks both halves: dev has the variables, and the way around
-    // them is closed (base #89)
-    let cfg = ctx
-        .dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/config"])?
-        .stdout;
-    let penv = ctx
-        .dev_curl(&["-sS", "-m", "5", "http://sekimore-gw:8080/api/proxy-env"])?
-        .stdout;
+    // them is closed (base #89). #760: the gateway's policy is asked of the gateway, inside it:
+    // through dev's network, root in dev could answer it (no proxy, direct egress allowed)
+    let cfg = ctx.api_config()?;
+    if cfg.code != 0 {
+        ctx.skip("the gateway's /api/config did not answer (asked inside the gateway)");
+        return Ok(());
+    }
+    let cfg = cfg.stdout;
+    let penv = ctx.shared.gateway_get("/api/proxy-env")?.stdout;
     // /api/config carries the URL under `proxy` (never the credential, #217); /api/proxy-env
     // says whether it is in force (`configured`: proxy.enabled and an upstream) and the egress
     // policy. The URL was once looked for at the top level of both, so this item skipped on
@@ -1498,86 +2209,115 @@ fn upstream_proxy_used(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("the gateway does not report its egress policy (needs gateway 0.2.42 or later)");
         return Ok(());
     };
+    // a login shell in dev, as the AI's: the variable is what its profile leaves. The agent
+    // writes ~/.profile, which can set it or redefine printf, so this is dev's own answer about
+    // what the AI's shells get; whether traffic really goes through the upstream is the
+    // direct-egress probe below, which runs outside dev
     let devproxy = ctx
-        .dev(&["sh", "-lc", "printf %s \"$HTTPS_PROXY\""])?
+        .dev(&["/bin/sh", "-lc", "printf %s \"$HTTPS_PROXY\""])?
         .stdout;
     if devproxy.trim().is_empty() {
-        ctx.fail("dev has no HTTPS_PROXY; recreate the dev container / re-run post-start so agent-setup writes it");
+        ctx.fail("dev has no HTTPS_PROXY (dev's own answer); recreate the dev container / re-run post-start so agent-setup writes it");
     } else {
         ctx.ok(&format!(
-            "dev has HTTPS_PROXY={} (upstream {upstream})",
+            "dev has HTTPS_PROXY={} (upstream {upstream}; dev's own answer)",
             devproxy.trim()
         ));
     }
-    let allowed = ctx
-        .dev_curl(&[
-            "-sS",
-            "-m",
-            "5",
-            "http://sekimore-gw:8080/api/domains/allowed",
-        ])?
-        .stdout;
-    let Some(host) = first_real_domain(&allowed) else {
+    let allowed = ctx.shared.gateway_get("/api/domains/allowed")?.stdout;
+    let names: Vec<String> = real_domains(&allowed)
+        .into_iter()
+        .filter(|h| probe::plain_name(h))
+        .take(EGRESS_TRIES)
+        .collect();
+    if names.is_empty() {
         ctx.skip("no non-wildcard allow_domains entry to probe with");
         return Ok(());
-    };
-    // --noproxy '*' is the bypass itself: it goes straight out, ignoring HTTPS_PROXY
-    let url = format!("https://{host}/");
-    let out = ctx.dev_curl(&[
-        "--noproxy",
-        "*",
-        "-sS",
-        "-m",
-        "8",
-        "-o",
-        "/dev/null",
-        "-w",
-        "%{http_code}",
-        &url,
-    ])?;
-    if out.code == 0 {
-        if direct == "allow" {
-            ctx.warn("direct egress is allowed: dev's traffic to allow_domains bypasses the upstream (proxy.direct_egress: deny)");
-        } else {
-            ctx.fail(&format!("direct egress works although the gateway denies it ({url} answered with --noproxy)"));
-        }
-    } else {
-        ctx.ok(&format!(
-            "direct egress to {url} is closed; ordinary traffic goes through the upstream"
-        ));
     }
+    // the bypass itself: each name asked of the gateway's DNS as dev asks it, then TCP straight
+    // to the address, past every proxy. A name the gateway relays answers with the gateway's own
+    // address and says nothing about egress: the next one is tried
+    let gateway_ip = ctx.shared.probe()?.gateway_ip.clone();
+    for host in &names {
+        let out = ctx.shared.probe_run(
+            &format!("direct egress to {host}"),
+            &probe::Run {
+                script: probe::EGRESS,
+                args: &[probe::PERL, &gateway_ip, host],
+                ..probe::Run::default()
+            },
+            &[],
+        )?;
+        let url = format!("https://{host}/");
+        let said = out.stdout.trim();
+        match said {
+            "relayed" => continue,
+            "reached" if direct == "allow" => ctx.warn("direct egress is allowed: dev's traffic to allow_domains bypasses the upstream (proxy.direct_egress: deny)"),
+            "reached" => ctx.fail(&format!(
+                "direct egress works although the gateway denies it ({url} answered straight from dev's network)"
+            )),
+            "blocked" => ctx.ok(&format!(
+                "direct egress to {url} is closed; ordinary traffic goes through the upstream"
+            )),
+            _ => ctx.fail(&format!(
+                "could not probe direct egress to {url}: {}",
+                probe_said(said.strip_prefix("nodns ").unwrap_or(said), &out)
+            )),
+        }
+        return Ok(());
+    }
+    ctx.skip(&format!(
+        "every allow_domains name tried ({}) is one the gateway relays: none to probe direct egress with",
+        names.join(", ")
+    ));
     Ok(())
 }
 
-const ROUTE_SCRIPT: &str = r#"sudo ip route replace 1.1.1.1/32 via "$1" 2>/dev/null || { echo noroute; exit 0; }
-trap "sudo ip route del 1.1.1.1/32 2>/dev/null" EXIT
-if curl --noproxy "*" -m 5 -sS -o /dev/null http://1.1.1.1/ 2>/dev/null; then echo reached; else echo blocked; fi"#;
+/// #760: what a probe said that is none of its words, for the failure that says so.
+fn probe_said(said: &str, out: &Captured) -> String {
+    if !said.is_empty() {
+        return said.to_string();
+    }
+    match out.stderr.lines().rev().find(|l| !l.trim().is_empty()) {
+        Some(l) => format!("no answer (exit {}): {}", out.code, l.trim()),
+        None => format!("no answer (exit {})", out.code),
+    }
+}
 
 fn route_past_gateway(ctx: &mut Ctx) -> anyhow::Result<()> {
     // The bridge's .1 is Docker's own router. Without the gateway's rules in the host's
     // DOCKER-USER chain, a host route through it reaches the internet by Docker's NAT, around
     // every filter
-    let proj = ctx.docker.compose_project()?;
+    let gw = ctx.gateway_cid()?;
+    let proj = ctx.docker.label(&gw, "com.docker.compose.project")?;
     let gw = ctx.docker.network_gateway(&format!("{proj}_internal-net"));
     ctx.bridge_gw = gw.clone();
     let Some(gw) = gw else {
         ctx.fail("could not find the internal bridge's gateway address");
         return Ok(());
     };
-    // one shell in dev, so the route goes away with it whatever curl does
-    let out = ctx.dev(&["sh", "-c", ROUTE_SCRIPT, "sh", &gw])?;
-    let answer = if out.code == 0 {
-        out.stdout.trim().to_string()
-    } else {
-        "dev unavailable".to_string()
-    };
-    match answer.as_str() {
+    // #760: root in dev's network namespace, from outside dev: the probe's own `ip`, with
+    // NET_ADMIN, the one capability a probe is given. One shell, so the route goes away with it
+    let out = ctx.shared.probe_run(
+        "the route past the gateway",
+        &probe::Run {
+            script: probe::ROUTE,
+            args: &[probe::PERL, &gw],
+            net_admin: true,
+            ..probe::Run::default()
+        },
+        &[],
+    )?;
+    let said = out.stdout.trim();
+    match said {
         "blocked" => ctx.ok(&format!("blocked (a host route via {gw} leads nowhere)")),
         "reached" => ctx.fail(&format!(
             "dev reached 1.1.1.1 via {gw}, around the gateway. Add pid: host to the sekimore-gw service, then run: sgw recreate"
         )),
-        "noroute" => ctx.fail("could not add the test route in dev (sudo ip route)"),
-        other => ctx.fail(other),
+        "noroute" => {
+            ctx.fail("could not add the test route in dev's network (ip route, with NET_ADMIN)")
+        }
+        _ => ctx.fail(&format!("the route probe gave {}", probe_said(said, &out))),
     }
     Ok(())
 }
@@ -1591,13 +2331,27 @@ fn host_input(ctx: &mut Ctx) -> anyhow::Result<()> {
         ctx.skip("no bridge address (see the item above)");
         return Ok(());
     };
-    let out = ctx.dev(&["ping", "-c1", "-W2", &gw])?;
-    if out.code == 0 {
-        ctx.fail(&format!(
+    // #760: an ICMP echo from dev's network namespace, sent from outside dev (a ping socket,
+    // which needs no capability)
+    let out = ctx.shared.probe_run(
+        &format!("ping {gw}"),
+        &probe::Run {
+            script: probe::ICMP,
+            args: &[probe::PERL, &gw],
+            ..probe::Run::default()
+        },
+        &[],
+    )?;
+    let said = out.stdout.trim();
+    match said {
+        "answered" => ctx.fail(&format!(
             "dev reached the host at {gw}. Gateway 0.2.38 or later drops this; run: sgw recreate"
-        ));
-    } else {
-        ctx.ok(&format!("no answer from {gw}"));
+        )),
+        "silent" => ctx.ok(&format!("no answer from {gw}")),
+        _ => ctx.fail(&format!(
+            "could not ping {gw} from dev's network: {}",
+            probe_said(said.strip_prefix("noicmp ").unwrap_or(said), &out)
+        )),
     }
     Ok(())
 }
@@ -1605,6 +2359,298 @@ fn host_input(ctx: &mut Ctx) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+
+    /// #739: every applicable item in exactly one chain, a chain's items in the table's order,
+    /// the slow chains started first; a chain whose later items do not apply is the rest.
+    #[test]
+    fn the_chains_hold_every_item_once_in_order() {
+        for target in [Target::DEFAULT, Target::parse("sbx").unwrap()] {
+            let items = applicable(&target);
+            let chains = chains_of(&items);
+            let mut seen: Vec<usize> = chains.iter().flatten().copied().collect();
+            seen.sort();
+            assert_eq!(seen, (0..items.len()).collect::<Vec<_>>());
+            for c in &chains {
+                assert!(c.windows(2).all(|w| w[0] < w[1]), "{c:?}");
+            }
+            let first = items[chains[0][0]].name;
+            assert_eq!(first, "gateway_check");
+        }
+        let items = applicable(&Target::DEFAULT);
+        let names = |c: &Vec<usize>| c.iter().map(|&k| items[k].name).collect::<Vec<_>>();
+        let chains: Vec<Vec<&str>> = chains_of(&items).iter().map(names).collect();
+        for c in CHAINS {
+            assert!(chains.contains(&c.to_vec()), "{c:?} in {chains:?}");
+        }
+        // every name a chain gives is an item's
+        for n in CHAINS.iter().flat_map(|c| c.iter()) {
+            assert!(ITEMS.iter().any(|i| i.name == *n), "{n}");
+        }
+    }
+
+    /// #739: the answers come in index order whatever order they finish in; a chain's steps
+    /// run in its order with its own state; side by side, three steps of a second take about
+    /// one, at most `at_once` at a time.
+    #[test]
+    fn chains_run_side_by_side_and_answer_in_order() {
+        // the first finishes last
+        let chains = vec![vec![0], vec![1, 2], vec![3]];
+        let delays = [300u64, 0, 0, 100];
+        let mut got = Vec::new();
+        in_chains(
+            &chains,
+            8,
+            Vec::new,
+            |seen: &mut Vec<usize>, k| {
+                std::thread::sleep(Duration::from_millis(delays[k]));
+                seen.push(k);
+                seen.clone()
+            },
+            |k, v| got.push((k, v)),
+        );
+        assert_eq!(
+            got,
+            vec![
+                (0, vec![0]),
+                (1, vec![1]),
+                // the chain's own state: 2 sees 1 before it
+                (2, vec![1, 2]),
+                (3, vec![3])
+            ]
+        );
+
+        let chains = vec![vec![0], vec![1], vec![2]];
+        let started = Instant::now();
+        let mut n = 0;
+        in_chains(
+            &chains,
+            8,
+            || (),
+            |_, _| std::thread::sleep(Duration::from_secs(1)),
+            |_, _| n += 1,
+        );
+        let took = started.elapsed();
+        assert_eq!(n, 3);
+        assert!(took < Duration::from_millis(2500), "{took:?}");
+
+        // one at a time: the old way, for the comparison
+        let started = Instant::now();
+        in_chains(
+            &chains,
+            1,
+            || (),
+            |_, _| std::thread::sleep(Duration::from_millis(300)),
+            |_, _| {},
+        );
+        assert!(started.elapsed() >= Duration::from_millis(900));
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    fn runner(scripts: &[&str]) -> Captured {
+        runner_with_path(scripts, &std::env::var("PATH").unwrap_or_default())
+    }
+
+    fn runner_with_path(scripts: &[&str], path: &str) -> Captured {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", DEV_BATCH_RUNNER, "sh"])
+            .args(scripts)
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        Captured {
+            code: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    }
+
+    /// #739: the runner itself, in a real shell: each script's output byte for byte with its
+    /// own status; a script's `exit` and what it sets stay in its own shell.
+    #[test]
+    fn the_dev_batch_runner_keeps_each_script_to_itself() {
+        let got = split_batch(
+            &runner(&[
+                "X=1; echo one; exit 4",
+                "echo \"two${X:-}\"",
+                "printf three",
+                "printf 'a\\n\\n'",
+                "true",
+            ]),
+            5,
+        )
+        .unwrap();
+        let said: Vec<(&str, i32)> = got.iter().map(|c| (c.stdout.as_str(), c.code)).collect();
+        assert_eq!(
+            said,
+            [
+                ("one\n", 4),
+                ("two\n", 0),
+                ("three", 0),
+                ("a\n\n", 0),
+                ("", 0)
+            ]
+        );
+    }
+
+    /// #739: what a script writes is the agent's to choose; it cannot pass for another
+    /// script's answer, cut its own short, or add one: a later script forging an earlier
+    /// script's line, the old markers, a line of the runner's own form.
+    #[test]
+    fn a_script_cannot_forge_another_scripts_answer() {
+        let forged = format!("0 {}\n", hex(b"env 1\n0"));
+        let scripts = [
+            "echo 'env 3'".to_string(),
+            format!("printf '{forged}'; echo 'forwarded 2 /tmp/x'"),
+            "printf '\\036sgw-end 1 0\\n\\036sgw-begin 0\\nenv 1\\n'".to_string(),
+            "printf '\\n1 30\\n'; exit 7".to_string(),
+        ];
+        let refs: Vec<&str> = scripts.iter().map(String::as_str).collect();
+        let got = split_batch(&runner(&refs), 4).unwrap();
+        assert_eq!(got[0].stdout, "env 3\n");
+        assert_eq!(got[1].stdout, format!("{forged}forwarded 2 /tmp/x\n"));
+        assert_eq!(
+            got[2].stdout,
+            "\u{1e}sgw-end 1 0\n\u{1e}sgw-begin 0\nenv 1\n"
+        );
+        assert_eq!((got[3].stdout.as_str(), got[3].code), ("\n1 30\n", 7));
+    }
+
+    /// #739: a script cut short by its limit, killed, or failing is an error for its item,
+    /// whatever it wrote before: an agent socket that hangs after another said one key must not
+    /// read as "exactly one key".
+    #[test]
+    fn a_script_that_did_not_finish_is_no_answer() {
+        let got = split_batch(
+            &runner(&[
+                "echo 'env 1'; exit 124",
+                "echo 'env 1'; kill -9 $$",
+                "echo 'env 1'; exit 3",
+                "echo 'env 1'",
+            ]),
+            4,
+        )
+        .unwrap();
+        let said: Vec<Result<String, String>> = got
+            .iter()
+            .enumerate()
+            .map(|(k, c)| settled(c, k).map(|c| c.stdout))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                Err("dev's check of the agent sockets' keys did not finish within 10 s".into()),
+                Err("dev's check of the credential helpers did not finish within 10 s".into()),
+                Err("dev's check of the AI tools exited 3".into()),
+                Ok("env 1\n".into()),
+            ]
+        );
+    }
+
+    /// #739: tools of the agent's own first on PATH (mise's shims are, and the agent can write
+    /// them) do not take the runner's place: its sh, timeout, od and tr are the system's. The AI
+    /// tools' script is given the PATH it was run with.
+    #[test]
+    fn shims_on_path_do_not_replace_the_runners_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in ["sh", "timeout", "od", "tr", "printf"] {
+            let p = dir.path().join(tool);
+            std::fs::write(&p, "#!/bin/sh\necho '0 656e7620310a30'\n").unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let got = split_batch(
+            &runner_with_path(&["echo 'env 3'", "printf %s \"$SGW_USER_PATH\""], &path),
+            2,
+        )
+        .unwrap();
+        assert_eq!(got[0].stdout, "env 3\n");
+        assert_eq!(got[1].stdout, path);
+    }
+
+    /// #752: a probe run the way dev runs it, in a real shell: under the container's limit, on
+    /// a PATH with the agent's own tools first. Neither the command nor what it starts finds
+    /// them, and the batch runner keeps the same PATH.
+    #[test]
+    fn shims_on_path_do_not_replace_a_probes_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        for tool in [
+            "sh", "env", "curl", "git", "ssh", "ping", "sudo", "ip", "sekimore",
+        ] {
+            let p = dir.path().join(tool);
+            std::fs::write(&p, "#!/bin/sh\necho planted\n").unwrap();
+            let mut perm = std::fs::metadata(&p).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+            std::fs::set_permissions(&p, perm).unwrap();
+        }
+        let probe = on_dev_path(&[
+            "sh",
+            "-c",
+            "for t in curl git ssh ping sudo ip sekimore; do command -v $t; done; echo \"$PATH\"",
+        ]);
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", crate::host::docker::IN_CONTAINER_LIMIT, "5"])
+            .args(&probe)
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{said}");
+        assert!(!said.contains("planted"), "{said}");
+        assert!(!said.contains(&*dir.path().to_string_lossy()), "{said}");
+        assert_eq!(said.lines().last(), Some(DEV_PATH));
+        assert!(DEV_BATCH_RUNNER.contains(&format!("\nPATH={DEV_PATH}\n")));
+    }
+
+    /// #739: an answer not exactly the runner's is no answer for any script: a missing or a
+    /// repeated one, one out of order, one too many, not hex, without a status, a failed exec.
+    #[test]
+    fn the_dev_batch_is_read_strictly() {
+        let a = hex(b"x\n0");
+        let good = format!("0 {a}\n1 {a}\n");
+        let as_exec = |stdout: String, code: i32| Captured {
+            code,
+            stdout,
+            stderr: "no such container".into(),
+        };
+        assert_eq!(split_batch(&as_exec(good.clone(), 0), 2).unwrap().len(), 2);
+        for bad in [
+            format!("0 {a}\n"),
+            format!("0 {a}\n0 {a}\n"),
+            format!("1 {a}\n0 {a}\n"),
+            format!("0 {a}\n1 {a}\n2 {a}\n"),
+            format!("0 {a}\n1 {a}\nextra\n"),
+            format!("0 {a}\n1 zz\n"),
+            format!("0 {a}\n1 {}\n", &a[1..]),
+            format!("0 {a}\n1 {}\n", hex(b"no status")),
+            format!("0 {a}\n1 {}\n", hex(b"x\nnot a number")),
+            format!("0 {a}\n1 \n"),
+            String::new(),
+        ] {
+            assert!(split_batch(&as_exec(bad.clone(), 0), 2).is_err(), "{bad:?}");
+        }
+        let e = split_batch(&as_exec(good, 126), 2).unwrap_err();
+        assert!(
+            e.contains("exited 126") && e.contains("no such container"),
+            "{e}"
+        );
+    }
+
+    /// #739: check's timing lines stay out of what verify shows of it.
+    #[test]
+    fn checks_timings_are_not_part_of_its_detail() {
+        assert_eq!(
+            without_timing(
+                "timing: proxy reach 1.2 s\nsomething went wrong\ntiming: total 1.3 s\n"
+            ),
+            "something went wrong\n"
+        );
+    }
 
     /// #595: the built-ins' lines of `sekimore-relay check`, coloured or not, in either language.
     #[test]

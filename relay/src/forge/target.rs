@@ -100,6 +100,9 @@ pub struct ScopeRule {
     /// #679: `root` is the path's first element only, and `exclude` / `only_under` name what is
     /// below it: a Confluence space key, which can be all digits like the page ids under it
     pub root_first: bool,
+    /// #717: the target admits nothing, and why (for the audit): an exclusion written as a name
+    /// that does not resolve to an item, or a narrowing none of whose names resolves
+    pub closed: Option<String>,
 }
 
 impl ScopeRule {
@@ -116,6 +119,9 @@ impl ScopeRule {
 
     /// Whether the item is in the target; when it is not, why, for the audit and the agent.
     pub fn admits(&self, s: &ItemScope) -> Result<(), String> {
+        if let Some(why) = &self.closed {
+            return Err(why.clone());
+        }
         let at: Vec<usize> = s
             .path
             .iter()

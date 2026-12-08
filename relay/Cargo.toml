@@ -1,6 +1,6 @@
 [package]
 name = "sekimore-relay"
-version = "0.3.2-beta.4"
+version = "0.3.2-beta.8"
 edition = "2021"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -61,6 +61,8 @@ base64 = "0.23"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-native-certs = "0.8"
+# #751: the Ed25519 check of the gateway's sgw-agent signature. In the tree already through rustls
+ring = { version = "0.17", default-features = false }
 # 0.3.0-alpha.4: the Web UI's `/ws` (Issue #493). Without its default features: no client, no
 # handshake code and no TLS — `serve` does the handshake over hyper's upgrade and hands the
 # connection over. futures-util was in the tree already (hyper, reqwest); it is named here for the
@@ -86,6 +88,12 @@ panic = "abort"
 name = "sgw"
 path = "src/bin/sgw.rs"
 required-features = ["host"]
+
+# sgw end to end (#768): only with test-hooks, which keeps sgw off a Mac's real login Keychain
+[[test]]
+name = "sgw"
+path = "tests/sgw.rs"
+required-features = ["host", "test-hooks"]
 
 # the AI's command in the dev container (#257): sekimore-relay agent, with the env file and the
 # token refresh the sekimore wrapper used to do

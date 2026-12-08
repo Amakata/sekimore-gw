@@ -11,6 +11,80 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.8（2026-12-08）
+
+0.3 系列のプレリリース。macOS では承認の鍵がログインキーチェーンに移り、承認がもう一度必要になる。UPGRADING（0.3.2-beta.8）を読む。`pr comments` と `issue comments` の `--last` はこの版のゲートウェイが要る。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では変わらない。
+
+### Security
+
+- **挙動の変更**: macOS では承認の鍵をログインキーチェーンに置き、`/usr/bin/security` で読み書きする。古い `~/.config/sgw/approvals.key` は無視し、すべてをもう一度承認する (#768)
+- 権限のある dev コンテナが届く範囲をドキュメントに書いた (#781)
+
+### Fix
+
+- `sgw recreate`、`restart`、`update --apply` は、sgw が書いたとホストの記録にある雛形と比べる。記録が無いときは、一部が sgw 自身の変更かもしれないと注記する (#782)
+- `pr comments` と `issue comments` は最初のページより先も読み、`--last N` で新しい N 件を読む。`--last` はこの版のゲートウェイが要る。古いゲートウェイでは CLI が終了コード 1 になる (#779)
+- 返信への `pr reply` はスレッドの最初のコメントに付き、ほかの PR のコメントは拒む (#779)
+
+## 0.3.2-beta.7（2026-12-07）
+
+0.3 系列のプレリリース。`sgw update --apply` は、編集した sgw のファイルがあると止まる。移し方、Web UI のポート、コミット署名は UPGRADING（0.3.2-beta.7）を読む。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では変わらない。
+
+### Security
+
+- **挙動の変更**: Web UI は `127.0.0.1` にだけ公開する。ポートを編集していたプロジェクトは `"127.0.0.1:<port>:8080"` と書く。`sgw web` は 127.0.0.1 を開く (#758)
+- **挙動の変更**: コミットの署名はホストの鍵（`relay.signing_key`）だけで行う。dev は鍵を作らず、古い秘密鍵は消す。鍵が無いとコミットは無署名で、`sgw check` が警告し、署名を求めるリポジトリは push を拒む (#761)
+- **挙動の変更**: 隔離を弱める compose の設定はホストの承認が要る（`~/.config/sgw/approvals.key` で署名）。`recreate`、`restart`、`update --apply` が確認し、承認されていない設定は `sgw verify` が FAIL にする (#765)
+- Web UI の Approvals タブが compose の設定とその承認を読むだけで示す (#766)
+
+### Fix
+
+- `sgw verify` は dev の調べを root 所有のディレクトリだけの固定 PATH で動かす (#757)
+- `sgw verify` は dev のネットワークを dev の外のコンテナから調べる (#763)
+- 不安定なテストでビルドが落ちないようにした (#755)
+
+### Enhancement
+
+- **挙動の変更**: sgw のファイルとプロジェクト自身のファイルを分けた。`.sgw-new` は無くなり、変更は `compose.local.yml`、`Dockerfile.local`、`devcontainer.local.json`、`scripts/post-create.local.sh` に置く。編集した sgw のファイルがあると `sgw update --apply` は止まる (#762)
+- **挙動の変更**: `sgw update --migrate` はプロジェクトの編集をどこへ移すかを示し、`--migrate --apply` が書く (#764)
+- dev の `sgw-agent` は署名されたものをゲートウェイから受け取る。古いゲートウェイでは dev が自分のものを使い、そう表示する (#759)
+
+## 0.3.2-beta.6（2026-12-04）
+
+0.3 系列のプレリリース。`sgw update --apply` のあと `sgw.toml` をコミットする。プロジェクトの版の指定が 1 つになってここに入る。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
+
+### Fix
+
+- **挙動の変更**（Jira、Confluence）: `page show` と `issue show` は本文の前にヘッダ行を 1 行出す。Jira の markdown は文中の HTML エンティティを戻す (#747)
+
+### Enhancement
+
+- **挙動の変更**: `sgw.toml` の `[sekimore] version` がゲートウェイ、サイドカー、base の版の唯一の指定になる。`sgw update --apply` が `.devcontainer/` のタグをそこから書くので、そのあと `sgw.toml` をコミットする。指定とずれたファイルは報告する (#740)
+- **挙動の変更**: ゲートウェイが `sgw-agent` を配る。dev コンテナはそれを root 所有で `/opt/sekimore/bin` に入れ、ゲートウェイの版を動かす。入れられなければイメージ内のものを使う (#742)
+- `sgw check` と `sgw verify` は独立した調べを並べて動かす（`verify` は exec が遅い環境で 17 秒が 2 秒）。`--timing` で各段階と合計を stderr に出す。stdout は変わらない (#739)
+
+## 0.3.2-beta.5（2026-12-03）
+
+0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
+
+### Fix
+
+- **挙動の変更**（Confluence）: `page children` と空の結果は行を出す（`(no results)`）。最後の部分は `complete: true` を持つ。CJK のワイルドカード検索にヒントを出す (#711)
+- Jira: どれにも合わない種類名は引用符つきで送る。末尾を過ぎたコメントの offset は断る (#712)
+- **挙動の変更**: `pr list` は GraphQL で表示する項目だけを読む。新設定 `relay.limits.upstream_body_max_bytes`（8 MiB）が GitHub の応答の上限で、超えたら 1 行で断る。panic は 1 行と終了コード 1 (#733)
+- **挙動の変更**: `sgw recreate` と `sgw restart` はゲートウェイのあとサイドカーにも作用し、サイドカーが失敗すると終了コード 1。`--gateway` と `--sidecars` で片側だけ (#734)
+
+### Enhancement
+
+- **挙動の変更**（Confluence）: `page show --format markdown|text|raw`、既定は markdown。対象の外のページと添付は同じ答えで、`page show` は 404 でなく 403 になる (#721)
+- **挙動の変更**（Jira）: `issue show --format markdown|text|raw`、既定は markdown。Jira の標準フィールドを出し、関連する課題は対象に絞る (#728)
+- **挙動の変更**（Confluence）: `page attachments` と `attachment get`。`--json` の添付は新しい形。ファイルは `~/sekimore-files` の下にだけ書く (#719)
+- Jira の `issue attachments` と `attachment get`。共通の上限 `attachment_max` と `attachment` 権限 (#735)
+- Jira と Redmine の `meta` は対象が絞る値を列挙する。フィルタと設定は ID を取る (#722)
+- 組み込みサイドカーはサービスへの呼び出しの間隔を保ち、`Retry-After` を伝える (#725)
+- `relay.redact` は組み込みが返す文の秘密をマスクする。長い文は部分に切る前に、JSON と ADF も。既定はオフ (#723)
+- Confluence の対象はページの木を ID のほかタイトルでも指せる。`/` は区切り、`\/` は文字としての `/` (#724)
+
 ## 0.3.2-beta.4（2026-12-02）
 
 0.3 系列のプレリリース。プロジェクトに求めることはない。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版で挙動が変わる。使っている場合は **挙動の変更** の行を読む。
