@@ -161,6 +161,44 @@ fn an_upgrading_marker_not_at_this_version_fails() {
     );
 }
 
+/// #800: the README's install line names one release, the script and the sgw of the same one:
+/// `releases/latest/` serves the newest stable release's script, older than a prerelease line's.
+/// None when it does; else what is wrong.
+fn install_line_problem(name: &str, text: &str, v: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .find(|l| l.contains("/install.sh | sh"))
+        .map(str::trim);
+    let Some(line) = line else {
+        return Some(format!("{name}: no install.sh line"));
+    };
+    let want = format!(
+        "curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}"
+    );
+    (line != want).then(|| format!("{name}: the install line is\n  {line}\nnot\n  {want}"))
+}
+
+#[test]
+fn the_readmes_install_this_version() {
+    let v = version();
+    for name in ["README.md", "README.ja.md"] {
+        assert_eq!(install_line_problem(name, &read(name), &v), None);
+    }
+}
+
+#[test]
+fn an_install_line_of_another_version_or_latest_fails() {
+    let ok = "```bash\ncurl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v0.3.0-alpha.8/install.sh | sh -s -- --version 0.3.0-alpha.8\n```\n";
+    assert_eq!(install_line_problem("R", ok, V), None);
+    let older = ok.replace("0.3.0-alpha.8", "0.3.0-alpha.7");
+    assert!(install_line_problem("R", &older, V).is_some());
+    let mixed = ok.replacen("v0.3.0-alpha.8", "v0.3.0-alpha.7", 1);
+    assert!(install_line_problem("R", &mixed, V).is_some());
+    let latest = "curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh\n";
+    assert!(install_line_problem("R", latest, V).is_some());
+    assert!(install_line_problem("R", "# no line\n", V).is_some());
+}
+
 #[test]
 fn a_changelog_led_by_another_version_fails() {
     let ok = "# Changelog\n\n## 0.3.0-alpha.8\n\n- x\n\n## 0.3.0-alpha.7\n";

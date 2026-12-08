@@ -21,8 +21,9 @@ TOP=/
 DEFAULT_DIR=/usr/local/bin
 FALLBACK_DIR=/opt/sgw/bin
 PATHS_D=/etc/paths.d
-# The only place releases are taken from, and curl's only protocol (the tests use file://)
-RELEASES_PREFIX=https://github.com/
+# The only place releases are taken from, and curl's only protocol (the tests use file://).
+# Not from the environment: it can come from rc files dev can write (#800)
+RELEASES=https://github.com/Amakata/sekimore-gw/releases
 PROTO="=https"
 # What Docker Desktop shares with containers besides the home: relay/src/host/docker_bin.rs's
 # SHARED_DIRS (a test keeps them the same)
@@ -126,8 +127,7 @@ exposure() {
 }
 
 main() {
-  REPO=${SGW_REPO:-Amakata/sekimore-gw}
-  BASE=${SGW_RELEASES_URL:-https://github.com/$REPO/releases}
+  BASE=$RELEASES
   VERSION=""
   TO="${SGW_INSTALL_DIR:-}"
   ARGS=""
@@ -141,11 +141,6 @@ main() {
     esac
     shift
   done
-  # the environment can come from rc files dev can write (#800)
-  case "$BASE" in
-    "$RELEASES_PREFIX"*) ;;
-    *) die "releases are taken from $RELEASES_PREFIX only, not $BASE" ;;
-  esac
 
   os=$(uname -s); arch=$(uname -m)
   case "$os/$arch" in
@@ -163,6 +158,9 @@ main() {
   fallback=0
   if [ -n "$TO" ]; then
     case "$TO" in /*) ;; *) die "--to takes an absolute path: $TO" ;; esac
+    # what is checked is the path resolved; what sudo writes to must be the same one, and a
+    # `..` after a part that does not exist yet would be followed by mkdir, not by the check
+    case "$TO/" in */./*|*/../*) die "--to takes a path without . or .. in it: $TO" ;; esac
     TO=$(physical "$TO")
     why=$(exposure "$TO")
     if [ -n "$why" ]; then

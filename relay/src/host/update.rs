@@ -641,14 +641,14 @@ pub fn upgrading_url(version: &str, lang: &str) -> String {
     format!("https://github.com/Amakata/sekimore-gw/blob/v{version}/{file}")
 }
 
-/// install.sh of one release, for that release. Never `releases/latest/download/`: that is the
-/// newest stable release's script, which during a prerelease line is an older one (before
-/// 0.3.2-beta.9 it installed into the home, #800); and without `--version` it takes the newest
-/// stable sgw. `-q` first: curl reads no `~/.curlrc`, which dev can write.
+/// install.sh of this sgw's release, installing `version`. Never `releases/latest/download/`:
+/// that is the newest stable release's script, which during a prerelease line is an older one;
+/// nor the script of `version`, which for one before 0.3.2-beta.9 installs into the home
+/// (#800). `-q` first: curl reads no `~/.curlrc`, which dev can write.
 pub fn install_cmd(version: &str) -> String {
     let v = version.trim_start_matches('v');
     format!(
-        "curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}"
+        "curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{VERSION}/install.sh | sh -s -- --version {v}"
     )
 }
 

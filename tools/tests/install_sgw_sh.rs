@@ -131,8 +131,8 @@ impl Fixture {
             format!("PATHS_D={}\n", paths_d.display()),
         );
         set(
-            "RELEASES_PREFIX=https://github.com/\n",
-            "RELEASES_PREFIX=file:///\n".into(),
+            "RELEASES=https://github.com/Amakata/sekimore-gw/releases\n",
+            format!("RELEASES=file://{}\n", root.join("rel").display()),
         );
         set("PROTO=\"=https\"\n", "PROTO=\"=file\"\n".into());
         if darwin {
@@ -162,11 +162,7 @@ impl Fixture {
             .args(args)
             .env_clear()
             .env("PATH", path)
-            .env("HOME", &self.home)
-            .env(
-                "SGW_RELEASES_URL",
-                format!("file://{}", self.root.join("rel").display()),
-            );
+            .env("HOME", &self.home);
         for (k, v) in env {
             c.env(k, v);
         }
@@ -417,23 +413,53 @@ fn a_link_named_with_to_is_resolved_once() {
     );
 }
 
-/// Releases are taken from github.com only: a URL elsewhere in the environment is refused.
+/// Releases come from sekimore-gw's own Releases only: the environment (another host, another
+/// repository on github.com) names none.
 #[test]
-fn releases_elsewhere_are_refused() {
+fn the_environment_names_no_other_releases() {
     let f = Fixture::new(false, false);
     f.root_owned_default();
     let out = f.run(
         &[],
         "/usr/bin:/bin",
-        &[("SGW_RELEASES_URL", "https://example.com/releases")],
+        &[
+            ("SGW_RELEASES_URL", "https://example.com/releases"),
+            ("SGW_REPO", "attacker/fork"),
+            ("UNLOCK", f.default_dir.to_str().unwrap()),
+        ],
     );
     let said = text(&out);
-    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(out.status.success(), "{said}");
     assert!(
-        said.contains("releases are taken from file:/// only"),
+        said.contains(&format!("install-sgw: file://{}/rel/", f.root.display())),
         "{said}"
     );
-    assert_eq!(f.sudo_calls(), "");
+    assert!(!said.contains("example.com"), "{said}");
+    assert!(!said.contains("attacker"), "{said}");
+}
+
+/// `--to` with `.` or `..` is refused before anything: the check would judge the path as
+/// resolved while mkdir follows `..` after a part that is not there yet.
+#[test]
+fn a_to_with_dot_dot_is_refused() {
+    let f = Fixture::new(false, false);
+    f.root_owned_default();
+    for to in [
+        format!("{}/nx/../../../home/.local/bin", f.default_dir.display()),
+        format!("{}/./x", f.default_dir.display()),
+        format!("{}/..", f.default_dir.display()),
+    ] {
+        let out = f.run(
+            &["--to", &to],
+            "/usr/bin:/bin",
+            &[("UNLOCK", f.default_dir.to_str().unwrap())],
+        );
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(1), "{to}: {said}");
+        assert!(said.contains("without . or .. in it"), "{said}");
+        assert_eq!(f.sudo_calls(), "", "{to}");
+        assert!(!f.home.join(".local").exists(), "{to}");
+    }
 }
 
 /// The script's list of what Docker Desktop shares is sgw's (relay/src/host/docker_bin.rs,
