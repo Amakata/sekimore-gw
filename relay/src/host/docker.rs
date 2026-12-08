@@ -14,6 +14,8 @@ use anyhow::{bail, Context};
 
 use crate::i18n::tf;
 
+use super::docker_bin::{self, DockerBin};
+
 pub const GATEWAY: &str = "sekimore-gw";
 pub const DEV: &str = "dev";
 /// #329: the forge relay sidecars a project's compose may declare, each on the gateway's image.
@@ -452,41 +454,84 @@ struct Stack {
 }
 
 pub struct Docker {
-    bin: String,
+    /// #790: the docker to run and how, or why there is none. Said when docker is first
+    /// needed, so a command that needs none still runs
+    bin: Result<DockerBin, String>,
     pub compose_dir: PathBuf,
 }
 
 impl Docker {
     pub fn new(compose_dir: PathBuf) -> Self {
         Docker {
-            bin: "docker".to_string(),
+            bin: docker_bin::resolve(),
             compose_dir,
         }
     }
 
-    fn cmd(&self) -> Command {
-        let mut c = Command::new(&self.bin);
+    /// #790: which docker, Compose plugin and daemon are used, for `sgw check`; Err why none is.
+    pub fn describe(&self) -> Result<String, String> {
+        self.bin
+            .as_ref()
+            .map(DockerBin::describe)
+            .map_err(Clone::clone)
+    }
+
+    /// The docker run, for messages.
+    fn bin(&self) -> String {
+        match &self.bin {
+            Ok(b) => b.path.display().to_string(),
+            Err(_) => "docker".to_string(),
+        }
+    }
+
+    /// docker with `args`. #790: never one found on PATH; with no Docker configuration of the
+    /// user's (an empty one of root's), the system's PATH, and the daemon read once; `compose`
+    /// through the plugin judged trusted, by its path when docker would not find it.
+    fn command<S: AsRef<std::ffi::OsStr>>(&self, args: &[S]) -> anyhow::Result<Command> {
+        let bin = self.bin.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let compose = args.first().is_some_and(|a| a.as_ref() == "compose");
+        let mut c = match (&bin.compose, compose) {
+            (Err(e), true) => bail!("{e}"),
+            (Ok(docker_bin::Compose::Plugin(p)), true) => {
+                // standalone: the plugin takes compose's arguments without the word
+                let mut c = Command::new(p);
+                c.args(&args[1..]);
+                c
+            }
+            _ => {
+                let mut c = Command::new(&bin.path);
+                c.args(args);
+                c
+            }
+        };
+        // a build (buildx, `compose build`) would need a DOCKER_CONFIG it can write; sgw builds
+        // nothing today, so root's empty one is given
+        c.env("DOCKER_CONFIG", &bin.config)
+            .env("DOCKER_HOST", &bin.host)
+            .env("PATH", docker_bin::CHILD_PATH)
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_TLS_VERIFY")
+            .env_remove("DOCKER_CERT_PATH");
         // The Docker CLI's "What's next: Try Docker Debug…" hint after `docker exec` landed in
         // the middle of relay:verify's output (base #102)
         c.env("DOCKER_CLI_HINTS", "false");
         // never the project as the working directory: a `provider:` of type `sh` runs
         // `./compose` from it, and dev can write there. Every path sgw gives docker is absolute
         c.current_dir("/");
-        c
+        Ok(c)
     }
 
     /// Runs docker with the output captured; the error carries stderr.
     fn out(&self, args: &[&str]) -> anyhow::Result<String> {
         let o = self
-            .cmd()
-            .args(args)
+            .command(args)?
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("run {} {}", self.bin, args.join(" ")))?;
+            .with_context(|| format!("run {} {}", self.bin(), args.join(" ")))?;
         if !o.status.success() {
             bail!(
                 "{} {} failed: {}",
-                self.bin,
+                self.bin(),
                 args.join(" "),
                 String::from_utf8_lossy(&o.stderr).trim()
             );
@@ -661,8 +706,7 @@ impl Docker {
     /// not the person's to read.
     pub fn run_capture(&self, args: &[String], input: Option<&[u8]>) -> anyhow::Result<Captured> {
         let mut child = self
-            .cmd()
-            .args(args)
+            .command(args)?
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -671,7 +715,7 @@ impl Docker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("run {} {}", self.bin, args.join(" ")))?;
+            .with_context(|| format!("run {} {}", self.bin(), args.join(" ")))?;
         if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
             // a command that refuses before reading closes its end: its exit status says so
             let _ = stdin.write_all(input);
@@ -687,10 +731,9 @@ impl Docker {
     /// Runs docker with the terminal inherited; the exit status is the result.
     pub fn run(&self, args: &[String]) -> anyhow::Result<i32> {
         let st = self
-            .cmd()
-            .args(args)
+            .command(args)?
             .status()
-            .with_context(|| format!("run {} {}", self.bin, args.join(" ")))?;
+            .with_context(|| format!("run {} {}", self.bin(), args.join(" ")))?;
         Ok(st.code().unwrap_or(1))
     }
 
@@ -806,11 +849,10 @@ impl Docker {
         let mut args: Vec<String> = vec!["exec".into(), "-i".into(), cid.into()];
         args.extend(argv.iter().cloned());
         let mut child = self
-            .cmd()
-            .args(&args)
+            .command(&args)?
             .stdin(Stdio::piped())
             .spawn()
-            .with_context(|| format!("run {} exec", self.bin))?;
+            .with_context(|| format!("run {} exec", self.bin()))?;
         {
             let mut stdin = child.stdin.take().context("no stdin on docker exec")?;
             // A relay that refuses before reading (store not initialised, wrong state) closes
@@ -837,11 +879,10 @@ impl Docker {
         args.push(cid.into());
         args.extend(argv.iter().cloned());
         let o = self
-            .cmd()
-            .args(&args)
+            .command(&args)?
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("run {} exec", self.bin))?;
+            .with_context(|| format!("run {} exec", self.bin()))?;
         Ok(Captured {
             code: o.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -905,14 +946,12 @@ impl Docker {
 
     /// docker with `args`, its output thrown away, killed if it is still running after `limit`.
     fn quietly_within(&self, args: &[&str], limit: std::time::Duration) {
-        let Ok(mut child) = self
-            .cmd()
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+        let Ok(Ok(mut child)) = self.command(args).map(|mut c| {
+            c.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        }) else {
             return;
         };
         let started = std::time::Instant::now();
@@ -961,8 +1000,7 @@ impl Docker {
         use std::sync::Arc;
         use std::time::Instant;
         let mut child = self
-            .cmd()
-            .args(args)
+            .command(args)?
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -971,7 +1009,7 @@ impl Docker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("run {} {}", self.bin, args[0]))?;
+            .with_context(|| format!("run {} {}", self.bin(), args[0]))?;
         if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
             // a few kilobytes, within a pipe's buffer; a client that went away early says so
             // in its exit status, not in an EPIPE here
@@ -1071,7 +1109,7 @@ impl Docker {
             {
                 return Ok(None);
             }
-            bail!("{} cp {cid}:{path} failed: {}", self.bin, err.trim());
+            bail!("{} cp {cid}:{path} failed: {}", self.bin(), err.trim());
         }
         Ok(file_in_tar(&tar))
     }
@@ -1378,7 +1416,7 @@ impl Docker {
             println!("before:  {}", self.inspect(&st.gateway, "{{.Image}}")?);
             let rc = self.run(&["pull".into(), image.clone()])?;
             if rc != 0 {
-                bail!("docker pull {image} failed");
+                bail!(tf("sgw.docker.pull_failed", &[("image", image.as_str())]));
             }
             pulled.push(image.clone());
             // #632: `--remove-orphans` takes away the containers of this compose project whose
@@ -1669,8 +1707,8 @@ impl Docker {
     /// `docker exec <cid> <argv…>` with nothing attached; the exit code, None when docker did
     /// not run.
     fn exec_status(&self, cid: &str, argv: &[&str]) -> Option<i32> {
-        self.cmd()
-            .arg("exec")
+        self.command(&["exec"])
+            .ok()?
             .arg(cid)
             .args(argv)
             .stdin(Stdio::null())
