@@ -26,7 +26,7 @@ pub enum Actor {
 }
 
 impl Actor {
-    fn as_str(&self) -> &'static str {
+    pub(crate) fn as_str(&self) -> &'static str {
         match self {
             Actor::Agent => "agent-via-gateway",
             Actor::Operator => "operator",

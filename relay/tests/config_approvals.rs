@@ -110,3 +110,56 @@ fn a_stale_version_or_a_bad_configuration_is_refused() {
     let (text, _) = materialize(dir.path());
     assert_eq!(text, "");
 }
+
+/// A row no sgw wrote with the largest version there is: the next approval is refused and says
+/// how to take the row away, which `remove` does.
+#[test]
+fn a_version_that_cannot_be_followed_is_refused_with_the_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("security_gateway.db");
+    let (code, _, err) = add(dir.path(), 1, "allow_domains: []\n");
+    assert_eq!(code, 0, "{err}");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO config_versions VALUES (?1, 'x', 'ab', 'y', 't', 'dev', 'p')",
+            [i64::MAX],
+        )
+        .unwrap();
+    let (code, _, err) = add(dir.path(), 2, "allow_domains: [a.example.com]\n");
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(&format!(
+            "sekimore-relay config-approvals remove --version {}",
+            i64::MAX
+        )),
+        "{err}"
+    );
+    let out = relay()
+        .args([
+            "config-approvals",
+            "remove",
+            "--version",
+            &i64::MAX.to_string(),
+            "--db",
+        ])
+        .arg(&db)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let (code, _, err) = add(dir.path(), 2, "allow_domains: [a.example.com]\n");
+    assert_eq!(code, 0, "{err}");
+}
+
+/// An audit log that cannot be opened records nothing.
+#[test]
+fn an_audit_log_that_cannot_be_opened_records_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    // the audit log's path is a directory
+    std::fs::create_dir_all(dir.path().join("relay/audit.jsonl")).unwrap();
+    let (code, _, err) = add(dir.path(), 1, "allow_domains: []\n");
+    assert_eq!(code, 1);
+    assert!(err.contains("open the audit log"), "{err}");
+    let (text, _) = materialize(dir.path());
+    assert_eq!(text, "");
+}

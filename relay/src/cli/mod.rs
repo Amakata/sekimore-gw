@@ -250,6 +250,13 @@ pub enum ConfigApprovalsAction {
         #[arg(long, default_value = crate::gateway::approvals::DEFAULT_AUDIT, help = t("cli.approvals.audit"))]
         audit: PathBuf,
     },
+    #[command(about = t("cli.config_approvals.remove"))]
+    Remove {
+        #[arg(long, help = t("cli.config_approvals.version"))]
+        version: i64,
+        #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
+        db: PathBuf,
+    },
     #[command(about = t("cli.config_approvals.materialize"))]
     Materialize {
         #[arg(long, default_value = crate::gateway::approvals::DEFAULT_DB, help = t("cli.approvals.db"))]
@@ -378,6 +385,7 @@ pub async fn run(cli: Cli) -> i32 {
                     &project,
                     std::io::stdin(),
                 ),
+                ConfigApprovalsAction::Remove { version, db } => cv::cmd_remove(&db, version),
                 ConfigApprovalsAction::Materialize { db, out, state } => {
                     cv::cmd_materialize(&db, &out, &state)
                 }

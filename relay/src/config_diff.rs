@@ -268,6 +268,11 @@ fn lines_of(old: &Value, new: &Value, hide: &dyn Fn(&str) -> String) -> BTreeSet
                         Some(Leaf::One(v)) => {
                             out.insert(format!("{sign} {p}: {}", hide_(&v.to_string())));
                         }
+                        // an empty list is a value of its own: `tags: []` is not the key left
+                        // out, which takes the default (`["*"]`)
+                        Some(Leaf::List(items)) if items.is_empty() => {
+                            out.insert(format!("{sign} {p}: []"));
+                        }
                         Some(Leaf::List(items)) => {
                             for i in items {
                                 out.insert(format!("{sign} {p}: {}", hide_(i)));
@@ -338,6 +343,32 @@ mod tests {
         );
         let twice = "allow_domains: [a.example.com, b.example.com, b.example.com]\n";
         assert_eq!(d(Some(old), twice).len(), 1);
+    }
+
+    /// `[]` is not a key left out (a repository's `tags: []` is no tag; without the key it is
+    /// the project's, `["*"]`): either way round it is a line, beside any other change.
+    #[test]
+    fn an_empty_list_against_a_key_left_out_is_a_change() {
+        let with = "allow_domains: [a.example.com]\nrelay:\n  repos:\n    - name: o/r\n      tags: []\n      push: []\n";
+        let without =
+            "allow_domains: [a.example.com, b.example.com]\nrelay:\n  repos:\n    - name: o/r\n";
+        assert_eq!(
+            d(Some(with), without),
+            [
+                "+ allow_domains: \"b.example.com\"",
+                "- relay.repos[0].push: []",
+                "- relay.repos[0].tags: []",
+            ]
+        );
+        let back = d(Some(without), with);
+        assert!(
+            back.contains(&"+ relay.repos[0].tags: []".to_string()),
+            "{back:?}"
+        );
+        assert!(
+            back.contains(&"+ relay.repos[0].push: []".to_string()),
+            "{back:?}"
+        );
     }
 
     #[test]
