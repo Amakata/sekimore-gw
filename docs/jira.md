@@ -220,7 +220,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 
   No value (`Reviewer=`) sends `null` (clears it), except to a text field. A value that reads as a
   JSON object or list (`Team={"id": "10401"}`) is sent as it is, except to an issue field, which
-  takes a key only.
+  takes a key only. A cascading select takes JSON (`{"value": "Parent", "child": {"value": "Child"}}`).
 - A custom field in `fields` is no longer shown by `issue show` through the generic path (its raw
   value could be an issue key outside the target); name it in `read_fields` to see it.
 
@@ -455,7 +455,7 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | `--version` | `GET /rest/api/3/project/{key}/versions` (`id`, `name`) | the same on `/2` |
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components` (`id`, `name`) | the same on `/2` |
 | Rich-text custom fields (`update` of a `customfield_…`) | `GET /rest/api/3/field` (`schema.custom` `…:textarea`: sent in ADF) | not used |
-| `read_fields`; `--set` by name (#720) | `GET /rest/api/3/field` (`id`, `name`, `untranslatedName`, `schema`: `type`, `items`, `custom`) | `GET /rest/api/2/field` |
+| `read_fields`; `--set` of a custom field, by name or id (#720) | `GET /rest/api/3/field` (`id`, `name`, `untranslatedName`, `schema`: `type`, `items`, `custom`) | `GET /rest/api/2/field` |
 | The issues custom fields name (#720) | `POST /rest/api/3/search/jql` (`<target> AND issuekey in (…)`) | `POST /rest/api/2/search` |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | Show: the related issues in the target | `POST /rest/api/3/search/jql` (`<target> AND id in (…)`) | `POST /rest/api/2/search` |

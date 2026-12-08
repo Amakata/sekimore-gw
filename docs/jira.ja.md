@@ -203,6 +203,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 
   値なし（`Reviewer=`）は `null` を送る（消す）。テキストフィールドは除く。JSON のオブジェクトか
   リストに読める値（`チーム={"id": "10401"}`）はそのまま送る。課題フィールドはキーだけを受ける。
+  連動選択（cascading select）は JSON で渡す（`{"value": "Parent", "child": {"value": "Child"}}`）。
 - `fields` のカスタムフィールドは、`issue show` で汎用の形では出さなくなった（生の値がターゲット外の
   課題キーでありうるため）。見るには `read_fields` に挙げる。
 
@@ -403,7 +404,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 | `--version` | `GET /rest/api/3/project/{key}/versions`（`id`、`name`） | `/2` で同じ |
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components`（`id`、`name`） | `/2` で同じ |
 | リッチテキストのカスタムフィールド（`customfield_…` の `update`） | `GET /rest/api/3/field`（`schema.custom` が `…:textarea` なら ADF で送る） | 使わない |
-| `read_fields`、名前での `--set`（#720） | `GET /rest/api/3/field`（`id`、`name`、`untranslatedName`、`schema`: `type`、`items`、`custom`） | `GET /rest/api/2/field` |
+| `read_fields`、カスタムフィールドの `--set`（名前でも id でも、#720） | `GET /rest/api/3/field`（`id`、`name`、`untranslatedName`、`schema`: `type`、`items`、`custom`） | `GET /rest/api/2/field` |
 | カスタムフィールドが指す課題（#720） | `POST /rest/api/3/search/jql`（`<ターゲット> AND issuekey in (…)`） | `POST /rest/api/2/search` |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | 表示: ターゲット内の関連課題 | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |

@@ -453,6 +453,8 @@ pub fn write(kind: &Kind, value: &str, cloud: bool) -> Result<Value, String> {
             .collect::<Result<Vec<_>, _>>()
             .map(Value::Array),
         (_, Some(v)) => Ok(v),
+        // not made from a schema today; were it, its keys could not be held to the target here
+        (Kind::Array(k), None) if k.issue() => Err("takes one issue key (OPS-12)".into()),
         (Kind::Array(k), None) if **k != Kind::Sprint => {
             Ok(Value::Array(vec![one(k, value, cloud)?]))
         }
