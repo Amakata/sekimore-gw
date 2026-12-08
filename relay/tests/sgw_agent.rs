@@ -227,3 +227,135 @@ async fn the_verify_api_probe_renews_an_expired_token_as_dev_would() {
     let audit = std::fs::read_to_string(&f.audit_path).unwrap();
     assert!(audit.contains("\"client_label\":\"sgw-verify\""), "{audit}");
 }
+
+/// #778: `pr comments --last` as the agent runs it: the newest comment, with the id `pr reply`
+/// takes, and the line that says there are older ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr_comments_last_prints_the_newest() {
+    let f = start_api(project_case_a(&["pr:read"]), BootstrapMode::Auto, true).await;
+    let a = agent(f.addr, &format!("SEKIMORE_TOKEN={}\n", f.token));
+    let number = PAGED_PRS.start() + 150;
+    let n = number.to_string();
+    let args = [
+        "pr",
+        "comments",
+        "--repo",
+        "LibOrg/awesome-lib",
+        "--number",
+        &n,
+    ];
+    let (code, out, err) = run(&a.env_file, &[], &[&args[..], &["--last", "1"]].concat()).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    let id = paged_comment_id(number, 150);
+    assert!(out.contains(&format!("src/main.rs:150  #{id}")), "{out}");
+    assert!(
+        out.contains("this is the newest 1 of each kind; read further with --last"),
+        "{out}"
+    );
+    // --json keeps its array on stdout, and says what was left out on stderr
+    let (code, out, err) = run(
+        &a.env_file,
+        &[],
+        &[&args[..], &["--last", "1", "--json"]].concat(),
+    )
+    .await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    let raw: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(raw.as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(raw[0]["id"], id);
+    assert!(
+        err.contains("more on GitHub: this is the newest 1 of each kind"),
+        "{err}"
+    );
+    // and the two ends cannot be asked for at once
+    let (code, _, err) = run(
+        &a.env_file,
+        &[],
+        &[&args[..], &["--last", "1", "--limit", "5"]].concat(),
+    )
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("cannot be used with"), "{err}");
+}
+
+/// A gateway that answers every call the way one before #778 answers `pr comments`: ok, the
+/// oldest comments, and no `window`. It knows nothing of `last`, which is what such a gateway
+/// does with a field it does not know.
+async fn gateway_before_778() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // headers, then as much body as Content-Length says
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())?
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= len {
+                            break;
+                        }
+                    }
+                }
+                let answer = serde_json::json!({"ok": true, "number": 6150, "raw": [],
+                    "message": "2026-09-18 alice  src/main.rs:1  #61500001\n  line comment 1"})
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    addr
+}
+
+/// #778: such a gateway would print the oldest comments as the newest. The agent refuses to
+/// show them and says what the gateway needs; without `--last` the same answer is printed as it
+/// always was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn last_against_a_gateway_that_predates_it_is_refused() {
+    let addr = gateway_before_778().await;
+    let a = agent(addr, &format!("SEKIMORE_TOKEN=skm_{}\n", "1".repeat(64)));
+    let args = [
+        "pr",
+        "comments",
+        "--repo",
+        "LibOrg/awesome-lib",
+        "--number",
+        "6150",
+    ];
+    let (code, out, err) = run(&a.env_file, &[], &[&args[..], &["--last", "5"]].concat()).await;
+    assert_eq!(code, 1, "stdout: {out}\nstderr: {err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains(
+            "the gateway doesn't support --last; it needs sekimore-gw 0.3.2-beta.8 or later"
+        ),
+        "{err}"
+    );
+    let (code, out, err) = run(&a.env_file, &[], &args).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(out.contains("line comment 1"), "{out}");
+}
