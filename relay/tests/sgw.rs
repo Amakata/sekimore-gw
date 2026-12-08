@@ -121,6 +121,19 @@ if [ "$1" = run ]; then case "$*" in *" approvals "*)
   esac
   exit 0 ;;
 esac; fi
+# #793: the configurations' one-shot container: the real relay (FAKE_RELAY) on a database of the
+# fixture's ({log}.db, the audit log beside it); FAKE_NO_CONFIG_APPROVALS: an image without it
+if [ "$1" = run ]; then case "$*" in *" config-approvals "*)
+  [ -n "${{FAKE_NO_CONFIG_APPROVALS:-}}" ] && {{ echo "error: unrecognized subcommand 'config-approvals'" >&2; exit 2; }}
+  a=(); seen=
+  for x in "$@"; do
+    if [ -n "$seen" ]; then
+      case "$x" in /data/security_gateway.db) x="{log}.db" ;; /data/relay/audit.jsonl) x="{log}.audit/audit.jsonl" ;; esac
+      a+=("$x")
+    elif [ "$x" = config-approvals ]; then seen=1; fi
+  done
+  exec "$FAKE_RELAY" config-approvals "${{a[@]}}" ;;
+esac; fi
 # #760: a probe container in dev's network (`docker run … sh -c <script> sh <args>`). Its stdin
 # is logged. With FAKE_FULL the network behaves: the relay answers at the gateway's address
 # (172.18.0.2) on the port the gateway reports, for the host key it holds and dev's key and
@@ -385,6 +398,10 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         // #768: the key in its file, as off macOS; never the login Keychain of a Mac running
         // these tests. `keychain()` puts a fake one in
         .env("SGW_TEST_KEYSTORE", "file")
+        // #793: the gateway's side of the configurations, run for real by the fake docker
+        .env("FAKE_RELAY", env!("CARGO_BIN_EXE_sekimore-relay"))
+        // a gateway image from before it, unless a test of #793 says otherwise (`config_cmd`)
+        .env("FAKE_NO_CONFIG_APPROVALS", "1")
         .current_dir(&f.project)
         .args(args);
     c
@@ -412,7 +429,7 @@ fn check_runs_the_relay_in_the_gateway_without_a_pty_when_piped() {
     );
     assert!(!log.contains("other9"), "{log}");
     assert!(
-        log.contains("exec -i cid123 sekimore-relay check\n"),
+        log.contains("exec -i cid123 sekimore-relay check --config /etc/sekimore/config.yml\n"),
         "{log}"
     );
     // the Docker CLI's hints are off on every call (base #102)
@@ -427,14 +444,16 @@ fn colour_is_decided_on_the_host() {
     let f = fixture();
     let out = sgw(&f, &["check"]).env("NO_COLOR", "1").output().unwrap();
     assert!(out.status.success());
-    assert!(log(&f).contains("exec -i -e NO_COLOR=1 cid123 sekimore-relay check\n"));
+    assert!(log(&f).contains(
+        "exec -i -e NO_COLOR=1 cid123 sekimore-relay check --config /etc/sekimore/config.yml\n"
+    ));
     let f = fixture();
     let out = sgw(&f, &["check"])
         .env("SEKIMORE_COLOR", "always")
         .output()
         .unwrap();
     assert!(out.status.success());
-    assert!(log(&f).contains("exec -i -e SEKIMORE_COLOR=always cid123 sekimore-relay check\n"));
+    assert!(log(&f).contains("exec -i -e SEKIMORE_COLOR=always cid123 sekimore-relay check --config /etc/sekimore/config.yml\n"));
 }
 
 #[test]
@@ -2746,7 +2765,11 @@ fn update_keeps_the_debian_a_project_is_on() {
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{stdout}");
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert!(
             stdout.contains(&format!("base: 0.2.80{suffix} → {version}{suffix}")),
             "{stdout}"
@@ -8613,4 +8636,300 @@ fn a_project_on_0_3_1_no_sgw_recorded_here_is_compared_with_this_version_and_say
     ] {
         assert!(stderr.contains(l), "{l}: {stderr}");
     }
+}
+
+// ---- #793: config.yml is a request ------------------------------------------------------------
+
+/// `sgw <args>` against a stack of sgw's own files and nothing unsafe, the project's config.yml
+/// being `config`.
+fn config_cmd(f: &Fixture, args: &[&str], config: &str) -> Command {
+    let dir = f.project.join(".devcontainer/config");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yml"), config).unwrap();
+    let mut c = unsafe_cmd(f, args, "baseline.json");
+    c.env_remove("FAKE_NO_CONFIG_APPROVALS");
+    c
+}
+
+/// The gateway's newest configuration in the fake's database: (version, text), as the gateway
+/// would run it.
+fn running_config(f: &Fixture) -> Option<(i64, String)> {
+    let out = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+        .args(["config-approvals", "current", "--json", "--db"])
+        .arg(format!("{}.db", f.log.display()))
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    v.get("version")
+        .map(|n| (n.as_i64().unwrap(), v["text"].as_str().unwrap().to_string()))
+}
+
+/// The value after `--approve-config` in what sgw said.
+fn approve_config_arg(said: &str) -> String {
+    // the last one: the step to take (a refusal names the value it was given first)
+    let at = said.rfind("--approve-config ").expect(said) + "--approve-config ".len();
+    said[at..]
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+const CFG_A: &str =
+    "allow_domains:\n  - a.example.com\nproxy:\n  upstream_proxy_password: hunter2\n";
+const CFG_B: &str = "# dev added one\nallow_domains:\n  - a.example.com\n  - b.example.com\nproxy:\n  upstream_proxy_password: hunter2\n";
+
+/// First start: nothing approved. Without a terminal, `sgw restart` shows the whole file, says
+/// how to approve, and changes nothing. With `--approve-config`, exactly that file is recorded
+/// and the gateway restarted to run it.
+#[test]
+fn config_first_start_is_asked_whole_and_approval_records_exactly_the_file() {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    for l in [
+        "config.yml changes the configuration the gateway runs (",
+        "the gateway runs no approved configuration yet",
+        "  + allow_domains: \"a.example.com\"\n",
+        "  + proxy.upstream_proxy_password: (hidden ",
+        "Nothing was done. Approve it with: sgw restart --approve-config ",
+    ] {
+        assert!(stderr.contains(l), "{l}: {stderr}");
+    }
+    assert!(!stderr.contains("hunter2"), "a secret shown: {stderr}");
+    assert!(!log(&f).contains("restart cid123"), "{}", log(&f));
+    assert_eq!(running_config(&f), None);
+
+    let sha = approve_config_arg(&stderr);
+    assert_eq!(sha.len(), 24);
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("Configuration approved as version 1"),
+        "{stdout}"
+    );
+    assert_eq!(running_config(&f), Some((1, CFG_A.to_string())));
+    // recorded before the gateway was restarted, which then runs it
+    let log = log(&f);
+    let add = log.find(" config-approvals add ").expect(&log);
+    assert!(add < log.find("restart cid123").expect(&log), "{log}");
+    // audited, with the keys and no value
+    let audit = std::fs::read_to_string(format!("{}.audit/audit.jsonl", f.log.display())).unwrap();
+    assert!(audit.contains("config_approval"), "{audit}");
+    assert!(!audit.contains("hunter2"), "{audit}");
+
+    // nothing changed since: nothing asked, nothing recorded
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("config.yml changes"), "{stderr}");
+    assert!(!crate::log(&f).contains(" config-approvals add "));
+}
+
+/// dev edits config.yml: nothing changes until the host approves, and what is asked is only
+/// what changed. A comment is not a change.
+#[test]
+fn config_edited_by_dev_changes_nothing_until_approved() {
+    let f = fixture();
+    let sha = {
+        let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+        approve_config_arg(&text(&out).1)
+    };
+    assert!(
+        config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fresh_log(&f);
+
+    let out = config_cmd(&f, &["recreate", "--no-unlock"], CFG_B)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let shown: Vec<&str> = stderr.lines().filter(|l| l.starts_with("  ")).collect();
+    assert_eq!(shown, ["  + allow_domains: \"b.example.com\""], "{stderr}");
+    assert!(
+        stderr.contains("sgw recreate --no-unlock --approve-config "),
+        "{stderr}"
+    );
+    assert!(!log(&f).contains(" up -d"), "{}", log(&f));
+    assert_eq!(running_config(&f), Some((1, CFG_A.to_string())));
+
+    // another sha than this file's: refused, nothing recorded
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_B)
+        .output()
+        .unwrap();
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("is not this config.yml"), "{stderr}");
+    assert_eq!(running_config(&f).unwrap().0, 1);
+
+    // approved: exactly the file shown becomes version 2
+    let sha_b = approve_config_arg(&stderr);
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha_b], CFG_B)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(running_config(&f), Some((2, CFG_B.to_string())));
+}
+
+/// A configuration that either of the gateway's readers refuses cannot be approved.
+#[test]
+fn config_a_reader_refuses_is_not_approved() {
+    let f = fixture();
+    let out = config_cmd(
+        &f,
+        &["restart", "--approve-config", "0".repeat(24).as_str()],
+        "relay:\n  no_such_key: 1\n",
+    )
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("cannot be approved, the gateway would refuse it"),
+        "{stderr}"
+    );
+    assert_eq!(running_config(&f), None);
+}
+
+/// A row this host did not sign (dev mounted the volume elsewhere and wrote one), and an older
+/// approved version put back as the newest, are not what the gateway may run: the whole file is
+/// asked again.
+#[test]
+fn config_a_row_not_approved_here_or_rolled_back_is_asked_again() {
+    let f = fixture();
+    let db = format!("{}.db", f.log.display());
+    let add = |version: &str, text: &str| {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+            .args(["config-approvals", "add", "--version", version])
+            .args(["--sha256", &sha256_hex(text), "--mac", &"ab".repeat(32)])
+            .args(["--by", "dev", "--project", "proj", "--db", &db])
+            .arg("--audit")
+            .arg(f._tmp.path().join("audit.jsonl"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    };
+    add("1", CFG_A);
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("was not approved on this host"), "{stderr}");
+    assert!(
+        stderr.contains("  + allow_domains: \"a.example.com\""),
+        "{stderr}"
+    );
+
+    // approved here as 2, then 3; then 3 is taken away: 2 is signed, but not the last approved
+    let sha = approve_config_arg(&stderr);
+    assert!(
+        config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = config_cmd(&f, &["restart"], CFG_B).output().unwrap();
+    let sha_b = approve_config_arg(&text(&out).1);
+    assert!(
+        config_cmd(&f, &["restart", "--approve-config", &sha_b], CFG_B)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(running_config(&f).unwrap().0, 3);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM config_versions WHERE version = 3", [])
+        .unwrap();
+    let out = config_cmd(&f, &["restart"], CFG_B).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("holds version 2, not version 3 that this host approved last"),
+        "{stderr}"
+    );
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex_of(&Sha256::digest(text.as_bytes()))
+}
+
+/// `restart --sidecars` with a new configuration restarts the gateway too, which runs it.
+#[test]
+fn config_changed_restarts_the_gateway_even_with_sidecars_only() {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart", "--sidecars"], CFG_A)
+        .output()
+        .unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    fresh_log(&f);
+    let out = config_cmd(
+        &f,
+        &["restart", "--sidecars", "--approve-config", &sha],
+        CFG_A,
+    )
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(
+        stdout.contains("The configuration changed: the gateway is restarted too"),
+        "{stdout}{stderr}"
+    );
+    assert!(log(&f).contains("restart cid123"), "{}", log(&f));
+}
+
+/// A gateway image from before #793 reads config.yml itself: sgw says so and goes on.
+#[test]
+fn config_an_older_gateway_reads_the_file_and_sgw_says_so() {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_A)
+        .env("FAKE_NO_CONFIG_APPROVALS", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("This gateway reads config.yml directly"),
+        "{stdout}"
+    );
+}
+
+/// `sgw check` says what the gateway runs and what config.yml would change.
+#[test]
+fn config_check_shows_the_pending_changes() {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    assert!(
+        config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = config_cmd(&f, &["check"], CFG_B).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(
+        stdout.contains("Configuration (config.yml is a request"),
+        "{stdout}{stderr}"
+    );
+    assert!(
+        stdout.contains("    + allow_domains: \"b.example.com\""),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("config.yml has changes that do not apply until approved (version 1 runs)"),
+        "{stdout}"
+    );
 }
