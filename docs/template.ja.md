@@ -160,9 +160,10 @@ Approve these settings for example? [y/N]
   改めて確認する。鍵の置き場所:
   - macOS: ログインの Keychain。項目は `sekimore-gw-approvals` / `approvals-key`。`sgw unlock` が
     パスフレーズを読むのと同じく `/usr/bin/security` で読み書きする（sgw を新しくビルドしても確認は出ない）。
-    以前の `~/.config/sgw/approvals.key` は最初の実行で Keychain に移して消し、そう表示する。その鍵で署名した
-    承認はそのまま有効。そのあとに置かれたファイルは使わない。Keychain が応えないとき（ロック中、尋ねられない
-    SSH のセッション）はコマンドを止めて知らせる。代わりにファイルへ鍵を置くことはしない
+    鍵は初めて要るときに Keychain に作る。`~/.config/sgw/approvals.key` は dev が置いたかもしれないので
+    使わない。実行のたびに一度そう表示する。消してよい。この版より前に鍵のファイルでした承認は有効ではなく、
+    もう一度確認する。Keychain が応えないとき（ロック中、尋ねられない SSH のセッション）はコマンドを止めて
+    知らせる。代わりにファイルへ鍵を置くことはしない
   - Linux: `~/.config/sgw/approvals.key`（`$XDG_CONFIG_HOME` があれば `$XDG_CONFIG_HOME/sgw/`）、モード 0600
 - ゲートウェイの DB の行で、このプロジェクトに対するこのホストの署名が無いものは承認ではない: dev はその DB に
   届き、ハッシュも計算できるが、署名は作れない
@@ -194,7 +195,7 @@ macOS でも `~/.config/sgw/projects/` のファイルに）残す。`sgw update
 
 ```
 security delete-generic-password -s sekimore-gw-approvals -a approvals-key   # macOS
-rm -f ~/.config/sgw/approvals.key                                            # どちらも
+rm -f ~/.config/sgw/approvals.key                                            # Linux
 ```
 
 扱わないもの:
@@ -224,10 +225,6 @@ macOS で Keychain が守るもの: 承認の鍵はファイルではないの�
 - dev はホームに書ける。ホストがあとで動かすファイル（`~/.zshrc`、`PATH` 上のディレクトリ）はあなたとして
   動き、あなたとして動くものは確認なしに `security` で鍵を読める
 - `~/.config/sgw/projects/` の記録はファイルのまま。dev は消すことも、sgw が署名した古いものに戻すこともできる
-- 移す前に `~/.config/sgw/approvals.key` にあった鍵は、すでに写されたかもしれない。確かにするには鍵と
-  ファイルを消して（上記）承認をやり直す
-- Keychain に項目が無いとき（この版の最初の実行や、項目を消したあと）は、古い場所の鍵のファイルを取り込む。
-  dev が置いたものかもしれない。項目を消すときはファイルも一緒に消す
 - dev は `security` が探す keychain の並びを変えられる（設定は `~/Library` の下にある）
 - Linux では Keychain を使わない: 鍵は dev が読めるファイルなので、すでに敵対的な dev に対して承認は
   効かない

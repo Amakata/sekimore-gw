@@ -6793,43 +6793,23 @@ fn on_macos_the_key_is_in_the_keychain_and_the_approval_holds() {
     assert!(!key_file.exists());
 }
 
-/// #768: a key file from before is moved into the Keychain at the first run, said once, and the
-/// approvals signed with it still hold.
+/// #768: a key file at the old path is never used on macOS (dev can write the home, and could
+/// have put it there): sgw says so once a run and leaves it; what it signed is asked once more,
+/// and approved with a new key in the Keychain.
 #[cfg(feature = "test-hooks")]
 #[test]
-fn a_key_file_from_before_is_moved_into_the_keychain_once() {
+fn a_key_file_on_macos_is_not_used_and_its_approvals_are_asked_again() {
     let f = fixture();
     let (item, _) = keychain(&f);
-    let h = approved_hash(&f, "unsafe-a.json");
+    // approved with the file, as before this version (or by dev)
+    approved_hash(&f, "unsafe-a.json");
     let key_file = f._tmp.path().join("host-config/sgw/approvals.key");
     let old = std::fs::read(&key_file).unwrap();
-
-    let out = in_keychain(&mut unsafe_cmd(
-        &f,
-        &["recreate", "--no-unlock"],
-        "unsafe-a.json",
-    ))
-    .output()
-    .unwrap();
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    let moved = format!(
-        "The approvals key moved from {} into the macOS Keychain (sekimore-gw-approvals), and the file is deleted. Approvals signed with it still hold",
+    let unused = format!(
+        "{} is not used: on macOS sgw keeps its approvals key in the Keychain, and a file there may be anyone's (dev can write your home). It may be deleted",
         key_file.display()
     );
-    assert_eq!(stderr.matches(&moved).count(), 1, "{stderr}");
-    assert!(
-        stdout.contains(&format!(
-            "Compose settings that weaken isolation: approved ({}).",
-            &h[..12]
-        )),
-        "{stdout}"
-    );
-    assert!(!key_file.exists());
-    assert_eq!(std::fs::read_to_string(&item).unwrap(), hex_of(&old));
 
-    // once: the next run says nothing of it
-    fresh_log(&f);
     let out = in_keychain(&mut unsafe_cmd(
         &f,
         &["recreate", "--no-unlock"],
@@ -6838,30 +6818,43 @@ fn a_key_file_from_before_is_moved_into_the_keychain_once() {
     .output()
     .unwrap();
     let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    assert!(!stderr.contains("Keychain"), "{stderr}");
-
-    // a file put there afterwards (dev can write the home) is not taken
-    std::fs::write(&key_file, [7u8; 32]).unwrap();
-    fresh_log(&f);
-    let out = in_keychain(&mut unsafe_cmd(
-        &f,
-        &["recreate", "--no-unlock"],
-        "unsafe-a.json",
-    ))
-    .output()
-    .unwrap();
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert_eq!(stderr.matches(&unused).count(), 1, "{stderr}");
     assert!(
-        stderr.contains(&format!(
-            "{} is not used: the macOS Keychain holds this host's approvals key",
-            key_file.display()
-        )),
+        stderr.contains("Nothing was done. Approve them with: sgw recreate --no-unlock --approve "),
         "{stderr}"
     );
+    assert!(!log(&f).contains(" up -d"));
+    // left as it was; the Keychain holds a key of its own
+    assert_eq!(std::fs::read(&key_file).unwrap(), old);
+    let held = std::fs::read_to_string(&item).unwrap();
+    assert_eq!(held.len(), 64);
+    assert_ne!(held, hex_of(&old));
+
+    // approved once more, with the Keychain's key: holds at the next run
+    let h = approve_hash(&stderr);
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock", "--approve", &h],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out).1);
+    fresh_log(&f);
+    let out = in_keychain(&mut unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock"],
+        "unsafe-a.json",
+    ))
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert!(stdout.contains("approved ("), "{stdout}");
-    assert_eq!(std::fs::read_to_string(&item).unwrap(), hex_of(&old));
+    assert_eq!(stderr.matches(&unused).count(), 1, "{stderr}");
+    assert_eq!(std::fs::read_to_string(&item).unwrap(), held);
 }
 
 /// #768: a Keychain that does not answer (locked, an SSH session that cannot ask) stops the
