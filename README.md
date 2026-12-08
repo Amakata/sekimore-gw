@@ -204,6 +204,8 @@ First `sgw verify`. It names the item that fails and what to run.
 | HTTP 503 "the secret store is locked" right after a start | The upstream proxy's password is in the locked store. `sgw unlock` |
 | The dev container is old after an update | Rebuild Container in VS Code. It does not replace the gateway: moving a project to a new version takes `sgw recreate` and Rebuild Container. When they differ, dev says so at start (`the gateway runs …, this dev container …`), and `sgw verify` compares each with the version the project pins |
 | After sleep or a VPN reconnect, `Failed to connect to proxy URL`, or `sgw check` says `reach: UNREACHABLE … 500` | The gateway resolved the upstream proxy before the network was back. It retries on its own within seconds; if it does not recover, `sgw restart` |
+| `sgw does not run this docker` | sgw runs docker only from fixed paths outside your home (never from PATH). For a docker in your home, set `SGW_DOCKER=/absolute/path/to/docker` in the host's shell. sgw then cannot protect it from the dev container |
+| `sgw does not reach the Docker daemon at …` | sgw reaches only the default socket, Docker Desktop's, or another `unix://` socket outside your home. For colima, OrbStack or a remote daemon, set `SGW_DOCKER_HOST` (e.g. `unix:///Users/me/.colima/default/docker.sock`) in the host's shell |
 
 ## License
 

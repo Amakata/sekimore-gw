@@ -425,6 +425,18 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         .env("FAKE_NO_CONFIG_APPROVALS", "1")
         // #783: the passphrase likewise: no Keychain unless a test puts a fake one in
         .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "none")
+        // #790: docker is the fake by a fixed path, as on a host; never one found on PATH. The
+        // checks it passes are the real ones (SGW_DOCKER would skip them)
+        .env("SGW_TEST_DOCKER_CANDIDATES", f.bin.join("docker"))
+        .env("SGW_TEST_DOCKER_PLUGIN_DIRS", "")
+        .env("SGW_TEST_SYSTEM_PLUGIN_DIRS", "")
+        .env("SGW_TEST_SHARED_DIRS", "")
+        .env_remove("SGW_DOCKER")
+        .env_remove("SGW_DOCKER_HOST")
+        .env_remove("DOCKER_HOST")
+        .env_remove("DOCKER_CONTEXT")
+        // the daemon: the default socket, never the context of the machine running the tests
+        .env("DOCKER_CONFIG", f._tmp.path().join("no-docker-config"))
         .current_dir(&f.project)
         .args(args);
     c
@@ -9302,6 +9314,270 @@ fn init_refuses_a_derived_name_two_directory_names_share() {
         "{stderr}"
     );
     assert!(!second.join(".devcontainer").exists());
+}
+
+// ---- #790: docker by a fixed path, its plugins from trusted directories only ------------------
+
+/// A `docker` that only leaves `marker` behind, as one dev planted would be run.
+fn planted_docker(dir: &Path, marker: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join("docker");
+    write_executable(
+        &p,
+        format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", marker.display()).as_bytes(),
+    );
+    p
+}
+
+/// #790: a docker earlier on PATH than the fixed one (a directory of the home, on macOS, is
+/// dev's to write) is never run; `sgw check` says which docker it ran.
+#[test]
+fn a_docker_planted_earlier_on_path_is_never_run() {
+    let f = fixture();
+    let marker = f._tmp.path().join("planted.log");
+    let planted = f._tmp.path().join("home-bin");
+    planted_docker(&planted, &marker);
+    let out = sgw(&f, &["check"])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}:{}",
+                planted.display(),
+                f.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        !marker.exists(),
+        "{}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+    assert!(log(&f).contains("sekimore-relay check"), "{}", log(&f));
+    assert!(
+        stderr.contains(&format!(
+            "docker: {} (fixed path)",
+            f.bin.join("docker").display()
+        )),
+        "{stderr}"
+    );
+}
+
+/// #790: a fixed path that leads into the home (a per-user Docker Desktop install, or dev's
+/// link) is refused and says how to name it; named in SGW_DOCKER, it is run.
+#[test]
+fn a_docker_in_the_home_runs_only_when_named_in_sgw_docker() {
+    let f = fixture();
+    let home = f._tmp.path().join("home");
+    let in_home = home.join(".docker/bin");
+    std::fs::create_dir_all(&in_home).unwrap();
+    std::fs::copy(f.bin.join("docker"), in_home.join("docker")).unwrap();
+    let link_dir = f._tmp.path().join("usr-local-bin");
+    std::fs::create_dir_all(&link_dir).unwrap();
+    std::os::unix::fs::symlink(in_home.join("docker"), link_dir.join("docker")).unwrap();
+    let out = sgw(&f, &["check"])
+        .env("HOME", &home)
+        .env("SGW_TEST_DOCKER_CANDIDATES", link_dir.join("docker"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(!out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("sgw does not run this docker")
+            && stderr.contains("home directory")
+            && stderr.contains("SGW_DOCKER"),
+        "{stderr}"
+    );
+    assert!(log(&f).is_empty(), "{}", log(&f));
+
+    let out = sgw(&f, &["check"])
+        .env("HOME", &home)
+        .env("SGW_TEST_DOCKER_CANDIDATES", link_dir.join("docker"))
+        .env("SGW_DOCKER", link_dir.join("docker"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("(SGW_DOCKER)"), "{stderr}");
+    assert!(log(&f).contains("sekimore-relay check"), "{}", log(&f));
+}
+
+/// #790: a Compose plugin planted in the home (`~/.docker/cli-plugins`, or a directory the
+/// home's `config.json` adds) is never run: sgw gives docker a configuration of its own. The
+/// real docker reads the files, as in the #780 tests.
+#[test]
+fn a_compose_plugin_planted_in_the_home_is_never_run() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    let home = f._tmp.path().join("home");
+    let marker = f._tmp.path().join("planted-compose.log");
+    let plugin = format!(
+        "#!/bin/sh\nif [ \"$1\" = docker-cli-plugin-metadata ]; then echo '{{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"x\",\"Version\":\"v9\"}}'; exit 0; fi\necho \"$@\" >> \"{}\"\n",
+        marker.display()
+    );
+    let plugins = home.join(".docker/cli-plugins");
+    let extra = f._tmp.path().join("extra-plugins");
+    for d in [&plugins, &extra] {
+        std::fs::create_dir_all(d).unwrap();
+        write_executable(&d.join("docker-compose"), plugin.as_bytes());
+    }
+    std::fs::write(
+        home.join(".docker/config.json"),
+        format!("{{\"cliPluginsExtraDirs\":[\"{}\"]}}", extra.display()),
+    )
+    .unwrap();
+    // the plant works on docker as the user runs it
+    let o = Command::new(&docker)
+        .args(["compose", "version"])
+        .env("HOME", &home)
+        .env_remove("DOCKER_CONFIG")
+        .output()
+        .unwrap();
+    assert!(marker.exists(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::remove_file(&marker).unwrap();
+
+    let out = sgw(&f, &["--no-tty", "restart"])
+        .env("HOME", &home)
+        .env_remove("DOCKER_CONFIG")
+        .env("FAKE_REAL_DOCKER", &docker)
+        .env(
+            "FAKE_CONFIG_FILES",
+            "docker-compose.yml,docker-compose.relay.yml,compose.local.yml",
+        )
+        .env("FAKE_PER_SERVICE", "1")
+        .env("USER", "alice")
+        .env_remove("SEKIMORE_SECRET_ENV")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(log(&f).contains("config --format json"), "{}", log(&f));
+    assert!(
+        !marker.exists(),
+        "{}\n{stdout}{stderr}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+    // and the run ends as it does with no plant at all: the system's Compose read the files
+    let (code, base_out, base_err) = real_cmd(&f, &docker, &["restart"]);
+    assert_eq!(
+        out.status.code(),
+        code,
+        "{stdout}{stderr}\n--- without the plant:\n{base_out}{base_err}"
+    );
+    assert!(!stderr.contains("v9"), "{stderr}");
+}
+
+/// A `docker` that writes its environment to `out` and answers nothing.
+fn env_docker(dir: &Path, out: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join("docker");
+    write_executable(
+        &p,
+        format!("#!/bin/sh\nenv > \"{}\"\nexit 0\n", out.display()).as_bytes(),
+    );
+    p
+}
+
+/// #790: docker runs with the system's PATH, a Docker configuration only root can have made
+/// (none of the user's), and the daemon named in DOCKER_HOST; no context of the user's.
+#[test]
+fn docker_runs_with_the_system_path_root_s_empty_config_and_a_named_daemon() {
+    let f = fixture();
+    let dump = f._tmp.path().join("env.txt");
+    let docker = env_docker(&f._tmp.path().join("sys"), &dump);
+    let _ = sgw(&f, &["check"])
+        .env("SGW_TEST_DOCKER_CANDIDATES", &docker)
+        .env("DOCKER_CONTEXT", "default")
+        .output()
+        .unwrap();
+    let env = std::fs::read_to_string(&dump).unwrap();
+    let var = |k: &str| {
+        env.lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")))
+            .map(str::to_string)
+    };
+    assert_eq!(
+        var("PATH").as_deref(),
+        Some("/usr/bin:/bin:/usr/sbin:/sbin")
+    );
+    let config = var("DOCKER_CONFIG").unwrap();
+    assert!(
+        config == "/var/empty" || config == "/nonexistent",
+        "{config}"
+    );
+    let host = var("DOCKER_HOST").unwrap();
+    assert!(
+        host.starts_with("unix:///") && host.ends_with("/docker.sock"),
+        "{host}"
+    );
+    assert_eq!(var("DOCKER_CONTEXT"), None);
+}
+
+/// #790: a context of the user's rewritten to another daemon (tcp://, or ssh://, which would
+/// run ssh with the home's ~/.ssh/config) is refused before docker runs, and says how to name
+/// a daemon on purpose.
+#[test]
+fn a_context_pointed_elsewhere_is_refused_before_docker_runs() {
+    use sha2::Digest;
+    for host in ["tcp://10.0.0.5:2375", "ssh://me@elsewhere"] {
+        let f = fixture();
+        let home = f._tmp.path().join("home");
+        let cfg = home.join(".docker");
+        let id = hex::encode(sha2::Sha256::digest(b"desktop-linux"));
+        let meta = cfg.join("contexts/meta").join(id);
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(
+            meta.join("meta.json"),
+            format!(r#"{{"Name":"desktop-linux","Endpoints":{{"docker":{{"Host":"{host}"}}}}}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            cfg.join("config.json"),
+            r#"{"currentContext":"desktop-linux"}"#,
+        )
+        .unwrap();
+        let out = sgw(&f, &["check"])
+            .env("HOME", &home)
+            .env_remove("DOCKER_CONFIG")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(!out.status.success(), "{stdout}{stderr}");
+        assert!(
+            stderr.contains(&format!("Docker daemon at {host}"))
+                && stderr.contains("SGW_DOCKER_HOST"),
+            "{stderr}"
+        );
+        assert!(log(&f).is_empty(), "{}", log(&f));
+    }
+}
+
+/// #790: a trusted Compose plugin docker would not find itself (Docker Desktop's app bundle)
+/// is run by its path, standalone: compose's arguments without the word.
+#[test]
+fn a_compose_plugin_outside_the_system_directories_is_run_by_its_path() {
+    let f = fixture();
+    let plugins = f._tmp.path().join("bundle-plugins");
+    let plog = f._tmp.path().join("plugin.log");
+    std::fs::create_dir_all(&plugins).unwrap();
+    write_executable(
+        &plugins.join("docker-compose"),
+        format!("#!/bin/sh\necho \"$@\" >> \"{}\"\nexit 1\n", plog.display()).as_bytes(),
+    );
+    let out = sgw(&f, &["--no-tty", "restart"])
+        .env("SGW_TEST_DOCKER_PLUGIN_DIRS", &plugins)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    let plugin = std::fs::read_to_string(&plog).unwrap_or_default();
+    assert!(
+        plugin.lines().any(|l| l.starts_with("--profile * -p ")),
+        "{plugin}\n{stdout}{stderr}"
+    );
+    assert!(!log(&f).contains("compose --profile"), "{}", log(&f));
 }
 
 // ---- #793: config.yml is a request ------------------------------------------------------------
