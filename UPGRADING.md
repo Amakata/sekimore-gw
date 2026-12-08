@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.7 -->
+<!-- reviewed-up-to: 0.3.2-beta.8 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -68,6 +68,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | [0.3.0-beta.2](#030-beta2-the-templates-dockerfile-keeps-the-languages-of-02-prerelease), **only if your Dockerfile came from a 0.3 template (moved with `sgw update --apply`, or made by `sgw init`): `sgw update --apply` brings back what it lost** |
 | 0.3.0-beta.2 | Nothing: 0.3.0 is 0.3.0-beta.2 with its final version number. `sgw update --apply` |
 | 0.3.0 – 0.3.2-beta.6 | [0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease), **everyone (the Web UI port, commit signing); the files of sgw's you edited only if you did (most projects edited the Dockerfile or devcontainer.json)** |
+| 0.3.2-beta.7 | [0.3.2-beta.8](#032-beta8-the-approvals-key-moves-to-the-macos-keychain-prerelease), **only on macOS: approve once more** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1523,3 +1524,12 @@ Also from this version:
 - `sgw check` and `sgw recreate` name a file of sgw's edited by hand: a Rebuild Container uses it
   as it is.
 
+## 0.3.2-beta.8 The approvals key moves to the macOS Keychain (prerelease)
+
+**Only on macOS.** The approvals key is now in the login Keychain (read and written through
+`/usr/bin/security`). An old `~/.config/sgw/approvals.key` is ignored, so everything is approved
+once more.
+
+- Run `sgw update --apply` (or `sgw recreate`) and approve what it asks
+- Until `sgw update --apply`, the host record shows invalid; this is expected
+- `pr comments --last N` and `issue comments --last N` need the gateway of this version; with an older gateway the CLI exits 1

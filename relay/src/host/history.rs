@@ -45,6 +45,7 @@ const RELEASES: &[(&str, &str, &str)] = &[
     release!("0.3.2-beta.4"),
     release!("0.3.2-beta.5"),
     release!("0.3.2-beta.6"),
+    release!("0.3.2-beta.7"),
 ];
 
 /// The compose file at `path` (`.devcontainer/docker-compose.yml` or

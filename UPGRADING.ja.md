@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.7 -->
+<!-- reviewed-up-to: 0.3.2-beta.8 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -67,6 +67,7 @@
 | 0.3.0-alpha.9 – 0.3.0-beta.1 | 下の 0.3.0-beta.2。**Dockerfile が 0.3 の雛形由来（`sgw update --apply` で 0.3 に移した、または `sgw init` で作った）場合だけ: `sgw update --apply` が失われたものを戻す** |
 | 0.3.0-beta.2 | なし。0.3.0 は 0.3.0-beta.2 の版番号を正式なものにしただけ。`sgw update --apply` |
 | 0.3.0 – 0.3.2-beta.6 | 下の 0.3.2-beta.7。**全員（Web UI のポートとコミット署名）。sgw が書く `.devcontainer/` のファイルの編集は、していた場合だけ（多くのプロジェクトは Dockerfile か devcontainer.json を編集している）** |
+| 0.3.2-beta.7 | 下の 0.3.2-beta.8。**macOS だけ: もう一度承認する** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1393,3 +1394,11 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
   dev がイメージ内のものを使い、そう表示する
 - `sgw check` と `sgw recreate` は手で編集された sgw のファイルを示す。Rebuild Container はそれをそのまま使う
 
+## 0.3.2-beta.8 承認の鍵が macOS のキーチェーンに移った（プレリリース）
+
+**macOS だけ。** 承認の鍵はログインキーチェーンに置く（`/usr/bin/security` で読み書きする）。
+古い `~/.config/sgw/approvals.key` は無視されるので、すべてをもう一度承認する。
+
+- `sgw update --apply`（または `sgw recreate`）を実行し、尋ねられたものを承認する
+- `sgw update --apply` までは、ホストの記録は無効と表示される。想定どおり
+- `pr comments --last N` と `issue comments --last N` はこの版のゲートウェイが要る。古いゲートウェイでは CLI が終了コード 1 になる
