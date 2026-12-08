@@ -221,7 +221,9 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 
   No value (`Reviewer=`) sends `null` (clears it), except to a text field. A value that reads as a
   JSON object or list (`Team={"id": "10401"}`) is sent as it is, except to an issue field, which
-  takes a key only. A cascading select takes JSON (`{"value": "Parent", "child": {"value": "Child"}}`).
+  takes a key only. Text and dates are always sent as text. **Behaviour change:** `parent`, where
+  `fields` names it, is held to the target the same way (a key or `{"key": …}`, sent as
+  `{"key": …}`). A cascading select takes JSON (`{"value": "Parent", "child": {"value": "Child"}}`).
 - A custom field in `fields` is no longer shown by `issue show` through the generic path (its raw
   value could be an issue key outside the target); name it in `read_fields` to see it.
 

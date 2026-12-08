@@ -1039,7 +1039,11 @@ fn listed(issue: &Value, custom: &[(fields::Field, fields::Shown)]) -> Value {
     }
     line.push_str(&format!(" | updated {}", s(f, &["updated"])));
     for (field, shown) in custom {
-        line.push_str(&format!(" | {}: {}", field.name, short(&shown.text)));
+        line.push_str(&format!(
+            " | {}: {}",
+            short(&field.name),
+            short(&shown.text)
+        ));
     }
     if !custom.is_empty() {
         v["custom_fields"] = custom_json(custom);
@@ -1943,7 +1947,23 @@ impl Jira {
                 "the issues the custom fields name: {status}{}",
                 jira_messages(&v)
             ));
-            return Ok(Vec::new());
+            if status != 400 {
+                return Ok(Vec::new());
+            }
+            // a key Jira does not have (a deleted epic) refuses the whole query (as remembered);
+            // each is then read alone and held to the target, so the others are still shown
+            let mut found = Vec::new();
+            for k in ours {
+                if let Some(i) = api.issue_if_shown(k, &[]).await? {
+                    let now = s(&i, &["key"]);
+                    if now == k.as_str()
+                        && scope_of(&i, types).is_some_and(|sc| t.rule(READ).admits(&sc).is_ok())
+                    {
+                        found.push(k.clone());
+                    }
+                }
+            }
+            return Ok(found);
         }
         let rule = t.rule(READ);
         Ok(v["issues"]
@@ -2714,6 +2734,30 @@ impl Jira {
                 "assignee" if api.cloud => json!({"accountId": value}),
                 "assignee" => json!({"name": value}),
                 n if rich.iter().any(|r| r == n) => api.body_text(value),
+                // an issue's parent: one in the target, as an Epic Link's; a key, or `{"key": …}`
+                "parent" => {
+                    let given: Value = serde_json::from_str(value)
+                        .unwrap_or_else(|_| Value::String(value.trim().to_string()));
+                    let key = given
+                        .as_str()
+                        .or_else(|| given["key"].as_str())
+                        .map(str::trim)
+                        .filter(|k| valid_issue_key(k))
+                        .ok_or_else(|| {
+                            err(
+                                StatusCode::BAD_REQUEST,
+                                format!("--set {set:?}: parent takes an issue key (OPS-12)"),
+                            )
+                        })?
+                        .to_string();
+                    if types.is_none() {
+                        types = Some(api.types(t, READ).await?);
+                    }
+                    let ty = types.as_ref().and_then(Option::as_ref);
+                    let now =
+                        Self::issue_in_target(api, t, ty, &key, &format!("--set {set:?}")).await?;
+                    json!({"key": now})
+                }
                 n if n.starts_with("customfield_") => {
                     let kind = cat
                         .iter()

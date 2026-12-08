@@ -15,7 +15,7 @@
 //! | `array` | each, joined with `, ` |
 //! | `…:gh-sprint` | `Sprint 1 (active)`: Cloud's objects and Data Center's `Sprint@…[…]` strings |
 //! | `…:gh-epic-link`, `…:jpo-custom-field-parent` | the issue's key in the target, else counted |
-//! | anything else | a name it has, else `(not shown)` |
+//! | anything else | a string, number or list of them as it is; an object by its name, else `(not shown)` |
 
 use serde_json::{json, Value};
 
@@ -450,6 +450,7 @@ pub fn write(kind: &Kind, value: &str, cloud: bool) -> Result<Value, String> {
     }
     match (kind, given) {
         (k, Some(_)) if k.issue() => Err("takes an issue key (OPS-12)".into()),
+        (Kind::Text | Kind::Date, _) => Ok(Value::String(value.to_string())),
         (Kind::Array(k), Some(Value::Array(xs))) if xs.iter().all(Value::is_string) => xs
             .iter()
             .map(|x| one(k, x.as_str().unwrap_or_default(), cloud))
@@ -546,7 +547,12 @@ pub fn parse(arg: &str, fields: &[Field], entries: &[String]) -> Result<Filter, 
             "--field {arg:?}: the value is one line of up to 255 characters"
         ));
     }
-    let empty_ok = value.is_empty() && (op == "=" || op == "!=");
+    if value.is_empty() && op != "=" && op != "!=" {
+        return Err(format!(
+            "--field {arg:?}: no value is = (empty) or != (not empty)"
+        ));
+    }
+    let empty_ok = value.is_empty();
     if !empty_ok && !f.kind.ops().contains(&op) {
         return Err(match f.kind.ops() {
             [] => format!(

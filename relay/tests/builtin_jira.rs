@@ -376,6 +376,13 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 .unwrap();
             let keys: Vec<&str> = list.split(',').map(str::trim).collect();
             let issues: Vec<Value> = keys.iter().filter_map(|k| find(j, k).cloned()).collect();
+            // as remembered: a key Jira does not have refuses the whole query
+            if let Some(k) = keys.iter().find(|k| find(j, k).is_none()) {
+                return (
+                    400,
+                    json!({"errorMessages": [format!("An issue with key '{k}' does not exist for field 'issuekey'.")], "errors": {}}),
+                );
+            }
             if cloud {
                 (200, json!({"issues": issues, "isLast": true}))
             } else {
@@ -4676,6 +4683,7 @@ async fn field_filters_are_anded_onto_the_target_as_data() {
             ("Story Points", "the field one the target reads"),
             ("Epic Link=not a key", "Epic Link takes an issue key"),
             ("Notes~a\nb", "one line"),
+            ("Story Points>", "no value is = (empty) or != (not empty)"),
         ];
         if !cloud {
             refused.push(("Team=Alpha", "the field one the target reads"));
@@ -5087,6 +5095,80 @@ async fn custom_fields_are_written_in_the_shape_their_type_takes() {
             "{answers:?}"
         );
         assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        assert_eq!(writes(&r).len(), before);
+    }
+}
+
+/// #720 review: a page naming an issue Jira does not have (a deleted epic) refuses the lookup by
+/// key as a whole; each is then read alone, so the issues in the target are still shown and the
+/// missing one only counted.
+#[tokio::test]
+async fn a_missing_issue_in_a_custom_field_does_not_hide_the_others() {
+    for cloud in [true, false] {
+        let r = custom_run(cloud, "").await;
+        r.jira.lock().unwrap().issues.get_mut("OPS-4").unwrap()["fields"]["customfield_10014"] =
+            json!("OPS-99");
+        let cli = agent_cli(&r.f).await;
+        let (code, out, err) =
+            sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("| Epic Link: OPS-3 |"), "{out}");
+        assert!(
+            out.contains("OPS-4 Open | Medium | unassigned | updated 2026-12-01T00:00:00.000+0000 | Story Points:  | Epic Link: an issue outside the target |"),
+            "{out}"
+        );
+        assert!(!out.contains("OPS-99"), "{out}");
+    }
+}
+
+/// #720 review: a system `parent` the target's `fields` names is held to the target like an Epic
+/// Link: a key, or `{"key": …}`, sent as `{"key": …}`; one outside the target, excluded or
+/// missing is refused alike and nothing is written. Text is sent as text whatever it reads as.
+#[tokio::test]
+async fn a_parent_is_written_only_within_the_target() {
+    for cloud in [true, false] {
+        let extra = "        ops-p: { project: OPS, read_exclude_labels: [secret], fields: [parent, customfield_10303], allow: [read, update] }\n";
+        let r = custom_run(cloud, extra).await;
+        let cli = agent_cli(&r.f).await;
+        let cli = &cli;
+        let update = |set: String| async move {
+            let a = [
+                "jira", "issue", "update", "--target", "ops-p", "--key", "OPS-1", "--set", &set,
+            ];
+            sgw_agent(cli, &a).await
+        };
+        for set in ["parent=OPS-3", "parent={\"key\": \"OPS-3\"}"] {
+            let (code, _, err) = update(set.to_string()).await;
+            assert_eq!(code, 0, "{set}: {err}");
+            assert_eq!(
+                writes(&r).last().unwrap().body["fields"],
+                json!({"parent": {"key": "OPS-3"}}),
+                "{set}"
+            );
+        }
+        let (code, _, err) = update("Notes=[1]".into()).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            writes(&r).last().unwrap().body["fields"],
+            json!({"customfield_10303": "[1]"})
+        );
+        let before = writes(&r).len();
+        let mut answers = Vec::new();
+        for key in ["OTHER-1", "OPS-2", "OPS-77"] {
+            let (code, _, err) = update(format!("parent={key}")).await;
+            answers.push((code, err.replace(key, "K")));
+        }
+        assert_ne!(answers[0].0, 0);
+        assert!(
+            answers[0]
+                .1
+                .contains("\"parent=K\": not an issue in the target ops-p"),
+            "{answers:?}"
+        );
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+        let (code, _, err) = update("parent=not a key".into()).await;
+        assert_ne!(code, 0);
+        assert!(err.contains("parent takes an issue key"), "{err}");
         assert_eq!(writes(&r).len(), before);
     }
 }
