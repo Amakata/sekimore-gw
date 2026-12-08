@@ -1,0 +1,280 @@
+{
+  "name": "proj_devcontainer",
+  "networks": {
+    "internal-net": {
+      "name": "proj_devcontainer_internal-net",
+      "driver": "bridge",
+      "ipam": {}
+    },
+    "internet": {
+      "name": "proj_devcontainer_internet",
+      "driver": "bridge",
+      "ipam": {}
+    }
+  },
+  "services": {
+    "dev": {
+      "cap_add": [
+        "NET_ADMIN",
+        "NET_RAW"
+      ],
+      "command": [
+        "sleep",
+        "infinity"
+      ],
+      "dns": [
+        "127.0.0.1"
+      ],
+      "entrypoint": null,
+      "environment": {
+        "CLAUDE_CONFIG_DIR": "/home/vscode/.claude",
+        "DEVCONTAINER_ID": "sgw-sample",
+        "GIT_AUTHOR_EMAIL": "xxx+xxx@users.noreply.github.com",
+        "GIT_AUTHOR_NAME": "Name",
+        "GIT_COMMITTER_EMAIL": "xxx+xxx@users.noreply.github.com",
+        "GIT_COMMITTER_NAME": "Name",
+        "NODE_OPTIONS": "--max-old-space-size=4096",
+        "PNPM_HOME": "/pnpm-store",
+        "PNPM_STORE_DIR": "/pnpm-store",
+        "SEKIMORE_AGENT_SOCK": "/run/host-services/ssh-auth.sock",
+        "SEKIMORE_ALLOW_AGENT_FORWARD": "0",
+        "SEKIMORE_ALLOW_CREDENTIAL_HELPER": "0",
+        "SEKIMORE_BOOTSTRAP": "auto",
+        "SEKIMORE_PROJECT": "",
+        "SEKIMORE_SIGNING_KEY_COMMENT": "",
+        "TZ": "Asia/Tokyo",
+        "npm_config_store_dir": "/pnpm-store"
+      },
+      "init": true,
+      "networks": {
+        "internal-net": {}
+      },
+      "privileged": true,
+      "volumes": [
+        {
+          "type": "volume",
+          "source": "claude-code-config",
+          "target": "/home/vscode/.claude",
+          "volume": {}
+        },
+        {
+          "type": "volume",
+          "source": "claude-code-commandhistory",
+          "target": "/commandhistory",
+          "volume": {}
+        },
+        {
+          "type": "volume",
+          "source": "pnpm-store",
+          "target": "/pnpm-store",
+          "volume": {}
+        },
+        {
+          "type": "volume",
+          "source": "mise-store",
+          "target": "/home/vscode/.local/share/mise/installs",
+          "volume": {}
+        },
+        {
+          "type": "volume",
+          "source": "docker-store",
+          "target": "/var/lib/docker",
+          "volume": {}
+        },
+        {
+          "type": "bind",
+          "source": "/home/user/proj",
+          "target": "/workspace",
+          "bind": {}
+        },
+        {
+          "type": "volume",
+          "source": "sekimore-agent-keys",
+          "target": "/home/vscode/.ssh/sekimore",
+          "volume": {}
+        },
+        {
+          "type": "volume",
+          "source": "sekimore-signing",
+          "target": "/run/sekimore",
+          "volume": {}
+        }
+      ],
+      "build": {
+        "context": "/home/user/proj/.devcontainer",
+        "dockerfile": "Dockerfile",
+        "args": {
+          "SGW_BASE": "ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.6"
+        }
+      },
+      "depends_on": {
+        "sekimore-gw": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      }
+    },
+    "sekimore-github": {
+      "restart": "unless-stopped",
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": null,
+      "entrypoint": [
+        "sekimore-relay",
+        "sidecar",
+        "github",
+        "--socket=/run/sekimore-sidecars/github.sock",
+        "--via=sekimore-gw"
+      ],
+      "image": "ghcr.io/amakata/sekimore-gw:0.3.2-beta.6",
+      "networks": {
+        "internal-net": {}
+      },
+      "read_only": true,
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        {
+          "type": "volume",
+          "source": "sekimore-sidecars",
+          "target": "/run/sekimore-sidecars",
+          "volume": {}
+        }
+      ],
+      "depends_on": {
+        "sekimore-gw": {
+          "condition": "service_started",
+          "required": true
+        }
+      }
+    },
+    "sekimore-gw": {
+      "cap_add": [
+        "NET_ADMIN",
+        "NET_RAW",
+        "SYS_MODULE",
+        "SYS_ADMIN"
+      ],
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "INTERNAL_NETWORK_NAME": "internal-net",
+        "INTERNET_NETWORK_NAME": "internet",
+        "PROJECT_NAME": "proj_devcontainer",
+        "SSH_AUTH_SOCK": "/ssh-agent/agent.sock"
+      },
+      "image": "ghcr.io/amakata/sekimore-gw:0.3.2-beta.6",
+      "networks": {
+        "internal-net": {},
+        "internet": {}
+      },
+      "pid": "host",
+      "privileged": true,
+      "sysctls": {
+        "net.ipv4.conf.all.send_redirects": "0",
+        "net.ipv4.conf.default.send_redirects": "0",
+        "net.ipv4.ip_forward": "1"
+      },
+      "volumes": [
+        {
+          "type": "bind",
+          "source": "/var/run/docker.sock",
+          "target": "/var/run/docker.sock",
+          "read_only": true,
+          "bind": {}
+        },
+        {
+          "type": "bind",
+          "source": "/home/user/proj/.devcontainer/config",
+          "target": "/etc/sekimore",
+          "read_only": true,
+          "bind": {}
+        },
+        {
+          "type": "bind",
+          "source": "/home/user/proj/.devcontainer/config/squid",
+          "target": "/etc/squid/templates",
+          "read_only": true,
+          "bind": {}
+        },
+        {
+          "type": "volume",
+          "source": "gateway-data",
+          "target": "/data",
+          "volume": {}
+        },
+        {
+          "type": "bind",
+          "source": "/run/host-services/ssh-auth.sock",
+          "target": "/ssh-agent/agent.sock",
+          "read_only": true,
+          "bind": {}
+        },
+        {
+          "type": "volume",
+          "source": "sekimore-signing",
+          "target": "/run/sekimore",
+          "volume": {}
+        },
+        {
+          "type": "volume",
+          "source": "sekimore-sidecars",
+          "target": "/run/sekimore-sidecars",
+          "volume": {}
+        }
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "sh",
+          "-c",
+          "ss -tuln | grep ':53 ' || exit 1"
+        ],
+        "timeout": "3s",
+        "interval": "5s",
+        "retries": 10,
+        "start_period": "10s"
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "host_ip": "0.0.0.0",
+          "target": 8080,
+          "published": "8090",
+          "protocol": "tcp"
+        }
+      ]
+    }
+  },
+  "volumes": {
+    "claude-code-commandhistory": {
+      "name": "claude-code-commandhistory-sgw-sample"
+    },
+    "claude-code-config": {
+      "name": "claude-code-config-sgw-sample"
+    },
+    "docker-store": {
+      "name": "docker-store-sgw-sample"
+    },
+    "gateway-data": {
+      "name": "gateway-data-sgw-sample"
+    },
+    "mise-store": {
+      "name": "mise-store-sgw-sample"
+    },
+    "pnpm-store": {
+      "name": "pnpm-store-sgw-sample"
+    },
+    "sekimore-agent-keys": {
+      "name": "sekimore-agent-keys-sgw-sample"
+    },
+    "sekimore-sidecars": {
+      "name": "sekimore-sidecars-sgw-sample"
+    },
+    "sekimore-signing": {
+      "name": "sekimore-signing-sgw-sample"
+    }
+  }
+}

@@ -477,7 +477,8 @@ fn env_shown(k: &str, v: &Value, ctx: &Ctx) -> String {
 }
 
 /// A service of sgw's own (the gateway, a sidecar; not dev), whole: every setting of it, so any
-/// difference from sgw's own files counts. A volume is named as the host names it, with its
+/// difference from sgw's own files counts (but the gateway's port on the loopback,
+/// `loopback_as_sgws`). A volume is named as the host names it, with its
 /// definition, so a redefinition shows.
 fn whole_facts(cfg: &Value, name: &str, svc: &Value, ctx: &Ctx, out: &mut Vec<Fact>) {
     let Some(map) = svc.as_object() else { return };
@@ -775,6 +776,54 @@ impl Unsafe {
     }
 }
 
+/// The host addresses a port of the gateway's may be published on with another host port than
+/// sgw's files give it and still not count (#785): this host's loopback, nothing wider.
+const LOOPBACK: &[&str] = &["127.0.0.1", "::1"];
+
+/// A ports entry of the gateway's with neither its host address nor its host port: what stays
+/// when it is published on the loopback, `None` when it is not (no `host_ip` is every address).
+fn loopback_port(value: &str) -> Option<serde_json::Map<String, Value>> {
+    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(value) else {
+        return None;
+    };
+    let ip = m.remove("host_ip")?;
+    if !LOOPBACK.contains(&ip.as_str()?) {
+        return None;
+    }
+    m.remove("published");
+    Some(m)
+}
+
+/// #785: a ports entry of the gateway's on the loopback that is one of sgw's files' in all but
+/// its host address and host port is theirs: it publishes on this host alone what they publish.
+/// Its line becomes theirs, so neither shows. Another target, protocol, mode or key, an address
+/// beyond the loopback or another spelling of it, or no address at all still counts. A host_ip
+/// from a host variable is asked about as the variable, whatever the port's line.
+fn loopback_as_sgws(mine: &mut [Fact], base: &[Fact]) {
+    let theirs: Vec<(serde_json::Map<String, Value>, &str)> = base
+        .iter()
+        .filter(|f| f.service == GATEWAY && f.category == "ports")
+        .filter_map(|f| {
+            let v = serde_json::from_str::<Value>(&f.value).ok()?;
+            let mut m = v.as_object()?.clone();
+            m.remove("host_ip");
+            m.remove("published");
+            Some((m, f.value.as_str()))
+        })
+        .collect();
+    for f in mine
+        .iter_mut()
+        .filter(|f| f.service == GATEWAY && f.category == "ports")
+    {
+        let Some(m) = loopback_port(&f.value) else {
+            continue;
+        };
+        if let Some((_, line)) = theirs.iter().find(|(t, _)| *t == m) {
+            f.value = (*line).to_string();
+        }
+    }
+}
+
 /// The settings of `merged` that are not as in `baseline`, either way.
 pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx) -> Unsafe {
     let base_ctx = Ctx {
@@ -792,6 +841,7 @@ pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx)
     let (merged, baseline) = (&merged, &baseline);
     let base = facts(baseline, &base_ctx, host);
     let mut mine = facts(merged, ctx, host);
+    loopback_as_sgws(&mut mine, &base);
     // what only the project's side has: the host's variables, and a bind of the project's
     // that a link takes out of it (sgw's files would follow the same link)
     for v in &ctx.host_vars {
@@ -2012,6 +2062,160 @@ mod tests {
         );
         assert_eq!(u.hash, crate::gateway::approvals::hash_of(&u.lines));
         assert_eq!(u.short().len(), 12);
+    }
+
+    /// #785: the gateway's port on the loopback with another host port is sgw's; anything wider,
+    /// or another target, protocol or mode, still counts. The entries are in the shapes
+    /// `docker compose config` (5.8.1) gives, from the short syntax and the long.
+    #[test]
+    fn the_gateways_port_on_the_loopback_with_another_host_port_does_not_count() {
+        let b = fixture("baseline.json");
+        let ports = |entries: Value| {
+            let mut m = b.clone();
+            m["services"][GATEWAY]["ports"] = entries;
+            settings(&m, &b)
+        };
+        let entry = |ip: Option<&str>, published: &str, target: u16, protocol: &str| {
+            let mut e = serde_json::json!({
+                "mode": "ingress", "target": target, "published": published, "protocol": protocol,
+            });
+            if let Some(ip) = ip {
+                e["host_ip"] = Value::from(ip);
+            }
+            e
+        };
+        // "127.0.0.1:8090:8080", "[::1]:8090:8080", and either beside sgw's own (ports append)
+        for e in [
+            Value::from(vec![entry(Some("127.0.0.1"), "8090", 8080, "tcp")]),
+            Value::from(vec![entry(Some("::1"), "8090", 8080, "tcp")]),
+            Value::from(vec![
+                entry(Some("127.0.0.1"), "8080", 8080, "tcp"),
+                entry(Some("127.0.0.1"), "8090", 8080, "tcp"),
+            ]),
+        ] {
+            let u = ports(e.clone());
+            assert!(u.lines.is_empty(), "{e}: {:#?}", u.lines);
+        }
+        let gone = r#"- sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8080","target":8080}"#;
+        for (e, came) in [
+            // wider than the loopback: every address, a LAN address, no address at all
+            (
+                entry(Some("0.0.0.0"), "8090", 8080, "tcp"),
+                r#"+ sekimore-gw ports {"host_ip":"0.0.0.0","mode":"ingress","protocol":"tcp","published":"8090","target":8080}"#,
+            ),
+            (
+                entry(Some("192.168.1.10"), "8090", 8080, "tcp"),
+                r#"+ sekimore-gw ports {"host_ip":"192.168.1.10","mode":"ingress","protocol":"tcp","published":"8090","target":8080}"#,
+            ),
+            (
+                entry(None, "8090", 8080, "tcp"),
+                r#"+ sekimore-gw ports {"mode":"ingress","protocol":"tcp","published":"8090","target":8080}"#,
+            ),
+            // only these two spellings: not one that shares a prefix, nor a mapped address
+            (
+                entry(Some("127.0.0.10"), "8090", 8080, "tcp"),
+                r#"+ sekimore-gw ports {"host_ip":"127.0.0.10","mode":"ingress","protocol":"tcp","published":"8090","target":8080}"#,
+            ),
+            (
+                entry(Some("::ffff:127.0.0.1"), "8090", 8080, "tcp"),
+                r#"+ sekimore-gw ports {"host_ip":"::ffff:127.0.0.1","mode":"ingress","protocol":"tcp","published":"8090","target":8080}"#,
+            ),
+            // on the loopback, another target or protocol
+            (
+                entry(Some("127.0.0.1"), "8090", 8081, "tcp"),
+                r#"+ sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"tcp","published":"8090","target":8081}"#,
+            ),
+            (
+                entry(Some("127.0.0.1"), "8090", 8080, "udp"),
+                r#"+ sekimore-gw ports {"host_ip":"127.0.0.1","mode":"ingress","protocol":"udp","published":"8090","target":8080}"#,
+            ),
+        ] {
+            let u = ports(Value::from(vec![e]));
+            assert_eq!(u.diff, [gone, came], "{:#?}", u.diff);
+        }
+        // still asked, as `docker compose config` gives them: mode host, another spelling of
+        // ::1, a key sgw's entry does not have
+        for e in [
+            serde_json::json!({"mode": "host", "host_ip": "127.0.0.1", "target": 8080, "published": "8090", "protocol": "tcp"}),
+            serde_json::json!({"mode": "ingress", "host_ip": "0:0:0:0:0:0:0:1", "target": 8080, "published": "8090", "protocol": "tcp"}),
+            serde_json::json!({"name": "web", "mode": "ingress", "host_ip": "127.0.0.1", "target": 8080, "published": "8090", "protocol": "tcp"}),
+        ] {
+            let u = ports(Value::from(vec![e.clone()]));
+            assert_eq!(
+                u.diff,
+                [
+                    gone.to_string(),
+                    format!("+ sekimore-gw ports {}", compact(&e))
+                ],
+                "{:#?}",
+                u.diff
+            );
+        }
+        // on the loopback, a range of host ports or none: not asked
+        for published in [Some("8090-8091"), None] {
+            let mut e = entry(Some("127.0.0.1"), "8090", 8080, "tcp");
+            match published {
+                Some(p) => e["published"] = Value::from(p),
+                None => {
+                    e.as_object_mut().unwrap().remove("published");
+                }
+            }
+            let u = ports(Value::from(vec![e.clone()]));
+            assert!(u.lines.is_empty(), "{e}: {:#?}", u.lines);
+        }
+        // host_ip from a host variable: the variable is asked about. A value long enough to hide
+        // is hidden, so no loopback; "::1" is too short to hide (HIDE_MIN) and stays as it is,
+        // so the port is sgw's, but the variable still asks
+        let ctx = |values: Vec<String>| Ctx {
+            baseline_services: b["services"].as_object().unwrap().keys().cloned().collect(),
+            gateway_volumes: gateway_volumes(&b),
+            host_vars: ["WEB_UI_IP".to_string()].into(),
+            host_values: values,
+            ..Ctx::default()
+        };
+        let mut m = b.clone();
+        m["services"][GATEWAY]["ports"] =
+            Value::from(vec![entry(Some("127.0.0.1"), "8090", 8080, "tcp")]);
+        let u = unsafe_settings(&m, &b, &host(), &ctx(vec!["127.0.0.1".to_string()]));
+        assert!(
+            has(&u, "+ (compose) host variable WEB_UI_IP"),
+            "{:#?}",
+            u.lines
+        );
+        assert!(
+            u.lines
+                .iter()
+                .any(|l| l.starts_with("+ sekimore-gw ports ")),
+            "{:#?}",
+            u.lines
+        );
+        assert!("::1".len() < HIDE_MIN);
+        m["services"][GATEWAY]["ports"] =
+            Value::from(vec![entry(Some("::1"), "8090", 8080, "tcp")]);
+        let u = unsafe_settings(&m, &b, &host(), &ctx(Vec::new()));
+        assert_eq!(
+            u.lines,
+            ["+ (compose) host variable WEB_UI_IP"],
+            "{:#?}",
+            u.lines
+        );
+        // unsafe-b: its "::1" 8091 entry is sgw's; the udp one and the volume still count
+        let u = settings(&fixture("unsafe-b.json"), &b);
+        assert!(
+            !u.lines.iter().any(|l| l.contains("8091")),
+            "{:#?}",
+            u.lines
+        );
+        assert!(
+            u.lines.iter().any(|l| l.contains("\"udp\"")),
+            "{:#?}",
+            u.lines
+        );
+        assert!(
+            u.lines.iter().any(|l| l.contains("other-data")),
+            "{:#?}",
+            u.lines
+        );
     }
 
     #[test]
