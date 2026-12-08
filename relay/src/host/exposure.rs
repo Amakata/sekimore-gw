@@ -62,6 +62,10 @@ pub fn user_writable(path: &Path, euid: u32, groups: &[u32]) -> Option<String> {
         if euid != 0 && m.mode() & 0o020 != 0 && groups.contains(&m.gid()) {
             return Some(format!("{at} is writable by a group you are in"));
         }
+        // run as root (sudo sgw), a group other than root's that can write is someone else
+        if euid == 0 && m.mode() & 0o020 != 0 && m.gid() != 0 {
+            return Some(format!("{at} is writable by group {}", m.gid()));
+        }
     }
     None
 }

@@ -191,14 +191,15 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
     // sudo; sgw never asks for sudo itself, and never puts the new one anywhere else
     let dir = exe.parent().context("the binary has no parent directory")?;
     if !writable(dir) {
-        bail!(tf(
+        return Err(RootDir(tf(
             "sgw.selfupdate.root_dir",
             &[
                 ("path", &exe.display().to_string()),
                 ("dir", &dir.display().to_string()),
                 ("install", &install_into(&version, dir)),
-            ]
-        ));
+            ],
+        ))
+        .into());
     }
     // one the dev container could replace is updated where it is, and said
     if let Some(w) = super::exposure::sgw_warning() {
@@ -295,6 +296,19 @@ pub fn current_exe() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().context("where this sgw runs from")?;
     Ok(exe.canonicalize().unwrap_or(exe))
 }
+
+/// #800: this sgw is in a directory only root can write; the message names the install script.
+/// `sgw update --apply` stops on it rather than going on with this sgw.
+#[derive(Debug)]
+pub struct RootDir(pub String);
+
+impl std::fmt::Display for RootDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RootDir {}
 
 /// Whether this user can create files in `dir`.
 fn writable(dir: &Path) -> bool {

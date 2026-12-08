@@ -5869,6 +5869,54 @@ fn an_edited_file_stops_the_apply_before_a_self_update() {
     assert_eq!(su.fetched().as_deref(), Some(r.patch.as_str()));
 }
 
+/// #800: `update --apply` with sgw in a directory only root can write stops with the install
+/// script for that directory, once, and goes on with nothing: no fetch, no rerun, no file.
+#[test]
+fn an_apply_with_root_s_sgw_stops_with_the_install_script() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: no preconditions
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let r = releases();
+    let registry = fake_registry(leak_tags(vec![
+        env!("CARGO_PKG_VERSION").to_string(),
+        r.patch.clone(),
+    ]));
+    let f = fixture();
+    let dir = project_at(&f, "root-su", env!("CARGO_PKG_VERSION"));
+    let sgw_toml = std::fs::read_to_string(dir.join(".devcontainer/sgw.toml")).ok();
+    let su = self_updating(&f, "root-su");
+    let bin = su.copy.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = su.run(&f, &dir, &registry, &["update", "--apply", "--yes"]);
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let bin = bin.canonicalize().unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "install.sh | sh -s -- --version {} --to {}",
+            r.patch,
+            bin.display()
+        )),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("install.sh").count(),
+        1,
+        "one command: {stderr}"
+    );
+    assert!(!stderr.contains("continuing with this sgw"), "{stderr}");
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert_eq!(su.fetched(), None, "nothing fetched");
+    assert_eq!(su.ran(), "", "no rerun");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".devcontainer/sgw.toml")).ok(),
+        sgw_toml
+    );
+}
+
 /// #741 decision 1: dev can write devcontainer.local.json, devcontainer.json and sgw.toml to agree
 /// with one another. What the host confirmed is in its own signed record, so sgw still shows the
 /// change and asks, and `check` says so before a Rebuild.

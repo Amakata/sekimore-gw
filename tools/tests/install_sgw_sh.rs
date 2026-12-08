@@ -168,6 +168,20 @@ impl Fixture {
         c.output().unwrap()
     }
 
+    /// Root as another uid than this user: every directory of the tree is then this user's,
+    /// not root's.
+    fn root_is_someone_else(&self) {
+        let me = sh(&["id", "-u"]);
+        let body = std::fs::read_to_string(&self.script).unwrap();
+        let from = format!("ROOT_UID={me}\n");
+        assert!(body.contains(&from));
+        std::fs::write(
+            &self.script,
+            body.replacen(&from, "ROOT_UID=4000000000\n", 1),
+        )
+        .unwrap();
+    }
+
     fn sudo_calls(&self) -> String {
         std::fs::read_to_string(&self.sudo_log).unwrap_or_default()
     }
@@ -409,4 +423,58 @@ fn on_linux_the_fallback_is_not_put_on_path() {
     assert!(f.fallback_dir.join("sgw").exists(), "{said}");
     assert!(!f.paths_d.join("sgw").exists(), "{said}");
     assert!(said.contains("is not on your PATH"), "{said}");
+}
+
+/// Directories that are this user's, not root's (Homebrew's `/usr/local/bin` on an Intel Mac,
+/// 0755): neither the default nor the fallback is taken, and nothing is written.
+#[test]
+fn directories_of_yours_are_not_root_s() {
+    let f = Fixture::new(false, false);
+    f.root_is_someone_else();
+    std::fs::create_dir_all(&f.default_dir).unwrap();
+    chmod(&f.default_dir, 0o755);
+    let out = f.run(&[], "/usr/bin:/bin", &[]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("is root's alone"), "{said}");
+    assert!(!f.default_dir.join("sgw").exists(), "{said}");
+    assert!(!f.fallback_dir.exists(), "{said}");
+    assert_eq!(f.sudo_calls(), "");
+}
+
+/// `--to` a directory of yours outside the home: installed, and said to be yours.
+#[test]
+fn a_directory_of_yours_is_warned_about() {
+    let f = Fixture::new(false, false);
+    f.root_is_someone_else();
+    let to = f.root.join("mine");
+    let out = f.run(&["--to", to.to_str().unwrap()], "/usr/bin:/bin", &[]);
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(to.join("sgw").exists(), "{said}");
+    assert!(
+        said.contains(&format!("WARNING: {} is yours", f.root.display())),
+        "{said}"
+    );
+}
+
+/// Through sudo into a directory that is not root's alone: refused before anything is written
+/// (a staging directory there could be swapped for a link).
+#[test]
+fn sudo_never_writes_into_a_directory_someone_else_can_change() {
+    let f = Fixture::new(false, false);
+    f.root_is_someone_else();
+    let to = f.root.join("locked");
+    std::fs::create_dir_all(&to).unwrap();
+    chmod(&to, 0o555);
+    let out = f.run(
+        &["--to", to.to_str().unwrap()],
+        "/usr/bin:/bin",
+        &[("UNLOCK", to.to_str().unwrap())],
+    );
+    chmod(&to, 0o755);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("as root, sgw goes only to"), "{said}");
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0, "{said}");
 }

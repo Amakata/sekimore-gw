@@ -13,6 +13,9 @@
 # warning. The archive's sha256 is checked against the one published beside it; nothing else
 # is written. Run it again to move to a newer release.
 set -eu
+# what sudo makes takes this too (it adds sudoers' umask): a 077 of the user's would leave the
+# directory, sgw and /etc/paths.d/sgw to root alone
+umask 022
 
 # The system's own tools: a directory of the home on PATH is dev's to write (#800). The PATH
 # this was started with is read only to say which sgw your shell will run.
@@ -162,6 +165,11 @@ if [ "$ME" != 0 ] && ! [ -w "$(existing "$TO")" ]; then
     exit 1
   fi
   S=$SUDO_BIN
+fi
+# as root, never into a directory someone else can change: they could swap the staging
+# directory for a link and have root write elsewhere
+if { [ -n "$S" ] || [ "$ME" = 0 ]; } && ! root_only "$TO"; then
+  die "as root, sgw goes only to a directory that is root's alone; $TO is not. Run it as yourself for that directory"
 fi
 
 # The checked archive is copied into the directory it installs to and checked again there, then

@@ -1648,6 +1648,13 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                     let to = to_arg.map(|(arg, _)| arg.as_str());
                     return Err(super::selfupdate::reexec(&exe, to));
                 }
+                // #800: root's sgw is replaced by the install script; the command is run again
+                // after it, so nothing goes on with this sgw
+                Err(e) if e.downcast_ref::<super::selfupdate::RootDir>().is_some() => {
+                    eprintln!("{e}");
+                    eprintln!("{}", t("sgw.update.unchanged"));
+                    return Ok(1);
+                }
                 Err(e) if partial => eprintln!(
                     "{}",
                     tf(
