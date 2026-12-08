@@ -11,6 +11,31 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.9（2026-12-08）
+
+0.3 系列のプレリリース。`config.yml` は申請になった。ゲートウェイはホストで承認された設定だけを動かすので、端末で `sgw restart` を一度実行して承認する。それまでゲートウェイはどのドメインも許さない。`sgw` はホームの外に置く。UPGRADING（0.3.2-beta.9）を読む。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では Jira サイドカーのカスタムフィールドと `--jql` が変わる。
+
+### Security
+
+- **挙動の変更**: `config.yml` は申請になった。ゲートウェイはホストで承認された設定だけを動かし、自分の DB に持つ。端末で承認する（`sgw restart`）までは、どのドメインも許さない (#797)
+- `config.yml` に追従する reload と `freeze` は、何も適用しなくなった (#798)
+- `sgw` は `docker` を固定のパスで、`DOCKER_CONFIG=/var/empty` のもと、`unix://` のデーモンにだけ向けて実行し、pull は匿名で行う。`SGW_DOCKER` と `SGW_DOCKER_HOST` で実行ファイルとデーモンを指す (#796)
+- macOS では保管庫のパスフレーズを `/usr/bin/security` で読み書きする (#787)
+- `keychain-set` は `login.keychain` に書く (#794)
+- `sgw` はホームの外に root のものとして置く（`/usr/local/bin`、または `sudo` で `/opt/sgw/bin`）。`sgw update` はそこではインストールのコマンドを表示し、`check` と `verify` は警告する (#801)
+- `sgw check` と `sgw verify` は共有ボリュームを警告する (#788)
+
+### Fix
+
+- **挙動の変更**: ループバックのポートは承認で尋ねなくなった。以前にループバックのポートの行を含めて承認した組は、もう一度尋ねられる (#786)
+- `sgw init` はプロジェクトの名前をディレクトリから付け、サンプルの名前は付けない (#776)
+- `DEVCONTAINER_ID` が空だと、名前が空のスタックを作らず `docker compose` を止める (#788)
+- Jira: `--jql` は対象が読むカスタムフィールドだけを受ける。`text~`、`filter`、アプリのフィールドは拒み、`Sprint`、`Epic Link`、`Rank` は `read_fields` が要る。古い `--next` のトークンは拒む (#795)
+
+### Enhancement
+
+- Jira: `issue show` は `fields` の生の `customfield_` を表示しなくなった。見たいフィールドは `read_fields` に加える (#732)
+
 ## 0.3.2-beta.8（2026-12-08）
 
 0.3 系列のプレリリース。macOS では承認の鍵がログインキーチェーンに移り、承認がもう一度必要になる。UPGRADING（0.3.2-beta.8）を読む。`pr comments` と `issue comments` の `--last` はこの版のゲートウェイが要る。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では変わらない。
