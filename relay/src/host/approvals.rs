@@ -2,7 +2,8 @@
 //!
 //! A project's compose.local.yml may change anything, the gateway included. What it changes that
 //! weakens isolation is found by comparing the merged compose configuration (`docker compose
-//! config`) with sgw's own files at the project's pins (the baseline): per service, a list of
+//! config`) with sgw's own files at the project's pins (the baseline; #780: for the stack's
+//! files, as the template the project was given had them): per service, a list of
 //! settings, each one line (`sekimore-gw ports 0.0.0.0:8080->8080/tcp`), and the unsafe set is
 //! the flagged lines of the merged configuration the baseline does not have. `sgw recreate`,
 //! `restart` and `update --apply` show it and ask before acting; the approval is keyed by the
@@ -763,6 +764,9 @@ pub struct Unsafe {
     pub diff: Vec<String>,
     /// sha256 over the lines
     pub hash: String,
+    /// Said with the lines, not part of them: the baseline is not the template the project was
+    /// given, so they may hold sgw's own changes since
+    pub note: Option<String>,
 }
 
 impl Unsafe {
@@ -850,7 +854,12 @@ pub fn unsafe_settings(merged: &Value, baseline: &Value, host: &Host, ctx: &Ctx)
     lines.sort();
     lines.dedup();
     let hash = crate::gateway::approvals::hash_of(&lines);
-    Unsafe { lines, diff, hash }
+    Unsafe {
+        lines,
+        diff,
+        hash,
+        note: None,
+    }
 }
 
 // ---- reading the two configurations ---------------------------------------------------------
@@ -1090,8 +1099,32 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
         let next = matches!(files, Files::Next { .. });
         let mut baseline_files = Vec::new();
         let mut sgw_texts: Vec<String> = Vec::new();
+        // #780: the stack's files are compared with the template sgw wrote here (this host's
+        // record), or what sgw changed since reads as the project's. update --apply's next files
+        // are this version's, and so is their baseline
+        let host_record = super::hostkey::load_record(&project.root);
+        let mut note: Option<String> = None;
         for name in ["docker-compose.yml", "docker-compose.relay.yml"] {
-            let want = super::templates::template_of(&format!(".devcontainer/{name}"));
+            let path = format!(".devcontainer/{name}");
+            let given = if next {
+                None
+            } else {
+                super::history::written_template(
+                    &path,
+                    host_record
+                        .as_ref()
+                        .and_then(|r| r.files.get(&path))
+                        .map(String::as_str),
+                    (&gw, &base, debian),
+                )
+            };
+            if !next && given.is_none() {
+                note = Some(tf(
+                    "sgw.approvals.baseline_unknown",
+                    &[("version", super::update::VERSION)],
+                ));
+            }
+            let want = given.unwrap_or_else(|| super::templates::template_of(&path));
             let text = super::update::render(want, &gw, &base, debian);
             sgw_texts.push(text.clone());
             // update --apply: the same files are what the next start uses, under the
@@ -1221,8 +1254,10 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             host_values,
             sgw_images: sgw_images.clone(),
         };
+        let mut unsafe_ = unsafe_settings(&m, &b, &Host::of(project), &ctx);
+        unsafe_.note = note;
         Ok(Checked {
-            unsafe_: unsafe_settings(&m, &b, &Host::of(project), &ctx),
+            unsafe_,
             volume,
             image,
             gateway: gateway.clone(),
@@ -1591,6 +1626,7 @@ impl Gate<'_> {
     fn print_diff(&self, u: &Unsafe, err: bool) {
         let mut lines = vec![tf("sgw.approvals.header", &[("hash", u.short())])];
         lines.extend(u.diff.iter().map(|d| format!("  {d}")));
+        lines.extend(u.note.clone());
         for l in lines {
             if err {
                 eprintln!("{l}");
@@ -1887,7 +1923,12 @@ pub fn verify(docker: &Docker, project: &Project, gateway: &str) -> anyhow::Resu
         Err(e) => Some(format!("{e:#}")),
     };
     Ok(Said::Unapproved {
-        diff: u.diff.clone(),
+        diff: u
+            .diff
+            .iter()
+            .cloned()
+            .chain(u.note.as_deref().map(|n| n.trim().to_string()))
+            .collect(),
         how: format!("sgw recreate --approve {}", approve_arg(u)),
         unread,
     })

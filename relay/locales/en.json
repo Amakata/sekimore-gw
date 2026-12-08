@@ -712,6 +712,7 @@
   "sgw.migrate.same": "docker compose config: the settings are the same with the moved files, and the files written load.",
   "sgw.approvals.files_gone": "its compose files cannot be read now",
   "sgw.approvals.header": "Compose settings that weaken isolation, against sgw's own files ({hash}):",
+  "sgw.approvals.baseline_unknown": "  (compared with this version's files ({version}): this host has no record of sgw writing these files here at the pins they have, so some of these may be sgw's own changes since)",
   "sgw.approvals.ask": "Approve these settings for {project}? [y/N] ",
   "sgw.approvals.declined": "Not approved: nothing was done.",
   "sgw.approvals.how": "Nothing was done. Approve them with: {cmd}",
