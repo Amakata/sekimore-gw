@@ -11,6 +11,7 @@
 pub mod approvals;
 pub mod cli;
 pub mod docker;
+pub mod docker_bin;
 pub mod groups;
 pub mod history;
 pub mod hostkey;

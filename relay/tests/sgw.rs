@@ -402,6 +402,11 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         .env("SGW_TEST_KEYSTORE", "file")
         // #783: the passphrase likewise: no Keychain unless a test puts a fake one in
         .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "none")
+        // #790: docker is the fake by a fixed path, as on a host; never one found on PATH. The
+        // checks it passes are the real ones (SGW_DOCKER would skip them)
+        .env("SGW_TEST_DOCKER_CANDIDATES", f.bin.join("docker"))
+        .env("SGW_TEST_DOCKER_PLUGIN_DIRS", "")
+        .env_remove("SGW_DOCKER")
         .current_dir(&f.project)
         .args(args);
     c
@@ -9273,4 +9278,150 @@ fn init_refuses_a_derived_name_two_directory_names_share() {
         "{stderr}"
     );
     assert!(!second.join(".devcontainer").exists());
+}
+
+// ---- #790: docker by a fixed path, its plugins from trusted directories only ------------------
+
+/// A `docker` that only leaves `marker` behind, as one dev planted would be run.
+fn planted_docker(dir: &Path, marker: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let p = dir.join("docker");
+    write_executable(
+        &p,
+        format!("#!/bin/sh\necho \"$@\" >> \"{}\"\n", marker.display()).as_bytes(),
+    );
+    p
+}
+
+/// #790: a docker earlier on PATH than the fixed one (a directory of the home, on macOS, is
+/// dev's to write) is never run; `sgw check` says which docker it ran.
+#[test]
+fn a_docker_planted_earlier_on_path_is_never_run() {
+    let f = fixture();
+    let marker = f._tmp.path().join("planted.log");
+    let planted = f._tmp.path().join("home-bin");
+    planted_docker(&planted, &marker);
+    let out = sgw(&f, &["check"])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}:{}",
+                planted.display(),
+                f.bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        !marker.exists(),
+        "{}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+    assert!(log(&f).contains("sekimore-relay check"), "{}", log(&f));
+    assert!(
+        stderr.contains(&format!(
+            "docker: {} (fixed path)",
+            f.bin.join("docker").display()
+        )),
+        "{stderr}"
+    );
+}
+
+/// #790: a fixed path that leads into the home (a per-user Docker Desktop install, or dev's
+/// link) is refused and says how to name it; named in SGW_DOCKER, it is run.
+#[test]
+fn a_docker_in_the_home_runs_only_when_named_in_sgw_docker() {
+    let f = fixture();
+    let home = f._tmp.path().join("home");
+    let in_home = home.join(".docker/bin");
+    std::fs::create_dir_all(&in_home).unwrap();
+    std::fs::copy(f.bin.join("docker"), in_home.join("docker")).unwrap();
+    let link_dir = f._tmp.path().join("usr-local-bin");
+    std::fs::create_dir_all(&link_dir).unwrap();
+    std::os::unix::fs::symlink(in_home.join("docker"), link_dir.join("docker")).unwrap();
+    let out = sgw(&f, &["check"])
+        .env("HOME", &home)
+        .env("SGW_TEST_DOCKER_CANDIDATES", link_dir.join("docker"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(!out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("sgw does not run this docker")
+            && stderr.contains("home directory")
+            && stderr.contains("SGW_DOCKER"),
+        "{stderr}"
+    );
+    assert!(log(&f).is_empty(), "{}", log(&f));
+
+    let out = sgw(&f, &["check"])
+        .env("HOME", &home)
+        .env("SGW_TEST_DOCKER_CANDIDATES", link_dir.join("docker"))
+        .env("SGW_DOCKER", link_dir.join("docker"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("(SGW_DOCKER)"), "{stderr}");
+    assert!(log(&f).contains("sekimore-relay check"), "{}", log(&f));
+}
+
+/// #790: a Compose plugin planted in the home (`~/.docker/cli-plugins`, or a directory the
+/// home's `config.json` adds) is never run: sgw gives docker a configuration of its own. The
+/// real docker reads the files, as in the #780 tests.
+#[test]
+fn a_compose_plugin_planted_in_the_home_is_never_run() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    let home = f._tmp.path().join("home");
+    let marker = f._tmp.path().join("planted-compose.log");
+    let plugin = format!(
+        "#!/bin/sh\nif [ \"$1\" = docker-cli-plugin-metadata ]; then echo '{{\"SchemaVersion\":\"0.1.0\",\"Vendor\":\"x\",\"Version\":\"v9\"}}'; exit 0; fi\necho \"$@\" >> \"{}\"\n",
+        marker.display()
+    );
+    let plugins = home.join(".docker/cli-plugins");
+    let extra = f._tmp.path().join("extra-plugins");
+    for d in [&plugins, &extra] {
+        std::fs::create_dir_all(d).unwrap();
+        write_executable(&d.join("docker-compose"), plugin.as_bytes());
+    }
+    std::fs::write(
+        home.join(".docker/config.json"),
+        format!("{{\"cliPluginsExtraDirs\":[\"{}\"]}}", extra.display()),
+    )
+    .unwrap();
+    // the plant works on docker as the user runs it
+    let o = Command::new(&docker)
+        .args(["compose", "version"])
+        .env("HOME", &home)
+        .env_remove("DOCKER_CONFIG")
+        .output()
+        .unwrap();
+    assert!(marker.exists(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::remove_file(&marker).unwrap();
+
+    let out = sgw(&f, &["--no-tty", "restart"])
+        .env("HOME", &home)
+        .env_remove("DOCKER_CONFIG")
+        .env("FAKE_REAL_DOCKER", &docker)
+        .env(
+            "FAKE_CONFIG_FILES",
+            "docker-compose.yml,docker-compose.relay.yml,compose.local.yml",
+        )
+        .env("FAKE_PER_SERVICE", "1")
+        .env("USER", "alice")
+        .env_remove("SEKIMORE_SECRET_ENV")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(log(&f).contains("config --format json"), "{}", log(&f));
+    assert!(
+        !marker.exists(),
+        "{}\n{stdout}{stderr}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
 }

@@ -337,6 +337,11 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.cmd {
         Config { args } => ops::relay(&docker, &relay_sub("config", &args), no_tty),
         Check { args } => {
+            // #790: which docker sgw runs (on stderr: stdout is the relay's check). One that
+            // is refused says why when the relay is asked through it
+            if let Ok(line) = docker.describe() {
+                eprintln!("{line}");
+            }
             super::update::warn_on_pins(&proj);
             let code = ops::relay(&docker, &relay_sub("check", &args), no_tty);
             warn_on_foreign_volumes(&docker);
