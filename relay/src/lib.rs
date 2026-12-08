@@ -7,6 +7,7 @@ pub mod api;
 pub mod audit;
 pub mod cli;
 pub mod config;
+pub mod config_diff;
 pub mod forge;
 pub mod fsutil;
 pub mod gateway;

@@ -73,20 +73,84 @@ fn keychain_find_args(project: &str) -> [&str; 7] {
     ]
 }
 
-/// `security`'s arguments to store the passphrase. `-w` last, with no value: `security` asks
-/// for it itself, echo off and with a retype; `-w <value>` would put the passphrase in `ps` for as
-/// long as the command runs. No keychain can be named after it (it would be taken for the value),
-/// so this writes the default keychain, and the read back from the login keychain judges it.
-fn keychain_add_args(project: &str) -> [&str; 7] {
-    [
-        "add-generic-password",
-        "-U",
-        "-s",
-        SERVICE,
-        "-a",
-        project,
-        "-w",
-    ]
+/// The longest project name and passphrase put on a `security -i` line, in bytes: the line
+/// stays well inside the buffer `security` reads it into, so no part of it can be read as a
+/// command of its own.
+const MAX_PROJECT: usize = 255;
+const MAX_PASSPHRASE: usize = 512;
+
+/// Whether `s` can go between double quotes on a `security -i` line as it is, at most `max`
+/// bytes. `security -i` splits its line itself; what it makes of a `"` or a `\` inside a quoted
+/// word is not something sgw relies on, so these are refused rather than escaped, and a control
+/// character (a newline would end the line) too. A space is what the quotes are for; anything
+/// else, not ASCII included, is checked by the read back, which must give back what was typed.
+fn quotable(s: &str, max: usize) -> bool {
+    s.len() <= max && s.chars().all(|c| !c.is_control() && c != '"' && c != '\\')
+}
+
+/// The command that stores the passphrase, for `security -i`'s stdin (#789): the passphrase goes
+/// in no argv (`ps` shows argv for as long as the command runs), and the login keychain is named,
+/// as on every read. `-w` last with no value, as before, could name no keychain, so the item went
+/// to the default keychain: a preference under `~/Library`, which dev can write. None: a word
+/// cannot be quoted (see [`quotable`]).
+fn keychain_add_line(project: &str, pass: &str) -> Option<Zeroizing<String>> {
+    (quotable(project, MAX_PROJECT) && quotable(pass, MAX_PASSPHRASE)).then(|| {
+        Zeroizing::new(format!(
+            "add-generic-password -U -s {SERVICE} -a \"{project}\" -w \"{pass}\" {LOGIN_KEYCHAIN}\n"
+        ))
+    })
+}
+
+/// Runs `security` with these arguments and this stdin.
+type SecurityRun<'a> = &'a dyn Fn(&[&str], Option<&[u8]>) -> std::io::Result<hostkey::Answer>;
+
+/// A project name `security -i` cannot be given is refused before anything is typed.
+fn refuse_unquotable_project(project: &str) -> anyhow::Result<()> {
+    if !quotable(project, MAX_PROJECT) {
+        bail!(tf(
+            "sgw.keychain.unquotable_project",
+            &[
+                ("project", project),
+                ("max", &MAX_PROJECT.to_string()),
+                ("dir", &passphrase_dir().display().to_string()),
+            ]
+        ));
+    }
+    Ok(())
+}
+
+/// Stores `pass` for `project` in the login keychain through `run` (`security`), then reads it
+/// back from there. `security -i` reports a failed command on its output, not in its exit, and
+/// with `-U` an item stored before would satisfy a read back that only looked for one: what
+/// comes back must be what was typed.
+fn keychain_store(run: SecurityRun, project: &str, pass: &str) -> anyhow::Result<()> {
+    refuse_unquotable_project(project)?;
+    let Some(line) = keychain_add_line(project, pass) else {
+        bail!(tf(
+            "sgw.keychain.unquotable_passphrase",
+            &[("project", project), ("max", &MAX_PASSPHRASE.to_string())]
+        ))
+    };
+    let unavailable = |e: String| anyhow::anyhow!(tf("sgw.keychain.unavailable", &[("error", &e)]));
+    let added =
+        run(&["-i"], Some(line.as_bytes())).map_err(|e| unavailable(format!("security: {e}")))?;
+    let found = run(&keychain_find_args(project), None)
+        .map_err(|e| format!("security: {e}"))
+        .and_then(|a| match a.code {
+            Some(0) => Ok(Some(a.out.to_string())),
+            Some(SECURITY_NOT_FOUND) => Ok(None),
+            _ => Err(hostkey::said(&a)),
+        });
+    // what security said is shown: never with the line it may have echoed, passphrase and all
+    let said = hostkey::said(&added).replace(pass, "***");
+    let stored = read_back(found, project, &said)?;
+    if stored.trim_end_matches(['\n', '\r']) != pass {
+        bail!(tf(
+            "sgw.keychain.readback_login",
+            &[("project", project), ("service", SERVICE)]
+        ));
+    }
+    Ok(())
 }
 
 /// Where a passphrase was found.
@@ -262,16 +326,20 @@ pub fn unlock_auto(docker: &Docker, project: &str) -> anyhow::Result<i32> {
     docker.exec_with_stdin(&cid, &argv, &input)
 }
 
-/// What the read back after `keychain-set`'s add found. The add succeeded, so no item in the
-/// login keychain means it went to another default keychain; a Keychain that did not answer
+/// What the read back after `keychain-set`'s add found. No item in the login keychain: the add
+/// did not happen (`added` is the last thing `security` said). A Keychain that did not answer
 /// says why.
 fn read_back(
     r: Result<Option<String>, String>,
     project: &str,
+    added: &str,
 ) -> anyhow::Result<Zeroizing<String>> {
     match r {
         Ok(Some(s)) => Ok(Zeroizing::new(s)),
-        Ok(None) => bail!(tf("sgw.keychain.not_login", &[("project", project)])),
+        Ok(None) => bail!(tf(
+            "sgw.keychain.not_login",
+            &[("project", project), ("error", added)]
+        )),
         Err(e) => bail!(tf("sgw.keychain.unavailable", &[("error", &e)])),
     }
 }
@@ -304,6 +372,20 @@ fn read_secret(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
     ))
 }
 
+/// The passphrase, typed twice. Nothing here can tell a mistyped passphrase from the right one,
+/// and stored wrong it fails at every recreate from now on rather than at the keyboard.
+fn read_twice(project: &str) -> anyhow::Result<Zeroizing<String>> {
+    let pass = read_secret(&tf("sgw.keychain.prompt", &[("project", project)]))?;
+    let again = read_secret(&t("sgw.keychain.again"))?;
+    if pass.is_empty() {
+        bail!(t("sgw.keychain.empty"));
+    }
+    if *pass != *again {
+        bail!(t("sgw.keychain.mismatch"));
+    }
+    Ok(pass)
+}
+
 /// Put the passphrase into this host's own secret store, once. Read back afterwards: a store
 /// that silently did not happen looks exactly like one that did, until the next recreate.
 pub fn keychain_set(project: &str) -> anyhow::Result<i32> {
@@ -313,17 +395,12 @@ pub fn keychain_set(project: &str) -> anyhow::Result<i32> {
     }
     let dir = passphrase_dir();
     if let Some(security) = keychain_security() {
-        let st = Command::new(security)
-            .args(keychain_add_args(project))
-            .status()
-            .context("run security")?;
-        if !st.success() {
-            bail!(tf("sgw.keychain.none", &[("project", project)]));
-        }
-        let stored = read_back(
-            keychain_find(security, &keychain_find_args(project)),
-            project,
-        )?;
+        refuse_unquotable_project(project)?;
+        let pass = read_twice(project)?;
+        let run = |args: &[&str], input: Option<&[u8]>| {
+            hostkey::security(Path::new(security), args, input)
+        };
+        keychain_store(&run, project, &pass)?;
         println!(
             "{}",
             tf(
@@ -331,23 +408,14 @@ pub fn keychain_set(project: &str) -> anyhow::Result<i32> {
                 &[
                     ("backend", "the macOS Keychain"),
                     ("project", project),
-                    ("n", &stored.trim_end().chars().count().to_string())
+                    ("n", &pass.chars().count().to_string())
                 ]
             )
         );
         return Ok(0);
     }
     if secret_service() {
-        // Typed twice. Nothing here can tell a mistyped passphrase from the right one, and
-        // stored wrong it fails at every recreate from now on rather than at the keyboard.
-        let pass = read_secret(&tf("sgw.keychain.prompt", &[("project", project)]))?;
-        let again = read_secret(&t("sgw.keychain.again"))?;
-        if pass.is_empty() {
-            bail!(t("sgw.keychain.empty"));
-        }
-        if *pass != *again {
-            bail!(t("sgw.keychain.mismatch"));
-        }
+        let pass = read_twice(project)?;
         let mut child = Command::new("secret-tool")
             .args([
                 "store",
@@ -506,29 +574,227 @@ mod tests {
         assert!(e.contains("User interaction is not allowed"), "{e}");
     }
 
-    /// keychain-set's read back: no item in the login keychain after a successful add is a
-    /// keychain other than login; one that did not answer says what it said.
+    /// keychain-set's read back: no item in the login keychain after the add says what the add
+    /// said; a Keychain that did not answer says what it said.
     #[test]
     fn keychain_set_s_read_back_tells_the_cases_apart() {
-        assert_eq!(&*read_back(Ok(Some("pw".into())), "proj").unwrap(), "pw");
-        let e = read_back(Ok(None), "proj").unwrap_err().to_string();
+        assert_eq!(
+            &*read_back(Ok(Some("pw".into())), "proj", "").unwrap(),
+            "pw"
+        );
+        let e = read_back(Ok(None), "proj", "security: it said no")
+            .unwrap_err()
+            .to_string();
         assert!(
-            e.contains("security default-keychain") && e.contains("sgw store passphrase"),
+            e.contains("login keychain") && e.contains("security: it said no"),
             "{e}"
         );
-        let e = read_back(Err("security: locked".into()), "proj")
+        let e = read_back(Err("security: locked".into()), "proj", "")
             .unwrap_err()
             .to_string();
         assert!(e.contains("security: locked"), "{e}");
     }
 
-    /// `security` asks for the passphrase itself: `-w` is the last word, with no value after it,
-    /// so the passphrase is in no argv.
+    /// A fake `security`: logs each argv and stdin, keeps what `-i`'s add line stored (as
+    /// macOS's `security -i` would read the line, double quotes taken off), and answers the read.
+    struct FakeSecurity {
+        calls: std::cell::RefCell<Vec<(Vec<String>, Option<String>)>>,
+        held: std::cell::RefCell<Option<String>>,
+        /// what the add stores instead of the value on the line (a mis-parsed line)
+        store_instead: Option<String>,
+    }
+
+    impl FakeSecurity {
+        fn new() -> Self {
+            FakeSecurity {
+                calls: Default::default(),
+                held: Default::default(),
+                store_instead: None,
+            }
+        }
+
+        fn run(&self, args: &[&str], input: Option<&[u8]>) -> std::io::Result<hostkey::Answer> {
+            let input = input.map(|i| String::from_utf8(i.to_vec()).unwrap());
+            self.calls
+                .borrow_mut()
+                .push((args.iter().map(|a| a.to_string()).collect(), input.clone()));
+            let answer = |code, out: &str| hostkey::Answer {
+                code: Some(code),
+                out: Zeroizing::new(out.to_string()),
+                err: String::new(),
+            };
+            if args == ["-i"] {
+                let line = input.unwrap();
+                let w = line.split(" -w \"").nth(1).unwrap();
+                let value = &w[..w.rfind("\" ").unwrap()];
+                *self.held.borrow_mut() =
+                    Some(self.store_instead.clone().unwrap_or(value.to_string()));
+                return Ok(answer(0, ""));
+            }
+            Ok(match &*self.held.borrow() {
+                Some(v) => answer(0, &format!("{v}\n")),
+                None => answer(SECURITY_NOT_FOUND, ""),
+            })
+        }
+    }
+
+    /// #789: the add names the login keychain, on `security -i`'s stdin; the passphrase is in
+    /// no argv, and the project and passphrase are double-quoted words (spaces kept).
     #[test]
-    fn keychain_set_leaves_the_passphrase_to_security_s_own_prompt() {
-        let args = keychain_add_args("proj");
-        assert_eq!(args.last(), Some(&"-w"));
-        assert_eq!(args.iter().filter(|a| **a == "-w").count(), 1);
+    fn keychain_set_adds_to_the_login_keychain_through_stdin_only() {
+        let fake = FakeSecurity::new();
+        let run = |a: &[&str], i: Option<&[u8]>| fake.run(a, i);
+        keychain_store(&run, "my proj", "correct horse 'battery' $x").unwrap();
+        let calls = fake.calls.into_inner();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, ["-i"]);
+        assert_eq!(
+            calls[0].1.as_deref(),
+            Some(
+                "add-generic-password -U -s sekimore-gw -a \"my proj\" -w \"correct horse 'battery' $x\" login.keychain\n"
+            )
+        );
+        assert_eq!(
+            calls[1].0,
+            [
+                "find-generic-password",
+                "-s",
+                "sekimore-gw",
+                "-a",
+                "my proj",
+                "-w",
+                "login.keychain"
+            ]
+        );
+        assert!(calls
+            .iter()
+            .all(|(argv, _)| !argv.iter().any(|a| a.contains("horse"))));
+    }
+
+    /// #789: what `security -i` cannot be given as it is (a double quote, a backslash, a
+    /// newline or another control character, more than the limit) is refused before `security`
+    /// is run, and says which word.
+    #[test]
+    fn keychain_set_refuses_what_cannot_be_quoted_and_runs_nothing() {
+        let long = "x".repeat(MAX_PASSPHRASE + 1);
+        for pass in [
+            "a\"b",
+            "a\\b",
+            "line\nbreak",
+            "tab\there",
+            "nul\0",
+            "\u{85}",
+            &long,
+        ] {
+            let fake = FakeSecurity::new();
+            let run = |a: &[&str], i: Option<&[u8]>| fake.run(a, i);
+            let e = keychain_store(&run, "proj", pass).unwrap_err().to_string();
+            assert!(
+                e.contains("passphrase") && e.contains("Nothing was stored"),
+                "{e}"
+            );
+            assert!(fake.calls.borrow().is_empty(), "{pass:?}");
+        }
+        let long = "p".repeat(MAX_PROJECT + 1);
+        for project in ["a\"b", "a\\b", "x\ny", &long] {
+            let fake = FakeSecurity::new();
+            let run = |a: &[&str], i: Option<&[u8]>| fake.run(a, i);
+            let e = keychain_store(&run, project, "pw").unwrap_err().to_string();
+            assert!(
+                e.contains("project name") && e.contains("Nothing was stored"),
+                "{e}"
+            );
+            // the file-based way, spelled out
+            assert!(e.contains("sudo tee '"), "{e}");
+            assert!(fake.calls.borrow().is_empty());
+        }
+        // what the quotes are for, the rest of printable ASCII, and what is not ASCII (a
+        // Japanese directory name or passphrase), up to the limit
+        assert!(quotable(
+            "a b 'c' $d `e` #f !g ;h &i |j <k> ~l",
+            MAX_PASSPHRASE
+        ));
+        assert!(quotable("日本語 の 合言葉", MAX_PASSPHRASE));
+        assert!(quotable(&"x".repeat(MAX_PASSPHRASE), MAX_PASSPHRASE));
+    }
+
+    /// #789: what is not ASCII goes on the line as it is, and is judged by the read back.
+    #[test]
+    fn keychain_set_stores_what_is_not_ascii() {
+        let fake = FakeSecurity::new();
+        let run = |a: &[&str], i: Option<&[u8]>| fake.run(a, i);
+        keychain_store(&run, "プロジェクト", "合言葉 です").unwrap();
+        assert_eq!(fake.held.borrow().as_deref(), Some("合言葉 です"));
+    }
+
+    /// #789: a read back that is not what was typed (a line `security` read otherwise) fails,
+    /// rather than reporting it stored, and says the item there was replaced and how to delete it.
+    #[test]
+    fn keychain_set_fails_when_the_login_keychain_gives_back_something_else() {
+        let mut fake = FakeSecurity::new();
+        fake.store_instead = Some("\"pw x\"".into());
+        let run = |a: &[&str], i: Option<&[u8]>| fake.run(a, i);
+        let e = keychain_store(&run, "proj", "pw x")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("login keychain") && e.contains("'proj'"), "{e}");
+        assert!(
+            e.contains("was replaced")
+                && e.contains(
+                    "security delete-generic-password -s sekimore-gw -a \"proj\" login.keychain"
+                ),
+            "{e}"
+        );
+    }
+
+    /// #789: an add that left no item in the login keychain says what `security` said.
+    #[test]
+    fn keychain_set_says_what_security_said_when_nothing_was_added() {
+        let run = |args: &[&str], _: Option<&[u8]>| {
+            Ok(hostkey::Answer {
+                code: Some(if args == ["-i"] {
+                    0
+                } else {
+                    SECURITY_NOT_FOUND
+                }),
+                out: Zeroizing::new(String::new()),
+                err: if args == ["-i"] {
+                    "security: SecKeychainItemCreateFromContent (login.keychain): write permissions error.".into()
+                } else {
+                    String::new()
+                },
+            })
+        };
+        let e = keychain_store(&run, "proj", "pw").unwrap_err().to_string();
+        assert!(
+            e.contains("write permissions error") && e.contains("'proj'"),
+            "{e}"
+        );
+    }
+
+    /// #789: a `security -i` that echoes the line it rejected never puts the passphrase in
+    /// sgw's message.
+    #[test]
+    fn keychain_set_never_repeats_the_passphrase_security_echoed() {
+        let run = |args: &[&str], input: Option<&[u8]>| {
+            Ok(hostkey::Answer {
+                code: Some(if args == ["-i"] {
+                    0
+                } else {
+                    SECURITY_NOT_FOUND
+                }),
+                out: Zeroizing::new(String::new()),
+                err: match input {
+                    Some(line) => format!("bad command: {}", String::from_utf8_lossy(line)),
+                    None => String::new(),
+                },
+            })
+        };
+        let e = keychain_store(&run, "proj", "s3cret words")
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("s3cret"), "{e}");
+        assert!(e.contains("bad command"), "{e}");
     }
 
     /// The adversarial shape: the passphrase must reach only the command's stdin. An argv that

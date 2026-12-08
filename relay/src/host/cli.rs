@@ -64,6 +64,8 @@ macro_rules! passthrough {
                 sidecars: bool,
                 #[arg(long, value_name = "HASH", help = t("sgw.cmd.approve"))]
                 approve: Option<String>,
+                #[arg(long = "approve-config", value_name = "SHA", help = t("sgw.cmd.approve_config"))]
+                approve_config: Option<String>,
             },
             #[command(hide = true, about = t("sgw.cmd.restart"))]
             Restart {
@@ -73,6 +75,8 @@ macro_rules! passthrough {
                 sidecars: bool,
                 #[arg(long, value_name = "HASH", help = t("sgw.cmd.approve"))]
                 approve: Option<String>,
+                #[arg(long = "approve-config", value_name = "SHA", help = t("sgw.cmd.approve_config"))]
+                approve_config: Option<String>,
             },
             #[command(hide = true, about = t("sgw.cmd.logs"))]
             Logs {
@@ -186,6 +190,8 @@ macro_rules! passthrough {
                 since: Option<String>,
                 #[arg(long, value_name = "HASH", requires = "apply", conflicts_with = "migrate", help = t("sgw.cmd.approve"))]
                 approve: Option<String>,
+                #[arg(long = "approve-config", value_name = "SHA", requires = "apply", conflicts_with = "migrate", help = t("sgw.cmd.approve_config"))]
+                approve_config: Option<String>,
             },
             #[command(hide = true, name = "self-update", about = t("sgw.cmd.self_update"))]
             SelfUpdate {
@@ -343,7 +349,15 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 eprintln!("{line}");
             }
             super::update::warn_on_pins(&proj);
-            let code = ops::relay(&docker, &relay_sub("check", &args), no_tty);
+            // #793: the configuration the gateway runs, and what config.yml would change
+            super::config_gate::check_lines(&docker, &proj);
+            // config.yml is checked as the request it is (the gateway reads the approved one)
+            let mut argv = relay_sub("check", &args);
+            argv.extend([
+                "--config".to_string(),
+                crate::config::REQUEST_CONFIG_PATH.to_string(),
+            ]);
+            let code = ops::relay(&docker, &argv, no_tty);
             warn_on_foreign_volumes(&docker);
             code
         }
@@ -372,9 +386,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             gateway,
             sidecars,
             approve,
+            approve_config,
         } => {
             super::update::warn_on_pins(&proj);
-            let sides = Sides::from_flags(gateway, sidecars);
+            let mut sides = Sides::from_flags(gateway, sidecars);
             // #741: settings that weaken isolation, approved on this host before anything acts
             let gate = approvals::Gate {
                 docker: &docker,
@@ -384,10 +399,16 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 no_tty,
                 cmd: approvals::command_line(),
                 preapproved: None,
+                approve_config: approve_config.as_deref(),
+                config_changed: Default::default(),
             };
             let approvals::Verdict::Go(hash) = gate.before()? else {
                 return Ok(1);
             };
+            if gate.config_changed.get() && !sides.gateway {
+                println!("{}", crate::i18n::t("sgw.config.gateway_too"));
+                sides.gateway = true;
+            }
             let rc = ops::recreate(&docker, &proj.name(), no_unlock, no_tty, sides)?;
             Ok(rc.max(gate.after(&hash, "sgw recreate")))
         }
@@ -395,6 +416,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             gateway,
             sidecars,
             approve,
+            approve_config,
         } => {
             let gate = approvals::Gate {
                 docker: &docker,
@@ -404,16 +426,18 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 no_tty,
                 cmd: approvals::command_line(),
                 preapproved: None,
+                approve_config: approve_config.as_deref(),
+                config_changed: Default::default(),
             };
             let approvals::Verdict::Go(hash) = gate.before()? else {
                 return Ok(1);
             };
-            let rc = ops::restart(
-                &docker,
-                &proj.name(),
-                no_tty,
-                Sides::from_flags(gateway, sidecars),
-            )?;
+            let mut sides = Sides::from_flags(gateway, sidecars);
+            if gate.config_changed.get() && !sides.gateway {
+                println!("{}", crate::i18n::t("sgw.config.gateway_too"));
+                sides.gateway = true;
+            }
+            let rc = ops::restart(&docker, &proj.name(), no_tty, sides)?;
             Ok(rc.max(gate.after(&hash, "sgw restart")))
         }
         Logs { tail } => ops::logs(&docker, tail),
@@ -437,8 +461,14 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         DbPrune { args } => ops::maint(&docker, "db-prune", &args, no_tty),
         DbReset { args } => ops::maint(&docker, "db-reset", &args, no_tty),
         ReloadStatus => ops::maint(&docker, "reload-status", &[], no_tty),
-        ReloadFollow { args } => ops::maint(&docker, "reload-follow", &args, no_tty),
-        ReloadFreeze => ops::maint(&docker, "reload-freeze", &[], no_tty),
+        ReloadFollow { args } => {
+            eprintln!("{}", crate::i18n::t("sgw.config.reload_moot"));
+            ops::maint(&docker, "reload-follow", &args, no_tty)
+        }
+        ReloadFreeze => {
+            eprintln!("{}", crate::i18n::t("sgw.config.reload_moot"));
+            ops::maint(&docker, "reload-freeze", &[], no_tty)
+        }
         Dev { args } => ops::dev(&docker, &args, no_tty),
         AgentSetup => ops::dev(
             &docker,
@@ -487,6 +517,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             to,
             since,
             approve,
+            approve_config,
         } => {
             use super::update::{Mode, Options, To};
             // #741: the project's edits to sgw's files, into its own files
@@ -529,6 +560,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                     to,
                     since,
                     approve,
+                    approve_config,
                     no_tty,
                 },
             )

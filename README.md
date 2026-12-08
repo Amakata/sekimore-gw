@@ -74,20 +74,26 @@ You need:
    sgw open
    ```
    ⚠️ Always `sgw open`: it keeps your ssh-agent out of the container
-5. Unlock the secret store, in a host terminal, with VS Code left running. The first run sets
+5. Approve the configuration, in a host terminal. The gateway runs only a `config.yml` approved on
+   this host: on the first start it allows no domain and runs no relay. This shows the file and asks:
+   ```bash
+   sgw restart
+   ```
+   Do it again after each change to `config.yml`: a save applies nothing ([docs/template.md](docs/template.md#configyml-is-a-request))
+6. Unlock the secret store, in a host terminal, with VS Code left running. The first run sets
    the passphrase; later runs ask for it (`sgw keychain-set` stops the asking):
    ```bash
    sgw unlock
    ```
-6. Log in to GitHub, once. The token goes into the secret store:
+7. Log in to GitHub, once. The token goes into the secret store:
    ```bash
    sgw login
    ```
-7. Check:
+8. Check:
    ```bash
    sgw verify
    ```
-8. Try it, in the dev container's terminal:
+9. Try it, in the dev container's terminal:
    ```bash
    sgw-agent whoami            # the permissions: pr:create … and no pr:merge
    sgw-agent pr merge --number 1
@@ -96,7 +102,7 @@ You need:
 
 ## Settings
 
-The settings are in `.devcontainer/config/config.yml`; [config.sample.yml](config/config.sample.yml) explains every key.
+The settings are in `.devcontainer/config/config.yml`; [config.sample.yml](config/config.sample.yml) explains every key. The file is a request: a change applies once `sgw restart` on the host shows it and you approve it.
 
 | Setting | Effect |
 |---|---|

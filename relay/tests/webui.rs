@@ -560,7 +560,8 @@ fn start_relay_skips_when_the_binary_is_missing() {
 }
 
 /// `serve` starts whatever the configuration, and is started again when it exits (a panic aborts
-/// it). `needs-relay` is no longer asked.
+/// it). `needs-relay` is no longer asked. #793: it reads the approved configuration, whatever
+/// `SEKIMORE_CONFIG_PATH` says (the request, or anything a compose put there).
 #[test]
 fn start_relay_starts_serve_and_restarts_it() {
     use std::os::unix::fs::PermissionsExt;
@@ -594,6 +595,6 @@ fn start_relay_starts_serve_and_restarts_it() {
     let calls: Vec<&str> = lines.lines().collect();
     assert!(calls.len() >= 2, "{calls:?}");
     for c in calls {
-        assert_eq!(c, "--config /etc/x/config.yml serve");
+        assert_eq!(c, "--config /var/lib/sekimore/config.yml serve");
     }
 }

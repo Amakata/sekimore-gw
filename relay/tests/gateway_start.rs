@@ -104,7 +104,7 @@ fn start_gateway_restarts_it_and_says_so() {
     let err = stop(child);
     let first = &calls(&log)[0];
     assert!(
-        first.ends_with(" -v --config /etc/sekimore/config.yml gateway --core"),
+        first.ends_with(" -v --config /var/lib/sekimore/config.yml gateway --core"),
         "{first}"
     );
     assert!(
@@ -229,7 +229,7 @@ fn start_gateway_core_restarts_it_with_the_default_deny_and_no_stray_squid() {
     let err = stop(child);
     let first = &calls(&log)[0];
     assert!(
-        first.ends_with(" -v --config /etc/sekimore/config.yml gateway --core"),
+        first.ends_with(" -v --config /var/lib/sekimore/config.yml gateway --core"),
         "{first}"
     );
     assert!(
@@ -352,6 +352,7 @@ fn entrypoint(core: Option<&str>) -> (Option<i32>, Vec<String>, String) {
     };
     stand(app.join("scripts/start-relay.sh"), "start-relay.sh");
     stand(app.join("scripts/start-gateway.sh"), "start-gateway.sh");
+    stand(bin.join("sekimore-relay"), "sekimore-relay");
     for name in ["ulogd", "update-alternatives", "squid", "python"] {
         stand(bin.join(name), name);
     }
@@ -364,6 +365,7 @@ fn entrypoint(core: Option<&str>) -> (Option<i32>, Vec<String>, String) {
     )
     .env("SEKIMORE_APP_DIR", &app)
     .env("SEKIMORE_ULOGD_BIN", bin.join("ulogd"))
+    .env("SEKIMORE_RELAY_BIN", bin.join("sekimore-relay"))
     .env(
         "PATH",
         format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
@@ -408,7 +410,39 @@ fn entrypoint_starts_the_rust_core_by_default() {
             "{lines:?}"
         );
         assert!(lines.contains(&"start-relay.sh ".to_string()), "{lines:?}");
+        // #793: the approved configuration is written before anything reads it
+        assert!(
+            lines.contains(&"sekimore-relay config-approvals materialize".to_string()),
+            "{lines:?}"
+        );
     }
+}
+
+/// #793: the configuration the host approved is written first: `materialize` runs (and ends)
+/// before the relay or the core is started.
+#[test]
+fn entrypoint_writes_the_approved_configuration_before_starting_anything() {
+    let (_, _, _) = entrypoint(None);
+    let text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("entrypoint.sh"),
+    )
+    .unwrap();
+    let at = |s: &str| {
+        text.find(s)
+            .unwrap_or_else(|| panic!("{s} not in entrypoint.sh"))
+    };
+    let m = at("config-approvals materialize");
+    assert!(
+        m < at("start-relay.sh\" &"),
+        "materialize after the relay starts"
+    );
+    assert!(
+        m < at("start-gateway.sh\" --core"),
+        "materialize after the core starts"
+    );
 }
 
 /// SEKIMORE_CORE=python, the fallback 0.3.0-alpha.7 had: the Python core is gone, and asking for

@@ -186,7 +186,7 @@ COPY --from=relay-builder /sgw-agent /usr/local/bin/sgw-agent
 COPY --from=relay-builder /sgw-agent.sig /usr/local/bin/sgw-agent.sig
 
 # Create data directories (relay state lives under /data/relay on the gateway-data volume)
-RUN mkdir -p /data /data/relay /etc/sekimore /var/spool/squid /var/log/squid /var/log/ulog \
+RUN mkdir -p /data /data/relay /etc/sekimore /var/lib/sekimore /var/spool/squid /var/log/squid /var/log/ulog \
     && chmod 700 /data/relay
 
 # Grant execution permission to entrypoint.sh

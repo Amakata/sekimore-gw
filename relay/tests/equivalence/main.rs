@@ -265,7 +265,12 @@ fn the_approvals_tab_adds_only_its_strings() {
             Value::Object(m) => {
                 if let Some(Value::Object(strings)) = m.get_mut("strings") {
                     let before = strings.len();
-                    strings.retain(|k, _| k != "tab.approvals" && !k.starts_with("approvals."));
+                    // #793: the tab's Configuration section too (`configapproval.*`)
+                    strings.retain(|k, _| {
+                        k != "tab.approvals"
+                            && !k.starts_with("approvals.")
+                            && !k.starts_with("configapproval.")
+                    });
                     *dropped += before - strings.len();
                 }
                 m.values_mut().for_each(|x| drop_strings(x, dropped));
@@ -299,7 +304,7 @@ fn the_approvals_tab_adds_only_its_strings() {
 /// the page to the one the 0.2 line serves: its tests pin the same hash
 /// (`tests/unit/test_web_ui.py`, `DASHBOARD_SHA256`), but for #652: the page lists
 /// `issue:milestone` and `pr:milestone`, which the 0.2 line does not have, and for #741: the
-/// Approvals tab, which it does not have either. The response headers the page gained
+/// Approvals tab (#793: with its Configuration section), which it does not have either. The response headers the page gained
 /// (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`) are not in the record,
 /// which holds no such header; `webui::tests` checks them.
 #[test]
@@ -307,7 +312,7 @@ fn the_dashboard_departs_only_by_its_page() {
     use sha2::{Digest, Sha256};
     const RECORDED: &str = "2594164411186680f070e391b62d7aad0d3a4ccee5f4c3d0aef2ac21081e68a3";
     const DASHBOARD_SHA256: &str =
-        "094a4864fe79de4e73f62d1120dba0995dcce24a7be59cdf7985fecfb88cf1a5";
+        "8212c32d52cc175f0fccf4ece38a0026bd6faf116233a9a99a1d3bee7c99d353";
     let now = hex::encode(Sha256::digest(include_str!(
         "../../src/webui/dashboard.html"
     )));

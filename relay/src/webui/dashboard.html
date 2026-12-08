@@ -609,6 +609,18 @@
 
         <!-- Approvals tab (#741): read only; approving is a step of sgw on the host -->
         <div id="tab-approvals" class="tab-content">
+            <!-- #793: the configuration in effect and what config.yml would change, read only -->
+            <h2 data-i18n="configapproval.title" style="color: #58a6ff; margin-bottom: 20px;">Configuration</h2>
+            <div class="controls">
+                <button data-i18n="btn.refresh" data-action="loadConfigApproval">Refresh</button>
+            </div>
+            <p data-i18n="configapproval.intro" style="color: #8b949e; font-size: 13px; margin-bottom: 15px;">
+                Read only. The gateway runs the configuration approved on the host, kept in its database; config.yml is a request. Below: the version running, what config.yml would change, and the versions recorded. A recorded version is a row dev can write too: sgw on the host checks its signature, and approving is a step of sgw on the host.
+            </p>
+            <div class="domain-list" id="config-approval">
+                <div data-i18n="loading" class="empty-state">Loading...</div>
+            </div>
+
             <h2 data-i18n="approvals.title" style="color: #58a6ff; margin-bottom: 20px;">Compose settings that weaken isolation</h2>
             <div class="controls">
                 <button data-i18n="btn.refresh" data-action="loadApprovals">Refresh</button>
@@ -846,6 +858,7 @@
             } else if (tabName === 'relay') {
                 loadRelay();
             } else if (tabName === 'approvals') {
+                loadConfigApproval();
                 loadApprovals();
             }
         }
@@ -1388,6 +1401,58 @@
             }
         }
 
+        // ---- Configuration approval (#793) ----
+        // The versions and the request are in reach of dev: every value is shown as text, and
+        // nothing here approves. `~` changes a value, `+` adds, `-` removes
+        function configLines(lines) {
+            return lines.map(l => {
+                const s = String(l);
+                if (s.startsWith('-')) return `<div class="approval-line approval-del">${escapeLog(s)}</div>`;
+                if (s.startsWith('+')) return `<div class="approval-line approval-add">${escapeLog(s)}</div>`;
+                return `<div class="approval-line">${escapeLog(s)}</div>`;
+            }).join('');
+        }
+        function configRunning(c) {
+            if (!c.running) return `<strong>${tr('configapproval.none')}</strong>`;
+            return `${tr('configapproval.running')} <strong>${escapeLog(String(c.running.version))}</strong> (${escapeLog(String(c.running.sha256 || '').slice(0, 12))})`;
+        }
+        function configPending(c) {
+            if (c.pending === null) return `<div class="approval-caption">${tr('configapproval.unreadable')} ${escapeLog(String(c.error))}</div>`;
+            if (!c.pending.length) return `<div class="approval-caption">${tr('configapproval.same')}</div>`;
+            return `<div class="approval-caption">${tr('configapproval.pending')}</div>${configLines(c.pending)}<div class="approval-caption">${tr('configapproval.how')} <code>sgw restart</code></div>`;
+        }
+        function configVersions(c) {
+            if (!c.versions.length) return `<div class="approval-caption">${tr('configapproval.no_versions')}</div>`;
+            return c.versions.map(v => `
+                    <div class="domain-stats" style="align-items: center; flex-wrap: wrap;">
+                        <span class="domain-stat">${tr('configapproval.version')} <strong>${escapeLog(String(v.version))}</strong></span>
+                        <span class="domain-stat">${tr('approvals.recorded_at')} <strong>${escapeLog(String(v.recorded_at))}</strong></span>
+                        <span class="domain-stat">${tr('approvals.recorded_by')} <strong>${escapeLog(String(v.recorded_by))}</strong></span>
+                        <span class="domain-stat">sha256 <strong>${escapeLog(String(v.sha256).slice(0, 12))}</strong></span>
+                        ${v.running ? relayBadge(tr('configapproval.in_use'), 'badge-mixed') : ''}
+                        ${v.consistent ? '' : relayBadge(tr('configapproval.inconsistent'), 'badge-blocked')}
+                    </div>`).join('');
+        }
+        async function loadConfigApproval() {
+            const div = document.getElementById('config-approval');
+            try {
+                const response = await fetch('/api/config-approval');
+                const c = await response.json();
+                div.innerHTML = `
+                    <div class="domain-item" style="display: block;">
+                        <div class="domain-stats" style="align-items: center; flex-wrap: wrap;">
+                            <span class="domain-stat">${configRunning(c)}</span>
+                            ${c.restart ? relayBadge(tr('configapproval.restart'), 'badge-ignored') : ''}
+                        </div>
+                        <div class="approval-block">${configPending(c)}</div>
+                        <div class="approval-block">${configVersions(c)}</div>
+                    </div>`;
+            } catch (error) {
+                console.error('Failed to load the configuration:', error);
+                div.innerHTML = `<div class="empty-state">${tr('error.load_data')}</div>`;
+            }
+        }
+
         // ---- Approvals tab (#741) ----
         // Every row is in reach of dev: a value is shown as text, and nothing is called approved.
         // Only sgw on the host checks a recorded approval's signature, and only it approves
@@ -1491,7 +1556,7 @@
 
         // The page's controls, bound here rather than in on* attributes, so the policy can refuse
         // every inline handler
-        const ACTIONS = { clearLogs, refreshStats, loadBlockedDomains, loadUniqueDomains, loadIgnoredDomains, loadBlockedIPs, loadConfig, loadRelay, loadApprovals };
+        const ACTIONS = { clearLogs, refreshStats, loadBlockedDomains, loadUniqueDomains, loadIgnoredDomains, loadBlockedIPs, loadConfig, loadRelay, loadApprovals, loadConfigApproval };
         document.getElementById('lang-select').addEventListener('change', e => setLang(e.target.value));
         document.querySelectorAll('.tab[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b)));
         document.querySelectorAll('[data-action]').forEach(b => b.addEventListener('click', () => ACTIONS[b.dataset.action]()));

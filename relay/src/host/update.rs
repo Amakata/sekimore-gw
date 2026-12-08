@@ -1320,6 +1320,8 @@ pub struct Options {
     pub since: Option<String>,
     /// #741: `--approve <hash12>`: the compose settings that weaken isolation, approved
     pub approve: Option<String>,
+    /// #793: `--approve-config <sha24>`: config.yml, approved as the configuration to run
+    pub approve_config: Option<String>,
     /// `--no-tty`: never ask, the approval included
     pub no_tty: bool,
 }
@@ -2055,6 +2057,8 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
             no_tty: opts.no_tty,
             cmd: super::approvals::command_line(),
             preapproved: None,
+            approve_config: opts.approve_config.as_deref(),
+            config_changed: Default::default(),
         };
         match gate.before() {
             Ok(super::approvals::Verdict::Go(h)) => approved_now = Some(h),
@@ -2194,6 +2198,8 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 no_tty: opts.no_tty,
                 cmd: "sgw recreate".to_string(),
                 preapproved: approved_now.as_deref(),
+                approve_config: opts.approve_config.as_deref(),
+                config_changed: Default::default(),
             };
             let held = if go {
                 match gate.before() {

@@ -42,6 +42,7 @@
 )]
 
 pub mod approvals;
+pub mod config_versions;
 pub mod core;
 pub mod dns;
 pub mod dns_cache;

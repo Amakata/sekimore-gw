@@ -44,6 +44,7 @@ pub mod agent_bin;
 pub mod approvals;
 pub mod cfg;
 pub mod config_api;
+pub mod config_approval;
 pub mod db;
 pub mod http;
 pub mod i18n;
@@ -144,8 +145,12 @@ pub enum CredentialState {
 /// Adding a field breaks `tests::ui_view_is_exactly_these_fields` on purpose: whoever adds one
 /// writes down there why it cannot reach the store, a token or a credential.
 pub struct UiView {
-    /// `config.yml`, read on every request as the Python UI read it
+    /// The configuration the gateway runs (#793: the one the host approved), read on every
+    /// request as the Python UI read it
     pub config_path: PathBuf,
+    /// #793: the project's `config.yml`, a request (`/etc/sekimore/config.yml`), read only for
+    /// what it would change; a value under a key that names a secret is never served
+    pub request_path: PathBuf,
     /// The log database (`SEKIMORE_DB_PATH`), opened read only
     pub db_path: PathBuf,
     /// The generated `squid.conf` (`SEKIMORE_SQUID_CONFIG`), returned with its password blanked
@@ -164,6 +169,7 @@ impl UiView {
         let env = |k: &str, d: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| d.into()));
         UiView {
             config_path,
+            request_path: PathBuf::from(crate::config_diff::REQUEST_CONFIG_PATH),
             db_path: env("SEKIMORE_DB_PATH", "/data/security_gateway.db"),
             squid_config_path: env("SEKIMORE_SQUID_CONFIG", "/etc/squid/squid.conf"),
             iptables: PathBuf::from("iptables-legacy"),
@@ -210,7 +216,7 @@ fn now() -> f64 {
 }
 
 /// The routes, all `GET`. Their own table: none is the API's.
-pub const ROUTES: [&str; 25] = [
+pub const ROUTES: [&str; 26] = [
     "/",
     "/api/gateway-info",
     "/api/proxy-env",
@@ -235,6 +241,9 @@ pub const ROUTES: [&str; 25] = [
     "/api/relay/audit",
     // #741: the compose settings that weaken isolation and their recorded approvals, read only
     "/api/compose-approvals",
+    // #793: the configuration in effect, the versions recorded and what config.yml would change,
+    // read only
+    "/api/config-approval",
     // #742: the gateway's own sgw-agent, for dev's setup
     agent_bin::META_ROUTE,
     agent_bin::BINARY_ROUTE,
@@ -298,6 +307,7 @@ pub fn route(view: &UiView, req: &Req, now: f64) -> Resp {
         "/api/relay/stats" => answer(relay_view::stats(view, now)),
         "/api/relay/tokens" => answer(relay_view::tokens(view, now)),
         "/api/compose-approvals" => answer(approvals::compose_approvals(view)),
+        "/api/config-approval" => answer(config_approval::config_approval(view)),
         agent_bin::META_ROUTE | agent_bin::BINARY_ROUTE => agent_bin::route(&req.path),
         "/api/relay/audit" => match limit() {
             Ok(l) => answer(relay_view::audit(view, l, req.param("kind"))),

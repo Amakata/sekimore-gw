@@ -10,6 +10,7 @@
 
 pub mod approvals;
 pub mod cli;
+pub mod config_gate;
 pub mod docker;
 pub mod docker_bin;
 pub mod groups;

@@ -24,7 +24,8 @@
 #   gateway is waited for: its cleanup (rules flushed, the policies left DROP) runs
 #   before this script — and with it the container — ends.
 BIN=${SEKIMORE_RELAY_BIN:-/usr/local/bin/sekimore-relay}
-CFG=/etc/sekimore/config.yml
+# #793: the configuration the host approved (entrypoint.sh wrote it), never the request
+CFG=/var/lib/sekimore/config.yml
 
 if [ "${1:-}" != "--core" ]; then
     echo "[gateway] usage: start-gateway.sh --core (the log followers alone ran beside the Python core, removed in 0.3.0-alpha.8)" >&2

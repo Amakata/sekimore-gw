@@ -68,11 +68,13 @@ pub fn run(docker: &Docker, project_root: &Path, mode: Option<&str>) -> anyhow::
     println!();
     println!("{}", t("sgw.open.next_hdr"));
     println!("  1. {}", t("sgw.open.next_reopen"));
+    // #793: the gateway runs nothing until config.yml is approved on this host
+    println!("  2. {}", t("sgw.open.next_approve"));
     if unlock_later {
-        println!("  2. {}", t("sgw.open.next_unlock"));
-        println!("  3. {}", t("sgw.open.next_verify"));
+        println!("  3. {}", t("sgw.open.next_unlock"));
+        println!("  4. {}", t("sgw.open.next_verify"));
     } else {
-        println!("  2. {}", t("sgw.open.next_verify"));
+        println!("  3. {}", t("sgw.open.next_verify"));
     }
     Ok(0)
 }

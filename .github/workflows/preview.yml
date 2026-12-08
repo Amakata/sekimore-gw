@@ -111,9 +111,9 @@ jobs:
           test -f relay/tests/fixtures/config_with_relay.yml || { echo "fixtures missing (no checkout?)"; exit 1; }
           docker run --rm "$IMAGE" sekimore-relay --version
           docker run --rm "$IMAGE" sh -c 'ldd /usr/local/bin/sekimore-relay 2>&1 | grep -qi "not a dynamic\|statically"'
-          rc=0; docker run --rm -v "$PWD/relay/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm -v "$PWD/relay/tests/fixtures/config_without_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay --config /etc/sekimore/config.yml needs-relay || rc=$?
           test "$rc" -eq 1
-          rc=0; docker run --rm -v "$PWD/relay/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay needs-relay || rc=$?
+          rc=0; docker run --rm -v "$PWD/relay/tests/fixtures/config_with_relay.yml:/etc/sekimore/config.yml:ro" "$IMAGE" sekimore-relay --config /etc/sekimore/config.yml needs-relay || rc=$?
           test "$rc" -eq 0
 
       # #571: the packages at the versions the Dockerfile names, the CA certificates, no Python

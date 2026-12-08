@@ -283,6 +283,52 @@ in the compose, no longer in it, or changed and waiting for approval on this hos
 step of sgw on the host: dev reaches the Web UI, and dev can write the rows it reads, so the page
 calls them recorded, and only sgw checks their signature.
 
+## config.yml is a request
+
+dev can write `config.yml`: it is in the workspace. From 0.3.2-beta.9 the gateway does not run it. It runs the configuration approved on this host, kept in its database (the data volume, beside the compose approvals) (#793).
+
+- `sgw recreate`, `sgw restart` and `sgw update --apply` show what `config.yml` changes, per key, and ask:
+
+  ```
+  config.yml changes the configuration the gateway runs (55b4d15e74b1):
+    + allow_domains: "b.example.com"
+    ~ reload: "30m" -> "auto"
+    ~ proxy.upstream_proxy_password: (hidden 2c1ffe3bf511) -> (hidden 6a9f1cfdaa92)
+  Run this configuration for proj? [y/N]
+  ```
+
+  - A value is hidden only when its own key is a secret: `upstream_proxy_username`, `upstream_proxy_password`, `password`, `passwd`, `passphrase`, `secret`, `token`, `api_token`, or a key ending in `_password` or `_secret`. It is shown as a tag of the host's key. Keys such as `signing_key` or `token_ttl` are shown as they are.
+  - A comment or a layout change is not asked about.
+  - Each key is read as both of the gateway's YAML readers read it, so a value they read differently (`on`) shows as each reads it.
+- With no terminal, the command refuses and prints how to approve, with the first 24 hex digits of the file's sha256:
+
+  ```bash
+  sgw restart --approve-config <sha24>
+  ```
+
+- What is recorded is the file as it was shown. Its signature, made with the host's key, is bound to the project, the version and the text.
+  - The host's record keeps the version approved last.
+  - Then the gateway restarts to run it. It restarts even with `--sidecars` alone.
+- A file either of the gateway's readers would refuse cannot be approved.
+- First start: the gateway has no approved configuration yet.
+  - It allows no domain and runs no relay. Its log and the Web UI say so.
+  - Once it has started, `sgw restart` shows the whole of `config.yml` and asks once.
+  - The same happens on another host, or on a clone this host's key did not approve.
+- With a configuration this host did not approve, a run without a terminal, or a declined one, says the gateway runs a configuration not approved on this host and exits 1.
+- Once a configuration is approved, a broken or declined `config.yml` does not stop `sgw restart` / `recreate`: the gateway goes on with the approved one, and sgw says so. `update --apply` stops.
+- `sgw verify` checks what the gateway runs (its version and its text's sha256) against the versions approved here: anything else fails.
+- A configuration the host did not approve as the newest is asked about in full again. This covers a row written by anything but sgw, and an older approved version put back.
+- A Rebuild Container that bypasses sgw does not apply a changed `config.yml`.
+  - A `compose.local.yml` that mounts the gateway's data volume elsewhere could write the database. That is a compose setting that weakens isolation (above): it is asked about, and `sgw verify` fails. It is found, not prevented.
+- `reload:` and `sgw gw reload-follow` / `reload-freeze` no longer apply a save: a save of `config.yml` applies nothing. They are kept for now and will be removed in 0.4.
+- `sgw verify` (item `config_approval`):
+  - fails when the gateway runs nothing approved on this host
+  - warns when `config.yml` has changes waiting, or an approved version is not running yet
+- `sgw check` shows the version running and the changes waiting, then checks `config.yml` as the request.
+- The Web UI's Approvals tab shows the version running, the versions recorded and what `config.yml` would change, read only.
+- A gateway image from before 0.3.2-beta.9 reads `config.yml` as before, and sgw says so.
+- Only `config.yml` is approved this way. The Squid template under `config/squid/` is still read from the workspace: it is one of sgw's own files (#741), outside this approval.
+
 ## Worth knowing
 
 - VS Code must start without `SSH_AUTH_SOCK`, which is what `sgw open` does. Opened the usual way, post-create stops with an ERROR

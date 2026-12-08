@@ -20,7 +20,14 @@ use url::Url;
 
 use crate::policy::{Mode, Project, RepoPolicy, ServiceTarget, SigningMode, DEFAULT_PUSH_GLOBS};
 
-pub const DEFAULT_CONFIG_PATH: &str = "/etc/sekimore/config.yml";
+/// #793: the configuration every reader in the gateway reads: the one the host approved, written
+/// from the gateway's database at start (`config-approvals materialize`). Not on a volume: dev
+/// shares none of the gateway's paths under `/var/lib`.
+pub const EFFECTIVE_CONFIG_PATH: &str = "/var/lib/sekimore/config.yml";
+pub const DEFAULT_CONFIG_PATH: &str = EFFECTIVE_CONFIG_PATH;
+/// #793: the project's `config.yml`, mounted from the workspace: a request, which applies only
+/// once the host approved it. Read for `check` and the Web UI's pending changes, never to run.
+pub const REQUEST_CONFIG_PATH: &str = "/etc/sekimore/config.yml";
 /// The GitHub CLI's public client id. The device flow needs no client secret.
 pub const DEFAULT_OAUTH_CLIENT_ID: &str = "178c6fc778ccc68e1d6a";
 

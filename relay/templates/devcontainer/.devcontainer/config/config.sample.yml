@@ -11,6 +11,8 @@
 #
 # `config.yml` sits in the worktree, so the dev container can write it. `reload:` below decides
 # when a change to it is applied - see that key before you hand work to an agent.
+# From gw 0.3.2-beta.9 it is a request: the gateway runs the configuration approved on the host.
+# `sgw restart` shows what this file changes and asks; a save applies nothing (docs/template.md).
 
 name: SGW Example | Sekimore
 description: SGW Example
@@ -154,6 +156,8 @@ database_path: "/data/security_gateway.db"
 # then shuts on its own; reopen it while debugging with, on the docker host:
 #   sgw gw reload-follow 30m
 #   sgw gw reload-freeze   # before starting an agent
+# From gw 0.3.2-beta.9 a save applies nothing whatever this says: a change runs once `sgw restart`
+# on the host showed and approved it. Kept for older gateways; removed in 0.4.
 reload: 30m                     # auto (apply on save) | manual | a duration
 
 domain_handlers:
