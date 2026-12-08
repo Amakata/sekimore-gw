@@ -26,7 +26,7 @@ use anyhow::{bail, Context};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::audit::{Actor, Audit};
+use crate::audit::Actor;
 use crate::config_diff::sha256;
 
 pub use crate::config::{EFFECTIVE_CONFIG_PATH as EFFECTIVE, REQUEST_CONFIG_PATH as REQUEST};
@@ -134,7 +134,9 @@ pub fn add(
     let tx = conn.transaction()?;
     let newest: Option<i64> =
         tx.query_row("SELECT MAX(version) FROM config_versions", [], |r| r.get(0))?;
-    let next = newest.unwrap_or(0) + 1;
+    let Some(next) = newest.unwrap_or(0).checked_add(1) else {
+        bail!("{}", too_large(newest.unwrap_or(0)));
+    };
     if version != next {
         bail!("version {version} is not the next one ({next}): another approval was recorded meanwhile; run the command again");
     }
@@ -146,11 +148,37 @@ pub fn add(
     Ok(())
 }
 
+/// The newest version is the largest there is: no row sgw wrote (sgw counts from 1).
+pub fn too_large(version: i64) -> String {
+    format!(
+        "the newest configuration in the gateway's database is version {version}, which no sgw \
+         wrote and after which there is none. On the host: sgw gw shell, then \
+         `sekimore-relay config-approvals remove --version {version}`; then sgw restart"
+    )
+}
+
 fn open(db: &Path) -> anyhow::Result<Connection> {
     let conn =
         super::logdb::open(db).with_context(|| format!("open the database {}", db.display()))?;
     init(&conn)?;
     Ok(conn)
+}
+
+/// `config-approvals remove --version N`: the operator's way out of a row no sgw wrote (run in the
+/// gateway from the host, `sgw gw shell`). What is left is checked by sgw as any row is.
+pub fn cmd_remove(db: &Path, version: i64) -> anyhow::Result<i32> {
+    if !db.exists() {
+        bail!("{} is not there", db.display());
+    }
+    let n = open(db)?.execute(
+        "DELETE FROM config_versions WHERE version = ?1",
+        params![version],
+    )?;
+    if n == 0 {
+        bail!("no version {version}");
+    }
+    println!("removed version {version}");
+    Ok(0)
 }
 
 /// `config-approvals current [--json]`: the newest, or `null` / nothing. A database that is not
@@ -214,8 +242,9 @@ pub fn cmd_list(db: &Path, json: bool) -> anyhow::Result<i32> {
 }
 
 /// `config-approvals add --version N --sha256 S --mac M --by WHO --project P`, the text on
-/// stdin. Audited first: an approval that could not be audited is not recorded. The audit line
-/// names the keys that changed, never their values.
+/// stdin. The audit log is opened first: when it cannot be, nothing is recorded. The line is
+/// written once the row is, and a line that could not be written fails the command (the row is
+/// kept; sgw says so). It names the keys that changed, never their values.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_add(
     db: &Path,
@@ -236,8 +265,15 @@ pub fn cmd_add(
         crate::fsutil::ensure_dir_0700(dir)
             .with_context(|| format!("audit directory {}", dir.display()))?;
     }
-    let log = Audit::new(Some(audit), false)
-        .with_context(|| format!("open the audit log {}", audit.display()))?;
+    let mut log = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(audit)
+            .with_context(|| format!("open the audit log {}", audit.display()))?
+    };
     let mut conn = open(db)?;
     let before = current(&conn)?;
     let keys: std::collections::BTreeSet<String> =
@@ -248,20 +284,26 @@ pub fn cmd_add(
         .filter_map(|l| l.get(2..)?.split(": ").next().map(str::to_string))
         .collect();
     add(&mut conn, version, sha, mac, &text, by, project)?;
-    log.log(
-        "config_approval",
-        Actor::Operator,
-        &[
-            ("version", &version.to_string()),
-            ("sha256", sha),
-            ("by", by),
-            ("project", project),
-            (
-                "keys",
-                &serde_json::to_string(&keys.into_iter().collect::<Vec<_>>())?,
-            ),
-        ],
-    );
+    let line = serde_json::json!({
+        "ts": humantime::format_rfc3339_seconds(std::time::SystemTime::now()).to_string(),
+        "event": "config_approval",
+        "via": "sekimore-gateway",
+        "actor": Actor::Operator.as_str(),
+        "version": version.to_string(),
+        "sha256": sha,
+        "by": by,
+        "project": project,
+        "keys": serde_json::to_string(&keys.into_iter().collect::<Vec<_>>())?,
+    });
+    {
+        use std::io::Write;
+        writeln!(log, "{line}").with_context(|| {
+            format!(
+                "version {version} was recorded, but its audit line could not be written to {}",
+                audit.display()
+            )
+        })?;
+    }
     println!("approved version {version}");
     Ok(0)
 }
@@ -378,6 +420,20 @@ mod tests {
             (2, b, "bob")
         );
         assert_eq!(list(&c).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_newest_version_that_cannot_be_followed_is_refused_and_said() {
+        let (_d, p) = db();
+        let mut c = open(&p).unwrap();
+        c.execute(
+            "INSERT INTO config_versions VALUES (?1, 'x', 'ab', 'y', 't', 'dev', 'p')",
+            [i64::MAX],
+        )
+        .unwrap();
+        let a = "allow_domains: []\n";
+        let e = add(&mut c, 1, &sha256(a), MAC, a, "alice", "proj").unwrap_err();
+        assert!(e.to_string().contains("no sgw wrote"), "{e}");
     }
 
     #[test]

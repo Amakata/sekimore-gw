@@ -27,6 +27,7 @@
   "cli.config_approvals.version": "版。最新の次の番号",
   "cli.config_approvals.sha256": "本文の sha256",
   "cli.config_approvals.materialize": "有効な設定を、ゲートウェイ内の読み手が読むファイルに書く（承認が無ければ空）",
+  "cli.config_approvals.remove": "版を 1 つ削除する（sgw が書いていない行）。ホストからゲートウェイ内で実行する",
   "cli.config_approvals.out": "書き出すファイル",
   "cli.config_approvals.state": "ファイルが何から作られたかを書く場所",
   "cli.sidecar": "forge relay か組み込みのコマンドサイドカーを起動する。gateway が Unix socket で呼ぶ",
