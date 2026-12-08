@@ -16,6 +16,50 @@ use super::docker::{Docker, GATEWAY};
 
 pub const SERVICE: &str = "sekimore-gw";
 pub const DEFAULT_DIR: &str = "/etc/sekimore";
+/// By its path (#783): a directory on PATH can be one of the home's, which dev can write
+const SECURITY: &str = "/usr/bin/security";
+/// The keychain named on every read: the search list is a preference under `~/Library`, which
+/// dev can write, and a keychain of its own put first there would answer instead
+const LOGIN_KEYCHAIN: &str = "login.keychain";
+
+/// The `security` that reads and writes the macOS Keychain; None where there is no Keychain.
+fn keychain_security() -> Option<&'static str> {
+    // the tests choose: a fake `security` on PATH, or no Keychain, never the real login Keychain
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var_os("SGW_TEST_PASSPHRASE_KEYCHAIN") {
+        return (v == "keychain").then_some("security");
+    }
+    cfg!(target_os = "macos").then_some(SECURITY)
+}
+
+/// `security`'s arguments to read the passphrase, printed on its stdout, from the login keychain.
+fn keychain_find_args(project: &str) -> [&str; 7] {
+    [
+        "find-generic-password",
+        "-s",
+        SERVICE,
+        "-a",
+        project,
+        "-w",
+        LOGIN_KEYCHAIN,
+    ]
+}
+
+/// `security`'s arguments to store the passphrase. `-w` last, with no value: `security` asks
+/// for it itself, echo off and with a retype; `-w <value>` would put the passphrase in `ps` for as
+/// long as the command runs. No keychain can be named after it (it would be taken for the value),
+/// so this writes the default keychain, and the read back from the login keychain judges it.
+fn keychain_add_args(project: &str) -> [&str; 7] {
+    [
+        "add-generic-password",
+        "-U",
+        "-s",
+        SERVICE,
+        "-a",
+        project,
+        "-w",
+    ]
+}
 
 /// Where a passphrase was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +74,11 @@ pub struct Found {
 /// `run` is the command runner, injected for the tests: it returns stdout when the command
 /// succeeds with output, None otherwise. `tried` lists what was consulted, because a backend that
 /// is installed but answered nothing wants a different remedy than a host with no backend.
+/// `security`: the Keychain's, by its path (see [`keychain_security`]); None asks no Keychain.
 pub fn lookup(
     project: &str,
     dir: &Path,
+    security: Option<&str>,
     have: impl Fn(&str) -> bool,
     exists: impl Fn(&Path) -> bool,
     run: impl Fn(&str, &[&str]) -> Option<String>,
@@ -47,13 +93,10 @@ pub fn lookup(
                 from: from.to_string(),
             })
     };
-    if have("security") {
+    if let Some(security) = security {
         tried.push("the macOS Keychain".to_string());
         if let Some(f) = found(
-            run(
-                "security",
-                &["find-generic-password", "-s", SERVICE, "-a", project, "-w"],
-            ),
+            run(security, &keychain_find_args(project)),
             "the macOS Keychain",
         ) {
             return (Some(f), tried);
@@ -110,6 +153,18 @@ pub fn lookup(
     (None, tried)
 }
 
+/// [`lookup`] on this host, as `unlock-auto` and `recreate`'s unlock both ask.
+pub fn lookup_here(project: &str) -> (Option<Found>, Vec<String>) {
+    lookup(
+        project,
+        &passphrase_dir(),
+        keychain_security(),
+        have,
+        |p| p.exists(),
+        run_capture,
+    )
+}
+
 /// The command runner `lookup` uses for real: stdout of a command that exited 0 with output.
 pub fn run_capture(program: &str, args: &[&str]) -> Option<String> {
     let o = Command::new(program)
@@ -152,8 +207,7 @@ pub fn unlock_invocation(found: &Found) -> (Vec<String>, Zeroizing<Vec<u8>>) {
 /// Exit 0 with nothing stored: `recreate` runs this unconditionally, and a host that never set
 /// a passphrase up is not a failed recreate.
 pub fn unlock_auto(docker: &Docker, project: &str) -> anyhow::Result<i32> {
-    let dir = passphrase_dir();
-    let (found, tried) = lookup(project, &dir, have, |p| p.exists(), run_capture);
+    let (found, tried) = lookup_here(project);
     let Some(found) = found else {
         let asked = if tried.is_empty() {
             String::new()
@@ -211,29 +265,15 @@ pub fn keychain_set(project: &str) -> anyhow::Result<i32> {
         bail!(tf("sgw.needs_tty", &[("cmd", "keychain-set")]));
     }
     let dir = passphrase_dir();
-    if have("security") {
-        // security prompts for the password itself, echo off and with a retype. Handing it over
-        // as `-w <value>` would put the passphrase in ps for as long as the command runs.
-        let st = Command::new("security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                SERVICE,
-                "-a",
-                project,
-                "-w",
-            ])
+    if let Some(security) = keychain_security() {
+        let st = Command::new(security)
+            .args(keychain_add_args(project))
             .status()
             .context("run security")?;
         if !st.success() {
             bail!(tf("sgw.keychain.none", &[("project", project)]));
         }
-        let stored = run_capture(
-            "security",
-            &["find-generic-password", "-s", SERVICE, "-a", project, "-w"],
-        )
-        .map(Zeroizing::new);
+        let stored = run_capture(security, &keychain_find_args(project)).map(Zeroizing::new);
         let Some(stored) = stored else {
             bail!(tf("sgw.keychain.none", &[("project", project)]));
         };
@@ -322,10 +362,11 @@ mod tests {
         let (f, tried) = lookup(
             "proj",
             dir,
-            |p| p == "security" || p == "secret-tool",
+            Some(SECURITY),
+            |p| p == "secret-tool",
             |_| true,
             |prog, _| match prog {
-                "security" => None, // installed, holds nothing
+                SECURITY => None, // installed, holds nothing
                 "secret-tool" => Some("s3cret\n".into()),
                 _ => panic!("{prog} must not be asked once one answered"),
             },
@@ -341,6 +382,7 @@ mod tests {
         let (f, tried) = lookup(
             "proj",
             dir,
+            None,
             |_| false,
             |p| p == Path::new("/etc/sekimore/proj.passphrase"),
             |prog, args| {
@@ -363,9 +405,51 @@ mod tests {
 
     #[test]
     fn nothing_stored_says_what_was_asked() {
-        let (f, tried) = lookup("proj", Path::new("/x"), |_| false, |_| false, |_, _| None);
+        let (f, tried) = lookup(
+            "proj",
+            Path::new("/x"),
+            None,
+            |_| false,
+            |_| false,
+            |_, _| None,
+        );
         assert!(f.is_none());
         assert!(tried.is_empty());
+    }
+
+    /// #783: the Keychain is read by `/usr/bin/security` by its path, never a `security` found
+    /// on PATH (a home directory there is dev's to write), and from the login keychain by name.
+    #[test]
+    fn the_keychain_is_read_by_security_s_path_from_the_login_keychain() {
+        assert_eq!(SECURITY, "/usr/bin/security");
+        let calls: std::cell::RefCell<Vec<String>> = Default::default();
+        let (f, _) = lookup(
+            "my proj",
+            Path::new("/x"),
+            Some(SECURITY),
+            |p| panic!("{p} looked up on PATH"),
+            |_| false,
+            |prog, args| {
+                calls
+                    .borrow_mut()
+                    .push(format!("{prog} {}", args.join("|")));
+                Some("s3cret\n".into())
+            },
+        );
+        assert_eq!(f.unwrap().value.as_str(), "s3cret");
+        assert_eq!(
+            calls.into_inner(),
+            vec!["/usr/bin/security find-generic-password|-s|sekimore-gw|-a|my proj|-w|login.keychain"]
+        );
+    }
+
+    /// `security` asks for the passphrase itself: `-w` is the last word, with no value after it,
+    /// so the passphrase is in no argv.
+    #[test]
+    fn keychain_set_leaves_the_passphrase_to_security_s_own_prompt() {
+        let args = keychain_add_args("proj");
+        assert_eq!(args.last(), Some(&"-w"));
+        assert_eq!(args.iter().filter(|a| **a == "-w").count(), 1);
     }
 
     /// The adversarial shape: the passphrase must reach only the command's stdin. An argv that

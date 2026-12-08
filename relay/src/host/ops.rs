@@ -259,13 +259,7 @@ pub fn unlock_if_locked(docker: &Docker, project: &str, no_tty: bool) {
         println!("{}", t("sgw.recreate.left_locked"));
         return;
     }
-    let (found, _) = super::passphrase::lookup(
-        project,
-        &super::passphrase::passphrase_dir(),
-        super::passphrase::have,
-        |p| p.exists(),
-        super::passphrase::run_capture,
-    );
+    let (found, _) = super::passphrase::lookup_here(project);
     if let Some(found) = found {
         println!("{}", tf("sgw.unlock_auto.from", &[("from", &found.from)]));
         let (argv, input) = super::passphrase::unlock_invocation(&found);
