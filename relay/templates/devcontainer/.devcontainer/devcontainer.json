@@ -2,7 +2,7 @@
 // devcontainer.local.json beside it (the same keys, merged into this file by `sgw update --apply`;
 // docs/template.md). Your own compose settings go in compose.local.yml.
 {
-  "name": "sgw-sample | Secure Dev Environment",
+  "name": "Secure Dev Environment",
   "dockerComposeFile": ["docker-compose.yml", "docker-compose.relay.yml", "compose.local.yml"],
   "service": "dev",
   "workspaceFolder": "/workspace",

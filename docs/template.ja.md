@@ -23,11 +23,11 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
     ├── Dockerfile.local            # あなたのもの（任意）: 自分のイメージ。compose.local.yml で選ぶ
     ├── devcontainer.local.json     # あなたのもの（任意）: devcontainer.json に重ねる
     ├── .env.sample                 # sgw のもの: sgw init が .env に写す
-    ├── .env                        # あなたのもの
+    ├── .env                        # あなたのもの: プロジェクトの名前 DEVCONTAINER_ID を sgw init が書く（下）
     ├── .gitignore                  # あなたのもの
     ├── config/
     │   ├── config.sample.yml       # sgw のもの: 全キーと既定値の見本
-    │   ├── config.yml              # あなたのもの: sgw init が見本から写す
+    │   ├── config.yml              # あなたのもの: sgw init が見本から写し、プロジェクトの名前を入れる
     │   └── squid/
     │       └── squid.conf.template # sgw のもの
     ├── scripts/
@@ -36,6 +36,14 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
     └── zsh-config/
         └── rc.d/                   # あなたのもの: プロジェクト自身の zsh 設定
 ```
+
+プロジェクトの名前（#776）は `.env` の `DEVCONTAINER_ID`。ボリュームの名前になる（`gateway-data-<名前>`、
+`sekimore-signing-<名前>` など）ので、同じホストで同じ名前のプロジェクトはゲートウェイのデータを共有してしまう。
+`sgw init` はディレクトリ名をボリューム名に使える形にして付ける（`My Project.v2` → `my-project.v2`。何も残らない名前は
+`project-<パスのハッシュ>`）。`--name` で指定もできる。同じ名前を `config.yml` の `relay.project.name` にも書く。
+既存のプロジェクトは名前を変えない: `init --force` は `.env` を残し、`update` は `.env` を書かない。
+`sgw verify` と `sgw check` は、ゲートウェイか dev のボリュームを別の compose プロジェクトが作っていれば警告する。
+
 
 ## 自分の変更
 

@@ -28,3 +28,4 @@ pub mod target;
 pub mod templates;
 pub mod update;
 pub mod verify;
+pub mod volumes;

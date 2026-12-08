@@ -63,8 +63,8 @@ dev コンテナから外に出る道はゲートウェイだけです。
    sgw init --devcontainer
    ```
 3. 最小限を埋める。`.devcontainer/.env`: `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`（COMMITTER も同じ）、
-   `DEVCONTAINER_ID`（このホストで一意な名前）。`.devcontainer/config/config.yml`: `allow_domains`、`relay.project.name`、
-   `relay.project.repos`、`relay.project.permissions`。残りのキーは [config.sample.yml](config/config.sample.yml)
+   プロジェクトの名前 `DEVCONTAINER_ID` は `sgw init` がディレクトリ名（または `--name`）から書く。このホストで一意にする。
+   `.devcontainer/config/config.yml`: `allow_domains`、`relay.project.repos`、`relay.project.permissions`。残りのキーは [config.sample.yml](config/config.sample.yml)
 4. VS Code を完全に終了してから `sgw open` で起動し、「Reopen in Container」を選ぶ:
    ```bash
    sgw open

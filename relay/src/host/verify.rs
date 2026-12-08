@@ -86,6 +86,13 @@ pub const ITEMS: &[Item] = &[
         run: vscode_server_env,
     },
     Item {
+        name: "volumes_own",
+        title: "host: the project's named volumes are its own, shared with no other project (#776)",
+        edges: &[],
+        applies: always,
+        run: volumes_own,
+    },
+    Item {
         name: "webui_loopback",
         title: "host: the gateway's Web UI is published on loopback only",
         edges: &["operator.webui"],
@@ -1423,6 +1430,36 @@ for s in /tmp/vscode-ssh-auth-*.sock /tmp/ssh-*/agent.*; do
   [ -S "$s" ] || continue
   echo "forwarded $(SSH_AUTH_SOCK=$s ssh-add -l 2>/dev/null | grep -c .) $s"
 done"#;
+
+/// #776: a volume of the gateway's or dev's that another compose project made: two projects with
+/// the same `DEVCONTAINER_ID` share it, the gateway's data among them. A warning: the project
+/// runs, on another's data.
+fn volumes_own(ctx: &mut Ctx) -> anyhow::Result<()> {
+    let gateway = ctx.gateway_cid()?;
+    let dev = ctx.shared.find(DEV).ok();
+    let mut cids = vec![gateway.as_str()];
+    cids.extend(dev.as_deref());
+    let (project, foreign) = super::volumes::foreign(ctx.docker, &cids, &gateway);
+    if project.is_empty() {
+        ctx.skip("the containers carry no compose project label");
+        return Ok(());
+    }
+    if foreign.is_empty() {
+        ctx.ok(&format!(
+            "none made by another compose project than {project}"
+        ));
+        return Ok(());
+    }
+    for f in &foreign {
+        ctx.warn(&format!(
+            "volume {} belongs to compose project {}, not to this one ({project}): another project with the same DEVCONTAINER_ID shares it{}. Give this project a DEVCONTAINER_ID of its own in .devcontainer/.env, then: sgw recreate",
+            f.volume,
+            f.owner,
+            if f.gateway_data { ", and with it the gateway's data" } else { "" }
+        ));
+    }
+    Ok(())
+}
 
 /// #750: the Web UI answers without authentication, so the host publishes it on loopback. Read
 /// off the running container, so every way a compose file can spell the port is covered; a

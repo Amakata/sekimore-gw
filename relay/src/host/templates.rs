@@ -137,10 +137,47 @@ pub fn conflicts(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Writes the template into `root`. Refuses when any of sgw's files exists, unless `force`; the
-/// files a project owns (`PROJECT`, and `FROM_SAMPLE`: `.env` and `config.yml` from their
-/// samples) are written only when absent, force or not. `debian` (#507) puts the base on that Debian's tag
-/// (`<version>-trixie`); None keeps the plain tag, and writes the template byte for byte.
+/// #776: the line of `.env.sample` that `init` gives the project's name in `.env`: the sample
+/// names no project, since two projects with the same `DEVCONTAINER_ID` share their volumes, the
+/// gateway's data among them.
+pub const ENV_NAME_LINE: &str = "DEVCONTAINER_ID=\n";
+/// The line of `config.sample.yml` `init` gives the project's name in `config.yml`. The sample
+/// keeps its old name there: the equivalence harness holds the sample's reading to the Python
+/// gateway's frozen record (`relay/tests/fixtures/oracle/config.json`), and no volume is named
+/// by it.
+pub const CONFIG_NAME_LINE: &str =
+    "    name: sgw-sample   # sgw init writes the project's name here (DEVCONTAINER_ID in .env)\n";
+
+/// The sample of `own` (`FROM_SAMPLE`) as `init` writes it for the project `name`.
+fn from_sample(own: &str, sample: &str, name: &str) -> String {
+    match own {
+        ENV => sample.replacen(ENV_NAME_LINE, &format!("DEVCONTAINER_ID={name}\n"), 1),
+        ".devcontainer/config/config.yml" => {
+            sample.replacen(CONFIG_NAME_LINE, &format!("    name: {name}\n"), 1)
+        }
+        _ => sample.to_string(),
+    }
+}
+
+/// The project's `.env`.
+pub const ENV: &str = ".devcontainer/.env";
+
+/// What `init` did: the files, and the project's name.
+#[derive(Debug)]
+pub struct Written {
+    pub report: Report,
+    /// The `DEVCONTAINER_ID` the project has now: the one given, or the one its `.env` had
+    pub name: Option<String>,
+    /// `.env` was there and kept, with its own name
+    pub kept_env: bool,
+}
+
+/// Writes the template into `root` for the project `name` (#776: its `DEVCONTAINER_ID` in
+/// `.env` and the relay's project name in `config.yml`, when init writes those). Refuses when
+/// any of sgw's files exists, unless `force`; the files a project owns (`PROJECT`, and
+/// `FROM_SAMPLE`: `.env` and `config.yml` from their samples) are written only when absent,
+/// force or not. `debian` (#507) puts the base on that Debian's tag (`<version>-trixie`); None
+/// keeps the plain tag, and writes the template byte for byte.
 ///
 /// #741: `init --force` runs over a project, whose files dev can write: nothing is written
 /// under a linked directory or through a link (`update::write_file`), and a devcontainer.json
@@ -148,10 +185,11 @@ pub fn conflicts(root: &Path) -> Vec<String> {
 /// (`accept_local` says yes without asking).
 pub fn write(
     root: &Path,
+    name: &str,
     force: bool,
     debian: Option<&str>,
     accept_local: bool,
-) -> anyhow::Result<Report> {
+) -> anyhow::Result<Written> {
     let existing = conflicts(root);
     if !existing.is_empty() && !force {
         bail!(crate::i18n::tf(
@@ -213,17 +251,14 @@ pub fn write(
         )?;
         report.written.push(t.path.to_string());
     }
+    let mut kept_env = false;
     for (own, sample) in FROM_SAMPLE {
         if exists(&root.join(own)) {
+            kept_env |= *own == ENV;
             report.existed.push((*own).to_string());
             continue;
         }
-        let content = FILES
-            .iter()
-            .find(|t| t.path == *sample)
-            .map(|t| t.content)
-            .unwrap_or_default();
-        write(own, content, false)?;
+        write(own, &from_sample(own, template_of(sample), name), false)?;
         report.written.push((*own).to_string());
     }
     // the record is of the files without the Debian, so it is the same whichever was chosen
@@ -255,8 +290,25 @@ pub fn write(
     super::hostkey::update_record(root, |r| {
         r.accepted_local = local.clone();
         r.files = super::hostkey::shas(written.iter().map(|(p, c)| (*p, c.as_bytes())));
+        // #776: sgw's files are read with the name just written, whatever this host recorded
+        // for an earlier project at this path
+        if !kept_env {
+            r.devcontainer_id = Some(name.to_string());
+        }
     })?;
-    Ok(report)
+    let name = if kept_env {
+        std::fs::read_to_string(root.join(ENV))
+            .ok()
+            .and_then(|t| super::verify::dotenv_value(&t, "DEVCONTAINER_ID"))
+            .filter(|v| !v.is_empty())
+    } else {
+        Some(name.to_string())
+    };
+    Ok(Written {
+        report,
+        name,
+        kept_env,
+    })
 }
 
 /// The repository's template directory, for the test that holds the table to the disk.
@@ -335,11 +387,31 @@ mod tests {
             .contains(&format!("ghcr.io/amakata/sgw-devcontainer-base:{v}")));
     }
 
+    /// #776: the samples name no project; the lines init puts the name on are in them
+    #[test]
+    fn the_samples_name_no_project_and_init_names_it() {
+        let env = template_of(".devcontainer/.env.sample");
+        let config = template_of(".devcontainer/config/config.sample.yml");
+        assert!(env.contains(ENV_NAME_LINE), "{env}");
+        assert!(config.contains(CONFIG_NAME_LINE));
+        for t in FILES.iter().chain(PROJECT) {
+            let content = t.content.replace(CONFIG_NAME_LINE, "");
+            assert!(
+                !content.contains(super::super::project::SAMPLE_NAME),
+                "{} names the sample project",
+                t.path
+            );
+        }
+    }
+
     #[test]
     fn init_writes_everything_once_and_refuses_the_second_time() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        let r = write(tmp.path(), false, None, false).unwrap();
+        let w = write(tmp.path(), "app", false, None, false).unwrap();
+        assert_eq!(w.name.as_deref(), Some("app"));
+        assert!(!w.kept_env);
+        let r = w.report;
         assert_eq!(
             r.written.len(),
             FILES.len() + PROJECT.len() + FROM_SAMPLE.len() + 1,
@@ -353,11 +425,17 @@ mod tests {
             .path()
             .join(".devcontainer/config/config.sample.yml")
             .is_file());
+        // #776: the project's files start as copies of the samples, with the project's name
         assert_eq!(
             std::fs::read_to_string(tmp.path().join(".devcontainer/config/config.yml")).unwrap(),
             std::fs::read_to_string(tmp.path().join(".devcontainer/config/config.sample.yml"))
-                .unwrap(),
-            "the project's file starts as a copy of the sample"
+                .unwrap()
+                .replace(CONFIG_NAME_LINE, "    name: app\n"),
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join(ENV)).unwrap(),
+            template_of(".devcontainer/.env.sample")
+                .replace(ENV_NAME_LINE, "DEVCONTAINER_ID=app\n"),
         );
         let post_create = tmp.path().join(".devcontainer/scripts/post-create.sh");
         assert_ne!(
@@ -380,7 +458,7 @@ mod tests {
         assert!(!tmp.path().join("mise.toml").exists());
         // again: refused, and nothing changed
         std::fs::write(tmp.path().join(".devcontainer/.env"), "EDITED=1\n").unwrap();
-        let e = write(tmp.path(), false, None, false)
+        let e = write(tmp.path(), "app", false, None, false)
             .unwrap_err()
             .to_string();
         assert!(e.contains(".devcontainer/docker-compose.yml"), "{e}");
@@ -394,7 +472,10 @@ mod tests {
         std::fs::write(&config, "name: mine\n").unwrap();
         let local = tmp.path().join(".devcontainer/compose.local.yml");
         std::fs::write(&local, "services: {}\n").unwrap();
-        let r = write(tmp.path(), true, None, false).unwrap();
+        let w = write(tmp.path(), "other", true, None, false).unwrap();
+        // the .env kept has no DEVCONTAINER_ID: none to say, and `other` is not written
+        assert_eq!((w.name, w.kept_env), (None, true));
+        let r = w.report;
         assert_eq!(
             r.existed,
             vec![
