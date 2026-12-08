@@ -2518,10 +2518,10 @@ fn self_update_in_root_s_directory_names_the_install_script() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     let dir = dir.canonicalize().unwrap();
-    assert!(stderr.contains("which only root can write"), "{stderr}");
+    assert!(stderr.contains("which you can't write"), "{stderr}");
     assert!(
         stderr.contains(&format!(
-            "/latest/download/install.sh | sh -s -- --version 9.9.9 --to {}",
+            "releases/download/v9.9.9/install.sh | sh -s -- --version 9.9.9 --to {}",
             dir.display()
         )),
         "{stderr}"
@@ -2567,10 +2567,16 @@ fn check_warns_when_sgw_is_where_it_can_be_replaced() {
             "{stderr}"
         );
         assert!(stderr.contains("is in the home directory"), "{stderr}");
+        // H1 of the review: the script of this sgw's release, never latest/ (the newest stable
+        // one, which during a prerelease line is older), from curl reading no ~/.curlrc
+        let v = env!("CARGO_PKG_VERSION");
         assert!(
-            stderr.contains("releases/latest/download/install.sh | sh\n"),
+            stderr.contains(&format!(
+                "  curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}\n"
+            )),
             "{stderr}"
         );
+        assert!(!stderr.contains("latest/"), "{stderr}");
         assert!(
             stderr.contains(&format!("  rm {}\n", exe.display())),
             "{stderr}"

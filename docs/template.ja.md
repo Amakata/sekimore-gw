@@ -265,12 +265,15 @@ sgw 自体、その設定と状態、シェルの起動ファイルが dev か�
 | シェルが動かすもの | | `~/.zshrc`、`~/.bashrc`、`~/.profile`、`PATH` 上のホームのディレクトリ |
 
 - install.sh は sudo で sgw を `/usr/local/bin` に入れる。`/usr/local/bin` があなたのもの（Intel Mac の
-  Homebrew）なら `/opt/sgw/bin` に入れる。`sgw self-update` と `sgw update --apply` は sudo を求めない:
-  install スクリプトを示して止まる
+  Homebrew）なら `/opt/sgw/bin` に入れる。`curl -q`（dev が書ける `~/.curlrc` を読まない）で、README の
+  とおりリリースを名指しして実行する。あなたが書けないディレクトリにある sgw なら、`sgw self-update` と
+  `sgw update --apply` は sudo を求めない: install スクリプトを示して止まる。書ける場所のものはその場で置き換える
 - `sgw check` と `sgw verify` は、動いている sgw かその上のディレクトリが、ホーム、Docker Desktop が共有する
   場所、あなたが書ける場所にあると警告する。`SGW_DOCKER` が指す docker が dev から書ける場所にあるときも
-- シェルが読むホームのファイルは、どの `sgw` が動くかをまだ変えられる（`PATH`、alias、関数）。大事なときは
-  `/usr/local/bin/sgw` をパスで実行し、信用できない dev を動かしたあとは rc ファイルを確かめる
+- シェルが読むホームのファイルは、どの `sgw` が動くかをまだ変えられる（`PATH`、alias、関数）。rc ファイルが
+  書き換えられたら、root の sgw も Keychain の項目も守られない: あなたとして動くものは `/usr/bin/security` で
+  確認なしに Keychain の項目を読める。大事なときは `/usr/local/bin/sgw` をパスで実行し、信用できない dev を
+  動かしたあとは rc ファイルを確かめる
 - Linux では privileged の dev はホストの root: ホストに dev から届かないものはない
 
 ゲートウェイの Web UI の「承認」タブは、これを閲覧のみで示す。プロジェクトごとに、sgw が最後に見た sgw の

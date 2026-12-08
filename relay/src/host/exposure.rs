@@ -44,6 +44,8 @@ fn my_groups() -> Vec<libc::gid_t> {
 pub fn user_writable(path: &Path, euid: u32, groups: &[u32]) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let resolved = canon(path);
+    // SAFETY: geteuid has no preconditions
+    let running = unsafe { libc::geteuid() };
     for p in resolved.ancestors() {
         let Ok(m) = std::fs::metadata(p) else {
             continue;
@@ -61,6 +63,12 @@ pub fn user_writable(path: &Path, euid: u32, groups: &[u32]) -> Option<String> {
         }
         if euid != 0 && m.mode() & 0o020 != 0 && groups.contains(&m.gid()) {
             return Some(format!("{at} is writable by a group you are in"));
+        }
+        // what the mode bits do not say: an ACL (macOS) that lets this user write. Asked of
+        // the kernel only for the user running, not for the `euid` a test passes
+        let sticky = m.is_dir() && m.mode() & 0o1000 != 0;
+        if euid != 0 && euid == running && !sticky && super::selfupdate::writable(p) {
+            return Some(format!("{at} is writable by you"));
         }
         // run as root (sudo sgw), a group other than root's that can write is someone else
         if euid == 0 && m.mode() & 0o020 != 0 && m.gid() != 0 {
@@ -99,7 +107,11 @@ pub fn sgw_warning() -> Option<String> {
         &[
             ("why", &why),
             ("path", &exe.display().to_string()),
-            ("install", super::update::INSTALL),
+            ("rm", &super::approvals::quote(&exe.display().to_string())),
+            (
+                "install",
+                &super::update::install_cmd(super::update::VERSION),
+            ),
         ],
     ))
 }

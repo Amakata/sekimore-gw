@@ -33,8 +33,6 @@ pub const GW_IMAGE: &str = "ghcr.io/amakata/sekimore-gw";
 pub const BASE_IMAGE: &str = "ghcr.io/amakata/sgw-devcontainer-base";
 /// The version this sgw moves a project to: its own.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const INSTALL: &str =
-    "curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh";
 
 const UPGRADING_EN: &str = include_str!("../../../UPGRADING.md");
 const UPGRADING_JA: &str = include_str!("../../../UPGRADING.ja.md");
@@ -643,10 +641,15 @@ pub fn upgrading_url(version: &str, lang: &str) -> String {
     format!("https://github.com/Amakata/sekimore-gw/blob/v{version}/{file}")
 }
 
-/// install.sh for one release: without `--version` it takes the newest, which may be a line the
-/// project is not on.
+/// install.sh of one release, for that release. Never `releases/latest/download/`: that is the
+/// newest stable release's script, which during a prerelease line is an older one (before
+/// 0.3.2-beta.9 it installed into the home, #800); and without `--version` it takes the newest
+/// stable sgw. `-q` first: curl reads no `~/.curlrc`, which dev can write.
 pub fn install_cmd(version: &str) -> String {
-    format!("{INSTALL} -s -- --version {version}")
+    let v = version.trim_start_matches('v');
+    format!(
+        "curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}"
+    )
 }
 
 /// What `sgw update` moves a project to (#619).

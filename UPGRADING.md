@@ -116,9 +116,9 @@ supported until Issue #412 is settled. See [docs/sidecar-protocol.md](docs/sidec
      sgw self-update --version 0.3.1
      sgw --version
      ```
-     `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). `install.sh` installs it
-     into `/usr/local/bin` with sudo (from 0.3.2-beta.9; `~/.local/bin` before):
-     `curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh -s -- --version 0.3.1`.
+     `sgw self-update` replaces the `sgw` that runs (0.2.56 and later). The release's `install.sh`
+     installs it, into `/usr/local/bin` with sudo from 0.3.2-beta.9 (`~/.local/bin` before):
+     `curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v0.3.1/install.sh | sh -s -- --version 0.3.1`.
 2. **`sgw update --to 0.3`**: the preview. Nothing is written. A 0.3 `sgw` shows what moves:
    the gateway and base pins, the template's files, and the UPGRADING sections crossed, this one
    first. A 0.2 `sgw` shows the pins only, since the 0.3 template comes with the 0.3 `sgw` (from

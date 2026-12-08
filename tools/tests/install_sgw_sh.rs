@@ -130,6 +130,11 @@ impl Fixture {
             "PATHS_D=/etc/paths.d\n",
             format!("PATHS_D={}\n", paths_d.display()),
         );
+        set(
+            "RELEASES_PREFIX=https://github.com/\n",
+            "RELEASES_PREFIX=file:///\n".into(),
+        );
+        set("PROTO=\"=https\"\n", "PROTO=\"=file\"\n".into());
         if darwin {
             set(
                 "os=$(uname -s); arch=$(uname -m)",
@@ -321,11 +326,17 @@ fn without_a_terminal_for_sudo_it_stops_with_the_command() {
     );
     let said = text(&out);
     assert_eq!(out.status.code(), Some(1), "{said}");
-    assert!(said.contains("Run it in a terminal"), "{said}");
     assert!(
-        said.contains("/latest/download/install.sh | sh -s -- --version 9.9.9"),
+        said.contains("Run the same command again in a terminal, as a user who may use sudo"),
         "{said}"
     );
+    // the script of that release, never latest/ (review H1), with curl reading no ~/.curlrc
+    assert!(
+        said.contains("curl -q -fsSL --proto =https file:///")
+            && said.contains("/download/v9.9.9/install.sh | sh -s -- --version 9.9.9"),
+        "{said}"
+    );
+    assert!(!said.contains("latest/download/install.sh"), "{said}");
     assert_eq!(
         std::fs::read_dir(&f.default_dir).unwrap().count(),
         0,
@@ -334,9 +345,10 @@ fn without_a_terminal_for_sudo_it_stops_with_the_command() {
     assert!(!f.home.join(".local").exists(), "{said}");
 }
 
-/// A digest that does not match stops before sudo is asked for.
+/// A digest that does not match, checked where the archive was written (root's staging
+/// directory), stops with nothing left there and nothing installed.
 #[test]
-fn a_wrong_digest_stops_before_sudo() {
+fn a_wrong_digest_leaves_nothing() {
     let f = Fixture::new(false, true);
     f.root_owned_default();
     let out = f.run(
@@ -347,8 +359,134 @@ fn a_wrong_digest_stops_before_sudo() {
     let said = text(&out);
     assert_eq!(out.status.code(), Some(1), "{said}");
     assert!(said.contains("sha256 mismatch"), "{said}");
-    assert_eq!(f.sudo_calls(), "", "sudo was not run");
-    assert_eq!(std::fs::read_dir(&f.default_dir).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(&f.default_dir).unwrap().count(),
+        0,
+        "{said}"
+    );
+}
+
+/// The archive is never written outside the target (review: a file in /var/folders, which
+/// Docker Desktop shares, could be swapped while sudo waits): TMPDIR stays empty, and the
+/// archive is checked where it was written.
+#[test]
+fn nothing_is_written_to_the_temporary_directory() {
+    let f = Fixture::new(false, false);
+    f.root_owned_default();
+    let tmp = f.root.join("tmpdir");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out = f.run(
+        &[],
+        "/usr/bin:/bin",
+        &[
+            ("UNLOCK", f.default_dir.to_str().unwrap()),
+            ("TMPDIR", tmp.to_str().unwrap()),
+        ],
+    );
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "{said}");
+    let calls = f.sudo_calls();
+    assert!(
+        calls.contains(&format!("tee {}/.sgw-install.", f.default_dir.display())),
+        "written by root into the target's staging directory: {calls}"
+    );
+}
+
+/// `--to` a link (in the home, which dev could repoint) to root's directory: what is checked and
+/// what sudo writes to is the directory it points at now, never the link.
+#[test]
+fn a_link_named_with_to_is_resolved_once() {
+    let f = Fixture::new(false, false);
+    f.root_owned_default();
+    let link = f.home.join("link");
+    std::os::unix::fs::symlink(&f.default_dir, &link).unwrap();
+    let out = f.run(
+        &["--to", link.to_str().unwrap()],
+        "/usr/bin:/bin",
+        &[("UNLOCK", f.default_dir.to_str().unwrap())],
+    );
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(f.default_dir.join("sgw").exists(), "{said}");
+    let calls = f.sudo_calls();
+    assert!(!calls.contains(link.to_str().unwrap()), "{calls}");
+    assert!(
+        calls.contains(&format!("mv -f {}/.sgw-install.", f.default_dir.display())),
+        "{calls}"
+    );
+}
+
+/// Releases are taken from github.com only: a URL elsewhere in the environment is refused.
+#[test]
+fn releases_elsewhere_are_refused() {
+    let f = Fixture::new(false, false);
+    f.root_owned_default();
+    let out = f.run(
+        &[],
+        "/usr/bin:/bin",
+        &[("SGW_RELEASES_URL", "https://example.com/releases")],
+    );
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("releases are taken from file:/// only"),
+        "{said}"
+    );
+    assert_eq!(f.sudo_calls(), "");
+}
+
+/// The script's list of what Docker Desktop shares is sgw's (relay/src/host/docker_bin.rs,
+/// the macOS SHARED_DIRS): one list, written twice.
+#[test]
+fn the_shared_directories_are_sgw_s() {
+    let script = std::fs::read_to_string(repo_root().join("scripts/install-sgw.sh")).unwrap();
+    let line = script
+        .lines()
+        .find_map(|l| l.strip_prefix("SHARED_DIRS=\""))
+        .expect("SHARED_DIRS in the script");
+    let in_script: Vec<&str> = line.trim_end_matches('"').split(' ').collect();
+    let rust = std::fs::read_to_string(repo_root().join("relay/src/host/docker_bin.rs")).unwrap();
+    let at = rust
+        .find("#[cfg(target_os = \"macos\")]\nconst SHARED_DIRS: &[&str] = &[")
+        .expect("the macOS SHARED_DIRS in docker_bin.rs");
+    let body = &rust[at..];
+    let body = &body[body.find("= &[").unwrap() + 4..body.find("];").unwrap()];
+    let in_rust: Vec<&str> = body
+        .split(',')
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(in_script, in_rust);
+}
+
+/// -h prints the usage, also when the script is read from stdin (curl | sh).
+#[test]
+fn help_works_from_stdin() {
+    let f = Fixture::new(false, false);
+    let o = Command::new("/bin/sh")
+        .args(["-s", "--", "-h"])
+        .stdin(std::fs::File::open(&f.script).unwrap())
+        .output()
+        .unwrap();
+    let said = text(&o);
+    assert!(o.status.success(), "{said}");
+    assert!(said.contains("sgw goes to /usr/local/bin"), "{said}");
+}
+
+/// A link in ~/.local/bin to the installed sgw is still named: the link can be repointed.
+#[test]
+fn a_link_in_the_home_to_the_installed_sgw_is_named() {
+    let f = Fixture::new(false, false);
+    f.root_owned_default();
+    let old_dir = f.home.join(".local/bin");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::os::unix::fs::symlink(f.default_dir.join("sgw"), old_dir.join("sgw")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", old_dir.display());
+    let out = f.run(&[], &path, &[("UNLOCK", f.default_dir.to_str().unwrap())]);
+    let said = text(&out);
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("an older sgw is at"), "{said}");
 }
 
 /// `--to` (or `--dir`) in the home is used, without sudo, and warned about loudly.

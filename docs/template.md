@@ -290,14 +290,18 @@ files are out of dev's reach. On Docker Desktop they are not all out of reach (#
 | what your shell runs | | `~/.zshrc`, `~/.bashrc`, `~/.profile`, directories of the home on `PATH` |
 
 - install.sh puts sgw in `/usr/local/bin` with sudo, or in `/opt/sgw/bin` where `/usr/local/bin`
-  is yours (Homebrew on an Intel Mac). `sgw self-update` and `sgw update --apply` do not ask for
-  sudo: they name the install script and stop
+  is yours (Homebrew on an Intel Mac). Run it with `curl -q` (no `~/.curlrc`, which dev can
+  write) and name the release, as the README does. For an sgw in a directory you can't write,
+  `sgw self-update` and `sgw update --apply` do not ask for sudo: they name the install script
+  and stop. One you can write is replaced where it is
 - `sgw check` and `sgw verify` warn when the sgw running, or a directory above it, is in your
   home, in what Docker Desktop shares, or writable by you; and when docker named in
   `SGW_DOCKER` is where dev can write
 - A file in your home that your shell reads can still change which `sgw` runs (`PATH`, an
-  alias, a function). Run `/usr/local/bin/sgw` by its path when it matters, and read your rc
-  files after a dev you do not trust has run
+  alias, a function). Once your rc files are rewritten, the root-owned sgw and the Keychain
+  items are not protected either: what runs as you reads the Keychain items through
+  `/usr/bin/security` without being asked. Run `/usr/local/bin/sgw` by its path when it
+  matters, and read your rc files after a dev you do not trust has run
 - On Linux a privileged dev is root on the host: nothing on the host is out of its reach
 
 The gateway's Web UI shows them read only, in its Approvals tab: per project, the settings sgw last

@@ -13,12 +13,17 @@ use anyhow::{bail, Context};
 
 use crate::i18n::{t, tf};
 
-/// The Releases page; `SGW_RELEASES_URL` points a test at a server of its own.
+/// The Releases page; `SGW_RELEASES_URL` points a test at a server of its own (test-hooks only:
+/// the host's environment can come from rc files dev can write, #800).
 pub fn releases_url() -> String {
-    std::env::var("SGW_RELEASES_URL")
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var("SGW_RELEASES_URL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "https://github.com/Amakata/sekimore-gw/releases".to_string())
+    {
+        return v;
+    }
+    "https://github.com/Amakata/sekimore-gw/releases".to_string()
 }
 
 /// The release asset built for this machine: the three install.sh knows.
@@ -190,6 +195,10 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
     // #800: sgw in a directory only root can write is replaced by the install script, under
     // sudo; sgw never asks for sudo itself, and never puts the new one anywhere else
     let dir = exe.parent().context("the binary has no parent directory")?;
+    // one the dev container could replace is said first, whether or not it is replaced here
+    if let Some(w) = super::exposure::sgw_warning() {
+        eprintln!("{w}");
+    }
     if !writable(dir) {
         return Err(RootDir(tf(
             "sgw.selfupdate.root_dir",
@@ -200,10 +209,6 @@ pub fn run(version: Option<&str>) -> anyhow::Result<i32> {
             ],
         ))
         .into());
-    }
-    // one the dev container could replace is updated where it is, and said
-    if let Some(w) = super::exposure::sgw_warning() {
-        eprintln!("{w}");
     }
     let url = asset_url(&releases_url(), &version, target);
     println!("{}", tf("sgw.selfupdate.fetching", &[("url", &url)]));
@@ -311,7 +316,7 @@ impl std::fmt::Display for RootDir {
 impl std::error::Error for RootDir {}
 
 /// Whether this user can create files in `dir`.
-fn writable(dir: &Path) -> bool {
+pub(super) fn writable(dir: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
         return false;

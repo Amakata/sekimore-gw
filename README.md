@@ -58,9 +58,11 @@ You need:
    the release publishes; the [Releases page](https://github.com/Amakata/sekimore-gw/releases)
    has the same archives to install by hand:
    ```bash
-   curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/install.sh | sh
+   curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.9/install.sh | sh -s -- --version 0.3.2-beta.9
    ```
-   An older `sgw` in `~/.local/bin`: remove it afterwards (the script names it).
+   Name the release: until a stable 0.3 is out, `releases/latest/` serves 0.2's script, which
+   installs into `~/.local/bin`. An older `sgw` in `~/.local/bin`: remove it afterwards (the
+   script names it).
 2. Write the template into your repository (a new directory: `sgw init --devcontainer my-project`):
    ```bash
    cd your-project
