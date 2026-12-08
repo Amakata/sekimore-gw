@@ -1450,6 +1450,8 @@ fn volumes_own(ctx: &mut Ctx) -> anyhow::Result<()> {
         ));
         return Ok(());
     }
+    // English, as every item here says it (the module's note); `sgw check` says the same in the
+    // person's language (`volumes::said`)
     for f in &foreign {
         ctx.warn(&format!(
             "volume {} was made by compose project {}, not by this one ({project}){}. Either another project with the same DEVCONTAINER_ID uses it too, or this project's directory was renamed since (then it is this project's own). The name is DEVCONTAINER_ID in .devcontainer/.env; this host keeps the one it first started with, and moving a started project to a name of its own is not supported yet (sekimore-gw #791)",

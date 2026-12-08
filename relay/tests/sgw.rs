@@ -112,7 +112,7 @@ case "$1 $2 $4" in "volume inspect {{{{json .Labels}}}}")
   case " ${{FAKE_GONE:-}} " in *" $v "*) echo "Error response from daemon: get $v: no such volume" >&2; exit 1 ;; esac
   case " ${{FAKE_UNLABELLED:-}} " in *" $v "*) echo null; exit 0 ;; esac
   p=proj_devcontainer
-  case " ${{FAKE_SHARED:-}} " in *" $v "*) p=other_devcontainer ;; esac
+  case " ${{FAKE_SHARED:-}} " in *" $v "*) p=${{FAKE_SHARED_OWNER:-other_devcontainer}} ;; esac
   printf '{{"com.docker.compose.project":"%s","com.docker.compose.version":"2.30.0","com.docker.compose.volume":"x"}}\n' "$p"
   exit 0 ;; esac
 case "$1 $2" in "volume inspect") [ -n "${{FAKE_NO_VOLUME:-}}" ] && {{ echo "Error: no such volume: $5" >&2; exit 1; }}; echo "$5"; exit 0 ;; esac
@@ -8707,7 +8707,9 @@ fn init_gives_each_project_a_name_of_its_own() {
     // the volumes are named by DEVCONTAINER_ID, and nothing init wrote names the sample project
     let compose = std::fs::read_to_string(named.join(".devcontainer/docker-compose.yml")).unwrap();
     assert!(
-        compose.contains("name: gateway-data-${DEVCONTAINER_ID}"),
+        compose.contains(
+            "name: gateway-data-${DEVCONTAINER_ID:?set DEVCONTAINER_ID in .devcontainer/.env (sgw init writes it)}"
+        ),
         "{compose}"
     );
     for p in [
@@ -8860,11 +8862,13 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("WARN"));
 }
 
-/// #776: `sgw init .` names the project after the directory it is run in. A fresh .env forgets the
-/// id this host recorded for an earlier project at the path, and the name is not pinned until the
-/// first start: changed in .env before it, sgw's files are read with the new one.
+/// #776: `sgw init .` names the project after the directory it is run in, and the name is not
+/// pinned until the first start: changed in .env before it, sgw's files are read with the new one.
+/// A project this host has started keeps the id it recorded: a new .env (dev can delete the old
+/// one) gets that id, not a derived one or --name, so it cannot move the gateway onto another
+/// project's volumes (#741).
 #[test]
-fn init_in_place_names_the_project_and_leaves_its_id_to_the_first_start() {
+fn init_in_place_names_the_project_and_a_started_one_keeps_its_recorded_id() {
     let f = fixture();
     let env = f.project.join(".devcontainer/.env");
     let recreate = || {
@@ -8872,10 +8876,6 @@ fn init_in_place_names_the_project_and_leaves_its_id_to_the_first_start() {
         sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
         log(&f)
     };
-    // an earlier project at this path, started on this host
-    std::fs::write(&env, "DEVCONTAINER_ID=stale\n").unwrap();
-    assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=stale \n"));
-    std::fs::remove_file(&env).unwrap();
     let out = sgw(&f, &["init", "--force", "."]).output().unwrap();
     assert!(
         out.status.success(),
@@ -8900,9 +8900,55 @@ fn init_in_place_names_the_project_and_leaves_its_id_to_the_first_start() {
         first.contains("BASEENV: DEVCONTAINER_ID=renamed \n"),
         "{first}"
     );
-    // and kept from then on
-    std::fs::write(&env, "DEVCONTAINER_ID=later\n").unwrap();
+    // and kept from then on, .env changed
+    std::fs::write(&env, "DEVCONTAINER_ID=other-project\n").unwrap();
     assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=renamed \n"));
+    // .env deleted, then init --force (with --name): the new .env gets the recorded id
+    std::fs::remove_file(&env).unwrap();
+    let out = sgw(&f, &["init", "--force", "--name", "fresh", "."])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("project name: renamed (kept: this host started the project with it"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("--name fresh was not applied"), "{stderr}");
+    let text = std::fs::read_to_string(&env).unwrap();
+    assert!(text.contains("\nDEVCONTAINER_ID=renamed\n"), "{text}");
+    // the record is not reset: another id written into it now is still not believed
+    std::fs::write(&env, "DEVCONTAINER_ID=other-project\n").unwrap();
+    assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=renamed \n"));
+}
+
+/// #776: an existing .env with the samples' old name is kept, with a warning that it may share
+/// volumes with other projects.
+#[test]
+fn init_over_a_project_with_the_sample_name_warns() {
+    let f = fixture();
+    let env = f.project.join(".devcontainer/.env");
+    std::fs::write(&env, "DEVCONTAINER_ID=sgw-sample\n").unwrap();
+    let out = sgw(&f, &["init", "--force", "."]).output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the project's DEVCONTAINER_ID is sgw-sample, the name the samples used"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env).unwrap(),
+        "DEVCONTAINER_ID=sgw-sample\n"
+    );
+    // a name of its own: no warning
+    std::fs::write(&env, "DEVCONTAINER_ID=mine\n").unwrap();
+    let out = sgw(&f, &["init", "--force", "."]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("the samples used"));
 }
 
 /// #776: `init` refuses a name another project on this host has: one the host recorded for
@@ -9005,4 +9051,54 @@ fn init_refuses_a_name_another_project_on_the_host_has() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// #776: directory names that differ yet derive the same name are refused too: `My App` after
+/// `my-app` made its volumes (their compose projects differ: myapp_devcontainer, my-app_devcontainer),
+/// and `顧客 web` after `案件 Web` started on this host (their compose projects are alike).
+#[test]
+fn init_refuses_a_derived_name_two_directory_names_share() {
+    let f = fixture();
+    let my_app = f._tmp.path().join("My App");
+    let out = sgw(&f, &["init", my_app.to_str().unwrap()])
+        .env("FAKE_VOLUMES_EXIST", "1")
+        .env("FAKE_SHARED", "gateway-data-my-app")
+        .env("FAKE_SHARED_OWNER", "my-app_devcontainer")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the name my-app is taken: the volume gateway-data-my-app on this host was made by compose project my-app_devcontainer"),
+        "{stderr}"
+    );
+    // 案件 Web, started on this host
+    let first = f._tmp.path().join("案件 Web");
+    assert!(sgw(&f, &["init", first.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fresh_log(&f);
+    sgw(&f, &["recreate", "--no-unlock"])
+        .current_dir(&first)
+        .env("FAKE_WD", first.join(".devcontainer"))
+        .output()
+        .unwrap();
+    assert!(
+        log(&f).contains("BASEENV: DEVCONTAINER_ID=web \n"),
+        "{}",
+        log(&f)
+    );
+    let second = f._tmp.path().join("顧客 web");
+    let out = sgw(&f, &["init", second.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the name web is this host's project at"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
 }

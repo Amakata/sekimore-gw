@@ -95,5 +95,7 @@ volumes:
     name: docker-store-${DEVCONTAINER_ID}
   mise-store:
     name: mise-store-${DEVCONTAINER_ID}
+  # An empty DEVCONTAINER_ID would name every such project's volumes alike (gateway-data-), so
+  # compose stops on it here; once is enough, it reads the whole file before it does anything
   gateway-data:
-    name: gateway-data-${DEVCONTAINER_ID}
+    name: gateway-data-${DEVCONTAINER_ID:?set DEVCONTAINER_ID in .devcontainer/.env (sgw init writes it)}

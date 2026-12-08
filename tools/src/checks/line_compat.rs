@@ -198,6 +198,12 @@ pub const DELIBERATE: &[Deliberate] = &[
         ],
     },
     Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/docker-compose.yml",
+        why: "#776: an empty DEVCONTAINER_ID named every such project's volumes alike \
+              (gateway-data-); compose now stops on it",
+        lines: &["name: gateway-data-${DEVCONTAINER_ID}"],
+    },
+    Deliberate {
         path: "relay/templates/devcontainer/.devcontainer/config/config.sample.yml",
         why: "#776: `sgw init` writes the project's name into config.yml; the line says so, and \
               the header names no project",

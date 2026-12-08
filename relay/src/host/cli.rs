@@ -619,12 +619,20 @@ fn init(
     // `sgw init` and `sgw init .` have no basename until made absolute
     let shown = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let given = name.map(str::to_string);
-    let name = given
+    let mut name = given
         .clone()
         .unwrap_or_else(|| project::derive_name(&shown));
-    // only a name init is about to write: a kept .env keeps its own
-    if std::fs::symlink_metadata(dir.join(".devcontainer/.env")).is_err() {
-        refuse_taken_name(&shown, &name)?;
+    // only a name init is about to write: a kept .env keeps its own. A project this host has
+    // started keeps the id it recorded: dev can delete .env, and a new one must not move the
+    // gateway onto another project's volumes (#741)
+    let fresh_env = std::fs::symlink_metadata(dir.join(".devcontainer/.env")).is_err();
+    let recorded = fresh_env
+        .then(|| super::hostkey::load_record(&shown).and_then(|r| r.devcontainer_id))
+        .flatten();
+    match &recorded {
+        Some(id) => name = id.clone(),
+        None if fresh_env => refuse_taken_name(&shown, &name)?,
+        None => {}
     }
     let written = super::templates::write(dir, &name, force, debian, accept_local)?;
     let report = &written.report;
@@ -645,15 +653,25 @@ fn init(
         println!("  {f}  {}", t("sgw.init.kept"));
     }
     match (&written.name, written.kept_env) {
+        (Some(n), false) if recorded.is_some() => {
+            println!("{}", tf("sgw.init.name_recorded_kept", &[("name", n)]))
+        }
         (Some(n), false) => println!("{}", tf("sgw.init.named", &[("name", n)])),
         (Some(n), true) => println!("{}", tf("sgw.init.name_kept", &[("name", n)])),
         (None, _) => println!("{}", t("sgw.init.name_missing")),
     }
-    // a name asked for that the kept .env does not have
-    if let (Some(g), true) = (&given, written.kept_env) {
+    // a name asked for that the project does not get: its kept .env's, or the host's record's
+    if let Some(g) = &given {
         if written.name.as_deref() != Some(g.as_str()) {
             eprintln!("{}", tf("sgw.init.name_not_applied", &[("name", g)]));
         }
+    }
+    // kept: the samples' old name, which other projects of this host may have too
+    if written.name.as_deref() == Some(project::SAMPLE_NAME) {
+        eprintln!(
+            "{}",
+            tf("sgw.init.sample_kept", &[("name", project::SAMPLE_NAME)])
+        );
     }
     if let Some(d) = debian {
         let tag = super::update::base_tag(super::update::VERSION, Some(d));
