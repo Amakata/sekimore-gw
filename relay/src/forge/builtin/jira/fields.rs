@@ -32,6 +32,9 @@ pub struct Field {
     pub name: String,
     /// Cloud's untranslated name, where it gives one
     pub untranslated: String,
+    /// #792: the names JQL takes for it (`clauseNames`: `cf[10100]`, `Story Points`, as
+    /// remembered)
+    pub clauses: Vec<String>,
     pub kind: Kind,
 }
 
@@ -127,6 +130,13 @@ pub fn catalog(list: &Value) -> Vec<Field> {
                 num: num.to_string(),
                 name: clean(f["name"].as_str().unwrap_or_default()),
                 untranslated: clean(f["untranslatedName"].as_str().unwrap_or_default()),
+                clauses: f["clauseNames"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(clean)
+                    .collect(),
                 kind: Kind::of(&f["schema"]),
             })
         })

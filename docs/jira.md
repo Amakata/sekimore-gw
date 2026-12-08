@@ -203,6 +203,19 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   issue value (`--field "Epic Link=OPS-12"`) is read first and held to the target: one outside it,
   excluded or missing is refused alike, and nothing is searched. Anything else wrong (an operator
   the type does not take, a field the target does not read) is refused before the search.
+- **Behaviour change:** `issue search --jql` may name system fields and the custom fields the
+  target reads, nothing else (#792): a search on a field it hides would tell its values. Each
+  field in the condition and in `ORDER BY` is read: one the target reads (by `cf[<id>]`,
+  `customfield_<id>`, the name `show` prints, its untranslated name or a JQL clause name Jira
+  lists, quoted or not) is sent as `cf[<id>]`; any other custom field is refused before the
+  search, in the same words whether Jira has it or not. A target without `read_fields` refuses
+  every custom field (Sprint, Epic Link and Rank are custom fields) and asks Jira for no field
+  list. Also refused: `text` (it searches every text field, hidden ones too; name `summary`,
+  `description`, `comment`), `filter` (a saved query), a field an app adds (`issueFunction`), an
+  entity property (`issue.property[…]`), a function that is not Jira's own (an app's can hold a
+  query in a string), a field name with a backslash, and a query the sidecar does not read as
+  JQL (conditions joined by `AND`, `OR`, `NOT` and parentheses, each `<field> <operator>
+  <value>`, `IN`, `IS`, `WAS`, `CHANGED`; `&&`, `||` and `!` too).
 - `issue update --set` and `issue create --set` take a custom field by the name Jira shows as well
   as by its id (`--set "Story Points=5"`); the field must be in `fields`, by id. A name for a field
   `fields` does not allow is refused in the same words whether Jira has one or not; a name two
@@ -403,7 +416,8 @@ An exclusion wins over an allow. `project`, `status` and `issuetype` are never u
 
 - Search: the agent's JQL is sent as `project = "OPS" AND <read narrowing> AND (<the agent's
   condition>) ORDER BY <its order>`. A query with unbalanced parentheses or an unclosed string is
-  refused. Every issue that comes back is checked again by the gateway.
+  refused, and so is one that names a custom field the target does not read (#792,
+  [above](#custom-fields-read_fields)). Every issue that comes back is checked again by the gateway.
 - An issue is checked where it is at the time of the call: an issue moved to another project
   follows its new project. Before a write, the gateway asks the sidecar where the issue is
   (`/locate`) and refuses one outside the target; the sidecar reads it once more and writes by its

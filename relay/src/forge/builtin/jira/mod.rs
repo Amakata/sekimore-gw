@@ -1390,6 +1390,84 @@ fn relative(minutes: i64) -> String {
     jql::quote(&format!("-{minutes}m"))
 }
 
+/// #792: a field the agent's `--jql` names, held to the target: a system field as it is; a
+/// custom field only one the target reads, sent as `cf[N]`. Any other is refused in one message,
+/// whether or not Jira has it, so that a hidden field's values cannot be searched out. `read`:
+/// the target's fields as Jira has them, `None` before they are looked up (a name is then let
+/// through, to be held to them after).
+fn agent_field(
+    t: &Target,
+    read: Option<&[fields::Field]>,
+    r: &jql::FieldRef,
+    given: &str,
+) -> Result<Option<String>, String> {
+    if let jql::FieldRef::Name(n) = r {
+        if jql::is_system(n) {
+            return Ok(None);
+        }
+        if n.eq_ignore_ascii_case("text") {
+            return Err(
+                "text searches every text field, those the target does not read too; name the fields instead (summary ~ …, description ~ …, comment ~ …)".into(),
+            );
+        }
+    }
+    let not_read = |names: &[String]| {
+        let names = if names.is_empty() {
+            "it reads none".to_string()
+        } else {
+            names.join(", ")
+        };
+        format!(
+            "{given} is not a field the target lets a query name: system fields, and the custom fields the target reads ({names}), by name or cf[N]"
+        )
+    };
+    if t.read_fields.is_empty() {
+        return Err(not_read(&[]));
+    }
+    let Some(read) = read else {
+        return Ok(None);
+    };
+    let found: Vec<&fields::Field> = match r {
+        jql::FieldRef::Custom(num) => read.iter().filter(|f| &f.num == num).collect(),
+        jql::FieldRef::Name(n) => {
+            let want = fold(n.trim());
+            let by_entry: Vec<&fields::Field> = t
+                .read_fields
+                .iter()
+                .filter(|e| fold(e.trim()) == want)
+                .flat_map(|e| fields::named(read, e))
+                .collect();
+            let mut found: Vec<&fields::Field> = read
+                .iter()
+                .filter(|f| {
+                    [f.name.as_str(), f.untranslated.as_str(), f.id.as_str()]
+                        .into_iter()
+                        .chain(f.clauses.iter().map(String::as_str))
+                        .any(|x| !x.is_empty() && fold(x) == want)
+                })
+                .chain(by_entry)
+                .collect();
+            found.sort_by(|a, b| a.id.cmp(&b.id));
+            found.dedup_by(|a, b| a.id == b.id);
+            found
+        }
+    };
+    match found.as_slice() {
+        [f] => Ok(Some(format!("cf[{}]", f.num))),
+        [] => Err(not_read(
+            &read.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+        )),
+        many => Err(format!(
+            "{given} names {} fields the target reads; write one as cf[N] ({})",
+            many.len(),
+            many.iter()
+                .map(|f| format!("cf[{}]", f.num))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 /// What [`field_text`] shows for a value it does not know the shape of.
 const NOT_SHOWN: &str = "(not shown)";
 
@@ -1623,13 +1701,16 @@ impl Jira {
         if let Some(w) = &people.author {
             extra.push(format!("reporter = {}", user(w)));
         }
-        let wrap = |constraint: &str, extra: &[String]| {
-            jql::wrap_with(constraint, agent_jql, extra, sort)
-                .map_err(|e| err(StatusCode::BAD_REQUEST, format!("--jql: {e}")))
+        let refused = |e: String| err(StatusCode::BAD_REQUEST, format!("--jql: {e}"));
+        let wrap = |constraint: &str, agent: &str, extra: &[String]| {
+            jql::wrap_with(constraint, agent, extra, sort).map_err(refused)
         };
         // the agent's query, the limit and the token are checked before anything is asked of
-        // Jira, `/myself` and the project's issue types included
-        wrap(&jql::constraint(&t.project, &t.read), &extra)?;
+        // Jira, `/myself` and the project's issue types included; #792: its fields too, but
+        // for a custom field's name, which needs the target's fields as Jira has them
+        wrap(&jql::constraint(&t.project, &t.read), agent_jql, &extra)?;
+        jql::check_fields(agent_jql, &|r, given| agent_field(&t, None, r, given))
+            .map_err(refused)?;
         let max = limit(call)?;
         let next = call.arg_str("next").unwrap_or_default();
         let cloud_next = if api.cloud && !next.is_empty() {
@@ -1653,6 +1734,12 @@ impl Jira {
         let types = api.types(&t, READ).await?;
         // #720: the custom fields the target reads, as Jira has them
         let read = api.read_fields(&t).await?;
+        // #792: a custom field the target reads is sent as `cf[N]`, whatever name the agent
+        // gave it: a name can be another field's too
+        let agent_jql = jql::check_fields(agent_jql, &|r, given| {
+            agent_field(&t, Some(&read), r, given)
+        })
+        .map_err(refused)?;
         let constraint = match &types {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
@@ -1694,7 +1781,7 @@ impl Jira {
         // a next page of Cloud's asks with the first page's query, which its token holds
         let jql = match &cloud_next {
             Some((_, q)) => q.clone(),
-            None => wrap(&constraint, &extra)?,
+            None => wrap(&constraint, &agent_jql, &extra)?,
         };
         let mut fields: Vec<&str> = BASE_FIELDS.to_vec();
         fields.extend(read.iter().map(|f| f.id.as_str()));
@@ -3097,7 +3184,7 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue attachments --target <t> --key <KEY-1> [--limit <n>] [--next <n>]` lists an issue's attachments, a line each: id | media type | size | updated <when> by <who> | file name; `more: --next <n>` when there are more (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --key <KEY-1> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed after one line naming it (id, name, size, media type), as it is; anything else is saved under ~/sekimore-files (by its name made safe: `[`, `]` and other characters unsafe in a file name become `_`; or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded; where two attachments share a name, give `--id` (target, attachment)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
-             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project (target, read)\n\
+             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project, and may name system fields and the custom fields the target reads (by name or `cf[N]`), not `text` (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\

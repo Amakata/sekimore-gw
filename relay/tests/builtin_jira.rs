@@ -256,11 +256,11 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
         return (400, json!({"errorMessages": [e], "errors": {}}));
     }
     if jql.contains("bogus") {
-        // what Jira says of a field it does not know, as remembered: it can name other projects'
+        // what Jira says of a value it does not know, as remembered: it can name other projects'
         // issues and the query's own text
         return (
             400,
-            json!({"errorMessages": ["Field 'bogus' does not exist or you do not have permission to view it.", "An issue with key 'OTHER-5' exists"], "errors": {}}),
+            json!({"errorMessages": ["The value 'bogus' does not exist for the field 'status'.", "An issue with key 'OTHER-5' exists"], "errors": {}}),
         );
     }
     match (method.as_str(), parts.as_slice()) {
@@ -1416,7 +1416,11 @@ async fn each_permission_is_its_own() {
     let r = start(true).await;
     let cases: [(&str, Value, &str); 6] = [
         ("/x/jira/issue/show", json!({"key": "OPS-1"}), "read"),
-        ("/x/jira/issue/search", json!({"jql": "x = 1"}), "read"),
+        (
+            "/x/jira/issue/search",
+            json!({"jql": "summary ~ x"}),
+            "read",
+        ),
         (
             "/x/jira/issue/comment",
             json!({"key": "OPS-1", "body": "b"}),
@@ -1698,7 +1702,7 @@ async fn a_refused_search_does_not_pass_jira_s_words_on() {
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/search",
-                json!({"jql": "bogus = 1 OR issuekey = OTHER-5"}),
+                json!({"jql": "status = bogus OR issuekey = OTHER-5"}),
                 "ops",
             )
             .await;
@@ -2071,7 +2075,7 @@ async fn a_misspelt_issue_type_refuses_and_sgw_check_names_it() {
             let r = start_with(cloud, None, extra).await;
             for (path, args) in [
                 ("/x/jira/issue/list", json!({})),
-                ("/x/jira/issue/search", json!({"jql": "x = 1"})),
+                ("/x/jira/issue/search", json!({"jql": "summary ~ x"})),
                 ("/x/jira/issue/show", json!({"key": "OPS-2"})),
                 ("/x/jira/issue/comment", json!({"key": "OPS-2", "body": "x"})),
             ] {
@@ -2530,14 +2534,14 @@ async fn filters_are_anded_onto_the_target_as_data() {
             let (code, _) = call(
                 &r,
                 "/x/jira/issue/search",
-                json!({"jql": "text ~ \"x\"", "label": "y"}),
+                json!({"jql": "summary ~ \"x\"", "label": "y"}),
                 "ops",
             )
             .await;
             assert_eq!(code, 200);
             assert_eq!(
                 last_jql(&r),
-                format!(r#"{target} AND (text ~ "x") AND labels = "y" ORDER BY updated DESC, key DESC"#)
+                format!(r#"{target} AND (summary ~ "x") AND labels = "y" ORDER BY updated DESC, key DESC"#)
             );
         })
     })
@@ -3391,7 +3395,7 @@ async fn software_types_without_untranslated_names_are_sent_quoted() {
             let (code, resp) = call(
                 &r,
                 "/x/jira/issue/search",
-                json!({"type": "Story", "jql": "bogus = 1"}),
+                json!({"type": "Story", "jql": "status = bogus"}),
                 "ops-read",
             )
             .await;
@@ -4319,6 +4323,13 @@ fn custom_field_list(cloud: bool) -> Vec<Value> {
             None,
             ty("project", &format!("{sys}project"), 10310),
         ),
+        // #792: read by no target, its name in Japanese
+        f(
+            "customfield_10311",
+            "社外秘",
+            Some("Confidential"),
+            ty("string", &format!("{sys}textfield"), 10311),
+        ),
     ]
 }
 
@@ -4720,6 +4731,191 @@ async fn field_filters_are_anded_onto_the_target_as_data() {
             "{answers:?}"
         );
         assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+    }
+}
+
+/// #792: `issue search --jql` names only system fields and the custom fields the target reads,
+/// at sgw-agent's terminal and in what Jira is sent: a field it reads, by id, `cf[]`, its name
+/// (quoted or not, in Japanese, untranslated on Cloud) or in `ORDER BY`, is sent as `cf[N]`; a
+/// field it does not read is refused before the search, in one message whether Jira has it or
+/// not; so is a query the sidecar does not read, `text`, and a function of an app. A target
+/// without `read_fields` refuses every custom field and asks Jira for no field list.
+#[tokio::test]
+async fn a_query_names_only_the_fields_the_target_reads() {
+    let extra = "        ops-plain: { project: OPS, allow: [read] }
+        ops-dup: { project: OPS, read_fields: [customfield_10304], allow: [read] }
+";
+    for cloud in [true, false] {
+        let r = custom_run(cloud, extra).await;
+        let cli = agent_cli(&r.f).await;
+        let search = |t: &'static str, q: &str| {
+            let a: Vec<String> = ["jira", "issue", "search", "--target", t, "--jql", q]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let cli = &cli;
+            async move {
+                let a: Vec<&str> = a.iter().map(String::as_str).collect();
+                sgw_agent(cli, &a).await
+            }
+        };
+        let target = "project = \"OPS\" AND (labels is EMPTY OR labels not in (\"secret\"))";
+        let by_updated = "updated DESC, key DESC";
+        let mut allowed: Vec<(&str, &str, &str)> = vec![
+            ("status = Open", "status = Open", by_updated),
+            ("cf[10106] >= 3", "cf[10106] >= 3", by_updated),
+            ("customfield_10106 >= 3", "cf[10106] >= 3", by_updated),
+            ("\"Story Points\" >= 3", "cf[10106] >= 3", by_updated),
+            ("'story points' >= 3", "cf[10106] >= 3", by_updated),
+            ("チーム = Alpha", "cf[10300] = Alpha", by_updated),
+            (
+                "Sprint in openSprints() AND NOT (status = Done) || !(priority in (High, \"Low\"))",
+                "cf[10020] in openSprints() AND NOT (status = Done) || !(priority in (High, \"Low\"))",
+                by_updated,
+            ),
+            (
+                "status WAS Open BY currentUser() AFTER startOfDay(-1d) and assignee is not EMPTY",
+                "status WAS Open BY currentUser() AFTER startOfDay(-1d) and assignee is not EMPTY",
+                by_updated,
+            ),
+            (
+                "status changed FROM Open TO Done DURING (startOfWeek(), now())",
+                "status changed FROM Open TO Done DURING (startOfWeek(), now())",
+                by_updated,
+            ),
+            (
+                "summary ~ \"a) OR (cf[10306] ~ b\" ORDER BY \"Story Points\" DESC, priority",
+                "summary ~ \"a) OR (cf[10306] ~ b\"",
+                "cf[10106] DESC, priority, key DESC",
+            ),
+        ];
+        if cloud {
+            // by the untranslated name Cloud gives
+            allowed.push(("Team = Alpha", "cf[10300] = Alpha", by_updated));
+        }
+        for (given, cond, order) in &allowed {
+            let (code, _, err) = search("ops-cf", given).await;
+            assert_eq!(code, 0, "cloud {cloud}: {given}: {err}");
+            assert_eq!(
+                listing_jql(&r),
+                format!("{target} AND ({cond}) ORDER BY {order}"),
+                "cloud {cloud}: {given}"
+            );
+        }
+        // a name two custom fields have, one of them read: sent as the one read
+        let (code, _, err) = search("ops-dup", "DUP ~ x").await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            listing_jql(&r),
+            format!("project = \"OPS\" AND (cf[10304] ~ x) ORDER BY {by_updated}")
+        );
+
+        let not_read = "is not a field the target lets a query name: system fields, and the custom fields the target reads (";
+        let mut refused: Vec<(&str, &str, &str)> = vec![
+            ("ops-cf", "cf[10306] ~ \"abc*\"", not_read),
+            ("ops-cf", "CF [ 10306 ] > 1000", not_read),
+            ("ops-cf", "cf[010306] > 1000", not_read),
+            ("ops-cf", "customfield_10306 ~ x", not_read),
+            ("ops-cf", "\"cf[10306]\" ~ x", not_read),
+            ("ops-cf", "\"Secret Field\" ~ \"abc*\"", not_read),
+            ("ops-cf", "'secret field' ~ x", not_read),
+            ("ops-cf", "社外秘 ~ x", not_read),
+            ("ops-cf", "Confidential ~ x", not_read),
+            ("ops-cf", "\"\\u0053ecret Field\" ~ x", not_read),
+            (
+                "ops-cf",
+                "status = Open ORDER BY priority, cf[10306]",
+                not_read,
+            ),
+            ("ops-cf", "ORDER BY \"Secret Field\" ASC", not_read),
+            (
+                "ops-cf",
+                "status = Open || (priority = High AND NOT \"Secret Field\" ~ x)",
+                not_read,
+            ),
+            ("ops-cf", "cf[10306] changed", not_read),
+            ("ops-cf", "issueFunction = x", not_read),
+            ("ops-cf", "filter = 10000", not_read),
+            (
+                "ops-cf",
+                "text ~ \"abc*\"",
+                "text searches every text field",
+            ),
+            (
+                "ops-cf",
+                "issue in subtasksOf(\"cf[10306] ~ x\")",
+                "subtasksOf() is not a function the sidecar passes on",
+            ),
+            (
+                "ops-cf",
+                "issue.property[x].y = 1",
+                "the sidecar does not read the query at",
+            ),
+            (
+                "ops-cf",
+                "status = Open status = Done",
+                "the sidecar does not read the query at",
+            ),
+            (
+                "ops-cf",
+                "status = Open; cf[10306] ~ x",
+                "';' is not taken outside a quoted string",
+            ),
+            ("ops-cf", "status =", "the query ends where"),
+            ("ops-dup", "cf[10305] ~ x", not_read),
+            ("ops-plain", "cf[10106] >= 3", "reads (it reads none)"),
+            (
+                "ops-plain",
+                "\"Story Points\" >= 3",
+                "reads (it reads none)",
+            ),
+        ];
+        if !cloud {
+            refused.push(("ops-cf", "Team = Alpha", not_read));
+        }
+        for (t, given, why) in refused {
+            let before = searches(&r);
+            let (code, out, err) = search(t, given).await;
+            assert_ne!(code, 0, "cloud {cloud}: {given}: {out}");
+            assert!(err.contains(why), "cloud {cloud}: {given}: {err}");
+            assert!(
+                !err.contains("Secret Field\"") || given.contains("Secret Field"),
+                "{err}"
+            );
+            assert!(!err.contains("社外秘") || given.contains("社外秘"), "{err}");
+            assert_eq!(searches(&r), before, "cloud {cloud}: {given}");
+        }
+
+        // one message whether Jira has the field or not
+        let said = |given: &'static str, field: &'static str| {
+            let search = &search;
+            async move {
+                let (_, _, err) = search("ops-cf", given).await;
+                err.replace(field, "F")
+            }
+        };
+        assert_eq!(
+            said("cf[10306] ~ x", "cf[10306]").await,
+            said("cf[99999] ~ x", "cf[99999]").await
+        );
+        assert_eq!(
+            said("\"Secret Field\" ~ x", "\"Secret Field\"").await,
+            said("\"No Such\" ~ x", "\"No Such\"").await
+        );
+
+        // a target without read_fields asks Jira for no field list
+        let lists = |r: &Run| {
+            seen(r)
+                .iter()
+                .filter(|s| s.path.ends_with("/field"))
+                .count()
+        };
+        let before = lists(&r);
+        let (code, _, err) = search("ops-plain", "status = Open ORDER BY key").await;
+        assert_eq!(code, 0, "{err}");
+        let (code, _, _) = search("ops-plain", "Sprint in openSprints()").await;
+        assert_ne!(code, 0);
+        assert_eq!(lists(&r), before);
     }
 }
 

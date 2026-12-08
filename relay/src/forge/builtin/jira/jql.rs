@@ -201,6 +201,532 @@ pub fn wrap_with(
     Ok(out)
 }
 
+// ---- #792: the fields the agent's query names --------------------------------------------
+
+/// A field the agent's query names, as written there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldRef {
+    /// `cf[10306]` or `customfield_10306`: the number, canonical (no leading zero)
+    Custom(String),
+    /// A name, bare or quoted, without its quotes
+    Name(String),
+}
+
+/// The system fields the agent's query may name, lower case: Jira's own clause names and their
+/// aliases. Left out: `text` (it searches every text field, custom ones too), `filter` and
+/// `request` (a saved filter is a query of its own), and any field an app adds.
+const SYSTEM: &[&str] = &[
+    "affectedversion",
+    "approvals",
+    "assignee",
+    "attachments",
+    "category",
+    "comment",
+    "component",
+    "created",
+    "createddate",
+    "creator",
+    "description",
+    "due",
+    "duedate",
+    "environment",
+    "fixversion",
+    "hierarchylevel",
+    "id",
+    "issue",
+    "issuekey",
+    "issuelinktype",
+    "issuetype",
+    "key",
+    "labels",
+    "lastviewed",
+    "level",
+    "originalestimate",
+    "parent",
+    "priority",
+    "project",
+    "projecttype",
+    "remainingestimate",
+    "reporter",
+    "resolution",
+    "resolutiondate",
+    "resolved",
+    "status",
+    "statuscategory",
+    "statuscategorychangeddate",
+    "summary",
+    "timeestimate",
+    "timeoriginalestimate",
+    "timespent",
+    "type",
+    "updated",
+    "updateddate",
+    "voter",
+    "votes",
+    "watcher",
+    "watchers",
+    "worklogauthor",
+    "worklogcomment",
+    "worklogdate",
+    "workratio",
+];
+
+/// Jira's own JQL functions, lower case. A function of an app can take a query of its own in a
+/// string (`subtasksOf("…")`), which this check does not read: it is refused.
+const FUNCTIONS: &[&str] = &[
+    "approved",
+    "approver",
+    "breached",
+    "cascadeoption",
+    "closedsprints",
+    "completed",
+    "componentsleadbyuser",
+    "currentlogin",
+    "currentuser",
+    "earliestunreleasedversion",
+    "elapsed",
+    "endofday",
+    "endofmonth",
+    "endofweek",
+    "endofyear",
+    "everbreached",
+    "futuresprints",
+    "issuehistory",
+    "issueswithremotelinksbyglobalid",
+    "lastlogin",
+    "latestreleasedversion",
+    "linkedissues",
+    "membersof",
+    "myapproval",
+    "mypending",
+    "now",
+    "opensprints",
+    "paused",
+    "pending",
+    "pendingby",
+    "projectsleadbyuser",
+    "projectswhereuserhaspermission",
+    "projectswhereuserhasrole",
+    "releasedversions",
+    "remaining",
+    "running",
+    "standardissuetypes",
+    "startofday",
+    "startofmonth",
+    "startofweek",
+    "startofyear",
+    "subtaskissuetypes",
+    "unreleasedversions",
+    "updatedby",
+    "votedissues",
+    "watchedissues",
+    "withincalendarhours",
+];
+
+/// Whether `name` is a system field the agent's query may name.
+pub fn is_system(name: &str) -> bool {
+    SYSTEM.contains(&name.to_lowercase().as_str())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    /// A bare word: a name, a value, a keyword
+    Word(String),
+    /// A quoted string as written between its quotes; whether it holds a backslash
+    Str { text: String, backslash: bool },
+    /// `( ) , [ ]`, an operator, `! & && | ||`
+    Punct(&'static str),
+}
+
+/// A token and where it is in the text, in bytes.
+#[derive(Debug, Clone)]
+struct Spanned {
+    tok: Tok,
+    start: usize,
+    end: usize,
+}
+
+/// Longest first where one starts another.
+const PUNCT: &[&str] = &[
+    "&&", "||", "!=", "!~", ">=", "<=", "(", ")", ",", "[", "]", "=", "~", ">", "<", "!", "&", "|",
+];
+
+/// What a bare word is made of: letters and digits in any script, and `_ - . * / : @ + $ %`.
+/// Anything else outside a string is refused rather than guessed at.
+fn word_char(c: char) -> bool {
+    c.is_alphanumeric() || "_-.*/:@+$%".contains(c)
+}
+
+fn tokens(s: &str) -> Result<Vec<Spanned>, String> {
+    let mut out = Vec::new();
+    let mut it = s.char_indices().peekable();
+    while let Some(&(i, c)) = it.peek() {
+        if c.is_whitespace() {
+            it.next();
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            it.next();
+            let mut text = String::new();
+            let mut backslash = false;
+            let mut end = None;
+            while let Some((j, d)) = it.next() {
+                if d == '\\' {
+                    backslash = true;
+                    text.push(d);
+                    if let Some((_, e)) = it.next() {
+                        text.push(e);
+                    }
+                    continue;
+                }
+                if d == c {
+                    end = Some(j + d.len_utf8());
+                    break;
+                }
+                text.push(d);
+            }
+            let end = end.ok_or("the query has a string that is not closed")?;
+            out.push(Spanned {
+                tok: Tok::Str { text, backslash },
+                start: i,
+                end,
+            });
+            continue;
+        }
+        if word_char(c) {
+            let mut end = i;
+            while let Some(&(j, d)) = it.peek() {
+                if !word_char(d) {
+                    break;
+                }
+                end = j + d.len_utf8();
+                it.next();
+            }
+            out.push(Spanned {
+                tok: Tok::Word(s[i..end].to_string()),
+                start: i,
+                end,
+            });
+            continue;
+        }
+        let rest = &s[i..];
+        let Some(p) = PUNCT.iter().find(|p| rest.starts_with(**p)) else {
+            return Err(format!("{c:?} is not taken outside a quoted string"));
+        };
+        for _ in 0..p.len() {
+            it.next();
+        }
+        out.push(Spanned {
+            tok: Tok::Punct(p),
+            start: i,
+            end: i + p.len(),
+        });
+    }
+    Ok(out)
+}
+
+/// What the check does with a field, given as written: keep it, write it as another
+/// (`cf[10106]` for a name), or refuse the query with a message.
+pub type Classify<'a> = dyn Fn(&FieldRef, &str) -> Result<Option<String>, String> + 'a;
+
+/// #792: the agent's query, each field it names (in its condition and its `ORDER BY`) held to
+/// `classify`, and written again with the replacements it gives. Refused when it is not JQL as
+/// this reads it: a field could hide in what is not read.
+pub fn check_fields(agent: &str, classify: &Classify<'_>) -> Result<String, String> {
+    let (cond, order) = split(agent)?;
+    let mut p = Parser::new(&cond, classify)?;
+    if !p.done() {
+        p.or()?;
+        if !p.done() {
+            return Err(p.unexpected());
+        }
+    }
+    let mut out = p.rewritten();
+    if let Some(order) = order {
+        let mut p = Parser::new(&order, classify)?;
+        p.order()?;
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str("ORDER BY ");
+        out.push_str(&p.rewritten());
+    }
+    Ok(out)
+}
+
+struct Parser<'a> {
+    text: &'a str,
+    toks: Vec<Spanned>,
+    at: usize,
+    classify: &'a Classify<'a>,
+    /// (start, end, replacement), in order
+    edits: Vec<(usize, usize, String)>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(text: &'a str, classify: &'a Classify<'a>) -> Result<Parser<'a>, String> {
+        Ok(Parser {
+            text,
+            toks: tokens(text)?,
+            at: 0,
+            classify,
+            edits: Vec::new(),
+        })
+    }
+
+    fn done(&self) -> bool {
+        self.at >= self.toks.len()
+    }
+
+    fn peek_at(&self, n: usize) -> Option<&Tok> {
+        self.toks.get(self.at + n).map(|t| &t.tok)
+    }
+
+    fn unexpected(&self) -> String {
+        match self.toks.get(self.at) {
+            Some(t) => format!(
+                "the sidecar does not read the query at {:?}; it takes conditions joined by AND, OR, NOT and parentheses, each `<field> <operator> <value>`",
+                &self.text[t.start..t.end]
+            ),
+            None => "the query ends where a field, an operator or a value is wanted".into(),
+        }
+    }
+
+    /// Whether the token `n` on is the keyword `kw` (a bare word, without case).
+    fn is_kw(&self, n: usize, kw: &str) -> bool {
+        matches!(self.peek_at(n), Some(Tok::Word(w)) if w.eq_ignore_ascii_case(kw))
+    }
+
+    fn is_punct(&self, n: usize, p: &str) -> bool {
+        matches!(self.peek_at(n), Some(Tok::Punct(q)) if *q == p)
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        let yes = self.is_kw(0, kw);
+        if yes {
+            self.at += 1;
+        }
+        yes
+    }
+
+    fn eat_punct(&mut self, p: &str) -> bool {
+        let yes = self.is_punct(0, p);
+        if yes {
+            self.at += 1;
+        }
+        yes
+    }
+
+    fn expect_punct(&mut self, p: &str) -> Result<(), String> {
+        if self.eat_punct(p) {
+            Ok(())
+        } else {
+            Err(self.unexpected())
+        }
+    }
+
+    fn or(&mut self) -> Result<(), String> {
+        self.and()?;
+        while self.eat_kw("or") || self.eat_punct("||") || self.eat_punct("|") {
+            self.and()?;
+        }
+        Ok(())
+    }
+
+    fn and(&mut self) -> Result<(), String> {
+        self.not()?;
+        while self.eat_kw("and") || self.eat_punct("&&") || self.eat_punct("&") {
+            self.not()?;
+        }
+        Ok(())
+    }
+
+    fn not(&mut self) -> Result<(), String> {
+        if self.eat_kw("not") || self.eat_punct("!") {
+            return self.not();
+        }
+        if self.eat_punct("(") {
+            self.or()?;
+            return self.expect_punct(")");
+        }
+        self.clause()
+    }
+
+    /// `field op operand`, and the history forms: `WAS [NOT] [IN] operand [predicates]`,
+    /// `CHANGED [predicates]`.
+    fn clause(&mut self) -> Result<(), String> {
+        self.field()?;
+        const CMP: &[&str] = &["=", "!=", "~", "!~", ">", ">=", "<", "<="];
+        if let Some(Tok::Punct(p)) = self.peek_at(0) {
+            if CMP.contains(p) {
+                self.at += 1;
+                return self.operand();
+            }
+            return Err(self.unexpected());
+        }
+        if self.eat_kw("in") {
+            return self.operand();
+        }
+        if self.eat_kw("not") {
+            if !self.eat_kw("in") {
+                return Err(self.unexpected());
+            }
+            return self.operand();
+        }
+        if self.eat_kw("is") {
+            self.eat_kw("not");
+            return self.value();
+        }
+        if self.eat_kw("was") {
+            self.eat_kw("not");
+            self.eat_kw("in");
+            self.operand()?;
+            return self.predicates();
+        }
+        if self.eat_kw("changed") {
+            return self.predicates();
+        }
+        Err(self.unexpected())
+    }
+
+    fn predicates(&mut self) -> Result<(), String> {
+        while ["after", "before", "on", "by", "during", "from", "to"]
+            .iter()
+            .any(|k| self.is_kw(0, k))
+        {
+            self.at += 1;
+            self.operand()?;
+        }
+        Ok(())
+    }
+
+    /// A value, a function, or a list of them in parentheses.
+    fn operand(&mut self) -> Result<(), String> {
+        if self.eat_punct("(") {
+            self.operand()?;
+            while self.eat_punct(",") {
+                self.operand()?;
+            }
+            return self.expect_punct(")");
+        }
+        if let (Some(Tok::Word(name)), true) = (self.peek_at(0), self.is_punct(1, "(")) {
+            if !FUNCTIONS.contains(&name.to_lowercase().as_str()) {
+                return Err(format!(
+                    "{name}() is not a function the sidecar passes on; Jira's own functions only"
+                ));
+            }
+            self.at += 2;
+            if self.eat_punct(")") {
+                return Ok(());
+            }
+            self.value()?;
+            while self.eat_punct(",") {
+                self.value()?;
+            }
+            return self.expect_punct(")");
+        }
+        self.value()
+    }
+
+    fn value(&mut self) -> Result<(), String> {
+        match self.peek_at(0) {
+            Some(Tok::Word(_)) | Some(Tok::Str { .. }) => {
+                self.at += 1;
+                Ok(())
+            }
+            _ => Err(self.unexpected()),
+        }
+    }
+
+    /// A field: a bare word, a quoted name, or `cf[N]`; held to `classify`.
+    fn field(&mut self) -> Result<(), String> {
+        let Some(first) = self.toks.get(self.at).cloned() else {
+            return Err(self.unexpected());
+        };
+        let (r, end) = match &first.tok {
+            Tok::Word(w) if self.is_punct(1, "[") => {
+                // only `cf[N]`: an entity property (`issue.property[x].y`) and the like are not
+                // read here
+                let num = match (self.peek_at(2), self.is_punct(3, "]")) {
+                    (Some(Tok::Word(n)), true) if w.eq_ignore_ascii_case("cf") => n.clone(),
+                    _ => return Err(self.unexpected()),
+                };
+                let end = self.toks[self.at + 3].end;
+                self.at += 4;
+                (custom_num(&num).map(FieldRef::Custom), end)
+            }
+            Tok::Word(w) => {
+                self.at += 1;
+                (Some(name_ref(w)), first.end)
+            }
+            Tok::Str { text, backslash } => {
+                self.at += 1;
+                // Jira decodes an escape (`Secret`): a name with one is not compared
+                ((!backslash).then(|| name_ref(text.trim())), first.end)
+            }
+            Tok::Punct(_) => return Err(self.unexpected()),
+        };
+        let given = &self.text[first.start..end];
+        // what is not read as a field is refused as a name no field has
+        let r = r.unwrap_or_else(|| FieldRef::Name(given.to_string()));
+        if let Some(instead) = (self.classify)(&r, given)? {
+            self.edits.push((first.start, end, instead));
+        }
+        Ok(())
+    }
+
+    /// `field [ASC|DESC]`, separated by commas.
+    fn order(&mut self) -> Result<(), String> {
+        loop {
+            self.field()?;
+            if !self.eat_kw("asc") {
+                self.eat_kw("desc");
+            }
+            if self.done() {
+                return Ok(());
+            }
+            self.expect_punct(",")?;
+        }
+    }
+
+    fn rewritten(&self) -> String {
+        let mut out = String::new();
+        let mut from = 0;
+        for (s, e, r) in &self.edits {
+            out.push_str(&self.text[from..*s]);
+            out.push_str(r);
+            from = *e;
+        }
+        out.push_str(&self.text[from..]);
+        out.trim().to_string()
+    }
+}
+
+/// A name as a field: `customfield_10306`, and `cf[10306]` written in quotes, are the custom
+/// field; anything else is a name.
+fn name_ref(name: &str) -> FieldRef {
+    let lower = name.to_ascii_lowercase();
+    let num = lower.strip_prefix("customfield_").or_else(|| {
+        lower
+            .strip_prefix("cf")
+            .map(str::trim_start)
+            .and_then(|r| r.strip_prefix('['))
+            .and_then(|r| r.strip_suffix(']'))
+            .map(str::trim)
+    });
+    match num.map(custom_num) {
+        Some(Some(n)) => FieldRef::Custom(n),
+        // `cf[x]`, `customfield_01`: no field's; refused as a name no field has
+        _ => FieldRef::Name(name.to_string()),
+    }
+}
+
+/// A custom field's number, canonical: digits, no leading zero, at most 18 of them.
+fn custom_num(n: &str) -> Option<String> {
+    (!n.is_empty() && n.len() <= 18 && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0'))
+        .then(|| n.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
