@@ -214,10 +214,11 @@ pub enum FieldRef {
 
 /// The system fields the agent's query may name, lower case: Jira's own clause names and their
 /// aliases. Left out: `text` (it searches every text field, custom ones too), `filter` and
-/// `request` (a saved filter is a query of its own), and any field an app adds.
+/// `request` (a saved filter is a query of its own), any field an app adds (`approvals`, a Service
+/// Management custom field), and any not on both Cloud and Data Center: a custom field may hold
+/// such a name where Jira does not.
 const SYSTEM: &[&str] = &[
     "affectedversion",
-    "approvals",
     "assignee",
     "attachments",
     "category",
@@ -231,11 +232,9 @@ const SYSTEM: &[&str] = &[
     "duedate",
     "environment",
     "fixversion",
-    "hierarchylevel",
     "id",
     "issue",
     "issuekey",
-    "issuelinktype",
     "issuetype",
     "key",
     "labels",
@@ -245,7 +244,6 @@ const SYSTEM: &[&str] = &[
     "parent",
     "priority",
     "project",
-    "projecttype",
     "remainingestimate",
     "reporter",
     "resolution",
@@ -253,7 +251,6 @@ const SYSTEM: &[&str] = &[
     "resolved",
     "status",
     "statuscategory",
-    "statuscategorychangeddate",
     "summary",
     "timeestimate",
     "timeoriginalestimate",

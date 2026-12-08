@@ -4836,6 +4836,17 @@ async fn a_query_names_only_the_fields_the_target_reads() {
             ("ops-cf", "cf[10306] changed", not_read),
             ("ops-cf", "issueFunction = x", not_read),
             ("ops-cf", "filter = 10000", not_read),
+            ("ops-cf", "approvals = pendingBy(x)", not_read),
+            ("ops-cf", "!cf[10306] ~ x", not_read),
+            ("ops-cf", "status = Open & cf[10306] ~ x", not_read),
+            ("ops-cf", "status = Open | cf[10306] ~ x", not_read),
+            ("ops-cf", "cf[10306] in (a, b)", not_read),
+            ("ops-cf", "cf[10306] was x", not_read),
+            (
+                "ops-cf",
+                "issue in \"subtasksOf\"(\"cf[10306] ~ x\")",
+                "the sidecar does not read the query at",
+            ),
             (
                 "ops-cf",
                 "text ~ \"abc*\"",
