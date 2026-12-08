@@ -149,7 +149,13 @@ isolation is shown, and asked about on this host, before `sgw recreate`, `sgw re
   database, say) is not asked about
 
 They are compared with sgw's own files at the project's pins (`docker compose config` of both),
-so an edit to sgw's files counts the same. Every profile is read, and the files each running
+so an edit to sgw's files counts the same. `recreate` and `restart` take sgw's files as sgw
+wrote them here: the template, of this version or of a 0.3 release this sgw carries, whose sha
+at the pins the files have now is the one this host's record holds. What sgw changed since is
+then not the project's. Without such a record (a project no sgw of 0.3.2 or later wrote on this
+host, or pins moved since) they take this version's and say so. `update --apply` takes this
+version's, which it is about to write.
+Every profile is read, and the files each running
 container was made with too (a Rebuild Container with a file added in devcontainer.json), but
 not the overlays Dev Containers writes outside the project (`docker-compose.devcontainer.build-*`
 and `…containerFeatures-*`): what they add comes from devcontainer.json, which sgw checks against
