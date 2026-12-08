@@ -259,13 +259,11 @@ pub fn unlock_if_locked(docker: &Docker, project: &str, no_tty: bool) {
         println!("{}", t("sgw.recreate.left_locked"));
         return;
     }
-    let (found, _) = super::passphrase::lookup(
-        project,
-        &super::passphrase::passphrase_dir(),
-        super::passphrase::have,
-        |p| p.exists(),
-        super::passphrase::run_capture,
-    );
+    // a Keychain that did not answer is said, then the terminal is asked as with none stored
+    let found = super::passphrase::lookup_here(project)
+        .map_err(|e| eprintln!("{e}"))
+        .ok()
+        .and_then(|(found, _)| found);
     if let Some(found) = found {
         println!("{}", tf("sgw.unlock_auto.from", &[("from", &found.from)]));
         let (argv, input) = super::passphrase::unlock_invocation(&found);

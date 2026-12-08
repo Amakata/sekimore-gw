@@ -148,6 +148,72 @@ component 30001 API
 - コメントのページ送り（`--comments`、`--comments-offset`）はどの形式でも使える。`older:` / `newer:` の
   行は、既定でない形式なら `--format` を含む。部分取得とアウトラインは無い。
 
+## カスタムフィールド（`read_fields`）
+
+エージェントが読んでよいカスタムフィールドはターゲットが挙げる（#720）。`read_fields` が無ければ何も出さない。
+
+```yaml
+ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チーム], fields: [customfield_10106], allow: [read, update] }
+```
+
+- 各項目はフィールドの id か名前。名前は Jira のフィールド一覧（`GET …/field`、要る呼び出しごと）で
+  引く: Jira が出す名前を大文字小文字を区別せず、次に Cloud の翻訳前の名前。カスタムフィールド
+  （`customfield_<数字>`）だけ。Jira に無い名前、2 つのフィールドが持つ名前、1 つのフィールドを 2 度
+  挙げたものは、そのターゲットの `show` と一覧を拒否し、`sgw check` がどれかを言う（名前が重なる
+  ときはその id も）。
+- `issue show`（どの形式でも）は標準フィールドのあとに `名前: 値` を出す。2 行以上のテキストと
+  Cloud のリッチテキストは、説明のあとに独立したブロックにする（`## Field: 名前`、`text` では
+  `field 名前:`）。説明と同じく描画し、`--json` も同じ。一覧の各課題は `[種別] 要約` の前に
+  ` | 名前: 値` を足す。80 文字を超える値、`|` や制御文字を含む値は数だけ出す
+  （`(103 characters; issue show has it)`、`(4 lines; …)`）。マスキングはサイドカーのあとに行単位で
+  かかるので、切ったりつないだりした値では秘密を見落としうるため。`--json` では `custom_fields`:
+  各 `id`、`name`、`value`、`text`、ターゲット外の課題を指していれば `outside_target`（数）。
+  一覧では複数行の値を `null` にし、`text` に数を出す。
+- 値はフィールドのスキーマで読みやすくする（記憶による。実機で確かめる）: 数・日付・テキストは
+  Jira のまま（Cloud のリッチテキストはプレーンテキスト）、選択肢はその値（連動は `親 / 子`）、
+  人は `名前 (id)`（Cloud は `accountId`、Data Center はユーザー名）、バージョン・グループ・
+  プロジェクトは名前、配列は `, ` でつなぐ、スプリントは `名前 (状態)`（Cloud のオブジェクトと
+  Data Center の `…Sprint@…[…,state=ACTIVE,name=…]` 文字列）、課題（エピックリンク、親リンク）は
+  ターゲット内ならキー、それ以外は `an issue outside the target`。キーは呼び出しごとに 1 回の検索
+  （`<ターゲット> AND issuekey in (…)`、ターゲットのプロジェクトのキーだけ、100 件まで）で引き、
+  答えをルールに照らす。Jira がこの検索を拒んだらすべて数える。ほかのオブジェクトは `(not shown)`。
+  値は信頼できないテキストで、ほかと同じくマスクする。
+- `--field "<名前><演算子><値>"` は `issue list` と `issue search` を、ターゲットが読むフィールドで
+  絞る（`show` が出す名前、翻訳前の名前、id）。演算子: 選択肢・人・スプリント・課題・配列は `=`
+  `!=`、数と日付はさらに `>` `>=` `<` `<=`、テキストは `~` だけ。値なしは `is EMPTY`（`!=` は
+  `is not EMPTY`）。`cf[<id>] <演算子> "<値>"` として値を引用して送り（数は数であることを確かめて
+  引用しない）、ターゲットの条件のあとに AND でつなぐ。課題の値（`--field "Epic Link=OPS-12"`）は
+  先に読んでターゲットに照らす。ターゲット外、除外、存在しない課題は同じく拒否し、検索しない。
+  ほかの誤り（型が受けない演算子、ターゲットが読まないフィールド）も検索の前に拒否する。
+- `issue update --set` と `issue create --set` は、カスタムフィールドを id のほか Jira が出す名前でも
+  受ける（`--set "Story Points=5"`）。そのフィールドは `fields` に id で挙がっていること。`fields` が
+  許さない名前は、Jira にそのフィールドがあってもなくても同じ文で拒否する。2 つのフィールドが持つ
+  名前は、`fields` が許す id を添えて拒否する。`create --set` は `summary`、`description`、`labels` を
+  受けない（専用のオプションがある）。
+- **挙動の変更:** カスタムフィールドの値は、型が受ける形で送る（記憶による。実機で確かめる）。名前でも
+  id でも、Cloud でも Data Center でも同じ。カスタムフィールドの `--set` では、Data Center でも Jira の
+  フィールド一覧を読む。
+
+  | 型 | `--set` | 送る値 |
+  |---|---|---|
+  | 数値 | `Story Points=5` | `5`（数でなければ拒否） |
+  | テキスト、日付 | `Notes=5`、`Due Day=2026-12-31` | `"5"`、`"2026-12-31"`（Cloud の段落フィールドは ADF） |
+  | 選択肢 | `チーム=Beta` | `{"value": "Beta"}` |
+  | ユーザー | `Reviewer=rae` | Cloud `{"accountId": "rae"}`、Data Center `{"name": "rae"}` |
+  | バージョン、グループ | `Release=1.0` | `{"name": "1.0"}` |
+  | プロジェクト | `Home=OPS` | `{"key": "OPS"}` |
+  | 複数選択、複数ユーザー | `Platforms=Linux`、`Platforms=["Linux", "Mac, Intel"]` | 上の形のリスト。1 つずつ（カンマは値の一部） |
+  | Epic Link、Parent Link | `Epic Link=OPS-12` | `"OPS-12"`。`--field` と同じく先に読んでターゲットに照らす |
+  | スプリント、ほかの型 | `Sprint=2` | JSON に読めれば JSON、それ以外は文字列（これまでどおり） |
+
+  値なし（`Reviewer=`）は `null` を送る（消す）。テキストフィールドは除く。JSON のオブジェクトか
+  リストに読める値（`チーム={"id": "10401"}`）はそのまま送る。課題フィールドはキーだけを受ける。テキストと日付は常に文字列で送る。**挙動の変更:** `fields` に
+  `parent` があれば、同じくターゲットに照らす（キーか `{"key": …}`、送るのは `{"key": …}`）。
+  Jira のフィールド一覧にない `customfield_…` は拒否する。
+  連動選択（cascading select）は JSON で渡す（`{"value": "Parent", "child": {"value": "Child"}}`）。
+- `fields` のカスタムフィールドは、`issue show` で汎用の形では出さなくなった（生の値がターゲット外の
+  課題キーでありうるため）。見るには `read_fields` に挙げる。
+
 ## 添付（`issue attachments`、`attachment get`）
 
 #685。Confluence のサイドカーと同じ添付の API を使う（[confluence.ja.md](confluence.ja.md)）。
@@ -234,6 +300,7 @@ component 30001 API
 | `--due overdue\|before:<日付>` | `--tz` で今日より前が期限／その日より前が期限 | `duedate < "<日付>"` |
 | `--label <名前>` | ラベル | `labels = "…"` |
 | `--created-since <when>` | その時刻以降に作られた | `created >= "-<分>m"` |
+| `--field "<名前><演算子><値>"` | ターゲットが読むカスタムフィールド（#720、[上](#カスタムフィールドread_fields)） | `cf[<id>] <演算子> "<値>"` |
 | `--tz <ゾーン>` | 日付を読むタイムゾーン。`Asia/Tokyo`、`UTC`、`+09:00` | — |
 
 - ゾーンは `--tz`、無ければ `relay.sidecars.<name>.timezone`、無ければ UTC。UTC 以外で日付を読んだ
@@ -257,7 +324,7 @@ component 30001 API
   使わない名前と、ターゲットが読まない種別のうち翻訳前の名前が無いものの英語名は、引用して送り、
   拒否されず 0 件になる。Cloud の優先度は `/priority/search` からページごとに読む（無ければ `/priority`）。ラベルはそのまま送り、Jira がクエリを
   拒んだら `--label` を確かめるよう伝える。
-- スプリントでは絞り込まない（`--version` は修正バージョン）。
+- スプリントは、ターゲットが読むスプリントフィールドの `--field` でだけ絞る（`--version` は修正バージョン）。
 - 各課題は 1 行で出る: `OPS-12 In Progress | High | Ann (acc-1) | due 2026-12-10 | updated … | [Task] 要約`。
   担当が無ければ `unassigned`。項目には `key`、`summary`、`type`、`labels`、`status`、`priority`、
   `assignee`、`assignee_id`、`reporter`、`reporter_id`、`due`、`updated` もある（`--json`。このとき次ページのカーソルとゾーンの注記は `message` フィールドに入る）。
@@ -272,7 +339,8 @@ component 30001 API
 | `read_exclude_types`、`read_exclude_labels` | これらは読まない | なし |
 | `write_types`、`write_labels`、`write_exclude_types`、`write_exclude_labels` | 同じことを comment・transition・update・create に | すべて／なし |
 | `transitions` | 許すトランジション。名前か、行き先のステータスの id（`meta --kind status`。トランジション自身の id はワークフローごとで、別のワークフローでは別の遷移を指す） | ワークフローが出すものすべて |
-| `fields` | `update` が変えてよいフィールド（`summary`、`description`、`labels`、`priority`、`assignee`、`customfield_…`） | `update` は拒否 |
+| `fields` | `update`（と `create --set`）が変えてよいフィールド（`summary`、`description`、`labels`、`priority`、`assignee`、`customfield_…`）。id で書く。`--set` はカスタムフィールドを Jira が出す名前でも指せる | `update` は拒否 |
+| `read_fields` | エージェントが読み、絞り込みに使えるカスタムフィールド。id か名前（#720） | 出さない |
 | `create_types` | `create` が作れる課題の種別。`create --type` はその名前、表示名、id のどれでもよい | `create` は拒否 |
 
 除外は許可に勝つ。`project`、`status`、`issuetype` は update できない。
@@ -306,8 +374,8 @@ component 30001 API
   聞く前に拒否する（#700）。JQL に文字列として入れる値はすべて引用し、引用符とバックスラッシュを
   エスケープする。
 - `issue show` は、ターゲット外の課題、Jira が見せない課題、存在しない課題を同じ答えで拒否する（`OPS-9 is not in the target ops`、#697）。`sgw-agent` はエラーで終わる。
-- `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクトは `(not shown)`。ターゲット外の課題を名指しうるため。`fields` の `parent`、`subtasks`、`issuelinks` はこの形では出さず、上のとおりターゲットに照らして出す。
-- `sgw check` はサインインのあと各ターゲットを確かめる。プロジェクトがあってサイドカーのアカウントから見えること、挙げた種別（名前か id）がすべてプロジェクトにあること。`transitions` は確かめない
+- `issue show` はターゲットが挙げるフィールドを名前か値で出す。それの無いオブジェクトは `(not shown)`。ターゲット外の課題を名指しうるため。`fields` の `parent`、`subtasks`、`issuelinks` はこの形では出さず、上のとおりターゲットに照らして出す。`customfield_…` もこの形では出さない（#720: カスタムフィールドは `read_fields` で型に合わせて出す）。
+- `sgw check` はサインインのあと各ターゲットを確かめる。プロジェクトがあってサイドカーのアカウントから見えること、挙げた種別（名前か id）がすべてプロジェクトにあること、`read_fields` の各項目が 1 つのカスタムフィールドであること（#720）。`transitions` は確かめない
   （Jira はトランジションを課題ごとに出し、ワークフローの API には管理者権限が要る）。
 - Jira が返すものは信頼できないテキスト。エージェントのガイドにそう書いてある。
 - 資格情報は秘密ストアにあり、呼び出しごとに送られ、dev には届かない。サイドカーは関所の 443 パススルーを通って `host` にだけ届く。`host` には資格情報なしで dev からも届く（[sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)）。
@@ -320,8 +388,12 @@ component 30001 API
 - **書き込みでの両方の絞り込み。** `read_labels` と `write_labels`（または両方の `…_types`）がある
   ターゲットでは、書き込みに両方のリストにあるラベル（種別）が要る。「それぞれ 1 つずつ」より厳しく、
   緩くはならない。共通するものが無いリストは設定の読み込みで拒否する。
-- **スプリントでは絞り込まない。** `--version` は修正バージョン。Jira が知らないスプリント名や
-  Jira Software の無いサイトでは、クエリ全体が失敗するため。
+- **スプリントは `--field` でだけ。** `--version` は修正バージョン。スプリントはスプリントフィールドを
+  読むターゲットで `--field "Sprint=<名前>"` で絞る。Jira が知らないスプリント名ではクエリが失敗する
+  （Jira の 400。ほかの拒否されたクエリと同じ文で伝える）。
+- **課題のフィールドはアプリで見分ける。** カスタムフィールドを課題としてターゲットに照らすのは、
+  スキーマがエピックリンクか親リンクのときだけ（#720）。課題キーを文字列で持つほかのアプリの
+  フィールドは文字列として出る。そういうフィールドは `read_fields` に挙げない。
 - **Data Center の `--parent`** はサブタスクだけを拾い、エピックの課題は拾わない（それは Jira
   Software のエピックリンクでつながり、送っていない）。Cloud は両方。
 
@@ -339,6 +411,8 @@ component 30001 API
 | `--version` | `GET /rest/api/3/project/{key}/versions`（`id`、`name`） | `/2` で同じ |
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components`（`id`、`name`） | `/2` で同じ |
 | リッチテキストのカスタムフィールド（`customfield_…` の `update`） | `GET /rest/api/3/field`（`schema.custom` が `…:textarea` なら ADF で送る） | 使わない |
+| `read_fields`、カスタムフィールドの `--set`（名前でも id でも、#720） | `GET /rest/api/3/field`（`id`、`name`、`untranslatedName`、`schema`: `type`、`items`、`custom`） | `GET /rest/api/2/field` |
+| カスタムフィールドが指す課題（#720） | `POST /rest/api/3/search/jql`（`<ターゲット> AND issuekey in (…)`） | `POST /rest/api/2/search` |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
 | 表示: ターゲット内の関連課題 | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |

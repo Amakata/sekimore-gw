@@ -3,7 +3,7 @@
 # post-create.local.sh beside it, which this script runs last when it is there.
 set -e
 
-echo "=== sgw-sample devcontainer post-create ==="
+echo "=== devcontainer post-create ==="
 
 # ---------------------------------------------------------------------------
 # Shims for the versions a person added (0.3, #377).

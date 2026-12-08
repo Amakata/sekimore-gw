@@ -161,6 +161,8 @@ macro_rules! passthrough {
                 accept_local: bool,
                 #[arg(long, value_parser = super::update::DEBIANS, help = t("sgw.cmd.init.debian"))]
                 debian: Option<String>,
+                #[arg(long, value_name = "NAME", help = t("sgw.cmd.init.name"))]
+                name: Option<String>,
                 #[arg(value_name = "DIR", help = t("sgw.cmd.init.dir"))]
                 dir: Option<PathBuf>,
             },
@@ -309,6 +311,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         force,
         accept_local,
         debian,
+        name,
         dir,
     } = &cli.cmd
     {
@@ -317,6 +320,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             *force,
             *accept_local,
             debian.as_deref(),
+            name.as_deref(),
             dir.as_deref().unwrap_or(&cwd),
         );
     }
@@ -348,7 +352,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 "--config".to_string(),
                 crate::config::REQUEST_CONFIG_PATH.to_string(),
             ]);
-            ops::relay(&docker, &argv, no_tty)
+            let code = ops::relay(&docker, &argv, no_tty);
+            warn_on_foreign_volumes(&docker);
+            code
         }
         Whoami { args } => store_cmd("whoami", &args),
         Login { args } => store_cmd("login", &args),
@@ -570,13 +576,64 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     }
 }
 
-/// `sgw init [--target T] [--debian D] [DIR]`: the project template, for the one target this
-/// version knows, on the plain base tag or on the Debian asked for (#507).
+/// #776: after `sgw check`, on stderr, each volume of the gateway's or dev's that another compose
+/// project made (`host::volumes`). Silent when docker cannot say: the relay's check is the answer.
+fn warn_on_foreign_volumes(docker: &Docker) {
+    let Ok(gateway) = docker.find_container(super::docker::GATEWAY) else {
+        return;
+    };
+    let dev = docker.find_container(super::docker::DEV).ok();
+    let mut cids = vec![gateway.as_str()];
+    cids.extend(dev.as_deref());
+    let (project, foreign) = super::volumes::foreign(docker, &cids, &gateway);
+    for f in &foreign {
+        eprintln!(
+            "{} {}",
+            paint_err(Tone::Warn, "WARN:"),
+            super::volumes::said(&project, f)
+        );
+    }
+}
+
+/// #776: refuses `name` for the project at `root` when another project on this host has it: the
+/// host recorded it for another root (two directories of the same name, whose compose projects
+/// are named alike too), or the gateway's data volume it would name was made by another compose
+/// project. Docker not answering is not a refusal.
+fn refuse_taken_name(root: &std::path::Path, name: &str) -> anyhow::Result<()> {
+    use crate::i18n::tf;
+    if let Some(other) = super::hostkey::roots_with_id(root, name).first() {
+        anyhow::bail!(tf(
+            "sgw.init.name_recorded",
+            &[("name", name), ("other", other)]
+        ));
+    }
+    let docker = Docker::new(root.join(".devcontainer"));
+    let volume = format!("gateway-data-{name}");
+    let ours = project::devcontainer_project_name(
+        &root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    if let Some(owner) = super::volumes::owner(&docker, &volume).filter(|o| *o != ours) {
+        anyhow::bail!(tf(
+            "sgw.init.name_volume",
+            &[("name", name), ("volume", &volume), ("owner", &owner)]
+        ));
+    }
+    Ok(())
+}
+
+/// `sgw init [--target T] [--debian D] [--name N] [DIR]`: the project template, for the one
+/// target this version knows, on the plain base tag or on the Debian asked for (#507). #776: the
+/// project is named `N`, else after its directory; never the samples' name, which every project
+/// shared with its volumes.
 fn init(
     target: &str,
     force: bool,
     accept_local: bool,
     debian: Option<&str>,
+    name: Option<&str>,
     dir: &std::path::Path,
 ) -> anyhow::Result<i32> {
     use crate::i18n::tf;
@@ -587,9 +644,30 @@ fn init(
             &[("target", &target.to_string())]
         ));
     }
+    if let Some(n) = name {
+        project::check_name(n)?;
+    }
     std::fs::create_dir_all(dir)?;
-    let report = super::templates::write(dir, force, debian, accept_local)?;
+    // `sgw init` and `sgw init .` have no basename until made absolute
     let shown = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let given = name.map(str::to_string);
+    let mut name = given
+        .clone()
+        .unwrap_or_else(|| project::derive_name(&shown));
+    // only a name init is about to write: a kept .env keeps its own. A project this host has
+    // started keeps the id it recorded: dev can delete .env, and a new one must not move the
+    // gateway onto another project's volumes (#741)
+    let fresh_env = std::fs::symlink_metadata(dir.join(".devcontainer/.env")).is_err();
+    let recorded = fresh_env
+        .then(|| super::hostkey::load_record(&shown).and_then(|r| r.devcontainer_id))
+        .flatten();
+    match &recorded {
+        Some(id) => name = id.clone(),
+        None if fresh_env => refuse_taken_name(&shown, &name)?,
+        None => {}
+    }
+    let written = super::templates::write(dir, &name, force, debian, accept_local)?;
+    let report = &written.report;
     println!(
         "{}",
         tf(
@@ -605,6 +683,27 @@ fn init(
     }
     for f in &report.existed {
         println!("  {f}  {}", t("sgw.init.kept"));
+    }
+    match (&written.name, written.kept_env) {
+        (Some(n), false) if recorded.is_some() => {
+            println!("{}", tf("sgw.init.name_recorded_kept", &[("name", n)]))
+        }
+        (Some(n), false) => println!("{}", tf("sgw.init.named", &[("name", n)])),
+        (Some(n), true) => println!("{}", tf("sgw.init.name_kept", &[("name", n)])),
+        (None, _) => println!("{}", t("sgw.init.name_missing")),
+    }
+    // a name asked for that the project does not get: its kept .env's, or the host's record's
+    if let Some(g) = &given {
+        if written.name.as_deref() != Some(g.as_str()) {
+            eprintln!("{}", tf("sgw.init.name_not_applied", &[("name", g)]));
+        }
+    }
+    // kept: the samples' old name, which other projects of this host may have too
+    if written.name.as_deref() == Some(project::SAMPLE_NAME) {
+        eprintln!(
+            "{}",
+            tf("sgw.init.sample_kept", &[("name", project::SAMPLE_NAME)])
+        );
     }
     if let Some(d) = debian {
         let tag = super::update::base_tag(super::update::VERSION, Some(d));

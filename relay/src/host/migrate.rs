@@ -1513,10 +1513,7 @@ mod tests {
     fn devcontainer_json_moves_what_the_merge_can_carry() {
         let tpl = super::super::templates::template_of(local::DEVCONTAINER_JSON);
         let cur = tpl
-            .replace(
-                "\"sgw-sample | Secure Dev Environment\"",
-                "\"example | Dev\"",
-            )
+            .replace("\"Secure Dev Environment\"", "\"example | Dev\"")
             .replace(", \"compose.local.yml\"]", "]")
             .replace("\"esbenp.prettier-vscode\"", "\"rust-lang.rust-analyzer\"")
             .replace(
