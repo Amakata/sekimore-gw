@@ -165,10 +165,16 @@ Compose settings that weaken isolation, against sgw's own files (3f2a9c1b7d04):
 Approve these settings for example? [y/N]
 ```
 
-- The approval is signed with a key only this host has: `~/.config/sgw/approvals.key`
-  (`$XDG_CONFIG_HOME/sgw/` when set), made the first time it is needed, mode 0600, mounted
-  nowhere. It is kept in the gateway's data volume and in the audit log (who approved, the
-  settings, the hash), and asked again only when the settings change
+- The approval is signed with a key only this host has, made the first time it is needed and
+  mounted nowhere. It is kept in the gateway's data volume and in the audit log (who approved,
+  the settings, the hash), and asked again only when the settings change. Where the key is:
+  - macOS: the login Keychain, item `sekimore-gw-approvals` / `approvals-key`, written and read
+    with `/usr/bin/security` as `sgw unlock` reads the passphrase (a new build of sgw is not
+    asked about). A `~/.config/sgw/approvals.key` from before is moved in at the first run and
+    deleted, and sgw says so; approvals signed with it still hold. A file there afterwards is
+    not used. When the Keychain does not answer (locked, or an SSH session that cannot ask),
+    the command stops and says so; the key is never put in a file instead
+  - Linux: `~/.config/sgw/approvals.key` (`$XDG_CONFIG_HOME/sgw/` when set), mode 0600
 - A row in the gateway's database without this host's signature for this project is no
   approval: dev can reach that database, and can work out the hash, but not the signature
 - Without a terminal the command stops and names the step: the same command with
@@ -182,8 +188,8 @@ Approve these settings for example? [y/N]
   gateway, never from the running gateway, and only while the running gateway's `/data` is that
   volume. One that cannot be read is no approval
 
-Beside the key, sgw also keeps (signed) what it wrote for each project and the
-`devcontainer.local.json` you confirmed. `sgw update` shows a change against that, not against
+sgw also keeps (signed with the key, in files under `~/.config/sgw/projects/` on macOS too)
+what it wrote for each project and the `devcontainer.local.json` you confirmed. `sgw update` shows a change against that, not against
 devcontainer.json on disk, so files written in dev to agree with each other are still shown and
 asked about; `sgw check` and `sgw recreate` say when they are not as confirmed or written on this
 host, and when there is no record (or one this host's key did not sign). On another host (or
@@ -199,8 +205,13 @@ Docker is run from `/`, never from the project. The approvals are read with sgw'
 by its registry's digest (`--pull never`): one built or tagged on this host is pulled once and
 never run as it is.
 
-To withdraw every approval of this host, delete `~/.config/sgw/approvals.key`: no row holds
-without it, and the next `recreate` asks again.
+To withdraw every approval of this host, delete the key: no row holds without it, and the
+next `recreate` asks again.
+
+```
+security delete-generic-password -s sekimore-gw-approvals -a approvals-key   # macOS
+rm ~/.config/sgw/approvals.key                                               # Linux
+```
 
 Not covered:
 
@@ -210,8 +221,33 @@ Not covered:
 - an approval deleted on the host's side can be put back by dev from the audit log or an old
   copy of the database (it is still signed for the same settings)
 - a Rebuild Container (which does not go through sgw) with a devcontainer.json or compose file
-  that binds `~/.config/sgw` hands dev the key. sgw warns on a devcontainer.json not as it wrote
-  it (`sgw check`); the macOS keychain is no way out, as it asks at every build without a Team ID
+  that binds `~/.config/sgw` hands dev the key on Linux, and the records on both. sgw warns on a
+  devcontainer.json not as it wrote it (`sgw check`)
+
+### dev runs privileged
+
+dev runs `privileged` (Docker in Docker). A privileged container is root on the Docker host,
+so dev can reach the host's files whatever the compose files say:
+
+- Docker Desktop (macOS): dev is root in Docker Desktop's VM, which holds the daemon and the
+  `/Users` share. It reaches your home's files: `~/.ssh`, `~/.config`, shell rc files, and
+  anything else under `/Users`
+- Docker Engine (Linux): dev is root on the host. It can mount the host's disk and read or
+  write any file, `~/.config/sgw/approvals.key` included
+
+What the Keychain protects on macOS: the approvals key is not a file, so dev cannot read it
+from the `/Users` share, and cannot sign an approval or a record with it.
+
+What it does not protect:
+
+- dev can write your home: a file the host runs later (`~/.zshrc`, a directory on `PATH`) runs
+  as you, and anything running as you can read the key with `security` without being asked
+- the records under `~/.config/sgw/projects/` stay files: dev can delete them, or put back an
+  older one sgw signed
+- a key that was in `~/.config/sgw/approvals.key` before it was moved could have been copied
+  already: to be sure, delete the key (above) and approve again
+- Linux has no Keychain here: the key is a file dev can read, so the approvals do not hold
+  against a dev that is already hostile
 
 The gateway's Web UI shows them read only, in its Approvals tab: per project, the settings sgw last
 saw against its own files, each recorded approval (when, by whom, its lines) and whether it is still

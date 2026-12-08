@@ -140,6 +140,10 @@ enum Store {
 }
 
 fn store() -> Store {
+    // the unit tests that write a template never reach a Mac's login Keychain
+    if cfg!(test) {
+        return Store::File;
+    }
     // the tests choose: a fake `security` on PATH, or the file, never the real login Keychain
     #[cfg(feature = "test-hooks")]
     if let Some(v) = std::env::var_os("SGW_TEST_KEYSTORE") {
@@ -260,10 +264,7 @@ fn said(a: &Answer) -> String {
 }
 
 fn unavailable(error: &str) -> anyhow::Error {
-    anyhow::anyhow!(tf(
-        "sgw.hostkey.keychain_unavailable",
-        &[("error", error)]
-    ))
+    anyhow::anyhow!(tf("sgw.hostkey.keychain_unavailable", &[("error", error)]))
 }
 
 /// Runs `security` with these arguments and this stdin.
@@ -293,10 +294,7 @@ fn keychain_read(run: Run) -> anyhow::Result<Option<Key>> {
     let bad = || {
         anyhow::anyhow!(tf(
             "sgw.hostkey.keychain_bad",
-            &[
-                ("service", KEYCHAIN_SERVICE),
-                ("account", KEYCHAIN_ACCOUNT)
-            ]
+            &[("service", KEYCHAIN_SERVICE), ("account", KEYCHAIN_ACCOUNT)]
         ))
     };
     let bytes = Zeroizing::new(hex::decode(a.out.trim()).map_err(|_| bad())?);
@@ -313,8 +311,8 @@ fn keychain_add(run: Run, k: &Key) -> anyhow::Result<String> {
         "add-generic-password -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {}\n",
         hex::encode(&k.0)
     ));
-    let a = run(&["-i"], Some(line.as_bytes()))
-        .map_err(|e| unavailable(&format!("security: {e}")))?;
+    let a =
+        run(&["-i"], Some(line.as_bytes())).map_err(|e| unavailable(&format!("security: {e}")))?;
     Ok(said(&a))
 }
 
@@ -322,17 +320,19 @@ fn keychain_add(run: Run, k: &Key) -> anyhow::Result<String> {
 /// none, and deleted once the Keychain gives it back. A file beside a key the Keychain has is
 /// not used: dev can write the home, and a file it put there must not replace the key.
 fn keychain_key(run: Run, file: &Path, create: bool) -> anyhow::Result<Option<Key>> {
-    let on_disk = read_key_file(file)?;
     if let Some(k) = keychain_read(run)? {
-        match on_disk {
+        // whatever is at the file's path, a link or not a key included, is not used: what dev
+        // puts there stops nothing
+        match read_key_file(file) {
             // moved in before, and the file left (sgw stopped in between)
-            Some(f) if f.0 == k.0 => remove_moved(file),
-            Some(_) => file_unused(file),
-            None => {}
+            Ok(Some(f)) if f.0 == k.0 => remove_moved(file),
+            Ok(None) => {}
+            _ if std::fs::symlink_metadata(file).is_ok() => file_unused(file),
+            _ => {}
         }
         return Ok(Some(k));
     }
-    let (k, from_file) = match on_disk {
+    let (k, from_file) = match read_key_file(file)? {
         Some(f) => (f, true),
         None if create => (new_key()?, false),
         None => return Ok(None),
@@ -352,14 +352,18 @@ fn keychain_key(run: Run, file: &Path, create: bool) -> anyhow::Result<Option<Ke
     Ok(Some(held))
 }
 
+/// Said once a run: one command asks for the key several times.
 fn file_unused(file: &Path) {
-    eprintln!(
-        "{}",
-        tf(
-            "sgw.hostkey.file_unused",
-            &[("file", &file.display().to_string())]
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        eprintln!(
+            "{}",
+            tf(
+                "sgw.hostkey.file_unused",
+                &[("file", &file.display().to_string())]
+            )
         )
-    );
+    });
 }
 
 /// Deletes the key file the Keychain now holds, and says so.
@@ -390,7 +394,10 @@ fn private_tmp(path: &Path, content: &[u8]) -> anyhow::Result<PathBuf> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.new", std::process::id()));
+    // and of this call's: two threads of one sgw (or of the tests) must not take each other's
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.new", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -644,7 +651,10 @@ mod tests {
         assert!(keychain_key(&with(&kc), &file, false).unwrap().is_none());
         assert!(kc.held.borrow().is_none(), "a read makes nothing");
         let k = keychain_key(&with(&kc), &file, true).unwrap().unwrap();
-        assert_eq!(kc.held.borrow().as_deref(), Some(hex::encode(&k.0).as_str()));
+        assert_eq!(
+            kc.held.borrow().as_deref(),
+            Some(hex::encode(&k.0).as_str())
+        );
         assert!(!file.exists());
         let again = keychain_key(&with(&kc), &file, true).unwrap().unwrap();
         assert_eq!(again.0, k.0);
@@ -661,7 +671,10 @@ mod tests {
         // a read alone moves it: the approvals signed with it hold from the first run
         let k = keychain_key(&with(&kc), &file, false).unwrap().unwrap();
         assert_eq!(k.0, vec![9u8; KEY_LEN]);
-        assert_eq!(kc.held.borrow().as_deref(), Some(hex::encode([9u8; KEY_LEN]).as_str()));
+        assert_eq!(
+            kc.held.borrow().as_deref(),
+            Some(hex::encode([9u8; KEY_LEN]).as_str())
+        );
         assert!(!file.exists());
         let adds = |kc: &FakeKeychain| kc.argv.borrow().iter().filter(|a| *a == "-i").count();
         assert_eq!(adds(&kc), 1);
@@ -678,9 +691,25 @@ mod tests {
         std::fs::write(&file, [2u8; KEY_LEN]).unwrap();
         let k = keychain_key(&with(&kc), &file, true).unwrap().unwrap();
         assert_eq!(k.0, vec![1u8; KEY_LEN]);
-        assert_eq!(kc.held.borrow().as_deref(), Some(hex::encode([1u8; KEY_LEN]).as_str()));
-        // left where it is, said each time
+        assert_eq!(
+            kc.held.borrow().as_deref(),
+            Some(hex::encode([1u8; KEY_LEN]).as_str())
+        );
+        // left where it is
         assert!(file.exists());
+        // not a key at all, or a link: not used either, and nothing stops
+        std::fs::write(&file, b"short").unwrap();
+        assert_eq!(
+            keychain_key(&with(&kc), &file, true).unwrap().unwrap().0,
+            k.0
+        );
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), &file).unwrap();
+        assert_eq!(
+            keychain_key(&with(&kc), &file, true).unwrap().unwrap().0,
+            k.0
+        );
+        std::fs::remove_file(&file).unwrap();
         // the same key left by a move that stopped before the delete: deleted now
         std::fs::write(&file, [1u8; KEY_LEN]).unwrap();
         keychain_key(&with(&kc), &file, false).unwrap().unwrap();
@@ -737,10 +766,18 @@ mod tests {
         assert!(e.contains("did not keep"), "{e}");
         std::fs::write(&file, [4u8; KEY_LEN]).unwrap();
         assert!(keychain_key(&with(&kc), &file, true).is_err());
-        assert!(file.exists(), "the file is deleted only once the Keychain gives it back");
+        assert!(
+            file.exists(),
+            "the file is deleted only once the Keychain gives it back"
+        );
         let kc = FakeKeychain::default();
         *kc.held.borrow_mut() = Some("not hex".into());
         let e = format!("{:#}", keychain_key(&with(&kc), &file, true).err().unwrap());
-        assert!(e.contains("security delete-generic-password -s sekimore-gw-approvals -a approvals-key"), "{e}");
+        assert!(
+            e.contains(
+                "security delete-generic-password -s sekimore-gw-approvals -a approvals-key"
+            ),
+            "{e}"
+        );
     }
 }
