@@ -24,11 +24,11 @@ them. The project's own files are written once, when they are missing, and never
     ├── Dockerfile.local            # yours, optional: your own image, selected in compose.local.yml
     ├── devcontainer.local.json     # yours, optional: merged into devcontainer.json
     ├── .env.sample                 # sgw's: sgw init copies it to .env
-    ├── .env                        # yours
+    ├── .env                        # yours: DEVCONTAINER_ID, the project's name, which sgw init sets (below)
     ├── .gitignore                  # yours
     ├── config/
     │   ├── config.sample.yml       # sgw's: every key there is, with its default
-    │   ├── config.yml              # yours: sgw init copies it from the sample
+    │   ├── config.yml              # yours: sgw init copies it from the sample, with the project's name
     │   └── squid/
     │       └── squid.conf.template # sgw's
     ├── scripts/
@@ -37,6 +37,21 @@ them. The project's own files are written once, when they are missing, and never
     └── zsh-config/
         └── rc.d/                   # yours: the project's own zsh configuration
 ```
+
+The project's name (#776) is `DEVCONTAINER_ID` in `.env`. Its volumes are named by it (`gateway-data-<name>`,
+`sekimore-signing-<name>` and the rest), so two projects with the same name on one host share the
+gateway's data. `sgw init` sets it from the directory's name, made into what a volume name may end in
+(`My Project.v2` → `my-project.v2`; a name with nothing of that left gets `project-<hash of the path>`),
+or from `--name`. It refuses a name another project on this host has (recorded for another
+directory, or a `gateway-data-<name>` made by another compose project). It writes the same name as `relay.project.name` in `config.yml`. A project made before
+keeps its name: `init --force` keeps `.env`, and `update` never writes it. Change the name, if at all,
+before the first start: the host records the one sgw's files were first read with (below), and
+a later change shows as a change to the gateway's volumes. `sgw verify` and `sgw check` warn when
+a volume of the gateway's or dev's was made by another compose project, a volume shared on purpose
+(`external: true` in compose.local.yml) included. A project this host has started keeps the name it
+recorded: `sgw init` over it with a new `.env` writes that name, not a derived one or `--name`.
+With no `DEVCONTAINER_ID` in `.env`, compose stops rather than name the volumes `gateway-data-`.
+
 
 ## Your own changes
 

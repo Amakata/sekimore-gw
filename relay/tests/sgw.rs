@@ -102,6 +102,19 @@ fi
 # `approvals list` answering FAKE_APPROVALS (else what `approvals add` kept, as the database
 # would) on the volume FAKE_APPROVALS_ON (any when unset); FAKE_NO_APPROVALS: an image without
 # the subcommand; FAKE_ADD_LOST: an add that keeps nothing. Its stdin is logged
+# #776: a volume's labels as Docker 29 prints them (`--format '{{{{json .Labels}}}}'`): made by
+# another compose project when FAKE_SHARED names it, by none (null) when FAKE_UNLABELLED does,
+# not there when FAKE_GONE does; else by this stack's
+case "$1 $2 $4" in "volume inspect {{{{json .Labels}}}}")
+  v="$5"
+  # no volume at all unless the containers mount some (FAKE_MOUNTS) or FAKE_VOLUMES_EXIST says so
+  [ -n "${{FAKE_MOUNTS:-}}${{FAKE_VOLUMES_EXIST:-}}" ] || {{ echo "Error response from daemon: get $v: no such volume" >&2; exit 1; }}
+  case " ${{FAKE_GONE:-}} " in *" $v "*) echo "Error response from daemon: get $v: no such volume" >&2; exit 1 ;; esac
+  case " ${{FAKE_UNLABELLED:-}} " in *" $v "*) echo null; exit 0 ;; esac
+  p=proj_devcontainer
+  case " ${{FAKE_SHARED:-}} " in *" $v "*) p=${{FAKE_SHARED_OWNER:-other_devcontainer}} ;; esac
+  printf '{{"com.docker.compose.project":"%s","com.docker.compose.version":"2.30.0","com.docker.compose.volume":"x"}}\n' "$p"
+  exit 0 ;; esac
 case "$1 $2" in "volume inspect") [ -n "${{FAKE_NO_VOLUME:-}}" ] && {{ echo "Error: no such volume: $5" >&2; exit 1; }}; echo "$5"; exit 0 ;; esac
 if [ "$1" = run ]; then case "$*" in *" approvals "*)
   case "$*" in *" -i "*) {{ cat; echo; }} | sed 's/^/STDIN: /' >> "{log}" ;; esac
@@ -309,6 +322,8 @@ case "$1 $2" in
       "{{{{.Image}}}}") echo "sha256:abc" ;;
       "{{{{.Name}}}}") case "$4" in sc-*|sn-*) echo "/proj-${{4#s?-}}-1" ;; rs?-*) echo "/proj-${{4#rs?-}}-2" ;; *) echo "/proj-sekimore-gw-1" ;; esac ;;
       "{{{{.State.Status}}}}") echo running ;;
+      # #776: a container's mounts, as Docker 29 prints them: FAKE_MOUNTS (gateway and dev alike)
+      "{{{{json .Mounts}}}}") printf '%b' "${{FAKE_MOUNTS:-}}" ;;
       # #741: the volume at the gateway's /data
       *Mounts*'"/data"'*) echo "${{FAKE_DATA_VOLUME-gateway-data-sgw-sample}}" ;;
       "{{{{.RestartCount}}}}") case " ${{FAKE_CRASHING:-}} " in *" ${{4#s?-}} "*) echo 3 ;; *) echo 0 ;; esac ;;
@@ -385,6 +400,8 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         // #768: the key in its file, as off macOS; never the login Keychain of a Mac running
         // these tests. `keychain()` puts a fake one in
         .env("SGW_TEST_KEYSTORE", "file")
+        // #783: the passphrase likewise: no Keychain unless a test puts a fake one in
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "none")
         .current_dir(&f.project)
         .args(args);
     c
@@ -518,6 +535,176 @@ fn unlock_auto_with_nothing_stored_exits_zero_and_says_where_it_looked() {
         "{stdout}"
     );
     assert!(!log(&f).contains("unlock"), "no unlock was attempted");
+}
+
+/// #783: a `security` that logs its argv and, asked for the passphrase from the login
+/// keychain exactly so, prints `pass`. FAKE_KEYCHAIN: "none" answers as macOS's `security` does
+/// for no item (44), "locked" as for a Keychain it cannot ask (36); both shapes from memory,
+/// as in `keychain()`.
+fn passphrase_security(f: &Fixture, pass: &str) -> PathBuf {
+    let log = f._tmp.path().join("passphrase-security.log");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+printf 'ARGV: %s\n' "$*" >> "{log}"
+[ "$*" = "find-generic-password -s sekimore-gw -a proj -w login.keychain" ] || exit 99
+case "${{FAKE_KEYCHAIN:-}}" in
+  none) echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44 ;;
+  locked) echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2; exit 36 ;;
+esac
+printf '%s\n' '{pass}'
+"#,
+        log = log.display(),
+    );
+    write_executable(&f.bin.join("security"), script.as_bytes());
+    log
+}
+
+/// #783: a `security` earlier on PATH than /usr/bin (a home directory there is dev's to write)
+/// is never run: the Keychain is asked through `/usr/bin/security` by its path. Off macOS there
+/// is no Keychain, and the passphrase comes from the file. Not on a Mac: there this would ask
+/// the real login Keychain.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn unlock_auto_never_runs_a_security_found_on_path() {
+    let f = fixture();
+    let slog = passphrase_security(&f, "from the planted one");
+    let dir = f.project.join("secrets");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("proj.passphrase"), "correct horse\n").unwrap();
+    let out = sgw(&f, &["unlock-auto"])
+        .env_remove("SGW_TEST_PASSPHRASE_KEYCHAIN")
+        .env("SGW_PASSPHRASE_DIR", &dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !slog.exists(),
+        "{}",
+        std::fs::read_to_string(&slog).unwrap()
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("proj.passphrase"), "{stdout}");
+    let log = log(&f);
+    assert!(log.contains("STDIN: correct horse\n"), "{log}");
+    assert!(!log.contains("planted"), "{log}");
+}
+
+/// #783: a `secret-tool` that logs it was run and answers a passphrase.
+fn planted_secret_tool(f: &Fixture) -> PathBuf {
+    let log = f._tmp.path().join("secret-tool.log");
+    let script = format!(
+        "#!/usr/bin/env bash\nprintf 'ARGV: %s\\n' \"$*\" >> \"{}\"\necho from-secret-tool\n",
+        log.display()
+    );
+    write_executable(&f.bin.join("secret-tool"), script.as_bytes());
+    log
+}
+
+/// #783: on a Mac, a `secret-tool` on PATH can only be a planted one: with nothing in the
+/// Keychain it is not run, and unlock-auto says nothing is stored. Off a Mac the same
+/// `secret-tool` is the Secret Service, and is asked.
+#[test]
+fn on_a_mac_a_secret_tool_on_path_is_never_run() {
+    let f = fixture();
+    passphrase_security(&f, "unused");
+    let stlog = planted_secret_tool(&f);
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("FAKE_KEYCHAIN", "none")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("no passphrase stored for 'proj'")
+            && stdout.contains("(asked: the macOS Keychain)"),
+        "{stdout}"
+    );
+    assert!(
+        !stlog.exists(),
+        "{}",
+        std::fs::read_to_string(&stlog).unwrap()
+    );
+    assert!(!log(&f).contains("unlock"), "{}", log(&f));
+
+    // off a Mac: the same secret-tool answers
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(stlog.exists());
+    assert!(log(&f).contains("STDIN: from-secret-tool\n"), "{}", log(&f));
+}
+
+/// #783: a Keychain that did not answer (locked, no way to ask) is not "nothing stored": the
+/// unlock fails and says what `security` said, and nothing else is asked.
+#[test]
+fn unlock_auto_on_a_keychain_that_did_not_answer_fails_and_says_why() {
+    let f = fixture();
+    passphrase_security(&f, "unused");
+    let stlog = planted_secret_tool(&f);
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("FAKE_KEYCHAIN", "locked")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("did not answer (security: SecKeychainSearchCopyNext: User interaction is not allowed.)"),
+        "{stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("no passphrase stored"), "{stdout}");
+    assert!(!stlog.exists());
+    assert!(!log(&f).contains("unlock"), "{}", log(&f));
+}
+
+/// #783: the Keychain's passphrase is read from the login keychain by name, and goes on only
+/// down docker exec's stdin: in no argv, of `security` or of docker.
+#[test]
+fn unlock_auto_reads_the_login_keychain_and_names_the_passphrase_in_no_argv() {
+    let f = fixture();
+    let slog = passphrase_security(&f, "correct horse");
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_TEST_PASSPHRASE_KEYCHAIN", "keychain")
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("unlocking from the macOS Keychain"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&slog).unwrap(),
+        "ARGV: find-generic-password -s sekimore-gw -a proj -w login.keychain\n"
+    );
+    let log = log(&f);
+    assert!(log.contains("STDIN: correct horse\n"), "{log}");
+    assert!(
+        !log.lines()
+            .filter(|l| !l.starts_with("STDIN: "))
+            .any(|l| l.contains("correct horse")),
+        "{log}"
+    );
+    assert!(!stdout.contains("correct horse"), "{stdout}");
 }
 
 #[test]
@@ -2647,7 +2834,12 @@ fn init_on_trixie_differs_from_the_plain_template_only_in_the_base_tag() {
         ".devcontainer/config/config.yml",
         "sgw.toml",
     ] {
-        assert_eq!(read(&plain, p), read(&trixie, p), "{p}");
+        // #776: the project's name is each directory's own
+        assert_eq!(
+            read(&plain, p),
+            read(&trixie, p).replace("    name: \"trixie\"\n", "    name: \"plain\"\n"),
+            "{p}"
+        );
     }
     // #741: the base for a Dockerfile.local (SGW_BASE) is on the same Debian
     let compose = ".devcontainer/docker-compose.yml";
@@ -5285,7 +5477,7 @@ fn devcontainer_json_is_generated_from_the_project_s_local_file() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("-   \"name\": \"sgw-sample | Secure Dev Environment\","),
+        stdout.contains("-   \"name\": \"Secure Dev Environment\","),
         "{stdout}"
     );
     // --apply with no terminal to ask: refused before anything is written, even with sgw.toml's
@@ -5823,7 +6015,7 @@ fn edited_project(f: &Fixture, name: &str) -> PathBuf {
     );
     edit(
         "devcontainer.json",
-        "\"sgw-sample | Secure Dev Environment\"",
+        "\"Secure Dev Environment\"",
         "\"example | Dev\"",
     );
     edit(
@@ -6406,14 +6598,11 @@ fn migrate_leaves_a_file_with_an_unmoved_change_as_an_edit() {
     let text = std::fs::read_to_string(&dcj).unwrap();
     std::fs::write(
         &dcj,
-        text.replace(
-            "\"sgw-sample | Secure Dev Environment\"",
-            "\"example | Dev\"",
-        )
-        .replace(
-            "\"postStartCommand\": \"sgw-post-start\"",
-            "\"postStartCommand\": \"sgw-post-start && make\"",
-        ),
+        text.replace("\"Secure Dev Environment\"", "\"example | Dev\"")
+            .replace(
+                "\"postStartCommand\": \"sgw-post-start\"",
+                "\"postStartCommand\": \"sgw-post-start && make\"",
+            ),
     )
     .unwrap();
     let (code, stdout, stderr) = migrate(&f, &dir, &["update", "--migrate", "--apply"], &[]);
@@ -8613,4 +8802,475 @@ fn a_project_on_0_3_1_no_sgw_recorded_here_is_compared_with_this_version_and_say
     ] {
         assert!(stderr.contains(l), "{l}: {stderr}");
     }
+}
+
+/// #776: `init` names each project after its directory, made into what a volume name may end in,
+/// or as `--name` says; never the samples' old name, which every project shared with its volumes.
+#[test]
+fn init_gives_each_project_a_name_of_its_own() {
+    let f = fixture();
+    let init = |dir: &Path, extra: &[&str]| {
+        let mut args = vec!["init"];
+        args.extend(extra);
+        args.push(dir.to_str().unwrap());
+        sgw(&f, &args).output().unwrap()
+    };
+    let env_id = |dir: &Path| {
+        std::fs::read_to_string(dir.join(".devcontainer/.env"))
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("DEVCONTAINER_ID="))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let relay_name = |dir: &Path| {
+        let c = std::fs::read_to_string(dir.join(".devcontainer/config/config.yml")).unwrap();
+        let at = c.find("  project:\n    name: ").unwrap() + "  project:\n    name: ".len();
+        let line = c[at..].lines().next().unwrap();
+        line.strip_prefix('"')
+            .and_then(|l| l.strip_suffix('"'))
+            .unwrap_or_else(|| panic!("quoted: {line}"))
+            .to_string()
+    };
+    let mut names = Vec::new();
+    for (dir, want) in [
+        ("first", "first"),
+        ("second", "second"),
+        ("My Project.v2", "my-project.v2"),
+        ("案件 Web", "web"),
+    ] {
+        let dir = f._tmp.path().join(dir);
+        let out = init(&dir, &[]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("project name: {want} (DEVCONTAINER_ID")),
+            "{stdout}"
+        );
+        assert_eq!(env_id(&dir), [want], "one DEVCONTAINER_ID, the directory's");
+        assert_eq!(relay_name(&dir), want);
+        names.push(want.to_string());
+    }
+    // a name with nothing of the directory's left: unique by the path
+    let ja = f._tmp.path().join("案件");
+    assert!(init(&ja, &[]).status.success());
+    let [id] = &env_id(&ja)[..] else {
+        panic!("{:?}", env_id(&ja))
+    };
+    assert!(
+        id.starts_with("project-") && id.len() == "project-".len() + 8,
+        "{id}"
+    );
+    names.push(id.clone());
+    // --name, as given
+    let named = f._tmp.path().join("named");
+    assert!(init(&named, &["--name", "Client-A.app"]).status.success());
+    assert_eq!(env_id(&named), ["Client-A.app"]);
+    assert_eq!(relay_name(&named), "Client-A.app");
+    names.push("Client-A.app".into());
+    let mut distinct = names.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), names.len(), "{names:?}");
+    // the volumes are named by DEVCONTAINER_ID, and nothing init wrote names the sample project
+    let compose = std::fs::read_to_string(named.join(".devcontainer/docker-compose.yml")).unwrap();
+    assert!(
+        compose.contains(
+            "name: gateway-data-${DEVCONTAINER_ID:?set DEVCONTAINER_ID in .devcontainer/.env (sgw init writes it)}"
+        ),
+        "{compose}"
+    );
+    for p in [
+        ".devcontainer/.env",
+        ".devcontainer/.env.sample",
+        ".devcontainer/devcontainer.json",
+        ".devcontainer/docker-compose.yml",
+        ".devcontainer/docker-compose.relay.yml",
+        ".devcontainer/scripts/post-create.sh",
+        ".devcontainer/zsh-config/rc.d/99-splash.zsh",
+        ".devcontainer/config/config.yml",
+    ] {
+        let text = std::fs::read_to_string(named.join(p)).unwrap();
+        assert!(!text.contains("sgw-sample"), "{p}: {text}");
+    }
+    // a name a volume cannot end in, and the sample's, are refused before anything is written
+    for bad in ["my app", "_x", "sgw-sample"] {
+        let dir = f._tmp.path().join(format!("bad-{}", bad.len()));
+        let out = init(&dir, &["--name", bad]);
+        assert!(!out.status.success(), "{bad}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(&format!("--name {bad}")), "{stderr}");
+        assert!(!dir.join(".devcontainer").exists(), "{bad}");
+    }
+}
+
+/// #776: a project made before keeps its name, the sample's included: `init --force` keeps its
+/// .env (and says a --name was not applied), `update --apply` never writes .env, so its volumes
+/// keep their names.
+#[test]
+fn an_existing_project_keeps_its_name() {
+    let f = fixture();
+    let dir = f._tmp.path().join("old");
+    assert!(sgw(&f, &["init", dir.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let env = dir.join(".devcontainer/.env");
+    let old = "TZ=Asia/Tokyo\nDEVCONTAINER_ID=sgw-sample\n";
+    std::fs::write(&env, old).unwrap();
+    let out = sgw(
+        &f,
+        &["init", "--force", "--name", "fresh", dir.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("project name: sgw-sample (kept"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("--name fresh was not applied"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), old);
+    let out = sgw(&f, &["update", "--apply", "--offline", "--yes"])
+        .current_dir(&dir)
+        .env("FAKE_WD", dir.join(".devcontainer"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), old);
+    let sample = std::fs::read_to_string(dir.join(".devcontainer/.env.sample")).unwrap();
+    assert!(sample.contains("\nDEVCONTAINER_ID=\n"), "{sample}");
+}
+
+/// #776: a volume of the gateway's or dev's that another compose project made is a warning in
+/// `verify` and after `sgw check`; one of this stack's, one made without labels, or one docker
+/// cannot find say nothing. The labels' and the mounts' shapes are Docker 29's.
+#[test]
+fn verify_and_check_warn_on_a_volume_another_project_made() {
+    let f = fixture();
+    let mounts = r#"[{"Type":"volume","Name":"gateway-data-app","Source":"/var/lib/docker/volumes/gateway-data-app/_data","Destination":"/data","Driver":"local","Mode":"z","RW":true,"Propagation":""},{"Type":"volume","Name":"docker-store-app","Source":"/var/lib/docker/volumes/docker-store-app/_data","Destination":"/var/lib/docker","Driver":"local","Mode":"z","RW":true,"Propagation":""},{"Type":"bind","Source":"/tmp","Destination":"/host","Mode":"","RW":true,"Propagation":"rprivate"}]"#;
+    let title =
+        "host: the project's named volumes are its own, shared with no other project (#776)";
+    let verify = |envs: &[(&str, &str)]| {
+        let mut c = sgw(&f, &["verify"]);
+        c.env("FAKE_MOUNTS", mounts);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let stdout = String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned();
+        let block: Vec<String> = stdout
+            .lines()
+            .skip_while(|l| *l != format!("== {title}"))
+            .take_while(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        (stdout, block)
+    };
+    let (stdout, block) = verify(&[("FAKE_SHARED", "gateway-data-app")]);
+    assert_eq!(
+        block,
+        [
+            format!("== {title}"),
+            "WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data. Either another project with the same DEVCONTAINER_ID uses it too, or this project's directory was renamed since (then it is this project's own). The name is DEVCONTAINER_ID in .devcontainer/.env; this host keeps the one it first started with, and moving a started project to a name of its own is not supported yet (sekimore-gw #791)".to_string(),
+        ],
+        "{stdout}"
+    );
+    let (stdout, block) = verify(&[("FAKE_SHARED", "docker-store-app")]);
+    assert_eq!(block.len(), 2, "{stdout}");
+    assert!(
+        block[1].starts_with(
+            "WARN: volume docker-store-app was made by compose project other_devcontainer, not by this one (proj_devcontainer). Either another"
+        ),
+        "{stdout}"
+    );
+    // this stack's own, none of compose's, and one gone: the item passes, on one line
+    for envs in [
+        &[][..],
+        &[("FAKE_UNLABELLED", "gateway-data-app docker-store-app")],
+        &[
+            ("FAKE_GONE", "gateway-data-app"),
+            ("FAKE_UNLABELLED", "docker-store-app"),
+        ],
+    ] {
+        let (stdout, block) = verify(envs);
+        assert!(block.is_empty(), "{envs:?}: {stdout}");
+        assert!(
+            stdout.lines().any(|l| l == format!("OK   {title}")),
+            "{envs:?}: {stdout}"
+        );
+    }
+    // sgw check: after the relay's own output, on stderr, and the relay's exit code kept
+    let out = sgw(&f, &["check"])
+        .env("FAKE_MOUNTS", mounts)
+        .env("FAKE_SHARED", "gateway-data-app")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data."),
+        "{stderr}"
+    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("gateway-data-app"));
+    let out = sgw(&f, &["check"])
+        .env("FAKE_MOUNTS", mounts)
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("WARN"));
+}
+
+/// #776: `sgw init .` names the project after the directory it is run in, and the name is not
+/// pinned until the first start: changed in .env before it, sgw's files are read with the new one.
+/// A project this host has started keeps the id it recorded: a new .env (dev can delete the old
+/// one) gets that id, not a derived one or --name, so it cannot move the gateway onto another
+/// project's volumes (#741).
+#[test]
+fn init_in_place_names_the_project_and_a_started_one_keeps_its_recorded_id() {
+    let f = fixture();
+    let env = f.project.join(".devcontainer/.env");
+    let recreate = || {
+        fresh_log(&f);
+        sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
+        log(&f)
+    };
+    let out = sgw(&f, &["init", "--force", "."]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("project name: proj (DEVCONTAINER_ID"),
+        "{stdout}"
+    );
+    let text = std::fs::read_to_string(&env).unwrap();
+    assert!(text.contains("\nDEVCONTAINER_ID=proj\n"), "{text}");
+    // renamed before the first start: that is the one recorded
+    std::fs::write(
+        &env,
+        text.replace("DEVCONTAINER_ID=proj", "DEVCONTAINER_ID=renamed"),
+    )
+    .unwrap();
+    let first = recreate();
+    assert!(
+        first.contains("BASEENV: DEVCONTAINER_ID=renamed \n"),
+        "{first}"
+    );
+    // and kept from then on, .env changed
+    std::fs::write(&env, "DEVCONTAINER_ID=other-project\n").unwrap();
+    assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=renamed \n"));
+    // .env deleted, then init --force (with --name): the new .env gets the recorded id
+    std::fs::remove_file(&env).unwrap();
+    let out = sgw(&f, &["init", "--force", "--name", "fresh", "."])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("project name: renamed (kept: this host started the project with it"),
+        "{stdout}"
+    );
+    assert!(stderr.contains("--name fresh was not applied"), "{stderr}");
+    let text = std::fs::read_to_string(&env).unwrap();
+    assert!(text.contains("\nDEVCONTAINER_ID=renamed\n"), "{text}");
+    // the record is not reset: another id written into it now is still not believed
+    std::fs::write(&env, "DEVCONTAINER_ID=other-project\n").unwrap();
+    assert!(recreate().contains("BASEENV: DEVCONTAINER_ID=renamed \n"));
+}
+
+/// #776: an existing .env with the samples' old name is kept, with a warning that it may share
+/// volumes with other projects.
+#[test]
+fn init_over_a_project_with_the_sample_name_warns() {
+    let f = fixture();
+    let env = f.project.join(".devcontainer/.env");
+    std::fs::write(&env, "DEVCONTAINER_ID=sgw-sample\n").unwrap();
+    let out = sgw(&f, &["init", "--force", "."]).output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the project's DEVCONTAINER_ID is sgw-sample, the name the samples used"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&env).unwrap(),
+        "DEVCONTAINER_ID=sgw-sample\n"
+    );
+    // a name of its own: no warning
+    std::fs::write(&env, "DEVCONTAINER_ID=mine\n").unwrap();
+    let out = sgw(&f, &["init", "--force", "."]).output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("the samples used"));
+}
+
+/// #776: `init` refuses a name another project on this host has: one the host recorded for
+/// another directory (the same directory name elsewhere, whose compose project is named alike
+/// too), or one whose gateway data volume another compose project made. The project's own volume,
+/// left from before, and `--name` pass.
+#[test]
+fn init_refuses_a_name_another_project_on_the_host_has() {
+    let f = fixture();
+    let init = |dir: &Path, extra: &[&str], envs: &[(&str, &str)]| {
+        let mut args = vec!["init"];
+        args.extend(extra);
+        args.push(dir.to_str().unwrap());
+        let mut c = sgw(&f, &args);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    // the fixture's project, named proj and started on this host: the host records its name
+    let out = init(&f.project, &["--force"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fresh_log(&f);
+    sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
+    assert!(
+        log(&f).contains("BASEENV: DEVCONTAINER_ID=proj \n"),
+        "{}",
+        log(&f)
+    );
+    // another directory named proj
+    let twin = f._tmp.path().join("elsewhere/proj");
+    let out = init(&twin, &[], &[]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "the name proj is this host's project at {}",
+            f.project.canonicalize().unwrap().display()
+        )) && stderr.contains("--name"),
+        "{stderr}"
+    );
+    assert!(!twin.join(".devcontainer").exists());
+    let out = init(&twin, &["--name", "proj-two"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // a gateway data volume another compose project made
+    let web = f._tmp.path().join("web");
+    let shared = [
+        ("FAKE_VOLUMES_EXIST", "1"),
+        ("FAKE_SHARED", "gateway-data-web"),
+    ];
+    let out = init(&web, &[], &shared);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(
+            "the name web is taken: the volume gateway-data-web on this host was made by compose project other_devcontainer"
+        ),
+        "{stderr}"
+    );
+    assert!(!web.join(".devcontainer").exists());
+    // made by none of compose's: not another project's
+    let out = init(
+        &web,
+        &[],
+        &[
+            ("FAKE_VOLUMES_EXIST", "1"),
+            ("FAKE_UNLABELLED", "gateway-data-web"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // the project's own volume, left from before (its compose project is proj_devcontainer)
+    let again = f._tmp.path().join("again/proj");
+    std::fs::create_dir_all(&again).unwrap();
+    let out = init(
+        &again,
+        &["--name", "proj-again"],
+        &[("FAKE_VOLUMES_EXIST", "1")],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // a kept .env is not checked: its name is not init's to write
+    let out = init(&twin, &["--force"], &[]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #776: directory names that differ yet derive the same name are refused too: `My App` after
+/// `my-app` made its volumes (their compose projects differ: myapp_devcontainer, my-app_devcontainer),
+/// and `顧客 web` after `案件 Web` started on this host (their compose projects are alike).
+#[test]
+fn init_refuses_a_derived_name_two_directory_names_share() {
+    let f = fixture();
+    let my_app = f._tmp.path().join("My App");
+    let out = sgw(&f, &["init", my_app.to_str().unwrap()])
+        .env("FAKE_VOLUMES_EXIST", "1")
+        .env("FAKE_SHARED", "gateway-data-my-app")
+        .env("FAKE_SHARED_OWNER", "my-app_devcontainer")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the name my-app is taken: the volume gateway-data-my-app on this host was made by compose project my-app_devcontainer"),
+        "{stderr}"
+    );
+    // 案件 Web, started on this host
+    let first = f._tmp.path().join("案件 Web");
+    assert!(sgw(&f, &["init", first.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fresh_log(&f);
+    sgw(&f, &["recreate", "--no-unlock"])
+        .current_dir(&first)
+        .env("FAKE_WD", first.join(".devcontainer"))
+        .output()
+        .unwrap();
+    assert!(
+        log(&f).contains("BASEENV: DEVCONTAINER_ID=web \n"),
+        "{}",
+        log(&f)
+    );
+    let second = f._tmp.path().join("顧客 web");
+    let out = sgw(&f, &["init", second.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("the name web is this host's project at"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
 }

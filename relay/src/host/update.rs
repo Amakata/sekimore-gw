@@ -3255,7 +3255,7 @@ mod tests {
         );
         // the template's own files need nothing
         let tmp = tempfile::tempdir().unwrap();
-        templates::write(tmp.path(), false, None, false).unwrap();
+        templates::write(tmp.path(), "app", false, None, false).unwrap();
         assert!(owned_notes(tmp.path()).is_empty());
         // a mise.toml whose comments still mention .devcontainer/sgw/ (the old template's
         // header) after the migration took the includes out: nothing to say

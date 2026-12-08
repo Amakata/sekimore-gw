@@ -65,8 +65,9 @@ You need:
    sgw init --devcontainer
    ```
 3. Fill in the minimum. `.devcontainer/.env`: `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` (and the
-   committer pair), `DEVCONTAINER_ID` (a name unique on this host). `.devcontainer/config/config.yml`: `allow_domains`,
-   `relay.project.name`, `relay.project.repos`, `relay.project.permissions`.
+   committer pair). `DEVCONTAINER_ID`, the project's name, is set by `sgw init` from the directory's name
+   (or `--name`); keep it unique on this host. `.devcontainer/config/config.yml`: `allow_domains`,
+   `relay.project.repos`, `relay.project.permissions`.
    [config.sample.yml](config/config.sample.yml) explains every other key
 4. Quit VS Code completely, then start it with `sgw open`. Choose "Reopen in Container":
    ```bash

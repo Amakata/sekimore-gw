@@ -44,6 +44,73 @@ pub fn devcontainer_project_name(folder: &str) -> String {
     format!("{kept}_devcontainer")
 }
 
+/// The name the template's samples used to give every project (#776). A project that has it
+/// keeps it, but `sgw init` never writes it: two projects with it share their volumes.
+pub const SAMPLE_NAME: &str = "sgw-sample";
+
+/// The longest project name `init` derives or takes: the volume names end in it.
+const NAME_MAX: usize = 40;
+
+/// #776: the project's name (`DEVCONTAINER_ID`) `sgw init` derives from its directory `root`
+/// (canonical): the basename made into what a volume name may end in — lower case, `[a-z0-9_.-]`,
+/// any other run of characters one `-`, nothing but a letter or digit at either end. A basename
+/// with nothing of that left (`案件`), or that is the sample name, is made unique by the path's
+/// hash.
+pub fn derive_name(root: &Path) -> String {
+    let base = root
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let mut name = String::new();
+    for c in base.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
+            name.push(c);
+        } else if !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let trim = |s: &str| {
+        s.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_string()
+    };
+    let name = trim(&name);
+    let name = trim(name.get(..NAME_MAX).unwrap_or(&name));
+    let hash = || {
+        let h = super::sgwtoml::sha256_hex(root.as_os_str().as_encoded_bytes());
+        h.get(..8).unwrap_or(&h).to_string()
+    };
+    if name.is_empty() {
+        format!("project-{}", hash())
+    } else if name == SAMPLE_NAME {
+        format!("{name}-{}", hash())
+    } else {
+        name
+    }
+}
+
+/// #776: a name given with `sgw init --name`, as a volume name may end in it: a letter or digit
+/// first, then letters, digits, `_`, `.` and `-`, at most [`NAME_MAX`]; never the sample name.
+pub fn check_name(name: &str) -> anyhow::Result<()> {
+    let ok = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name.len() <= NAME_MAX
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+    if !ok {
+        bail!(tf(
+            "sgw.init.bad_name",
+            &[("name", name), ("max", &NAME_MAX.to_string())]
+        ));
+    }
+    if name == SAMPLE_NAME {
+        bail!(tf("sgw.init.sample_name", &[("name", name)]));
+    }
+    Ok(())
+}
+
 /// What `sgw` refuses to do from inside the dev container: everything. The stack is run by the
 /// Docker on the host, and `docker` in dev is the inner one.
 pub fn refuse_inside_devcontainer(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
@@ -111,6 +178,46 @@ mod tests {
     }
 
     use super::*;
+
+    /// #776: what a volume name may end in, from any directory name
+    #[test]
+    fn the_name_init_derives_is_one_a_volume_name_may_end_in() {
+        let n = |p: &str| derive_name(Path::new(p));
+        assert_eq!(n("/home/me/sekimore-desk"), "sekimore-desk");
+        assert_eq!(n("/home/me/My Project.v2"), "my-project.v2");
+        assert_eq!(n("/home/me/  a  b  "), "a-b");
+        assert_eq!(n("/home/me/案件 app"), "app");
+        assert_eq!(n("/home/me/.hidden_"), "hidden");
+        // nothing left: the path's hash, which differs from directory to directory
+        let ja = n("/home/me/案件");
+        assert!(
+            ja.starts_with("project-") && ja.len() == "project-".len() + 8,
+            "{ja}"
+        );
+        assert_ne!(ja, n("/home/other/案件"));
+        assert_eq!(ja, n("/home/me/案件"), "the same directory, the same name");
+        // never the sample's
+        let s = n("/home/me/sgw-sample");
+        assert!(s.starts_with("sgw-sample-") && s != SAMPLE_NAME, "{s}");
+        let long = n(&format!("/x/{}", "a".repeat(60)));
+        assert_eq!(long.len(), NAME_MAX);
+        for name in [n("/x/A B.c"), ja, s, long] {
+            check_name(&name).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_name_given_is_taken_as_it_is_or_refused() {
+        for good in ["app", "App-2", "a.b_c", "9"] {
+            check_name(good).unwrap();
+        }
+        for bad in ["", "-app", "my app", "案件", "a/b", &"a".repeat(41)] {
+            let e = check_name(bad).unwrap_err().to_string();
+            assert!(e.contains("--name"), "{bad}: {e}");
+        }
+        let e = check_name(SAMPLE_NAME).unwrap_err().to_string();
+        assert!(e.contains("sgw-sample"), "{e}");
+    }
 
     fn project_at(dir: &Path) {
         std::fs::create_dir_all(dir.join(".devcontainer")).unwrap();
