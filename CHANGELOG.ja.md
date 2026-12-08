@@ -11,6 +11,21 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.8（2026-12-08）
+
+0.3 系列のプレリリース。macOS では承認の鍵がログインキーチェーンに移り、承認がもう一度必要になる。UPGRADING（0.3.2-beta.8）を読む。`pr comments` と `issue comments` の `--last` はこの版のゲートウェイが要る。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では変わらない。
+
+### Security
+
+- **挙動の変更**: macOS では承認の鍵をログインキーチェーンに置き、`/usr/bin/security` で読み書きする。古い `~/.config/sgw/approvals.key` は無視し、すべてをもう一度承認する (#768)
+- 権限のある dev コンテナが届く範囲をドキュメントに書いた (#781)
+
+### Fix
+
+- `sgw recreate`、`restart`、`update --apply` は、sgw が書いたとホストの記録にある雛形と比べる。記録が無いときは、一部が sgw 自身の変更かもしれないと注記する (#782)
+- `pr comments` と `issue comments` は最初のページより先も読み、`--last N` で新しい N 件を読む。`--last` はこの版のゲートウェイが要る。古いゲートウェイでは CLI が終了コード 1 になる (#779)
+- 返信への `pr reply` はスレッドの最初のコメントに付き、ほかの PR のコメントは拒む (#779)
+
 ## 0.3.2-beta.7（2026-12-07）
 
 0.3 系列のプレリリース。`sgw update --apply` は、編集した sgw のファイルがあると止まる。移し方、Web UI のポート、コミット署名は UPGRADING（0.3.2-beta.7）を読む。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では変わらない。

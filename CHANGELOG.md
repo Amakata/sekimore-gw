@@ -12,6 +12,21 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.8 (2026-12-08)
+
+A prerelease of the 0.3 line. On macOS the approvals key moves to the login Keychain, so every approval is asked once more; see UPGRADING (0.3.2-beta.8). `pr comments` and `issue comments` with `--last` need the gateway of this release. The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes nothing in them.
+
+### Security
+
+- **Behaviour change**: on macOS the approvals key is kept in the login Keychain, read and written through `/usr/bin/security`. An old `~/.config/sgw/approvals.key` is ignored, and everything is approved once more (#768)
+- The docs say what a dev container with privileges reaches (#781)
+
+### Fix
+
+- `sgw recreate`, `restart` and `update --apply` compare the stack with the template the host record says sgw wrote. Without a record, a note says some lines may be sgw's own changes (#782)
+- `pr comments` and `issue comments` read past the first page, and `--last N` reads the newest N. `--last` needs a gateway of this release; an older gateway makes the CLI exit 1 (#779)
+- `pr reply` to a reply goes to the thread's first comment, and comments of other pull requests are refused (#779)
+
 ## 0.3.2-beta.7 (2026-12-07)
 
 A prerelease of the 0.3 line. `sgw update --apply` now stops on a file of sgw's you edited; see UPGRADING (0.3.2-beta.7) for the way across, and for the Web UI port and commit signing. The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes nothing in them.
