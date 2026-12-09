@@ -603,12 +603,22 @@ pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
         .filter(|r| {
             r.devcontainer_id.as_deref().or(r.reserved_id.as_deref()) == Some(id)
                 && r.root != me
-                && Path::new(&r.root).is_dir()
+                && !gone(&r.root)
         })
         .map(|r| r.root)
         .collect();
     out.sort();
     out
+}
+
+/// The project's directory is not there, or is not a directory. A directory that cannot be read
+/// (permissions, an I/O error) is not gone: its name stays held.
+fn gone(root: &str) -> bool {
+    use std::io::ErrorKind;
+    match std::fs::metadata(root) {
+        Ok(m) => !m.is_dir(),
+        Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 /// Keeps `r` as the record of the project at `root`, signed (the key is made if need be).
@@ -672,6 +682,27 @@ mod tests {
         assert!(!serde_json::to_string(&r).unwrap().contains("config"));
         assert!(!serde_json::to_string(&r).unwrap().contains("adopted"));
         assert!(!serde_json::to_string(&r).unwrap().contains("reserved"));
+    }
+
+    #[test]
+    fn a_project_is_gone_only_when_its_directory_is_not_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = |p: &Path| p.display().to_string();
+        let dir = tmp.path().join("p");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!gone(&s(&dir)));
+        assert!(gone(&s(&tmp.path().join("missing"))));
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(gone(&s(&file)));
+        assert!(gone(&s(&file.join("under"))));
+        // a parent that cannot be searched says nothing of the directory (root reads it anyway)
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir_all(locked.join("p")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!gone(&s(&locked.join("p"))));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

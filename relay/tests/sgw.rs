@@ -7407,6 +7407,19 @@ fn a_record_the_keychain_cannot_check_is_said_as_such() {
     );
     assert!(!stderr.contains("does not hold"), "{stderr}");
     assert!(!stderr.contains("sgw has no record"), "{stderr}");
+    // #807: init writing a new .env over a record the Keychain cannot check stops before it
+    // writes anything
+    std::fs::remove_file(dir.join(".devcontainer/.env")).unwrap();
+    let mut c = sgw(&f, &["init", "--force", dir.to_str().unwrap()]);
+    in_keychain(&mut c).env("FAKE_KEYCHAIN_LOCKED", "1");
+    let out = c.output().unwrap();
+    let stderr = text(&out).1;
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the macOS Keychain did not give sgw"),
+        "{stderr}"
+    );
+    assert!(!dir.join(".devcontainer/.env").exists());
 }
 
 #[test]
