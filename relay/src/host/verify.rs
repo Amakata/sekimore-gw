@@ -1137,7 +1137,7 @@ pub fn sidecar_lines(check: &str) -> Vec<(String, bool, String)> {
 fn builtin_sidecars(ctx: &mut Ctx) -> anyhow::Result<()> {
     let lines = sidecar_lines(&ctx.gwcheck);
     if lines.is_empty() {
-        ctx.skip("no built-in sidecar is configured (relay.sidecars.<name>.builtin)");
+        ctx.skip("no built-in sidecar is configured (relay.sidecars.<name>.plugin)");
         return Ok(());
     }
     for (name, ok, line) in lines {

@@ -2,7 +2,7 @@
 
 *[English](confluence.md)*
 
-> **0.3.x では試験的な機能**（Issue #596）。`relay.sidecars.<name>` に `builtin: confluence` と書かない限り動かない。
+> **0.3.x では試験的な機能**（Issue #596）。`relay.sidecars.<name>` に `plugin: confluence`（古い書き方は `builtin: confluence`）と書かない限り動かない。
 
 ゲートウェイのイメージに組み込まれたコマンドサイドカー（[プロトコル](sidecar-protocol.md#built-in-sidecars)）。
 AI はプロジェクトが指定したスペースで、Confluence のページを読み、コメントを書き、ページを作成・更新する。
@@ -25,9 +25,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
    relay:
      sidecars:
        confluence:
-         builtin: confluence
-         socket: /run/sekimore-plugins/confluence/plugin.sock
-         resources: [confluence]
+         plugin: confluence                       # socket and resources: the plugin's own (#743)
          host: example.atlassian.net
          deployment: cloud                 # または datacenter
          # attachment_max: 20971520        # 返す添付ファイルの上限（バイト、既定 20 MiB）

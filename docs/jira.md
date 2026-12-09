@@ -2,7 +2,8 @@
 
 A built-in command sidecar (#651): the agent reads and writes Jira issues in the Jira projects
 `config.yml` names, through the gateway. Jira Cloud and Jira Data Center. **Experimental in 0.3.x.**
-Off unless `relay.sidecars.<name>` has `builtin: jira`.
+Off unless `relay.sidecars.<name>` has `plugin: jira` (`builtin: jira`, its older spelling, still
+works).
 
 The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars).
 
@@ -19,9 +20,7 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
    relay:
      sidecars:
        jira:
-         builtin: jira
-         socket: /run/sekimore-plugins/jira/plugin.sock
-         resources: [jira]
+         plugin: jira                       # socket and resources: the plugin's own (#743)
          host: example.atlassian.net
          deployment: cloud                    # or datacenter
          # path: /jira                        # Data Center under a context path
@@ -81,6 +80,33 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
    sgw-agent jira issue update --target ops --key OPS-12 --set summary='New title'
    sgw-agent jira issue create --target ops --type Task --summary 'Follow up'
    ```
+
+### Two Jira sites
+
+Each Jira site is an instance of the plugin with a name of its own (#743): its own host,
+deployment, credentials, targets and permissions. The agent names the instance
+(`sgw-agent jira-legacy issue list --target old-ops`); a grant on one never reaches the other.
+
+```sh
+sgw plugin install jira --as jira-legacy
+```
+
+```yaml
+relay:
+  sidecars:
+    jira-legacy:
+      plugin: jira
+      host: jira-old.example.com
+      deployment: datacenter
+      credentials: { token: "{jira-legacy/token}" }
+  project:
+    permissions:
+      jira-legacy:
+        old-ops: { project: OPS, allow: [read] }
+```
+
+An instance's project-wide permissions use its name (`jira-legacy:…`): with `plugin:`, an
+instance serves the resource named after it.
 
 ## Permissions
 

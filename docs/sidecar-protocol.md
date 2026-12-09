@@ -64,6 +64,7 @@ The gateway and the sidecar agree on a version before the first call.
    |---|---|
    | `Sekimore-Protocol` | The versions the gateway speaks, comma-separated: `1` |
    | `Sekimore-Features` | The optional features the gateway offers, comma-separated: `targets` ([Targets](#targets)) |
+   | `Sekimore-Resources` | A command sidecar's `relay.sidecars.<name>.resources`, comma-separated (#743). A plugin describes itself with them ([Several instances](#several-instances)); any other sidecar may ignore it |
 
 2. `GET /describe` answers `protocol`: the one version, of those listed, the sidecar speaks for
    this gateway (the highest both speak), and `features`: the optional features it has.
@@ -533,9 +534,9 @@ Experimental in 0.3.x.
 relay:
   sidecars:
     redmine:
-      builtin: redmine                      # the kind
-      socket: /run/sekimore-plugins/redmine/plugin.sock   # where sgw plugin install runs it
-      resources: [redmine]                  # exactly the kind's
+      plugin: redmine                       # the kind (builtin: redmine, its older spelling)
+      # socket: /run/sekimore-plugins/redmine/plugin.sock   # the default: where sgw plugin install runs it
+      # resources: [redmine]                # the default: the instance's name
       host: redmine.example.com             # an https-relay domain
       path: /redmine                        # optional: the context path on host
       deployment: cloud                     # Atlassian kinds: cloud | datacenter
@@ -546,7 +547,9 @@ relay:
         api_key: "{redmine/api_key}"        # exactly the kind's names
 ```
 
-`config.yml` is refused when the kind is unknown, the resources or credentials are not the kind's,
+`config.yml` is refused when the kind is unknown, the resources are not the instance's name
+(`plugin:`) or the kind's (`builtin:`), `plugin` and `builtin` are both written, the credentials
+are not the kind's,
 `host` is missing or not under `domain_handlers` with `handler: https-relay`, `path` is not a plain
 path (it starts with `/`; no query, fragment, empty, `.` or `..` segment; a trailing `/` is
 dropped) or is set with `deployment: cloud`, `deployment` is not one of the kind's, `timezone` is
@@ -575,14 +578,35 @@ sgw plugin remove redmine
   on a volume of its own (`/run/sekimore-plugins/<name>/plugin.sock`), mounted by it and the
   gateway only. `relay.sidecars.<name>.socket` names that path.
 - `install` writes no `config.yml`: it prints the lines to add, and `sgw recreate` asks the
-  operator to approve them (#793). One instance of a kind for now: the gateway gives a kind's
-  resources to one sidecar.
+  operator to approve them (#793).
 - The services sgw wrote on this host are sgw's own (#741): not asked about. A change to the
   file outside sgw, or a plugin another host installed (the file and `sgw.toml` are committed),
   is shown and asked about until `sgw plugin install` is run here.
 - A built-in written by hand into `docker-compose.relay.yml` before (now sgw's, rewritten by
   `sgw update`) or moved into `compose.local.yml` by `sgw update --migrate`: `sgw plugin list`,
   `sgw recreate` and `sgw check` name the `sgw plugin install` command and the `socket:` to change.
+
+### Several instances
+
+A kind runs as several instances, each with a name of its own (#743): two Jira sites, `jira` and
+`jira-legacy`. With `plugin:`, an instance
+
+- serves the resource named after it: `jira-legacy`, so its project-wide permissions are
+  `jira-legacy:<action>` and its targets are under `relay.project.permissions.jira-legacy`. Two
+  instances never claim one resource. (`builtin:` keeps the kind's resource as before, so two
+  `builtin: jira` still clash.)
+- listens on `/run/sekimore-plugins/<name>/plugin.sock` unless `socket:` says otherwise.
+- has its own host, deployment, credentials and targets. A grant on one never reaches another.
+
+The gateway tells each sidecar its resources in the `Sekimore-Resources` header; a built-in serves
+the one it is given in place of its kind's (its describe, its permissions and its guide's
+`[resource:action]`). A sidecar from before this ignores the header and claims its kind's
+resource: as a second instance it is not connected (503, `sidecar_refused`), with what to update.
+As the instance named after the kind it is unaffected.
+
+```sh
+sgw plugin install jira --as jira-legacy
+```
 
 **`host` is reachable from dev too.** An `https-relay` domain resolves to the gateway for every
 container, and the 443 passthrough forwards dev's TLS to it as it does the sidecar's (SNI check,

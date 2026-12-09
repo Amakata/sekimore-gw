@@ -33,6 +33,8 @@ struct Seen {
     method: String,
     path: String,
     auth: String,
+    /// #743: the host the sidecar asked for (its `Host`), which instance it was
+    host: String,
     body: Value,
 }
 
@@ -587,6 +589,12 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             .and_then(|h| h.to_str().ok())
                             .unwrap_or_default()
                             .to_string();
+                        let host = req
+                            .headers()
+                            .get("host")
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
                         let bytes = req.into_body().collect().await.unwrap().to_bytes();
                         let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                         let delay = m.lock().unwrap().project_delay;
@@ -598,6 +606,7 @@ async fn serve_mock(m: Mock, cloud: bool) -> SocketAddr {
                             method: method.to_string(),
                             path: path.clone(),
                             auth,
+                            host,
                             body: body.clone(),
                         });
                         let under = path
@@ -7048,4 +7057,258 @@ async fn raw_adf_is_masked_and_stays_json() {
         "svc"
     );
     assert!(raw.contains("value(s) that look like secrets"), "{raw}");
+}
+
+// ---- #743: several instances of the plugin ------------------------------------------------
+
+const OLD_HOST: &str = "jira-old.example";
+
+/// Two instances of the Jira plugin, `jira` (Cloud, at [`HOST`]) and `jira-legacy` (Data
+/// Center, at [`OLD_HOST`]), each run as `sekimore-relay sidecar jira --name <instance>` would
+/// run it, and configured with `plugin:` (resources and sockets left to the gateway but the
+/// socket, which the test puts in a directory of its own).
+struct Two {
+    f: ApiFixture,
+    cloud: Mock,
+    dc: Mock,
+    legacy: Arc<CommandSidecar>,
+}
+
+async fn start_two(legacy_server: impl FnOnce(&Path, SocketAddr)) -> Two {
+    let (cloud, dc) = (mock_jira(), mock_jira());
+    let (a, b) = (
+        serve_mock(cloud.clone(), true).await,
+        serve_mock(dc.clone(), false).await,
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let (sock_a, sock_b) = (tmp.path().join("jira.sock"), tmp.path().join("old.sock"));
+    let listener = sekimore_relay::forge::sidecar::bind(&sock_a).unwrap();
+    let server = Server::new("jira", builtin::kind("jira").unwrap(), Some(a.to_string()));
+    tokio::spawn(builtin::run(listener, Arc::new(server.plain_http())));
+    legacy_server(&sock_b, b);
+    let text = format!(
+        r#"
+allow_domains: [{HOST}, {OLD_HOST}]
+domain_handlers:
+  github.com: {{ handler: github }}
+  {HOST}: {{ handler: https-relay }}
+  {OLD_HOST}: {{ handler: https-relay }}
+relay:
+  sidecars:
+    jira:
+      plugin: jira
+      socket: {}
+      host: {HOST}
+      deployment: cloud
+      credentials: {{ email: "{{jira/email}}", api_token: "{{jira/api_token}}" }}
+    jira-legacy:
+      plugin: jira
+      socket: {}
+      host: {OLD_HOST}
+      deployment: datacenter
+      credentials: {{ token: "{{jira-legacy/token}}" }}
+  project:
+    name: case-jira-two
+    repos:
+      - {{ name: LibOrg/awesome-lib, mode: read-write }}
+    permissions:
+      allow: [pr:create]
+      jira:
+        ops: {{ project: OPS, allow: [read] }}
+      jira-legacy:
+        old-ops: {{ project: OPS, allow: [read, comment] }}
+"#,
+        sock_a.display(),
+        sock_b.display()
+    );
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert_eq!(r.relay.sidecars["jira-legacy"].resources, ["jira-legacy"]);
+    let vars = Vars::new();
+    vars.replace_all(HashMap::from([
+        (
+            "jira/email".to_string(),
+            State::Set("bot@example.com".into()),
+        ),
+        (
+            "jira/api_token".to_string(),
+            State::Set("cloud-secret".into()),
+        ),
+        (
+            "jira-legacy/token".to_string(),
+            State::Set("old-dc-secret".into()),
+        ),
+    ]));
+    let project = r.project.clone();
+    let sidecars = r.relay.sidecars.clone();
+    let held: Arc<Mutex<Option<Arc<CommandSidecar>>>> = Arc::default();
+    let keep = held.clone();
+    let for_sidecars = project.clone();
+    let f = start_api_with_commands(
+        project,
+        BootstrapMode::Auto,
+        true,
+        vec![],
+        None,
+        Forge::BuiltIn,
+        move |audit| {
+            let mut out = BTreeMap::new();
+            for (name, s) in &sidecars {
+                let c = Arc::new(CommandSidecar::configured(
+                    name,
+                    s,
+                    &for_sidecars,
+                    vars.clone(),
+                    audit.clone(),
+                ));
+                if name == "jira-legacy" {
+                    *keep.lock().unwrap() = Some(c.clone());
+                }
+                out.insert(name.clone(), c);
+            }
+            out
+        },
+    )
+    .await;
+    std::mem::forget(tmp);
+    let legacy = held.lock().unwrap().take().unwrap();
+    Two {
+        f,
+        cloud,
+        dc,
+        legacy,
+    }
+}
+
+async fn call_two(t: &Two, path: &str, args: Value, target: &str) -> (u16, ApiResponse) {
+    let req = ApiRequest {
+        args: args.as_object().unwrap().clone(),
+        target: target.into(),
+        ..ApiRequest::default()
+    };
+    post(t.f.addr, path, Some(&t.f.token), &req).await
+}
+
+/// Two instances of one plugin side by side: each reaches its own host with its own
+/// credential and deployment, each is granted by its own targets, and a grant on one never
+/// reaches the other.
+#[tokio::test]
+async fn two_instances_of_the_plugin_each_reach_their_own_jira_with_their_own_grants() {
+    let t = start_two(|sock, addr| {
+        let listener = sekimore_relay::forge::sidecar::bind(sock).unwrap();
+        let server = Server::new(
+            "jira-legacy",
+            builtin::kind("jira").unwrap(),
+            Some(addr.to_string()),
+        );
+        tokio::spawn(builtin::run(listener, Arc::new(server.plain_http())));
+    })
+    .await;
+    // the second instance serves the resource named after it
+    let d = t.legacy.describe().await.unwrap();
+    assert_eq!(d.resources, ["jira-legacy"]);
+    assert!(d.guide.starts_with("## jira-legacy"), "{}", d.guide);
+
+    let show = json!({"format": "text", "key": "OPS-1"});
+    let (code, resp) = call_two(&t, "/x/jira/issue/show", show.clone(), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, resp) = call_two(&t, "/x/jira-legacy/issue/show", show.clone(), "old-ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (cloud, dc) = (
+        t.cloud.lock().unwrap().seen.clone(),
+        t.dc.lock().unwrap().seen.clone(),
+    );
+    assert!(!cloud.is_empty() && !dc.is_empty());
+    assert!(
+        cloud.iter().all(|s| s.host == HOST
+            && s.auth.starts_with("Basic ")
+            && s.path.starts_with("/rest/api/3/")),
+        "{cloud:?}"
+    );
+    assert!(
+        dc.iter().all(|s| s.host == OLD_HOST
+            && s.auth == "Bearer old-dc-secret"
+            && s.path.starts_with("/rest/api/2/")),
+        "{dc:?}"
+    );
+
+    // each instance's targets are its own: a comment is granted on old-ops only
+    let comment = json!({"key": "OPS-1", "body": "b"});
+    let (code, resp) = call_two(&t, "/x/jira/issue/comment", comment.clone(), "ops").await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    let (code, resp) = call_two(
+        &t,
+        "/x/jira-legacy/issue/comment",
+        comment.clone(),
+        "old-ops",
+    )
+    .await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    // and a target of one instance is not the other's
+    for (path, target) in [
+        ("/x/jira/issue/show", "old-ops"),
+        ("/x/jira-legacy/issue/show", "ops"),
+    ] {
+        let (code, resp) = call_two(&t, path, show.clone(), target).await;
+        assert_eq!(code, 403, "{path} {target}: {:?}", resp.raw);
+    }
+    let writes = |m: &Mock| {
+        m.lock()
+            .unwrap()
+            .seen
+            .iter()
+            .filter(|s| s.method == "POST" && s.path.contains("/comment"))
+            .count()
+    };
+    assert_eq!((writes(&t.cloud), writes(&t.dc)), (0, 1));
+}
+
+/// #743: a Jira sidecar from before plugin instances describes the kind's resource whatever it
+/// is named: as `jira-legacy` it claims `jira`, which the configuration does not give it, and is
+/// not connected (503, nothing sent), with what to do.
+#[tokio::test]
+async fn an_older_sidecar_as_a_second_instance_is_refused_until_updated() {
+    let t = start_two(|sock, _| {
+        let listener = tokio::net::UnixListener::bind(sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let svc =
+                        hyper::service::service_fn(|_req: Request<hyper::body::Incoming>| async {
+                            // the describe of a build that ignores the resources header
+                            let d =
+                                builtin::describe(builtin::kind("jira").unwrap(), "jira-legacy");
+                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                Bytes::from(serde_json::to_vec(&d).unwrap()),
+                            )))
+                        });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+    })
+    .await;
+    let (code, resp) = call_two(
+        &t,
+        "/x/jira-legacy/issue/show",
+        json!({"key": "OPS-1"}),
+        "old-ops",
+    )
+    .await;
+    assert_eq!(code, 503, "{:?}", resp.raw);
+    let e = resp.error.unwrap();
+    assert!(e.contains("jira-legacy sidecar is not connected"), "{e}");
+    assert!(e.contains("\"jira\""), "{e}");
+    assert!(e.contains("as a plugin from before instances did"), "{e}");
+    assert!(t.dc.lock().unwrap().seen.is_empty());
+    // the first instance is not held back by it
+    let (code, resp) = call_two(&t, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
 }

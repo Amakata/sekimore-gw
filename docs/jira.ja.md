@@ -1,6 +1,6 @@
 # Jira サイドカー
 
-組み込みのコマンドサイドカー（#651）。エージェントは `config.yml` が名指しする Jira プロジェクトの課題を、関所を通して読み書きする。Jira Cloud と Jira Data Center に対応。**0.3.x では試験的な機能。** `relay.sidecars.<name>` に `builtin: jira` を書かない限り動かない。
+組み込みのコマンドサイドカー（#651）。エージェントは `config.yml` が名指しする Jira プロジェクトの課題を、関所を通して読み書きする。Jira Cloud と Jira Data Center に対応。**0.3.x では試験的な機能。** `relay.sidecars.<name>` に `plugin: jira` を書かない限り動かない（古い書き方の `builtin: jira` も読む）。
 
 プロトコルと関所が確かめること: [sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)（英語）
 
@@ -17,9 +17,7 @@
    relay:
      sidecars:
        jira:
-         builtin: jira
-         socket: /run/sekimore-plugins/jira/plugin.sock
-         resources: [jira]
+         plugin: jira                       # socket and resources: the plugin's own (#743)
          host: example.atlassian.net
          deployment: cloud                    # または datacenter
          # path: /jira                        # コンテキストパスの下にある Data Center
@@ -75,6 +73,30 @@
    sgw-agent jira issue update --target ops --key OPS-12 --set summary='New title'
    sgw-agent jira issue create --target ops --type Task --summary 'Follow up'
    ```
+
+### Jira サイトが 2 つあるとき
+
+Jira サイトごとに、名前を付けたプラグインのインスタンスを 1 つ置く（#743）。ホスト、デプロイ、資格情報、ターゲット、権限はインスタンスごと。エージェントはインスタンス名で呼ぶ（`sgw-agent jira-legacy issue list --target old-ops`）。片方への許可はもう片方に届かない。
+
+```sh
+sgw plugin install jira --as jira-legacy
+```
+
+```yaml
+relay:
+  sidecars:
+    jira-legacy:
+      plugin: jira
+      host: jira-old.example.com
+      deployment: datacenter
+      credentials: { token: "{jira-legacy/token}" }
+  project:
+    permissions:
+      jira-legacy:
+        old-ops: { project: OPS, allow: [read] }
+```
+
+プロジェクト全体の権限はインスタンス名で書く（`jira-legacy:…`）。`plugin:` のインスタンスは自分の名前のリソースを持つ。
 
 ## 権限
 

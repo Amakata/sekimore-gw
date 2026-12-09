@@ -14,7 +14,7 @@ relay:
   redact: secrets                 # すべての組み込み
   sidecars:
     wiki:
-      builtin: confluence
+      plugin: confluence
       redact: off                 # これだけ無効
 ```
 

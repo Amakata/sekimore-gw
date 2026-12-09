@@ -19,9 +19,7 @@
    relay:
      sidecars:
        redmine:
-         builtin: redmine
-         socket: /run/sekimore-plugins/redmine/plugin.sock
-         resources: [redmine]
+         plugin: redmine                       # socket and resources: the plugin's own (#743)
          host: redmine.example.com
          # path: /redmine                     # サブ URI の下で動かしているとき
          # timezone: Asia/Tokyo               # 日付を読むタイムゾーン（既定は UTC）

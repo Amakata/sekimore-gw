@@ -19,9 +19,7 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
    relay:
      sidecars:
        redmine:
-         builtin: redmine
-         socket: /run/sekimore-plugins/redmine/plugin.sock
-         resources: [redmine]
+         plugin: redmine                       # socket and resources: the plugin's own (#743)
          host: redmine.example.com
          # path: /redmine                     # when Redmine is served under a sub-URI
          # timezone: Asia/Tokyo               # the zone dates are read in (default UTC)

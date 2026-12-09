@@ -14,7 +14,7 @@ relay:
   redact: secrets                 # every built-in
   sidecars:
     wiki:
-      builtin: confluence
+      plugin: confluence
       redact: off                 # this one not
 ```
 

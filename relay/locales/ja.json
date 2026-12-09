@@ -476,7 +476,6 @@
   "sgw.plugin.bad_name": "{name} はプラグインの名前にできない: 英小文字・数字・_・- で、英小文字で始まり、sgw や sgw-agent が使っている語（gw、github、version、sgw-agent のコマンド）や別のプラグインの名前でないもの",
   "sgw.plugin.not_listed": "このプロジェクトの devcontainer.json はまだ {file} を挙げておらず、Rebuild でプラグインが抜ける: 先に sgw update --apply を実行してください",
   "sgw.plugin.taken": "{name} は {spec} として入っている: 先に sgw plugin remove {name}",
-  "sgw.plugin.one_per_kind": "{plugin} は {other} として入っている。ゲートウェイは種類の権限をサイドカー 1 つに与えるので、今は 1 種類 1 インスタンス。先に {other} を外すか、それを使ってください",
   "sgw.plugin.installed": "{name}: {spec}、ゲートウェイ {gw} に組み込み",
   "sgw.plugin.replaced_edit": "{file} は sgw の外で変えられていた: sgw.toml の [plugins] から書き直した（自分の変更は compose.local.yml へ）",
   "sgw.plugin.others": "sgw.toml から一緒に書いた、このホストでは入れていないもの: {plugins}。sgw recreate が確認を求める。外すなら sgw plugin remove",

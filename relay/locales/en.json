@@ -476,7 +476,6 @@
   "sgw.plugin.bad_name": "{name} cannot name a plugin: lower-case letters, digits, _ and -, starting with a letter, and not a word sgw or sgw-agent uses already (gw, github, version, an sgw-agent command) or another plugin's name",
   "sgw.plugin.not_listed": "this project's devcontainer.json does not list {file} yet, so a Rebuild would leave the plugin out: run sgw update --apply first",
   "sgw.plugin.taken": "{name} is installed as {spec} already: sgw plugin remove {name} first",
-  "sgw.plugin.one_per_kind": "{plugin} is installed as {other} already. The gateway gives a kind's permissions to one sidecar, so one instance of a kind for now; remove {other} first, or use it",
   "sgw.plugin.installed": "{name}: {spec}, built into the gateway {gw}",
   "sgw.plugin.replaced_edit": "{file} had been changed outside sgw: sgw wrote it again from sgw.toml's [plugins] (a change of your own goes in compose.local.yml)",
   "sgw.plugin.others": "also written from sgw.toml, not installed on this host: {plugins}. sgw recreate asks about them; sgw plugin remove takes one out",

@@ -1500,7 +1500,7 @@ pub async fn check(path: &Path, timing: bool) -> anyhow::Result<i32> {
         r.relay
             .sidecars
             .iter()
-            .filter(|(_, s)| s.builtin.is_some())
+            .filter(|(_, s)| s.kind_name().is_some())
             .map(|(name, s)| {
                 timed(
                     format!("sidecar {name} /verify"),
@@ -1788,13 +1788,13 @@ pub fn redact_test(path: &Path, sidecar: Option<&str>, file: &Path) -> anyhow::R
                 .relay
                 .sidecars
                 .get(n)
-                .filter(|s| s.builtin.is_some())
+                .filter(|s| s.kind_name().is_some())
                 .with_context(|| {
                     let builtins: Vec<&str> = r
                         .relay
                         .sidecars
                         .iter()
-                        .filter(|(_, s)| s.builtin.is_some())
+                        .filter(|(_, s)| s.kind_name().is_some())
                         .map(|(k, _)| k.as_str())
                         .collect();
                     format!(
