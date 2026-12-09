@@ -97,13 +97,13 @@ pub fn socket_of(instance: &str) -> String {
 const PLUGIN_KEY_SINCE: &str = "0.3.2-beta.12";
 
 /// #743: whether the gateway at `pin` reads `plugin:`. The pin of this sgw's own version does
-/// (they are one build); anything unreadable is taken as new.
+/// (they are one build); a pin it cannot read is taken as old: `builtin:` reads on both.
 fn reads_plugin_key(pin: &str) -> bool {
     use crate::version::ver_key;
     pin == env!("CARGO_PKG_VERSION")
         || match (ver_key(pin), ver_key(PLUGIN_KEY_SINCE)) {
             (Some(p), Some(since)) => p >= since,
-            _ => true,
+            _ => false,
         }
 }
 
@@ -1044,5 +1044,6 @@ mod tests {
         assert!(reads_plugin_key(env!("CARGO_PKG_VERSION")));
         assert!(reads_plugin_key("0.3.2-beta.12") && reads_plugin_key("0.3.3"));
         assert!(!reads_plugin_key("0.3.2-beta.10") && !reads_plugin_key("0.2.63"));
+        assert!(!reads_plugin_key("latest") && !reads_plugin_key(""));
     }
 }

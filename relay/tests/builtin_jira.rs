@@ -7081,7 +7081,14 @@ async fn start_two(legacy_server: impl FnOnce(&Path, SocketAddr)) -> Two {
         serve_mock(dc.clone(), false).await,
     );
     let tmp = tempfile::tempdir().unwrap();
-    let (sock_a, sock_b) = (tmp.path().join("jira.sock"), tmp.path().join("old.sock"));
+    // each plugin on its own volume (#743): <root>/<instance>/plugin.sock
+    let (sock_a, sock_b) = (
+        tmp.path().join("jira/plugin.sock"),
+        tmp.path().join("jira-legacy/plugin.sock"),
+    );
+    for s in [&sock_a, &sock_b] {
+        std::fs::create_dir_all(s.parent().unwrap()).unwrap();
+    }
     let listener = sekimore_relay::forge::sidecar::bind(&sock_a).unwrap();
     let server = Server::new("jira", builtin::kind("jira").unwrap(), Some(a.to_string()));
     tokio::spawn(builtin::run(listener, Arc::new(server.plain_http())));
@@ -7094,6 +7101,7 @@ domain_handlers:
   {HOST}: {{ handler: https-relay }}
   {OLD_HOST}: {{ handler: https-relay }}
 relay:
+  plugin_socket_root: {root}
   sidecars:
     jira:
       plugin: jira
@@ -7119,7 +7127,8 @@ relay:
         old-ops: {{ project: OPS, allow: [read, comment] }}
 "#,
         sock_a.display(),
-        sock_b.display()
+        sock_b.display(),
+        root = tmp.path().display()
     );
     let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
         .unwrap()

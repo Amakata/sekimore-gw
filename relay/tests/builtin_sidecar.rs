@@ -676,7 +676,8 @@ fn check_and_redact_test_take_plugin_instances() {
     std::fs::create_dir_all(&state).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     for name in ["echo", "echo-old"] {
-        let sock = dir.path().join(format!("{name}.sock"));
+        let sock = dir.path().join(name).join("plugin.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
         let _guard = rt.enter();
         let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
         let server = Arc::new(Server::new(name, builtin::kind("echo").unwrap(), None));
@@ -686,7 +687,7 @@ fn check_and_redact_test_take_plugin_instances() {
     std::fs::write(
         &config,
         format!(
-            "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {s}\n  sidecars:\n    echo:\n      plugin: echo\n      socket: {d}/echo.sock\n    echo-old:\n      plugin: echo\n      socket: {d}/echo-old.sock\n      redact: {{ mode: secrets, keys: [社員番号] }}\n  project:\n    name: x\n    repos:\n      - {{ name: ExampleOrg/app, mode: read-write }}\n",
+            "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {s}\n  plugin_socket_root: {d}\n  sidecars:\n    echo:\n      plugin: echo\n    echo-old:\n      plugin: echo\n      redact: {{ mode: secrets, keys: [社員番号] }}\n  project:\n    name: x\n    repos:\n      - {{ name: ExampleOrg/app, mode: read-write }}\n",
             s = state.display(),
             d = dir.path().display()
         ),

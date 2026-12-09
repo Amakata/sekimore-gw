@@ -996,7 +996,25 @@ pub const FORGE_RELAYS: &[&str] = &["github"];
 /// #743: where a plugin instance listens when `relay.sidecars.<name>.socket` is not written: on
 /// the volume of its own sgw mounts for it and the gateway (`sgw plugin install`).
 pub fn plugin_socket(name: &str) -> PathBuf {
-    PathBuf::from(format!("/run/sekimore-plugins/{name}/plugin.sock"))
+    plugin_socket_in(Path::new(PLUGIN_SOCKET_ROOT), name)
+}
+
+/// #743: where every plugin's socket volume is mounted in the gateway, one directory per instance.
+pub const PLUGIN_SOCKET_ROOT: &str = "/run/sekimore-plugins";
+
+fn plugin_socket_in(root: &Path, name: &str) -> PathBuf {
+    root.join(name).join("plugin.sock")
+}
+
+/// #743: the root a plugin's socket is held under: [`PLUGIN_SOCKET_ROOT`], or in a test build
+/// `relay.plugin_socket_root` (a directory the test can make).
+fn plugin_socket_root(relay: &RelayConfig) -> PathBuf {
+    #[cfg(feature = "test-hooks")]
+    if let Some(r) = &relay.plugin_socket_root {
+        return r.clone();
+    }
+    let _ = relay;
+    PathBuf::from(PLUGIN_SOCKET_ROOT)
 }
 
 /// #743: a plugin instance's socket and resources, where `config.yml` leaves them out: the
@@ -1004,13 +1022,14 @@ pub fn plugin_socket(name: &str) -> PathBuf {
 /// two instances of one kind never claim one resource. Done when the file is read, so every
 /// reader of the configuration sees them.
 fn fill_plugin_defaults(relay: &mut RelayConfig) {
+    let root = plugin_socket_root(relay);
     for (name, s) in relay.sidecars.iter_mut() {
         // a forge relay is not a plugin, and is told so where it is checked
         if s.plugin.is_none() || !SidecarConfig::is_command(name) {
             continue;
         }
         if s.socket.as_os_str().is_empty() {
-            s.socket = plugin_socket(name);
+            s.socket = plugin_socket_in(&root, name);
         }
         if s.resources.is_empty() {
             s.resources = vec![name.clone()];
@@ -1383,8 +1402,46 @@ fn validate_sidecars(
             .map_err(|e| ConfigError::Invalid(format!("relay.redact: {e}")))?;
     }
     let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+    // #743: one socket is one sidecar: another listening there would answer as it, and be sent
+    // its credentials
+    let mut sockets: BTreeMap<PathBuf, &str> = BTreeMap::new();
+    let root = plugin_socket_root(relay);
     for (name, s) in &relay.sidecars {
         s.validate(name, domains)?;
+        // compared as paths, `.` and `..` taken out (`/a/./b`, `/a/x/../b`)
+        let mut at = PathBuf::new();
+        for c in s.socket.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    at.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => at.push(c),
+            }
+        }
+        if let Some(other) = sockets.insert(at, name) {
+            return Err(ConfigError::Invalid(format!(
+                "relay.sidecars: {other} and {name} have one socket ({}); each sidecar listens on its own",
+                s.socket.display()
+            )));
+        }
+        // #743: a plugin's socket is on the volume sgw mounts for it alone, in the gateway and in
+        // its own container: anywhere else (the shared sidecar volume) another can bind it
+        if s.plugin.is_some() && SidecarConfig::is_command(name) {
+            let own = root.join(name);
+            if !s.socket.starts_with(&own)
+                || s.socket
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "relay.sidecars.{name}: socket {} is not on the plugin's own volume; leave socket out (it is {}) or put it under {}/",
+                    s.socket.display(),
+                    plugin_socket_in(&root, name).display(),
+                    own.display()
+                )));
+            }
+        }
         if !SidecarConfig::is_command(name) {
             continue;
         }
@@ -1669,6 +1726,11 @@ pub struct RelayConfig {
     #[cfg(feature = "test-hooks")]
     #[serde(default)]
     pub upstream_local_roots: BTreeMap<String, PathBuf>,
+    /// Test only (#743): the root plugin sockets are held under, in place of
+    /// `/run/sekimore-plugins`
+    #[cfg(feature = "test-hooks")]
+    #[serde(default)]
+    pub plugin_socket_root: Option<PathBuf>,
 }
 
 fn d_signed_tags() -> bool {
@@ -4688,7 +4750,7 @@ mod upstream_body_tests {
         assert_eq!(r.project.granted_commands(), vec!["echo-old:ping"]);
         // written out, the same
         p(&body(
-            "    echo: { plugin: echo, socket: /run/x/e.sock, resources: [echo] }\n    echo-old: { plugin: echo, resources: [echo-old] }\n",
+            "    echo: { plugin: echo, socket: /run/sekimore-plugins/echo/plugin.sock, resources: [echo] }\n    echo-old: { plugin: echo, resources: [echo-old] }\n",
             "",
         ))
         .unwrap()
@@ -4725,6 +4787,32 @@ mod upstream_body_tests {
                 "plugin \"notes\" is not a built-in sidecar of this gateway",
             ),
             ("    github: { plugin: echo }\n", "builtin, plugin, host"),
+            // one socket is one sidecar: another there would answer as it, with its credentials
+            (
+                "    echo: { plugin: echo }\n    echo-old: { plugin: echo, socket: /run/sekimore-plugins/echo/plugin.sock }\n",
+                "echo and echo-old have one socket (/run/sekimore-plugins/echo/plugin.sock)",
+            ),
+            (
+                "    echo: { builtin: echo, socket: /run/x/s.sock, resources: [echo] }\n    notes: { socket: /run/x/s.sock, resources: [notes] }\n",
+                "echo and notes have one socket",
+            ),
+            (
+                "    echo: { builtin: echo, socket: /run/x/s.sock, resources: [echo] }\n    notes: { socket: /run/x/./y/../s.sock, resources: [notes] }\n",
+                "echo and notes have one socket",
+            ),
+            // a plugin's socket is on its own volume
+            (
+                "    echo-old: { plugin: echo, socket: /run/sekimore-sidecars/echo-old.sock }\n",
+                "relay.sidecars.echo-old: socket /run/sekimore-sidecars/echo-old.sock is not on the plugin's own volume; leave socket out (it is /run/sekimore-plugins/echo-old/plugin.sock)",
+            ),
+            (
+                "    echo-old: { plugin: echo, socket: /run/sekimore-plugins/echo/plugin.sock }\n",
+                "is not on the plugin's own volume",
+            ),
+            (
+                "    echo-old: { plugin: echo, socket: /run/sekimore-plugins/echo-old/../echo/plugin.sock }\n",
+                "is not on the plugin's own volume",
+            ),
         ] {
             let e = p(&body(sidecars, ""))
                 .unwrap()
