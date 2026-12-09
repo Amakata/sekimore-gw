@@ -9449,7 +9449,9 @@ fn foreign_volumes_are_one_warning_and_quiet_once_adopted_until_they_change() {
     assert!(!stderr.contains("sgw volumes adopt records"), "{stderr}");
     // the command that clears left-over containers, with the real project, never -v
     assert!(
-        stderr.contains("(docker compose -p other_devcontainer down; never -v), then run sgw volumes adopt"),
+        stderr.contains(
+            "(docker compose -p other_devcontainer down; never -v), then run sgw volumes adopt"
+        ),
         "{stderr}"
     );
     let (code, stdout, stderr) = run(&["volumes", "adopt"], &users);
@@ -9465,7 +9467,9 @@ fn foreign_volumes_are_one_warning_and_quiet_once_adopted_until_they_change() {
     let (_, _, stderr) = run(&["check"], &fail);
     assert_eq!(warns(&stderr), 1, "{stderr}");
     assert_eq!(
-        stderr.matches("; docker could not say which containers mount it)").count(),
+        stderr
+            .matches("; docker could not say which containers mount it)")
+            .count(),
         3,
         "{stderr}"
     );
@@ -9506,7 +9510,11 @@ fn foreign_volumes_are_one_warning_and_quiet_once_adopted_until_they_change() {
         })
         .unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("other_devcontainer", "forged_devcontainer")).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("other_devcontainer", "forged_devcontainer"),
+    )
+    .unwrap();
     let (_, _, stderr) = run(&["check"], &[]);
     assert_eq!(warns(&stderr), 1, "{stderr}");
     assert!(
@@ -9515,7 +9523,10 @@ fn foreign_volumes_are_one_warning_and_quiet_once_adopted_until_they_change() {
     );
     let (code, stdout, stderr) = run(&["volumes", "adopt", "--approve", &hash], &[]);
     assert_eq!(code, Some(1), "{stdout}{stderr}");
-    assert!(stderr.contains("is not one sgw signed: nothing was adopted"), "{stderr}");
+    assert!(
+        stderr.contains("is not one sgw signed: nothing was adopted"),
+        "{stderr}"
+    );
     assert!(!stdout.contains("Volumes of "), "nothing asked: {stdout}");
 }
 
@@ -9532,9 +9543,15 @@ fn volumes_adopt_asks_on_a_terminal() {
     };
     let (shown, stderr, code) = in_terminal(cmd(&["volumes", "adopt"]), "n\n");
     assert_eq!(code, Some(1), "{shown}{stderr}");
-    assert!(shown.contains("  pnpm-store-app (other_devcontainer)"), "{shown}");
+    assert!(
+        shown.contains("  pnpm-store-app (other_devcontainer)"),
+        "{shown}"
+    );
     assert!(shown.contains("Adopt them? [y/N]"), "{shown}");
-    assert!(stderr.contains("Not adopted: nothing was done."), "{stderr}");
+    assert!(
+        stderr.contains("Not adopted: nothing was done."),
+        "{stderr}"
+    );
     let out = cmd(&["check"]).output().unwrap();
     assert!(text(&out).1.contains("WARN:"));
     let (shown, stderr, code) = in_terminal(cmd(&["volumes", "adopt"]), "y\n");
