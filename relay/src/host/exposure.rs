@@ -140,6 +140,193 @@ pub fn program_findings(docker: Option<&DockerBin>, judge: &Judge) -> Vec<String
     out
 }
 
+/// #814: Docker Desktop's settings files under a home, the current one first. Where Docker
+/// Desktop keeps them and the key's name are from Docker Desktop 4.x as remembered, not from a
+/// specification: `settings-store.json` (4.34 and later) spells it `FilesharingDirectories`,
+/// the older `settings.json` `filesharingDirectories`; either is read, the case ignored.
+fn desktop_settings_files(home: &Path) -> [PathBuf; 2] {
+    let dir = home.join("Library/Group Containers/group.com.docker");
+    [dir.join("settings-store.json"), dir.join("settings.json")]
+}
+
+/// What Docker Desktop shares with containers when its settings name nothing: the home's parent
+/// among them.
+const DESKTOP_DEFAULT_SHARES: &str = "/Users, /Volumes, /private, /tmp, /var/folders";
+
+/// #814: Docker Desktop's File sharing list, as its settings file says.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileSharing {
+    /// not a Mac: there is no such setting to read
+    NotDesktop,
+    /// no settings file in any home (another engine, or Docker Desktop never started)
+    NoFile(PathBuf),
+    /// the file, and what it lists
+    Listed(PathBuf, Vec<String>),
+    /// the file sets no list: Docker Desktop shares its default
+    Default(PathBuf),
+    /// the file, and why its list could not be read
+    Unreadable(PathBuf, String),
+}
+
+/// The list in a settings file's text: Ok(None) the file has no list; Err what is wrong.
+pub fn parse_file_sharing(text: &str) -> Result<Option<Vec<String>>, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("not JSON ({e})"))?;
+    let obj = v.as_object().ok_or("not a JSON object")?;
+    let Some((key, list)) = obj
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("filesharingDirectories"))
+    else {
+        return Ok(None);
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| format!("{key} is not a list"))?;
+    list.iter()
+        .map(|e| {
+            e.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("{key} holds something other than a path"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// The entries of `shares` that hold one of `homes`: the home itself or a directory above it.
+pub fn covering(shares: &[String], homes: &[PathBuf]) -> Vec<String> {
+    shares
+        .iter()
+        .filter(|s| {
+            let p = Path::new(s.as_str());
+            p.is_absolute()
+                && homes
+                    .iter()
+                    .any(|h| h.starts_with(p) || canon(h).starts_with(canon(p)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether this host is a Mac, where Docker Desktop's File sharing is read. The tests choose
+/// (`SGW_TEST_DESKTOP_MAC`: 1 a Mac, anything else not), so a Mac running them never reads its
+/// own settings.
+fn desktop_mac() -> bool {
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var_os("SGW_TEST_DESKTOP_MAC") {
+        return v == "1";
+    }
+    cfg!(target_os = "macos")
+}
+
+/// #814: Docker Desktop's File sharing on this host, from the first home that has its settings.
+pub fn file_sharing(homes: &[PathBuf]) -> FileSharing {
+    if !desktop_mac() {
+        return FileSharing::NotDesktop;
+    }
+    let Some(first) = homes.first() else {
+        return FileSharing::NotDesktop;
+    };
+    let Some(file) = homes
+        .iter()
+        .flat_map(|h| desktop_settings_files(h))
+        .find(|f| f.exists())
+    else {
+        let [current, _] = desktop_settings_files(first);
+        return FileSharing::NoFile(current);
+    };
+    match std::fs::read_to_string(&file)
+        .map_err(|e| e.to_string())
+        .and_then(|t| parse_file_sharing(&t))
+    {
+        Ok(Some(list)) => FileSharing::Listed(file, list),
+        Ok(None) => FileSharing::Default(file),
+        Err(why) => FileSharing::Unreadable(file, why),
+    }
+}
+
+/// How far a [`file_sharing_said`] goes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Level {
+    /// the settings file leaves the home out (a hint: dev can write that file)
+    Ok,
+    /// the home is shared, or may be
+    Warn,
+    /// nothing to read
+    Skip,
+}
+
+/// #814: what `sgw verify` says of `sharing`, for `homes`.
+pub fn file_sharing_said(sharing: &FileSharing, homes: &[PathBuf]) -> (Level, String) {
+    let home = homes
+        .first()
+        .map(|h| h.display().to_string())
+        .unwrap_or_default();
+    let warn = |file: &Path, entries: &str| {
+        (
+            Level::Warn,
+            tf(
+                "sgw.exposure.file_sharing",
+                &[
+                    ("entries", entries),
+                    ("home", &home),
+                    ("file", &file.display().to_string()),
+                ],
+            ),
+        )
+    };
+    match sharing {
+        FileSharing::NotDesktop => (
+            Level::Skip,
+            "not a Mac: Docker Desktop's File sharing is read on macOS".into(),
+        ),
+        FileSharing::NoFile(f) => (
+            Level::Skip,
+            format!(
+                "no Docker Desktop settings at {} (another engine, or Docker Desktop not started yet)",
+                f.display()
+            ),
+        ),
+        FileSharing::Default(f) => warn(
+            f,
+            &format!("no list set, so Docker Desktop's default ({DESKTOP_DEFAULT_SHARES})"),
+        ),
+        FileSharing::Unreadable(f, why) => warn(
+            f,
+            &format!(
+                "a list sgw cannot read ({why}); Docker Desktop's default is {DESKTOP_DEFAULT_SHARES}"
+            ),
+        ),
+        FileSharing::Listed(f, list) => {
+            let hold = covering(list, homes);
+            if !hold.is_empty() {
+                return warn(f, &hold.join(", "));
+            }
+            let listed = if list.is_empty() {
+                "nothing".to_string()
+            } else {
+                list.join(", ")
+            };
+            (
+                Level::Ok,
+                format!(
+                    "Docker Desktop shares {listed}, none of which holds your home {home}. Read \
+                     from {}, which is in your home and the dev container can write: a hint, not \
+                     proof",
+                    f.display()
+                ),
+            )
+        }
+    }
+}
+
+/// #814: the warning for `sgw check`, or None when the home is left out or nothing was read.
+pub fn file_sharing_warning() -> Option<String> {
+    let homes = Judge::here().homes;
+    match file_sharing_said(&file_sharing(&homes), &homes) {
+        (Level::Warn, w) => Some(w),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,5 +459,52 @@ mod tests {
         );
         let said = program_findings(Some(&bin(false)), &judge(&home));
         assert!(!said.iter().any(|l| l.starts_with("docker")), "{said:?}");
+    }
+
+    /// #814: the list under either spelling of the key; none is the default; anything else is
+    /// said as unreadable.
+    #[test]
+    fn the_file_sharing_list_is_read_under_either_spelling() {
+        let list = |l: &[&str]| Ok(Some(l.iter().map(|s| s.to_string()).collect()));
+        assert_eq!(
+            parse_file_sharing(r#"{"FilesharingDirectories":["/Users","/tmp"]}"#),
+            list(&["/Users", "/tmp"])
+        );
+        assert_eq!(
+            parse_file_sharing(r#"{"filesharingDirectories":[]}"#),
+            list(&[])
+        );
+        assert_eq!(parse_file_sharing(r#"{"AutoStart":true}"#), Ok(None));
+        for bad in [
+            "",
+            "[]",
+            r#"{"FilesharingDirectories":"/Users"}"#,
+            r#"{"FilesharingDirectories":[1]}"#,
+        ] {
+            assert!(parse_file_sharing(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// #814: the home itself, or any directory above it, holds it; one inside it does not.
+    #[test]
+    fn a_share_holds_the_home_when_it_is_the_home_or_above_it() {
+        let homes = [PathBuf::from("/Users/me")];
+        let shares: Vec<String> = [
+            "/",
+            "/Users",
+            "/Users/",
+            "/Users/me",
+            "/Users/me/src/p",
+            "/Users/meg",
+            "/private",
+            "relative",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(
+            covering(&shares, &homes),
+            vec!["/", "/Users", "/Users/", "/Users/me"]
+        );
     }
 }

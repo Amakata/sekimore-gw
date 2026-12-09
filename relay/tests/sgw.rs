@@ -448,6 +448,8 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         // #800: sgw judged as if it were root's, as install.sh puts it: the built one is in
         // target/, which is the user's
         .env("SGW_TEST_EXE", "/usr/bin/env")
+        // #814: never the File sharing of a Mac running these tests; `desktop_settings` sets one
+        .env("SGW_TEST_DESKTOP_MAC", "0")
         .env_remove("SGW_DOCKER")
         .env_remove("SGW_DOCKER_HOST")
         .env_remove("DOCKER_HOST")
@@ -2650,6 +2652,114 @@ fn check_warns_when_sgw_is_where_it_can_be_replaced() {
         assert!(stderr.contains("WARNING: this sgw"), "{stderr}");
         assert!(stderr.contains("is yours"), "{stderr}");
     }
+}
+
+/// #814: a home with Docker Desktop's settings file in it, `text` its content (None: no file).
+fn desktop_home(f: &Fixture, name: &str, file: &str, text: Option<&str>) -> PathBuf {
+    let home = f._tmp.path().join(name).join("me");
+    let dir = home.join("Library/Group Containers/group.com.docker");
+    std::fs::create_dir_all(&dir).unwrap();
+    if let Some(t) = text {
+        std::fs::write(dir.join(file), t).unwrap();
+    }
+    home
+}
+
+/// #814: Docker Desktop's File sharing, read from a fake settings file. The home's parent
+/// listed (or no list: the default) warns in `verify` and `check`, naming the entry, how to
+/// narrow it and the file; a list of project folders passes, said as a hint; no file is a skip.
+#[test]
+fn verify_and_check_warn_when_docker_desktop_shares_the_home() {
+    let title = "host: Docker Desktop's File sharing leaves your home out (#814)";
+    let f = fixture();
+    let run = |home: &Path, cmd: &str| {
+        let out = sgw(&f, &[cmd])
+            .env("HOME", home)
+            .env("SGW_TEST_DESKTOP_MAC", "1")
+            .output()
+            .unwrap();
+        text(&out)
+    };
+    let section = |stdout: &str| -> String {
+        // a passing or skipped item is one line
+        if let Some(l) = stdout
+            .lines()
+            .find(|l| l.contains(title) && !l.starts_with("=="))
+        {
+            return l.to_string();
+        }
+        let at = stdout
+            .find(&format!("== {title}"))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        let s = &stdout[at..];
+        s[..s.find("\n\n").unwrap_or(s.len())].to_string()
+    };
+
+    // the home's parent, in the current file's spelling
+    let users = f._tmp.path().join("shared");
+    let listed = format!(
+        r#"{{"AutoStart":false,"FilesharingDirectories":["{}","/private","/var/folders"]}}"#,
+        users.display()
+    );
+    let home = desktop_home(&f, "shared", "settings-store.json", Some(&listed));
+    let (stdout, _) = run(&home, "verify");
+    let s = section(&stdout);
+    assert!(
+        s.contains("WARN: WARNING: Docker Desktop's File sharing covers your home"),
+        "{s}"
+    );
+    assert!(s.contains(&format!("({})", users.display())), "{s}");
+    assert!(
+        !s.contains(", /private"),
+        "only the entry that holds the home: {s}"
+    );
+    assert!(s.contains("Settings → Resources → File sharing"), "{s}");
+    assert!(s.contains("settings-store.json"), "{s}");
+    assert!(!s.contains("FAIL"), "a warning: {s}");
+    let (_, stderr) = run(&home, "check");
+    assert!(
+        stderr.contains("WARNING: Docker Desktop's File sharing covers your home")
+            && stderr.contains(&users.display().to_string()),
+        "{stderr}"
+    );
+
+    // the older file, with no list: Docker Desktop's default, which holds /Users
+    let home = desktop_home(
+        &f,
+        "default",
+        "settings.json",
+        Some(r#"{"autoStart":true}"#),
+    );
+    let (stdout, _) = run(&home, "verify");
+    let s = section(&stdout);
+    assert!(
+        s.contains("no list set, so Docker Desktop's default (/Users"),
+        "{s}"
+    );
+    assert!(s.contains("settings.json"), "{s}");
+
+    // narrowed to the project folders: OK, and said to be read from a file dev can write
+    let narrowed = format!(
+        r#"{{"filesharingDirectories":["{}","/private","/var/folders"]}}"#,
+        f.project.display()
+    );
+    let home = desktop_home(&f, "narrowed", "settings.json", Some(&narrowed));
+    let (stdout, _) = run(&home, "verify");
+    assert!(
+        stdout.lines().any(|l| l == format!("OK   {title}")),
+        "{stdout}"
+    );
+    let (_, stderr) = run(&home, "check");
+    assert!(!stderr.contains("File sharing"), "{stderr}");
+
+    // no settings file: nothing to read, skipped (never OK)
+    let home = desktop_home(&f, "none", "settings.json", None);
+    let (stdout, _) = run(&home, "verify");
+    let s = section(&stdout);
+    assert!(s.contains("no Docker Desktop settings at"), "{s}");
+    assert!(!s.contains("OK"), "{s}");
+    let (_, stderr) = run(&home, "check");
+    assert!(!stderr.contains("File sharing"), "{stderr}");
 }
 
 /// #800: `sgw verify` has an item for it: OK when sgw is root's, a warning (not a failure)

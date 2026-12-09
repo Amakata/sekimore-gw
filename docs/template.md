@@ -288,6 +288,24 @@ What it does not protect:
 - Linux has no Keychain here: the key is a file dev can read, so the approvals do not hold
   against a dev that is already hostile
 
+### Narrow Docker Desktop's File sharing
+
+What dev can mount is what Docker Desktop shares: Settings → Resources → File sharing. The
+default list has `/Users`, so dev reaches your whole home (#814). Narrow it:
+
+1. Remove `/Users` (and any other entry that is your home or above it)
+2. Add the folders your projects are in, for example `~/src`. A project outside them does not start
+3. Keep `/private`, `/tmp` and `/var/folders` if you like: Docker Desktop and the dev container
+   build use them, and they are not your home
+4. Apply & restart
+
+- The setting is Docker Desktop's, for every container on this Mac, not only sgw's
+- dev still reaches the shared project folders, and with them each project's `.devcontainer`
+- `sgw check` and `sgw verify` warn while the list holds your home. They read it from Docker
+  Desktop's settings file (`~/Library/Group Containers/group.com.docker/settings-store.json`), which
+  is in your home: dev can rewrite that file, so a pass there is a hint, not proof. Check the list
+  in Docker Desktop itself
+
 ### sgw lives outside your home
 
 What sgw checks on the host (approvals, the approved configuration, the Keychain, which docker

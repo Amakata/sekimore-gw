@@ -63,46 +63,51 @@ You need:
    Name the release: until a stable 0.3 is out, `releases/latest/` serves 0.2's script, which
    installs into `~/.local/bin`. An older `sgw` in `~/.local/bin`: remove it afterwards (the
    script names it).
-2. Write the template into your repository (a new directory: `sgw init --devcontainer my-project`):
+2. On Docker Desktop (macOS): Settings → Resources → File sharing, remove `/Users` and add only
+   the folders your projects are in (`/private`, `/tmp` and `/var/folders` may stay), then Apply &
+   restart. A privileged dev container can mount any shared folder, so with `/Users` there it
+   reads and writes your whole home ([why](docs/template.md#narrow-docker-desktops-file-sharing)).
+   The setting is Docker Desktop's, for every container; `sgw verify` warns while it holds your home
+3. Write the template into your repository (a new directory: `sgw init --devcontainer my-project`):
    ```bash
    cd your-project
    sgw init --devcontainer
    ```
-3. Fill in the minimum. `.devcontainer/.env`: `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` (and the
+4. Fill in the minimum. `.devcontainer/.env`: `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` (and the
    committer pair). `DEVCONTAINER_ID`, the project's name, is set by `sgw init` from the directory's name
    (or `--name`); keep it unique on this host. `.devcontainer/config/config.yml`: `allow_domains`,
    `relay.project.repos`, `relay.project.permissions`.
    [config.sample.yml](config/config.sample.yml) explains every other key
-4. Quit VS Code completely, then start it with `sgw open`. Choose "Reopen in Container":
+5. Quit VS Code completely, then start it with `sgw open`. Choose "Reopen in Container":
    ```bash
    sgw open
    ```
    ⚠️ Always `sgw open`: it keeps your ssh-agent out of the container
-5. Approve the configuration, in a host terminal. The gateway runs only a `config.yml` approved on
+6. Approve the configuration, in a host terminal. The gateway runs only a `config.yml` approved on
    this host: on the first start it allows no domain and runs no relay. This shows the file and asks:
    ```bash
    sgw restart
    ```
    Do it again after each change to `config.yml`: a save applies nothing ([docs/template.md](docs/template.md#configyml-is-a-request))
-6. Unlock the secret store, in a host terminal, with VS Code left running. The first run sets
+7. Unlock the secret store, in a host terminal, with VS Code left running. The first run sets
    the passphrase; later runs ask for it (`sgw keychain-set` stops the asking):
    ```bash
    sgw unlock
    ```
-7. Log in to GitHub, once. The token goes into the secret store:
+8. Log in to GitHub, once. The token goes into the secret store:
    ```bash
    sgw login
    ```
-8. Check:
+9. Check:
    ```bash
    sgw verify
    ```
-9. Try it, in the dev container's terminal:
-   ```bash
-   sgw-agent whoami            # the permissions: pr:create … and no pr:merge
-   sgw-agent pr merge --number 1
-   # sgw-agent: denied: pr:merge is not allowed by policy
-   ```
+10. Try it, in the dev container's terminal:
+    ```bash
+    sgw-agent whoami            # the permissions: pr:create … and no pr:merge
+    sgw-agent pr merge --number 1
+    # sgw-agent: denied: pr:merge is not allowed by policy
+    ```
 
 ## Settings
 

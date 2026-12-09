@@ -100,6 +100,13 @@ pub const ITEMS: &[Item] = &[
         run: host_programs,
     },
     Item {
+        name: "desktop_file_sharing",
+        title: "host: Docker Desktop's File sharing leaves your home out (#814)",
+        edges: &[],
+        applies: always,
+        run: desktop_file_sharing,
+    },
+    Item {
         name: "webui_loopback",
         title: "host: the gateway's Web UI is published on loopback only",
         edges: &["operator.webui"],
@@ -251,6 +258,20 @@ fn host_programs(ctx: &mut Ctx) -> anyhow::Result<()> {
     }
     if !said {
         ctx.ok("sgw is root's alone; docker and the tools it runs are outside the home");
+    }
+    Ok(())
+}
+
+/// #814: Docker Desktop's File sharing, read from its settings file in the home. The home (or a
+/// directory above it) shared warns; a list that leaves it out passes, said as the hint it is:
+/// dev can write that file.
+fn desktop_file_sharing(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::exposure::{file_sharing, file_sharing_said, Level};
+    let homes = super::docker_bin::Judge::here().homes;
+    match file_sharing_said(&file_sharing(&homes), &homes) {
+        (Level::Ok, s) => ctx.ok(&s),
+        (Level::Warn, s) => ctx.warn(&s),
+        (Level::Skip, s) => ctx.skip(&s),
     }
     Ok(())
 }
