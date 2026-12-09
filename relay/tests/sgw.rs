@@ -10280,6 +10280,11 @@ fn in_terminal(mut c: Command, answer: &str) -> (String, String, Option<i32>) {
         )
     };
     assert_eq!(r, 0, "openpty");
+    // not inherited by what other tests spawn meanwhile: the terminal would stay open in them
+    for fd in [m, s] {
+        // SAFETY: fcntl on a descriptor this function owns
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
     // SAFETY: both were just opened, and nothing else owns them
     let mut master = unsafe { std::fs::File::from_raw_fd(m) };
     let slave = unsafe { OwnedFd::from_raw_fd(s) };
