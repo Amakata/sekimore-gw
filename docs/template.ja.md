@@ -291,6 +291,17 @@ sgw 自体、その設定と状態、シェルの起動ファイルが dev か�
   書き換えられたら、root の sgw も Keychain の項目も守られない: あなたとして動くものは `/usr/bin/security` で
   確認なしに Keychain の項目を読める。大事なときは `/usr/local/bin/sgw` をパスで実行し、信用できない dev を
   動かしたあとは rc ファイルを確かめる
+- sgw がホストで動かすプログラムはシステムのパスで動かし、`PATH` からは探さない（#799）: docker（#790）、
+  `sgw open` の `/bin/bash` とシステムのツール、`sgw web` の `open` / `xdg-open`、`sgw verify` の `ssh-add` と
+  `pgrep`。VS Code は macOS では `/Applications` のアプリ（`code` CLI はその中）、Linux では `/usr/bin/code`
+  など。ホームの中のものは、ホストで `SEKIMORE_VSCODE_APP`（macOS）か `SEKIMORE_VSCODE_CODE`（Linux）で
+  名指ししない限り動かさない
+- sgw が動かさないもの: VS Code の Dev Containers 拡張は、自分で見つけた `docker` と `docker compose`
+  （VS Code の `PATH`、または設定 `dev.containers.dockerPath`）で、あなたの `~/.docker` の設定のまま dev
+  コンテナを作って起動する。CLI プラグイン（`~/.docker/cli-plugins`、`cliPluginsExtraDirs`）、資格情報ヘルパー、
+  いまのコンテキスト。どれもホームの中にあって dev が書け、sgw の手は届かない。信頼できない dev が動いたあとは、
+  次の Rebuild Container の前に `~/.docker/config.json`、`~/.docker/cli-plugins`、`PATH` 上のホームの
+  ディレクトリを確かめる
 - Linux では privileged の dev はホストの root: ホストに dev から届かないものはない
 
 ゲートウェイの Web UI の「承認」タブは、これを閲覧のみで示す。プロジェクトごとに、sgw が最後に見た sgw の

@@ -331,6 +331,19 @@ files are out of dev's reach. On Docker Desktop they are not all out of reach (#
   items are not protected either: what runs as you reads the Keychain items through
   `/usr/bin/security` without being asked. Run `/usr/local/bin/sgw` by its path when it
   matters, and read your rc files after a dev you do not trust has run
+- sgw runs the programs it needs on the host by their system paths, never from `PATH` (#799):
+  docker (#790), `/bin/bash` and the system's tools for `sgw open`, `open` / `xdg-open` for
+  `sgw web`, `ssh-add` and `pgrep` for `sgw verify`. VS Code is the app in `/Applications` on
+  macOS (its `code` CLI is inside it), `/usr/bin/code` or the like on Linux; one in your home is
+  refused unless you name it on the host with `SEKIMORE_VSCODE_APP` (macOS) or
+  `SEKIMORE_VSCODE_CODE` (Linux)
+- What sgw does not run: VS Code's Dev Containers extension builds and starts the dev container
+  with a `docker` and `docker compose` of its own, found on VS Code's `PATH` (or its
+  `dev.containers.dockerPath` setting), with your `~/.docker` configuration: CLI plugins
+  (`~/.docker/cli-plugins`, `cliPluginsExtraDirs`), credential helpers and the current context.
+  All of that is in your home, where dev can write it, and out of sgw's control. After a dev you
+  do not trust has run, check `~/.docker/config.json`, `~/.docker/cli-plugins` and the
+  directories of your home on `PATH` before the next Rebuild Container
 - On Linux a privileged dev is root on the host: nothing on the host is out of its reach
 
 The gateway's Web UI shows them read only, in its Approvals tab: per project, the settings sgw last

@@ -338,12 +338,14 @@ pub fn web(docker: &Docker) -> anyhow::Result<i32> {
     let port = docker.port(GATEWAY, 8080)?;
     let url = format!("http://127.0.0.1:{port}");
     println!("{url}");
-    for opener in ["open", "xdg-open"] {
-        if let Ok(st) = std::process::Command::new(opener).arg(&url).status() {
-            if st.success() {
-                return Ok(0);
-            }
-        }
+    // #799: the system's opener by its path, never one on PATH
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Ok(mut c) = super::sysbin::command(opener) {
+        let _ = c.arg(&url).status();
     }
     Ok(0)
 }

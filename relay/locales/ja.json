@@ -468,6 +468,8 @@
   "sgw.open.store_unlocked": "秘密ストア: 解錠済み",
   "sgw.open.store_locked": "秘密ストア: {state} — ここで解錠します（中断しても後から sgw unlock）",
   "sgw.open.store_left_locked": "解錠していません。後で sgw unlock を実行してください",
+  "sgw.open.vscode_refused": "この VS Code は動かしません: {why}。そこにあるプログラムは dev コンテナが置き換えられます（#799）。VS Code を /Applications（macOS）かディストリビューションのパッケージで入れるか、ホストで {env}={path} と名指ししてください",
+  "sgw.open.vscode_unprotected": "警告: {env} が指す {path} は dev コンテナが置き換えられます: {why}（#799）",
   "sgw.open.next_hdr": "次:",
   "sgw.open.next_reopen": "「Dev Containers: Reopen in Container」",
   "sgw.open.next_approve": "sgw restart（config.yml を承認する。それまでゲートウェイはどのドメインも許可しない）",

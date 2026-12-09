@@ -2,12 +2,12 @@
 //!
 //! The launchd dance (`vscode.sh`: unset `SSH_AUTH_SOCK` in launchd, start the app directly
 //! rather than through `open`, check the app's environment afterwards, and put it back before a
-//! Docker Desktop restart) is macOS-specific and long. It is embedded here as it is and run with
-//! bash, so `sgw` is one binary without porting it line by line; the port waits for the day
-//! `open` has to differ per target (a sandbox is reached with Remote-SSH, not this).
+//! Docker Desktop restart) is macOS-specific and long. It is embedded here as it is and run by
+//! the system's bash with the system's PATH (#799), so `sgw` is one binary without porting it
+//! line by line; the port waits for the day `open` has to differ per target (a sandbox is
+//! reached with Remote-SSH, not this). VS Code itself is found here, never on PATH.
 
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
@@ -22,20 +22,55 @@ pub fn run(docker: &Docker, project_root: &Path, mode: Option<&str>) -> anyhow::
         println!("{}", t("sgw.open.title"));
         println!();
     }
-    let dir = tempfile_dir()?;
-    let script = dir.join("vscode.sh");
-    std::fs::write(&script, VSCODE_SH).context("write the embedded vscode.sh")?;
-    let mut cmd = Command::new("bash");
-    cmd.arg(&script);
+    // #799: the system's bash, the script as an argument (no file in a temporary directory, which
+    // on macOS is under /var/folders, shared with containers), the system's PATH
+    let mut cmd = super::sysbin::command("bash").map_err(anyhow::Error::msg)?;
+    cmd.arg("-c").arg(VSCODE_SH).arg("vscode.sh");
     if let Some(m) = mode {
         cmd.arg(m);
     }
-    // the script finds the project through this (its own location is a temporary directory)
     cmd.env("SGW_OPEN_ROOT", project_root);
     // the script's hints then name sgw's commands, not the mise tasks
     cmd.env("SGW_CLI", "1");
-    let st = cmd.status().context("run bash vscode.sh")?;
-    let _ = std::fs::remove_dir_all(&dir);
+    // VS Code gets the operator's PATH back: its Dev Containers extension runs docker from it
+    cmd.env(
+        "SGW_USER_PATH",
+        std::env::var_os("PATH").unwrap_or_default(),
+    );
+    let judge = super::docker_bin::Judge::here();
+    let explicit = std::env::var_os(VSCODE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    match choose_vscode(explicit.as_deref(), &vscode_candidates(), &judge) {
+        Ok(Some((p, how))) => {
+            if explicit.is_some() {
+                if let Some(why) = judge.untrusted(&p) {
+                    eprintln!(
+                        "{}",
+                        tf(
+                            "sgw.open.vscode_unprotected",
+                            &[
+                                ("path", &p.display().to_string()),
+                                ("why", &why),
+                                ("env", VSCODE_ENV)
+                            ]
+                        )
+                    );
+                }
+            }
+            cmd.env("SGW_VSCODE", p).env("SGW_VSCODE_HOW", how);
+        }
+        Ok(None) => {
+            cmd.env_remove("SGW_VSCODE");
+        }
+        // only launching runs it; the reports go on without it
+        Err(e) if mode.is_none() => anyhow::bail!(e),
+        Err(e) => {
+            eprintln!("{e}");
+            cmd.env_remove("SGW_VSCODE");
+        }
+    }
+    let st = cmd.status().context("run vscode.sh")?;
     let code = st.code().unwrap_or(1);
     if mode.is_some() || code != 0 {
         return Ok(code);
@@ -79,23 +114,114 @@ pub fn run(docker: &Docker, project_root: &Path, mode: Option<&str>) -> anyhow::
     Ok(0)
 }
 
-/// A private directory for the script: 0700, under the system's temporary directory.
-fn tempfile_dir() -> anyhow::Result<std::path::PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let base = std::env::temp_dir();
-    let dir = base.join(format!("sgw-open-{}", std::process::id()));
-    // a run that died before its cleanup, with this pid reused since
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(false)
-        .create(&dir)
-        .with_context(|| format!("create {}", dir.display()))?;
-    Ok(dir)
+/// #799: where VS Code is looked for: on macOS the app (its `code` CLI is inside it, at
+/// `Contents/Resources/app/bin/code`), elsewhere the `code` CLI. Never PATH, never the home.
+#[cfg(target_os = "macos")]
+const VSCODE_CANDIDATES: &[&str] = &[
+    "/Applications/Visual Studio Code.app",
+    "/Applications/Visual Studio Code - Insiders.app",
+];
+#[cfg(not(target_os = "macos"))]
+const VSCODE_CANDIDATES: &[&str] = &[
+    "/usr/bin/code",
+    "/usr/share/code/bin/code",
+    "/snap/bin/code",
+];
+
+/// The host's variable that names VS Code when it is elsewhere.
+#[cfg(target_os = "macos")]
+const VSCODE_ENV: &str = "SEKIMORE_VSCODE_APP";
+#[cfg(not(target_os = "macos"))]
+const VSCODE_ENV: &str = "SEKIMORE_VSCODE_CODE";
+
+/// The candidates, unless the tests name their own.
+fn vscode_candidates() -> Vec<PathBuf> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var_os("SGW_TEST_VSCODE_CANDIDATES") {
+        return std::env::split_paths(&v)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+    }
+    VSCODE_CANDIDATES.iter().map(PathBuf::from).collect()
+}
+
+/// VS Code to run, and how it was found: `explicit` (named on the host) as it is, else the first
+/// candidate there. Ok(None): none is there. Err: the first one there is where the dev container
+/// can write it (the home, a shared directory), said with how to name it anyway.
+pub fn choose_vscode(
+    explicit: Option<&Path>,
+    candidates: &[PathBuf],
+    judge: &super::docker_bin::Judge,
+) -> Result<Option<(PathBuf, String)>, String> {
+    if let Some(p) = explicit {
+        if !p.is_absolute() {
+            return Err(format!(
+                "{VSCODE_ENV} must be an absolute path: {}",
+                p.display()
+            ));
+        }
+        return Ok(Some((p.to_path_buf(), VSCODE_ENV.to_string())));
+    }
+    let Some(found) = candidates.iter().find(|c| c.exists()) else {
+        return Ok(None);
+    };
+    match judge.untrusted(found) {
+        None => Ok(Some((found.clone(), "fixed path".to_string()))),
+        Some(why) => Err(tf(
+            "sgw.open.vscode_refused",
+            &[
+                ("path", &found.display().to_string()),
+                ("why", &why),
+                ("env", VSCODE_ENV),
+            ],
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::host::docker_bin::Judge;
+
+    /// #799: the first candidate there; one in the home refused, saying the variable that names
+    /// it anyway; named on the host, run as named.
+    #[test]
+    fn vscode_is_a_fixed_path_outside_the_home_or_named_on_the_host() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let judge = Judge {
+            homes: vec![home.clone()],
+            shared: vec![],
+        };
+        let (gone, sys, mine) = (
+            t.path().join("gone/code"),
+            t.path().join("sys/code"),
+            home.join(".local/bin/code"),
+        );
+        for p in [&sys, &mine] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        assert_eq!(
+            choose_vscode(None, &[gone.clone(), sys.clone()], &judge),
+            Ok(Some((sys.clone(), "fixed path".into())))
+        );
+        assert_eq!(
+            choose_vscode(None, std::slice::from_ref(&gone), &judge),
+            Ok(None)
+        );
+        let why = choose_vscode(None, &[mine.clone(), sys.clone()], &judge).unwrap_err();
+        assert!(
+            why.contains("in the home directory") && why.contains(VSCODE_ENV),
+            "{why}"
+        );
+        assert_eq!(
+            choose_vscode(Some(&mine), std::slice::from_ref(&sys), &judge),
+            Ok(Some((mine.clone(), VSCODE_ENV.into())))
+        );
+        assert!(choose_vscode(Some(Path::new("code")), &[], &judge).is_err());
+    }
+
     #[test]
     fn the_embedded_script_is_the_distributed_one() {
         // relay/share/vscode.sh; a build embeds whatever is there

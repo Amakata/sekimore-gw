@@ -27,6 +27,7 @@ pub mod project;
 pub mod published;
 pub mod selfupdate;
 pub mod sgwtoml;
+pub mod sysbin;
 pub mod target;
 pub mod templates;
 pub mod update;

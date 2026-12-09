@@ -1523,18 +1523,41 @@ fn approved(c: &Checked, docker: &Docker) -> anyhow::Result<BTreeSet<String>> {
         .collect())
 }
 
-/// Who approves on this host: `$USER`, else `id -un`.
+/// Who approves on this host: `$USER`, else the password database's name for this user (#799:
+/// asked of libc, not of an `id` that PATH would find).
 pub(super) fn who() -> String {
     if let Some(u) = std::env::var("USER").ok().filter(|u| !u.trim().is_empty()) {
         return u;
     }
-    std::process::Command::new("id")
-        .arg("-un")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    passwd_name()
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// This user's name in the password database.
+fn passwd_name() -> Option<String> {
+    // SAFETY: getpwuid_r writes into `pw` and `buf`, both ours and alive for the call; the name
+    // read after points into `buf`
+    unsafe {
+        let mut pw: libc::passwd = std::mem::zeroed();
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwuid_r(
+            libc::geteuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut res,
+        );
+        if rc != 0 || res.is_null() || pw.pw_name.is_null() {
+            return None;
+        }
+        Some(
+            std::ffi::CStr::from_ptr(pw.pw_name)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
 }
 
 /// Records the approval, signed with the host's key (made now if need be), then reads it back:
