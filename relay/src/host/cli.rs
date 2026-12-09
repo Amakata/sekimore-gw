@@ -823,10 +823,11 @@ fn refuse_taken_name(
     reuse_volumes: bool,
     yes: bool,
     no_tty: bool,
+    by_hand: bool,
 ) -> anyhow::Result<bool> {
     use crate::i18n::tf;
     let docker = Docker::new(root.join(".devcontainer"));
-    let holders = super::hostkey::roots_with_id(root, name);
+    let holders = super::hostkey::roots_with_id(root, name)?;
     if let Some(other) = holders.iter().find(|h| !h.gone) {
         anyhow::bail!(tf(
             "sgw.init.name_recorded",
@@ -880,6 +881,10 @@ fn refuse_taken_name(
             head.push('\n');
             head.push_str(&tf("sgw.init.reuse_from", &[("other", &other.root)]));
         }
+        if by_hand {
+            head.push('\n');
+            head.push_str(&tf("sgw.init.reuse_by_hand", &[("name", name)]));
+        }
         if yes {
             println!("{head}");
         } else if !no_tty
@@ -896,6 +901,22 @@ fn refuse_taken_name(
         }
         reused = true;
     }
+    if let Some((volume, owner)) = foreign_gateway_data(&docker, root, name) {
+        anyhow::bail!(tf(
+            "sgw.init.name_volume",
+            &[("name", name), ("volume", &volume), ("owner", &owner)]
+        ));
+    }
+    Ok(reused)
+}
+
+/// #776: the gateway's data volume `name` gives, when another compose project than the one of
+/// the project at `root` made it: the volume and that project.
+fn foreign_gateway_data(
+    docker: &Docker,
+    root: &std::path::Path,
+    name: &str,
+) -> Option<(String, String)> {
     let volume = format!("gateway-data-{name}");
     let ours = project::devcontainer_project_name(
         &root
@@ -903,13 +924,104 @@ fn refuse_taken_name(
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default(),
     );
-    if let Some(owner) = super::volumes::owner(&docker, &volume).filter(|o| *o != ours) {
+    let owner = super::volumes::owner(docker, &volume).filter(|o| *o != ours)?;
+    Some((volume, owner))
+}
+
+/// #812: refuses `name`, the `DEVCONTAINER_ID` of `.env` (which dev can write, and the person may
+/// have edited), as the id the project at `root` is recorded with at its first start, when
+/// another project on this host holds it (as `sgw init` refuses it), or when volumes named after
+/// it are on this host and are not known to be this project's. `own`: `sgw init` reserved
+/// `name` for this directory, having found none of them then (under the records' lock), so
+/// those there now were made by this project. Otherwise they may be another project's: a record
+/// can be deleted, and a directory of the same name is the same compose project, so neither a
+/// record nor a label can tell. Docker not answering is refused: it runs at a first start.
+pub(super) fn refuse_first_start_id(
+    docker: &Docker,
+    root: &std::path::Path,
+    name: &str,
+    own: bool,
+) -> anyhow::Result<()> {
+    use crate::i18n::tf;
+    let holders = super::hostkey::roots_with_id(root, name)?;
+    if let Some(other) = holders.iter().find(|h| !h.gone) {
         anyhow::bail!(tf(
-            "sgw.init.name_volume",
+            "sgw.start.name_recorded",
+            &[("name", name), ("other", &other.root)]
+        ));
+    }
+    if !own {
+        let Some(all) = super::volumes::all(docker) else {
+            anyhow::bail!(tf("sgw.start.docker_unknown", &[("name", name)]));
+        };
+        let left = super::volumes::left_of(name, &all);
+        if !left.is_empty() {
+            anyhow::bail!(tf(
+                "sgw.start.name_volumes_left",
+                &[
+                    ("name", name),
+                    ("volumes", &left.join(", ")),
+                    ("cmd", &format!("docker volume rm {}", left.join(" "))),
+                ]
+            ));
+        }
+    }
+    if let Some((volume, owner)) = foreign_gateway_data(docker, root, name) {
+        anyhow::bail!(tf(
+            "sgw.start.name_volume",
             &[("name", name), ("volume", &volume), ("owner", &owner)]
         ));
     }
-    Ok(reused)
+    Ok(())
+}
+
+/// #812: `sgw init --reuse-volumes` over a kept `.env`: the volumes its `DEVCONTAINER_ID` names
+/// are taken over as for a new `.env` (asked; refused when another project holds the name), and
+/// the name is recorded as the project's, as at a first start. `recorded`: the id this host
+/// started the project with, if any: then its volumes are its own already.
+fn take_kept_volumes(
+    root: &std::path::Path,
+    recorded: Option<&str>,
+    reserved: Option<&str>,
+    reuse: &Reuse,
+) -> anyhow::Result<()> {
+    use crate::i18n::tf;
+    if let Some(id) = recorded {
+        println!("{}", tf("sgw.init.reuse_started", &[("name", id)]));
+        return Ok(());
+    }
+    let env = root.join(".devcontainer/.env");
+    let Some(name) = std::fs::read_to_string(&env)
+        .ok()
+        .and_then(|t| approvals::devcontainer_id_in(&t))
+    else {
+        anyhow::bail!(t("sgw.init.reuse_no_name"));
+    };
+    // the samples' old name is the project's already: taken over, it is held for this project
+    // alone, and another with it is refused at its first start
+    if name != project::SAMPLE_NAME {
+        project::check_name(&name)?;
+    }
+    // written by hand: neither the name init held for this directory nor the one it would give
+    let by_hand = reserved != Some(name.as_str()) && project::derive_name(root) != name;
+    let reused = refuse_taken_name(root, &name, true, reuse.yes, reuse.no_tty, by_hand)?;
+    // none of its volumes here: free (checked under the lock), so held for this directory as
+    // init holds a name it writes, and its first start records it
+    super::hostkey::update_record(root, |r| {
+        if reused {
+            r.devcontainer_id = Some(name.clone());
+            r.reserved_id = None;
+        } else {
+            r.reserved_id = Some(name.clone());
+        }
+    })?;
+    let said = if reused {
+        "sgw.init.reused"
+    } else {
+        "sgw.init.reuse_none"
+    };
+    println!("{}", tf(said, &[("name", &name)]));
+    Ok(())
 }
 
 /// #807: `sgw init --reuse-volumes [--yes]`: volumes named after the project's name, left on the
@@ -955,14 +1067,25 @@ fn init(
     // started keeps the id it recorded: dev can delete .env, and a new one must not move the
     // gateway onto another project's volumes (#741)
     let fresh_env = std::fs::symlink_metadata(dir.join(".devcontainer/.env")).is_err();
+    // #812: --reuse-volumes over a kept .env takes over the volumes its DEVCONTAINER_ID names,
+    // which the project's first start refused to record as its own
+    let take_kept = !fresh_env && reuse.volumes;
+    let decides = fresh_env || take_kept;
     // #807: from the check to the reservation, no other init on this host decides a name
-    let _lock = fresh_env
+    let _lock = decides
         .then(|| super::hostkey::lock_records(&shown))
         .transpose()?;
+    // #811: a key the Keychain does not give cannot check another project's record: the name
+    // would be given out unchecked. Said before anything is written (no key yet is not this)
+    if decides {
+        if let Err(e) = super::hostkey::key(&shown, false) {
+            anyhow::bail!(tf("sgw.init.key_unread", &[("error", &format!("{e:#}"))]));
+        }
+    }
     // #807: a record that does not hold may have had the id: it is neither read as none nor
     // written over with a reservation, so nothing is written
     let mut reserved_before = None;
-    let recorded = if fresh_env {
+    let recorded = if decides {
         use super::hostkey::RecordState;
         match super::hostkey::record_state(&shown) {
             RecordState::Good(r) => {
@@ -985,11 +1108,29 @@ fn init(
     } else {
         None
     };
+    if take_kept {
+        take_kept_volumes(
+            &shown,
+            recorded.as_deref(),
+            reserved_before.as_deref(),
+            &reuse,
+        )?;
+        // sgw's files there, without --force: the takeover was all; the templates would refuse
+        if !force && !super::templates::conflicts(dir).is_empty() {
+            // the kept .env's name is the one taken over
+            if let Some(g) = &given {
+                eprintln!("{}", tf("sgw.init.name_not_applied", &[("name", g)]));
+            }
+            return Ok(0);
+        }
+    }
     let mut reused = false;
     match &recorded {
+        Some(_) if take_kept => {}
         Some(id) => name = id.clone(),
         None if fresh_env => {
-            reused = refuse_taken_name(&shown, &name, reuse.volumes, reuse.yes, reuse.no_tty)?
+            reused =
+                refuse_taken_name(&shown, &name, reuse.volumes, reuse.yes, reuse.no_tty, false)?
         }
         None => {}
     }

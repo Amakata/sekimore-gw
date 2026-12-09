@@ -7551,7 +7551,8 @@ fn approve_records_the_settings_and_goes_on_and_the_next_run_asks_nothing() {
 
 /// #768: a fake `security` on the fixture's PATH, its key item in `keychain.item`, every argv
 /// (and what came down `-i`'s stdin, marked) in `security.log`. FAKE_KEYCHAIN_LOCKED: a locked
-/// Keychain that cannot ask (an SSH session). The words and exits are from memory of macOS's
+/// Keychain that cannot ask (an SSH session); FAKE_KEYCHAIN_LOCKED_ONCE (a file): locked for the
+/// first run of `security` only, the file left as the mark that it was. The words and exits are from memory of macOS's
 /// `security`, not taken off a Mac: 44 for no item, 36 for no way to ask. #818: the records'
 /// counts (`sekimore-gw-records`, one item a project) in `keychain.records/<account>`, replaced
 /// by `add-generic-password -U`; FAKE_KEYCHAIN_DROPS_SEQ: an add of a count that keeps nothing;
@@ -7566,6 +7567,10 @@ fn keychain(f: &Fixture) -> (PathBuf, PathBuf) {
         r#"#!/usr/bin/env bash
 printf 'ARGV: %s\n' "$*" >> "{log}"
 if [ -n "${{FAKE_KEYCHAIN_LOCKED:-}}" ]; then
+  echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2; exit 36
+fi
+if [ -n "${{FAKE_KEYCHAIN_LOCKED_ONCE:-}}" ] && [ ! -e "$FAKE_KEYCHAIN_LOCKED_ONCE" ]; then
+  : > "$FAKE_KEYCHAIN_LOCKED_ONCE"
   echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2; exit 36
 fi
 not_found() {{
@@ -8722,6 +8727,274 @@ fn a_project_with_no_record_is_warned_about_until_update_apply() {
     assert_eq!(code, Some(0), "{stderr}");
     let (_, _, stderr) = run(&["check"]);
     assert!(!stderr.contains("sgw has no record"), "{stderr}");
+}
+
+/// #812: a project from before sgw recorded names (no record, its volumes on the host, as one
+/// made by 0.2 or before PR #810) is refused at the first record of its id, by `sgw recreate`,
+/// `sgw check` and `sgw verify` alike, each naming the remedy (`sgw update --apply` with nothing
+/// to apply reads no id). `sgw init --reuse-volumes` over its kept .env takes its volumes over,
+/// and then it goes on.
+#[test]
+fn a_project_from_before_names_were_recorded_takes_its_volumes_over_once() {
+    let f = fixture();
+    let p = f._tmp.path().join("legacy");
+    assert!(sgw(&f, &["init", p.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let _ = std::fs::remove_dir_all(f._tmp.path().join("host-config/sgw/projects"));
+    let vols = "gateway-data-legacy docker-store-legacy";
+    let run = |args: &[&str]| {
+        fresh_log(&f);
+        let out = sgw(&f, args)
+            .current_dir(&p)
+            .env("FAKE_WD", p.join(".devcontainer"))
+            .env("FAKE_VOLUME_LIST", vols)
+            .output()
+            .unwrap();
+        let (o, e) = text(&out);
+        (out.status.code(), format!("{o}{e}"), log(&f))
+    };
+    let refusal = "this host has no record that DEVCONTAINER_ID legacy in .devcontainer/.env is this project's";
+    {
+        let args = ["recreate", "--no-unlock"];
+        let (code, said, log) = run(&args);
+        assert_ne!(code, Some(0), "{args:?}: {said}");
+        assert!(
+            said.contains(refusal) && said.contains("sgw init --reuse-volumes"),
+            "{args:?}: {said}"
+        );
+        assert!(!log.contains(" up -d"), "{log}");
+    }
+    for args in [&["check"][..], &["verify"][..]] {
+        let (_, said, _) = run(args);
+        assert!(
+            said.contains(refusal) && said.contains("sgw init --reuse-volumes"),
+            "{args:?}: {said}"
+        );
+    }
+    assert!(
+        !f._tmp.path().join("host-config/sgw/projects").exists()
+            || !std::fs::read_to_string(record_file_of(&f, &p))
+                .unwrap_or_default()
+                .contains("\"devcontainer_id\": \"")
+    );
+    let (code, said, _) = run(&["init", "--reuse-volumes", "--yes", p.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("volumes taken over"), "{said}");
+    let (code, said, _) = run(&["update", "--apply", "--offline"]);
+    assert_eq!(code, Some(0), "{said}");
+    let (code, said, log) = run(&["recreate", "--no-unlock"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(log.contains("BASEENV: DEVCONTAINER_ID=legacy \n"), "{log}");
+}
+
+/// #812: `sgw init --reuse-volumes` in a directory with only its .devcontainer/.env writes the
+/// templates around it, as init did, after taking the volumes over.
+#[test]
+fn init_reuse_volumes_beside_a_lone_env_writes_the_templates() {
+    let f = fixture();
+    let p = f._tmp.path().join("lone");
+    std::fs::create_dir_all(p.join(".devcontainer")).unwrap();
+    std::fs::write(p.join(".devcontainer/.env"), "DEVCONTAINER_ID=lone\n").unwrap();
+    let out = sgw(
+        &f,
+        &["init", "--reuse-volumes", "--yes", p.to_str().unwrap()],
+    )
+    .env("FAKE_VOLUME_LIST", "gateway-data-lone")
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("volumes taken over"), "{stdout}");
+    assert!(p.join(".devcontainer/docker-compose.yml").exists());
+    assert_eq!(
+        std::fs::read_to_string(p.join(".devcontainer/.env")).unwrap(),
+        "DEVCONTAINER_ID=lone\n"
+    );
+    assert!(std::fs::read_to_string(record_file_of(&f, &p))
+        .unwrap()
+        .contains("\"devcontainer_id\": \"lone\""));
+}
+
+/// #812 (review): what the first start records is checked against what the running gateway
+/// mounts, not only against the .env read now: dev can point .env at another project's name for
+/// the first `compose up` and put it back. A record of this project's that sgw did not sign is
+/// not written over.
+#[test]
+fn a_first_start_on_another_env_than_the_one_read_now_is_refused() {
+    let f = fixture();
+    let p = f._tmp.path().join("r/web2");
+    assert!(sgw(&f, &["init", p.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let p = p.canonicalize().unwrap();
+    let mounts = |data: &str| {
+        format!(
+            r#"[{{"Type":"volume","Name":"{data}","Source":"/var/lib/docker/volumes/{data}/_data","Destination":"/data","Driver":"local","Mode":"z","RW":true,"Propagation":""}}]"#
+        )
+    };
+    let start = |mounts: &str| {
+        fresh_log(&f);
+        let out = sgw(&f, &["recreate", "--no-unlock"])
+            .current_dir(&p)
+            .env("FAKE_WD", p.join(".devcontainer"))
+            .env("FAKE_MOUNTS", mounts)
+            // the fake labels a mounted volume with the fixture's compose project, not web2's
+            .env("FAKE_UNLABELLED", "gateway-data-web2 gateway-data-victim")
+            .output()
+            .unwrap();
+        let (o, e) = text(&out);
+        (out.status.success(), format!("{o}{e}"), log(&f))
+    };
+    // started on gateway-data-victim, .env (web2, this directory's own) put back since
+    let (ok, said, log) = start(&mounts("gateway-data-victim"));
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains(
+            "the running gateway's data is the volume gateway-data-victim, not gateway-data-web2"
+        ) && said.contains("sgw down"),
+        "{said}"
+    );
+    assert!(!log.contains(" up -d"), "{log}");
+    let rec = record_file_of(&f, &p);
+    let text_of = || std::fs::read_to_string(&rec).unwrap();
+    assert!(
+        !text_of().contains("\"devcontainer_id\": \""),
+        "{}",
+        text_of()
+    );
+    // on its own volume: recorded
+    let (ok, said, _) = start(&mounts("gateway-data-web2"));
+    assert!(ok, "{said}");
+    assert!(text_of().contains("\"devcontainer_id\": \"web2\""));
+
+    // a record not signed by this host's key: refused, named, and left as it is
+    let q = f._tmp.path().join("r/badrec");
+    assert!(sgw(&f, &["init", q.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let rec = record_file_of(&f, &q);
+    let bad = std::fs::read_to_string(&rec)
+        .unwrap()
+        .replace("\"mac\": \"", "\"mac\": \"0");
+    std::fs::write(&rec, &bad).unwrap();
+    let out = sgw(&f, &["recreate", "--no-unlock"])
+        .current_dir(&q)
+        .env("FAKE_WD", q.join(".devcontainer"))
+        .output()
+        .unwrap();
+    let (o, e) = text(&out);
+    assert!(!out.status.success(), "{o}{e}");
+    assert!(
+        e.contains(&format!(
+            "this host's record of the project ({}) is not one sgw signed",
+            rec.display()
+        )),
+        "{e}"
+    );
+    assert_eq!(std::fs::read_to_string(&rec).unwrap(), bad);
+}
+
+/// #812 (review): `sgw init --reuse-volumes` over a kept .env whose name has no volumes here
+/// holds the name for the directory, as init does for a name it writes: another directory is
+/// refused it, and this one's first start passes with the volumes it makes.
+#[test]
+fn init_reuse_volumes_with_none_there_holds_the_name() {
+    let f = fixture();
+    let p = f._tmp.path().join("h/site");
+    assert!(sgw(&f, &["init", p.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    std::fs::write(p.join(".devcontainer/.env"), "DEVCONTAINER_ID=fresh-name\n").unwrap();
+    let out = sgw(
+        &f,
+        &["init", "--reuse-volumes", "--yes", p.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("no volumes named fresh-name are on this host: nothing was taken over. The name is held for this directory"),
+        "{stdout}"
+    );
+    let rec = std::fs::read_to_string(record_file_of(&f, &p)).unwrap();
+    assert!(rec.contains("\"reserved_id\": \"fresh-name\""), "{rec}");
+    let other = f._tmp.path().join("h/other");
+    let out = sgw(
+        &f,
+        &["init", "--name", "fresh-name", other.to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    let stderr = text(&out).1;
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the name fresh-name is this host's project at"),
+        "{stderr}"
+    );
+    fresh_log(&f);
+    let out = sgw(&f, &["recreate", "--no-unlock"])
+        .current_dir(&p)
+        .env("FAKE_WD", p.join(".devcontainer"))
+        .env("FAKE_VOLUME_LIST", "gateway-data-fresh-name")
+        .output()
+        .unwrap();
+    let (o, e) = text(&out);
+    assert!(out.status.success(), "{o}{e}");
+    assert!(log(&f).contains("BASEENV: DEVCONTAINER_ID=fresh-name \n"));
+}
+
+/// #812 (review): `sgw update --apply` that moves the pins of a project with no record and its
+/// volumes on the host is refused before it writes anything, naming the one-time remedy.
+#[test]
+fn update_apply_on_a_project_from_before_names_were_recorded_writes_nothing() {
+    let f = fixture();
+    let (a, b, _, _) = own_version();
+    let old = format!("{a}.{b}.0-alpha.1");
+    let dir = project_at(&f, "oldproj", &old);
+    let _ = std::fs::remove_dir_all(f._tmp.path().join("host-config/sgw/projects"));
+    let files = [
+        ".devcontainer/docker-compose.yml",
+        ".devcontainer/Dockerfile",
+        ".devcontainer/devcontainer.json",
+    ];
+    let before: Vec<String> = files
+        .iter()
+        .map(|p| std::fs::read_to_string(dir.join(p)).unwrap())
+        .collect();
+    let toml_before = std::fs::read_to_string(dir.join("sgw.toml")).ok();
+    let out = sgw(&f, &["update", "--apply", "--offline"])
+        .current_dir(&dir)
+        .env("FAKE_WD", dir.join(".devcontainer"))
+        .env(
+            "FAKE_VOLUME_LIST",
+            "gateway-data-oldproj docker-store-oldproj",
+        )
+        .output()
+        .unwrap();
+    let (o, e) = text(&out);
+    assert!(!out.status.success(), "{o}{e}");
+    assert!(
+        format!("{o}{e}").contains("this host has no record that DEVCONTAINER_ID oldproj")
+            && format!("{o}{e}").contains("sgw init --reuse-volumes"),
+        "{o}{e}"
+    );
+    for (p, was) in files.iter().zip(&before) {
+        assert_eq!(&std::fs::read_to_string(dir.join(p)).unwrap(), was, "{p}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sgw.toml")).ok(),
+        toml_before
+    );
 }
 
 /// The baseline with `change` made to it, as Compose would print the project's files.
@@ -10498,6 +10771,311 @@ fn volumes_named_after_the_name_are_refused_unless_taken_over() {
     .output()
     .unwrap();
     assert!(out.status.success(), "{}", text(&out).1);
+}
+
+/// #811: with the key in the Keychain and the Keychain not answering, `sgw init` in a new
+/// directory stops before it writes anything: it cannot check whether another project holds the
+/// name. A Keychain that answers only later in the run does not let the name through either. A
+/// host with no key yet is not an error.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn init_with_a_keychain_that_does_not_answer_writes_nothing() {
+    let f = fixture();
+    let (item, _) = keychain(&f);
+    let init = |dir: &Path, envs: &[(&str, &str)]| {
+        let mut c = sgw(&f, &["init", dir.to_str().unwrap()]);
+        in_keychain(&mut c);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    // a host with no key yet: init makes it
+    let first = f._tmp.path().join("one/app");
+    let out = init(&first, &[]);
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(item.exists());
+    let second = f._tmp.path().join("two/app");
+    // the Keychain answers only after the name check would have run: still nothing written, not
+    // .env with the name `one/app` holds
+    let once = f._tmp.path().join("locked-once");
+    let out = init(
+        &second,
+        &[("FAKE_KEYCHAIN_LOCKED_ONCE", once.to_str().unwrap())],
+    );
+    let stderr = text(&out).1;
+    assert!(once.exists());
+    assert!(!second.join(".devcontainer/.env").exists(), "{stderr}");
+    assert!(!record_file_of_new(&f, &second).exists());
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("init wrote nothing")
+            && stderr.contains("User interaction is not allowed."),
+        "{stderr}"
+    );
+    // locked: nothing written, and the Keychain's words
+    let out = init(&second, &[("FAKE_KEYCHAIN_LOCKED", "1")]);
+    let stderr = text(&out).1;
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("this host's key could not be read, so whether another project on this host has the name cannot be told: init wrote nothing")
+            && stderr.contains("User interaction is not allowed."),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer/.env").exists());
+    assert!(!record_file_of_new(&f, &second).exists());
+    // answering, the name is refused as another project's
+    let out = init(&second, &[]);
+    let stderr = text(&out).1;
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the name app is this host's project at"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer/.env").exists());
+}
+
+/// #812 with #818: on macOS (the records counted in the Keychain) the first start's check reads
+/// the other projects' records and this one's as on Linux: another's name is refused with
+/// nothing saved, this directory's own is recorded, and its record is still believed after.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_first_start_with_counted_records_is_refused_another_projects_name() {
+    let f = fixture();
+    keychain(&f);
+    let run = |dir: &Path, args: &[&str]| {
+        let mut c = sgw(&f, args);
+        in_keychain(&mut c)
+            .current_dir(dir)
+            .env("FAKE_WD", dir.join(".devcontainer"));
+        let out = c.output().unwrap();
+        let (o, e) = text(&out);
+        (out.status.success(), format!("{o}{e}"))
+    };
+    let a = f._tmp.path().join("k/web");
+    let b = f._tmp.path().join("k/site");
+    for d in [&a, &b] {
+        let (ok, said) = run(f._tmp.path(), &["init", d.to_str().unwrap()]);
+        assert!(ok, "{said}");
+    }
+    std::fs::write(b.join(".devcontainer/.env"), "DEVCONTAINER_ID=web\n").unwrap();
+    let rec_b = record_file_of(&f, &b);
+    let before = std::fs::read_to_string(&rec_b).unwrap();
+    fresh_log(&f);
+    let (ok, said) = run(&b, &["recreate", "--no-unlock"]);
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("DEVCONTAINER_ID web in .devcontainer/.env is this host's project at"),
+        "{said}"
+    );
+    assert!(!log(&f).contains(" up -d"));
+    assert_eq!(std::fs::read_to_string(&rec_b).unwrap(), before);
+    let (ok, said) = run(&a, &["recreate", "--no-unlock"]);
+    assert!(ok, "{said}");
+    assert!(std::fs::read_to_string(record_file_of(&f, &a))
+        .unwrap()
+        .contains("\"devcontainer_id\": \"web\""));
+    // the record saved at the start is the newest the Keychain counted: believed
+    let (_, said) = run(&a, &["check"]);
+    assert!(
+        !said.contains("this host's record of the project") && !said.contains("sgw has no record"),
+        "{said}"
+    );
+    // and b, refused, saved nothing: its reservation is still the newest counted
+    let (_, said) = run(&b, &["check"]);
+    assert!(
+        !said.contains("this host's record of the project"),
+        "{said}"
+    );
+}
+
+/// The record file `record_file_of` names, for a directory that may not be there.
+fn record_file_of_new(f: &Fixture, root: &Path) -> PathBuf {
+    std::fs::create_dir_all(root).unwrap();
+    record_file_of(f, root)
+}
+
+/// #812: a project's first start records `.env`'s DEVCONTAINER_ID only when no other project on
+/// the host holds it, and no volumes named after it are here unless the name is the one
+/// `sgw init` held for this directory. Refused, nothing is recorded and compose does not act;
+/// `sgw init --reuse-volumes` over the kept .env takes the volumes over.
+#[test]
+fn a_first_start_is_refused_a_name_another_project_holds_or_whose_volumes_are_here() {
+    let f = fixture();
+    let start = |dir: &Path, envs: &[(&str, &str)]| {
+        fresh_log(&f);
+        let mut c = sgw(&f, &["recreate", "--no-unlock"]);
+        c.current_dir(dir).env("FAKE_WD", dir.join(".devcontainer"));
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        let (stdout, stderr) = text(&out);
+        (out.status.success(), format!("{stdout}{stderr}"), log(&f))
+    };
+    let set_env = |dir: &Path, id: &str| {
+        std::fs::write(
+            dir.join(".devcontainer/.env"),
+            format!("DEVCONTAINER_ID={id}\n"),
+        )
+        .unwrap()
+    };
+    let record = |dir: &Path| std::fs::read_to_string(record_file_of(&f, dir)).unwrap();
+    for d in ["a/web", "b/site", "c/shop"] {
+        let out = sgw(&f, &["init", f._tmp.path().join(d).to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out).1);
+    }
+    let a = f._tmp.path().join("a/web").canonicalize().unwrap();
+    let b = f._tmp.path().join("b/site").canonicalize().unwrap();
+    let c = f._tmp.path().join("c/shop").canonicalize().unwrap();
+
+    // b's .env given a's name, which a holds by its reservation: refused, nothing recorded
+    set_env(&b, "web");
+    let (ok, said, log) = start(&b, &[]);
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains(&format!(
+            "DEVCONTAINER_ID web in .devcontainer/.env is this host's project at {}",
+            a.display()
+        )) && said.contains("It was not recorded as this project's")
+            && said.contains("then run sgw recreate"),
+        "{said}"
+    );
+    assert!(!log.contains(" up -d"), "{log}");
+    let rec = record(&b);
+    assert!(
+        rec.contains("\"reserved_id\": \"site\"") && !rec.contains("\"devcontainer_id\": \""),
+        "{rec}"
+    );
+
+    // a's first start with its own reserved name passes, its volumes there or not
+    let (ok, said, log) = start(
+        &a,
+        &[("FAKE_VOLUME_LIST", "gateway-data-web docker-store-web")],
+    );
+    assert!(ok, "{said}");
+    assert!(log.contains("BASEENV: DEVCONTAINER_ID=web \n"), "{log}");
+    let rec = record(&a);
+    assert!(
+        rec.contains("\"devcontainer_id\": \"web\"") && !rec.contains("reserved_id"),
+        "{rec}"
+    );
+    // and once started, a holds it by the id it was started with
+    let (ok, said, _) = start(&b, &[]);
+    assert!(!ok && said.contains("is this host's project at"), "{said}");
+
+    // c's .env given a name no record holds, whose volumes are here: refused
+    set_env(&c, "orphan");
+    let vols = "gateway-data-orphan docker-store-orphan";
+    let (ok, said, log) = start(&c, &[("FAKE_VOLUME_LIST", vols)]);
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("this host has no record that DEVCONTAINER_ID orphan in .devcontainer/.env is this project's (sgw init did not hold it for this directory), and volumes named by it are on this host (docker-store-orphan, gateway-data-orphan)")
+            && said.contains("sgw init --reuse-volumes")
+            && said.contains("docker volume rm docker-store-orphan gateway-data-orphan"),
+        "{said}"
+    );
+    assert!(!log.contains(" up -d"), "{log}");
+    assert!(!record(&c).contains("\"devcontainer_id\": \""));
+    // docker not answering cannot tell: refused too
+    let (ok, said, log) = start(&c, &[("FAKE_VOLUMES_UNANSWERED", "1")]);
+    assert!(!ok, "{said}");
+    assert!(
+        said.contains("docker did not answer, so whether the volumes named orphan"),
+        "{said}"
+    );
+    assert!(!log.contains(" up -d"), "{log}");
+    // the remedy: taken over with init --reuse-volumes, the kept .env and the rest untouched
+    let compose_before =
+        std::fs::read_to_string(c.join(".devcontainer/docker-compose.yml")).unwrap();
+    let out = sgw(
+        &f,
+        &["init", "--reuse-volumes", "--yes", c.to_str().unwrap()],
+    )
+    .env("FAKE_VOLUME_LIST", vols)
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("volumes taken over"), "{stdout}");
+    // neither the name init held here (shop) nor the one it gives: said in the prompt
+    assert!(
+        stdout.contains("orphan is neither the name sgw init held for this directory nor the one it gives it: it was written into .devcontainer/.env by hand"),
+        "{stdout}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(c.join(".devcontainer/.env")).unwrap(),
+        "DEVCONTAINER_ID=orphan\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(c.join(".devcontainer/docker-compose.yml")).unwrap(),
+        compose_before
+    );
+    let rec = record(&c);
+    assert!(
+        rec.contains("\"devcontainer_id\": \"orphan\"") && !rec.contains("reserved_id"),
+        "{rec}"
+    );
+    let (ok, said, log) = start(&c, &[("FAKE_VOLUME_LIST", vols)]);
+    assert!(ok, "{said}");
+    assert!(log.contains("BASEENV: DEVCONTAINER_ID=orphan \n"), "{log}");
+    // init --reuse-volumes does not take a name another project holds
+    set_env(&b, "web");
+    let out = sgw(
+        &f,
+        &["init", "--reuse-volumes", "--yes", b.to_str().unwrap()],
+    )
+    .env("FAKE_VOLUME_LIST", "gateway-data-web")
+    .output()
+    .unwrap();
+    let stderr = text(&out).1;
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the name web is this host's project at"),
+        "{stderr}"
+    );
+    assert!(!record(&b).contains("\"devcontainer_id\": \""));
+
+    // a name of b's own, volumes or not made yet: recorded
+    set_env(&b, "site-two");
+    let (ok, said, log) = start(&b, &[]);
+    assert!(ok, "{said}");
+    assert!(
+        log.contains("BASEENV: DEVCONTAINER_ID=site-two \n"),
+        "{log}"
+    );
+
+    // a project of the samples' old name, never recorded here, its volumes here: refused at its
+    // first start, and taken over by init --reuse-volumes, which --name does not change
+    let d = f._tmp.path().join("d/old");
+    let out = sgw(&f, &["init", d.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    set_env(&d, "sgw-sample");
+    let vols = "gateway-data-sgw-sample";
+    let (ok, said, _) = start(&d, &[("FAKE_VOLUME_LIST", vols)]);
+    assert!(!ok && said.contains("sgw init --reuse-volumes"), "{said}");
+    let out = sgw(
+        &f,
+        &[
+            "init",
+            "--reuse-volumes",
+            "--yes",
+            "--name",
+            "other",
+            d.to_str().unwrap(),
+        ],
+    )
+    .env("FAKE_VOLUME_LIST", vols)
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains("--name other was not applied"), "{stderr}");
+    assert!(record(&d).contains("\"devcontainer_id\": \"sgw-sample\""));
+    let (ok, said, _) = start(&d, &[("FAKE_VOLUME_LIST", vols)]);
+    assert!(ok, "{said}");
 }
 
 /// The file the host's record of the project at `root` is kept in.

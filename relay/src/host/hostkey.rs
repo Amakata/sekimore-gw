@@ -703,16 +703,18 @@ pub struct Holder {
 /// named by it. A project not started yet counts by the id `sgw init` reserved for it (#807), and
 /// not at all once its directory is gone (it made no volumes); a started one counts by the id it
 /// was started with only, its directory gone or not. The ones still there first. Only records
-/// signed with this host's key count; none is made.
-pub fn roots_with_id(root: &Path, id: &str) -> Vec<Holder> {
+/// signed with this host's key count; none is made. #811: a key that cannot be read (the
+/// Keychain did not answer) is an error, never "no other project": the name would be given out
+/// unchecked. No key yet is no record signed with it.
+pub fn roots_with_id(root: &Path, id: &str) -> anyhow::Result<Vec<Holder>> {
     let Ok(dir) = safe_dir(root) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Ok(entries) = std::fs::read_dir(dir.join(RECORDS_DIR)) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok(Some(key)) = key(root, false) else {
-        return Vec::new();
+    let Some(key) = key(root, false)? else {
+        return Ok(Vec::new());
     };
     let me = root_id(root);
     let mut out: Vec<Holder> = entries
@@ -727,11 +729,12 @@ pub fn roots_with_id(root: &Path, id: &str) -> Vec<Holder> {
         })
         .collect();
     out.sort_by(|a, b| (a.gone, &a.root).cmp(&(b.gone, &b.root)));
-    out
+    Ok(out)
 }
 
 /// #807: an exclusive lock on this host's records, held while the returned file is open: two
-/// `sgw init`s at once must not both find a name free and both take it.
+/// `sgw init`s (or an init and a first start, #812) at once must not both find a name free and
+/// both take it.
 pub fn lock_records(root: &Path) -> anyhow::Result<std::fs::File> {
     let dir = safe_dir(root)?;
     make_dir(&dir)?;
