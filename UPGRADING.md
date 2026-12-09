@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.10 -->
+<!-- reviewed-up-to: 0.3.2-beta.11 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -71,6 +71,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.7 | [0.3.2-beta.8](#032-beta8-the-approvals-key-moves-to-the-macos-keychain-prerelease), **only on macOS: approve once more** |
 | 0.3.2-beta.8 | [0.3.2-beta.9](#032-beta9-configyml-is-a-request-and-sgw-lives-outside-the-home-prerelease), **everyone: reinstall `sgw` outside the home, approve `config.yml` once with `sgw restart`; Jira users: `read_fields`** |
 | 0.3.2-beta.9 | [0.3.2-beta.10](#032-beta10-sgw-reserves-the-project-name-and-volumes-can-be-adopted-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a project renamed in the past: `sgw volumes adopt`** |
+| 0.3.2-beta.10 | [0.3.2-beta.11](#032-beta11-sgw-runs-the-plugins-from-its-own-compose-file-prerelease), **everyone: reinstall `sgw`, update, Rebuild, narrow Docker Desktop File sharing; a project that runs Jira / Confluence / Redmine by a hand-written service: `sgw plugin install`** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1575,3 +1576,26 @@ Also from this version:
 - A project that was renamed in the past can silence the warning about volumes made by another compose project with `sgw volumes adopt`
 - `sgw init` reserves the project name in the host's record, and refuses a name whose volumes exist unless `--reuse-volumes`
 - Rolling back to an older `sgw` after `sgw volumes adopt` or a reservation: the older `sgw` sees the host's record as unsigned
+
+## 0.3.2-beta.11 sgw runs the plugins from its own compose file (prerelease)
+
+**Everyone.** Do these in order on the host:
+
+1. Reinstall `sgw` with the pinned install script:
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.11/install.sh | sh -s -- --version 0.3.2-beta.11
+   ```
+2. `sgw update --apply --to 0.3.2-beta.11` (it writes the empty `docker-compose.plugins.yml` and adds it to `dockerComposeFile`)
+3. Rebuild Container
+4. Docker Desktop: narrow File sharing to the project folders (Settings → Resources → File sharing). `sgw verify` warns until the home is out of the list
+
+**A project that runs Jira, Confluence or Redmine by a hand-written service:** follow what `sgw plugin list` prints:
+
+1. `sgw plugin install <plugin>` (for example `sgw plugin install jira`)
+2. Change `relay.sidecars.<name>.socket` in `config.yml` to the socket it prints
+3. Remove the old service from `docker-compose.relay.yml` or `compose.local.yml`
+4. `sgw recreate`, then approve
+
+Also from this version:
+
+- `sgw open` finds VS Code in `/Applications` or the system paths (`SEKIMORE_VSCODE_APP` or `SEKIMORE_VSCODE_CODE` name it by hand); a host without `/bin/bash` cannot run it

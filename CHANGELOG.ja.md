@@ -11,6 +11,22 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.11（2026-12-09）
+
+0.3 系列のプレリリース。`sgw plugin install` が、`sgw` の持つ compose ファイルで組み込みサイドカー（Jira、Confluence、Redmine）を動かす。`sgw` はホストのプログラムをシステムのパスで実行する。`sgw check` と `sgw verify` は Docker Desktop の File sharing を警告する。UPGRADING（0.3.2-beta.11）を読む。組み込みサイドカーは実験的で、ソケットの場所が変わるため、手書きのサービスで動かしているプロジェクトは直す必要がある。
+
+### Fix
+
+- `sgw check` と `sgw verify` は、Docker Desktop の File sharing がホームを含んでいるとき警告する（初期の一覧は `/Users` を含む）。プロジェクトのフォルダだけに絞る手順をドキュメントと README に加えた (#815)
+- ホストのプログラムは `PATH` ではなくシステムのパスで実行する (#816)
+- `sgw open` は VS Code を `/Applications` かシステムのパスから探し（`SEKIMORE_VSCODE_APP`、`SEKIMORE_VSCODE_CODE` で手動で指定できる）、スクリプトを `bash -p` で実行する。`/bin/bash` のないホストでは `sgw open` を実行できない (#816)
+
+### Enhancement
+
+- `sgw plugin install`、`sgw plugin list`、`sgw plugin remove` で、組み込みの Jira、Confluence、Redmine サイドカーを管理する (#817)
+- プラグインのサービスは `sgw` の持つ `.devcontainer/docker-compose.plugins.yml` にあり、`dockerComposeFile` に並ぶ。`sgw.toml` の `[plugins]` に記録する（`jira = "jira@gateway"`） (#817)
+- 手書きのサービスで動かしているものには、`sgw plugin list`、`sgw recreate`、`sgw check` が移行の案内を出す。ドキュメントは `sgw plugin install` を使う (#817)
+
 ## 0.3.2-beta.10（2026-12-09）
 
 0.3 系列のプレリリース。`sgw init` はプロジェクト名をホストの署名付きの記録に予約し、`sgw volumes adopt` は別の compose プロジェクトが作ったボリュームを記録する。UPGRADING（0.3.2-beta.10）を読む。組み込みサイドカー（Jira、Confluence、Redmine）は実験的で、この版では何も変わらない。

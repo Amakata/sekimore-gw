@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.10 -->
+<!-- reviewed-up-to: 0.3.2-beta.11 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -70,6 +70,7 @@
 | 0.3.2-beta.7 | 下の 0.3.2-beta.8。**macOS だけ: もう一度承認する** |
 | 0.3.2-beta.8 | 下の 0.3.2-beta.9。**全員: `sgw` をホームの外に入れ直し、`sgw restart` で `config.yml` を一度承認する。Jira を使う人: `read_fields`** |
 | 0.3.2-beta.9 | 下の 0.3.2-beta.10。**全員: `sgw` を入れ直し、update して Rebuild する。過去に名前を変えたプロジェクト: `sgw volumes adopt`** |
+| 0.3.2-beta.10 | 下の 0.3.2-beta.11。**全員: `sgw` を入れ直し、update して Rebuild し、Docker Desktop の File sharing を絞る。Jira / Confluence / Redmine を手書きのサービスで動かしているプロジェクト: `sgw plugin install`** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1443,3 +1444,26 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 - 過去に名前を変えたプロジェクトは、`sgw volumes adopt` で、別の compose プロジェクトが作ったボリュームの警告を消せる
 - `sgw init` はプロジェクト名をホストの記録に予約し、ボリュームが既にある名前は `--reuse-volumes` がなければ断る
 - `sgw volumes adopt` や予約のあとで古い `sgw` に戻すと、古い `sgw` はホストの記録を署名なしと見る
+
+## 0.3.2-beta.11 sgw はプラグインを自分の compose ファイルで動かす（プレリリース）
+
+**全員。** ホストで次の順に行う。
+
+1. 版を固定した install.sh で `sgw` を入れ直す:
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.11/install.sh | sh -s -- --version 0.3.2-beta.11
+   ```
+2. `sgw update --apply --to 0.3.2-beta.11`（空の `docker-compose.plugins.yml` を書き、`dockerComposeFile` に加える）
+3. Rebuild Container
+4. Docker Desktop の File sharing をプロジェクトのフォルダだけに絞る（Settings → Resources → File sharing）。ホームが一覧にある間、`sgw verify` は警告する
+
+**Jira、Confluence、Redmine を手書きのサービスで動かしているプロジェクト:** `sgw plugin list` が表示する手順に従う。
+
+1. `sgw plugin install <プラグイン>`（例: `sgw plugin install jira`）
+2. `config.yml` の `relay.sidecars.<名前>.socket` を、表示されたソケットに変える
+3. 古いサービスを `docker-compose.relay.yml` か `compose.local.yml` から消す
+4. `sgw recreate` して承認する
+
+この版からほかに:
+
+- `sgw open` は VS Code を `/Applications` かシステムのパスから探す（`SEKIMORE_VSCODE_APP`、`SEKIMORE_VSCODE_CODE` で手動で指定できる）。`/bin/bash` のないホストでは実行できない

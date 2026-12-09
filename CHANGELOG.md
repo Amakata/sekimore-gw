@@ -12,6 +12,22 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.11 (2026-12-09)
+
+A prerelease of the 0.3 line. `sgw plugin install` runs the built-in sidecars (Jira, Confluence, Redmine) from a compose file that `sgw` owns, `sgw` runs the host's programs by system paths, and `sgw check` / `sgw verify` warn about Docker Desktop's File sharing. See UPGRADING (0.3.2-beta.11). The built-in sidecars are experimental; their socket moves, so a project that runs one by a hand-written service must change it.
+
+### Fix
+
+- `sgw check` and `sgw verify` warn when Docker Desktop's File sharing holds the home folder (its default list includes `/Users`); the docs and README say how to narrow it to the project folders (#815)
+- The host's programs run by their system paths, never by `PATH` (#816)
+- `sgw open` finds VS Code in `/Applications` or the system paths (`SEKIMORE_VSCODE_APP`, `SEKIMORE_VSCODE_CODE` name one by hand) and runs its script with `bash -p`. A host without `/bin/bash` cannot run `sgw open` (#816)
+
+### Enhancement
+
+- `sgw plugin install`, `sgw plugin list` and `sgw plugin remove` manage the built-in Jira, Confluence and Redmine sidecars (#817)
+- The plugins' services are in `.devcontainer/docker-compose.plugins.yml`, a file `sgw` owns and lists in `dockerComposeFile`; `sgw.toml` records them under `[plugins]` (`jira = "jira@gateway"`) (#817)
+- A hand-written service for one of them gets a migration hint in `sgw plugin list`, `sgw recreate` and `sgw check`; the docs use `sgw plugin install` (#817)
+
 ## 0.3.2-beta.10 (2026-12-09)
 
 A prerelease of the 0.3 line. `sgw init` now reserves the project name in the host's signed record, and `sgw volumes adopt` records volumes made by another compose project. See UPGRADING (0.3.2-beta.10). The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes nothing in them.
