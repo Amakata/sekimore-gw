@@ -1069,13 +1069,42 @@ pub fn describe_as(b: &dyn Builtin, name: &str, resources: &[String]) -> Describ
             c.permission = format!("{into}{action}");
         }
     }
-    // a bracket may list several (`[echo:ping, echo:x]`)
-    for lead in ["[", ", ", " ", "`"] {
-        d.guide = d
-            .guide
-            .replace(&format!("{lead}{from}"), &format!("{lead}{into}"));
-    }
+    d.guide = rename_in_guide(&d.guide, &from, &into);
     d
+}
+
+/// #743: `from` renamed `into` where a guide names a permission: at the start of a code span
+/// (`` `echo:ping` ``), and anywhere a bracket lists one (`[echo:ping, echo:x]`). Prose is left as
+/// it is.
+fn rename_in_guide(guide: &str, from: &str, into: &str) -> String {
+    let guide = guide.replace(&format!("`{from}"), &format!("`{into}"));
+    let mut out = String::with_capacity(guide.len());
+    let mut rest = guide.as_str();
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        let Some(close) = after.find(']') else {
+            rest = after;
+            break;
+        };
+        let inner = &after[1..close];
+        let renamed: Vec<String> = inner
+            .split(',')
+            .map(|part| {
+                let lead = part.len() - part.trim_start().len();
+                match part.trim_start().strip_prefix(from) {
+                    Some(action) => format!("{}{into}{action}", &part[..lead]),
+                    None => part.to_string(),
+                }
+            })
+            .collect();
+        out.push('[');
+        out.push_str(&renamed.join(","));
+        out.push(']');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn described(b: &dyn Builtin, name: &str) -> Describe {
@@ -1464,7 +1493,7 @@ mod tests {
             let d = describe(b, "anyname");
             // #743: both schemas are in the subset the gateway reads
             crate::forge::schema::check(d.config_schema.as_ref().unwrap()).unwrap();
-            crate::forge::schema::check(d.target_schema.as_ref().expect(k)).unwrap();
+            crate::forge::schema::check_target(d.target_schema.as_ref().expect(k)).unwrap();
             let declared: Vec<String> = b.resources().iter().map(|s| s.to_string()).collect();
             crate::forge::command::check_describe_for(&d, "anyname", &declared, Some(*k)).unwrap();
             assert!(d.guide.contains("untrusted"), "{}", d.guide);
@@ -1576,6 +1605,15 @@ mod tests {
             );
         }
         assert_eq!(describe(echo, "echo").resources, ["echo"]);
+        // only where a permission is named: a bracket's list, a code span; not prose
+        assert_eq!(
+            rename_in_guide(
+                "x [echo:ping, echo:x] and `echo:ping` but echo: prose [read]",
+                "echo:",
+                "old:"
+            ),
+            "x [old:ping, old:x] and `old:ping` but echo: prose [read]"
+        );
     }
 
     /// #666: a context path is a plain path under the host, normalised; anything else is refused.

@@ -735,6 +735,7 @@ domain_handlers:
   github.com: {{ handler: github }}
   {HOST}: {{ handler: https-relay }}
 relay:
+  plugin_socket_root: {root}
   sidecars:
     jira:
       plugin: jira
@@ -752,7 +753,12 @@ relay:
     permissions:
       allow: [pr:create]
 {TARGETS}{extra}"#,
-        sock.display()
+        sock.display(),
+        root = sock
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(sock)
+            .display()
     )
 }
 
@@ -777,7 +783,8 @@ async fn start_with(cloud: bool, under: Option<(&str, &str)>, extra: &str) -> Ru
     jira.lock().unwrap().prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
     let addr = serve_mock(jira.clone(), cloud).await;
     let tmp = tempfile::tempdir().unwrap();
-    let sock: PathBuf = tmp.path().join("jira.sock");
+    let sock: PathBuf = tmp.path().join("jira/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
     let server = Arc::new(
         Server::new(
@@ -1501,7 +1508,7 @@ async fn each_permission_is_its_own() {
 
 #[tokio::test]
 async fn a_jira_configuration_is_checked_when_it_is_loaded() {
-    let sock = Path::new("/run/s/jira.sock");
+    let sock = Path::new("/run/s/jira/plugin.sock");
     for (from, to, says) in [
         (
             "deployment: cloud",
@@ -7106,7 +7113,14 @@ async fn start_two(legacy_server: impl FnOnce(&Path, SocketAddr)) -> Two {
         serve_mock(dc.clone(), false).await,
     );
     let tmp = tempfile::tempdir().unwrap();
-    let (sock_a, sock_b) = (tmp.path().join("jira.sock"), tmp.path().join("old.sock"));
+    // each plugin on its own volume (#743): <root>/<instance>/plugin.sock
+    let (sock_a, sock_b) = (
+        tmp.path().join("jira/plugin.sock"),
+        tmp.path().join("jira-legacy/plugin.sock"),
+    );
+    for s in [&sock_a, &sock_b] {
+        std::fs::create_dir_all(s.parent().unwrap()).unwrap();
+    }
     let listener = sekimore_relay::forge::sidecar::bind(&sock_a).unwrap();
     let server = Server::new("jira", builtin::kind("jira").unwrap(), Some(a.to_string()));
     tokio::spawn(builtin::run(listener, Arc::new(server.plain_http())));
@@ -7119,6 +7133,7 @@ domain_handlers:
   {HOST}: {{ handler: https-relay }}
   {OLD_HOST}: {{ handler: https-relay }}
 relay:
+  plugin_socket_root: {root}
   sidecars:
     jira:
       plugin: jira
@@ -7144,7 +7159,8 @@ relay:
         old-ops: {{ project: OPS, allow: [read, comment] }}
 "#,
         sock_a.display(),
-        sock_b.display()
+        sock_b.display(),
+        root = tmp.path().display()
     );
     let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
         .unwrap()

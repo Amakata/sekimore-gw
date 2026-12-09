@@ -1074,7 +1074,7 @@ impl CommandSidecar {
             }
         }
         if let Some(s) = &d.target_schema {
-            super::schema::check(s).map_err(|e| format!("its target_schema {e}"))?;
+            super::schema::check_target(s).map_err(|e| format!("its target_schema {e}"))?;
             for t in &self.targets {
                 let at = format!("relay.project.permissions.{name}.{}", t.name);
                 let checked = super::schema::validate(s, &Value::Object(t.settings.clone()))

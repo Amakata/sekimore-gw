@@ -645,7 +645,9 @@ A kind runs as several instances, each with a name of its own (#743): two Jira s
   `jira-legacy:<action>` and its targets are under `relay.project.permissions.jira-legacy`. Two
   instances never claim one resource. (`builtin:` keeps the kind's resource as before, so two
   `builtin: jira` still clash.)
-- listens on `/run/sekimore-plugins/<name>/plugin.sock` unless `socket:` says otherwise.
+- listens on `/run/sekimore-plugins/<name>/plugin.sock`. A `socket:` written for it has to be
+  under `/run/sekimore-plugins/<name>/`, the volume sgw mounts for it alone; and no two sidecars
+  may name one socket (another listening there would answer as it, and be sent its credentials).
 - has its own host, deployment, credentials and targets. A grant on one never reaches another.
 
 The gateway tells each sidecar its resources in the `Sekimore-Resources` header; a built-in serves
@@ -677,8 +679,9 @@ They are JSON Schema 2020-12, in a subset the gateway reads whole:
 | `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `uniqueItems` | `pattern` is unanchored, as JSON Schema's |
 | `if` / `then` / `else`, `allOf` | credentials by deployment |
 | `title`, `description`, `default`, `examples`, `$schema`, `$comment` | not checked |
-| `x-sekimore-host: true` | the string is a host the plugin reaches: it has to be an `https-relay` domain |
-| `x-sekimore-secret: true`, `x-sekimore-title: {ja: …}` | for a settings form; not checked |
+| `x-sekimore-host: true` | the string is a host the plugin reaches: it has to be an `https-relay` domain. Beside `type: string`, and not inside `if` |
+| `x-sekimore-secret: true` | a credential (under `/properties/credentials/`, whose value in `config.yml` is a reference to the secret store); anywhere else, and in a `target_schema`, it refuses the schema: the operator would write the secret into `config.yml`, which dev reads |
+| `x-sekimore-title: {ja: …}` | for a settings form; not checked |
 
 A schema with any other keyword, a schema whose top is not `type: object`, an object (`type:
 object`, `properties` or `required`) that does not state `additionalProperties`, or

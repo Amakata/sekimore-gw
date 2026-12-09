@@ -97,6 +97,7 @@ allow_domains: [github.com]
 domain_handlers:
   github.com: {{ handler: github }}
 relay:
+  plugin_socket_root: {root}
   sidecars:
     echo:
       plugin: echo
@@ -110,7 +111,12 @@ relay:
       echo:
         t: {{ {target}, allow: [read] }}
 "#,
-        sock.display()
+        sock.display(),
+        root = sock
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(sock)
+            .display()
     )
 }
 
@@ -123,7 +129,8 @@ struct Run {
 
 async fn start(target: &str, p: Plugin) -> Run {
     let tmp = tempfile::tempdir().unwrap();
-    let sock = tmp.path().join("echo.sock");
+    let sock = tmp.path().join("echo/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let seen = serve(&sock, p);
     let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock, target))
         .unwrap()
@@ -322,7 +329,8 @@ async fn an_older_plugin_is_held_to_the_gateway_s_own_rule() {
 #[tokio::test]
 async fn builtin_is_held_to_the_gateway_s_own_rule() {
     let tmp = tempfile::tempdir().unwrap();
-    let sock = tmp.path().join("echo.sock");
+    let sock = tmp.path().join("echo/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let seen = serve(
         &sock,
         Plugin {
@@ -406,7 +414,7 @@ async fn a_new_target_setting_needs_a_plugin_that_makes_its_rules() {
     // builtin: still refuses it when it loads
     let e = sekimore_relay::config::parse(
         Path::new("t.yml"),
-        &config(Path::new("/run/s/e.sock"), "space: b, only: c")
+        &config(Path::new("/run/s/echo/plugin.sock"), "space: b, only: c")
             .replace("plugin: echo", "builtin: echo\n      resources: [echo]"),
     )
     .unwrap()
@@ -426,7 +434,8 @@ fn check_shows_the_rules_the_plugin_makes() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    let sock = dir.path().join("echo.sock");
+    let sock = dir.path().join("echo/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     {
         let _guard = rt.enter();
@@ -465,7 +474,8 @@ fn check_shows_the_rules_the_plugin_makes() {
 #[tokio::test]
 async fn the_built_in_answers_rule_with_its_kind_s_rule() {
     let tmp = tempfile::tempdir().unwrap();
-    let sock = tmp.path().join("echo.sock");
+    let sock = tmp.path().join("echo/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
     let server = Arc::new(builtin::Server::new(
         "echo",
