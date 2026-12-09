@@ -312,13 +312,17 @@ default list has `/Users`, so dev reaches your whole home (#814). Narrow it:
 
 What sgw checks on the host (approvals, the approved configuration, the Keychain, which docker
 it runs) holds only while sgw itself, its configuration and state, and your shell's startup
-files are out of dev's reach. On Docker Desktop they are not all out of reach (#800):
+files are out of dev's reach. On Docker Desktop they are not all out of reach (#800). What
+keeps them out is narrowing File sharing ([above](#narrow-docker-desktops-file-sharing),
+#814); the rest of this section only limits the damage while the home is shared:
 
 | | Out of dev's reach | In dev's reach |
 |---|---|---|
 | sgw | `/usr/local/bin/sgw` from install.sh (root's) | an `sgw` in `~/.local/bin` (before 0.3.2-beta.9) |
 | keys | the Keychain items (approvals key, store passphrases) | `~/.ssh`, `~/.config/sgw` (records; the key file on Linux) |
 | what your shell runs | | `~/.zshrc`, `~/.bashrc`, `~/.profile`, directories of the home on `PATH` |
+| what runs as you at login | | `~/Library/LaunchAgents` |
+| VS Code | the app in `/Applications` | `~/.vscode/extensions`, its user settings (`~/Library/Application Support/Code/User/settings.json`) |
 
 - install.sh puts sgw in `/usr/local/bin` with sudo, or in `/opt/sgw/bin` where `/usr/local/bin`
   is yours (Homebrew on an Intel Mac). Run it with `curl -q` (no `~/.curlrc`, which dev can

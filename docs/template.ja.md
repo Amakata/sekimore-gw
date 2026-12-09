@@ -275,13 +275,16 @@ dev がマウントできるのは Docker Desktop が共有するもの（Settin
 
 sgw がホストで確かめること（承認、承認済みの設定、Keychain、どの docker を動かすか）が成り立つのは、
 sgw 自体、その設定と状態、シェルの起動ファイルが dev から届かないあいだだけ。Docker Desktop では
-すべてが届かないわけではない（#800）:
+すべてが届かないわけではない（#800）。届かなくするのは File sharing を絞ること（[上](#docker-desktop-の-file-sharing-を絞る)、
+#814）で、この節の残りは、ホームが共有されているあいだの被害を小さくするだけ:
 
 | | dev から届かない | dev から届く |
 |---|---|---|
 | sgw | install.sh が入れる `/usr/local/bin/sgw`（root のもの） | `~/.local/bin` の `sgw`（0.3.2-beta.9 より前） |
 | 鍵 | Keychain の項目（承認の鍵、ストアのパスフレーズ） | `~/.ssh`、`~/.config/sgw`（記録。Linux では鍵のファイルも） |
 | シェルが動かすもの | | `~/.zshrc`、`~/.bashrc`、`~/.profile`、`PATH` 上のホームのディレクトリ |
+| ログイン時にあなたとして動くもの | | `~/Library/LaunchAgents` |
+| VS Code | `/Applications` のアプリ | `~/.vscode/extensions`、ユーザー設定（`~/Library/Application Support/Code/User/settings.json`） |
 
 - install.sh は sudo で sgw を `/usr/local/bin` に入れる。`/usr/local/bin` があなたのもの（Intel Mac の
   Homebrew）なら `/opt/sgw/bin` に入れる。`curl -q`（dev が書ける `~/.curlrc` を読まない）で、README の

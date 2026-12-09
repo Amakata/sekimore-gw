@@ -127,15 +127,23 @@ resolve_app() {
 }
 
 # "pid command" lines for VS Code itself (the main process). Helpers (renderer and the rest) are excluded
+# sgw runs this script as `bash -c <script>`, so this shell's own command line (and that of each
+# subshell) is the whole script, these patterns included: not_self drops it, by the marker on the
+# next line (which the pattern itself does not spell) and by pid.
+# sgw-vscode-sh-self
+not_self() { grep -v 'sgw-vscode-sh-[s]elf' | awk -v me="$$" '$1 != me' || true; }
 vscode_procs() {
   case "$os" in
     Darwin)
-      if [ -n "$APP" ]; then
-        ps -axo pid=,command= | grep -F "$APP/Contents/MacOS/$EXE" | grep -Ev 'Helper|--type=|Frameworks/| grep ' || true
-      else
-        ps -axo pid=,command= | grep -F '/Contents/MacOS/' | grep -Ei 'visual studio code|/code( - insiders)?\.app' | grep -Ev 'Helper|--type=|Frameworks/| grep ' || true
-      fi ;;
-    *) ps -axo pid=,command= | grep -E '^ *[0-9]+ +(/[^ ]*/)?code(-insiders)?( |$)' || true ;;
+      # the app sgw resolved, and any other VS Code too (another copy, Insiders): either one
+      # holding SSH_AUTH_SOCK would hand it on
+      {
+        if [ -n "$APP" ]; then
+          ps -axo pid=,command= | grep -F "$APP/Contents/MacOS/$EXE" || true
+        fi
+        ps -axo pid=,command= | grep -F '/Contents/MacOS/' | grep -Ei 'visual studio code|/code( - insiders)?\.app' || true
+      } | grep -Ev 'Helper|--type=|Frameworks/| grep ' | not_self | sort -u ;;
+    *) ps -axo pid=,command= | grep -E '^ *[0-9]+ +(/[^ ]*/)?code(-insiders)?( |$)' | not_self ;;
   esac
 }
 find_vscode_pids() { vscode_procs | awk '{print $1}'; }
@@ -223,7 +231,9 @@ if report; then
     printf '%s' "$(msg quit_now)"
     read -r ans
     if [ "$ans" = y ] || [ "$ans" = Y ]; then
-      osascript -e 'tell application "Visual Studio Code" to quit' || true
+      # the app sgw resolved, by its bundle identifier: never another app that has the name
+      bid=$(defaults read "$APP/Contents/Info" CFBundleIdentifier 2>/dev/null || true)
+      [ -z "$bid" ] || osascript -e "tell application id \"$bid\" to quit" || true
       for _ in $(seq 1 30); do [ -z "$(find_vscode_pids)" ] && break; sleep 1; done
     fi
   fi

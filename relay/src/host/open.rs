@@ -25,7 +25,15 @@ pub fn run(docker: &Docker, project_root: &Path, mode: Option<&str>) -> anyhow::
     // #799: the system's bash, the script as an argument (no file in a temporary directory, which
     // on macOS is under /var/folders, shared with containers), the system's PATH
     let mut cmd = super::sysbin::command("bash").map_err(anyhow::Error::msg)?;
-    cmd.arg("-c").arg(VSCODE_SH).arg("vscode.sh");
+    // -p: no BASH_ENV / ENV file read and no function imported from the environment, which a
+    // shell rc in the home could have set; and none of them handed on to what the script runs
+    cmd.arg("-p").arg("-c").arg(VSCODE_SH).arg("vscode.sh");
+    cmd.env_remove("BASH_ENV").env_remove("ENV");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("BASH_FUNC_") {
+            cmd.env_remove(k);
+        }
+    }
     if let Some(m) = mode {
         cmd.arg(m);
     }
@@ -126,6 +134,9 @@ const VSCODE_CANDIDATES: &[&str] = &[
     "/usr/bin/code",
     "/usr/share/code/bin/code",
     "/snap/bin/code",
+    "/usr/bin/code-insiders",
+    "/usr/share/code-insiders/bin/code-insiders",
+    "/snap/bin/code-insiders",
 ];
 
 /// The host's variable that names VS Code when it is elsewhere.
@@ -146,8 +157,9 @@ fn vscode_candidates() -> Vec<PathBuf> {
 }
 
 /// VS Code to run, and how it was found: `explicit` (named on the host) as it is, else the first
-/// candidate there. Ok(None): none is there. Err: the first one there is where the dev container
-/// can write it (the home, a shared directory), said with how to name it anyway.
+/// candidate there that the dev container cannot have replaced. Ok(None): none is there. Err:
+/// every one there is where the dev container can write it (the home, a shared directory), said
+/// with how to name one anyway.
 pub fn choose_vscode(
     explicit: Option<&Path>,
     candidates: &[PathBuf],
@@ -162,12 +174,18 @@ pub fn choose_vscode(
         }
         return Ok(Some((p.to_path_buf(), VSCODE_ENV.to_string())));
     }
-    let Some(found) = candidates.iter().find(|c| c.exists()) else {
-        return Ok(None);
-    };
-    match judge.untrusted(found) {
-        None => Ok(Some((found.clone(), "fixed path".to_string()))),
-        Some(why) => Err(tf(
+    let mut refused = None;
+    for found in candidates.iter().filter(|c| c.exists()) {
+        match judge.untrusted(found) {
+            None => return Ok(Some((found.clone(), "fixed path".to_string()))),
+            Some(why) => {
+                refused.get_or_insert((found, why));
+            }
+        }
+    }
+    match refused {
+        None => Ok(None),
+        Some((found, why)) => Err(tf(
             "sgw.open.vscode_refused",
             &[
                 ("path", &found.display().to_string()),
@@ -210,7 +228,12 @@ mod tests {
             choose_vscode(None, std::slice::from_ref(&gone), &judge),
             Ok(None)
         );
-        let why = choose_vscode(None, &[mine.clone(), sys.clone()], &judge).unwrap_err();
+        // a refused one is passed over for a trusted one after it
+        assert_eq!(
+            choose_vscode(None, &[mine.clone(), sys.clone()], &judge),
+            Ok(Some((sys.clone(), "fixed path".into())))
+        );
+        let why = choose_vscode(None, &[gone.clone(), mine.clone()], &judge).unwrap_err();
         assert!(
             why.contains("in the home directory") && why.contains(VSCODE_ENV),
             "{why}"
@@ -220,6 +243,32 @@ mod tests {
             Ok(Some((mine.clone(), VSCODE_ENV.into())))
         );
         assert!(choose_vscode(Some(Path::new("code")), &[], &judge).is_err());
+    }
+
+    /// #799: the script is bash's argument, so its own process (and each subshell's) reads as the
+    /// whole script in `ps`; not_self drops those lines, by marker and by pid, and keeps the rest.
+    #[test]
+    fn the_script_never_counts_its_own_shell_as_vs_code() {
+        let def = VSCODE_SH
+            .lines()
+            .find(|l| l.starts_with("not_self() {"))
+            .unwrap();
+        let script = format!(
+            "{def}\nprintf '%s\\n' \"  41 /bin/bash -p -c ... # sgw-vscode-sh-self ...\" \
+             \"$$ /bin/bash -p -c ...\" \"  42 /usr/bin/code .\" | not_self"
+        );
+        let out = std::process::Command::new("/bin/bash")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "  42 /usr/bin/code .\n"
+        );
+        // every process listing goes through it
+        let listings = VSCODE_SH.matches("ps -axo pid=,command=").count();
+        assert_eq!(listings, 3);
+        assert_eq!(VSCODE_SH.matches("| not_self").count(), 2, "one per branch");
     }
 
     #[test]
