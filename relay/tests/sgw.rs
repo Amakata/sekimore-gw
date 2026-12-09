@@ -9989,14 +9989,33 @@ fn volumes_named_after_the_name_are_refused_unless_taken_over() {
         .unwrap();
     assert!(!out.status.success());
     assert!(!second.join(".devcontainer").exists());
-    // declined on a terminal
+    // docker not answering: nothing can be told, so nothing is written (dev can make it so)
+    let out = run(&[], &[("FAKE_VOLUMES_UNANSWERED", "1")])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(!out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("docker did not answer, so whether volumes named app are on this host")
+            && stderr.contains("Start Docker and run sgw init again"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
+    // declined on a terminal, each volume shown with the compose project that made it
     let (shown, stderr, code) = in_terminal(
-        run(&["--reuse-volumes"], &[("FAKE_VOLUME_LIST", vols)]),
+        run(
+            &["--reuse-volumes"],
+            &[("FAKE_VOLUME_LIST", vols), ("FAKE_VOLUMES_EXIST", "1")],
+        ),
         "n\n",
     );
     assert_eq!(code, Some(1), "{shown}{stderr}");
     assert!(
         shown.contains("takes over the volumes on this host"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("  gateway-data-app (made by compose project proj_devcontainer)"),
         "{shown}"
     );
     assert!(

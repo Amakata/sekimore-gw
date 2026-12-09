@@ -752,17 +752,18 @@ fn refuse_taken_name(
     }
     // what is left: started projects whose directory is gone
     let gone = holders.first();
-    let all = super::volumes::all(&docker);
-    if let (None, Some(other)) = (&all, gone) {
-        anyhow::bail!(tf(
-            "sgw.init.name_gone_unknown",
-            &[("name", name), ("other", &other.root)]
-        ));
-    }
-    let left = all
-        .as_ref()
-        .map(|a| super::volumes::left_of(name, a))
-        .unwrap_or_default();
+    // docker not answering is refused: dev can make it so from the home (the socket, the
+    // context), and a name whose volumes cannot be seen would be taken over unchecked
+    let Some(all) = super::volumes::all(&docker) else {
+        anyhow::bail!(match gone {
+            Some(other) => tf(
+                "sgw.init.name_gone_unknown",
+                &[("name", name), ("other", &other.root)]
+            ),
+            None => tf("sgw.init.docker_unknown", &[("name", name)]),
+        });
+    };
+    let left = super::volumes::left_of(name, &all);
     let mut reused = false;
     if !left.is_empty() {
         let volumes = left.join(", ");
@@ -784,10 +785,18 @@ fn refuse_taken_name(
                 ),
             });
         }
-        let head = tf(
-            "sgw.init.reuse_head",
-            &[("name", name), ("volumes", &volumes)],
-        );
+        // whose they were: the compose project that made each, and the project gone from here
+        let mut head = tf("sgw.init.reuse_head", &[("name", name)]);
+        for v in &left {
+            let made_by = super::volumes::owner(&docker, v)
+                .map(|o| tf("sgw.init.reuse_made_by", &[("owner", &o)]))
+                .unwrap_or_else(|| t("sgw.init.reuse_made_by_unknown"));
+            head.push_str(&format!("\n  {v} ({made_by})"));
+        }
+        if let Some(other) = gone {
+            head.push('\n');
+            head.push_str(&tf("sgw.init.reuse_from", &[("other", &other.root)]));
+        }
         if yes {
             println!("{head}");
         } else if !no_tty
@@ -919,12 +928,21 @@ fn init(
         Err(e) => {
             // nothing written: the name is not held for it
             if reserve {
-                let _ = super::hostkey::update_record(&shown, |r| {
+                if let Err(u) = super::hostkey::update_record(&shown, |r| {
                     r.reserved_id = reserved_before.clone();
                     if reused {
                         r.devcontainer_id = None;
                     }
-                });
+                }) {
+                    eprintln!(
+                        "{} {}",
+                        paint_err(Tone::Warn, "WARN:"),
+                        tf(
+                            "sgw.init.unreserve_failed",
+                            &[("name", &name), ("error", &format!("{u:#}"))]
+                        )
+                    );
+                }
             }
             return Err(e);
         }

@@ -637,8 +637,17 @@ pub fn lock_records(root: &Path) -> anyhow::Result<std::fs::File> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
         .with_context(|| format!("open {}", path.display()))?;
-    f.lock()
-        .with_context(|| format!("lock {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("{}", crate::i18n::t("sgw.init.waiting_for_lock"));
+            f.lock()
+                .with_context(|| format!("lock {}", path.display()))?;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("lock {}", path.display()))
+        }
+    }
     Ok(f)
 }
 

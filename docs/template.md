@@ -49,7 +49,8 @@ refused before either project has started. A project whose directory is gone hol
 if it was started and its volumes are still on the host. Volumes named after the name refuse it
 too, whatever the records say; init names them and the `docker volume rm` that frees the name.
 `sgw init --reuse-volumes` takes them over instead (asked on a terminal; elsewhere add `--yes`), and
-the host then records the name as the project's, as at a first start. It
+the host then records the name as the project's, as at a first start. Docker must be running for
+`sgw init` to write a new `.env`: without an answer about the volumes, init writes nothing. It
 writes the same name as `relay.project.name` in `config.yml`. A project made before
 keeps its name: `init --force` keeps `.env`, and `update` never writes it. Change the name, if at all,
 before the first start: the host records the one sgw's files were first read with (below), and
