@@ -1986,7 +1986,13 @@ async fn builtin_lines(
                         ("target", &target),
                         ("permission", &permission),
                         ("state", &bad_word(&t("op.check.word.error"))),
-                        ("error", &e),
+                        // the plugin's text: nothing that drives the terminal
+                        (
+                            "error",
+                            &e.chars()
+                                .filter(|c| !crate::forge::command::is_unsafe_char(*c))
+                                .collect::<String>(),
+                        ),
                     ],
                 )
             }

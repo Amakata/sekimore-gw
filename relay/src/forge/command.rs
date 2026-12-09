@@ -1063,10 +1063,11 @@ impl CommandSidecar {
         }
         // a target setting the gateway's code for the kind does not know would be left out of
         // the rule it makes, and the target held to less than it says
-        if !d.features.iter().any(|f| f == super::target::RULE_FEATURE) {
+        if !d.features.iter().any(|f| f == super::target::RULE_FEATURE) || d.target_schema.is_none()
+        {
             if let Some((t, k)) = self.unknown_target_settings.first() {
                 return Err(format!(
-                    "relay.project.permissions.{name}.{t}.{}: not a setting this gateway knows, and the sidecar ({}) does not make its targets' rules (feature rule); remove it, or run a sidecar that has it",
+                    "relay.project.permissions.{name}.{t}.{}: not a setting this gateway knows, and the sidecar ({}) does not make its targets' rules (feature rule) or publish a target_schema to check it; remove it, or run a sidecar that does",
                     k.escape_debug(),
                     d.version.escape_debug()
                 ));
@@ -1137,11 +1138,26 @@ impl CommandSidecar {
         permission: &str,
         project: &str,
     ) -> Result<ScopeRule, ApiError> {
-        let d = self.describe().await?;
-        if d.features.iter().any(|f| f == super::target::RULE_FEATURE) {
-            return self
+        if self.makes_rules().await? {
+            let made = self
                 .plugin_rule(&t.name, settings, permission, project)
-                .await;
+                .await?;
+            // what the gateway's code for the kind closes (a name that did not resolve) stays
+            // closed, whatever the plugin's rule says
+            if let Some(b) = self.builtin {
+                let known = crate::config::known_target_keys(b);
+                let mut own = settings.clone();
+                own.retain(|k, _| known.contains(k));
+                if let Ok(
+                    r @ ScopeRule {
+                        closed: Some(_), ..
+                    },
+                ) = b.scope_rule(&own, permission)
+                {
+                    return Ok(r);
+                }
+            }
+            return Ok(made);
         }
         let Some(b) = self.builtin else {
             return Err(ApiError {
@@ -1156,6 +1172,16 @@ impl CommandSidecar {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("relay.project.permissions.{}.{}: {e}", self.name, t.name),
         })
+    }
+
+    /// #743: whether this sidecar makes its targets' rules: a `plugin:` instance that lists the
+    /// feature. A `builtin:` one is held to the gateway's code, as before, whatever it lists.
+    async fn makes_rules(&self) -> Result<bool, ApiError> {
+        if self.plugin_settings.is_none() {
+            return Ok(false);
+        }
+        let d = self.describe().await?;
+        Ok(d.features.iter().any(|f| f == super::target::RULE_FEATURE))
     }
 
     /// #743: `POST /rule` for one target and permission. Anything but a rule of the shape
@@ -1203,19 +1229,22 @@ impl CommandSidecar {
             }
         };
         let bytes = serde_json::to_vec(&body).map_err(|e| refuse(e.to_string()))?;
-        let reply = self.post("/rule", &bytes, "rule").await.map_err(|e| {
-            // a sidecar that does not answer is said so (audited sidecar_unavailable)
-            if e.status == StatusCode::SERVICE_UNAVAILABLE {
-                e
-            } else {
-                refuse(e.message.escape_debug().to_string())
-            }
-        })?;
+        // a describe that cannot be read is said as such (sidecar_unavailable / _refused);
+        // anything after it is the rule's
+        self.describe().await?;
+        let reply = self
+            .post("/rule", &bytes, "rule")
+            .await
+            .map_err(|e| refuse(e.message.escape_debug().to_string()))?;
         let Some(v) = reply.rule else {
             return Err(refuse("its answer has no rule".into()));
         };
-        let wire: super::target::WireRule = serde_json::from_value(v)
-            .map_err(|e| refuse(format!("the rule is not readable: {e}")))?;
+        let wire: super::target::WireRule = serde_json::from_value(v).map_err(|e| {
+            refuse(format!(
+                "the rule is not readable: {}",
+                e.to_string().escape_debug()
+            ))
+        })?;
         wire.into_rule()
             .map_err(|e| refuse(format!("the rule's {e}")))
     }
@@ -1227,8 +1256,7 @@ impl CommandSidecar {
         &self,
         project: &crate::policy::Project,
     ) -> Option<Vec<(String, String, Result<ScopeRule, String>)>> {
-        let d = self.describe().await.ok()?;
-        if !d.features.iter().any(|f| f == super::target::RULE_FEATURE) {
+        if !self.makes_rules().await.ok()? {
             return None;
         }
         let mut out = Vec::new();

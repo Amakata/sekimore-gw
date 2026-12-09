@@ -520,13 +520,17 @@ by), `target: {name, settings}` (resolved, #717), `service`; `credentials` is `{
   `unsupported` refuses the command (502, audited `rule_refused`); nothing is located or sent. The
   gateway never falls back to its own code for a plugin that lists `rule`.
 - It is asked before each command on a target (the rule follows the settings as resolved then).
+  What the gateway's code for the kind closes (a name that did not resolve) stays closed whatever
+  the plugin's rule says. A `builtin:` instance is held to the gateway's code even when its sidecar
+  lists `rule`.
 - `sgw check` prints each target's rule per permission it grants, marked as the plugin's
   (`rule jira ops read:  OPS only; not labels secret (the plugin's)`), and fails on one it could
   not get.
-- A target setting the gateway does not know is taken for a `plugin:` instance (the ones it knows
-  are still checked when `config.yml` loads), held to the plugin's `target_schema`, and sent to
-  `/rule`. A plugin without `rule` would have the gateway's code leave it out of the rule, so the
-  instance is refused (503) until the plugin makes its rules.
+- A target setting the gateway does not know (a top-level key; a kind's nested sections are
+  still the gateway's to read) is taken for a `plugin:` instance (the ones it knows are still
+  checked when `config.yml` loads), held to the plugin's `target_schema`, and sent to `/rule`. A
+  plugin without `rule` would have the gateway's code leave it out of the rule, and one without a
+  `target_schema` could not have it checked: either refuses the instance (503).
 - A plugin without the feature (one from before 0.3.2-beta.12) is held to the gateway's code for
   its kind, as before. The built-ins list `rule` and answer with their kind's rule.
 

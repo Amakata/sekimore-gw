@@ -269,10 +269,16 @@ impl WireRule {
             }
         }
         let closed = self.closed.map(|c| {
-            c.chars()
+            let c: String = c
+                .chars()
                 .filter(|ch| !crate::forge::command::is_unsafe_char(*ch))
                 .take(500)
-                .collect::<String>()
+                .collect();
+            if c.trim().is_empty() {
+                "the plugin closed it".to_string()
+            } else {
+                c
+            }
         });
         Ok(ScopeRule {
             root: self.root,

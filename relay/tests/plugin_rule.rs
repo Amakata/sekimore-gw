@@ -251,6 +251,16 @@ async fn a_rule_the_gateway_cannot_read_refuses_the_command() {
             "the rule's exclude is not a plain name",
         ),
         (json!({"calls": []}), "its answer has no rule"),
+        // the plugin's text reaches the agent and the operator escaped
+        (
+            json!({"rule": {"root": "a", "x\u{1b}[2J": true}}),
+            "unknown field `x\\u{1b}[2J`",
+        ),
+        // a 503 of its own is the rule's refusal, audited as such
+        (
+            json!({"error": {"status": 503, "message": "busy"}}),
+            "(busy)",
+        ),
         (
             json!({"error": {"status": 400, "message": "space: required"}}),
             "space: required",
@@ -305,6 +315,53 @@ async fn an_older_plugin_is_held_to_the_gateway_s_own_rule() {
     assert_eq!(code, 403);
     assert!(sent(&r, "/rule").is_empty());
     assert!(r.sidecar.plugin_rules(&r.project).await.is_none());
+}
+
+/// `builtin:` is held to the gateway's code even when its sidecar lists `rule`: as before, and
+/// without the round trip.
+#[tokio::test]
+async fn builtin_is_held_to_the_gateway_s_own_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("echo.sock");
+    let seen = serve(
+        &sock,
+        Plugin {
+            rule: Some(json!({"rule": {"root": "a", "subtree": true}})),
+            target_schema: None,
+        },
+    );
+    let text = config(&sock, "space: b, subtree: true")
+        .replace("plugin: echo", "builtin: echo\n      resources: [echo]");
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let (project, s) = (r.project.clone(), r.relay.sidecars["echo"].clone());
+    let for_sidecar = project.clone();
+    let f = start_api_with_commands(
+        project,
+        BootstrapMode::Auto,
+        true,
+        vec![],
+        None,
+        Forge::BuiltIn,
+        move |audit| {
+            let c = CommandSidecar::configured("echo", &s, &for_sidecar, Vars::new(), audit);
+            BTreeMap::from([("echo".to_string(), Arc::new(c))])
+        },
+    )
+    .await;
+    let req = |path: &str| ApiRequest {
+        args: json!({"path": path}).as_object().unwrap().clone(),
+        target: "t".into(),
+        ..ApiRequest::default()
+    };
+    let (code, resp) = post(f.addr, "/x/echo/item/show", Some(&f.token), &req("b/x")).await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, _) = post(f.addr, "/x/echo/item/show", Some(&f.token), &req("a/x")).await;
+    assert_eq!(code, 403);
+    assert!(!seen.lock().unwrap().iter().any(|(p, _)| p == "/rule"));
+    drop(tmp);
 }
 
 /// A target setting the gateway does not know is the plugin's to make a rule of: taken when
