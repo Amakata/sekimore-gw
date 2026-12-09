@@ -217,6 +217,34 @@ fn desktop_mac() -> bool {
     cfg!(target_os = "macos")
 }
 
+/// The largest settings file read: Docker Desktop's is a few KiB.
+const SETTINGS_MAX: u64 = 1 << 20;
+
+/// A settings file's text. Only a regular file of a sane size: dev can write the home, and a
+/// FIFO there would hang `sgw check`, a link to `/dev/zero` fill memory.
+fn read_settings(file: &Path) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // non-blocking, so opening a FIFO returns at once; a regular file reads as ever
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)
+        .map_err(|e| e.to_string())?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if !m.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut text = String::new();
+    f.take(SETTINGS_MAX + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > SETTINGS_MAX {
+        return Err(format!("larger than {SETTINGS_MAX} bytes"));
+    }
+    Ok(text)
+}
+
 /// #814: Docker Desktop's File sharing on this host, from the first home that has its settings.
 pub fn file_sharing(homes: &[PathBuf]) -> FileSharing {
     if !desktop_mac() {
@@ -233,10 +261,7 @@ pub fn file_sharing(homes: &[PathBuf]) -> FileSharing {
         let [current, _] = desktop_settings_files(first);
         return FileSharing::NoFile(current);
     };
-    match std::fs::read_to_string(&file)
-        .map_err(|e| e.to_string())
-        .and_then(|t| parse_file_sharing(&t))
-    {
+    match read_settings(&file).and_then(|t| parse_file_sharing(&t)) {
         Ok(Some(list)) => FileSharing::Listed(file, list),
         Ok(None) => FileSharing::Default(file),
         Err(why) => FileSharing::Unreadable(file, why),
@@ -483,6 +508,22 @@ mod tests {
         ] {
             assert!(parse_file_sharing(bad).is_err(), "{bad}");
         }
+    }
+
+    /// #814: dev can write the home: a FIFO or a directory in the settings file's place is said
+    /// as unreadable at once, never waited on.
+    #[test]
+    fn a_settings_file_that_is_not_a_file_is_not_waited_on() {
+        let t = tempfile::tempdir().unwrap();
+        let fifo = t.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_settings(&fifo), Err("not a regular file".into()));
+        assert_eq!(read_settings(t.path()), Err("not a regular file".into()));
+        let big = t.path().join("big");
+        std::fs::write(&big, vec![b' '; (SETTINGS_MAX + 1) as usize]).unwrap();
+        assert!(read_settings(&big).unwrap_err().starts_with("larger than"));
     }
 
     /// #814: the home itself, or any directory above it, holds it; one inside it does not.
