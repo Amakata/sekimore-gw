@@ -1515,7 +1515,7 @@ fn volumes_own(ctx: &mut Ctx) -> anyhow::Result<()> {
     }
     let all = foreign.len();
     // #806: the record is read only when there is something to compare it with
-    let adopted = super::volumes::adopted(&ctx.project.root);
+    let (adopted, record) = super::volumes::adopted(&ctx.project.root);
     let pending = super::volumes::pending(foreign, &adopted, |v| {
         super::volumes::users(ctx.docker, v, &project)
     });
@@ -1527,7 +1527,7 @@ fn volumes_own(ctx: &mut Ctx) -> anyhow::Result<()> {
     }
     // English, as every item here says it (the module's note); `sgw check` says the same in the
     // person's language
-    let said = super::volumes::said("en", &project, &pending);
+    let said = super::volumes::said("en", &project, &pending, &record);
     if let Some((head, rest)) = said.split_first() {
         ctx.warn(head);
         ctx.detail(&rest.join("\n"));

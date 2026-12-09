@@ -592,33 +592,39 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
 }
 
 /// #776: the volumes of the gateway's or dev's that another compose project made, and are not
-/// adopted on this host (#806): the containers' compose project, and what is to be said of each.
+/// adopted on this host (#806): the containers' compose project, what is to be said of each, and
+/// what this host's record is (read only when there is something to compare it with).
 fn foreign_volumes(
     docker: &Docker,
     root: &std::path::Path,
-) -> (String, Vec<super::volumes::Pending>) {
+) -> (
+    String,
+    Vec<super::volumes::Pending>,
+    super::volumes::RecordIs,
+) {
+    use super::volumes::RecordIs;
     let Ok(gateway) = docker.find_container(super::docker::GATEWAY) else {
-        return (String::new(), Vec::new());
+        return (String::new(), Vec::new(), RecordIs::Good);
     };
     let dev = docker.find_container(super::docker::DEV).ok();
     let mut cids = vec![gateway.as_str()];
     cids.extend(dev.as_deref());
     let (project, foreign) = super::volumes::foreign(docker, &cids, &gateway);
     if foreign.is_empty() {
-        return (project, Vec::new());
+        return (project, Vec::new(), RecordIs::Good);
     }
-    let adopted = super::volumes::adopted(root);
+    let (adopted, record) = super::volumes::adopted(root);
     let pending = super::volumes::pending(foreign, &adopted, |v| {
         super::volumes::users(docker, v, &project)
     });
-    (project, pending)
+    (project, pending, record)
 }
 
 /// #776: after `sgw check`, on stderr, one warning for the volumes another compose project made
 /// (`host::volumes`). Silent when docker cannot say: the relay's check is the answer.
 fn warn_on_foreign_volumes(docker: &Docker, root: &std::path::Path) {
-    let (project, pending) = foreign_volumes(docker, root);
-    let said = super::volumes::said(crate::i18n::lang(), &project, &pending);
+    let (project, pending, record) = foreign_volumes(docker, root);
+    let said = super::volumes::said(crate::i18n::lang(), &project, &pending, &record);
     if let Some((head, rest)) = said.split_first() {
         eprintln!("{} {head}", paint_err(Tone::Warn, "WARN:"));
         for l in rest {
@@ -630,27 +636,35 @@ fn warn_on_foreign_volumes(docker: &Docker, root: &std::path::Path) {
 /// #806: `sgw volumes adopt [--approve HASH]`: records, in this host's signed record of the
 /// project, that the volumes another compose project made are this project's own, with the label
 /// each carries. Asked on a terminal; elsewhere only with `--approve` for exactly these. A volume
-/// another compose project's containers mount is never adopted: it is shared (#791).
+/// another compose project's containers mount (shared, #791), or one docker cannot answer for, is
+/// never adopted: then the exit is 1, with why.
 fn volumes_adopt(
     docker: &Docker,
     root: &std::path::Path,
     approve: Option<&str>,
     no_tty: bool,
 ) -> anyhow::Result<i32> {
+    use super::volumes::RecordIs;
     use crate::i18n::{t, tf};
     // the volumes are read off the running containers: with none, there is nothing to read
     docker.find_container(super::docker::GATEWAY)?;
-    let (project, pending) = foreign_volumes(docker, root);
-    let (shared, mine): (Vec<_>, Vec<_>) = pending.into_iter().partition(|p| !p.users.is_empty());
-    if !shared.is_empty() {
-        for l in super::volumes::said(crate::i18n::lang(), &project, &shared) {
-            eprintln!("{l}");
-        }
-        eprintln!("{}", t("sgw.volumes.adopt_shared"));
-    }
+    let (project, pending, record) = foreign_volumes(docker, root);
+    let (mine, not): (Vec<_>, Vec<_>) = pending.iter().partition(|p| p.adoptable());
+    let refusals = super::volumes::not_adopted(&not);
     if mine.is_empty() {
-        println!("{}", t("sgw.volumes.adopt_none"));
-        return Ok(if shared.is_empty() { 0 } else { 1 });
+        if refusals.is_empty() {
+            println!("{}", t("sgw.volumes.adopt_none"));
+            return Ok(0);
+        }
+        refusals.iter().for_each(|l| eprintln!("{l}"));
+        return Ok(1);
+    }
+    // checked before anything is asked: a record that does not hold is not written over here,
+    // which would make it hold again
+    match record {
+        RecordIs::Good => {}
+        RecordIs::Bad => anyhow::bail!(t("sgw.volumes.adopt_record_bad")),
+        RecordIs::Unread(e) => anyhow::bail!(e),
     }
     let hash = super::volumes::adopt_hash(&mine);
     let arg = hash.get(..approvals::APPROVE_LEN).unwrap_or(&hash);
@@ -685,10 +699,6 @@ fn volumes_adopt(
         eprintln!("{how}");
         return Ok(1);
     }
-    // a record that does not hold is not written over here: that would make it hold again
-    if let super::hostkey::RecordState::Bad = super::hostkey::record_state(root) {
-        anyhow::bail!(t("sgw.volumes.adopt_record_bad"));
-    }
     super::hostkey::update_record(root, |r| {
         for p in &mine {
             r.adopted_volumes
@@ -699,7 +709,9 @@ fn volumes_adopt(
         "{}",
         tf("sgw.volumes.adopted", &[("n", &mine.len().to_string())])
     );
-    Ok(if shared.is_empty() { 0 } else { 1 })
+    // the rest, and why the exit is 1
+    refusals.iter().for_each(|l| eprintln!("{l}"));
+    Ok(if refusals.is_empty() { 0 } else { 1 })
 }
 
 /// #776: refuses `name` for the project at `root` when another project on this host has it: the
