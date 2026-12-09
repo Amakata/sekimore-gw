@@ -1525,7 +1525,11 @@ async fn a_jira_configuration_is_checked_when_it_is_loaded() {
             "not an https-relay domain",
         ),
     ] {
-        let text = config(sock, true).replace(from, to);
+        // builtin: checks every target setting when it loads; plugin: leaves one it does not
+        // know to the plugin (tests/plugin_schema.rs)
+        let text = config(sock, true)
+            .replace("plugin: jira", "builtin: jira")
+            .replace(from, to);
         assert_ne!(text, config(sock, true), "{from}");
         let e = sekimore_relay::config::parse(Path::new("t.yml"), &text)
             .unwrap()

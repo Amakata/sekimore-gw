@@ -63,7 +63,7 @@ The gateway and the sidecar agree on a version before the first call.
    | Header | Value |
    |---|---|
    | `Sekimore-Protocol` | The versions the gateway speaks, comma-separated: `1` |
-   | `Sekimore-Features` | The optional features the gateway offers, comma-separated: `targets` ([Targets](#targets)) |
+   | `Sekimore-Features` | The optional features the gateway offers, comma-separated: `targets` ([Targets](#targets)), `rule` ([Rules](#rules-post-rule)) |
    | `Sekimore-Resources` | A command sidecar's `relay.sidecars.<name>.resources`, comma-separated (#743). A plugin describes itself with them ([Several instances](#several-instances)); any other sidecar may ignore it |
 
 2. `GET /describe` answers `protocol`: the one version, of those listed, the sidecar speaks for
@@ -466,7 +466,9 @@ nothing else names one.
 ### Who checks what
 
 The kind turns a target's settings into a rule for each permission (`project: ops, subprojects:
-true, exclude: [ops-secret]` → root `ops`, its subtree, minus `ops-secret`). The rule admits an
+true, exclude: [ops-secret]` → root `ops`, its subtree, minus `ops-secret`): a plugin with the
+feature `rule` makes it ([below](#rules-post-rule)), otherwise the gateway's code for the kind
+does. The rule admits an
 item when its `path` names the root once; without the subtree, the root is the last element; no
 element from the root down is excluded; and labels and kind pass the target's narrowing. **An
 exclusion wins.** The gateway applies it, at locate and on every reply item.
@@ -475,6 +477,7 @@ exclusion wins.** The gateway applies it, at locate and on every reply item.
 |---|---|
 | The target is the project's, and allows the permission; no deny | the gateway |
 | The settings the sidecar acts on are the target's | the gateway (it sends them) |
+| The rule a target's settings make | **the plugin** with the feature `rule` (`POST /rule`); the gateway checks its shape and shows it in `sgw check`. Otherwise the gateway's code for the kind |
 | An item's place against the target (root, subtree, exclusions, labels, kind) | the gateway, from `scope` |
 | An item's `scope` itself: which project or page tree it is in, at the time of the call | **the built-in sidecar**, from the service (its upstream calls are audited) |
 | A search or a listing asks the service within the target (no subprojects unless granted) | **the built-in sidecar**; the gateway still drops what comes back outside |
@@ -485,6 +488,47 @@ exclusion wins.** The gateway applies it, at locate and on every reply item.
 
 A third party's sidecar is not trusted with these in 0.3.x; that is why only a built-in may
 declare a target.
+
+### Rules (`POST /rule`)
+
+The optional feature `rule` (#743, operator decision 1 A): the plugin turns a target's settings into
+the rule the gateway enforces, so a plugin can add a target setting without an update of the
+gateway. A `plugin:` instance of a kind this gateway has only; the gateway decides, as before,
+whether the target grants the command, and holds every item to the rule.
+
+The request is `/command`'s, for no command: `permission` (the name the target grants the command
+by), `target: {name, settings}` (resolved, #717), `service`; `credentials` is `{}`. The reply:
+
+```json
+{"rule": {"root": "OPS", "subtree": false, "labels_exclude": ["secret"]}, "calls": []}
+```
+
+| `rule` field | |
+|---|---|
+| `root` | required, not empty: the target's own element of an item's `path` |
+| `subtree` | items below the root are in |
+| `exclude`, `only_under` | path elements below the root that take an item out / it has to be under |
+| `labels_exclude`, `labels_only`, `kinds_exclude`, `kinds_only` | as their names say |
+| `root_first` | `root` is the path's first element only (a Confluence space key) |
+| `closed` | the target admits nothing, and why (a name that did not resolve): commands are refused (403, `target_closed`) |
+
+- **Read strictly.** A field the gateway does not know refuses the rule, against the
+  [compatibility rule](#compatibility-rule): an ignored narrowing would widen the target. A new
+  field comes with a new feature. Every name is plain (not empty, at most 255 characters, no
+  control character).
+- **Fails closed.** A rule that is not readable, a reply without `rule`, an `error` or
+  `unsupported` refuses the command (502, audited `rule_refused`); nothing is located or sent. The
+  gateway never falls back to its own code for a plugin that lists `rule`.
+- It is asked before each command on a target (the rule follows the settings as resolved then).
+- `sgw check` prints each target's rule per permission it grants, marked as the plugin's
+  (`rule jira ops read:  OPS only; not labels secret (the plugin's)`), and fails on one it could
+  not get.
+- A target setting the gateway does not know is taken for a `plugin:` instance (the ones it knows
+  are still checked when `config.yml` loads), held to the plugin's `target_schema`, and sent to
+  `/rule`. A plugin without `rule` would have the gateway's code leave it out of the rule, so the
+  instance is refused (503) until the plugin makes its rules.
+- A plugin without the feature (one from before 0.3.2-beta.12) is held to the gateway's code for
+  its kind, as before. The built-ins list `rule` and answer with their kind's rule.
 
 ### Files
 
@@ -654,14 +698,14 @@ sidecar jira-legacy: error — the jira-legacy sidecar is not connected: relay.s
 - A plugin that publishes no `config_schema` (one from before 0.3.2-beta.12) is connected as
   before, unless the instance has a key the gateway does not know: that cannot be checked, and
   refuses it.
-- A target's settings are still turned into the rule by the gateway's own code for the kind, so a
-  new target setting needs a gateway update until a plugin makes its rules (`POST /rule`).
+- A new target setting needs no gateway update when the plugin makes its rules
+  ([`POST /rule`](#rules-post-rule)).
 - The built-ins publish both schemas.
 - `config.yml` is approved on the host (#793): a plugin's own setting is a line of the diff like
   any other.
 
 The gateway image says what it speaks in its labels, read without running it:
-`io.sekimore.protocols=1`, `io.sekimore.features=targets`.
+`io.sekimore.protocols=1`, `io.sekimore.features=targets,rule`.
 
 **`host` is reachable from dev too.** An `https-relay` domain resolves to the gateway for every
 container, and the 443 passthrough forwards dev's TLS to it as it does the sidecar's (SNI check,

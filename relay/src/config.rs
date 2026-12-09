@@ -1562,8 +1562,17 @@ pub fn sidecar_targets(
                         names.join(", ")
                     )));
                 }
-                let settings = target_settings(&t, true)
+                let mut settings = target_settings(&t, true)
                     .map_err(|e| ConfigError::Invalid(format!("{at}: {e}")))?;
+                // #743: a plugin's target setting this gateway does not know is the plugin's to
+                // check (its target_schema and its rule, when it connects); the ones it knows are
+                // checked here, as for builtin:
+                if sidecar.plugin.is_some() {
+                    let known = known_target_keys(kind);
+                    if !known.is_empty() {
+                        settings.retain(|k, _| known.iter().any(|x| x == k));
+                    }
+                }
                 for p in &names {
                     kind.scope_rule(&settings, p)
                         .map_err(|e| ConfigError::Invalid(format!("{at}: {e}")))?;
@@ -1573,6 +1582,17 @@ pub fn sidecar_targets(
         }
     }
     Ok(out)
+}
+
+/// #743: the target settings a kind of this gateway knows: the keys of its target schema.
+pub fn known_target_keys(kind: &dyn crate::forge::builtin::Builtin) -> Vec<String> {
+    kind.target_schema()
+        .and_then(|s| {
+            s.get("properties")
+                .and_then(|p| p.as_object())
+                .map(|p| p.keys().cloned().collect())
+        })
+        .unwrap_or_default()
 }
 
 /// #595: a target's settings (its keys but `allow` / `deny`) as the JSON a call carries. For a

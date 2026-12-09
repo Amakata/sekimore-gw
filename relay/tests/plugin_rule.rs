@@ -1,0 +1,452 @@
+//! #743 phase 2, decision 1 (A): a plugin turns a target's settings into the rule the gateway
+//! enforces (`POST /rule`, the feature `rule`). The gateway holds the rule's shape, enforces it on
+//! every item, and never falls back to its own code for a plugin that makes its rules; a plugin
+//! that does not (an older one) is held to the gateway's code for its kind, as before.
+//!
+//! The plugin here stands in for the `echo` example: its describe is the real one, it locates
+//! and returns each item where the agent says it is, and its `/rule` answers what the test
+//! gives it — so a rule that differs from the gateway's own code shows which of them was used.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use sekimore_relay::api::types::{ApiRequest, ApiResponse};
+use sekimore_relay::config::BootstrapMode;
+use sekimore_relay::forge::builtin;
+use sekimore_relay::forge::command::CommandSidecar;
+use sekimore_relay::vars::Vars;
+use serde_json::{json, Value};
+
+type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// What the stand-in answers `/rule` with, and whether it lists the feature.
+#[derive(Clone)]
+struct Plugin {
+    rule: Option<Value>,
+    target_schema: Option<Value>,
+}
+
+fn scope(path: &str) -> Value {
+    json!({"path": path.split('/').filter(|s| !s.is_empty()).collect::<Vec<_>>()})
+}
+
+fn serve(sock: &Path, p: Plugin) -> Seen {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    let seen: Seen = Arc::default();
+    let mut d =
+        serde_json::to_value(builtin::describe(builtin::kind("echo").unwrap(), "echo")).unwrap();
+    if p.rule.is_none() {
+        d["features"] = json!(["targets"]);
+    }
+    if let Some(s) = &p.target_schema {
+        d["target_schema"] = s.clone();
+    }
+    let (d, p) = (Arc::new(d), Arc::new(p));
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (d, p, seen) = (d.clone(), p.clone(), keep.clone());
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let (d, p, seen) = (d.clone(), p.clone(), seen.clone());
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            let at = v["args"]["path"].as_str().unwrap_or_default().to_string();
+                            let reply = match path.as_str() {
+                                "/describe" => (*d).clone(),
+                                "/rule" => p.rule.clone().unwrap_or(json!({"calls": []})),
+                                "/locate" => json!({"items": [{"scope": scope(&at)}], "calls": []}),
+                                _ => {
+                                    json!({"items": [{"scope": scope(&at), "data": {"path": at}}], "calls": []})
+                                }
+                            };
+                            if path != "/describe" {
+                                seen.lock().unwrap().push((path, v));
+                            }
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                                bytes::Bytes::from(reply.to_string()),
+                            )))
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    seen
+}
+
+fn config(sock: &Path, target: &str) -> String {
+    format!(
+        r#"
+allow_domains: [github.com]
+domain_handlers:
+  github.com: {{ handler: github }}
+relay:
+  sidecars:
+    echo:
+      plugin: echo
+      socket: {}
+  project:
+    name: case-rule
+    repos:
+      - {{ name: LibOrg/awesome-lib, mode: read-write }}
+    permissions:
+      allow: [pr:create]
+      echo:
+        t: {{ {target}, allow: [read] }}
+"#,
+        sock.display()
+    )
+}
+
+struct Run {
+    f: ApiFixture,
+    seen: Seen,
+    sidecar: Arc<CommandSidecar>,
+    project: sekimore_relay::policy::Project,
+}
+
+async fn start(target: &str, p: Plugin) -> Run {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("echo.sock");
+    let seen = serve(&sock, p);
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock, target))
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let project = r.project.clone();
+    let s = r.relay.sidecars["echo"].clone();
+    let (for_sidecar, keep) = (project.clone(), Arc::new(Mutex::new(None)));
+    let held = keep.clone();
+    let f = start_api_with_commands(
+        project.clone(),
+        BootstrapMode::Auto,
+        true,
+        vec![],
+        None,
+        Forge::BuiltIn,
+        move |audit| {
+            let c = Arc::new(CommandSidecar::configured(
+                "echo",
+                &s,
+                &for_sidecar,
+                Vars::new(),
+                audit,
+            ));
+            *held.lock().unwrap() = Some(c.clone());
+            BTreeMap::from([("echo".to_string(), c)])
+        },
+    )
+    .await;
+    std::mem::forget(tmp);
+    let sidecar = keep.lock().unwrap().take().unwrap();
+    Run {
+        f,
+        seen,
+        sidecar,
+        project,
+    }
+}
+
+async fn show(r: &Run, path: &str) -> (u16, ApiResponse) {
+    let req = ApiRequest {
+        args: json!({"path": path}).as_object().unwrap().clone(),
+        target: "t".into(),
+        ..ApiRequest::default()
+    };
+    post(r.f.addr, "/x/echo/item/show", Some(&r.f.token), &req).await
+}
+
+fn sent(r: &Run, to: &str) -> Vec<Value> {
+    r.seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == to)
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+/// The target names space B; the plugin's rule says A. The gateway enforces the plugin's rule:
+/// an item in A is shown, one in B refused before anything is done — the gateway's own code for
+/// echo would have done the opposite.
+#[tokio::test]
+async fn the_gateway_enforces_the_rule_the_plugin_makes() {
+    let r = start(
+        "space: b",
+        Plugin {
+            rule: Some(json!({"rule": {"root": "a", "subtree": true}, "calls": []})),
+            target_schema: None,
+        },
+    )
+    .await;
+    let (code, resp) = show(&r, "a/x").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.raw.unwrap()["items"][0]["path"], "a/x");
+    let (code, resp) = show(&r, "b/x").await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert_eq!(sent(&r, "/command").len(), 1, "b/x reached /command");
+    // what the gateway asked: the target's settings and the permission, no credential
+    let asked = sent(&r, "/rule");
+    assert!(!asked.is_empty());
+    assert_eq!(
+        asked[0]["target"],
+        json!({"name": "t", "settings": {"space": "b"}})
+    );
+    assert_eq!(asked[0]["permission"], "read");
+    assert_eq!(asked[0]["credentials"], json!({}));
+    // `sgw check` shows the rule the plugin made
+    let rules = r.sidecar.plugin_rules(&r.project).await.unwrap();
+    assert_eq!(rules.len(), 1);
+    let (t, p, rule) = &rules[0];
+    assert_eq!((t.as_str(), p.as_str()), ("t", "read"));
+    assert_eq!(rule.as_ref().unwrap().summary(), "a and below");
+}
+
+/// A rule the plugin closes refuses the command (403), as a target the gateway closes does.
+#[tokio::test]
+async fn a_closed_rule_refuses_the_command() {
+    let r = start(
+        "space: a",
+        Plugin {
+            rule: Some(json!({"rule": {"root": "a", "closed": "a tree did not resolve"}})),
+            target_schema: None,
+        },
+    )
+    .await;
+    let (code, resp) = show(&r, "a/x").await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert!(resp.error.unwrap().contains("closed"));
+    assert!(sent(&r, "/locate").is_empty() && sent(&r, "/command").is_empty());
+}
+
+/// Anything but a rule the gateway can read refuses the command (502), nothing is sent, and
+/// the gateway does not fall back to its own code.
+#[tokio::test]
+async fn a_rule_the_gateway_cannot_read_refuses_the_command() {
+    for (answer, says) in [
+        (
+            json!({"rule": {"root": "a", "subtree": true, "everything": true}}),
+            "unknown field `everything`",
+        ),
+        (json!({"rule": {"root": ""}}), "the rule's root is empty"),
+        (json!({"rule": {"subtree": true}}), "missing field `root`"),
+        (
+            json!({"rule": {"root": "a", "exclude": ["x\u{1b}[2J"]}}),
+            "the rule's exclude is not a plain name",
+        ),
+        (json!({"calls": []}), "its answer has no rule"),
+        (
+            json!({"error": {"status": 400, "message": "space: required"}}),
+            "space: required",
+        ),
+        (
+            json!({"unsupported": "the endpoint /rule"}),
+            "does not support",
+        ),
+    ] {
+        let r = start(
+            "space: a",
+            Plugin {
+                rule: Some(answer.clone()),
+                target_schema: None,
+            },
+        )
+        .await;
+        let (code, resp) = show(&r, "a/x").await;
+        assert_eq!(code, 502, "{answer}: {:?}", resp.raw);
+        let e = resp.error.unwrap();
+        assert!(
+            e.contains("did not give a rule the gateway can hold the target t to"),
+            "{e}"
+        );
+        assert!(e.contains(says), "{answer}: {e}");
+        assert!(
+            sent(&r, "/locate").is_empty() && sent(&r, "/command").is_empty(),
+            "{answer}"
+        );
+        // and check says it
+        let rules = r.sidecar.plugin_rules(&r.project).await.unwrap();
+        assert!(rules[0].2.is_err(), "{answer}");
+    }
+}
+
+/// A plugin that does not make its rules (one from before the feature) is held to the gateway's
+/// code for its kind, as before: the target names B, so B is shown and A refused, and `/rule` is
+/// never asked.
+#[tokio::test]
+async fn an_older_plugin_is_held_to_the_gateway_s_own_rule() {
+    let r = start(
+        "space: b, subtree: true",
+        Plugin {
+            rule: None,
+            target_schema: None,
+        },
+    )
+    .await;
+    let (code, resp) = show(&r, "b/x").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, _) = show(&r, "a/x").await;
+    assert_eq!(code, 403);
+    assert!(sent(&r, "/rule").is_empty());
+    assert!(r.sidecar.plugin_rules(&r.project).await.is_none());
+}
+
+/// A target setting the gateway does not know is the plugin's to make a rule of: taken when
+/// `config.yml` loads (the ones it knows are checked there), sent to `/rule`, and refused for a
+/// plugin that does not make its rules, which would leave it out.
+#[tokio::test]
+async fn a_new_target_setting_needs_a_plugin_that_makes_its_rules() {
+    let schema = json!({"type": "object", "additionalProperties": false, "required": ["space"],
+        "properties": {"space": {"type": "string"}, "only": {"type": "string"}}});
+    let r = start(
+        "space: b, only: c",
+        Plugin {
+            rule: Some(json!({"rule": {"root": "b", "subtree": true, "only_under": ["c"]}})),
+            target_schema: Some(schema.clone()),
+        },
+    )
+    .await;
+    let (code, resp) = show(&r, "b/c/x").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, _) = show(&r, "b/d/x").await;
+    assert_eq!(code, 403);
+    assert_eq!(sent(&r, "/rule")[0]["target"]["settings"]["only"], "c");
+
+    let r = start(
+        "space: b, only: c",
+        Plugin {
+            rule: None,
+            target_schema: Some(schema),
+        },
+    )
+    .await;
+    let (code, resp) = show(&r, "b/c/x").await;
+    assert_eq!(code, 503, "{:?}", resp.raw);
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("relay.project.permissions.echo.t.only: not a setting this gateway knows, and the sidecar"),
+        "{e}"
+    );
+    assert!(e.contains("does not make its targets' rules"), "{e}");
+    assert!(sent(&r, "/command").is_empty());
+
+    // builtin: still refuses it when it loads
+    let e = sekimore_relay::config::parse(
+        Path::new("t.yml"),
+        &config(Path::new("/run/s/e.sock"), "space: b, only: c")
+            .replace("plugin: echo", "builtin: echo\n      resources: [echo]"),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap_err()
+    .to_string();
+    assert!(
+        e.contains("\"only\" is not a setting of this target"),
+        "{e}"
+    );
+}
+
+/// `check` (what `sgw check` prints) shows the rule each target gets from the plugin, the
+/// operator's view of what it decided.
+#[test]
+fn check_shows_the_rules_the_plugin_makes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let sock = dir.path().join("echo.sock");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    {
+        let _guard = rt.enter();
+        let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
+        let server = Arc::new(builtin::Server::new(
+            "echo",
+            builtin::kind("echo").unwrap(),
+            None,
+        ));
+        rt.spawn(builtin::run(listener, server));
+    }
+    let at = dir.path().join("config.yml");
+    std::fs::write(
+        &at,
+        config(&sock, "space: ops, subtree: true, exclude: [ops-secret]").replace(
+            "relay:\n",
+            &format!("relay:\n  state_dir: {}\n", state.display()),
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+        .env("SEKIMORE_CONFIG_PATH", &at)
+        .env("SEKIMORE_LANG", "en")
+        .arg("check")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("  rule echo t read:  ops and below; not ops-secret (the plugin's)"),
+        "{stdout}"
+    );
+}
+
+/// The built-in sidecar answers `/rule` with its kind's rule: through it, the gateway holds the
+/// target as it did with its own code.
+#[tokio::test]
+async fn the_built_in_answers_rule_with_its_kind_s_rule() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("echo.sock");
+    let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
+    let server = Arc::new(builtin::Server::new(
+        "echo",
+        builtin::kind("echo").unwrap(),
+        None,
+    ));
+    tokio::spawn(builtin::run(listener, server));
+    let ask = |settings: Value| {
+        let sock = sock.clone();
+        async move {
+            let body = json!({"command": "", "permission": "read", "project": "p", "args": {},
+                "credentials": {}, "target": {"name": "t", "settings": settings}});
+            let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+            let text = body.to_string();
+            let req = format!(
+                "POST /rule HTTP/1.1\r\nHost: sidecar\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            stream.read_to_string(&mut out).await.unwrap();
+            let body = out.split("\r\n\r\n").nth(1).unwrap().to_string();
+            serde_json::from_str::<Value>(&body).unwrap()
+        }
+    };
+    let v = ask(json!({"space": "ops", "subtree": true, "exclude": ["ops-secret"]})).await;
+    assert_eq!(
+        v["rule"],
+        json!({"root": "ops", "subtree": true, "exclude": ["ops-secret"], "only_under": [],
+            "labels_exclude": [], "labels_only": [], "kinds_exclude": [], "kinds_only": [],
+            "root_first": false})
+    );
+    let v = ask(json!({"spaec": "ops"})).await;
+    assert_eq!(v["error"]["status"], 400, "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("spaec"),
+        "{v}"
+    );
+    drop(tmp);
+}

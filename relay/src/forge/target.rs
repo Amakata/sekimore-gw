@@ -22,6 +22,10 @@ use serde_json::{Map, Value};
 /// The protocol feature that carries targets.
 pub const FEATURE: &str = "targets";
 
+/// #743: the feature of a plugin that makes its targets' rules itself (`POST /rule`). Without it
+/// the gateway makes them with its own code for the kind.
+pub const RULE_FEATURE: &str = "rule";
+
 /// The first word of `sgw-agent <sidecar> targets`, the CLI's own: no command of a sidecar with
 /// targets may start with it.
 pub const TARGETS_WORD: &str = "targets";
@@ -186,6 +190,130 @@ impl ScopeRule {
             ));
         }
         Ok(())
+    }
+}
+
+/// #743: a rule as `POST /rule` answers it: [`ScopeRule`] on the wire. Read strictly, against the
+/// protocol's rule that an unknown field is ignored: a field the gateway does not know could
+/// narrow the target, and ignoring it would widen it. A new field comes with a new feature.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireRule {
+    pub root: String,
+    #[serde(default)]
+    pub subtree: bool,
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default)]
+    pub only_under: Vec<String>,
+    #[serde(default)]
+    pub labels_exclude: Vec<String>,
+    #[serde(default)]
+    pub labels_only: Vec<String>,
+    #[serde(default)]
+    pub kinds_exclude: Vec<String>,
+    #[serde(default)]
+    pub kinds_only: Vec<String>,
+    #[serde(default)]
+    pub root_first: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<String>,
+}
+
+/// The longest name a rule may hold, in characters (a project key, a page id, a label).
+const RULE_NAME_MAX: usize = 255;
+
+impl WireRule {
+    pub fn from_rule(r: &ScopeRule) -> Self {
+        WireRule {
+            root: r.root.clone(),
+            subtree: r.subtree,
+            exclude: r.exclude.clone(),
+            only_under: r.only_under.clone(),
+            labels_exclude: r.labels_exclude.clone(),
+            labels_only: r.labels_only.clone(),
+            kinds_exclude: r.kinds_exclude.clone(),
+            kinds_only: r.kinds_only.clone(),
+            root_first: r.root_first,
+            closed: r.closed.clone(),
+        }
+    }
+
+    /// The rule the gateway holds items to, when its shape holds: a root, and every name a
+    /// plain one (they reach the audit and the agent's errors).
+    pub fn into_rule(self) -> Result<ScopeRule, String> {
+        let plain = |what: &str, s: &str| -> Result<(), String> {
+            if s.trim().is_empty() {
+                return Err(format!("{what} is empty"));
+            }
+            if s.chars().count() > RULE_NAME_MAX
+                || s.chars().any(crate::forge::command::is_unsafe_char)
+            {
+                return Err(format!(
+                    "{what} is not a plain name of at most {RULE_NAME_MAX} characters"
+                ));
+            }
+            Ok(())
+        };
+        plain("root", &self.root)?;
+        for (what, xs) in [
+            ("exclude", &self.exclude),
+            ("only_under", &self.only_under),
+            ("labels_exclude", &self.labels_exclude),
+            ("labels_only", &self.labels_only),
+            ("kinds_exclude", &self.kinds_exclude),
+            ("kinds_only", &self.kinds_only),
+        ] {
+            for x in xs {
+                plain(what, x)?;
+            }
+        }
+        let closed = self.closed.map(|c| {
+            c.chars()
+                .filter(|ch| !crate::forge::command::is_unsafe_char(*ch))
+                .take(500)
+                .collect::<String>()
+        });
+        Ok(ScopeRule {
+            root: self.root,
+            subtree: self.subtree,
+            exclude: self.exclude,
+            only_under: self.only_under,
+            labels_exclude: self.labels_exclude,
+            labels_only: self.labels_only,
+            kinds_exclude: self.kinds_exclude,
+            kinds_only: self.kinds_only,
+            root_first: self.root_first,
+            closed,
+        })
+    }
+}
+
+impl ScopeRule {
+    /// #743: the rule in a line, for the operator (`sgw check`): what a plugin made is read
+    /// there.
+    pub fn summary(&self) -> String {
+        if let Some(why) = &self.closed {
+            return format!("closed ({why})");
+        }
+        let mut out = vec![format!(
+            "{}{}",
+            self.root,
+            if self.subtree { " and below" } else { " only" }
+        )];
+        for (what, xs) in [
+            ("under", &self.only_under),
+            ("not", &self.exclude),
+            ("labels", &self.labels_only),
+            ("not labels", &self.labels_exclude),
+            ("kinds", &self.kinds_only),
+            ("not kinds", &self.kinds_exclude),
+        ] {
+            if !xs.is_empty() {
+                out.push(format!("{what} {}", xs.join(", ")));
+            }
+        }
+        out.join("; ")
     }
 }
 
