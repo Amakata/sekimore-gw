@@ -294,9 +294,9 @@ What dev can mount is what Docker Desktop shares: Settings → Resources → Fil
 default list has `/Users`, so dev reaches your whole home (#814). Narrow it:
 
 1. Remove `/Users` (and any other entry that is your home or above it)
-2. Add the folders your projects are in, for example `~/src`. A project outside them does not start
-3. Keep `/private`, `/tmp` and `/var/folders` if you like: Docker Desktop and the dev container
-   build use them, and they are not your home
+2. Add the folders your projects are in, for example `~/src`: a project outside them cannot mount its workspace
+3. `/private`, `/tmp` and `/var/folders` may stay: they are not your home, and the dev container
+   build writes a Dockerfile under `$TMPDIR` (`/var/folders`)
 4. Apply & restart
 
 - The setting is Docker Desktop's, for every container on this Mac, not only sgw's
