@@ -1521,7 +1521,7 @@ fn volumes_own(ctx: &mut Ctx) -> anyhow::Result<()> {
     });
     if pending.is_empty() {
         ctx.ok(&format!(
-            "{all} made by another compose project than {project}, adopted on this host (sgw volumes adopt)"
+            "{all} volume(s) made by another compose project than {project}, adopted on this host (sgw volumes adopt)"
         ));
         return Ok(());
     }

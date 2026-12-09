@@ -9247,7 +9247,7 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
             format!("== {title}"),
             "WARN: volumes of this project (proj_devcontainer) that another compose project made:".to_string(),
             "  gateway-data-app (made by other_devcontainer; it holds the gateway's data)".to_string(),
-            "If this project's directory was renamed since, the others are its own: sgw volumes adopt records that on this host, and check and verify then say nothing of them unless their owner changes".to_string(),
+            "If this project's directory was renamed since, volumes no other project's containers mount are its own: sgw volumes adopt records that on this host, and check and verify then say nothing of them unless their owner changes".to_string(),
         ],
         "{stdout}"
     );
@@ -9426,6 +9426,10 @@ fn foreign_volumes_are_one_warning_and_quiet_once_adopted_until_they_change() {
     assert_eq!(code, Some(1), "{stdout}{stderr}");
     assert!(
         stderr.contains("are not adopted: they are shared"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("remove the containers (docker compose -p <project> down, without -v"),
         "{stderr}"
     );
 }

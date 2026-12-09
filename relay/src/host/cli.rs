@@ -685,6 +685,10 @@ fn volumes_adopt(
         eprintln!("{how}");
         return Ok(1);
     }
+    // a record that does not hold is not written over here: that would make it hold again
+    if let super::hostkey::RecordState::Bad = super::hostkey::record_state(root) {
+        anyhow::bail!(t("sgw.volumes.adopt_record_bad"));
+    }
     super::hostkey::update_record(root, |r| {
         for p in &mine {
             r.adopted_volumes
