@@ -20,7 +20,7 @@
      sidecars:
        redmine:
          builtin: redmine
-         socket: /run/sekimore-sidecars/redmine.sock
+         socket: /run/sekimore-plugins/redmine/plugin.sock
          resources: [redmine]
          host: redmine.example.com
          # path: /redmine                     # サブ URI の下で動かしているとき
@@ -48,22 +48,13 @@
    sgw var set redmine/api_key --secret
    ```
 
-3. `docker-compose.relay.yml` の `sekimore-github` の隣に、ゲートウェイと同じ版で:
+3. プラグイン: サービスを sgw の `.devcontainer/docker-compose.plugins.yml` に、ゲートウェイのイメージと版で入れる:
 
-   ```yaml
-   services:
-     sekimore-redmine:
-       image: ghcr.io/amakata/sekimore-gw:<ゲートウェイの版>
-       entrypoint: [sekimore-relay, sidecar, redmine, --name=redmine,
-                    --socket=/run/sekimore-sidecars/redmine.sock, --via=sekimore-gw]
-       depends_on: [sekimore-gw]
-       networks: { internal-net: {} }
-       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
-       cap_drop: [ALL]
-       security_opt: ["no-new-privileges:true"]
-       read_only: true
-       restart: unless-stopped
+   ```sh
+   sgw plugin install redmine
    ```
+
+   `config.yml` にまだ要るものを表示する（手順 1 が済んでいれば何もない）。サービスを `docker-compose.relay.yml`（sgw のもの。`sgw update` が書き直す）や `compose.local.yml` に手で書かない。`sgw plugin` より前に手で書いたものは、`sgw plugin list` が実行するコマンドと変える `socket:` を示す。
 
 4. 作り直して、キーとホストを確かめる:
 

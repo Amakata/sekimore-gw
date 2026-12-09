@@ -47,7 +47,8 @@ The sidecar decides nothing. What reaches it is already allowed.
 - HTTP/1.1 over a Unix socket. JSON bodies (`Content-Type: application/json`).
 - One request per connection is enough. The gateway opens a new connection for each exchange.
 - The socket lives on a volume that the gateway and the sidecar share, and the dev container does
-  not mount (`sekimore-sidecars:/run/sekimore-sidecars` in the template's compose file).
+  not mount (`sekimore-sidecars:/run/sekimore-sidecars` in the template's compose file; a plugin
+  sgw runs has a volume of its own, `/run/sekimore-plugins/<name>/`, [below](#built-in-sidecars)).
 - The sidecar creates the socket: remove a stale one, bind, `chmod 0660`.
 - Answer every request you understand with **HTTP 200**. A non-2xx status means "the sidecar is
   broken": the agent gets 503 and the audit gets `sidecar_unavailable`. Report a failed command
@@ -365,8 +366,9 @@ The compose service runs next to the gateway, on the internal network, with the 
 It is named `sekimore-<name>`, `<name>` being the key under `relay.sidecars`. `sgw recreate`
 recreates (`docker compose up -d --force-recreate --no-deps`), after the gateway, every sidecar
 service the compose declares, running or not: such a service, one on the gateway's image with a
-`restart:` policy (a one-shot job is not a sidecar), and one that mounts the volume the gateway
-keeps the sockets in (`/run/sekimore-sidecars`). Never dev. `sgw restart` restarts the same
+`restart:` policy (a one-shot job is not a sidecar), one that mounts the volume the gateway
+keeps the sockets in (`/run/sekimore-sidecars`), and a plugin's (labelled
+`io.sekimore.instance`, [below](#built-in-sidecars)). Never dev. `sgw restart` restarts the same
 services' running containers. Each container is named; one not running a few seconds later, not
 recreated, or crash-looping is named on stderr, and the exit status is 1. `--sidecars` acts on
 them alone: the gateway keeps the relay settings it read, so a change to a target's `allow` /
@@ -532,7 +534,7 @@ relay:
   sidecars:
     redmine:
       builtin: redmine                      # the kind
-      socket: /run/sekimore-sidecars/redmine.sock
+      socket: /run/sekimore-plugins/redmine/plugin.sock   # where sgw plugin install runs it
       resources: [redmine]                  # exactly the kind's
       host: redmine.example.com             # an https-relay domain
       path: /redmine                        # optional: the context path on host
@@ -557,10 +559,30 @@ setting the kind does not have. `host`, `path`, `deployment`, `timezone`, `attac
 `https://<host><path>/rest/api/…`. The sidecar still reaches only `host`; a call that would climb
 out of `path` is not sent.
 
-It runs as its own compose service, only when configured: the operator adds it with the config,
-and `sgw recreate` recreates it like every sidecar service. Put it in
-`docker-compose.relay.yml`, beside `sekimore-github`: `sgw update --apply` moves every
-`sekimore-gw` image pin there with the gateway's, so the sidecar stays on the gateway's version.
+It runs as its own compose service, a plugin (#743) that sgw writes into
+`.devcontainer/docker-compose.plugins.yml` (sgw's file, never edited) and records in `sgw.toml`'s
+`[plugins]`:
+
+```sh
+sgw plugin install redmine                 # the instance redmine; --as <name> for another name
+sgw plugin list                            # each instance, its version, and what it still needs
+sgw plugin remove redmine
+```
+
+- The version of a built-in is the gateway's (`redmine = "redmine@gateway"`): its image is the
+  gateway's, at the project's pin, and `sgw update --apply` moves it with the gateway.
+- Each instance is the service `sekimore-<name>` on the internal network, with its socket alone
+  on a volume of its own (`/run/sekimore-plugins/<name>/plugin.sock`), mounted by it and the
+  gateway only. `relay.sidecars.<name>.socket` names that path.
+- `install` writes no `config.yml`: it prints the lines to add, and `sgw recreate` asks the
+  operator to approve them (#793). One instance of a kind for now: the gateway gives a kind's
+  resources to one sidecar.
+- The services sgw wrote on this host are sgw's own (#741): not asked about. A change to the
+  file outside sgw, or a plugin another host installed (the file and `sgw.toml` are committed),
+  is shown and asked about until `sgw plugin install` is run here.
+- A built-in written by hand into `docker-compose.relay.yml` before (now sgw's, rewritten by
+  `sgw update`) or moved into `compose.local.yml` by `sgw update --migrate`: `sgw plugin list`,
+  `sgw recreate` and `sgw check` name the `sgw plugin install` command and the `socket:` to change.
 
 **`host` is reachable from dev too.** An `https-relay` domain resolves to the gateway for every
 container, and the 443 passthrough forwards dev's TLS to it as it does the sidecar's (SNI check,
@@ -568,21 +590,6 @@ upload cap, `https_passthrough` in the audit). Without the credential, which nev
 dev can do there what anyone without an account can: the login page, and whatever the instance
 shows anonymously (public projects or spaces, an anonymous API). Turn anonymous access off on the
 instance, or accept that. Targets and permissions hold only for what goes through the sidecar.
-
-```yaml
-services:
-  sekimore-redmine:
-    image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
-    entrypoint: [sekimore-relay, sidecar, redmine, --name=redmine,
-                 --socket=/run/sekimore-sidecars/redmine.sock, --via=sekimore-gw]
-    depends_on: [sekimore-gw]
-    networks: { internal-net: {} }
-    volumes: [sekimore-sidecars:/run/sekimore-sidecars]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
-    read_only: true
-    restart: unless-stopped
-```
 
 The framework (`relay/src/forge/builtin`) gives each kind:
 

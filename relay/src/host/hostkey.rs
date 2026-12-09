@@ -501,6 +501,12 @@ pub struct Record {
     /// Left out when none, so a record from before is signed as it was
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reserved_id: Option<String>,
+    /// #743: the plugins the person installed here (`sgw plugin install`), instance →
+    /// `<plugin>@<version>`: what sgw's plugins compose file is compared with (the baseline of
+    /// #741), never sgw.toml's `[plugins]`, which dev can write. Left out when none, so a record
+    /// from before is signed as it was
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -722,6 +728,7 @@ mod tests {
         assert!(!serde_json::to_string(&r).unwrap().contains("config"));
         assert!(!serde_json::to_string(&r).unwrap().contains("adopted"));
         assert!(!serde_json::to_string(&r).unwrap().contains("reserved"));
+        assert!(!serde_json::to_string(&r).unwrap().contains("plugins"));
     }
 
     #[test]

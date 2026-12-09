@@ -20,7 +20,7 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
      sidecars:
        jira:
          builtin: jira
-         socket: /run/sekimore-sidecars/jira.sock
+         socket: /run/sekimore-plugins/jira/plugin.sock
          resources: [jira]
          host: example.atlassian.net
          deployment: cloud                    # or datacenter
@@ -50,22 +50,17 @@ The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol
    sgw var set jira/api_token --secret    # datacenter: sgw var set jira/token --secret
    ```
 
-3. `.devcontainer/docker-compose.relay.yml`, under `services:` beside `sekimore-github` (same
-   image tag as the gateway):
+3. The plugin: its service, in sgw's `.devcontainer/docker-compose.plugins.yml`, on the gateway's
+   image and version:
 
-   ```yaml
-     sekimore-jira:
-       image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
-       entrypoint: [sekimore-relay, sidecar, jira, --name=jira,
-                    --socket=/run/sekimore-sidecars/jira.sock, --via=sekimore-gw]
-       depends_on: [sekimore-gw]
-       networks: { internal-net: {} }
-       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
-       cap_drop: [ALL]
-       security_opt: ["no-new-privileges:true"]
-       read_only: true
-       restart: unless-stopped
+   ```sh
+   sgw plugin install jira
    ```
+
+   It prints what `config.yml` still needs (nothing once step 1 is done). Do not write the service
+   into `docker-compose.relay.yml` (sgw's, rewritten by `sgw update`) or `compose.local.yml`. Set
+   up by hand before `sgw plugin`: `sgw plugin list` names the command to run and the `socket:` to
+   change.
 
 4. Recreate and check:
 

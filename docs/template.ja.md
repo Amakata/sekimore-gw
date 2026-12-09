@@ -18,7 +18,8 @@ sgw のファイルは `sgw init` が書き、`sgw update --apply` のたびに�
     ├── devcontainer.json           # sgw のもの: 雛形と devcontainer.local.json から作る。VS Code が dev に渡すホストの資格情報も止める（#392）
     ├── docker-compose.yml          # sgw のもの: dev と sekimore-gw の 2 サービス。SGW_BASE は Dockerfile.local が使うベースイメージ
     ├── docker-compose.relay.yml    # sgw のもの: sekimore-relay 用の overlay（agent ソケットのマウント、鍵のボリューム）
-    ├── compose.local.yml           # あなたのもの: sgw の 2 ファイルに重ねる compose 設定（常に置く。最初はコメントだけ）
+    ├── docker-compose.plugins.yml  # sgw のもの: プラグインのサービス。sgw.toml の [plugins] から書く（`sgw plugin install`、#743。無ければ services: {}）
+    ├── compose.local.yml           # あなたのもの: sgw のファイルに重ねる compose 設定（常に置く。最初はコメントだけ）
     ├── Dockerfile                  # sgw のもの: FROM sgw-devcontainer-base に、sgw-install-ai（Claude Code・Codex・skills）と /opt/mise に読み取り専用で入れる言語の版
     ├── Dockerfile.local            # あなたのもの（任意）: 自分のイメージ。compose.local.yml で選ぶ
     ├── devcontainer.local.json     # あなたのもの（任意）: devcontainer.json に重ねる

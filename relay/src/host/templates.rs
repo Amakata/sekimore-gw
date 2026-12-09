@@ -50,6 +50,13 @@ pub const FILES: &[Template] = &[
         content: template!(".devcontainer/config/squid/squid.conf.template"),
         executable: false,
     },
+    // #743: before devcontainer.json, which lists it. Written from sgw.toml's [plugins]
+    // (`plugins::render`); this is the file with none
+    Template {
+        path: ".devcontainer/docker-compose.plugins.yml",
+        content: template!(".devcontainer/docker-compose.plugins.yml"),
+        executable: false,
+    },
     Template {
         path: ".devcontainer/devcontainer.json",
         content: template!(".devcontainer/devcontainer.json"),
@@ -225,6 +232,20 @@ pub fn write(
             }
         }
     }
+    // #743: `init --force` keeps the project's plugins, and writes their file from them
+    let plugins = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
+        .map(|t| super::sgwtoml::SgwToml::parse(&t).plugins)
+        .unwrap_or_default();
+    let plugins_text = super::plugins::render(&plugins);
+    let content_of = |t: &Template| -> String {
+        if t.path == super::local::DEVCONTAINER_JSON {
+            generated.clone()
+        } else if t.path == super::plugins::FILE {
+            plugins_text.clone()
+        } else {
+            t.content.to_string()
+        }
+    };
     let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
     let write = |rel: &str, content: &str, executable: bool| -> anyhow::Result<()> {
         super::update::write_file(&root.join(rel), content.as_bytes(), executable)
@@ -241,14 +262,9 @@ pub fn write(
         report.written.push(t.path.to_string());
     }
     for t in FILES {
-        let content = if t.path == super::local::DEVCONTAINER_JSON {
-            generated.as_str()
-        } else {
-            t.content
-        };
         write(
             t.path,
-            &super::update::with_debian(content, debian),
+            &super::update::with_debian(&content_of(t), debian),
             t.executable,
         )?;
         report.written.push(t.path.to_string());
@@ -270,6 +286,11 @@ pub fn write(
         super::local::DEVCONTAINER_JSON.to_string(),
         super::sgwtoml::sha256_hex(generated.as_bytes()),
     );
+    record.files.insert(
+        super::plugins::FILE.to_string(),
+        super::sgwtoml::sha256_hex(plugins_text.as_bytes()),
+    );
+    record.plugins = plugins.clone();
     record.local = Some(std::collections::BTreeMap::from([(
         super::local::DEVCONTAINER_LOCAL.to_string(),
         super::local::sha_of(local.as_deref()),
@@ -280,18 +301,13 @@ pub fn write(
     // #741: what this host wrote and the person confirmed, signed beside the host's key
     let written: Vec<(&str, String)> = FILES
         .iter()
-        .map(|t| {
-            let content = if t.path == super::local::DEVCONTAINER_JSON {
-                generated.as_str()
-            } else {
-                t.content
-            };
-            (t.path, super::update::with_debian(content, debian))
-        })
+        .map(|t| (t.path, super::update::with_debian(&content_of(t), debian)))
         .collect();
     super::hostkey::update_record(root, |r| {
         r.accepted_local = local.clone();
         r.files = super::hostkey::shas(written.iter().map(|(p, c)| (*p, c.as_bytes())));
+        // what this host had installed of the plugins kept
+        r.plugins.retain(|i, s| plugins.get(i) == Some(s));
     })?;
     let name = if kept_env {
         std::fs::read_to_string(root.join(ENV))

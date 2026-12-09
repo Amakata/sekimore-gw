@@ -1199,7 +1199,27 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
                 }
             }
         }
+        // #743: the plugins file as sgw writes it from the plugins installed on this host (its
+        // record, out of dev's reach), never from sgw.toml or the file, which dev can write.
+        // update --apply writes it from sgw.toml: a plugin there that was not installed here is
+        // the project's, and asked about
+        let installed = host_record
+            .as_ref()
+            .map(|r| r.plugins.clone())
+            .unwrap_or_default();
+        let text = super::plugins::render_at(&installed, &gw, &base, debian);
+        sgw_texts.push(text.clone());
+        let path = scratch.join(format!("{BASELINE_PREFIX}{}", super::plugins::NAME));
+        std::fs::write(&path, &text).with_context(|| format!("write {}", path.display()))?;
+        baseline_files.push(path.display().to_string());
         if next {
+            let listed = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
+                .map(|t| super::sgwtoml::SgwToml::parse(&t).plugins)
+                .unwrap_or_default();
+            let text = super::plugins::render_at(&listed, &gw, &base, debian);
+            let path = scratch.join(format!("{NEXT_PREFIX}{}", super::plugins::NAME));
+            std::fs::write(&path, &text).with_context(|| format!("write {}", path.display()))?;
+            merged.push(path.display().to_string());
             let local = dir.join(super::local::COMPOSE_LOCAL_NAME);
             if local.is_file() {
                 merged.push(local.display().to_string());

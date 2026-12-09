@@ -112,10 +112,12 @@ pub fn sidecar_pins_off(relay_yml: &str, gw_pin: &str) -> Vec<String> {
         .collect()
 }
 
-/// The files in `.devcontainer/` whose tags follow sgw.toml's `[sekimore] version` (#740).
-pub const PINNED_FILES: [&str; 3] = [
+/// The files in `.devcontainer/` whose tags follow sgw.toml's `[sekimore] version` (#740). #743:
+/// the plugins built into the gateway run its image, at its pin.
+pub const PINNED_FILES: [&str; 4] = [
     "docker-compose.yml",
     "docker-compose.relay.yml",
+    super::plugins::NAME,
     "Dockerfile",
 ];
 
@@ -320,6 +322,13 @@ pub fn local_warnings(root: &Path) -> Vec<String> {
     if super::local::lists_compose_local(&dcj) && compose_local.is_err() {
         out.push(tf("sgw.local.compose_missing", &[("file", COMPOSE_LOCAL)]));
     }
+    // #743: the plugins file, which this version's devcontainer.json lists
+    if super::plugins::listed_in(&dcj) && !root.join(super::plugins::FILE).exists() {
+        out.push(tf(
+            "sgw.local.compose_missing",
+            &[("file", super::plugins::FILE)],
+        ));
+    }
     if let Some(file) = compose_local
         .ok()
         .and_then(|c| super::local::dev_dockerfile(&c))
@@ -338,6 +347,8 @@ pub fn local_warnings(root: &Path) -> Vec<String> {
     if super::local::local_drift(root, recorded.as_ref()) {
         out.push(tf("sgw.local.drift", &[("file", DEVCONTAINER_LOCAL)]));
     }
+    // #743: the built-in sidecars a plugin should run
+    out.extend(super::plugins::warnings(root));
     out
 }
 
@@ -871,9 +882,9 @@ pub fn render(want: &str, gw: &str, base: &str, debian: Option<&str>) -> String 
 pub fn local_for(path: &str) -> Option<&'static str> {
     Some(match path {
         ".devcontainer/devcontainer.json" => super::local::DEVCONTAINER_LOCAL,
-        ".devcontainer/docker-compose.yml" | ".devcontainer/docker-compose.relay.yml" => {
-            super::local::COMPOSE_LOCAL
-        }
+        ".devcontainer/docker-compose.yml"
+        | ".devcontainer/docker-compose.relay.yml"
+        | super::plugins::FILE => super::local::COMPOSE_LOCAL,
         ".devcontainer/Dockerfile" => super::local::DOCKERFILE_LOCAL,
         ".devcontainer/scripts/post-create.sh" => super::local::POST_CREATE_LOCAL,
         ".devcontainer/config/config.sample.yml" => ".devcontainer/config/config.yml",
@@ -887,7 +898,8 @@ pub fn local_for(path: &str) -> Option<&'static str> {
 pub type SgwFile = (&'static templates::Template, FileState, String, String);
 
 /// #741: each of sgw's files in `root` against what this version writes for a project on `gw`,
-/// `base` and `debian`; devcontainer.json is `generated`.
+/// `base` and `debian`; devcontainer.json is `generated`, and the plugins file (#743) is written
+/// from sgw.toml's `[plugins]` (`recorded`).
 pub fn sgw_files(
     root: &Path,
     recorded: Option<&SgwToml>,
@@ -902,6 +914,8 @@ pub fn sgw_files(
         .map(|tpl| {
             let want = if tpl.path == super::local::DEVCONTAINER_JSON {
                 generated.to_string()
+            } else if tpl.path == super::plugins::FILE {
+                super::plugins::render(&recorded.map(|r| r.plugins.clone()).unwrap_or_default())
             } else {
                 tpl.content.to_string()
             };

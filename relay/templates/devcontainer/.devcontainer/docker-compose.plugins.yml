@@ -1,0 +1,8 @@
+# Written by sgw: `sgw plugin install` / `sgw plugin remove` and `sgw update` rewrite this
+# file from sgw.toml's [plugins]. Do not edit it; compose.local.yml is yours.
+#
+# Each plugin is a command sidecar (docs/sidecar-protocol.md), on the internal network
+# only, its socket on a volume only it and the gateway mount. Its settings and what it
+# may use are relay.sidecars.<instance> in config/config.yml.
+# sgw-plugins:
+services: {}

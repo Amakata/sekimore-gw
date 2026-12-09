@@ -1,0 +1,919 @@
+//! #743 phase 1: `sgw plugin install / list / remove`, and the compose file sgw writes for the
+//! plugins, `.devcontainer/docker-compose.plugins.yml`.
+//!
+//! A plugin is a command sidecar sgw runs for the project. In phase 1 the plugins are the
+//! built-in kinds of the gateway's image (jira, confluence, redmine): their version is the
+//! gateway's, written `<plugin>@gateway`, and their image is the gateway's at the project's pin.
+//! Each installed plugin is an instance, by the name the agent uses (`relay.sidecars.<instance>`):
+//!
+//! - `sgw.toml` `[plugins]`: `<instance> = "<plugin>@<version>"`, the project's list, committed.
+//!   sgw writes the plugins file from it (`install`, `remove`, `update --apply`).
+//! - this host's record (`hostkey::Record::plugins`): what the person installed here. sgw's
+//!   compose files at the pins with the plugins file written from this list are the baseline of
+//!   #741 (`approvals::check`): a plugin service sgw wrote here is not asked about, one added or
+//!   changed outside sgw (dev can write `sgw.toml` and the file) is.
+//! - the plugins file: sgw's, never edited, always there (`services: {}` when no plugin is
+//!   installed: devcontainer.json lists it, and Dev Containers stops on a listed file that is
+//!   missing). Each instance is a service `sekimore-<instance>` on the internal network, with
+//!   its socket on a volume of its own that only it and the gateway mount.
+//!
+//! `install` never writes `config.yml` (the project's, approved on the host since #793): it
+//! prints what to add there.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{bail, Context};
+
+use crate::i18n::{t, tf};
+
+use super::sgwtoml::{sha256_hex, SgwToml};
+
+/// The plugins file, under the project's root
+pub const FILE: &str = ".devcontainer/docker-compose.plugins.yml";
+/// Its name in `.devcontainer/` (devcontainer.json's `dockerComposeFile`)
+pub const NAME: &str = "docker-compose.plugins.yml";
+/// The version of a plugin built into the gateway's image: the gateway's own
+pub const GATEWAY: &str = "gateway";
+/// Where an instance's socket volume is mounted, in the gateway and in the plugin
+pub const SOCKET_DIR: &str = "/run/sekimore-plugins";
+/// The label each plugin service carries: its instance (`sgw recreate` finds the sidecars by it)
+pub const INSTANCE_LABEL: &str = "io.sekimore.instance";
+/// The project's config.yml (the request #793 approves)
+const CONFIG_YML: &str = ".devcontainer/config/config.yml";
+/// The gateway's image, at this sgw's version: `update::render` moves it to the project's pin
+const IMAGE: &str = "ghcr.io/amakata/sekimore-gw";
+
+/// Names an instance may not have: the services and volumes of sgw's other files
+/// (`sekimore-gw`, `sekimore-github`), the forge relays, `sgw-agent`'s own first words, the
+/// keys an older sgw reads from any table of sgw.toml, and another kind's name (which phase 2
+/// gives that kind's resources).
+fn reserved(name: &str) -> bool {
+    ["gw", "version", "template"].contains(&name)
+        || crate::config::FORGE_RELAYS.contains(&name)
+        || crate::config::AGENT_COMMANDS.contains(&name)
+        || crate::config::AGENT_COMMANDS_SINCE_SIDECARS.contains(&name)
+}
+
+/// Whether `name` can be an instance: a word the gateway takes as a sidecar's name, and none of
+/// the reserved ones.
+pub fn valid_instance(name: &str) -> bool {
+    crate::config::valid_word(name) && !reserved(name)
+}
+
+/// The plugins this sgw can install: the gateway image's built-in kinds (not the tests' example).
+pub fn kinds() -> Vec<&'static str> {
+    crate::forge::builtin::KINDS
+        .iter()
+        .copied()
+        .filter(|k| *k != crate::forge::builtin::EXAMPLE)
+        .collect()
+}
+
+/// `<plugin>@<version>` (or a bare `<plugin>`, the gateway's version), as written in `[plugins]`.
+pub fn parse_spec(spec: &str) -> (&str, &str) {
+    match spec.split_once('@') {
+        Some((p, v)) => (p.trim(), v.trim()),
+        None => (spec.trim(), GATEWAY),
+    }
+}
+
+/// The plugin an entry of `[plugins]` runs, when sgw can write a service for it: one of the
+/// gateway's kinds at the gateway's version, under a usable name.
+fn runnable<'a>(instance: &str, spec: &'a str) -> Option<&'a str> {
+    let (plugin, version) = parse_spec(spec);
+    (valid_instance(instance) && version == GATEWAY && kinds().contains(&plugin)).then_some(plugin)
+}
+
+/// The socket an instance listens on, in its own volume.
+pub fn socket_of(instance: &str) -> String {
+    format!("{SOCKET_DIR}/{instance}/plugin.sock")
+}
+
+fn volume_of(instance: &str) -> String {
+    format!("sekimore-plugin-{instance}")
+}
+
+/// The plugins file for `plugins` (instance → spec), at this sgw's version: `update::render`
+/// moves the image tags to the project's pin. An entry sgw cannot run is left out (`list` says
+/// why). With none, `services: {}`.
+pub fn render(plugins: &BTreeMap<String, String>) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let run: Vec<(&str, &str)> = plugins
+        .iter()
+        .filter_map(|(i, s)| runnable(i, s).map(|p| (i.as_str(), p)))
+        .collect();
+    let mut s = String::from(
+        "# Written by sgw: `sgw plugin install` / `sgw plugin remove` and `sgw update` rewrite this\n\
+         # file from sgw.toml's [plugins]. Do not edit it; compose.local.yml is yours.\n\
+         #\n\
+         # Each plugin is a command sidecar (docs/sidecar-protocol.md), on the internal network\n\
+         # only, its socket on a volume only it and the gateway mount. Its settings and what it\n\
+         # may use are relay.sidecars.<instance> in config/config.yml.\n",
+    );
+    s.push_str("# sgw-plugins:");
+    for (i, p) in &run {
+        s.push_str(&format!(" {i}={p}@{GATEWAY}"));
+    }
+    s.push('\n');
+    if run.is_empty() {
+        s.push_str("services: {}\n");
+        return s;
+    }
+    s.push_str("services:\n  sekimore-gw:\n    volumes:\n");
+    for (i, _) in &run {
+        s.push_str(&format!("      - {}:{SOCKET_DIR}/{i}\n", volume_of(i)));
+    }
+    for (i, p) in &run {
+        // the gateway's sidecar service as the docs had people write it, on a socket volume of
+        // its own
+        s.push_str(&format!(
+            "
+  sekimore-{i}:
+    image: {IMAGE}:{version}
+    entrypoint:
+      - sekimore-relay
+      - sidecar
+      - {p}
+      - --name={i}
+      - --socket={sock}
+      - --via=sekimore-gw
+    labels:
+      {INSTANCE_LABEL}: {i}
+      io.sekimore.plugin: {p}@{GATEWAY}
+    depends_on: [sekimore-gw]
+    networks:
+      internal-net: {{}}
+    volumes:
+      - {vol}:{SOCKET_DIR}/{i}
+    cap_drop: [ALL]
+    security_opt: [\"no-new-privileges:true\"]
+    read_only: true
+    restart: unless-stopped
+",
+            sock = socket_of(i),
+            vol = volume_of(i),
+        ));
+    }
+    s.push_str("\nvolumes:\n");
+    for (i, _) in &run {
+        s.push_str(&format!(
+            "  {vol}:\n    name: {vol}-${{DEVCONTAINER_ID}}\n",
+            vol = volume_of(i)
+        ));
+    }
+    s
+}
+
+/// The plugins file for `plugins` as a project on these pins has it.
+pub fn render_at(
+    plugins: &BTreeMap<String, String>,
+    gw: &str,
+    base: &str,
+    debian: Option<&str>,
+) -> String {
+    super::update::render(&render(plugins), gw, base, debian)
+}
+
+/// The gateway's version the project runs: docker-compose.yml's pin, else sgw.toml's.
+fn gateway_pin(root: &Path, toml: &SgwToml) -> String {
+    std::fs::read_to_string(root.join(".devcontainer/docker-compose.yml"))
+        .ok()
+        .and_then(|c| super::update::pinned_gateway(&c))
+        .unwrap_or_else(|| toml.version.clone())
+}
+
+/// A built-in sidecar in the project's config.yml: its name, kind and socket.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Configured {
+    pub name: String,
+    pub kind: String,
+    pub socket: String,
+}
+
+/// The built-in sidecars `relay.sidecars` names in a config.yml. Only that much is read: whether
+/// the rest holds is the gateway's to say. Nothing when it does not parse.
+pub fn configured_builtins(config_yml: &str) -> Vec<Configured> {
+    let Ok(v) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(config_yml) else {
+        return Vec::new();
+    };
+    let Some(sidecars) = v
+        .get("relay")
+        .and_then(|r| r.get("sidecars"))
+        .and_then(|s| s.as_mapping())
+    else {
+        return Vec::new();
+    };
+    sidecars
+        .iter()
+        .filter_map(|(k, v)| {
+            Some(Configured {
+                name: k.as_str()?.to_string(),
+                kind: v.get("builtin")?.as_str()?.to_string(),
+                socket: v
+                    .get("socket")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The services of a compose file that run a built-in by hand (`sekimore-relay sidecar <kind>`),
+/// as `(service, kind)`: what docs before #743 had people write, and what `sgw update --migrate`
+/// moved into compose.local.yml.
+pub fn hand_written(compose_yml: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(compose_yml) else {
+        return Vec::new();
+    };
+    let kinds = kinds();
+    let mut out = Vec::new();
+    for (name, svc) in v
+        .get("services")
+        .and_then(|s| s.as_mapping())
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = name.as_str() else { continue };
+        let words: Vec<String> = ["entrypoint", "command"]
+            .iter()
+            .filter_map(|k| svc.get(*k))
+            .flat_map(|e| match e {
+                serde_yaml_ng::Value::Sequence(s) => s
+                    .iter()
+                    .filter_map(|w| w.as_str().map(str::to_string))
+                    .collect::<Vec<_>>(),
+                serde_yaml_ng::Value::String(s) => {
+                    s.split_whitespace().map(str::to_string).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect();
+        if let Some(kind) = words
+            .windows(2)
+            .find(|w| w[0] == "sidecar" && kinds.contains(&w[1].as_str()))
+            .map(|w| w[1].clone())
+        {
+            out.push((name.to_string(), kind));
+        }
+    }
+    out
+}
+
+/// `sgw plugin install <kind>` for `name`: `--as <name>` when the name is not the kind.
+fn install_cmd(kind: &str, name: &str) -> String {
+    if kind == name {
+        format!("sgw plugin install {kind}")
+    } else {
+        format!("sgw plugin install {kind} --as {name}")
+    }
+}
+
+/// What the project's files say about its plugins that the operator should act on: a built-in
+/// sidecar in config.yml no plugin runs (a service written by hand before #743, which `sgw
+/// update` took out of sgw's files), one compose.local.yml runs by hand, and a configured
+/// socket that is not where the installed plugin listens. Said by `sgw recreate`, `check`,
+/// `verify` and `plugin list`.
+pub fn warnings(root: &Path) -> Vec<String> {
+    let toml = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
+        .map(|t| SgwToml::parse(&t))
+        .unwrap_or_default();
+    let config = std::fs::read_to_string(root.join(CONFIG_YML)).unwrap_or_default();
+    let local = std::fs::read_to_string(root.join(super::local::COMPOSE_LOCAL)).unwrap_or_default();
+    // the names come from files dev can write, and go to the operator's terminal: only those
+    // the gateway takes as a sidecar's (`sekimore-<word>`), and the socket escaped
+    let by_hand: Vec<(String, String)> = hand_written(&local)
+        .into_iter()
+        .filter(|(s, _)| {
+            s.strip_prefix("sekimore-")
+                .is_some_and(crate::config::valid_word)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (service, kind) in &by_hand {
+        let name = service.strip_prefix("sekimore-").unwrap_or(service);
+        out.push(tf(
+            "sgw.plugin.w_by_hand",
+            &[
+                ("file", super::local::COMPOSE_LOCAL),
+                ("service", service),
+                ("kind", kind),
+                ("cmd", &install_cmd(kind, name)),
+            ],
+        ));
+    }
+    for c in configured_builtins(&config) {
+        if !kinds().contains(&c.kind.as_str()) || !crate::config::valid_word(&c.name) {
+            continue;
+        }
+        match toml.plugins.get(&c.name) {
+            None => {
+                if by_hand
+                    .iter()
+                    .any(|(s, _)| *s == super::docker::sidecar_service(&c.name))
+                {
+                    continue;
+                }
+                out.push(tf(
+                    "sgw.plugin.w_not_installed",
+                    &[
+                        ("name", &c.name),
+                        ("kind", &c.kind),
+                        ("cmd", &install_cmd(&c.kind, &c.name)),
+                        ("socket", &socket_of(&c.name)),
+                    ],
+                ));
+            }
+            Some(spec) => {
+                if runnable(&c.name, spec).is_some() && c.socket != socket_of(&c.name) {
+                    out.push(tf(
+                        "sgw.plugin.w_socket",
+                        &[
+                            ("name", &c.name),
+                            ("socket", &super::approvals::escape(&c.socket)),
+                            ("want", &socket_of(&c.name)),
+                        ],
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The record of this host, its plugins.
+fn recorded_plugins(root: &Path) -> BTreeMap<String, String> {
+    super::hostkey::load_record(root)
+        .map(|r| r.plugins)
+        .unwrap_or_default()
+}
+
+/// The project's sgw.toml, refused when there is none or it pins no version (a project from
+/// before #740: `sgw update --apply` gives it one).
+fn read_toml(root: &Path) -> anyhow::Result<SgwToml> {
+    let text = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
+        .ok()
+        .context(t("sgw.plugin.no_toml"))?;
+    let toml = SgwToml::parse(&text);
+    if !toml.pinned {
+        bail!(t("sgw.plugin.no_toml"));
+    }
+    Ok(toml)
+}
+
+/// Writes this host's record of `plugins`, then the plugins file from them at the project's pin
+/// and sgw.toml. The record first: when the host's key cannot be had, nothing is written. True
+/// when the file it replaced was neither as sgw wrote it here nor as sgw.toml gives it.
+fn write_all(
+    root: &Path,
+    mut toml: SgwToml,
+    plugins: BTreeMap<String, String>,
+    record: impl FnOnce(&mut BTreeMap<String, String>),
+) -> anyhow::Result<bool> {
+    super::update::refuse_linked(root, &[FILE, super::sgwtoml::NAME])?;
+    let gw = gateway_pin(root, &toml);
+    let text = render_at(&plugins, &gw, &gw, None);
+    let before = std::fs::read(root.join(FILE)).ok();
+    // a file edited since sgw wrote it here is replaced, and said to have been
+    let rec = super::hostkey::load_record(root);
+    let edited = before.as_ref().is_some_and(|b| {
+        let sha = sha256_hex(b);
+        let ours = rec
+            .as_ref()
+            .and_then(|r| r.files.get(FILE))
+            .is_some_and(|s| *s == sha);
+        let as_toml = sha == sha256_hex(render_at(&toml.plugins, &gw, &gw, None).as_bytes());
+        !ours && !as_toml
+    });
+    toml.plugins = plugins;
+    toml.files.insert(
+        FILE.to_string(),
+        sha256_hex(render(&toml.plugins).as_bytes()),
+    );
+    super::hostkey::update_record(root, |r| {
+        record(&mut r.plugins);
+        r.files
+            .insert(FILE.to_string(), sha256_hex(text.as_bytes()));
+    })?;
+    super::update::write_file(&root.join(FILE), text.as_bytes(), false)?;
+    super::update::write_file(
+        &root.join(super::sgwtoml::NAME),
+        toml.render().as_bytes(),
+        false,
+    )?;
+    Ok(edited)
+}
+
+/// devcontainer.json lists the plugins file: a project from before #743 does not until `sgw
+/// update --apply`, and a Rebuild would leave the plugins out.
+fn listed(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(super::local::DEVCONTAINER_JSON)).is_ok_and(|t| listed_in(&t))
+}
+
+/// Whether a devcontainer.json's `dockerComposeFile` lists the plugins file.
+pub fn listed_in(devcontainer_json: &str) -> bool {
+    super::local::parse_jsonc(devcontainer_json)
+        .ok()
+        .and_then(|v| v.get("dockerComposeFile").cloned())
+        .is_some_and(|v| match v {
+            serde_yaml_ng::Value::Sequence(s) => s.iter().any(|f| f.as_str() == Some(NAME)),
+            serde_yaml_ng::Value::String(f) => f == NAME,
+            _ => false,
+        })
+}
+
+/// What config.yml takes for a built-in `kind` named `name`: the lines to add under
+/// `relay.sidecars`, with every credential the kind takes.
+fn config_snippet(kind: &str, name: &str) -> Vec<String> {
+    let Some(b) = crate::forge::builtin::kind(kind) else {
+        return Vec::new();
+    };
+    let mut l = vec![
+        "relay:".to_string(),
+        "  sidecars:".to_string(),
+        format!("    {name}:"),
+        format!("      builtin: {kind}"),
+        format!("      socket: {}", socket_of(name)),
+        format!("      resources: [{}]", b.resources().join(", ")),
+    ];
+    if b.needs_host() {
+        l.push(format!(
+            "      host: {kind}.example.com     # also under domain_handlers, handler: https-relay"
+        ));
+    }
+    let deployments = b.deployments();
+    match deployments.split_first() {
+        None => {
+            l.push("      credentials:".to_string());
+            for c in b.credentials(None) {
+                l.push(format!("        {c}: \"{{{name}/{c}}}\""));
+            }
+        }
+        Some((first, rest)) => {
+            let others: Vec<&str> = rest.to_vec();
+            l.push(format!(
+                "      deployment: {first}{}",
+                if others.is_empty() {
+                    String::new()
+                } else {
+                    format!("            # or {}", others.join(", "))
+                }
+            ));
+            l.push(format!("      credentials:                 # {first}"));
+            for c in b.credentials(Some(first)) {
+                l.push(format!("        {c}: \"{{{name}/{c}}}\""));
+            }
+            for d in rest {
+                l.push(format!("      # credentials:               # {d}"));
+                for c in b.credentials(Some(d)) {
+                    l.push(format!("      #   {c}: \"{{{name}/{c}}}\""));
+                }
+            }
+        }
+    }
+    l
+}
+
+/// The credential names `kind` takes in any deployment, each once, in order.
+fn credential_names(kind: &str) -> Vec<&'static str> {
+    let Some(b) = crate::forge::builtin::kind(kind) else {
+        return Vec::new();
+    };
+    let mut out: Vec<&'static str> = Vec::new();
+    let ds: Vec<Option<&str>> = if b.deployments().is_empty() {
+        vec![None]
+    } else {
+        b.deployments().iter().map(|d| Some(*d)).collect()
+    };
+    for d in ds {
+        for c in b.credentials(d) {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// `sgw plugin install <plugin>[@<version>] [--as <instance>]`.
+pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32> {
+    let (plugin, version) = parse_spec(spec);
+    let kinds = kinds();
+    if !kinds.contains(&plugin) {
+        bail!(tf(
+            "sgw.plugin.unknown",
+            &[("plugin", plugin), ("kinds", &kinds.join(", "))]
+        ));
+    }
+    let toml = read_toml(root)?;
+    let gw = gateway_pin(root, &toml);
+    // phase 1: the gateway's own kinds, at its version
+    if version != GATEWAY && version != gw {
+        bail!(tf(
+            "sgw.plugin.version",
+            &[("plugin", plugin), ("version", version), ("gw", &gw)]
+        ));
+    }
+    let instance = as_.unwrap_or(plugin);
+    if !valid_instance(instance) || (instance != plugin && kinds.contains(&instance)) {
+        bail!(tf("sgw.plugin.bad_name", &[("name", instance)]));
+    }
+    if !listed(root) {
+        bail!(tf("sgw.plugin.not_listed", &[("file", NAME)]));
+    }
+    let want = format!("{plugin}@{GATEWAY}");
+    if let Some(have) = toml.plugins.get(instance) {
+        if *have != want {
+            bail!(tf(
+                "sgw.plugin.taken",
+                &[("name", instance), ("spec", have)]
+            ));
+        }
+    }
+    // the gateway gives a kind's resources to one sidecar: one instance of a kind, until each
+    // instance has resources of its own (#743 phase 2)
+    if let Some((other, _)) = toml
+        .plugins
+        .iter()
+        .find(|(i, s)| i.as_str() != instance && parse_spec(s).0 == plugin)
+    {
+        bail!(tf(
+            "sgw.plugin.one_per_kind",
+            &[("plugin", plugin), ("other", other)]
+        ));
+    }
+    let again = toml.plugins.get(instance) == Some(&want)
+        && recorded_plugins(root).get(instance) == Some(&want);
+    let mut plugins = toml.plugins.clone();
+    plugins.insert(instance.to_string(), want.clone());
+    let edited = write_all(root, toml, plugins, |r| {
+        r.insert(instance.to_string(), want.clone());
+    })?;
+    println!(
+        "{}",
+        tf(
+            "sgw.plugin.installed",
+            &[("name", instance), ("spec", &want), ("gw", &gw)]
+        )
+    );
+    if edited {
+        println!("{}", tf("sgw.plugin.replaced_edit", &[("file", FILE)]));
+    }
+    println!(
+        "{}",
+        tf(
+            "sgw.plugin.wrote",
+            &[
+                (
+                    "toml",
+                    &format!("sgw.toml [plugins] {instance} = \"{want}\"")
+                ),
+                ("file", FILE)
+            ]
+        )
+    );
+    if again {
+        println!("{}", t("sgw.plugin.already"));
+    }
+    // compose.local.yml still running it by hand: Compose would merge the two
+    let local = std::fs::read_to_string(root.join(super::local::COMPOSE_LOCAL)).unwrap_or_default();
+    let service = super::docker::sidecar_service(instance);
+    if hand_written(&local).iter().any(|(s, _)| *s == service) {
+        println!(
+            "{}",
+            tf(
+                "sgw.plugin.delete_by_hand",
+                &[("service", &service), ("file", super::local::COMPOSE_LOCAL)]
+            )
+        );
+    }
+    println!("{}", t("sgw.plugin.next"));
+    let config = std::fs::read_to_string(root.join(CONFIG_YML)).unwrap_or_default();
+    let mut step = 1;
+    match configured_builtins(&config)
+        .into_iter()
+        .find(|c| c.name == instance)
+    {
+        Some(c) if c.socket == socket_of(instance) => {}
+        Some(c) => {
+            println!(
+                "  {step}. {}",
+                tf(
+                    "sgw.plugin.next_socket",
+                    &[
+                        ("name", instance),
+                        ("socket", &super::approvals::escape(&c.socket)),
+                        ("want", &socket_of(instance)),
+                        ("file", CONFIG_YML)
+                    ]
+                )
+            );
+            step += 1;
+        }
+        None => {
+            println!(
+                "  {step}. {}",
+                tf(
+                    "sgw.plugin.next_config",
+                    &[("file", CONFIG_YML), ("doc", &format!("docs/{plugin}.md"))]
+                )
+            );
+            for l in config_snippet(plugin, instance) {
+                println!("       {l}");
+            }
+            step += 1;
+            println!("  {step}. {}", t("sgw.plugin.next_var"));
+            for c in credential_names(plugin) {
+                println!("       sgw var set {instance}/{c} --secret");
+            }
+            step += 1;
+        }
+    }
+    println!("  {step}. {}", t("sgw.plugin.next_recreate"));
+    println!("       sgw recreate");
+    Ok(0)
+}
+
+/// `sgw plugin remove <instance>`.
+pub fn remove(root: &Path, instance: &str) -> anyhow::Result<i32> {
+    let toml = read_toml(root)?;
+    let recorded = recorded_plugins(root);
+    if !toml.plugins.contains_key(instance) && !recorded.contains_key(instance) {
+        bail!(tf("sgw.plugin.not_installed", &[("name", instance)]));
+    }
+    let mut plugins = toml.plugins.clone();
+    plugins.remove(instance);
+    write_all(root, toml, plugins, |r| {
+        r.remove(instance);
+    })?;
+    println!(
+        "{}",
+        tf("sgw.plugin.removed", &[("name", instance), ("file", FILE)])
+    );
+    let config = std::fs::read_to_string(root.join(CONFIG_YML)).unwrap_or_default();
+    if configured_builtins(&config)
+        .iter()
+        .any(|c| c.name == instance)
+    {
+        println!(
+            "{}",
+            tf(
+                "sgw.plugin.removed_config",
+                &[("name", instance), ("file", CONFIG_YML)]
+            )
+        );
+    } else {
+        println!("{}", t("sgw.plugin.removed_next"));
+    }
+    Ok(0)
+}
+
+/// One row of `sgw plugin list`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Row {
+    pub instance: String,
+    pub plugin: String,
+    pub version: String,
+    pub state: String,
+}
+
+/// The rows of `sgw plugin list`: sgw.toml's plugins and this host's, each with what holds it
+/// back, the first that applies.
+pub fn rows(root: &Path) -> anyhow::Result<Vec<Row>> {
+    let toml = read_toml(root)?;
+    let gw = gateway_pin(root, &toml);
+    let recorded = recorded_plugins(root);
+    let config =
+        configured_builtins(&std::fs::read_to_string(root.join(CONFIG_YML)).unwrap_or_default());
+    let mut names: Vec<&String> = toml.plugins.keys().chain(recorded.keys()).collect();
+    names.sort();
+    names.dedup();
+    let mut out = Vec::new();
+    for name in names {
+        let spec = toml
+            .plugins
+            .get(name)
+            .or_else(|| recorded.get(name))
+            .cloned()
+            .unwrap_or_default();
+        let (plugin, version) = parse_spec(&spec);
+        let shown_version = if version == GATEWAY {
+            format!("{gw} ({GATEWAY})")
+        } else {
+            version.to_string()
+        };
+        let state = if runnable(name, &spec).is_none() {
+            tf(
+                "sgw.plugin.s_unknown",
+                &[("name", &super::approvals::escape(name))],
+            )
+        } else if !toml.plugins.contains_key(name) {
+            tf(
+                "sgw.plugin.s_not_in_toml",
+                &[("name", &super::approvals::escape(name))],
+            )
+        } else if recorded.get(name) != Some(&spec) {
+            tf(
+                "sgw.plugin.s_not_here",
+                &[("cmd", &install_cmd(plugin, name))],
+            )
+        } else {
+            match config.iter().find(|c| c.name == *name) {
+                None => tf("sgw.plugin.s_no_config", &[("name", name)]),
+                Some(c) if c.socket != socket_of(name) => {
+                    tf("sgw.plugin.s_socket", &[("want", &socket_of(name))])
+                }
+                Some(_) => "ok".to_string(),
+            }
+        };
+        out.push(Row {
+            // sgw.toml is dev's to write, and this goes to the operator's terminal
+            instance: super::approvals::escape(name),
+            plugin: super::approvals::escape(plugin),
+            version: super::approvals::escape(&shown_version),
+            state,
+        });
+    }
+    Ok(out)
+}
+
+/// `sgw plugin list`.
+pub fn list(root: &Path) -> anyhow::Result<i32> {
+    let rows = rows(root)?;
+    if rows.is_empty() {
+        println!(
+            "{}",
+            tf("sgw.plugin.none", &[("kinds", &kinds().join(" | "))])
+        );
+    } else {
+        let w =
+            |f: &dyn Fn(&Row) -> usize, h: &str| rows.iter().map(f).max().unwrap_or(0).max(h.len());
+        let (wi, wp, wv) = (
+            w(&|r| r.instance.len(), "INSTANCE"),
+            w(&|r| r.plugin.len(), "PLUGIN"),
+            w(&|r| r.version.len(), "VERSION"),
+        );
+        println!(
+            "{:<wi$}  {:<wp$}  {:<wv$}  STATE",
+            "INSTANCE", "PLUGIN", "VERSION"
+        );
+        for r in &rows {
+            println!(
+                "{:<wi$}  {:<wp$}  {:<wv$}  {}",
+                r.instance, r.plugin, r.version, r.state
+            );
+        }
+    }
+    // the file as sgw last wrote it here, or as sgw.toml gives it
+    if let Ok(text) = std::fs::read(root.join(FILE)) {
+        let sha = sha256_hex(&text);
+        let toml = read_toml(root)?;
+        let gw = gateway_pin(root, &toml);
+        let ours = super::hostkey::load_record(root)
+            .and_then(|r| r.files.get(FILE).cloned())
+            .is_some_and(|s| s == sha);
+        if !ours && sha != sha256_hex(render_at(&toml.plugins, &gw, &gw, None).as_bytes()) {
+            println!("{}", tf("sgw.plugin.file_edited", &[("file", FILE)]));
+        }
+    }
+    for w in warnings(root) {
+        println!("{w}");
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no plugin, the file is the template's, byte for byte: what `init` writes and
+    /// `sgw.toml` records
+    #[test]
+    fn no_plugin_is_the_template() {
+        assert_eq!(
+            render(&BTreeMap::new()),
+            super::super::templates::template_of(FILE)
+        );
+        assert!(render(&BTreeMap::new()).ends_with("services: {}\n"));
+    }
+
+    #[test]
+    fn a_plugin_is_a_service_on_its_own_socket_volume() {
+        let p = BTreeMap::from([
+            ("jira".to_string(), "jira@gateway".to_string()),
+            ("wiki".to_string(), "confluence@gateway".to_string()),
+            // not one sgw can run: left out
+            ("notes".to_string(), "notes@1.0.0".to_string()),
+            ("old".to_string(), "jira@0.3.1".to_string()),
+            ("github".to_string(), "jira@gateway".to_string()),
+        ]);
+        let text = render_at(&p, "0.3.9", "0.3.9", None);
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let svcs = v["services"].as_mapping().unwrap();
+        let names: Vec<&str> = svcs.keys().map(|k| k.as_str().unwrap()).collect();
+        assert_eq!(names, ["sekimore-gw", "sekimore-jira", "sekimore-wiki"]);
+        let wiki = &v["services"]["sekimore-wiki"];
+        assert_eq!(wiki["image"], "ghcr.io/amakata/sekimore-gw:0.3.9");
+        let ep: Vec<&str> = wiki["entrypoint"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ep,
+            [
+                "sekimore-relay",
+                "sidecar",
+                "confluence",
+                "--name=wiki",
+                "--socket=/run/sekimore-plugins/wiki/plugin.sock",
+                "--via=sekimore-gw"
+            ]
+        );
+        assert_eq!(wiki["labels"][INSTANCE_LABEL], "wiki");
+        assert_eq!(
+            wiki["volumes"][0],
+            "sekimore-plugin-wiki:/run/sekimore-plugins/wiki"
+        );
+        let gwv: Vec<&str> = v["services"]["sekimore-gw"]["volumes"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|w| w.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            gwv,
+            [
+                "sekimore-plugin-jira:/run/sekimore-plugins/jira",
+                "sekimore-plugin-wiki:/run/sekimore-plugins/wiki"
+            ]
+        );
+        assert_eq!(
+            v["volumes"]["sekimore-plugin-jira"]["name"],
+            "sekimore-plugin-jira-${DEVCONTAINER_ID}"
+        );
+        assert!(text.contains("# sgw-plugins: jira=jira@gateway wiki=confluence@gateway\n"));
+        // the pin follows the project, as the other files' do
+        assert!(super::super::update::pins_off(&text, "0.3.9").is_empty());
+    }
+
+    #[test]
+    fn a_name_is_a_word_and_no_service_or_command_of_sgws() {
+        for ok in ["jira", "jira-legacy", "wiki_2"] {
+            assert!(valid_instance(ok), "{ok}");
+        }
+        for bad in [
+            "gw",
+            "github",
+            "version",
+            "template",
+            "pr",
+            "help",
+            "milestone",
+            "Jira",
+            "-x",
+            "a b",
+            "",
+        ] {
+            assert!(!valid_instance(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_built_ins_are_read_from_config_and_from_a_hand_written_service() {
+        let config = "relay:\n  sidecars:\n    github: { socket: /run/s/g.sock, resources: [pr] }\n    tracker:\n      builtin: redmine\n      socket: /run/sekimore-sidecars/redmine.sock\n";
+        assert_eq!(
+            configured_builtins(config),
+            [Configured {
+                name: "tracker".into(),
+                kind: "redmine".into(),
+                socket: "/run/sekimore-sidecars/redmine.sock".into()
+            }]
+        );
+        assert!(configured_builtins("not: [yaml").is_empty());
+        let local = "services:\n  sekimore-jira:\n    image: ghcr.io/amakata/sekimore-gw:0.3.2\n    entrypoint: [sekimore-relay, sidecar, jira, --name=jira]\n  db:\n    image: postgres\n  other:\n    command: sekimore-relay sidecar redmine --name=other\n";
+        assert_eq!(
+            hand_written(local),
+            [
+                ("sekimore-jira".to_string(), "jira".to_string()),
+                ("other".to_string(), "redmine".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn the_config_snippet_names_every_credential_of_the_kind() {
+        let s = config_snippet("jira", "ops").join("\n");
+        assert!(s.contains("    ops:\n      builtin: jira\n      socket: /run/sekimore-plugins/ops/plugin.sock\n      resources: [jira]"), "{s}");
+        assert!(s.contains("email: \"{ops/email}\""), "{s}");
+        assert!(s.contains("#   token: \"{ops/token}\""), "{s}");
+        assert_eq!(credential_names("jira"), ["api_token", "email", "token"]);
+        assert_eq!(credential_names("redmine"), ["api_key"]);
+        // what the snippet says loads as YAML once the comments are read as such
+        let v: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&config_snippet("redmine", "redmine").join("\n")).unwrap();
+        assert_eq!(v["relay"]["sidecars"]["redmine"]["builtin"], "redmine");
+    }
+}

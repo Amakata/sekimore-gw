@@ -22,6 +22,7 @@ pub mod migrate;
 pub mod open;
 pub mod ops;
 pub mod passphrase;
+pub mod plugins;
 pub mod probe;
 pub mod project;
 pub mod published;
