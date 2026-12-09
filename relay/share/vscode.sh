@@ -27,15 +27,22 @@
 #   vscode.sh                      launch (with the checks)
 #   vscode.sh --check              report only (launchd / shell / rc files / Docker Desktop / a running VS Code)
 #   vscode.sh --restore-agent-env  put SSH_AUTH_SOCK back into launchd (before quitting and starting Docker Desktop)
-#   SEKIMORE_VSCODE_APP=/path/to/Visual Studio Code.app   name the app location (when it cannot be found automatically)
+#   SEKIMORE_VSCODE_APP=/path/to/Visual Studio Code.app   name the app (macOS; read by sgw, on the host)
+#   SEKIMORE_VSCODE_CODE=/path/to/code                     name the `code` CLI (Linux; read by sgw, on the host)
 #
-# Embedded in the sgw binary from relay/share/vscode.sh; sgw open writes it to a temporary directory
-# and runs it with SGW_CLI=1 and SGW_OPEN_ROOT=<project>. The store check and the next steps are
-# sgw's own (host::open), after this script returns. VS Code starts without those two, and without
+# Embedded in the sgw binary from relay/share/vscode.sh; sgw open runs it with the system's bash
+# (`/bin/bash -c`, no file) and PATH set to the system's directories, so nothing here is looked up in
+# a directory of the home (sekimore-gw #799). sgw passes SGW_CLI=1, SGW_OPEN_ROOT=<project>,
+# SGW_VSCODE (the app on macOS, the `code` CLI elsewhere, as sgw resolved it), SGW_VSCODE_HOW, and
+# SGW_USER_PATH (the operator's PATH, which VS Code gets back). The store check and the next steps
+# are sgw's own (host::open), after this script returns. VS Code starts without these, and without
 # MISE_PROJECT_ROOT, which older versions passed here and sgw read before 0.2.74 (sekimore-gw #419, #445).
 set -euo pipefail
 
-ROOT=${SGW_OPEN_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}
+ROOT=${SGW_OPEN_ROOT:?run by sgw open}
+# VS Code gets the operator's PATH back (its Dev Containers extension finds docker on it)
+USER_PATH=${SGW_USER_PATH:-$PATH}
+VS_UNSET=(-u SSH_AUTH_SOCK -u SGW_OPEN_ROOT -u MISE_PROJECT_ROOT -u SGW_CLI -u SGW_VSCODE -u SGW_VSCODE_HOW -u SGW_USER_PATH)
 MODE=${1:-launch}
 STATE_DIR=${SEKIMORE_HOST_STATE_DIR:-$HOME/.sekimore}
 SAVED_SOCK_FILE=$STATE_DIR/launchd_ssh_auth_sock
@@ -111,44 +118,32 @@ say() { local f; f=$(msg "$1"); shift; printf "$f\n" "$@"; }
 APP=""; EXE=""; APP_HOW=""
 resolve_app() {
   [ "$os" = Darwin ] || return 0
-  local real cand
-  if [ -n "${SEKIMORE_VSCODE_APP:-}" ]; then APP=${SEKIMORE_VSCODE_APP%/}; APP_HOW="SEKIMORE_VSCODE_APP"; fi
-  # 1. work back from what `code` actually resolves to (…/X.app/Contents/Resources/app/bin/code → X.app)
-  if [ -z "$APP" ] && command -v code >/dev/null 2>&1; then
-    real=$(perl -MCwd=realpath -e 'print realpath($ARGV[0])' "$(command -v code)" 2>/dev/null || true)
-    cand=$(printf '%s' "$real" | sed -E 's|(\.app)/.*$|\1|')
-    if [ -n "$cand" ] && [ "$cand" != "$real" ] && [ -d "$cand" ]; then APP=$cand; APP_HOW="command -v code → $real"; fi
-  fi
-  # 2. ask LaunchServices (works with Spotlight disabled)
-  if [ -z "$APP" ]; then
-    for id in com.microsoft.VSCode com.microsoft.VSCodeInsiders; do
-      cand=$(osascript -e "POSIX path of (path to application id \"$id\")" 2>/dev/null || true)
-      cand=${cand%/}
-      if [ -n "$cand" ] && [ -d "$cand" ]; then APP=$cand; APP_HOW="LaunchServices ($id)"; break; fi
-    done
-  fi
-  # 3. the well-known locations
-  if [ -z "$APP" ]; then
-    for cand in "/Applications/Visual Studio Code.app" "$HOME/Applications/Visual Studio Code.app" \
-                "/Applications/Visual Studio Code - Insiders.app" "$HOME/Applications/Visual Studio Code - Insiders.app"; do
-      if [ -d "$cand" ]; then APP=$cand; APP_HOW="well-known path"; break; fi
-    done
-  fi
+  # sgw resolved it (#799): /Applications, or SEKIMORE_VSCODE_APP; never the `code` on PATH, never
+  # LaunchServices, which can both name an app in the home
+  if [ -n "${SGW_VSCODE:-}" ]; then APP=${SGW_VSCODE%/}; APP_HOW=${SGW_VSCODE_HOW:-sgw}; fi
   [ -n "$APP" ] || return 0
   EXE=$(defaults read "$APP/Contents/Info" CFBundleExecutable 2>/dev/null || true)
   [ -n "$EXE" ] || EXE=Electron
 }
 
 # "pid command" lines for VS Code itself (the main process). Helpers (renderer and the rest) are excluded
+# sgw runs this script as `bash -c <script>`, so this shell's own command line (and that of each
+# subshell) is the whole script, these patterns included: not_self drops it, by the marker on the
+# next line (which the pattern itself does not spell) and by pid.
+# sgw-vscode-sh-self
+not_self() { grep -v 'sgw-vscode-sh-[s]elf' | awk -v me="$$" '$1 != me' || true; }
 vscode_procs() {
   case "$os" in
     Darwin)
-      if [ -n "$APP" ]; then
-        ps -axo pid=,command= | grep -F "$APP/Contents/MacOS/$EXE" | grep -Ev 'Helper|--type=|Frameworks/| grep ' || true
-      else
-        ps -axo pid=,command= | grep -F '/Contents/MacOS/' | grep -Ei 'visual studio code|/code( - insiders)?\.app' | grep -Ev 'Helper|--type=|Frameworks/| grep ' || true
-      fi ;;
-    *) ps -axo pid=,command= | grep -E '^ *[0-9]+ +(/[^ ]*/)?code(-insiders)?( |$)' || true ;;
+      # the app sgw resolved, and any other VS Code too (another copy, Insiders): either one
+      # holding SSH_AUTH_SOCK would hand it on
+      {
+        if [ -n "$APP" ]; then
+          ps -axo pid=,command= | grep -F "$APP/Contents/MacOS/$EXE" || true
+        fi
+        ps -axo pid=,command= | grep -F '/Contents/MacOS/' | grep -Ei 'visual studio code|/code( - insiders)?\.app' || true
+      } | grep -Ev 'Helper|--type=|Frameworks/| grep ' | not_self | sort -u ;;
+    *) ps -axo pid=,command= | grep -E '^ *[0-9]+ +(/[^ ]*/)?code(-insiders)?( |$)' | not_self ;;
   esac
 }
 find_vscode_pids() { vscode_procs | awk '{print $1}'; }
@@ -160,7 +155,7 @@ has_agent_env() {
   esac
 }
 launchd_sock() { if [ "$os" = Darwin ]; then launchctl getenv SSH_AUTH_SOCK 2>/dev/null || true; fi; }
-docker_backend_pid() { pgrep -f 'com.docker.backend' 2>/dev/null | head -1 || true; }
+docker_backend_pid() { pgrep -f 'com[.]docker[.]backend' 2>/dev/null | head -1 || true; }
 
 # report [full]: returns 0 = VS Code is running and has SSH_AUTH_SOCK. Three lines by default;
 # `full` (sgw open --check) adds the shell's socket, the rc files, the app's path and the processes.
@@ -219,8 +214,7 @@ case "$MODE" in
   --check) if report full; then exit 1; else exit 0; fi ;;
   --restore-agent-env) restore_agent_env; exit 0 ;;
   launch) ;;
-  # the usage is the leading comment block; a fixed line range drops lines as the block grows
-  *) sed -n '2,${/^#/!q;s/^# \{0,1\}//;p;}' "$0" >&2; exit 2 ;;
+  *) echo "usage: sgw open [--check | --restore-agent-env]" >&2; exit 2 ;;
 esac
 
 if [ "${TERM_PROGRAM:-}" = "vscode" ]; then
@@ -237,7 +231,9 @@ if report; then
     printf '%s' "$(msg quit_now)"
     read -r ans
     if [ "$ans" = y ] || [ "$ans" = Y ]; then
-      osascript -e 'tell application "Visual Studio Code" to quit' || true
+      # the app sgw resolved, by its bundle identifier: never another app that has the name
+      bid=$(defaults read "$APP/Contents/Info" CFBundleIdentifier 2>/dev/null || true)
+      [ -z "$bid" ] || osascript -e "tell application id \"$bid\" to quit" || true
       for _ in $(seq 1 30); do [ -z "$(find_vscode_pids)" ] && break; sleep 1; done
     fi
   fi
@@ -268,14 +264,14 @@ if [ "$os" = Darwin ]; then
   #     resolution out; BUILDX_BAKE_ENTITLEMENTS_FS=0 lets the dev container build through buildx 0.37.2, see the header)
   say launching "$ROOT"
   cd /
-  env -u SSH_AUTH_SOCK -u SGW_OPEN_ROOT -u MISE_PROJECT_ROOT -u SGW_CLI VSCODE_CLI=1 BUILDX_BAKE_ENTITLEMENTS_FS=0 nohup "$electron" "$ROOT" >/dev/null 2>&1 &
+  env "${VS_UNSET[@]}" PATH="$USER_PATH" VSCODE_CLI=1 BUILDX_BAKE_ENTITLEMENTS_FS=0 /usr/bin/nohup "$electron" "$ROOT" >/dev/null 2>&1 &
   launched_pid=$!
   disown "$launched_pid" 2>/dev/null || true
   cd "$ROOT"
 else
-  command -v code >/dev/null || { echo "vscode.sh: 'code' CLI not found" >&2; exit 2; }
+  [ -n "${SGW_VSCODE:-}" ] || { echo "vscode.sh: no trusted 'code' CLI found; name it with SEKIMORE_VSCODE_CODE=/path/to/code" >&2; exit 2; }
   say launching "$ROOT"
-  env -u SSH_AUTH_SOCK -u SGW_OPEN_ROOT -u MISE_PROJECT_ROOT -u SGW_CLI VSCODE_CLI=1 BUILDX_BAKE_ENTITLEMENTS_FS=0 code "$ROOT"
+  env "${VS_UNSET[@]}" PATH="$USER_PATH" VSCODE_CLI=1 BUILDX_BAKE_ENTITLEMENTS_FS=0 "$SGW_VSCODE" "$ROOT"
 fi
 
 # (c) wait for it to come up, then check the app's environment

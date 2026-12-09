@@ -1425,10 +1425,15 @@ fn host_agent_socket(ctx: &mut Ctx) -> anyhow::Result<()> {
         ));
         return Ok(());
     }
-    let out = std::process::Command::new("ssh-add")
-        .arg("-l")
-        .env("SSH_AUTH_SOCK", &sock)
-        .output();
+    // #799: the system's ssh-add, never one on PATH
+    let mut ssh_add = match super::sysbin::command("ssh-add") {
+        Ok(c) => c,
+        Err(why) => {
+            ctx.skip(&format!("ssh-add is not available on this host ({why})"));
+            return Ok(());
+        }
+    };
+    let out = ssh_add.arg("-l").env("SSH_AUTH_SOCK", &sock).output();
     match out {
         Ok(o) if o.status.success() => {
             let n = String::from_utf8_lossy(&o.stdout).lines().count();
@@ -1456,9 +1461,10 @@ fn vscode_server_env(ctx: &mut Ctx) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    let pids = match std::process::Command::new("pgrep")
-        .args(["-f", r"\.vscode-server/"])
-        .output()
+    // #799: the system's pgrep, never one on PATH
+    let pids = match super::sysbin::command("pgrep")
+        .map_err(std::io::Error::other)
+        .and_then(|mut c| c.args(["-f", r"\.vscode-server/"]).output())
     {
         Ok(o) => String::from_utf8_lossy(&o.stdout)
             .split_whitespace()

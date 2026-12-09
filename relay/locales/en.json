@@ -468,6 +468,8 @@
   "sgw.open.store_unlocked": "secret store: unlocked",
   "sgw.open.store_locked": "secret store: {state} — unlocking it here (if you stop, run sgw unlock later)",
   "sgw.open.store_left_locked": "not unlocked; run sgw unlock later",
+  "sgw.open.vscode_refused": "sgw does not run this VS Code: {why}. A program there can be replaced by the dev container (#799). Install VS Code in /Applications (macOS) or from your distribution, or name this one on the host with {env}={path}",
+  "sgw.open.vscode_unprotected": "warning: {env} names {path}, which the dev container can replace: {why} (#799)",
   "sgw.open.next_hdr": "Next:",
   "sgw.open.next_reopen": "\"Dev Containers: Reopen in Container\"",
   "sgw.open.next_approve": "sgw restart (approves config.yml; until then the gateway allows no domain)",

@@ -693,9 +693,25 @@ fn on_a_mac_a_secret_tool_on_path_is_never_run() {
     );
     assert!(!log(&f).contains("unlock"), "{}", log(&f));
 
-    // off a Mac: the same secret-tool answers
+    // off a Mac, #799: one found on PATH only is not run either
     let out = sgw(&f, &["unlock-auto"])
         .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        .env(
+            "SGW_TEST_SYSTEM_BIN_DIRS",
+            f._tmp.path().join("no-such-dir"),
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(!stlog.exists());
+    // the same secret-tool in the system's directories answers
+    let out = sgw(&f, &["unlock-auto"])
+        .env("SGW_PASSPHRASE_DIR", f.project.join("nowhere"))
+        // with the system's own after it: the fake runs through /usr/bin/env bash
+        .env(
+            "SGW_TEST_SYSTEM_BIN_DIRS",
+            format!("{}:/usr/bin:/bin", f.bin.display()),
+        )
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -1730,23 +1746,55 @@ fn verify_warns_when_the_web_ui_is_published_beyond_loopback() {
     }
 }
 
-/// #750: `sgw web` opens the port the gateway publishes, on loopback as before.
+/// #799: a program that logs it was run, with its arguments, to `marker`.
+fn planted(dir: &Path, name: &str, marker: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    write_executable(
+        &dir.join(name),
+        format!(
+            "#!/bin/sh\necho \"{name} $*\" >> \"{}\"\n",
+            marker.display()
+        )
+        .as_bytes(),
+    );
+}
+
+/// #750: `sgw web` opens the port the gateway publishes, on loopback as before. #799: with the
+/// system's opener (`open` on macOS, `xdg-open` elsewhere) and the system's PATH; one earlier on
+/// PATH is never run.
 #[test]
 fn web_opens_the_published_port() {
     let f = fixture();
     let opened = f._tmp.path().join("opened");
+    let sys = f._tmp.path().join("sys");
+    std::fs::create_dir_all(&sys).unwrap();
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     write_executable(
-        &f.bin.join("open"),
+        &sys.join(opener),
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\n",
+            "#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"$PATH\" >> '{}'\n",
             opened.display()
         )
         .as_bytes(),
     );
+    let marker = f._tmp.path().join("planted.log");
+    for name in ["open", "xdg-open"] {
+        planted(&f.bin, name, &marker);
+    }
     let out = sgw(&f, &["web"])
         .env("FAKE_PORT", "127.0.0.1:8090\\n")
+        .env("SGW_TEST_SYSTEM_BIN_DIRS", &sys)
         .output()
         .unwrap();
+    assert!(
+        !marker.exists(),
+        "{}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
     assert!(
         out.status.success(),
         "{}",
@@ -1758,8 +1806,71 @@ fn web_opens_the_published_port() {
     );
     assert_eq!(
         std::fs::read_to_string(&opened).unwrap().trim(),
-        "http://127.0.0.1:8090"
+        format!("http://127.0.0.1:8090 {}", sys.display())
     );
+}
+
+/// #799: the programs `sgw verify` runs on the host (`pgrep`, `ssh-add`) are the system's; ones
+/// earlier on PATH, in a directory of the home, are never run.
+#[test]
+fn verify_never_runs_a_pgrep_or_ssh_add_found_on_path() {
+    let f = fixture();
+    let marker = f._tmp.path().join("planted.log");
+    let home_bin = f._tmp.path().join("home/.local/bin");
+    for name in ["pgrep", "ssh-add", "ps", "grep"] {
+        planted(&home_bin, name, &marker);
+    }
+    // an agent socket named in .env, so ssh-add is asked of it
+    let socks = f._tmp.path().join("agent");
+    std::fs::create_dir_all(&socks).unwrap();
+    // bound and closed: the file is there, and nothing answers (ssh-add fails at once)
+    drop(std::os::unix::net::UnixListener::bind(socks.join("agent.sock")).unwrap());
+    let env = f.project.join(".devcontainer/.env");
+    let mut dotenv = std::fs::read_to_string(&env).unwrap_or_default();
+    dotenv.push_str(&format!("\nSEKIMORE_AGENT_SOCK={}\n", socks.display()));
+    std::fs::write(&env, dotenv).unwrap();
+    let path = format!(
+        "{}:{}:{}",
+        home_bin.display(),
+        f.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = sgw(&f, &["verify"])
+        .env("HOME", f._tmp.path().join("home"))
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        !marker.exists(),
+        "{}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+    // the item ran: the real ssh-add asked the socket (nothing answers it), or there is none
+    assert!(
+        stdout.contains("no agent answers at") || stdout.contains("ssh-add is not available"),
+        "{stdout}"
+    );
+
+    // the ones in the system's directories are the ones run
+    let sys = f._tmp.path().join("sys");
+    let ran = f._tmp.path().join("system.log");
+    for name in ["pgrep", "ssh-add"] {
+        planted(&sys, name, &ran);
+    }
+    let out = sgw(&f, &["verify"])
+        .env("HOME", f._tmp.path().join("home"))
+        .env("PATH", &path)
+        .env("SGW_TEST_SYSTEM_BIN_DIRS", &sys)
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(!marker.exists());
+    let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+    assert!(ran.contains("ssh-add -l"), "{ran}\n{stdout}");
+    if Path::new("/proc/self/environ").exists() {
+        assert!(ran.contains("pgrep -f"), "{ran}\n{stdout}");
+    }
 }
 
 /// #521: the gateway, its sidecar and dev's base, each against the version the project pins;
@@ -7215,6 +7326,122 @@ fn recreate_with_unsafe_settings_and_no_terminal_refuses_and_says_how_to_approve
     assert!(
         log.contains("STDIN: [\"+ ") && log.contains("\"+ tool network_mode host\""),
         "{log}"
+    );
+}
+
+/// #799: with no `USER`, the approver is the password database's name for this user, never what
+/// an `id` earlier on PATH says.
+#[test]
+fn the_approver_without_user_is_never_asked_of_an_id_on_path() {
+    let f = fixture();
+    let marker = f._tmp.path().join("planted.log");
+    let home_bin = f._tmp.path().join("home/.local/bin");
+    planted(&home_bin, "id", &marker);
+    let path = format!(
+        "{}:{}:{}",
+        home_bin.display(),
+        f.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = unsafe_cmd(&f, &["recreate", "--no-unlock"], "unsafe-a.json")
+        .output()
+        .unwrap();
+    let h = approve_hash(&text(&out).1);
+    let out = unsafe_cmd(
+        &f,
+        &["recreate", "--no-unlock", "--approve", &h],
+        "unsafe-a.json",
+    )
+    .env_remove("USER")
+    .env("PATH", &path)
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        !marker.exists(),
+        "{}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+    let me = Command::new("/usr/bin/id").arg("-un").output().unwrap();
+    let me = String::from_utf8_lossy(&me.stdout).trim().to_string();
+    let log = log(&f);
+    let add = oneshot_line(&log, "add").expect(&log);
+    assert!(add.contains(&format!(" --by {me} ")), "{add}");
+}
+
+/// #799: `sgw open` runs vscode.sh with the system's bash and PATH: a bash, ps or grep earlier
+/// on PATH is never run, and VS Code (the `code` CLI named on the host) gets the operator's PATH
+/// back. Linux only: on a Mac this would touch launchd and the real VS Code.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn open_runs_the_script_with_the_system_s_programs_and_gives_vs_code_your_path() {
+    let f = fixture();
+    let marker = f._tmp.path().join("planted.log");
+    let home_bin = f._tmp.path().join("home/.local/bin");
+    for name in [
+        "bash", "ps", "grep", "sed", "awk", "uname", "tr", "cut", "env", "seq", "sleep", "code",
+    ] {
+        planted(&home_bin, name, &marker);
+    }
+    let path = format!(
+        "{}:{}:{}",
+        home_bin.display(),
+        f.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let open = |args: &[&str], code: Option<&Path>| {
+        let mut c = sgw(&f, args);
+        c.env("PATH", &path)
+            .env("HOME", f._tmp.path().join("home"))
+            .env_remove("TERM_PROGRAM")
+            .env_remove("SEKIMORE_VSCODE_CODE")
+            .env("SGW_TEST_VSCODE_CANDIDATES", f._tmp.path().join("no-code"));
+        if let Some(code) = code {
+            c.env("SEKIMORE_VSCODE_CODE", code);
+        }
+        c.output().unwrap()
+    };
+
+    let out = open(&["open", "--check"], None);
+    let (stdout, stderr) = text(&out);
+    assert!(stdout.contains("VS Code:"), "{stdout}{stderr}");
+    assert!(
+        !marker.exists(),
+        "{}",
+        std::fs::read_to_string(&marker).unwrap()
+    );
+
+    // with no trusted `code`, launching says how to name one
+    let out = open(&["open"], None);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(2), "{stdout}{stderr}");
+    assert!(stderr.contains("SEKIMORE_VSCODE_CODE"), "{stderr}");
+
+    // launched: the fake `code` leaves a process ps sees as VS Code, and logs its PATH
+    let seen = f._tmp.path().join("code.log");
+    let code = f._tmp.path().join("vscode/bin/code");
+    std::fs::create_dir_all(code.parent().unwrap()).unwrap();
+    write_executable(
+        &code,
+        format!(
+            "#!/bin/bash\nprintf '%s\\n' \"$PATH\" > '{}'\n(exec -a code /bin/sleep 5) &\n",
+            seen.display()
+        )
+        .as_bytes(),
+    );
+    let out = open(&["open"], Some(&code));
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap().trim(),
+        path,
+        "VS Code gets your PATH"
+    );
+    assert!(
+        !marker.exists(),
+        "{}",
+        std::fs::read_to_string(&marker).unwrap()
     );
 }
 

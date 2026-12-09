@@ -5,7 +5,7 @@
 //! nothing new — the passphrase still arrives over the control socket, exactly as when typed.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{bail, Context};
 use zeroize::Zeroizing;
@@ -263,8 +263,10 @@ pub fn lookup_here(project: &str) -> anyhow::Result<(Option<Found>, Vec<String>)
 }
 
 /// The command runner `lookup` uses for real: stdout of a command that exited 0 with output.
+/// #799: `program` is the system's (`host::sysbin`), never one found on PATH.
 pub fn run_capture(program: &str, args: &[&str]) -> Option<String> {
-    let o = Command::new(program)
+    let o = super::sysbin::command(program)
+        .ok()?
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -277,9 +279,9 @@ pub fn run_capture(program: &str, args: &[&str]) -> Option<String> {
     (!s.trim().is_empty()).then_some(s)
 }
 
+/// Whether the system has `program` (#799: in its own directories, not on PATH).
 pub fn have(program: &str) -> bool {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path).any(|d| d.join(program).is_file())
+    super::sysbin::find(program).is_ok()
 }
 
 pub fn passphrase_dir() -> std::path::PathBuf {
@@ -416,7 +418,8 @@ pub fn keychain_set(project: &str) -> anyhow::Result<i32> {
     }
     if secret_service() {
         let pass = read_twice(project)?;
-        let mut child = Command::new("secret-tool")
+        let mut child = super::sysbin::command("secret-tool")
+            .map_err(anyhow::Error::msg)?
             .args([
                 "store",
                 &format!("--label={SERVICE} {project}"),
