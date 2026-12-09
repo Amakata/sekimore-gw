@@ -8702,6 +8702,95 @@ fn a_project_with_no_record_is_warned_about_until_update_apply() {
     assert!(!stderr.contains("sgw has no record"), "{stderr}");
 }
 
+/// #812: a project from before sgw recorded names (no record, its volumes on the host, as one
+/// made by 0.2 or before PR #810) is refused at the first record of its id, by `sgw recreate`,
+/// `sgw check` and `sgw verify` alike, each naming the remedy (`sgw update --apply` with nothing
+/// to apply reads no id). `sgw init --reuse-volumes` over its kept .env takes its volumes over,
+/// and then it goes on.
+#[test]
+fn a_project_from_before_names_were_recorded_takes_its_volumes_over_once() {
+    let f = fixture();
+    let p = f._tmp.path().join("legacy");
+    assert!(sgw(&f, &["init", p.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let _ = std::fs::remove_dir_all(f._tmp.path().join("host-config/sgw/projects"));
+    let vols = "gateway-data-legacy docker-store-legacy";
+    let run = |args: &[&str]| {
+        fresh_log(&f);
+        let out = sgw(&f, args)
+            .current_dir(&p)
+            .env("FAKE_WD", p.join(".devcontainer"))
+            .env("FAKE_VOLUME_LIST", vols)
+            .output()
+            .unwrap();
+        let (o, e) = text(&out);
+        (out.status.code(), format!("{o}{e}"), log(&f))
+    };
+    let refusal = "this host has no record that DEVCONTAINER_ID legacy in .devcontainer/.env is this project's";
+    {
+        let args = ["recreate", "--no-unlock"];
+        let (code, said, log) = run(&args);
+        assert_ne!(code, Some(0), "{args:?}: {said}");
+        assert!(
+            said.contains(refusal) && said.contains("sgw init --reuse-volumes"),
+            "{args:?}: {said}"
+        );
+        assert!(!log.contains(" up -d"), "{log}");
+    }
+    for args in [&["check"][..], &["verify"][..]] {
+        let (_, said, _) = run(args);
+        assert!(
+            said.contains(refusal) && said.contains("sgw init --reuse-volumes"),
+            "{args:?}: {said}"
+        );
+    }
+    assert!(
+        !f._tmp.path().join("host-config/sgw/projects").exists()
+            || !std::fs::read_to_string(record_file_of(&f, &p))
+                .unwrap_or_default()
+                .contains("\"devcontainer_id\": \"")
+    );
+    let (code, said, _) = run(&["init", "--reuse-volumes", "--yes", p.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("volumes taken over"), "{said}");
+    let (code, said, _) = run(&["update", "--apply", "--offline"]);
+    assert_eq!(code, Some(0), "{said}");
+    let (code, said, log) = run(&["recreate", "--no-unlock"]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(log.contains("BASEENV: DEVCONTAINER_ID=legacy \n"), "{log}");
+}
+
+/// #812: `sgw init --reuse-volumes` in a directory with only its .devcontainer/.env writes the
+/// templates around it, as init did, after taking the volumes over.
+#[test]
+fn init_reuse_volumes_beside_a_lone_env_writes_the_templates() {
+    let f = fixture();
+    let p = f._tmp.path().join("lone");
+    std::fs::create_dir_all(p.join(".devcontainer")).unwrap();
+    std::fs::write(p.join(".devcontainer/.env"), "DEVCONTAINER_ID=lone\n").unwrap();
+    let out = sgw(
+        &f,
+        &["init", "--reuse-volumes", "--yes", p.to_str().unwrap()],
+    )
+    .env("FAKE_VOLUME_LIST", "gateway-data-lone")
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("volumes taken over"), "{stdout}");
+    assert!(p.join(".devcontainer/docker-compose.yml").exists());
+    assert_eq!(
+        std::fs::read_to_string(p.join(".devcontainer/.env")).unwrap(),
+        "DEVCONTAINER_ID=lone\n"
+    );
+    assert!(std::fs::read_to_string(record_file_of(&f, &p))
+        .unwrap()
+        .contains("\"devcontainer_id\": \"lone\""));
+}
+
 /// The baseline with `change` made to it, as Compose would print the project's files.
 fn compose_with(change: impl FnOnce(&mut serde_json::Value)) -> String {
     let mut v: serde_json::Value = serde_json::from_str(&compose_fixture("baseline.json")).unwrap();
@@ -10623,7 +10712,7 @@ fn a_first_start_is_refused_a_name_another_project_holds_or_whose_volumes_are_he
     let (ok, said, log) = start(&c, &[("FAKE_VOLUME_LIST", vols)]);
     assert!(!ok, "{said}");
     assert!(
-        said.contains("DEVCONTAINER_ID orphan in .devcontainer/.env is not the name sgw init held for this project, and volumes named by it are on this host (docker-store-orphan, gateway-data-orphan)")
+        said.contains("this host has no record that DEVCONTAINER_ID orphan in .devcontainer/.env is this project's (sgw init did not hold it for this directory), and volumes named by it are on this host (docker-store-orphan, gateway-data-orphan)")
             && said.contains("sgw init --reuse-volumes")
             && said.contains("docker volume rm docker-store-orphan gateway-data-orphan"),
         "{said}"

@@ -1033,7 +1033,8 @@ fn init(
     };
     if take_kept {
         take_kept_volumes(&shown, recorded.as_deref(), &reuse)?;
-        if !force {
+        // sgw's files there, without --force: the takeover was all; the templates would refuse
+        if !force && !super::templates::conflicts(dir).is_empty() {
             // the kept .env's name is the one taken over
             if let Some(g) = &given {
                 eprintln!("{}", tf("sgw.init.name_not_applied", &[("name", g)]));
