@@ -234,6 +234,26 @@ asked about; `sgw check` and `sgw recreate` say when they are not as confirmed o
 host, and when there is no record (or one this host's key did not sign). On another host (or
 another clone) the first `sgw update --apply` asks once.
 
+The record counts its saves (#818). On macOS the newest count is also kept in the login Keychain
+(item `sekimore-gw-records`, one per project, with the head of the record's signature). dev
+cannot write that item while Docker Desktop's File sharing leaves your home out; with `/Users`
+shared it can replace the keychain files (#814, below). A record with a lower count (an older
+copy put back), another record of the same count, or no record where the Keychain says sgw saved
+one, is not believed: `check`, `verify`, `recreate`, `init`, `update --apply` and the `plugin` commands stop
+and say so. To start the record over, run on the host:
+
+```
+sgw record reset
+```
+
+It writes an empty record counted above every copy from before, so none of them is believed
+afterwards. It keeps only the project's name, from a record there that sgw signed for it.
+Going back to an sgw from before #818 is the same case: that sgw cannot check the record and
+writes it again without a count, and this sgw then refuses it. Run `sgw record reset` after
+coming back. Confirm the project again: `sgw update --apply`, then `sgw plugin install` and
+`sgw volumes adopt` for what the record had. On Linux there is no count: the key is a file beside
+the records, so whatever can put a record back can sign one.
+
 After `recreate` and `restart` act, sgw checks again, and checks that what runs was made from
 the files as they are (files changed while `up` read them, and put back, fail the command), and
 that the gateway and the sidecars run images their registry gave (one built or tagged on this
@@ -283,9 +303,12 @@ What it does not protect:
 - dev can write your home: a file the host runs later (`~/.zshrc`, a directory on `PATH`) runs
   as you, and anything running as you can read the key with `security` without being asked
 - the records under `~/.config/sgw/projects/` stay files: dev can delete them, or put back an
-  older one sgw signed
+  older one sgw signed. sgw refuses such a record (the count in the Keychain, #818), so dev can
+  stop sgw until `sgw record reset`, but not make it believe an older record. A record from
+  before #818 is still believed until sgw first saves it
 - dev can write `~/Library/Keychains`: the key there is encrypted, but dev can delete or
-  replace the keychain files
+  replace the keychain files. A copy of the whole keychain file from before holds older
+  counts too (#818): whether macOS takes a keychain file replaced while it is open is not tested
 - Linux has no Keychain here: the key is a file dev can read, so the approvals do not hold
   against a dev that is already hostile
 
