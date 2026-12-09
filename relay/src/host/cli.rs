@@ -762,6 +762,7 @@ fn refuse_taken_name(
     reuse_volumes: bool,
     yes: bool,
     no_tty: bool,
+    by_hand: bool,
 ) -> anyhow::Result<bool> {
     use crate::i18n::tf;
     let docker = Docker::new(root.join(".devcontainer"));
@@ -818,6 +819,10 @@ fn refuse_taken_name(
         if let Some(other) = gone {
             head.push('\n');
             head.push_str(&tf("sgw.init.reuse_from", &[("other", &other.root)]));
+        }
+        if by_hand {
+            head.push('\n');
+            head.push_str(&tf("sgw.init.reuse_by_hand", &[("name", name)]));
         }
         if yes {
             println!("{head}");
@@ -916,6 +921,7 @@ pub(super) fn refuse_first_start_id(
 fn take_kept_volumes(
     root: &std::path::Path,
     recorded: Option<&str>,
+    reserved: Option<&str>,
     reuse: &Reuse,
 ) -> anyhow::Result<()> {
     use crate::i18n::tf;
@@ -935,15 +941,25 @@ fn take_kept_volumes(
     if name != project::SAMPLE_NAME {
         project::check_name(&name)?;
     }
-    if !refuse_taken_name(root, &name, true, reuse.yes, reuse.no_tty)? {
-        println!("{}", tf("sgw.init.reuse_none", &[("name", &name)]));
-        return Ok(());
-    }
+    // written by hand: neither the name init held for this directory nor the one it would give
+    let by_hand = reserved != Some(name.as_str()) && project::derive_name(root) != name;
+    let reused = refuse_taken_name(root, &name, true, reuse.yes, reuse.no_tty, by_hand)?;
+    // none of its volumes here: free (checked under the lock), so held for this directory as
+    // init holds a name it writes, and its first start records it
     super::hostkey::update_record(root, |r| {
-        r.devcontainer_id = Some(name.clone());
-        r.reserved_id = None;
+        if reused {
+            r.devcontainer_id = Some(name.clone());
+            r.reserved_id = None;
+        } else {
+            r.reserved_id = Some(name.clone());
+        }
     })?;
-    println!("{}", tf("sgw.init.reused", &[("name", &name)]));
+    let said = if reused {
+        "sgw.init.reused"
+    } else {
+        "sgw.init.reuse_none"
+    };
+    println!("{}", tf(said, &[("name", &name)]));
     Ok(())
 }
 
@@ -1032,7 +1048,12 @@ fn init(
         None
     };
     if take_kept {
-        take_kept_volumes(&shown, recorded.as_deref(), &reuse)?;
+        take_kept_volumes(
+            &shown,
+            recorded.as_deref(),
+            reserved_before.as_deref(),
+            &reuse,
+        )?;
         // sgw's files there, without --force: the takeover was all; the templates would refuse
         if !force && !super::templates::conflicts(dir).is_empty() {
             // the kept .env's name is the one taken over
@@ -1047,7 +1068,8 @@ fn init(
         Some(_) if take_kept => {}
         Some(id) => name = id.clone(),
         None if fresh_env => {
-            reused = refuse_taken_name(&shown, &name, reuse.volumes, reuse.yes, reuse.no_tty)?
+            reused =
+                refuse_taken_name(&shown, &name, reuse.volumes, reuse.yes, reuse.no_tty, false)?
         }
         None => {}
     }

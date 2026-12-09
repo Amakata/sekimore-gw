@@ -62,8 +62,11 @@ a later change shows as a change to the gateway's volumes. To change it, remove 
 records `.env`'s name only when no other project on this host holds it and, unless it is the
 name `sgw init` held for this directory, no volumes named after it are on the host (#812): a name
 edited into `.env` by hand is refused once compose has made its volumes, as it cannot be told
-from another project's. Refused, nothing is recorded and sgw says why. `sgw init --reuse-volumes`
-over the kept `.env` takes those volumes over and records the name (asked as above). `sgw verify` and `sgw check` warn when
+from another project's. Nor is a name other than the one whose `gateway-data-` volume the running
+gateway mounts. Refused, nothing is recorded and sgw says why; a stack already running on another
+project's volumes is stopped with `sgw down` before `.env` is fixed and `sgw recreate` run.
+`sgw init --reuse-volumes` over the kept `.env` takes those volumes over and records the name
+(asked as above); with none of them on the host, it holds the name for the directory. `sgw verify` and `sgw check` warn when
 a volume of the gateway's or dev's was made by another compose project, a volume shared on purpose
 (`external: true` in compose.local.yml) included, in one warning. After the project's directory was
 renamed, its volumes carry the old compose project: `sgw volumes adopt` records on this host that
