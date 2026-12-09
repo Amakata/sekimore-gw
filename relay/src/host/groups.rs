@@ -115,6 +115,11 @@ pub const GROUPS: &[Group] = &[
             leaf("refresh", "refresh", "sgw.cmd.refresh"),
         ],
     },
+    Group {
+        name: "volumes",
+        key: "sgw.group.volumes",
+        leaves: &[leaf("adopt", "volumes-adopt", "sgw.cmd.volumes_adopt")],
+    },
 ];
 
 /// `dev` is also the flat command that runs anything in the dev container (`sgw dev cat …`),

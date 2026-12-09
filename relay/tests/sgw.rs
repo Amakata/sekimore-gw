@@ -304,6 +304,14 @@ case "$1 $2" in "restart sc-"*|"restart sn-"*) case " ${{FAKE_FAIL_RESTART:-}} "
 # the sidecars' up: fails when told to, else the sidecars get new containers (sn- for sc-)
 case "$*" in *" up -d --force-recreate --no-deps "*)
   [ -n "${{FAKE_FAIL_SIDECAR_UP:-}}" ] && exit 1; touch "{log}.gen" ;; esac
+# #806: the compose projects of the containers that mount a volume (`ps -a --filter volume=V`):
+# this stack's, and FAKE_USERS' `volume=project` pairs
+# FAKE_USERS_FAIL: docker cannot answer
+case "$1 $2 $3" in "ps -a --filter") case "$4" in volume=*)
+  [ -n "${{FAKE_USERS_FAIL:-}}" ] && {{ echo "Cannot connect to the Docker daemon" >&2; exit 1; }}
+  v=${{4#volume=}}; echo proj_devcontainer
+  for u in ${{FAKE_USERS:-}}; do [ "${{u%%=*}}" = "$v" ] && echo "${{u#*=}}"; done
+  exit 0 ;; esac ;; esac
 case "$1 $2" in
   "ps -q") echo cid123 ;;
   "ps -a")
@@ -9262,16 +9270,16 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
         block,
         [
             format!("== {title}"),
-            "WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data. Either another project with the same DEVCONTAINER_ID uses it too, or this project's directory was renamed since (then it is this project's own). The name is DEVCONTAINER_ID in .devcontainer/.env; this host keeps the one it first started with, and moving a started project to a name of its own is not supported yet (sekimore-gw #791)".to_string(),
+            "WARN: volumes of this project (proj_devcontainer) that another compose project made:".to_string(),
+            "  gateway-data-app (made by other_devcontainer; it holds the gateway's data)".to_string(),
+            "If this project's directory was renamed since, volumes no other project's containers mount are its own: sgw volumes adopt records that on this host, and check and verify then say nothing of them unless their owner changes".to_string(),
         ],
         "{stdout}"
     );
     let (stdout, block) = verify(&[("FAKE_SHARED", "docker-store-app")]);
-    assert_eq!(block.len(), 2, "{stdout}");
-    assert!(
-        block[1].starts_with(
-            "WARN: volume docker-store-app was made by compose project other_devcontainer, not by this one (proj_devcontainer). Either another"
-        ),
+    assert_eq!(block.len(), 4, "{stdout}");
+    assert_eq!(
+        block[2], "  docker-store-app (made by other_devcontainer)",
         "{stdout}"
     );
     // this stack's own, none of compose's, and one gone: the item passes, on one line
@@ -9299,7 +9307,7 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
     assert!(out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("WARN: volume gateway-data-app was made by compose project other_devcontainer, not by this one (proj_devcontainer): it holds the gateway's data."),
+        stderr.contains("WARN: volumes of this project (proj_devcontainer) that another compose project made:\n  gateway-data-app (made by other_devcontainer; it holds the gateway's data)\n"),
         "{stderr}"
     );
     assert!(!String::from_utf8_lossy(&out.stdout).contains("gateway-data-app"));
@@ -9308,6 +9316,249 @@ fn verify_and_check_warn_on_a_volume_another_project_made() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&out.stderr).contains("WARN"));
+}
+
+/// #806: a project whose directory was renamed: its three volumes carry the old compose project.
+/// One warning lists them all; `sgw volumes adopt` (only with `--approve` for exactly these,
+/// without a terminal) records them on the host, after which check and verify say nothing of
+/// them; a new label, or another project's containers mounting one, is said again.
+#[test]
+fn foreign_volumes_are_one_warning_and_quiet_once_adopted_until_they_change() {
+    let f = fixture();
+    let vol = |name: &str, at: &str| {
+        format!(
+            r#"{{"Type":"volume","Name":"{name}","Source":"/var/lib/docker/volumes/{name}/_data","Destination":"{at}","Driver":"local","Mode":"z","RW":true,"Propagation":""}}"#
+        )
+    };
+    let mounts = format!(
+        "[{},{},{}]",
+        vol("gateway-data-app", "/data"),
+        vol("pnpm-store-app", "/pnpm"),
+        vol("claude-code-config-app", "/home/vscode/.claude")
+    );
+    let three = "gateway-data-app pnpm-store-app claude-code-config-app";
+    let run = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut c = sgw(&f, args);
+        c.env("FAKE_MOUNTS", &mounts).env("FAKE_SHARED", three);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        let (stdout, stderr) = text(&out);
+        (out.status.code(), stdout, stderr)
+    };
+    let warns = |s: &str| s.lines().filter(|l| l.contains("WARN:")).count();
+    let title =
+        "host: the project's named volumes are its own, shared with no other project (#776)";
+    let item = |stdout: &str| -> Vec<String> {
+        stdout
+            .lines()
+            .skip_while(|l| !l.ends_with(title))
+            .take_while(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+
+    // three volumes: one warning, each listed once, adopt offered, #791 not named
+    let (_, _, stderr) = run(&["check"], &[]);
+    assert_eq!(warns(&stderr), 1, "{stderr}");
+    for v in three.split(' ') {
+        assert_eq!(
+            stderr
+                .matches(&format!("  {v} (made by other_devcontainer"))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+    assert!(stderr.contains("sgw volumes adopt"), "{stderr}");
+    assert!(!stderr.contains("#791"), "{stderr}");
+    let (_, stdout, _) = run(&["verify"], &[]);
+    let block = item(&stdout);
+    assert_eq!(warns(&block.join("\n")), 1, "{stdout}");
+    assert_eq!(block.len(), 6, "{stdout}");
+
+    // no terminal, no --approve: nothing recorded, and the step to take
+    let (code, _, stderr) = run(&["volumes", "adopt"], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Nothing was done. Adopt them with: sgw volumes adopt --approve "),
+        "{stderr}"
+    );
+    let at = stderr.find("--approve ").unwrap() + "--approve ".len();
+    let hash = stderr[at..].split_whitespace().next().unwrap().to_string();
+    assert_eq!(warns(&run(&["check"], &[]).2), 1);
+    // another hash: refused
+    let (code, _, stderr) = run(&["volumes", "adopt", "--approve", &"0".repeat(24)], &[]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("is not these volumes"), "{stderr}");
+    assert_eq!(warns(&run(&["check"], &[]).2), 1);
+
+    // adopted: check and verify quiet
+    let (code, stdout, stderr) = run(&["volumes", "adopt", "--approve", &hash], &[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("Adopted 3 volume(s)"), "{stdout}");
+    // kept in the host's record, never in the project
+    let record = std::fs::read_dir(f._tmp.path().join("host-config/sgw/projects"))
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .find(|t| t.contains("adopted_volumes"))
+        .expect("a record with the adopted volumes");
+    assert!(
+        record.contains("\"pnpm-store-app\": \"other_devcontainer\""),
+        "{record}"
+    );
+    let (code, _, stderr) = run(&["check"], &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(warns(&stderr), 0, "{stderr}");
+    let (_, stdout, _) = run(&["verify"], &[]);
+    assert!(
+        stdout.contains(&format!("OK   {title}")) || item(&stdout).is_empty(),
+        "{stdout}"
+    );
+    assert!(
+        !item(&stdout).iter().any(|l| l.contains("WARN")),
+        "{stdout}"
+    );
+    // a second adopt has nothing to do
+    let (code, stdout, _) = run(&["volumes", "adopt"], &[]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("No volume to adopt"), "{stdout}");
+
+    // their label changes: said again
+    let (_, _, stderr) = run(&["check"], &[("FAKE_SHARED_OWNER", "third_devcontainer")]);
+    assert_eq!(warns(&stderr), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("(made by third_devcontainer").count(),
+        3,
+        "{stderr}"
+    );
+
+    // the same label, and another project's containers mount one: said, with #791, and that one
+    // cannot be adopted
+    let users = [("FAKE_USERS", "pnpm-store-app=other_devcontainer")];
+    let (_, _, stderr) = run(&["check"], &users);
+    assert_eq!(warns(&stderr), 1, "{stderr}");
+    assert!(
+        stderr.contains("  pnpm-store-app (made by other_devcontainer; containers of other_devcontainer mount it)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("gateway-data-app"), "{stderr}");
+    assert!(stderr.contains("sekimore-gw #791"), "{stderr}");
+    assert!(!stderr.contains("sgw volumes adopt records"), "{stderr}");
+    // the command that clears left-over containers, with the real project, never -v
+    assert!(
+        stderr.contains(
+            "(docker compose -p other_devcontainer down; never -v), then run sgw volumes adopt"
+        ),
+        "{stderr}"
+    );
+    let (code, stdout, stderr) = run(&["volumes", "adopt"], &users);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("Not adopted, other compose projects' containers mount them: pnpm-store-app. If those containers are left over from this project's old directory name, remove them, not the volumes (docker compose -p other_devcontainer down; never -v)"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("No volume to adopt"), "{stdout}");
+
+    // docker cannot say who mounts them: adopted or not, they are said, and none is adopted
+    let fail = [("FAKE_USERS_FAIL", "1")];
+    let (_, _, stderr) = run(&["check"], &fail);
+    assert_eq!(warns(&stderr), 1, "{stderr}");
+    assert_eq!(
+        stderr
+            .matches("; docker could not say which containers mount it)")
+            .count(),
+        3,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sgw volumes adopt records"), "{stderr}");
+    let (code, stdout, stderr) = run(&["volumes", "adopt"], &fail);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("Not adopted, docker could not say which containers mount them: "),
+        "{stderr}"
+    );
+
+    // another project (another root) on the same volumes: this project's adoption is not its
+    let other = f._tmp.path().join("other");
+    std::fs::create_dir_all(other.join(".devcontainer")).unwrap();
+    std::fs::copy(
+        f.project.join(".devcontainer/docker-compose.yml"),
+        other.join(".devcontainer/docker-compose.yml"),
+    )
+    .unwrap();
+    let (_, _, stderr) = run(
+        &["--project", other.to_str().unwrap(), "check"],
+        &[("FAKE_WD", other.join(".devcontainer").to_str().unwrap())],
+    );
+    assert_eq!(warns(&stderr), 1, "{stderr}");
+    assert!(stderr.contains("sgw volumes adopt records"), "{stderr}");
+
+    // a record that is not one sgw signed: nothing adopted in it is believed, check says so, and
+    // adopt refuses before it asks anything
+    let dir = f._tmp.path().join("host-config/sgw/projects");
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .contains("adopted_volumes")
+        })
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replace("other_devcontainer", "forged_devcontainer"),
+    )
+    .unwrap();
+    let (_, _, stderr) = run(&["check"], &[]);
+    assert_eq!(warns(&stderr), 1, "{stderr}");
+    assert!(
+        stderr.contains("This host's record of the project is not one sgw signed"),
+        "{stderr}"
+    );
+    let (code, stdout, stderr) = run(&["volumes", "adopt", "--approve", &hash], &[]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("is not one sgw signed: nothing was adopted"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("Volumes of "), "nothing asked: {stdout}");
+}
+
+/// #806: on a terminal, adopt shows the volumes and asks; n records nothing, y records them.
+#[test]
+fn volumes_adopt_asks_on_a_terminal() {
+    let f = fixture();
+    let mounts = r#"[{"Type":"volume","Name":"pnpm-store-app","Source":"/var/lib/docker/volumes/pnpm-store-app/_data","Destination":"/pnpm","Driver":"local","Mode":"z","RW":true,"Propagation":""}]"#;
+    let cmd = |args: &[&str]| {
+        let mut c = sgw(&f, args);
+        c.env("FAKE_MOUNTS", mounts)
+            .env("FAKE_SHARED", "pnpm-store-app");
+        c
+    };
+    let (shown, stderr, code) = in_terminal(cmd(&["volumes", "adopt"]), "n\n");
+    assert_eq!(code, Some(1), "{shown}{stderr}");
+    assert!(
+        shown.contains("  pnpm-store-app (other_devcontainer)"),
+        "{shown}"
+    );
+    assert!(shown.contains("Adopt them? [y/N]"), "{shown}");
+    assert!(
+        stderr.contains("Not adopted: nothing was done."),
+        "{stderr}"
+    );
+    let out = cmd(&["check"]).output().unwrap();
+    assert!(text(&out).1.contains("WARN:"));
+    let (shown, stderr, code) = in_terminal(cmd(&["volumes", "adopt"]), "y\n");
+    assert_eq!(code, Some(0), "{shown}{stderr}");
+    assert!(shown.contains("Adopted 1 volume(s)"), "{shown}");
+    let out = cmd(&["check"]).output().unwrap();
+    assert!(!text(&out).1.contains("WARN:"), "{}", text(&out).1);
 }
 
 /// #776: `sgw init .` names the project after the directory it is run in, and the name is not
