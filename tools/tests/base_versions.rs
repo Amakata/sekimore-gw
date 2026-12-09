@@ -173,7 +173,7 @@ fn install_line_problem(name: &str, text: &str, v: &str) -> Option<String> {
         return Some(format!("{name}: no install.sh line"));
     };
     let want = format!(
-        "curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}"
+        "curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}"
     );
     (line != want).then(|| format!("{name}: the install line is\n  {line}\nnot\n  {want}"))
 }
@@ -188,7 +188,7 @@ fn the_readmes_install_this_version() {
 
 #[test]
 fn an_install_line_of_another_version_or_latest_fails() {
-    let ok = "```bash\ncurl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v0.3.0-alpha.8/install.sh | sh -s -- --version 0.3.0-alpha.8\n```\n";
+    let ok = "```bash\ncurl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.0-alpha.8/install.sh | sh -s -- --version 0.3.0-alpha.8\n```\n";
     assert_eq!(install_line_problem("R", ok, V), None);
     let older = ok.replace("0.3.0-alpha.8", "0.3.0-alpha.7");
     assert!(install_line_problem("R", &older, V).is_some());
