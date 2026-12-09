@@ -137,10 +137,15 @@ impl Judge {
                     .collect(),
             };
         }
-        Judge {
-            homes,
-            shared: SHARED_DIRS.iter().map(PathBuf::from).collect(),
+        // #814: and what Docker Desktop's settings list, when they could be read: the fixed
+        // directories stay, since dev can rewrite that file
+        let mut shared: Vec<PathBuf> = SHARED_DIRS.iter().map(PathBuf::from).collect();
+        for p in super::exposure::listed_shares(&homes) {
+            if !shared.contains(&p) {
+                shared.push(p);
+            }
         }
+        Judge { homes, shared }
     }
 
     /// The home `p` is in, if any.

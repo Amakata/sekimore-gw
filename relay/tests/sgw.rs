@@ -450,6 +450,7 @@ fn sgw_as(program: &Path, f: &Fixture, args: &[&str]) -> Command {
         .env("SGW_TEST_EXE", "/usr/bin/env")
         // #814: never the File sharing of a Mac running these tests; `desktop_settings` sets one
         .env("SGW_TEST_DESKTOP_MAC", "0")
+        .env("SGW_TEST_DESKTOP_INSTALLED", "0")
         .env_remove("SGW_DOCKER")
         .env_remove("SGW_DOCKER_HOST")
         .env_remove("DOCKER_HOST")
@@ -2819,7 +2820,10 @@ fn verify_and_check_warn_when_docker_desktop_shares_the_home() {
         s.contains("WARN: WARNING: Docker Desktop's File sharing covers your home"),
         "{s}"
     );
-    assert!(s.contains(&format!("({})", users.display())), "{s}");
+    assert!(
+        s.contains(&format!("({}, read from", users.display())),
+        "{s}"
+    );
     assert!(
         !s.contains(", /private"),
         "only the entry that holds the home: {s}"
@@ -2844,10 +2848,10 @@ fn verify_and_check_warn_when_docker_desktop_shares_the_home() {
     let (stdout, _) = run(&home, "verify");
     let s = section(&stdout);
     assert!(
-        s.contains("no list set, so Docker Desktop's default (/Users"),
+        s.contains("settings.json sets no File sharing list")
+            && s.contains("its default, which has /Users"),
         "{s}"
     );
-    assert!(s.contains("settings.json"), "{s}");
 
     // narrowed to the project folders: OK, and said to be read from a file dev can write
     let narrowed = format!(
@@ -2863,14 +2867,50 @@ fn verify_and_check_warn_when_docker_desktop_shares_the_home() {
     let (_, stderr) = run(&home, "check");
     assert!(!stderr.contains("File sharing"), "{stderr}");
 
-    // no settings file: nothing to read, skipped (never OK)
+    // an empty list: what Docker Desktop shares then is not known, so a warning
+    let home = desktop_home(
+        &f,
+        "empty",
+        "settings-store.json",
+        Some(r#"{"FilesharingDirectories":[]}"#),
+    );
+    let s = section(&run(&home, "verify").0);
+    assert!(s.contains("lists no File sharing folder"), "{s}");
+
+    // the current file a broken link: unreadable, never passed over for the older file
+    let home = desktop_home(&f, "link", "settings.json", Some(&narrowed));
+    std::os::unix::fs::symlink(
+        f._tmp.path().join("gone.json"),
+        home.join("Library/Group Containers/group.com.docker/settings-store.json"),
+    )
+    .unwrap();
+    let s = section(&run(&home, "verify").0);
+    assert!(
+        s.contains("cannot read Docker Desktop's File sharing list")
+            && s.contains("settings-store.json (a symbolic link)"),
+        "{s}"
+    );
+
+    // no settings file, Docker Desktop not installed: skipped (never OK)
     let home = desktop_home(&f, "none", "settings.json", None);
     let (stdout, _) = run(&home, "verify");
     let s = section(&stdout);
-    assert!(s.contains("no Docker Desktop settings at"), "{s}");
+    assert!(s.contains("no Docker Desktop on this Mac"), "{s}");
     assert!(!s.contains("OK"), "{s}");
     let (_, stderr) = run(&home, "check");
     assert!(!stderr.contains("File sharing"), "{stderr}");
+    // installed, but no settings file: its default, a warning
+    let out = sgw(&f, &["verify"])
+        .env("HOME", &home)
+        .env("SGW_TEST_DESKTOP_MAC", "1")
+        .env("SGW_TEST_DESKTOP_INSTALLED", "1")
+        .output()
+        .unwrap();
+    let s = section(&text(&out).0);
+    assert!(
+        s.contains("Docker Desktop is installed, but there is no settings file"),
+        "{s}"
+    );
 }
 
 /// #800: `sgw verify` has an item for it: OK when sgw is root's, a warning (not a failure)
