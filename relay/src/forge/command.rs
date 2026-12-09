@@ -565,6 +565,13 @@ pub struct CommandSidecar {
     targets: Vec<WireTarget>,
     /// #717: targets' settings with their names resolved, and the ids they named before
     resolved: resolve::Resolving,
+    /// #743: a `plugin:` instance's settings (`SidecarConfig::plugin_settings`), held to the
+    /// describe's `config_schema`; `None` for `builtin:` and a sidecar of one's own
+    plugin_settings: Option<Map<String, Value>>,
+    /// #743: the settings it names that this gateway does not know
+    unknown_settings: Vec<String>,
+    /// #743: the `https-relay` domains, for a setting the schema marks as a host
+    https_domains: Vec<String>,
     /// #715: a built-in's redact rules; `None` when off. An error (rules that did not compile,
     /// which the configuration check refuses first) refuses every call rather than pass text
     /// through unmasked
@@ -594,6 +601,9 @@ impl CommandSidecar {
             targets: Vec::new(),
             resolved: resolve::Resolving::default(),
             redact: Ok(None),
+            plugin_settings: None,
+            unknown_settings: Vec::new(),
+            https_domains: Vec::new(),
         }
     }
 
@@ -641,6 +651,12 @@ impl CommandSidecar {
                 settings: t.settings.clone(),
             })
             .collect();
+        // #743
+        if s.plugin.is_some() {
+            sidecar.plugin_settings = Some(s.plugin_settings());
+            sidecar.unknown_settings = s.extra.keys().cloned().collect();
+            sidecar.https_domains = s.https_domains.clone();
+        }
         sidecar.redact =
             crate::redact::Redactor::build(s.inherited_redact.as_ref(), s.redact.as_ref())
                 .map(|r| r.map(Arc::new))
@@ -931,6 +947,7 @@ impl CommandSidecar {
             })
         })?;
         self.check_target_names(&d).map_err(|e| self.refused(e))?;
+        self.check_settings(&d).map_err(|e| self.refused(e))?;
         log::info!(
             "{} sidecar {} at {} ({}{}): {} command(s) on {}",
             self.name,
@@ -1000,6 +1017,54 @@ impl CommandSidecar {
         Ok(out)
     }
 
+    /// #743: a `plugin:` instance's settings, and its targets' settings, held to the schemas
+    /// its describe publishes. Without a `config_schema`, a setting this gateway does not know
+    /// cannot be checked, and refuses the sidecar. The configuration's own checks of what the
+    /// gateway knows (`SidecarConfig::builtin_kind`, the kind's rule) ran when it was loaded.
+    fn check_settings(&self, d: &Describe) -> Result<(), String> {
+        let Some(settings) = &self.plugin_settings else {
+            return Ok(());
+        };
+        let name = &self.name;
+        let whose = format!("the schema {name} {} publishes", d.version.escape_debug());
+        match &d.config_schema {
+            Some(s) => {
+                super::schema::check(s).map_err(|e| format!("its config_schema {e}"))?;
+                let checked = super::schema::validate(s, &Value::Object(settings.clone()))
+                    .map_err(|es| format!("relay.sidecars.{name}: {} ({whose})", es.join("; ")))?;
+                if let Some((at, host)) = checked
+                    .hosts
+                    .iter()
+                    .find(|(_, h)| !self.https_domains.iter().any(|d| d.eq_ignore_ascii_case(h)))
+                {
+                    return Err(format!(
+                        "relay.sidecars.{name}: {at}: {} is not an https-relay domain; list it under domain_handlers with handler: https-relay (and under allow_domains)",
+                        host.escape_debug()
+                    ));
+                }
+            }
+            None => {
+                if let Some(k) = self.unknown_settings.first() {
+                    return Err(format!(
+                        "relay.sidecars.{name}.{}: not a setting this gateway knows, and the sidecar ({}) publishes no config_schema to check it against; remove it, or run a sidecar that has it",
+                        k.escape_debug(),
+                        d.version.escape_debug()
+                    ));
+                }
+            }
+        }
+        if let Some(s) = &d.target_schema {
+            super::schema::check(s).map_err(|e| format!("its target_schema {e}"))?;
+            for t in &self.targets {
+                super::schema::validate(s, &Value::Object(t.settings.clone())).map_err(|es| {
+                    let at = format!("relay.project.permissions.{name}.{}", t.name);
+                    format!("{at}: {} ({whose})", es.join("; "))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// #595: every name a target of this sidecar allows or denies is one a command of the
     /// describe declares a target with. A built-in only: a third party's targets grant nothing.
     fn check_target_names(&self, d: &Describe) -> Result<(), String> {
@@ -1058,6 +1123,9 @@ impl CommandSidecar {
         bytes: &[u8],
         command: &str,
     ) -> Result<CommandReply, ApiError> {
+        // #743: nothing is sent to a sidecar whose describe, and the settings it holds, were not
+        // checked (the describe is kept once read)
+        self.describe().await?;
         let raw = exchange_with(
             &self.socket,
             Method::POST,
@@ -1404,6 +1472,8 @@ mod tests {
             protocol: Some(1),
             features: Vec::new(),
             resources: vec!["notes".into()],
+            config_schema: None,
+            target_schema: None,
             about: String::new(),
             guide: guide.into(),
             commands,

@@ -1023,7 +1023,7 @@ domain_handlers:
 relay:
   sidecars:
     confluence:
-      builtin: confluence
+      plugin: confluence
       socket: {}
       resources: [confluence]
       host: {HOST}

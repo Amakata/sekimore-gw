@@ -737,7 +737,7 @@ domain_handlers:
 relay:
   sidecars:
     jira:
-      builtin: jira
+      plugin: jira
       socket: {}
       resources: [jira]
       host: {HOST}

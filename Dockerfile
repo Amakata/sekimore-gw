@@ -204,5 +204,10 @@ RUN squid -z || true
 # documentation only: agents reach them over internal-net; do not publish them to the host.
 EXPOSE 8080 22 8420 443
 
+# #743: what a plugin can ask of this gateway, read without running it: the sidecar protocol
+# versions it speaks and the optional features it offers (relay/src/forge/sidecar.rs, a test
+# holds them to the code)
+LABEL io.sekimore.protocols="1" io.sekimore.features="targets"
+
 # Entrypoint (ulogd2, the relay and the Web UI, the gateway's core)
 CMD ["/app/entrypoint.sh"]

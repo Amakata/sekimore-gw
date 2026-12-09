@@ -927,8 +927,9 @@ fn d_signing_socket_uid() -> u32 {
 
 /// #329: a forge relay reached over a Unix socket. #366: or, under any other name, a command
 /// sidecar — a relay with resources and commands of its own, which a third party can write.
+// No deny_unknown_fields: a plugin's own settings are taken (`extra`), and any other unknown key
+// is refused in `validate`, where it is known whether the sidecar is a plugin.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct SidecarConfig {
     /// Where the sidecar listens, on a volume the gateway and the sidecar share and the dev
     /// container does not. #743: with `plugin:`, [`plugin_socket`] when not written
@@ -987,6 +988,15 @@ pub struct SidecarConfig {
     /// built from this alone has the project-wide rules too. Never read from the file
     #[serde(skip)]
     pub inherited_redact: Option<crate::redact::Settings>,
+    /// #743: a plugin's settings this gateway does not know (a newer plugin's). Held to the
+    /// plugin's `config_schema` when it connects, and sent with each call beside the known ones.
+    /// Refused on anything but `plugin:`
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_yaml_ng::Value>,
+    /// #743: the `https-relay` domains, set when the configuration is resolved: a setting the
+    /// plugin's schema marks as a host has to be one. Never read from the file
+    #[serde(skip)]
+    pub https_domains: Vec<String>,
 }
 
 /// The forge relays that exist. A sidecar named one of these is that forge relay; any other name
@@ -1058,6 +1068,15 @@ impl SidecarConfig {
                 "builtin, plugin, host, path, deployment, timezone, attachment_max, rate and redact are for a built-in command sidecar; a forge relay is built in already"
                     .to_string(),
             ));
+        }
+        // #743: a key the gateway does not know is a plugin's own setting, or a mistake
+        if let Some(k) = self.extra.keys().next() {
+            if self.plugin.is_none() || !Self::is_command(name) {
+                return Err(bad(format!(
+                    "unknown field `{}`; a plugin's own settings are taken with plugin: <kind> only",
+                    k.escape_debug()
+                )));
+            }
         }
         if self.socket.as_os_str().is_empty() {
             return Err(bad(
@@ -1190,6 +1209,34 @@ impl SidecarConfig {
         Ok(())
     }
 
+    /// #743: the settings the plugin's `config_schema` is held to: the instance's keys but the
+    /// gateway's own (`plugin`, `builtin`, `socket`, `resources`, `redact`), with `credentials`
+    /// as written (references, never values).
+    pub fn plugin_settings(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut out = self.service_settings().known();
+        if !self.credentials.is_empty() {
+            out.insert(
+                "credentials".into(),
+                serde_json::to_value(&self.credentials).unwrap_or_default(),
+            );
+        }
+        // the path as written: the schema is the plugin's, not the gateway's normalised form
+        if let Some(p) = &self.path {
+            out.insert("path".into(), serde_json::Value::from(p.clone()));
+        }
+        out.extend(self.extra_settings());
+        out
+    }
+
+    /// #743: [`SidecarConfig::extra`] as JSON. Checked to convert when the configuration is
+    /// loaded; a value that does not is left out here.
+    pub fn extra_settings(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.extra
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), serde_json::to_value(v).ok()?)))
+            .collect()
+    }
+
     /// The secret-store keys its credentials refer to.
     pub fn credential_refs(&self) -> Vec<String> {
         self.credentials
@@ -1283,6 +1330,10 @@ impl SidecarConfig {
             }
             _ => {}
         }
+        // #743: a plugin's own settings travel as JSON
+        for (k, v) in &self.extra {
+            serde_json::to_value(v).map_err(|e| bad(format!("{}: {e}", k.escape_debug())))?;
+        }
         // #718
         if let Some(rate) = &self.rate {
             rate.check().map_err(bad)?;
@@ -1354,8 +1405,10 @@ impl SidecarConfig {
     }
 
     /// #595: a built-in's host, path (#666, normalised) and deployment, as each call carries them.
+    /// #743: and a plugin's own settings, as written.
     pub fn service_settings(&self) -> crate::forge::builtin::ServiceSettings {
         crate::forge::builtin::ServiceSettings {
+            extra: self.extra_settings(),
             host: self.host.clone(),
             // checked when the configuration was loaded
             path: self
@@ -2064,8 +2117,10 @@ impl Loaded {
         // #715: every built-in carries the project-wide redact with its own
         let mut relay = relay;
         let inherited = relay.redact.clone();
+        let https = self.https_relay_domains();
         for s in relay.sidecars.values_mut() {
             s.inherited_redact = inherited.clone();
+            s.https_domains = https.clone();
         }
 
         let upstreams = self.resolve_upstreams(&relay)?;

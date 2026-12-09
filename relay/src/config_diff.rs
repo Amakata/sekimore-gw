@@ -371,6 +371,19 @@ mod tests {
         );
     }
 
+    /// #743: a plugin's own setting (one the gateway holds only to the plugin's schema) is a
+    /// change to approve like any other, and a request both readers take.
+    #[test]
+    fn a_plugin_s_own_setting_is_a_change() {
+        let old = "relay:\n  project: { name: p }\n  sidecars:\n    jira:\n      plugin: jira\n      host: j.example\n";
+        let new = format!("{old}      sprint_board: 7\n");
+        assert_eq!(
+            d(Some(old), &new),
+            ["+ relay.sidecars.jira.sprint_board: 7"]
+        );
+        validate(&new).unwrap();
+    }
+
     #[test]
     fn comments_and_layout_are_not_changes() {
         let old = "reload: 30m\nallow_domains: [a.example.com]\n";

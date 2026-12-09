@@ -1794,6 +1794,59 @@ impl Builtin for Confluence {
         }
     }
 
+    fn target_schema(&self) -> Option<Value> {
+        let trees = json!({"type": ["string", "number", "array", "null"],
+            "items": {"type": ["string", "number"]}});
+        let names = super::names_schema();
+        let nullable = |mut s: Value| {
+            s["type"] = json!(["object", "null"]);
+            s
+        };
+        let exclude = nullable(super::closed_schema(
+            &[("trees", trees.clone()), ("labels", names.clone())],
+            &[],
+        ));
+        let read = nullable(super::closed_schema(
+            &[
+                ("trees", trees.clone()),
+                ("labels", names.clone()),
+                ("exclude", exclude.clone()),
+            ],
+            &[],
+        ));
+        let write = nullable(super::closed_schema(
+            &[
+                ("trees", trees),
+                ("labels", names.clone()),
+                ("exclude", exclude),
+                ("own_pages_only", super::flag_schema()),
+            ],
+            &[],
+        ));
+        let body = nullable(super::closed_schema(
+            &[
+                ("allow", names),
+                (
+                    "mermaid",
+                    nullable(super::closed_schema(
+                        &[("macro", json!({"type": ["string", "null"]}))],
+                        &[],
+                    )),
+                ),
+            ],
+            &[],
+        ));
+        Some(super::closed_schema(
+            &[
+                ("space", json!({"type": "string"})),
+                ("read", read),
+                ("write", write),
+                ("body", body),
+            ],
+            &["space"],
+        ))
+    }
+
     fn scope_rule(
         &self,
         settings: &Map<String, Value>,
