@@ -253,6 +253,24 @@ macOS で Keychain が守るもの: 承認の鍵はファイルではないの�
 - Linux では Keychain を使わない: 鍵は dev が読めるファイルなので、すでに敵対的な dev に対して承認は
   効かない
 
+### Docker Desktop の File sharing を絞る
+
+dev がマウントできるのは Docker Desktop が共有するもの（Settings → Resources → File sharing）。既定の一覧には
+`/Users` があり、dev はホーム全体に届く（#814）。絞る:
+
+1. `/Users` を外す（ホームそのものやその上のディレクトリの項目も）
+2. プロジェクトのあるフォルダを足す（例: `~/src`）。その外のプロジェクトはワークスペースをマウントできない
+3. `/private`、`/tmp`、`/var/folders` は残してよい: ホームではなく、dev コンテナのビルドは `$TMPDIR`（`/var/folders`）に Dockerfile を書く
+4. Apply & restart
+
+- 設定は Docker Desktop のもので、この Mac のすべてのコンテナに効く。sgw だけのものではない
+- 共有したプロジェクトのフォルダには dev は届く。各プロジェクトの `.devcontainer` も
+- 共有に残したものは dev が書ける: sgw は一覧のすべてのフォルダと、一覧によらず `/Volumes`、`/tmp`、
+  `/var/folders` をそう扱い、そこにあるプログラムは動かさない
+- 一覧がホームを含む・空・読めないあいだ、`sgw check` と `sgw verify` が警告する。一覧は Docker Desktop の設定ファイル
+  （`~/Library/Group Containers/group.com.docker/settings-store.json`）から読む。このファイルはホームの中に
+  あり dev が書き換えられるので、通ったことは目安で、証明ではない。一覧は Docker Desktop 自身で確かめる
+
 ### sgw はホームの外に置く
 
 sgw がホストで確かめること（承認、承認済みの設定、Keychain、どの docker を動かすか）が成り立つのは、

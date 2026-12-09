@@ -368,6 +368,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             if let Some(w) = super::exposure::sgw_warning() {
                 eprintln!("{w}");
             }
+            // #814: Docker Desktop sharing the home with containers
+            if let Some(w) = super::exposure::file_sharing_warning() {
+                eprintln!("{w}");
+            }
             super::update::warn_on_pins(&proj);
             // #793: the configuration the gateway runs, and what config.yml would change
             super::config_gate::check_lines(&docker, &proj);

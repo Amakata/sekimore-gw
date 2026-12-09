@@ -60,44 +60,49 @@ dev コンテナから外に出る道はゲートウェイだけです。
    ```
    リリースを名指しする。0.3 の安定版が出るまで、`releases/latest/` が配るのは 0.2 のスクリプトで、
    `~/.local/bin` に入れてしまう。`~/.local/bin` に古い `sgw` があれば、入れたあとで消す（スクリプトが示す）。
-2. 自分のリポジトリに雛形を書く（新しいディレクトリなら `sgw init --devcontainer my-project`）:
+2. Docker Desktop（macOS）: Settings → Resources → File sharing から `/Users` を外し、プロジェクトの
+   あるフォルダだけを足して（`/private`、`/tmp`、`/var/folders` は残してよい）Apply & restart する。
+   privileged の dev コンテナは共有されたフォルダをどれでもマウントできるので、`/Users` があるとホーム全体を
+   読み書きできる（[理由](docs/template.ja.md#docker-desktop-の-file-sharing-を絞る)）。設定は Docker Desktop の
+   もので、すべてのコンテナに効く。ホームを含むあいだ `sgw verify` が警告する
+3. 自分のリポジトリに雛形を書く（新しいディレクトリなら `sgw init --devcontainer my-project`）:
    ```bash
    cd your-project
    sgw init --devcontainer
    ```
-3. 最小限を埋める。`.devcontainer/.env`: `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`（COMMITTER も同じ）、
+4. 最小限を埋める。`.devcontainer/.env`: `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`（COMMITTER も同じ）、
    プロジェクトの名前 `DEVCONTAINER_ID` は `sgw init` がディレクトリ名（または `--name`）から書く。このホストで一意にする。
    `.devcontainer/config/config.yml`: `allow_domains`、`relay.project.repos`、`relay.project.permissions`。残りのキーは [config.sample.yml](config/config.sample.yml)
-4. VS Code を完全に終了してから `sgw open` で起動し、「Reopen in Container」を選ぶ:
+5. VS Code を完全に終了してから `sgw open` で起動し、「Reopen in Container」を選ぶ:
    ```bash
    sgw open
    ```
    ⚠️ 必ず `sgw open` で。自分の ssh-agent をコンテナに渡さないため
-5. 設定を承認する。ホストのターミナルで。ゲートウェイはこのホストで承認された `config.yml` でしか動かず、
+6. 設定を承認する。ホストのターミナルで。ゲートウェイはこのホストで承認された `config.yml` でしか動かず、
    初回起動ではどのドメインも許可せず、リレーも動かさない。ファイルを表示して確認する:
    ```bash
    sgw restart
    ```
    `config.yml` を変えるたびに同じことをする。保存しただけでは何も反映されない（[docs/template.ja.md](docs/template.ja.md)）
-6. 秘密ストアを解錠する。VS Code は起動したまま、ホストのターミナルで。初回がパスフレーズを決め、
+7. 秘密ストアを解錠する。VS Code は起動したまま、ホストのターミナルで。初回がパスフレーズを決め、
    以後は同じものを聞かれる（`sgw keychain-set` で聞かれなくなる）:
    ```bash
    sgw unlock
    ```
-7. GitHub にログインする。初回だけ。トークンは秘密ストアに入る:
+8. GitHub にログインする。初回だけ。トークンは秘密ストアに入る:
    ```bash
    sgw login
    ```
-8. 確認する:
+9. 確認する:
    ```bash
    sgw verify
    ```
-9. 試す。dev コンテナのターミナルで:
-   ```bash
-   sgw-agent whoami            # 権限: pr:create … があり pr:merge が無い
-   sgw-agent pr merge --number 1
-   # sgw-agent: denied: pr:merge is not allowed by policy
-   ```
+10. 試す。dev コンテナのターミナルで:
+    ```bash
+    sgw-agent whoami            # 権限: pr:create … があり pr:merge が無い
+    sgw-agent pr merge --number 1
+    # sgw-agent: denied: pr:merge is not allowed by policy
+    ```
 
 ## 設定
 
