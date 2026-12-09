@@ -597,7 +597,9 @@ A kind runs as several instances, each with a name of its own (#743): two Jira s
   `jira-legacy:<action>` and its targets are under `relay.project.permissions.jira-legacy`. Two
   instances never claim one resource. (`builtin:` keeps the kind's resource as before, so two
   `builtin: jira` still clash.)
-- listens on `/run/sekimore-plugins/<name>/plugin.sock` unless `socket:` says otherwise.
+- listens on `/run/sekimore-plugins/<name>/plugin.sock`. A `socket:` written for it has to be
+  under `/run/sekimore-plugins/<name>/`, the volume sgw mounts for it alone; and no two sidecars
+  may name one socket (another listening there would answer as it, and be sent its credentials).
 - has its own host, deployment, credentials and targets. A grant on one never reaches another.
 
 The gateway tells each sidecar its resources in the `Sekimore-Resources` header; a built-in serves

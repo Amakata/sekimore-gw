@@ -91,6 +91,7 @@ domain_handlers:
   github.com: {{ handler: github }}
   mirror.example: {{ handler: https-relay }}
 relay:
+  plugin_socket_root: {root}
   sidecars:
     echo:
       {key}: echo
@@ -104,7 +105,12 @@ relay:
     permissions:
       allow: [pr:create, echo:ping]
 {targets}"#,
-        sock.display()
+        sock.display(),
+        root = sock
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(sock)
+            .display()
     )
 }
 
@@ -116,7 +122,8 @@ async fn ping(
     edit: impl Fn(&mut Value) + Send + Sync + 'static,
 ) -> (u16, String, Vec<(String, Value)>) {
     let tmp = tempfile::tempdir().unwrap();
-    let sock = tmp.path().join("echo.sock");
+    let sock = tmp.path().join("echo/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let seen = plugin(&sock, edit);
     let r = sekimore_relay::config::parse(
         Path::new("t.yml"),
@@ -255,7 +262,7 @@ fn a_plugin_s_own_setting_is_a_json_value() {
     let e = sekimore_relay::config::parse(
         Path::new("t.yml"),
         &config(
-            Path::new("/run/s/e.sock"),
+            Path::new("/run/s/echo/plugin.sock"),
             "plugin",
             "      ratio: .nan\n",
             "",
@@ -286,7 +293,7 @@ async fn a_schema_the_gateway_cannot_read_refuses_the_plugin() {
 /// when the configuration is loaded, as before.
 #[test]
 fn a_setting_the_gateway_does_not_know_is_a_plugin_s_only() {
-    let sock = Path::new("/run/s/echo.sock");
+    let sock = Path::new("/run/s/echo/plugin.sock");
     let e = sekimore_relay::config::parse(
         Path::new("t.yml"),
         &config(sock, "builtin", "      color: blue\n", ""),
@@ -318,7 +325,8 @@ fn check_names_a_setting_the_plugin_s_schema_refuses() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    let sock = dir.path().join("echo.sock");
+    let sock = dir.path().join("echo/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     {
         let _guard = rt.enter();
