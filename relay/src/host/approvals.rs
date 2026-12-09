@@ -949,7 +949,7 @@ pub struct Checked {
 }
 
 /// The `DEVCONTAINER_ID` in an env file's text (the last one, unquoted).
-fn devcontainer_id_in(text: &str) -> Option<String> {
+pub(super) fn devcontainer_id_in(text: &str) -> Option<String> {
     text.lines()
         .filter_map(|l| l.trim().strip_prefix("DEVCONTAINER_ID="))
         .next_back()
@@ -960,7 +960,13 @@ fn devcontainer_id_in(text: &str) -> Option<String> {
 /// The `DEVCONTAINER_ID` sgw's own files are read with: the one the host recorded for the
 /// project, else the project's `.env`'s, then recorded. `.env` is in reach of dev, and the names
 /// of the gateway's volumes follow this value: changed later, they show as the gateway's change.
-fn devcontainer_id(project: &Project, env_file: Option<&str>) -> anyhow::Result<Option<String>> {
+/// #812: `.env`'s is not recorded when another project on this host holds it, or volumes named
+/// after it are here that are not known to be this project's (`cli::refuse_first_start_id`).
+fn devcontainer_id(
+    docker: &Docker,
+    project: &Project,
+    env_file: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     if let Some(id) = super::hostkey::load_record(&project.root).and_then(|r| r.devcontainer_id) {
         return Ok(Some(id));
     }
@@ -971,6 +977,20 @@ fn devcontainer_id(project: &Project, env_file: Option<&str>) -> anyhow::Result<
         .ok()
         .and_then(|t| devcontainer_id_in(&t));
     if let Some(id) = &id {
+        // from the check to the record, no init on this host gives the name out
+        let _lock = super::hostkey::lock_records(&project.root)?;
+        let own = match super::hostkey::record_state(&project.root) {
+            super::hostkey::RecordState::Good(r) => {
+                // recorded by another sgw while this one waited
+                if let Some(started) = r.devcontainer_id {
+                    return Ok(Some(started));
+                }
+                r.reserved_id.as_deref() == Some(id.as_str())
+            }
+            super::hostkey::RecordState::Unread(e) => anyhow::bail!(e),
+            super::hostkey::RecordState::None | super::hostkey::RecordState::Bad => false,
+        };
+        super::cli::refuse_first_start_id(docker, &project.root, id, own)?;
         // #807: the reservation init made is done with: a started record is of the shape it was
         super::hostkey::update_record(&project.root, |r| {
             r.devcontainer_id = Some(id.clone());
@@ -1283,7 +1303,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             .filter(|n| !in_env.contains(n) || std::env::var_os(n).is_some())
             .collect();
         // sgw's own files with no variable of the project's but the id its volumes are named by
-        let id = devcontainer_id(project, env_file.as_deref())?;
+        let id = devcontainer_id(docker, project, env_file.as_deref())?;
         let base_env = scratch.join(".sgw-baseline.env");
         let env_text = id
             .map(|i| format!("DEVCONTAINER_ID={i}\n"))

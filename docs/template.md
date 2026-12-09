@@ -51,11 +51,19 @@ if it was started and its volumes are still on the host. Volumes named after the
 too, whatever the records say; init names them and the `docker volume rm` that frees the name.
 `sgw init --reuse-volumes` takes them over instead (asked on a terminal; elsewhere add `--yes`), and
 the host then records the name as the project's, as at a first start. Docker must be running for
-`sgw init` to write a new `.env`: without an answer about the volumes, init writes nothing. It
+`sgw init` to write a new `.env`: without an answer about the volumes, init writes nothing. So
+must the Keychain, when the host's key is there: a key that cannot be read cannot check the other
+projects' records, and init writes nothing (#811). It
 writes the same name as `relay.project.name` in `config.yml`. A project made before
 keeps its name: `init --force` keeps `.env`, and `update` never writes it. Change the name, if at all,
 before the first start: the host records the one sgw's files were first read with (below), and
-a later change shows as a change to the gateway's volumes. `sgw verify` and `sgw check` warn when
+a later change shows as a change to the gateway's volumes. To change it, remove `.env` and run
+`sgw init --force --name NAME`, which holds the new name for the directory. The first start
+records `.env`'s name only when no other project on this host holds it and, unless it is the
+name `sgw init` held for this directory, no volumes named after it are on the host (#812): a name
+edited into `.env` by hand is refused once compose has made its volumes, as it cannot be told
+from another project's. Refused, nothing is recorded and sgw says why. `sgw init --reuse-volumes`
+over the kept `.env` takes those volumes over and records the name (asked as above). `sgw verify` and `sgw check` warn when
 a volume of the gateway's or dev's was made by another compose project, a volume shared on purpose
 (`external: true` in compose.local.yml) included, in one warning. After the project's directory was
 renamed, its volumes carry the old compose project: `sgw volumes adopt` records on this host that
