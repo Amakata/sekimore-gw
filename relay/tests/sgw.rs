@@ -10342,6 +10342,36 @@ fn config_declined_after_approval_says_once_that_it_restarts_with_the_approved_o
     assert_eq!(running_config(&f).unwrap().0, 1);
 }
 
+/// A configuration this host did not approve runs, and the change is declined: what was decided,
+/// then that the gateway runs an unapproved one; nothing restarted.
+#[test]
+fn config_declined_while_an_unapproved_one_runs_says_both() {
+    let f = fixture();
+    let db = format!("{}.db", f.log.display());
+    {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+            .args(["config-approvals", "add", "--version", "1"])
+            .args(["--sha256", &sha256_hex(CFG_A), "--mac", &"ab".repeat(32)])
+            .args(["--by", "dev", "--project", "proj", "--db", &db])
+            .arg("--audit")
+            .arg(f._tmp.path().join("audit.jsonl"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(CFG_A.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+    let (shown, stderr, code) = in_terminal(config_cmd(&f, &["restart"], CFG_A), "n\n");
+    assert_eq!(code, Some(1), "{shown}{stderr}");
+    assert!(shown.contains("Run this configuration for "), "{shown}");
+    assert!(
+        stderr.contains("config.yml was not approved.\nThe gateway runs a configuration that was not approved on this host. Nothing was done."),
+        "{stderr}"
+    );
+    assert!(!log(&f).contains("restart cid123"));
+}
+
 /// The same with nothing approved before: nothing runs, and it says so.
 #[test]
 fn config_declined_with_nothing_approved_does_nothing_and_says_so() {

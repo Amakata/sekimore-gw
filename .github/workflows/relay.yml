@@ -117,6 +117,8 @@ jobs:
         with:
           workspaces: relay
       - run: cargo check --locked --features host --bin sgw
+      # the tests too: sgw's end-to-end tests open a terminal (openpty), whose libc differs
+      - run: cargo check --locked --features test-hooks,host --tests
 
   musl-build:
     runs-on: ubuntu-26.04

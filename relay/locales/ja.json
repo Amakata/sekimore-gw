@@ -785,6 +785,7 @@
   "sgw.config.mismatch": "--approve-config {given} はこの config.yml ではありません。sha256 の先頭は {sha} です。何もしていません。",
   "sgw.config.refused": "{file} は承認できません。ゲートウェイが拒否します: {error}。",
   "sgw.config.nothing_done": "何もしていません。",
+  "sgw.config.not_approved": "config.yml は承認されませんでした。",
   "sgw.config.unread": "ゲートウェイのデータボリュームにある設定を読めず、記録もできません ({error})。ゲートウェイは手元の設定で動きます（初回起動では設定なし）。ゲートウェイの起動後に sgw restart で config.yml を表示・確認します。",
   "sgw.config.too_old": "このゲートウェイは config.yml を直接読みます（承認された設定を持てません）。ゲートウェイを更新するまで、変更は承認なしに反映されます (sgw update --apply)",
   "sgw.config.recorded": "設定を版 {version} として承認し、ゲートウェイのデータボリュームに記録しました。ゲートウェイの再起動で使われます。",

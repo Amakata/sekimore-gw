@@ -785,6 +785,7 @@
   "sgw.config.mismatch": "--approve-config {given} is not this config.yml: its sha256 starts {sha}. Nothing was done.",
   "sgw.config.refused": "{file} cannot be approved, the gateway would refuse it: {error}.",
   "sgw.config.nothing_done": "Nothing was done.",
+  "sgw.config.not_approved": "config.yml was not approved.",
   "sgw.config.unread": "The configurations in the gateway's data volume cannot be read or recorded ({error}): nothing is recorded, and the gateway keeps the configuration it has (none on a first start). Once the gateway has started, sgw restart shows config.yml and asks.",
   "sgw.config.too_old": "This gateway reads config.yml directly (it has no approved configurations): a change applies without approval until the gateway is updated (sgw update --apply)",
   "sgw.config.recorded": "Configuration approved as version {version}; recorded in the gateway's data volume. The gateway runs it once restarted.",
