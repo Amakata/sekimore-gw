@@ -105,8 +105,9 @@ relay:
         old-ops: { project: OPS, allow: [read] }
 ```
 
-An instance's project-wide permissions use its name (`jira-legacy:…`): with `plugin:`, an
-instance serves the resource named after it.
+List its host under `domain_handlers` (`handler: https-relay`) and `allow_domains`, as for the
+first. With `plugin:`, an instance serves the resource named after it (`jira-legacy`), so two
+instances never clash.
 
 ## Permissions
 

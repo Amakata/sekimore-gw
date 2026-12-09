@@ -475,6 +475,7 @@
   "sgw.plugin.version": "{plugin} is built into the gateway, so its version is the gateway's ({gw}), not {version}: sgw plugin install {plugin}",
   "sgw.plugin.bad_name": "{name} cannot name a plugin: lower-case letters, digits, _ and -, starting with a letter, and not a word sgw or sgw-agent uses already (gw, github, version, an sgw-agent command) or another plugin's name",
   "sgw.plugin.not_listed": "this project's devcontainer.json does not list {file} yet, so a Rebuild would leave the plugin out: run sgw update --apply first",
+  "sgw.plugin.one_per_kind": "{plugin} is installed as {other} already, and the gateway {gw} gives a kind's permissions to one sidecar. Several instances of a kind need a newer gateway: sgw update --apply first, or use {other}",
   "sgw.plugin.taken": "{name} is installed as {spec} already: sgw plugin remove {name} first",
   "sgw.plugin.installed": "{name}: {spec}, built into the gateway {gw}",
   "sgw.plugin.replaced_edit": "{file} had been changed outside sgw: sgw wrote it again from sgw.toml's [plugins] (a change of your own goes in compose.local.yml)",

@@ -96,7 +96,7 @@ relay:
         old-ops: { project: OPS, allow: [read] }
 ```
 
-プロジェクト全体の権限はインスタンス名で書く（`jira-legacy:…`）。`plugin:` のインスタンスは自分の名前のリソースを持つ。
+ホストは 1 つ目と同じく `domain_handlers`（`handler: https-relay`）と `allow_domains` に書く。`plugin:` のインスタンスは自分の名前のリソース（`jira-legacy`）を持つので、2 つがぶつからない。
 
 ## 権限
 

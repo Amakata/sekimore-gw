@@ -12137,6 +12137,37 @@ fn update_keeps_an_installed_plugin_and_moves_its_pin() {
     assert!(stdout.contains(&format!("{own} (gateway)")), "{stdout}");
 }
 
+/// #743: a project pinned to a gateway from before `plugin:` is told the `builtin:` form (socket
+/// and resources written out), which that gateway reads, and a second instance of a kind waits
+/// for `sgw update --apply`.
+#[test]
+fn install_on_a_pin_from_before_plugin_instances_prints_what_that_gateway_reads() {
+    let f = fixture();
+    init_here(&f);
+    let compose = f.project.join(".devcontainer/docker-compose.yml");
+    let v = env!("CARGO_PKG_VERSION");
+    let text = std::fs::read_to_string(&compose).unwrap();
+    let old = text.replace(
+        &format!("ghcr.io/amakata/sekimore-gw:{v}"),
+        "ghcr.io/amakata/sekimore-gw:0.3.2-beta.10",
+    );
+    assert_ne!(old, text);
+    std::fs::write(&compose, old).unwrap();
+    let (code, stdout, stderr) = plugin(&f, &["install", "jira"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("           jira:\n             builtin: jira\n             socket: /run/sekimore-plugins/jira/plugin.sock\n             resources: [jira]\n"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = plugin(&f, &["install", "jira", "--as", "jira-legacy"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("jira is installed as jira already, and the gateway 0.3.2-beta.10 gives"),
+        "{stderr}"
+    );
+    assert!(!project_file(&f, "sgw.toml").contains("jira-legacy"));
+}
+
 /// #743: what dev wrote into sgw.toml reaches the operator's terminal escaped from `install`'s
 /// refusals too, and plugins it lists that this host did not install are named when written.
 #[test]

@@ -2,8 +2,7 @@
 
 *[日本語版](confluence.ja.md)*
 
-> **Experimental in 0.3.x** (Issue #596). Off unless `relay.sidecars.<name>` says `plugin: confluence` (or `builtin: confluence`, its older
-spelling).
+> **Experimental in 0.3.x** (Issue #596). Off unless `relay.sidecars.<name>` says `plugin: confluence` (or `builtin: confluence`, its older spelling).
 
 A built-in command sidecar ([protocol](sidecar-protocol.md#built-in-sidecars)): the agent reads
 Confluence pages, comments on them, creates and updates them, in the spaces the project names. Confluence Cloud and

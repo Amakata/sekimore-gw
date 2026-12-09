@@ -85,9 +85,26 @@ fn runnable<'a>(instance: &str, spec: &'a str) -> Option<&'a str> {
     (valid_instance(instance) && version == GATEWAY && kinds().contains(&plugin)).then_some(plugin)
 }
 
-/// The socket an instance listens on, in its own volume.
+/// The socket an instance listens on, in its own volume: the gateway's default for `plugin:`.
 pub fn socket_of(instance: &str) -> String {
-    format!("{SOCKET_DIR}/{instance}/plugin.sock")
+    crate::config::plugin_socket(instance)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// #743: the first gateway that reads `plugin:` (a socket and resources of the instance's own,
+/// several instances of a kind).
+const PLUGIN_KEY_SINCE: &str = "0.3.2-beta.12";
+
+/// #743: whether the gateway at `pin` reads `plugin:`. The pin of this sgw's own version does
+/// (they are one build); anything unreadable is taken as new.
+fn reads_plugin_key(pin: &str) -> bool {
+    use crate::version::ver_key;
+    pin == env!("CARGO_PKG_VERSION")
+        || match (ver_key(pin), ver_key(PLUGIN_KEY_SINCE)) {
+            (Some(p), Some(since)) => p >= since,
+            _ => true,
+        }
 }
 
 fn volume_of(instance: &str) -> String {
@@ -477,8 +494,9 @@ pub fn listed_in(devcontainer_json: &str) -> bool {
 
 /// What config.yml takes for a plugin `kind` named `name`: the lines to add under
 /// `relay.sidecars`, with every credential the kind takes. #743: `plugin:`, whose socket and
-/// resources (`[<name>]`) the gateway knows.
-fn config_snippet(kind: &str, name: &str) -> Vec<String> {
+/// resources (`[<name>]`) the gateway knows; for a gateway from before it (`plugin_key` false),
+/// `builtin:` with both written out.
+fn config_snippet(kind: &str, name: &str, plugin_key: bool) -> Vec<String> {
     let Some(b) = crate::forge::builtin::kind(kind) else {
         return Vec::new();
     };
@@ -486,8 +504,14 @@ fn config_snippet(kind: &str, name: &str) -> Vec<String> {
         "relay:".to_string(),
         "  sidecars:".to_string(),
         format!("    {name}:"),
-        format!("      plugin: {kind}"),
     ];
+    if plugin_key {
+        l.push(format!("      plugin: {kind}"));
+    } else {
+        l.push(format!("      builtin: {kind}"));
+        l.push(format!("      socket: {}", socket_of(name)));
+        l.push(format!("      resources: [{}]", b.resources().join(", ")));
+    }
     if b.needs_host() {
         l.push(format!(
             "      host: {kind}.example.com     # also under domain_handlers, handler: https-relay"
@@ -585,6 +609,24 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
             ));
         }
     }
+    // #743: a gateway from before plugin: gives a kind's resources to one sidecar
+    let plugin_key = reads_plugin_key(&gw);
+    if !plugin_key {
+        if let Some((other, _)) = toml
+            .plugins
+            .iter()
+            .find(|(i, s)| i.as_str() != instance && parse_spec(s).0 == plugin)
+        {
+            bail!(tf(
+                "sgw.plugin.one_per_kind",
+                &[
+                    ("plugin", plugin),
+                    ("other", &super::approvals::escape(other)),
+                    ("gw", &gw)
+                ]
+            ));
+        }
+    }
     let recorded = recorded_plugins(root);
     let again = toml.plugins.get(instance) == Some(&want) && recorded.get(instance) == Some(&want);
     // sgw.toml's other plugins this host did not install are written too: said, so the person
@@ -675,7 +717,7 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
                     &[("file", CONFIG_YML), ("doc", &format!("docs/{plugin}.md"))]
                 )
             );
-            for l in config_snippet(plugin, instance) {
+            for l in config_snippet(plugin, instance, plugin_key) {
                 println!("       {l}");
             }
             step += 1;
@@ -978,7 +1020,7 @@ mod tests {
 
     #[test]
     fn the_config_snippet_names_every_credential_of_the_kind() {
-        let s = config_snippet("jira", "ops").join("\n");
+        let s = config_snippet("jira", "ops", true).join("\n");
         assert!(
             s.contains("    ops:\n      plugin: jira\n      host: "),
             "{s}"
@@ -990,7 +1032,17 @@ mod tests {
         assert_eq!(credential_names("redmine"), ["api_key"]);
         // what the snippet says loads as YAML once the comments are read as such
         let v: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(&config_snippet("redmine", "redmine").join("\n")).unwrap();
+            serde_yaml_ng::from_str(&config_snippet("redmine", "redmine", true).join("\n"))
+                .unwrap();
         assert_eq!(v["relay"]["sidecars"]["redmine"]["plugin"], "redmine");
+        // #743: for a gateway from before plugin:, builtin: with the socket and resources
+        let s = config_snippet("jira", "ops", false).join("\n");
+        assert!(
+            s.contains("    ops:\n      builtin: jira\n      socket: /run/sekimore-plugins/ops/plugin.sock\n      resources: [jira]\n"),
+            "{s}"
+        );
+        assert!(reads_plugin_key(env!("CARGO_PKG_VERSION")));
+        assert!(reads_plugin_key("0.3.2-beta.12") && reads_plugin_key("0.3.3"));
+        assert!(!reads_plugin_key("0.3.2-beta.10") && !reads_plugin_key("0.2.63"));
     }
 }

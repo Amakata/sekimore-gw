@@ -1053,6 +1053,12 @@ impl SidecarConfig {
 
     pub fn validate(&self, name: &str, domains: &[String]) -> Result<(), ConfigError> {
         let bad = |m: String| ConfigError::Invalid(format!("relay.sidecars.{name}: {m}"));
+        if !Self::is_command(name) && (self.builtin.is_some() || self.plugin.is_some()) {
+            return Err(bad(
+                "builtin, plugin, host, path, deployment, timezone, attachment_max, rate and redact are for a built-in command sidecar; a forge relay is built in already"
+                    .to_string(),
+            ));
+        }
         if self.socket.as_os_str().is_empty() {
             return Err(bad(
                 "socket is missing: where the sidecar listens, on a volume the gateway and the sidecar share"
@@ -1230,8 +1236,14 @@ impl SidecarConfig {
                 )
             })
         })?;
-        // #743: a plugin instance serves the resource named after it, so two instances of one
-        // kind never claim one; `builtin` keeps the kind's, as before
+        // #743: a plugin instance serves the resource named after it (the kind's one, renamed),
+        // so two instances of one kind never claim one; `builtin` keeps the kind's, as before
+        if self.plugin.is_some() && b.resources().len() != 1 {
+            return Err(bad(format!(
+                "plugin {kind} serves {} resources, and an instance renames one: write builtin: {kind}",
+                b.resources().len()
+            )));
+        }
         let mut want: Vec<&str> = if self.plugin.is_some() {
             vec![name]
         } else {
@@ -4712,10 +4724,7 @@ mod upstream_body_tests {
                 "    notes: { plugin: notes }\n",
                 "plugin \"notes\" is not a built-in sidecar of this gateway",
             ),
-            (
-                "    github: { plugin: echo, socket: /run/x/g.sock, resources: [pr] }\n",
-                "builtin, plugin, host",
-            ),
+            ("    github: { plugin: echo }\n", "builtin, plugin, host"),
         ] {
             let e = p(&body(sidecars, ""))
                 .unwrap()

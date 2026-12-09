@@ -601,8 +601,10 @@ A kind runs as several instances, each with a name of its own (#743): two Jira s
 The gateway tells each sidecar its resources in the `Sekimore-Resources` header; a built-in serves
 the one it is given in place of its kind's (its describe, its permissions and its guide's
 `[resource:action]`). A sidecar from before this ignores the header and claims its kind's
-resource: as a second instance it is not connected (503, `sidecar_refused`), with what to update.
-As the instance named after the kind it is unaffected.
+resource: as any `plugin:` instance not named after its kind it is not connected (503,
+`sidecar_refused`), with what to update. As the instance named after the kind it is unaffected.
+`sgw plugin install` prints `builtin:` (socket and resources written out) for a project pinned to a
+gateway from before `plugin:`, and refuses a second instance of a kind there.
 
 ```sh
 sgw plugin install jira --as jira-legacy

@@ -475,6 +475,7 @@
   "sgw.plugin.version": "{plugin} はゲートウェイに組み込みなので、版はゲートウェイのもの（{gw}）で {version} ではない: sgw plugin install {plugin}",
   "sgw.plugin.bad_name": "{name} はプラグインの名前にできない: 英小文字・数字・_・- で、英小文字で始まり、sgw や sgw-agent が使っている語（gw、github、version、sgw-agent のコマンド）や別のプラグインの名前でないもの",
   "sgw.plugin.not_listed": "このプロジェクトの devcontainer.json はまだ {file} を挙げておらず、Rebuild でプラグインが抜ける: 先に sgw update --apply を実行してください",
+  "sgw.plugin.one_per_kind": "{plugin} は {other} として入っている。ゲートウェイ {gw} は種類の権限をサイドカー 1 つに与える。1 種類を複数のインスタンスで使うには新しいゲートウェイが要る: 先に sgw update --apply するか、{other} を使ってください",
   "sgw.plugin.taken": "{name} は {spec} として入っている: 先に sgw plugin remove {name}",
   "sgw.plugin.installed": "{name}: {spec}、ゲートウェイ {gw} に組み込み",
   "sgw.plugin.replaced_edit": "{file} は sgw の外で変えられていた: sgw.toml の [plugins] から書き直した（自分の変更は compose.local.yml へ）",

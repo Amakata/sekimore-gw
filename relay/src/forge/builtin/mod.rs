@@ -927,7 +927,12 @@ pub fn describe_as(b: &dyn Builtin, name: &str, resources: &[String]) -> Describ
             c.permission = format!("{into}{action}");
         }
     }
-    d.guide = d.guide.replace(&format!("[{from}"), &format!("[{into}"));
+    // a bracket may list several (`[echo:ping, echo:x]`)
+    for lead in ["[", ", ", " ", "`"] {
+        d.guide = d
+            .guide
+            .replace(&format!("{lead}{from}"), &format!("{lead}{into}"));
+    }
     d
 }
 
@@ -1293,6 +1298,14 @@ mod tests {
             assert!(d.guide.contains("untrusted"), "{}", d.guide);
         }
         assert!(kind("nope").is_none());
+    }
+
+    /// #743: `plugin:` renames a kind's one resource; a kind with more could not run as one.
+    #[test]
+    fn every_kind_has_one_resource() {
+        for k in KINDS {
+            assert_eq!(kind(k).unwrap().resources(), [*k], "{k}");
+        }
     }
 
     /// #743: an instance serves the resource the gateway configures it with: its permissions and
