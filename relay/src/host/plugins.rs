@@ -91,7 +91,20 @@ pub fn socket_of(instance: &str) -> String {
 }
 
 fn volume_of(instance: &str) -> String {
-    format!("sekimore-plugin-{instance}")
+    format!("{VOLUME_PREFIX}{instance}")
+}
+
+/// The prefix of a plugin's socket volume. Its Docker name is `<prefix><instance>.<id>`: an
+/// instance holds no `.`, so `legacy-app` + `jira` and `app` + `jira-legacy` cannot meet on one
+/// name, as `-` would let them.
+pub const VOLUME_PREFIX: &str = "sekimore-plugin-";
+
+/// Whether `volume` is a plugin's socket volume of the project named `id`.
+pub fn volume_of_id(volume: &str, id: &str) -> bool {
+    volume
+        .strip_prefix(VOLUME_PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(i, of)| of == id && crate::config::valid_word(i))
 }
 
 /// The plugins file for `plugins` (instance → spec), at this sgw's version: `update::render`
@@ -158,7 +171,7 @@ pub fn render(plugins: &BTreeMap<String, String>) -> String {
     s.push_str("\nvolumes:\n");
     for (i, _) in &run {
         s.push_str(&format!(
-            "  {vol}:\n    name: {vol}-${{DEVCONTAINER_ID}}\n",
+            "  {vol}:\n    name: {vol}.${{DEVCONTAINER_ID}}\n",
             vol = volume_of(i)
         ));
     }
@@ -263,6 +276,11 @@ pub fn hand_written(compose_yml: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Whether `install` takes `name` for an instance of `kind`.
+fn installable_as(kind: &str, name: &str) -> bool {
+    valid_instance(name) && (name == kind || !kinds().contains(&name))
+}
+
 /// `sgw plugin install <kind>` for `name`: `--as <name>` when the name is not the kind.
 fn install_cmd(kind: &str, name: &str) -> String {
     if kind == name {
@@ -295,6 +313,10 @@ pub fn warnings(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for (service, kind) in &by_hand {
         let name = service.strip_prefix("sekimore-").unwrap_or(service);
+        if !installable_as(kind, name) {
+            out.push(tf("sgw.plugin.w_rename", &[("name", name), ("kind", kind)]));
+            continue;
+        }
         out.push(tf(
             "sgw.plugin.w_by_hand",
             &[
@@ -302,6 +324,8 @@ pub fn warnings(root: &Path) -> Vec<String> {
                 ("service", service),
                 ("kind", kind),
                 ("cmd", &install_cmd(kind, name)),
+                ("name", name),
+                ("socket", &socket_of(name)),
             ],
         ));
     }
@@ -315,6 +339,13 @@ pub fn warnings(root: &Path) -> Vec<String> {
                     .iter()
                     .any(|(s, _)| *s == super::docker::sidecar_service(&c.name))
                 {
+                    continue;
+                }
+                if !installable_as(&c.kind, &c.name) {
+                    out.push(tf(
+                        "sgw.plugin.w_rename",
+                        &[("name", &c.name), ("kind", &c.kind)],
+                    ));
                     continue;
                 }
                 out.push(tf(
@@ -342,6 +373,23 @@ pub fn warnings(root: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// The plugins sgw writes the file from in `update` (#743): sgw.toml's, and those installed on
+/// this host that it no longer lists. An sgw from before #740 drops `[plugins]` when it rewrites
+/// sgw.toml (#744 closes that), and sgw does not take a plugin away that the person did not
+/// remove: `sgw plugin remove` does. The second map is what was kept.
+pub fn for_update(
+    root: &Path,
+    listed: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let kept: BTreeMap<String, String> = recorded_plugins(root)
+        .into_iter()
+        .filter(|(i, _)| !listed.contains_key(i))
+        .collect();
+    let mut all = listed.clone();
+    all.extend(kept.clone());
+    (all, kept)
 }
 
 /// The record of this host, its plugins.
@@ -874,7 +922,7 @@ mod tests {
         );
         assert_eq!(
             v["volumes"]["sekimore-plugin-jira"]["name"],
-            "sekimore-plugin-jira-${DEVCONTAINER_ID}"
+            "sekimore-plugin-jira.${DEVCONTAINER_ID}"
         );
         assert!(text.contains("# sgw-plugins: jira=jira@gateway wiki=confluence@gateway\n"));
         // the pin follows the project, as the other files' do

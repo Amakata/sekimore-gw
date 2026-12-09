@@ -11463,7 +11463,7 @@ fn a_built_in_written_by_hand_is_told_its_install_command() {
     init_here(&f);
     std::fs::write(
         f.project.join(".devcontainer/config/config.yml"),
-        "relay:\n  sidecars:\n    jira:\n      builtin: jira\n      socket: /run/sekimore-sidecars/jira.sock\n    tracker:\n      builtin: redmine\n      socket: /run/sekimore-sidecars/tracker.sock\n",
+        "relay:\n  sidecars:\n    jira:\n      builtin: jira\n      socket: /run/sekimore-sidecars/jira.sock\n    tracker:\n      builtin: redmine\n      socket: /run/sekimore-sidecars/tracker.sock\n    confluence:\n      builtin: redmine\n      socket: /run/sekimore-sidecars/c.sock\n",
     )
     .unwrap();
     std::fs::write(
@@ -11472,11 +11472,16 @@ fn a_built_in_written_by_hand_is_told_its_install_command() {
     )
     .unwrap();
     let jira = "relay.sidecars.jira is the built-in jira, and no plugin runs it (docker-compose.relay.yml is sgw's now): run sgw plugin install jira, then change its socket in config.yml to /run/sekimore-plugins/jira/plugin.sock";
-    let tracker = ".devcontainer/compose.local.yml runs sekimore-tracker, the built-in redmine, by hand: run sgw plugin install redmine --as tracker, then delete sekimore-tracker from .devcontainer/compose.local.yml";
+    let tracker = ".devcontainer/compose.local.yml runs sekimore-tracker, the built-in redmine, by hand: run sgw plugin install redmine --as tracker, delete sekimore-tracker from .devcontainer/compose.local.yml, then change relay.sidecars.tracker.socket in config.yml to /run/sekimore-plugins/tracker/plugin.sock";
+    // a name install would refuse (another kind's) is told to be renamed, never a command
+    // that would fail
+    let rename = "relay.sidecars.confluence (the built-in redmine) has a name sgw plugin install does not take: rename it";
     let (code, stdout, _) = plugin(&f, &["list"]);
     assert_eq!(code, Some(0));
     assert!(stdout.contains(jira), "{stdout}");
     assert!(stdout.contains(tracker), "{stdout}");
+    assert!(stdout.contains(rename), "{stdout}");
+    assert!(!stdout.contains("--as confluence"), "{stdout}");
     assert!(
         !stdout.contains("relay.sidecars.tracker is the built-in"),
         "{stdout}"
@@ -11648,7 +11653,7 @@ fn the_files_devcontainer_json_lists_read_with_and_without_a_plugin() {
     assert_eq!(svc["volumes"][0]["source"], "sekimore-plugin-redmine");
     assert_eq!(
         v["volumes"]["sekimore-plugin-redmine"]["name"],
-        "sekimore-plugin-redmine-sample"
+        "sekimore-plugin-redmine.sample"
     );
     let gw_mounts: Vec<&str> = v["services"]["sekimore-gw"]["volumes"]
         .as_array()
@@ -11832,4 +11837,68 @@ fn init_force_keeps_the_plugins_and_records_only_this_hosts() {
         !lines.iter().any(|l| l.contains("sekimore-jira")),
         "{stderr}"
     );
+}
+
+/// #743 with #741: the project's compose.local.yml changing the installed plugin's service, or a
+/// service of the project's mounting a plugin's socket volume, is asked about.
+#[test]
+fn compose_local_reaching_a_plugin_is_asked() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    assert_eq!(plugin(&f, &["install", "jira"]).0, Some(0));
+    let local = f.project.join(".devcontainer/compose.local.yml");
+    let template = std::fs::read_to_string(&local).unwrap();
+    for (extra, want) in [
+        (
+            "services:\n  sekimore-jira:\n    environment:\n      - EXTRA=1\n",
+            "  + sekimore-jira environment EXTRA=1",
+        ),
+        (
+            "services:\n  sekimore-jira:\n    volumes:\n      - ../data:/data:ro\n",
+            "  + sekimore-jira volumes ",
+        ),
+        (
+            "services:\n  spy:\n    image: busybox\n    networks:\n      internal-net: {}\n    volumes:\n      - sekimore-plugin-jira:/s\n",
+            "  + spy volumes sekimore-plugin-jira.",
+        ),
+    ] {
+        std::fs::write(&local, format!("{template}{extra}")).unwrap();
+        let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
+        assert_eq!(code, Some(1), "{extra}: {stdout}{stderr}");
+        assert!(
+            diff_lines(&stderr).iter().any(|l| l.starts_with(want)),
+            "{want}: {stderr}"
+        );
+    }
+}
+
+/// #743: an sgw from before #740 drops `[plugins]` when it rewrites sgw.toml; `update --apply`
+/// keeps a plugin installed on this host, says so, and lists it again.
+#[test]
+fn update_keeps_a_plugin_installed_here_that_sgw_toml_lost() {
+    let f = fixture();
+    init_here(&f);
+    assert_eq!(plugin(&f, &["install", "jira"]).0, Some(0));
+    let file = project_file(&f, PLUGINS_FILE);
+    let toml = f.project.join("sgw.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(&toml, text.replace("\"jira\" = \"jira@gateway\"\n", "")).unwrap();
+    let out = sgw(&f, &["update", "--apply", "--yes", "--offline"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text_of(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "kept jira = \"jira@gateway\": installed on this host, and sgw.toml no longer lists it"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(project_file(&f, PLUGINS_FILE), file);
+    assert!(project_file(&f, "sgw.toml").contains("\"jira\" = \"jira@gateway\""));
+}
+
+fn text_of(out: &std::process::Output) -> (String, String) {
+    text(out)
 }

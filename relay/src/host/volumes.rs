@@ -152,12 +152,19 @@ pub fn all(docker: &Docker) -> Option<std::collections::BTreeSet<String>> {
     })
 }
 
-/// #807: those of the volumes named after `id` that are in `all`.
+/// #807: those of the volumes named after `id` that are in `all`, the plugins' socket volumes
+/// (#743, named after an instance too) among them.
 pub fn left_of(id: &str, all: &std::collections::BTreeSet<String>) -> Vec<String> {
-    named_after(id)
+    let mut out: Vec<String> = named_after(id)
         .into_iter()
         .filter(|v| all.contains(v))
-        .collect()
+        .collect();
+    out.extend(
+        all.iter()
+            .filter(|v| super::plugins::volume_of_id(v, id))
+            .cloned(),
+    );
+    out
 }
 
 /// The compose projects other than `ours` with a container (running or not) that mounts
@@ -382,6 +389,37 @@ pub fn adopt_hash(pending: &[&Pending]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #743: a plugin's socket volume is the project's by its id after the `.`, which no
+    /// instance holds; another project's whose id ends the same is not
+    #[test]
+    fn a_plugins_volume_is_left_of_its_project_only() {
+        let all: std::collections::BTreeSet<String> = [
+            "sekimore-plugin-jira.app",
+            "sekimore-plugin-jira.legacy-app",
+            "sekimore-plugin-jira-legacy.app",
+            "sekimore-plugin-Bad.app",
+            "gateway-data-app",
+            "gateway-data-other",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut got = left_of("app", &all);
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "gateway-data-app",
+                "sekimore-plugin-jira-legacy.app",
+                "sekimore-plugin-jira.app"
+            ]
+        );
+        assert_eq!(
+            left_of("legacy-app", &all),
+            ["sekimore-plugin-jira.legacy-app"]
+        );
+    }
 
     #[test]
     fn the_volumes_named_after_an_id_are_the_templates_ones() {

@@ -1216,6 +1216,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             let listed = std::fs::read_to_string(project.root.join(super::sgwtoml::NAME))
                 .map(|t| super::sgwtoml::SgwToml::parse(&t).plugins)
                 .unwrap_or_default();
+            let listed = super::plugins::for_update(&project.root, &listed).0;
             let text = super::plugins::render_at(&listed, &gw, &base, debian);
             let path = scratch.join(format!("{NEXT_PREFIX}{}", super::plugins::NAME));
             std::fs::write(&path, &text).with_context(|| format!("write {}", path.display()))?;

@@ -915,7 +915,8 @@ pub fn sgw_files(
             let want = if tpl.path == super::local::DEVCONTAINER_JSON {
                 generated.to_string()
             } else if tpl.path == super::plugins::FILE {
-                super::plugins::render(&recorded.map(|r| r.plugins.clone()).unwrap_or_default())
+                let listed = recorded.map(|r| r.plugins.clone()).unwrap_or_default();
+                super::plugins::render(&super::plugins::for_update(root, &listed).0)
             } else {
                 tpl.content.to_string()
             };
@@ -1885,7 +1886,26 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         }
         return Ok(0);
     }
+    // #743: a plugin installed here that sgw.toml no longer lists is kept (sgw_files writes the
+    // file with it too), and said
+    let (plugins_all, plugins_kept) = super::plugins::for_update(
+        root,
+        &recorded
+            .as_ref()
+            .map(|r| r.plugins.clone())
+            .unwrap_or_default(),
+    );
     println!();
+    if !plugins_kept.is_empty() {
+        let kept: Vec<String> = plugins_kept
+            .iter()
+            .map(|(i, s)| super::approvals::escape(&format!("{i} = \"{s}\"")))
+            .collect();
+        println!(
+            "{}",
+            tf("sgw.plugin.kept", &[("plugins", &kept.join(", "))])
+        );
+    }
     println!("{}", t("sgw.update.files_hdr"));
     let states = sgw_files(
         root,
@@ -1986,10 +2006,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
         version: new_gw.clone(),
         template: VERSION.to_string(),
         pinned: true,
-        plugins: recorded
-            .as_ref()
-            .map(|r| r.plugins.clone())
-            .unwrap_or_default(),
+        plugins: plugins_all.clone(),
         files: states
             .iter()
             .map(|(tpl, _, want, _)| (tpl.path.to_string(), sha256_hex(want.as_bytes())))
