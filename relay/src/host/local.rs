@@ -673,6 +673,7 @@ mod tests {
             [
                 "docker-compose.yml",
                 "docker-compose.relay.yml",
+                "docker-compose.plugins.yml",
                 "compose.local.yml"
             ]
         );

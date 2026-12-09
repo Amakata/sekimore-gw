@@ -1,9 +1,10 @@
 // Written by sgw: `sgw update` rewrites this file. Do not edit it. Your own settings go in
 // devcontainer.local.json beside it (the same keys, merged into this file by `sgw update --apply`;
-// docs/template.md). Your own compose settings go in compose.local.yml.
+// docs/template.md). Your own compose settings go in compose.local.yml; the plugins' services
+// are sgw's (docker-compose.plugins.yml, written by `sgw plugin install`).
 {
   "name": "Secure Dev Environment",
-  "dockerComposeFile": ["docker-compose.yml", "docker-compose.relay.yml", "compose.local.yml"],
+  "dockerComposeFile": ["docker-compose.yml", "docker-compose.relay.yml", "docker-compose.plugins.yml", "compose.local.yml"],
   "service": "dev",
   "workspaceFolder": "/workspace",
   "customizations": {

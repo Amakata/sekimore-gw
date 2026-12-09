@@ -154,6 +154,20 @@ macro_rules! passthrough {
                 #[arg(long, value_name = "HASH", help = t("sgw.cmd.volumes_adopt.approve"))]
                 approve: Option<String>,
             },
+            #[command(hide = true, name = "plugin-install", about = t("sgw.cmd.plugin_install"))]
+            PluginInstall {
+                #[arg(value_name = "PLUGIN[@VERSION]", help = t("sgw.cmd.plugin_install.spec"))]
+                spec: String,
+                #[arg(long = "as", value_name = "INSTANCE", help = t("sgw.cmd.plugin_install.as"))]
+                as_: Option<String>,
+            },
+            #[command(hide = true, name = "plugin-list", about = t("sgw.cmd.plugin_list"))]
+            PluginList,
+            #[command(hide = true, name = "plugin-remove", about = t("sgw.cmd.plugin_remove"))]
+            PluginRemove {
+                #[arg(value_name = "INSTANCE", help = t("sgw.cmd.plugin_remove.instance"))]
+                instance: String,
+            },
             #[command(hide = true, about = t("sgw.cmd.down"))]
             Down,
             #[command(hide = true, about = t("sgw.cmd.init"))]
@@ -512,6 +526,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Web => ops::web(&docker),
         Ps => docker.ps(),
         VolumesAdopt { approve } => volumes_adopt(&docker, &proj.root, approve.as_deref(), no_tty),
+        // #743: the project's files and this host's record; no container is needed
+        PluginInstall { spec, as_ } => super::plugins::install(&proj.root, &spec, as_.as_deref()),
+        PluginList => super::plugins::list(&proj.root),
+        PluginRemove { instance } => super::plugins::remove(&proj.root, &instance),
         Port {
             service,
             container_port,

@@ -54,9 +54,12 @@ sgw var set notes/api_key --secret
 ## Compose
 
 Copy this directory to `.devcontainer/sidecars/notes/`. Then add the service
-to `.devcontainer/docker-compose.relay.yml`, next to `sekimore-github`. Name it `sekimore-<name>`,
-`<name>` being its key under `relay.sidecars`. It shares the `sekimore-sidecars` volume with the
-gateway, and never with dev: that volume is how `sgw recreate` and `sgw restart` find it.
+to `.devcontainer/compose.local.yml`, the project's own compose file (sgw's
+`docker-compose.relay.yml` and `docker-compose.plugins.yml` are rewritten by `sgw update`). Name
+it `sekimore-<name>`, `<name>` being its key under `relay.sidecars`. It shares the
+`sekimore-sidecars` volume with the gateway, and never with dev: that volume is how `sgw recreate`
+and `sgw restart` find it. The first `sgw recreate` shows the service and asks you to approve it
+(it mounts one of the gateway's volumes and builds from the project).
 
 ```yaml
 services:

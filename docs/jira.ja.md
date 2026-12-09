@@ -18,7 +18,7 @@
      sidecars:
        jira:
          builtin: jira
-         socket: /run/sekimore-sidecars/jira.sock
+         socket: /run/sekimore-plugins/jira/plugin.sock
          resources: [jira]
          host: example.atlassian.net
          deployment: cloud                    # または datacenter
@@ -48,21 +48,13 @@
    sgw var set jira/api_token --secret    # datacenter: sgw var set jira/token --secret
    ```
 
-3. `.devcontainer/docker-compose.relay.yml` の `services:` に、`sekimore-github` と並べて足す（イメージのタグはゲートウェイと同じ）:
+3. プラグイン: サービスを sgw の `.devcontainer/docker-compose.plugins.yml` に、ゲートウェイのイメージと版で入れる:
 
-   ```yaml
-     sekimore-jira:
-       image: ghcr.io/amakata/sekimore-gw:<ゲートウェイの版>
-       entrypoint: [sekimore-relay, sidecar, jira, --name=jira,
-                    --socket=/run/sekimore-sidecars/jira.sock, --via=sekimore-gw]
-       depends_on: [sekimore-gw]
-       networks: { internal-net: {} }
-       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
-       cap_drop: [ALL]
-       security_opt: ["no-new-privileges:true"]
-       read_only: true
-       restart: unless-stopped
+   ```sh
+   sgw plugin install jira
    ```
+
+   `config.yml` にまだ要るものを表示する（手順 1 が済んでいれば何もない）。サービスを `docker-compose.relay.yml`（sgw のもの。`sgw update` が書き直す）や `compose.local.yml` に手で書かない。`sgw plugin` より前に手で書いたものは、`sgw plugin list` が実行するコマンドと変える `socket:` を示す。
 
 4. 作り直して確かめる:
 

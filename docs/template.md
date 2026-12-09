@@ -19,7 +19,8 @@ them. The project's own files are written once, when they are missing, and never
     ├── devcontainer.json           # sgw's: generated from its template and devcontainer.local.json; turns off the host credentials VS Code would hand dev (#392)
     ├── docker-compose.yml          # sgw's: two services, dev and sekimore-gw; SGW_BASE, the base image a Dockerfile.local builds on
     ├── docker-compose.relay.yml    # sgw's: the overlay for sekimore-relay (the agent socket mount, the key volume)
-    ├── compose.local.yml           # yours: compose settings merged over sgw's two files (always there, comments only at first)
+    ├── docker-compose.plugins.yml  # sgw's: the plugins' services, from sgw.toml [plugins] (`sgw plugin install`, #743; services: {} when none)
+    ├── compose.local.yml           # yours: compose settings merged over sgw's files (always there, comments only at first)
     ├── Dockerfile                  # sgw's: FROM sgw-devcontainer-base, sgw-install-ai (Claude Code, Codex, skills), languages read-only in /opt/mise
     ├── Dockerfile.local            # yours, optional: your own image, selected in compose.local.yml
     ├── devcontainer.local.json     # yours, optional: merged into devcontainer.json

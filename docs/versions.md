@@ -14,7 +14,8 @@ template = "0.3.3"        # sgw's record: the version whose template [files] hol
 [sekimore]
 version = "0.3.3"         # the project's version
 
-[plugins]                 # reserved for `sgw plugin` (#743): name = "version"
+[plugins]                 # `sgw plugin` (#743): instance = "plugin@version"
+"jira" = "jira@gateway"   # a plugin built into the gateway: the gateway's version
 
 [files]
 ".devcontainer/Dockerfile" = "<sha256>"   # each of sgw's files (#741: sgw rewrites them)
@@ -29,6 +30,7 @@ Follow it:
 |---|---|
 | `docker-compose.yml` | `ghcr.io/amakata/sekimore-gw:<version>` |
 | `docker-compose.relay.yml` | the sidecars, same image and tag |
+| `docker-compose.plugins.yml` | the plugins built into the gateway (#743), same image and tag |
 | `Dockerfile` | `FROM ghcr.io/amakata/sgw-devcontainer-base:<version>[-<debian>]` |
 
 - The Debian stays the project's: the suffix on the `FROM` tag (#507)
@@ -96,6 +98,6 @@ This replaces the #645 line (sidecars against the gateway) in a project that has
 
 ## What comes next
 
-- #743: `sgw plugin install <name>@<version>` writes `[plugins]`; the plugins' compose file is
-  written from it
+- #743: plugins with versions of their own (`sgw plugin install <name>@<version>`, their own
+  images). Today `sgw plugin install` takes the plugins built into the gateway, at its version
 - #744: the host `sgw` reads `[sekimore] version` and runs that version's `sgw`

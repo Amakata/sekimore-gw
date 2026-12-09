@@ -121,10 +121,11 @@ pub struct DeclaredSidecar {
 }
 
 /// #731: the sidecar services of a compose project, out of `docker compose config --format json`.
-/// A service is one when it runs the gateway's image (the forge relay, the built-ins) or mounts
+/// A service is one when it runs the gateway's image (the forge relay, the built-ins), mounts
 /// the volume the gateway keeps the sidecars' sockets in (a sidecar of one's own, on its own
-/// image: the protocol has its socket there). Never the gateway or dev, whatever they mount: dev
-/// shares the signing volume with the gateway, and the sockets' volume never. A one-shot service on
+/// image: the protocol has its socket there), or carries a plugin's instance label (#743). Never
+/// the gateway or dev, whatever they mount: dev shares the signing volume with the gateway, and
+/// the sockets' volume never. A one-shot service on
 /// the gateway's image (no `restart:` policy, or `no`), a job rather than a sidecar, is not one
 /// unless it mounts the sockets' volume. Anything that is not that JSON gives nothing, and the
 /// caller goes on with what the other rules find.
@@ -164,7 +165,14 @@ pub fn compose_sidecars(config_json: &str, running_gateway_image: &str) -> Vec<D
             svc.get("restart").and_then(|r| r.as_str()),
             None | Some("no")
         );
-        if mounts_sockets || (same_image && !one_shot) {
+        // the label any service may carry (labels are not asked about): only with the name
+        // a plugin's service has
+        let plugin = svc
+            .get("labels")
+            .and_then(|l| l.get(super::plugins::INSTANCE_LABEL))
+            .and_then(|v| v.as_str())
+            .is_some_and(|i| *name == sidecar_service(i));
+        if plugin || mounts_sockets || (same_image && !one_shot) {
             out.push(DeclaredSidecar {
                 service: name.clone(),
                 image,
@@ -279,22 +287,28 @@ pub fn compose_args(
         &exists,
         working_dir.join("docker-compose.relay.yml"),
     );
-    // #741: the project's own compose.local.yml, which devcontainer.json lists after sgw's two;
-    // a container created before it was there has it in no label. Right after the relay
-    // overlay, so it still comes before the files Dev Containers generates and wins over sgw's
-    let local = working_dir.join(super::local::COMPOSE_LOCAL_NAME);
-    if exists(&local) && !files.contains(&local) {
-        let relay = working_dir.join("docker-compose.relay.yml");
-        let at = files
-            .iter()
-            .position(|f| *f == relay)
-            .or_else(|| {
-                files
-                    .iter()
-                    .position(|f| *f == working_dir.join("docker-compose.yml"))
-            })
-            .map_or(files.len(), |i| i + 1);
-        files.insert(at, local);
+    // #743: the plugins file, then #741: the project's own compose.local.yml, as
+    // devcontainer.json lists them after sgw's two; a container created before one was there has
+    // it in no label. Each right after the file before it, so they still come before the files
+    // Dev Containers generates, and compose.local.yml wins over sgw's
+    let mut after = working_dir.join("docker-compose.relay.yml");
+    for name in [super::plugins::NAME, super::local::COMPOSE_LOCAL_NAME] {
+        let file = working_dir.join(name);
+        if exists(&file) && !files.contains(&file) {
+            let at = files
+                .iter()
+                .position(|f| *f == after)
+                .or_else(|| {
+                    files
+                        .iter()
+                        .position(|f| *f == working_dir.join("docker-compose.yml"))
+                })
+                .map_or(files.len(), |i| i + 1);
+            files.insert(at, file.clone());
+        }
+        if files.contains(&file) {
+            after = file;
+        }
     }
     let mut args: Vec<String> = files
         .iter()
@@ -2129,6 +2143,48 @@ mod tests {
             files(compose_args(wd, "docker-compose.yml", "", none)).len(),
             2
         );
+    }
+
+    /// #743: the plugins file comes after sgw's two and before the project's compose.local.yml,
+    /// whether the label names it (a container a Rebuild made) or not (one made before it).
+    #[test]
+    fn compose_args_put_the_plugins_between_sgw_s_and_the_project_s() {
+        let wd = Path::new("/p/.devcontainer");
+        let generated = "/Users/me/Code/docker-compose.devcontainer.yml";
+        let existing = [
+            "/p/.devcontainer/docker-compose.yml",
+            "/p/.devcontainer/docker-compose.relay.yml",
+            "/p/.devcontainer/docker-compose.plugins.yml",
+            "/p/.devcontainer/compose.local.yml",
+            generated,
+        ];
+        let exists = |p: &Path| existing.contains(&p.to_str().unwrap());
+        let want: Vec<String> = existing.iter().map(|s| s.to_string()).collect();
+        for label in [
+            format!("docker-compose.yml,docker-compose.relay.yml,{generated}"),
+            format!("docker-compose.yml,docker-compose.relay.yml,compose.local.yml,{generated}"),
+            format!("docker-compose.yml,docker-compose.relay.yml,docker-compose.plugins.yml,compose.local.yml,{generated}"),
+        ] {
+            let got: Vec<String> = compose_args(wd, &label, "", exists)
+                .chunks(2)
+                .map(|c| c[1].clone())
+                .collect();
+            assert_eq!(got, want, "{label}");
+        }
+    }
+
+    /// #743: a plugin's service is a sidecar by its label, whatever its image.
+    #[test]
+    fn a_plugin_is_a_sidecar_by_its_label() {
+        let json = r#"{"services":{"sekimore-gw":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2"},
+          "sekimore-notes":{"image":"example.com/notes:1","labels":{"io.sekimore.instance":"notes"}},
+          "other":{"image":"example.com/other:1","labels":{"io.sekimore.instance":"notes"}},
+          "db":{"image":"postgres:16"}}}"#;
+        let found: Vec<String> = compose_sidecars(json, "")
+            .into_iter()
+            .map(|d| d.service)
+            .collect();
+        assert_eq!(found, ["sekimore-notes"]);
     }
 
     #[test]

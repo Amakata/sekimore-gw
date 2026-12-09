@@ -27,7 +27,7 @@ Data Center; the agent's commands are the same for both.
      sidecars:
        confluence:
          builtin: confluence
-         socket: /run/sekimore-sidecars/confluence.sock
+         socket: /run/sekimore-plugins/confluence/plugin.sock
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # or datacenter
@@ -60,22 +60,17 @@ Data Center; the agent's commands are the same for both.
    sgw var set confluence/api_token --secret     # Data Center: sgw var set confluence/token --secret
    ```
 
-3. `docker-compose.relay.yml`, beside `sekimore-github`. The image is the gateway's.
+3. The plugin: its service, in sgw's `.devcontainer/docker-compose.plugins.yml`, on the gateway's
+   image and version:
 
-   ```yaml
-   services:
-     sekimore-confluence:
-       image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
-       entrypoint: [sekimore-relay, sidecar, confluence, --name=confluence,
-                    --socket=/run/sekimore-sidecars/confluence.sock, --via=sekimore-gw]
-       depends_on: [sekimore-gw]
-       networks: { internal-net: {} }
-       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
-       cap_drop: [ALL]
-       security_opt: ["no-new-privileges:true"]
-       read_only: true
-       restart: unless-stopped
+   ```sh
+   sgw plugin install confluence
    ```
+
+   It prints what `config.yml` still needs (nothing once step 1 is done). Do not write the service
+   into `docker-compose.relay.yml` (sgw's, rewritten by `sgw update`) or `compose.local.yml`. Set
+   up by hand before `sgw plugin`: `sgw plugin list` names the command to run and the `socket:` to
+   change.
 
 4. Apply it, and check the credential.
 

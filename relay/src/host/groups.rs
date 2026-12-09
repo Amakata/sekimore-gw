@@ -120,6 +120,15 @@ pub const GROUPS: &[Group] = &[
         key: "sgw.group.volumes",
         leaves: &[leaf("adopt", "volumes-adopt", "sgw.cmd.volumes_adopt")],
     },
+    Group {
+        name: "plugin",
+        key: "sgw.group.plugin",
+        leaves: &[
+            leaf("install", "plugin-install", "sgw.cmd.plugin_install"),
+            leaf("list", "plugin-list", "sgw.cmd.plugin_list"),
+            leaf("remove", "plugin-remove", "sgw.cmd.plugin_remove"),
+        ],
+    },
 ];
 
 /// `dev` is also the flat command that runs anything in the dev container (`sgw dev cat …`),

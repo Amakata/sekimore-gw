@@ -13,7 +13,8 @@ template = "0.3.3"        # sgw の記録: [files] がどの版の雛形か
 [sekimore]
 version = "0.3.3"         # プロジェクトの版
 
-[plugins]                 # `sgw plugin`（#743）のために空けてある: 名前 = "版"
+[plugins]                 # `sgw plugin`（#743）: インスタンス = "プラグイン@版"
+"jira" = "jira@gateway"   # ゲートウェイに組み込みのプラグイン: 版はゲートウェイのもの
 
 [files]
 ".devcontainer/Dockerfile" = "<sha256>"   # sgw の各ファイル（#741: sgw が書き直す）
@@ -28,6 +29,7 @@ version = "0.3.3"         # プロジェクトの版
 |---|---|
 | `docker-compose.yml` | `ghcr.io/amakata/sekimore-gw:<版>` |
 | `docker-compose.relay.yml` | サイドカー。同じイメージとタグ |
+| `docker-compose.plugins.yml` | ゲートウェイに組み込みのプラグイン（#743）。同じイメージとタグ |
 | `Dockerfile` | `FROM ghcr.io/amakata/sgw-devcontainer-base:<版>[-<debian>]` |
 
 - Debian はプロジェクトのまま: `FROM` タグの接尾辞（#507）
@@ -94,5 +96,5 @@ docker-compose.relay.yml が 0.3.1 に固定し、sgw.toml の [sekimore] versio
 
 ## この先
 
-- #743: `sgw plugin install <名前>@<版>` が `[plugins]` に書き、プラグインの compose ファイルはそこから書く
+- #743: 版を持つプラグイン（`sgw plugin install <名前>@<版>`、それぞれのイメージ）。今の `sgw plugin install` はゲートウェイに組み込みのものを、ゲートウェイの版で入れる
 - #744: ホストの `sgw` が `[sekimore] version` を読み、その版の `sgw` を動かす

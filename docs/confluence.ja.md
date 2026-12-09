@@ -26,7 +26,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
      sidecars:
        confluence:
          builtin: confluence
-         socket: /run/sekimore-sidecars/confluence.sock
+         socket: /run/sekimore-plugins/confluence/plugin.sock
          resources: [confluence]
          host: example.atlassian.net
          deployment: cloud                 # または datacenter
@@ -59,22 +59,13 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
    sgw var set confluence/api_token --secret     # Data Center: sgw var set confluence/token --secret
    ```
 
-3. `docker-compose.relay.yml` の `sekimore-github` の隣に足す。イメージはゲートウェイと同じ。
+3. プラグイン: サービスを sgw の `.devcontainer/docker-compose.plugins.yml` に、ゲートウェイのイメージと版で入れる:
 
-   ```yaml
-   services:
-     sekimore-confluence:
-       image: ghcr.io/amakata/sekimore-gw:<ゲートウェイの版>
-       entrypoint: [sekimore-relay, sidecar, confluence, --name=confluence,
-                    --socket=/run/sekimore-sidecars/confluence.sock, --via=sekimore-gw]
-       depends_on: [sekimore-gw]
-       networks: { internal-net: {} }
-       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
-       cap_drop: [ALL]
-       security_opt: ["no-new-privileges:true"]
-       read_only: true
-       restart: unless-stopped
+   ```sh
+   sgw plugin install confluence
    ```
+
+   `config.yml` にまだ要るものを表示する（手順 1 が済んでいれば何もない）。サービスを `docker-compose.relay.yml`（sgw のもの。`sgw update` が書き直す）や `compose.local.yml` に手で書かない。`sgw plugin` より前に手で書いたものは、`sgw plugin list` が実行するコマンドと変える `socket:` を示す。
 
 4. 反映して、認証情報を確かめる。
 

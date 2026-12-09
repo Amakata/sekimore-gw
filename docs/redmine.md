@@ -20,7 +20,7 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
      sidecars:
        redmine:
          builtin: redmine
-         socket: /run/sekimore-sidecars/redmine.sock
+         socket: /run/sekimore-plugins/redmine/plugin.sock
          resources: [redmine]
          host: redmine.example.com
          # path: /redmine                     # when Redmine is served under a sub-URI
@@ -48,22 +48,17 @@ writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` 
    sgw var set redmine/api_key --secret
    ```
 
-3. `docker-compose.relay.yml`, beside `sekimore-github`, on the gateway's version:
+3. The plugin: its service, in sgw's `.devcontainer/docker-compose.plugins.yml`, on the gateway's
+   image and version:
 
-   ```yaml
-   services:
-     sekimore-redmine:
-       image: ghcr.io/amakata/sekimore-gw:<the gateway's version>
-       entrypoint: [sekimore-relay, sidecar, redmine, --name=redmine,
-                    --socket=/run/sekimore-sidecars/redmine.sock, --via=sekimore-gw]
-       depends_on: [sekimore-gw]
-       networks: { internal-net: {} }
-       volumes: [sekimore-sidecars:/run/sekimore-sidecars]
-       cap_drop: [ALL]
-       security_opt: ["no-new-privileges:true"]
-       read_only: true
-       restart: unless-stopped
+   ```sh
+   sgw plugin install redmine
    ```
+
+   It prints what `config.yml` still needs (nothing once step 1 is done). Do not write the service
+   into `docker-compose.relay.yml` (sgw's, rewritten by `sgw update`) or `compose.local.yml`. Set
+   up by hand before `sgw plugin`: `sgw plugin list` names the command to run and the `socket:` to
+   change.
 
 4. Recreate, and check the key and the host:
 
