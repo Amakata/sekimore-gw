@@ -10589,20 +10589,9 @@ fn init_with_a_keychain_that_does_not_answer_writes_nothing() {
     let out = init(&first, &[]);
     assert!(out.status.success(), "{}", text(&out).1);
     assert!(item.exists());
-    // locked: nothing written, and the Keychain's words
     let second = f._tmp.path().join("two/app");
-    let out = init(&second, &[("FAKE_KEYCHAIN_LOCKED", "1")]);
-    let stderr = text(&out).1;
-    assert!(!out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("this host's key could not be read, so whether another project on this host has the name cannot be told: init wrote nothing")
-            && stderr.contains("User interaction is not allowed."),
-        "{stderr}"
-    );
-    assert!(!second.join(".devcontainer/.env").exists());
-    assert!(!record_file_of_new(&f, &second).exists());
-    // the Keychain answers only after the name check would have run: still refused, not
-    // written with the name `one/app` holds
+    // the Keychain answers only after the name check would have run: still nothing written, not
+    // .env with the name `one/app` holds
     let once = f._tmp.path().join("locked-once");
     let out = init(
         &second,
@@ -10610,9 +10599,20 @@ fn init_with_a_keychain_that_does_not_answer_writes_nothing() {
     );
     let stderr = text(&out).1;
     assert!(once.exists());
+    assert!(!second.join(".devcontainer/.env").exists(), "{stderr}");
+    assert!(!record_file_of_new(&f, &second).exists());
     assert!(!out.status.success(), "{stderr}");
     assert!(
         stderr.contains("init wrote nothing")
+            && stderr.contains("User interaction is not allowed."),
+        "{stderr}"
+    );
+    // locked: nothing written, and the Keychain's words
+    let out = init(&second, &[("FAKE_KEYCHAIN_LOCKED", "1")]);
+    let stderr = text(&out).1;
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("this host's key could not be read, so whether another project on this host has the name cannot be told: init wrote nothing")
             && stderr.contains("User interaction is not allowed."),
         "{stderr}"
     );
