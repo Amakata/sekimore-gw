@@ -632,9 +632,12 @@ They are JSON Schema 2020-12, in a subset the gateway reads whole:
 | `x-sekimore-host: true` | the string is a host the plugin reaches: it has to be an `https-relay` domain |
 | `x-sekimore-secret: true`, `x-sekimore-title: {ja: …}` | for a settings form; not checked |
 
-A schema with any other keyword, or an object (`type: object`, or `properties`) that does not
-state `additionalProperties`, refuses the plugin: a constraint the gateway ignored, or a key it
-took without knowing it, would let through what the plugin meant to refuse.
+A schema with any other keyword, a schema whose top is not `type: object`, an object (`type:
+object`, `properties` or `required`) that does not state `additionalProperties`, or
+`x-sekimore-host` on anything but `type: string` refuses the plugin: a constraint the gateway
+ignored, or a key it took without knowing it, would let through what the plugin meant to refuse.
+`pattern` is Rust regex syntax (close to ECMA-262 for common patterns; `\d` matches any Unicode
+digit); `enum` and `const` compare JSON values exactly (`1` is not `1.0`).
 
 When a `plugin:` instance connects, the gateway holds its settings to `config_schema` and each of
 its targets to `target_schema`. A failure refuses it (503, `sidecar_refused`) with where and whose

@@ -230,6 +230,42 @@ async fn a_target_is_held_to_the_plugin_s_target_schema() {
         "{said}"
     );
     assert!(seen.is_empty());
+    // a target setting the schema marks as a host is an https-relay domain too
+    let host = |d: &mut Value| {
+        d["target_schema"]["properties"]["space"] =
+            json!({"type": "string", "x-sekimore-host": true});
+    };
+    let (code, said, _) = ping("", targets, host).await;
+    assert_eq!(code, 503, "{said}");
+    assert!(
+        said.contains(
+            "relay.project.permissions.echo.ab: /space: abc is not an https-relay domain"
+        ),
+        "{said}"
+    );
+    let at_mirror = "      echo:\n        ab: { space: mirror.example, allow: [read] }\n";
+    let (code, said, _) = ping("", at_mirror, host).await;
+    assert_eq!(code, 200, "{said}");
+}
+
+/// A value JSON cannot hold is refused when the configuration is loaded: it would reach the
+/// plugin as null.
+#[test]
+fn a_plugin_s_own_setting_is_a_json_value() {
+    let e = sekimore_relay::config::parse(
+        Path::new("t.yml"),
+        &config(
+            Path::new("/run/s/e.sock"),
+            "plugin",
+            "      ratio: .nan\n",
+            "",
+        ),
+    )
+    .unwrap()
+    .resolve()
+    .unwrap_err()
+    .to_string();
+    assert!(e.contains("ratio: .nan and .inf are not values"), "{e}");
 }
 
 /// A schema outside what the gateway reads refuses the plugin rather than check less.
@@ -260,7 +296,7 @@ fn a_setting_the_gateway_does_not_know_is_a_plugin_s_only() {
     .unwrap_err()
     .to_string();
     assert!(
-        e.contains("relay.sidecars.echo: unknown field `color`; a plugin's own settings are taken with plugin: <kind> only"),
+        e.contains("relay.sidecars.echo: unknown field `color`; a setting the gateway does not know is taken with plugin: <kind>"),
         "{e}"
     );
     // a key the gateway knows is still checked when it loads, plugin: or not

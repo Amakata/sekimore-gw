@@ -66,6 +66,10 @@ const PATTERN_SIZE: usize = 1 << 16;
 /// Whether `schema` is one the gateway reads: the subset, objects closed, patterns that compile.
 /// The error names where in the schema.
 pub fn check(schema: &Value) -> Result<(), String> {
+    // the settings are a map: one the schema leaves open would take any key
+    if schema.get("type") != Some(&Value::String("object".into())) {
+        return Err("/: the settings' schema is type: object".into());
+    }
     check_at(schema, "", 0)
 }
 
@@ -85,6 +89,10 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
         if k == HOST {
             if v != &Value::Bool(true) {
                 return Err(format!("{at}: true or absent"));
+            }
+            // a host is a string; on anything else the mark would check nothing
+            if o.get("type") != Some(&Value::String("string".into())) {
+                return Err(format!("{at}: only beside type: string"));
             }
             continue;
         }
@@ -106,7 +114,11 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
                     .iter()
                     .find(|n| !n.as_str().is_some_and(|n| TYPES.contains(&n)))
                 {
-                    return Err(format!("{at}: {n} is not one of {}", TYPES.join(", ")));
+                    return Err(format!(
+                        "{at}: {} is not one of {}",
+                        quoted_value(n),
+                        TYPES.join(", ")
+                    ));
                 }
             }
             "properties" => {
@@ -139,10 +151,16 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
                 let Some(p) = v.as_str() else {
                     return Err(format!("{at}: a regular expression"));
                 };
+                // the regex crate's message quotes the pattern over several lines: not shown
                 regex::RegexBuilder::new(p)
                     .size_limit(PATTERN_SIZE)
                     .build()
-                    .map_err(|e| format!("{at}: {e}"))?;
+                    .map_err(|_| {
+                        format!(
+                            "{at}: {} does not compile as a regular expression (Rust regex syntax)",
+                            quoted(p)
+                        )
+                    })?;
             }
             "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
                 if !v.is_number() {
@@ -177,7 +195,9 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
         Some(Value::Array(ts)) => ts.iter().any(|t| t == "object"),
         _ => false,
     };
-    if (object || o.contains_key("properties")) && !o.contains_key("additionalProperties") {
+    if (object || o.contains_key("properties") || o.contains_key("required"))
+        && !o.contains_key("additionalProperties")
+    {
         return Err(format!(
             "{}: an object states additionalProperties (false, or a schema): a key the schema does not name would otherwise be taken and mean nothing",
             here()
@@ -535,41 +555,67 @@ mod tests {
     /// through what the plugin meant to refuse, and an open object takes any misspelt key.
     #[test]
     fn a_schema_outside_the_subset_is_refused() {
+        // one setting `a` of the schema given
+        let one = |s: Value| json!({"type": "object", "additionalProperties": false, "properties": {"a": s}});
         for (schema, says) in [
             (
-                json!({"type": "string", "format": "email"}),
-                "/format: \"format\" is not a keyword",
+                one(json!({"type": "string", "format": "email"})),
+                "/properties/a/format: \"format\" is not a keyword",
             ),
-            (json!({"anyOf": [{"type": "string"}]}), "/anyOf"),
-            (json!({"$ref": "#/x"}), "/$ref"),
+            (
+                one(json!({"anyOf": [{"type": "string"}]})),
+                "/properties/a/anyOf",
+            ),
+            (one(json!({"$ref": "#/x"})), "/properties/a/$ref"),
             (
                 json!({"type": "object", "properties": {"a": {"type": "string"}}}),
                 "/: an object states additionalProperties",
             ),
             (
-                json!({"type": "object", "additionalProperties": false, "properties": {"a": {"type": "object"}}}),
+                one(json!({"type": "object"})),
                 "/properties/a: an object states additionalProperties",
             ),
-            (json!({"type": "text"}), "/type: \"text\" is not one of"),
-            (json!({"pattern": "(unclosed"}), "/pattern: "),
             (
-                json!({"x-sekimore-host": "yes"}),
-                "/x-sekimore-host: true or absent",
+                one(json!({"required": ["x"]})),
+                "/properties/a: an object states additionalProperties",
             ),
-            (json!(true), "/: a schema is an object"),
             (
-                json!({"properties": {"a~/b": {"oneOf": []}}, "additionalProperties": false}),
+                one(json!({"type": "text"})),
+                "/properties/a/type: \"text\" is not one of",
+            ),
+            (
+                one(json!({"type": ["string", "\u{202e}x"]})),
+                "/properties/a/type: \"?x\" is not one of",
+            ),
+            (
+                one(json!({"pattern": "(unclosed\u{1b}[2J"})),
+                "/properties/a/pattern: \"(unclosed\\u001b[2J\" does not compile",
+            ),
+            (
+                one(json!({"type": "string", "x-sekimore-host": "yes"})),
+                "/properties/a/x-sekimore-host: true or absent",
+            ),
+            (
+                one(json!({"type": "array", "x-sekimore-host": true})),
+                "/properties/a/x-sekimore-host: only beside type: string",
+            ),
+            (one(json!(true)), "/properties/a: a schema is an object"),
+            (json!(true), "/: the settings' schema is type: object"),
+            (json!({}), "/: the settings' schema is type: object"),
+            (
+                json!({"type": "object", "properties": {"a~/b": {"oneOf": []}}, "additionalProperties": false}),
                 "/properties/a~0~1b/oneOf",
             ),
         ] {
             let e = check(&schema).unwrap_err();
             assert!(e.contains(says), "{says}: {e}");
+            assert!(!e.contains('\u{1b}') && !e.contains('\n'), "{e:?}");
         }
         let mut deep = json!({"type": "string"});
         for _ in 0..40 {
             deep = json!({"items": deep});
         }
-        assert!(check(&deep).unwrap_err().contains("nested deeper"));
+        assert!(check(&one(deep)).unwrap_err().contains("nested deeper"));
     }
 
     #[test]

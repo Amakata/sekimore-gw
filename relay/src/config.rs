@@ -1003,6 +1003,18 @@ pub struct SidecarConfig {
 /// is a command sidecar (#366).
 pub const FORGE_RELAYS: &[&str] = &["github"];
 
+/// #743: whether every number in `v` is finite.
+fn finite(v: &serde_yaml_ng::Value) -> bool {
+    use serde_yaml_ng::Value as Y;
+    match v {
+        Y::Number(n) => n.as_f64().is_none_or(f64::is_finite),
+        Y::Sequence(xs) => xs.iter().all(finite),
+        Y::Mapping(m) => m.values().all(finite),
+        Y::Tagged(t) => finite(&t.value),
+        _ => true,
+    }
+}
+
 /// #743: where a plugin instance listens when `relay.sidecars.<name>.socket` is not written: on
 /// the volume of its own sgw mounts for it and the gateway (`sgw plugin install`).
 pub fn plugin_socket(name: &str) -> PathBuf {
@@ -1073,8 +1085,13 @@ impl SidecarConfig {
         if let Some(k) = self.extra.keys().next() {
             if self.plugin.is_none() || !Self::is_command(name) {
                 return Err(bad(format!(
-                    "unknown field `{}`; a plugin's own settings are taken with plugin: <kind> only",
-                    k.escape_debug()
+                    "unknown field `{}`{}",
+                    k.escape_debug(),
+                    if self.builtin.is_some() {
+                        "; a setting the gateway does not know is taken with plugin: <kind> (builtin's newer spelling) only"
+                    } else {
+                        ", expected one of socket, resources, upstreams, credentials, builtin, plugin, host, path, deployment, timezone, attachment_max, rate, redact"
+                    }
                 )));
             }
         }
@@ -1330,8 +1347,15 @@ impl SidecarConfig {
             }
             _ => {}
         }
-        // #743: a plugin's own settings travel as JSON
+        // #743: a plugin's own settings travel as JSON, which has no NaN or infinity (they would
+        // arrive as null)
         for (k, v) in &self.extra {
+            if !finite(v) {
+                return Err(bad(format!(
+                    "{}: .nan and .inf are not values a setting can have",
+                    k.escape_debug()
+                )));
+            }
             serde_json::to_value(v).map_err(|e| bad(format!("{}: {e}", k.escape_debug())))?;
         }
         // #718

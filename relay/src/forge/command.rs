@@ -1032,16 +1032,7 @@ impl CommandSidecar {
                 super::schema::check(s).map_err(|e| format!("its config_schema {e}"))?;
                 let checked = super::schema::validate(s, &Value::Object(settings.clone()))
                     .map_err(|es| format!("relay.sidecars.{name}: {} ({whose})", es.join("; ")))?;
-                if let Some((at, host)) = checked
-                    .hosts
-                    .iter()
-                    .find(|(_, h)| !self.https_domains.iter().any(|d| d.eq_ignore_ascii_case(h)))
-                {
-                    return Err(format!(
-                        "relay.sidecars.{name}: {at}: {} is not an https-relay domain; list it under domain_handlers with handler: https-relay (and under allow_domains)",
-                        host.escape_debug()
-                    ));
-                }
+                self.check_hosts(&format!("relay.sidecars.{name}"), &checked)?;
             }
             None => {
                 if let Some(k) = self.unknown_settings.first() {
@@ -1056,13 +1047,28 @@ impl CommandSidecar {
         if let Some(s) = &d.target_schema {
             super::schema::check(s).map_err(|e| format!("its target_schema {e}"))?;
             for t in &self.targets {
-                super::schema::validate(s, &Value::Object(t.settings.clone())).map_err(|es| {
-                    let at = format!("relay.project.permissions.{name}.{}", t.name);
-                    format!("{at}: {} ({whose})", es.join("; "))
-                })?;
+                let at = format!("relay.project.permissions.{name}.{}", t.name);
+                let checked = super::schema::validate(s, &Value::Object(t.settings.clone()))
+                    .map_err(|es| format!("{at}: {} ({whose})", es.join("; ")))?;
+                self.check_hosts(&at, &checked)?;
             }
         }
         Ok(())
+    }
+
+    /// #743: each value a schema marks as a host is an `https-relay` domain.
+    fn check_hosts(&self, at: &str, checked: &super::schema::Checked) -> Result<(), String> {
+        match checked
+            .hosts
+            .iter()
+            .find(|(_, h)| !self.https_domains.iter().any(|d| d.eq_ignore_ascii_case(h)))
+        {
+            Some((pointer, host)) => Err(format!(
+                "{at}: {pointer}: {} is not an https-relay domain; list it under domain_handlers with handler: https-relay (and under allow_domains)",
+                host.escape_debug()
+            )),
+            None => Ok(()),
+        }
     }
 
     /// #595: every name a target of this sidecar allows or denies is one a command of the
@@ -1126,7 +1132,7 @@ impl CommandSidecar {
         // #743: nothing is sent to a sidecar whose describe, and the settings it holds, were not
         // checked (the describe is kept once read)
         self.describe().await?;
-        let raw = exchange_with(
+        let raw = match exchange_with(
             &self.socket,
             Method::POST,
             path,
@@ -1134,7 +1140,15 @@ impl CommandSidecar {
             &self.declared,
         )
         .await
-        .map_err(|e| self.unavailable(&e))?;
+        {
+            Ok(raw) => raw,
+            Err(e) => {
+                // #743: a sidecar that does not answer may come back another build: its describe,
+                // and the settings held to it, are read again
+                *self.describe.lock().await = None;
+                return Err(self.unavailable(&e));
+            }
+        };
         let reply: CommandReply = serde_json::from_slice(&raw).map_err(|e| ApiError {
             status: StatusCode::BAD_GATEWAY,
             message: format!("the {} sidecar's reply is not readable: {e}", self.name),
