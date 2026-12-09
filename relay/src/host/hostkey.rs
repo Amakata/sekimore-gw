@@ -495,6 +495,12 @@ pub struct Record {
     /// a record from before is signed as it was
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adopted_volumes: BTreeMap<String, String>,
+    /// #807: the `DEVCONTAINER_ID` `sgw init` wrote into a new `.env`, held for the project until
+    /// its first start records `devcontainer_id`: another directory's `sgw init` is refused it.
+    /// Not the id sgw's files are read with (`.env` may still be changed before the first start).
+    /// Left out when none, so a record from before is signed as it was
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -511,6 +517,11 @@ fn record_path(dir: &Path, root: &Path) -> PathBuf {
 
 fn record_mac(key: &Key, r: &Record) -> anyhow::Result<String> {
     Ok(key.mac(&[b"sgw-record-v1", serde_json::to_string(r)?.as_bytes()]))
+}
+
+/// The file the record of the project at `root` is kept in on this host, to name in a message.
+pub fn record_file(root: &Path) -> Option<PathBuf> {
+    safe_dir(root).ok().map(|dir| record_path(&dir, root))
 }
 
 /// The record of the project at `root`. None when there is none on this host, or it is not one
@@ -570,9 +581,21 @@ fn signed_any(key: &Key, path: &Path) -> Option<Record> {
     same.then_some(s.record)
 }
 
-/// #776: the roots of the other projects this host recorded with `DEVCONTAINER_ID` `id`: their
-/// volumes are named by it. Only records signed with this host's key count; none is made.
-pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
+/// Another project on this host that holds a `DEVCONTAINER_ID`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub root: String,
+    /// Its directory is not there any more. Only a started project is then listed: its volumes
+    /// may still be there, named by the id
+    pub gone: bool,
+}
+
+/// #776: the other projects this host recorded with `DEVCONTAINER_ID` `id`: their volumes are
+/// named by it. A project not started yet counts by the id `sgw init` reserved for it (#807), and
+/// not at all once its directory is gone (it made no volumes); a started one counts by the id it
+/// was started with only, its directory gone or not. The ones still there first. Only records
+/// signed with this host's key count; none is made.
+pub fn roots_with_id(root: &Path, id: &str) -> Vec<Holder> {
     let Ok(dir) = safe_dir(root) else {
         return Vec::new();
     };
@@ -583,14 +606,59 @@ pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
         return Vec::new();
     };
     let me = root_id(root);
-    let mut out: Vec<String> = entries
+    let mut out: Vec<Holder> = entries
         .flatten()
         .filter_map(|e| signed_any(&key, &e.path()))
-        .filter(|r| r.devcontainer_id.as_deref() == Some(id) && r.root != me)
-        .map(|r| r.root)
+        .filter(|r| {
+            r.devcontainer_id.as_deref().or(r.reserved_id.as_deref()) == Some(id) && r.root != me
+        })
+        .filter_map(|r| {
+            let gone = gone(&r.root);
+            (r.devcontainer_id.is_some() || !gone).then_some(Holder { root: r.root, gone })
+        })
         .collect();
-    out.sort();
+    out.sort_by(|a, b| (a.gone, &a.root).cmp(&(b.gone, &b.root)));
     out
+}
+
+/// #807: an exclusive lock on this host's records, held while the returned file is open: two
+/// `sgw init`s at once must not both find a name free and both take it.
+pub fn lock_records(root: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = safe_dir(root)?;
+    make_dir(&dir)?;
+    let path = dir.join(".records.lock");
+    refuse_link(&path)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("{}", crate::i18n::t("sgw.init.waiting_for_lock"));
+            f.lock()
+                .with_context(|| format!("lock {}", path.display()))?;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("lock {}", path.display()))
+        }
+    }
+    Ok(f)
+}
+
+/// The project's directory is not there, or is not a directory. A directory that cannot be read
+/// (permissions, an I/O error) is not gone: its name stays held.
+fn gone(root: &str) -> bool {
+    use std::io::ErrorKind;
+    match std::fs::metadata(root) {
+        Ok(m) => !m.is_dir(),
+        Err(e) => matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 /// Keeps `r` as the record of the project at `root`, signed (the key is made if need be).
@@ -653,6 +721,28 @@ mod tests {
         };
         assert!(!serde_json::to_string(&r).unwrap().contains("config"));
         assert!(!serde_json::to_string(&r).unwrap().contains("adopted"));
+        assert!(!serde_json::to_string(&r).unwrap().contains("reserved"));
+    }
+
+    #[test]
+    fn a_project_is_gone_only_when_its_directory_is_not_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let s = |p: &Path| p.display().to_string();
+        let dir = tmp.path().join("p");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!gone(&s(&dir)));
+        assert!(gone(&s(&tmp.path().join("missing"))));
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert!(gone(&s(&file)));
+        assert!(gone(&s(&file.join("under"))));
+        // a parent that cannot be searched says nothing of the directory (root reads it anyway)
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir_all(locked.join("p")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(!gone(&s(&locked.join("p"))));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

@@ -115,6 +115,51 @@ pub fn owner(docker: &Docker, name: &str) -> Option<String> {
     (c.code == 0).then(|| owner_of(&c.stdout)).flatten()
 }
 
+/// #807: the named volumes sgw's compose files name after the project's `DEVCONTAINER_ID` `id`,
+/// read off the templates (`name: gateway-data-${DEVCONTAINER_ID…}`), so a volume added there is
+/// not missed here.
+pub fn named_after(id: &str) -> Vec<String> {
+    [
+        ".devcontainer/docker-compose.yml",
+        ".devcontainer/docker-compose.relay.yml",
+    ]
+    .iter()
+    .flat_map(|f| super::templates::template_of(f).lines())
+    .filter_map(|l| {
+        let (prefix, _) = l
+            .trim()
+            .strip_prefix("name: ")?
+            .split_once("${DEVCONTAINER_ID")?;
+        Some(format!("{prefix}{id}"))
+    })
+    .collect()
+}
+
+/// #807: the names of the volumes on this host. None: docker did not answer (not running, say).
+pub fn all(docker: &Docker) -> Option<std::collections::BTreeSet<String>> {
+    let args: Vec<String> = ["volume", "ls", "--format", "{{.Name}}"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let c = docker.run_capture(&args, None).ok()?;
+    (c.code == 0).then(|| {
+        c.stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// #807: those of the volumes named after `id` that are in `all`.
+pub fn left_of(id: &str, all: &std::collections::BTreeSet<String>) -> Vec<String> {
+    named_after(id)
+        .into_iter()
+        .filter(|v| all.contains(v))
+        .collect()
+}
+
 /// The compose projects other than `ours` with a container (running or not) that mounts
 /// `volume`. None when docker cannot say: then the volume is not known to be this project's alone.
 pub fn users(docker: &Docker, volume: &str, ours: &str) -> Option<Vec<String>> {
@@ -337,6 +382,26 @@ pub fn adopt_hash(pending: &[&Pending]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volumes_named_after_an_id_are_the_templates_ones() {
+        let mut got = named_after("app");
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "claude-code-commandhistory-app",
+                "claude-code-config-app",
+                "docker-store-app",
+                "gateway-data-app",
+                "mise-store-app",
+                "pnpm-store-app",
+                "sekimore-agent-keys-app",
+                "sekimore-sidecars-app",
+                "sekimore-signing-app",
+            ]
+        );
+    }
 
     /// The shapes are read off Docker 29: `docker volume inspect --format '{{json .Labels}}'` of
     /// a volume compose made, of one `docker volume create` made, and `docker inspect --format
