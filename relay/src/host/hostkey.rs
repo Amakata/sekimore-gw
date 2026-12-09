@@ -581,12 +581,21 @@ fn signed_any(key: &Key, path: &Path) -> Option<Record> {
     same.then_some(s.record)
 }
 
-/// #776: the roots of the other projects this host recorded with `DEVCONTAINER_ID` `id`: their
-/// volumes are named by it. A project not started yet counts by the id `sgw init` reserved for it
-/// (#807), a started one by the id it was started with only. A root that is no longer a directory
-/// does not count: the project is gone. Only records signed with this host's key count; none is
-/// made.
-pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
+/// Another project on this host that holds a `DEVCONTAINER_ID`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub root: String,
+    /// Its directory is not there any more. Only a started project is then listed: its volumes
+    /// may still be there, named by the id
+    pub gone: bool,
+}
+
+/// #776: the other projects this host recorded with `DEVCONTAINER_ID` `id`: their volumes are
+/// named by it. A project not started yet counts by the id `sgw init` reserved for it (#807), and
+/// not at all once its directory is gone (it made no volumes); a started one counts by the id it
+/// was started with only, its directory gone or not. The ones still there first. Only records
+/// signed with this host's key count; none is made.
+pub fn roots_with_id(root: &Path, id: &str) -> Vec<Holder> {
     let Ok(dir) = safe_dir(root) else {
         return Vec::new();
     };
@@ -597,17 +606,18 @@ pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
         return Vec::new();
     };
     let me = root_id(root);
-    let mut out: Vec<String> = entries
+    let mut out: Vec<Holder> = entries
         .flatten()
         .filter_map(|e| signed_any(&key, &e.path()))
         .filter(|r| {
-            r.devcontainer_id.as_deref().or(r.reserved_id.as_deref()) == Some(id)
-                && r.root != me
-                && !gone(&r.root)
+            r.devcontainer_id.as_deref().or(r.reserved_id.as_deref()) == Some(id) && r.root != me
         })
-        .map(|r| r.root)
+        .filter_map(|r| {
+            let gone = gone(&r.root);
+            (r.devcontainer_id.is_some() || !gone).then_some(Holder { root: r.root, gone })
+        })
         .collect();
-    out.sort();
+    out.sort_by(|a, b| (a.gone, &a.root).cmp(&(b.gone, &b.root)));
     out
 }
 

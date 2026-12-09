@@ -115,6 +115,40 @@ pub fn owner(docker: &Docker, name: &str) -> Option<String> {
     (c.code == 0).then(|| owner_of(&c.stdout)).flatten()
 }
 
+/// #807: the named volumes sgw's compose files name after the project's `DEVCONTAINER_ID` `id`,
+/// read off the templates (`name: gateway-data-${DEVCONTAINER_ID…}`), so a volume added there is
+/// not missed here.
+pub fn named_after(id: &str) -> Vec<String> {
+    [
+        ".devcontainer/docker-compose.yml",
+        ".devcontainer/docker-compose.relay.yml",
+    ]
+    .iter()
+    .flat_map(|f| super::templates::template_of(f).lines())
+    .filter_map(|l| {
+        let (prefix, _) = l
+            .trim()
+            .strip_prefix("name: ")?
+            .split_once("${DEVCONTAINER_ID")?;
+        Some(format!("{prefix}{id}"))
+    })
+    .collect()
+}
+
+/// #807: whether the volume `name` is on this host. None: docker did not say (not running, say).
+pub fn exists(docker: &Docker, name: &str) -> Option<bool> {
+    // the same question as `owner`'s: Docker answers a missing volume with "no such volume"
+    let args: Vec<String> = ["volume", "inspect", "--format", "{{json .Labels}}", name]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let c = docker.run_capture(&args, None).ok()?;
+    if c.code == 0 {
+        return Some(true);
+    }
+    c.stderr.contains("no such volume").then_some(false)
+}
+
 /// The compose projects other than `ours` with a container (running or not) that mounts
 /// `volume`. None when docker cannot say: then the volume is not known to be this project's alone.
 pub fn users(docker: &Docker, volume: &str, ours: &str) -> Option<Vec<String>> {
@@ -337,6 +371,26 @@ pub fn adopt_hash(pending: &[&Pending]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_volumes_named_after_an_id_are_the_templates_ones() {
+        let mut got = named_after("app");
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "claude-code-commandhistory-app",
+                "claude-code-config-app",
+                "docker-store-app",
+                "gateway-data-app",
+                "mise-store-app",
+                "pnpm-store-app",
+                "sekimore-agent-keys-app",
+                "sekimore-sidecars-app",
+                "sekimore-signing-app",
+            ]
+        );
+    }
 
     /// The shapes are read off Docker 29: `docker volume inspect --format '{{json .Labels}}'` of
     /// a volume compose made, of one `docker volume create` made, and `docker inspect --format

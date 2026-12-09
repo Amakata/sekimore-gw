@@ -107,6 +107,8 @@ fi
 # not there when FAKE_GONE does; else by this stack's
 case "$1 $2 $4" in "volume inspect {{{{json .Labels}}}}")
   v="$5"
+  # #807: FAKE_VOLUMES_UNANSWERED: a daemon that does not answer
+  [ -n "${{FAKE_VOLUMES_UNANSWERED:-}}" ] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; }}
   # no volume at all unless the containers mount some (FAKE_MOUNTS) or FAKE_VOLUMES_EXIST says so
   [ -n "${{FAKE_MOUNTS:-}}${{FAKE_VOLUMES_EXIST:-}}" ] || {{ echo "Error response from daemon: get $v: no such volume" >&2; exit 1; }}
   case " ${{FAKE_GONE:-}} " in *" $v "*) echo "Error response from daemon: get $v: no such volume" >&2; exit 1 ;; esac
@@ -9813,6 +9815,97 @@ fn init_refuses_a_derived_name_two_directory_names_share() {
         "{stderr}"
     );
     assert!(!second.join(".devcontainer").exists());
+}
+
+/// #807: a started project whose directory is gone still holds its name while any of its volumes
+/// is on the host: init elsewhere is refused, with the volumes left and the command that removes
+/// them; docker not answering is refused too. With its volumes gone, the name is free.
+#[test]
+fn a_started_project_whose_directory_is_gone_holds_its_name_while_its_volumes_are_there() {
+    let f = fixture();
+    let first = f._tmp.path().join("old/app");
+    assert!(sgw(&f, &["init", first.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fresh_log(&f);
+    sgw(&f, &["recreate", "--no-unlock"])
+        .current_dir(&first)
+        .env("FAKE_WD", first.join(".devcontainer"))
+        .output()
+        .unwrap();
+    assert!(
+        log(&f).contains("BASEENV: DEVCONTAINER_ID=app \n"),
+        "{}",
+        log(&f)
+    );
+    let held_by = format!(
+        "the name app is held by the project this host started at {}",
+        first.canonicalize().unwrap().display()
+    );
+    std::fs::remove_dir_all(&first).unwrap();
+    let second = f._tmp.path().join("new/app");
+    let init = |envs: &[(&str, &str)]| {
+        let mut c = sgw(&f, &["init", second.to_str().unwrap()]);
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // every volume of its still there
+    let (ok, stderr) = init(&[("FAKE_VOLUMES_EXIST", "1")]);
+    assert!(!ok, "{stderr}");
+    assert!(
+        stderr.contains(&held_by) && stderr.contains("--name"),
+        "{stderr}"
+    );
+    for v in [
+        "gateway-data-app",
+        "sekimore-signing-app",
+        "sekimore-sidecars-app",
+        "sekimore-agent-keys-app",
+        "docker-store-app",
+        "mise-store-app",
+        "pnpm-store-app",
+        "claude-code-config-app",
+        "claude-code-commandhistory-app",
+    ] {
+        assert!(stderr.contains(&format!(" {v}")), "{v}: {stderr}");
+    }
+    assert!(stderr.contains("docker volume rm "), "{stderr}");
+    assert!(!second.join(".devcontainer").exists());
+    // one left: only it is named
+    let others = "sekimore-signing-app sekimore-sidecars-app sekimore-agent-keys-app \
+                  docker-store-app mise-store-app pnpm-store-app claude-code-config-app \
+                  claude-code-commandhistory-app";
+    let (ok, stderr) = init(&[("FAKE_VOLUMES_EXIST", "1"), ("FAKE_GONE", others)]);
+    assert!(!ok, "{stderr}");
+    assert!(
+        stderr.contains("(gateway-data-app)")
+            && stderr.contains("docker volume rm gateway-data-app\n"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
+    // docker not answering cannot say they are gone
+    let (ok, stderr) = init(&[("FAKE_VOLUMES_UNANSWERED", "1")]);
+    assert!(!ok, "{stderr}");
+    assert!(
+        stderr.contains(&held_by)
+            && stderr.contains("docker did not answer whether its volumes are still here"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
+    // its volumes removed: the name is free
+    let (ok, stderr) = init(&[]);
+    assert!(ok, "{stderr}");
+    assert!(std::fs::read_to_string(second.join(".devcontainer/.env"))
+        .unwrap()
+        .contains("DEVCONTAINER_ID=app\n"));
 }
 
 /// The file the host's record of the project at `root` is kept in.

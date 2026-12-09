@@ -717,16 +717,41 @@ fn volumes_adopt(
 /// #776: refuses `name` for the project at `root` when another project on this host has it: the
 /// host recorded it for another root (two directories of the same name, whose compose projects
 /// are named alike too), or the gateway's data volume it would name was made by another compose
-/// project. Docker not answering is not a refusal.
+/// project. Docker not answering is not a refusal, except for a started project whose directory
+/// is gone (#807): it holds the name while its volumes are there, and that is docker's to say.
 fn refuse_taken_name(root: &std::path::Path, name: &str) -> anyhow::Result<()> {
     use crate::i18n::tf;
-    if let Some(other) = super::hostkey::roots_with_id(root, name).first() {
-        anyhow::bail!(tf(
-            "sgw.init.name_recorded",
-            &[("name", name), ("other", other)]
-        ));
-    }
     let docker = Docker::new(root.join(".devcontainer"));
+    for other in super::hostkey::roots_with_id(root, name) {
+        if !other.gone {
+            anyhow::bail!(tf(
+                "sgw.init.name_recorded",
+                &[("name", name), ("other", &other.root)]
+            ));
+        }
+        let mut left = Vec::new();
+        for v in super::volumes::named_after(name) {
+            match super::volumes::exists(&docker, &v) {
+                Some(true) => left.push(v),
+                Some(false) => {}
+                None => anyhow::bail!(tf(
+                    "sgw.init.name_gone_unknown",
+                    &[("name", name), ("other", &other.root)]
+                )),
+            }
+        }
+        if !left.is_empty() {
+            anyhow::bail!(tf(
+                "sgw.init.name_gone_volumes",
+                &[
+                    ("name", name),
+                    ("other", &other.root),
+                    ("volumes", &left.join(", ")),
+                    ("cmd", &format!("docker volume rm {}", left.join(" "))),
+                ]
+            ));
+        }
+    }
     let volume = format!("gateway-data-{name}");
     let ours = project::devcontainer_project_name(
         &root
