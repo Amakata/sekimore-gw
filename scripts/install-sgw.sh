@@ -33,7 +33,7 @@ usage() {
   cat <<'EOF'
 Install sgw, the operator's tool for a sekimore-gw project (macOS on Apple silicon, Linux).
 
-  curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/vX.Y.Z/install.sh | sh -s -- --version X.Y.Z
+  curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/vX.Y.Z/install.sh | sh -s -- --version X.Y.Z
   … | sh -s -- --to DIR        another directory (--dir is the same; SGW_INSTALL_DIR too)
 
 sgw goes to /usr/local/bin, a directory only root can write, outside your home: on Docker
@@ -189,7 +189,7 @@ main() {
     if ! "$SUDO_BIN" -v; then
       echo "install-sgw: sudo could not ask for a password (no terminal here, or you may not use sudo). Run the same command again in a terminal, as a user who may use sudo, or as root" >&2
       if [ -n "$VERSION" ]; then
-        echo "  curl -q -fsSL --proto =https $BASE/download/v$VERSION/install.sh | sh -s --$ARGS" >&2
+        echo "  curl -q -fsSL --proto '=https' $BASE/download/v$VERSION/install.sh | sh -s --$ARGS" >&2
       fi
       exit 1
     fi

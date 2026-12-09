@@ -328,7 +328,7 @@ fn without_a_terminal_for_sudo_it_stops_with_the_command() {
     );
     // the script of that release, never latest/ (review H1), with curl reading no ~/.curlrc
     assert!(
-        said.contains("curl -q -fsSL --proto =https file:///")
+        said.contains("curl -q -fsSL --proto '=https' file:///")
             && said.contains("/download/v9.9.9/install.sh | sh -s -- --version 9.9.9"),
         "{said}"
     );
@@ -339,6 +339,48 @@ fn without_a_terminal_for_sudo_it_stops_with_the_command() {
         "{said}"
     );
     assert!(!f.home.join(".local").exists(), "{said}");
+}
+
+/// zsh (the macOS default shell) with EQUALS on expands a word that starts with `=` to the path
+/// of a command (`zsh: https not found`). Runs the printed install command through
+/// `zsh -c` with curl and sh stubbed (sh prints what curl wrote); returns success, stdout (one `ARG:` line per word curl
+/// got) and stderr. None when there is no zsh here.
+fn zsh_runs(line: &str) -> Option<(bool, String, String)> {
+    let script =
+        format!("setopt equals; curl() {{ printf 'ARG:%s\\n' \"$@\"; }}; sh() {{ cat; }}; {line}");
+    let out = Command::new("zsh").args(["-c", &script]).output().ok()?;
+    Some((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    ))
+}
+
+/// The command it prints parses in zsh: `--proto '=https'` is quoted (Issue #803).
+#[test]
+fn the_printed_command_parses_in_zsh() {
+    let f = Fixture::new(false, false);
+    f.root_owned_default();
+    let out = f.run(
+        &["--version", "9.9.9"],
+        "/usr/bin:/bin",
+        &[
+            ("SUDO_FAIL", "1"),
+            ("UNLOCK", f.default_dir.to_str().unwrap()),
+        ],
+    );
+    let said = text(&out);
+    let line = said
+        .lines()
+        .find(|l| l.trim_start().starts_with("curl -q"))
+        .unwrap_or_else(|| panic!("no curl line: {said}"))
+        .trim();
+    assert!(line.contains("--proto '=https'"), "{line}");
+    let Some((ok, stdout, stderr)) = zsh_runs(line) else {
+        return;
+    };
+    assert!(ok && !stderr.contains("not found"), "{stderr}");
+    assert!(stdout.contains("ARG:=https\n"), "{stdout}");
 }
 
 /// A digest that does not match, checked where the archive was written (root's staging

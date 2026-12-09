@@ -648,7 +648,7 @@ pub fn upgrading_url(version: &str, lang: &str) -> String {
 pub fn install_cmd(version: &str) -> String {
     let v = version.trim_start_matches('v');
     format!(
-        "curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{VERSION}/install.sh | sh -s -- --version {v}"
+        "curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v{VERSION}/install.sh | sh -s -- --version {v}"
     )
 }
 

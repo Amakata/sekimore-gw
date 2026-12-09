@@ -2575,11 +2575,24 @@ fn check_warns_when_sgw_is_where_it_can_be_replaced() {
         let v = env!("CARGO_PKG_VERSION");
         assert!(
             stderr.contains(&format!(
-                "  curl -q -fsSL --proto =https https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}\n"
+                "  curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v{v}/install.sh | sh -s -- --version {v}\n"
             )),
             "{stderr}"
         );
         assert!(!stderr.contains("latest/"), "{stderr}");
+        // zsh (EQUALS on) must not expand `=https`: the word is quoted (Issue #803)
+        let line = stderr
+            .lines()
+            .find(|l| l.trim_start().starts_with("curl -q"))
+            .unwrap();
+        let script = format!(
+            "setopt equals; curl() {{ printf 'ARG:%s\\n' \"$@\"; }}; sh() {{ cat; }}; {line}"
+        );
+        if let Ok(z) = Command::new("zsh").args(["-c", &script]).output() {
+            let zerr = String::from_utf8_lossy(&z.stderr);
+            assert!(z.status.success() && !zerr.contains("not found"), "{zerr}");
+            assert!(String::from_utf8_lossy(&z.stdout).contains("ARG:=https\n"));
+        }
         assert!(
             stderr.contains(&format!("  rm {}\n", exe.display())),
             "{stderr}"
