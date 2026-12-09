@@ -265,7 +265,9 @@ dev がマウントできるのは Docker Desktop が共有するもの（Settin
 
 - 設定は Docker Desktop のもので、この Mac のすべてのコンテナに効く。sgw だけのものではない
 - 共有したプロジェクトのフォルダには dev は届く。各プロジェクトの `.devcontainer` も
-- 一覧がホームを含むあいだ、`sgw check` と `sgw verify` が警告する。一覧は Docker Desktop の設定ファイル
+- 共有に残したものは dev が書ける: sgw は一覧のすべてのフォルダと、一覧によらず `/Volumes`、`/tmp`、
+  `/var/folders` をそう扱い、そこにあるプログラムは動かさない
+- 一覧がホームを含む・空・読めないあいだ、`sgw check` と `sgw verify` が警告する。一覧は Docker Desktop の設定ファイル
   （`~/Library/Group Containers/group.com.docker/settings-store.json`）から読む。このファイルはホームの中に
   あり dev が書き換えられるので、通ったことは目安で、証明ではない。一覧は Docker Desktop 自身で確かめる
 

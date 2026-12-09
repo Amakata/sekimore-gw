@@ -301,7 +301,9 @@ default list has `/Users`, so dev reaches your whole home (#814). Narrow it:
 
 - The setting is Docker Desktop's, for every container on this Mac, not only sgw's
 - dev still reaches the shared project folders, and with them each project's `.devcontainer`
-- `sgw check` and `sgw verify` warn while the list holds your home. They read it from Docker
+- Whatever stays shared is dev's to write: sgw judges every listed folder, and `/Volumes`, `/tmp` and
+  `/var/folders` whatever the list says, as such, and runs no program from there
+- `sgw check` and `sgw verify` warn while the list holds your home, is empty, or cannot be read. They read it from Docker
   Desktop's settings file (`~/Library/Group Containers/group.com.docker/settings-store.json`), which
   is in your home: dev can rewrite that file, so a pass there is a hint, not proof. Check the list
   in Docker Desktop itself

@@ -16,7 +16,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::i18n::tf;
+use crate::i18n::{t, tf};
 
 use super::docker_bin::{Compose, DockerBin, Judge};
 
@@ -149,17 +149,13 @@ fn desktop_settings_files(home: &Path) -> [PathBuf; 2] {
     [dir.join("settings-store.json"), dir.join("settings.json")]
 }
 
-/// What Docker Desktop shares with containers when its settings name nothing: the home's parent
-/// among them.
-const DESKTOP_DEFAULT_SHARES: &str = "/Users, /Volumes, /private, /tmp, /var/folders";
-
 /// #814: Docker Desktop's File sharing list, as its settings file says.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FileSharing {
     /// not a Mac: there is no such setting to read
     NotDesktop,
-    /// no settings file in any home (another engine, or Docker Desktop never started)
-    NoFile(PathBuf),
+    /// no settings file in any home; `desktop`: Docker Desktop is installed all the same
+    NoFile { file: PathBuf, desktop: bool },
     /// the file, and what it lists
     Listed(PathBuf, Vec<String>),
     /// the file sets no list: Docker Desktop shares its default
@@ -191,16 +187,35 @@ pub fn parse_file_sharing(text: &str) -> Result<Option<Vec<String>>, String> {
         .map(Some)
 }
 
+/// The device and inode of `p`, following links.
+fn file_id(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
+}
+
 /// The entries of `shares` that hold one of `homes`: the home itself or a directory above it.
+/// Compared by path, and by device and inode, so another spelling of the same directory (case on
+/// macOS, a link, a firmlink such as `/System/Volumes/Data/Users`) is caught as well.
 pub fn covering(shares: &[String], homes: &[PathBuf]) -> Vec<String> {
+    let above: Vec<(u64, u64)> = homes
+        .iter()
+        .flat_map(|h| {
+            let c = canon(h);
+            h.ancestors()
+                .chain(c.ancestors())
+                .filter_map(file_id)
+                .collect::<Vec<_>>()
+        })
+        .collect();
     shares
         .iter()
         .filter(|s| {
             let p = Path::new(s.as_str());
             p.is_absolute()
-                && homes
+                && (homes
                     .iter()
                     .any(|h| h.starts_with(p) || canon(h).starts_with(canon(p)))
+                    || file_id(p).is_some_and(|id| above.contains(&id)))
         })
         .cloned()
         .collect()
@@ -217,20 +232,40 @@ fn desktop_mac() -> bool {
     cfg!(target_os = "macos")
 }
 
+/// Whether Docker Desktop is installed: its app in `/Applications`, or its socket in a home. The
+/// tests choose (`SGW_TEST_DESKTOP_INSTALLED`: 1 or not).
+fn desktop_installed(homes: &[PathBuf]) -> bool {
+    #[cfg(feature = "test-hooks")]
+    if let Some(v) = std::env::var_os("SGW_TEST_DESKTOP_INSTALLED") {
+        return v == "1";
+    }
+    Path::new("/Applications/Docker.app").exists()
+        || homes
+            .iter()
+            .any(|h| h.join(".docker/run/docker.sock").exists())
+}
+
 /// The largest settings file read: Docker Desktop's is a few KiB.
 const SETTINGS_MAX: u64 = 1 << 20;
 
-/// A settings file's text. Only a regular file of a sane size: dev can write the home, and a
-/// FIFO there would hang `sgw check`, a link to `/dev/zero` fill memory.
+/// A settings file's text. Only a regular file of a sane size, never through a link: dev can
+/// write the home, and a FIFO there would hang `sgw check`, a link to `/dev/zero` fill memory.
 fn read_settings(file: &Path) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    // non-blocking, so opening a FIFO returns at once; a regular file reads as ever
+    // non-blocking, so opening a FIFO returns at once; a regular file reads as ever. O_NOFOLLOW:
+    // a link (broken or not) is refused rather than read where it points
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(file)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            if std::fs::symlink_metadata(file).is_ok_and(|m| m.file_type().is_symlink()) {
+                "a symbolic link".to_string()
+            } else {
+                e.to_string()
+            }
+        })?;
     let m = f.metadata().map_err(|e| e.to_string())?;
     if !m.is_file() {
         return Err("not a regular file".into());
@@ -245,7 +280,9 @@ fn read_settings(file: &Path) -> Result<String, String> {
     Ok(text)
 }
 
-/// #814: Docker Desktop's File sharing on this host, from the first home that has its settings.
+/// #814: Docker Desktop's File sharing on this host, from the first settings file there is. A
+/// file is there when anything is at its path, a broken link included: that is said as
+/// unreadable, never passed over for an older file.
 pub fn file_sharing(homes: &[PathBuf]) -> FileSharing {
     if !desktop_mac() {
         return FileSharing::NotDesktop;
@@ -256,15 +293,31 @@ pub fn file_sharing(homes: &[PathBuf]) -> FileSharing {
     let Some(file) = homes
         .iter()
         .flat_map(|h| desktop_settings_files(h))
-        .find(|f| f.exists())
+        .find(|f| std::fs::symlink_metadata(f).is_ok())
     else {
         let [current, _] = desktop_settings_files(first);
-        return FileSharing::NoFile(current);
+        return FileSharing::NoFile {
+            file: current,
+            desktop: desktop_installed(homes),
+        };
     };
     match read_settings(&file).and_then(|t| parse_file_sharing(&t)) {
         Ok(Some(list)) => FileSharing::Listed(file, list),
         Ok(None) => FileSharing::Default(file),
         Err(why) => FileSharing::Unreadable(file, why),
+    }
+}
+
+/// What the settings file lists, to judge paths by (#790's `Judge`): every entry is where dev
+/// can write. Empty when nothing was read.
+pub fn listed_shares(homes: &[PathBuf]) -> Vec<PathBuf> {
+    match file_sharing(homes) {
+        FileSharing::Listed(_, list) => list
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -285,57 +338,55 @@ pub fn file_sharing_said(sharing: &FileSharing, homes: &[PathBuf]) -> (Level, St
         .first()
         .map(|h| h.display().to_string())
         .unwrap_or_default();
-    let warn = |file: &Path, entries: &str| {
-        (
-            Level::Warn,
-            tf(
-                "sgw.exposure.file_sharing",
-                &[
-                    ("entries", entries),
-                    ("home", &home),
-                    ("file", &file.display().to_string()),
-                ],
-            ),
-        )
+    let fix = t("sgw.exposure.file_sharing_fix");
+    let warn = |key: &str, file: &Path, more: &[(&str, &str)]| {
+        let file = file.display().to_string();
+        let mut args = vec![("home", home.as_str()), ("file", file.as_str())];
+        args.extend_from_slice(more);
+        (Level::Warn, format!("{} {fix}", tf(key, &args)))
     };
     match sharing {
         FileSharing::NotDesktop => (
             Level::Skip,
             "not a Mac: Docker Desktop's File sharing is read on macOS".into(),
         ),
-        FileSharing::NoFile(f) => (
+        FileSharing::NoFile {
+            file,
+            desktop: true,
+        } => warn("sgw.exposure.file_sharing_nofile", file, &[]),
+        FileSharing::NoFile {
+            file,
+            desktop: false,
+        } => (
             Level::Skip,
             format!(
-                "no Docker Desktop settings at {} (another engine, or Docker Desktop not started yet)",
-                f.display()
+                "no Docker Desktop on this Mac (no /Applications/Docker.app, no settings at {})",
+                file.display()
             ),
         ),
-        FileSharing::Default(f) => warn(
-            f,
-            &format!("no list set, so Docker Desktop's default ({DESKTOP_DEFAULT_SHARES})"),
-        ),
-        FileSharing::Unreadable(f, why) => warn(
-            f,
-            &format!(
-                "a list sgw cannot read ({why}); Docker Desktop's default is {DESKTOP_DEFAULT_SHARES}"
-            ),
-        ),
+        FileSharing::Default(f) => warn("sgw.exposure.file_sharing_default", f, &[]),
+        FileSharing::Unreadable(f, why) => {
+            warn("sgw.exposure.file_sharing_unreadable", f, &[("why", why)])
+        }
+        // what Docker Desktop shares with an empty list is not known here
+        FileSharing::Listed(f, list) if list.is_empty() => {
+            warn("sgw.exposure.file_sharing_empty", f, &[])
+        }
         FileSharing::Listed(f, list) => {
             let hold = covering(list, homes);
             if !hold.is_empty() {
-                return warn(f, &hold.join(", "));
+                return warn(
+                    "sgw.exposure.file_sharing",
+                    f,
+                    &[("entries", &hold.join(", "))],
+                );
             }
-            let listed = if list.is_empty() {
-                "nothing".to_string()
-            } else {
-                list.join(", ")
-            };
             (
                 Level::Ok,
                 format!(
-                    "Docker Desktop shares {listed}, none of which holds your home {home}. Read \
-                     from {}, which is in your home and the dev container can write: a hint, not \
-                     proof",
+                    "Docker Desktop shares {}, none of which holds your home {home}. Read from {}, \
+                     which is in your home and the dev container can write: a hint, not proof",
+                    list.join(", "),
                     f.display()
                 ),
             )
@@ -524,6 +575,15 @@ mod tests {
         let big = t.path().join("big");
         std::fs::write(&big, vec![b' '; (SETTINGS_MAX + 1) as usize]).unwrap();
         assert!(read_settings(&big).unwrap_err().starts_with("larger than"));
+        // a link is not followed, whether it leads somewhere or nowhere
+        let ok = t.path().join("ok.json");
+        std::fs::write(&ok, "{}").unwrap();
+        for (name, to) in [("good", ok.clone()), ("broken", t.path().join("gone"))] {
+            let link = t.path().join(name);
+            std::os::unix::fs::symlink(&to, &link).unwrap();
+            assert_eq!(read_settings(&link), Err("a symbolic link".into()));
+        }
+        assert_eq!(read_settings(&ok), Ok("{}".into()));
     }
 
     /// #814: the home itself, or any directory above it, holds it; one inside it does not.
@@ -547,5 +607,14 @@ mod tests {
             covering(&shares, &homes),
             vec!["/", "/Users", "/Users/", "/Users/me"]
         );
+        // another name for a directory above the home (a link here; a firmlink or another case
+        // on a Mac) holds it too: compared by device and inode
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("Users/me");
+        std::fs::create_dir_all(&home).unwrap();
+        let other = t.path().join("Data-Users");
+        std::os::unix::fs::symlink(t.path().join("Users"), &other).unwrap();
+        let other = other.display().to_string();
+        assert_eq!(covering(std::slice::from_ref(&other), &[home]), vec![other]);
     }
 }
