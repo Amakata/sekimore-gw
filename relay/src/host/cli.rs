@@ -363,6 +363,21 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
     if let Cmd::SelfUpdate { version } = &cli.cmd {
         return super::selfupdate::run(version.as_deref());
     }
+    // #818: nor starting the host's record over: a directory made again where a project was
+    // (`sgw init` refused for its record) has no compose file yet. The project's root when one
+    // is found, else the directory named or the current one
+    if let Cmd::RecordReset { yes } = &cli.cmd {
+        use anyhow::Context as _;
+        let root = match project::discover(cli.project.as_deref(), &cwd, env) {
+            Ok(p) => p.root,
+            Err(_) => {
+                let dir = cli.project.clone().unwrap_or_else(|| cwd.clone());
+                dir.canonicalize()
+                    .with_context(|| format!("{}", dir.display()))?
+            }
+        };
+        return record_reset(&root, *yes, cli.no_tty);
+    }
     let proj = project::discover(cli.project.as_deref(), &cwd, env)?;
     let docker = Docker::new(proj.compose_dir.clone());
     let no_tty = cli.no_tty;
@@ -535,7 +550,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         PluginInstall { spec, as_ } => super::plugins::install(&proj.root, &spec, as_.as_deref()),
         PluginList => super::plugins::list(&proj.root),
         PluginRemove { instance } => super::plugins::remove(&proj.root, &instance),
-        RecordReset { yes } => record_reset(&proj.root, yes, no_tty),
+        RecordReset { .. } => unreachable!("run before the project is found"),
         Port {
             service,
             container_port,

@@ -606,7 +606,12 @@ pub fn record_state(root: &Path) -> RecordState {
     }
     let key = match key(root, false) {
         Ok(Some(k)) => k,
-        Ok(None) => return RecordState::Bad,
+        Ok(None) => {
+            return match newest {
+                Some(n) => said("sgw.hostkey.record_unsigned", 0, n),
+                None => RecordState::Bad,
+            }
+        }
         // a Keychain that did not answer says nothing of the record
         Err(e) => return RecordState::Unread(format!("{e:#}")),
     };
@@ -615,7 +620,13 @@ pub fn record_state(root: &Path) -> RecordState {
         (None, Some(n)) => said("sgw.hostkey.record_unsigned", 0, n),
         (None, None) => RecordState::Bad,
         (Some(r), Some(n)) if r.seq < n => said("sgw.hostkey.record_stale", r.seq, n),
-        // one above is a save whose count the Keychain did not take: the next save puts it there
+        // one above is a save whose count the Keychain did not take: the count is put there now,
+        // or the record it was saved over could be put back and match it
+        (Some(r), n) if r.seq > n.unwrap_or(0) => match set_newest_seq(root, r.seq) {
+            Ok(kept) if kept > r.seq => said("sgw.hostkey.record_stale", r.seq, kept),
+            Ok(_) => RecordState::Good(r),
+            Err(e) => RecordState::Unread(format!("{e:#}")),
+        },
         (Some(r), _) => RecordState::Good(r),
     }
 }
@@ -761,7 +772,15 @@ fn save_locked(root: &Path, mut r: Record) -> anyhow::Result<()> {
     refuse_link(&path)?;
     let tmp = private_tmp(&path, text.as_bytes())?;
     std::fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))?;
-    set_newest_seq(root, seq)
+    let kept = set_newest_seq(root, seq)?;
+    if kept != seq {
+        // another count above this save's: never read here under the lock, but never lowered
+        bail!(tf(
+            "sgw.hostkey.seq_not_stored",
+            &[("error", &format!("it holds {kept}"))]
+        ));
+    }
+    Ok(())
 }
 
 /// #818: `sgw record reset`: the record of the project at `root` started over, empty, counted
@@ -769,12 +788,17 @@ fn save_locked(root: &Path, mut r: Record) -> anyhow::Result<()> {
 /// confirmed again (`sgw update --apply`, `sgw plugin install`, `sgw volumes adopt`).
 pub fn reset_record(root: &Path) -> anyhow::Result<()> {
     let _lock = lock_record(root)?;
-    // a record whose count is above the Keychain's (a save whose count it did not take) is
-    // counted above too
+    forget_newest(root);
+    // counted from now (in milliseconds), and above the record there: a copy saved while the
+    // Keychain did not take its count, kept away by dev, is below it too
     let dir = safe_dir(root)?;
-    let seq = key(root, false)?
+    let there = key(root, false)?
         .and_then(|k| signed_record(&k, root, &record_path(&dir, root)))
         .map_or(0, |r| r.seq);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let seq = there.max(now);
     save_locked(
         root,
         Record {
@@ -806,6 +830,15 @@ pub fn update_record(root: &Path, change: impl FnOnce(&mut Record)) -> anyhow::R
     if was.as_ref() == Some(&r) {
         return Ok(());
     }
+    // the count read again under the lock: another sgw may have saved since this run read it,
+    // and a record put back since would be saved over as if it were the newest
+    forget_newest(root);
+    if newest_seq(root)?.is_some_and(|n| was.as_ref().map_or(0, |w| w.seq) < n) {
+        match record_state(root) {
+            RecordState::Unread(e) => bail!(e),
+            _ => bail!(crate::i18n::t("sgw.hostkey.record_changed")),
+        }
+    }
     save_locked(root, r)
 }
 
@@ -828,19 +861,26 @@ fn newest_seq(root: &Path) -> anyhow::Result<Option<u64>> {
     Ok(n)
 }
 
-/// #818: `seq` kept in the Keychain as the newest count of the record of the project at `root`.
-fn set_newest_seq(root: &Path, seq: u64) -> anyhow::Result<()> {
+/// #818: `seq` kept in the Keychain as the newest count of the record of the project at `root`,
+/// unless it holds a higher one. Returns the count it holds.
+fn set_newest_seq(root: &Path, seq: u64) -> anyhow::Result<u64> {
     let Store::Keychain(program) = store() else {
-        return Ok(());
+        return Ok(seq);
     };
     let id = record_id(root);
-    keychain_set_seq(
+    let kept = keychain_set_seq(
         &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
         &id,
         seq,
     )?;
-    newest_seen().insert((program, id), Some(seq));
-    Ok(())
+    newest_seen().insert((program, id), Some(kept));
+    Ok(kept)
+}
+
+/// #818: the count this run read for the project at `root` is read again at the next ask.
+fn forget_newest(root: &Path) {
+    let id = record_id(root);
+    newest_seen().retain(|(_, i), _| *i != id);
 }
 
 type Seen = BTreeMap<(PathBuf, String), Option<u64>>;
@@ -884,8 +924,12 @@ fn keychain_seq(run: Run, id: &str) -> anyhow::Result<Option<u64>> {
 }
 
 /// #818: keeps `seq` as the Keychain's count for the record `id` (`-U`: the item is replaced),
-/// down `security -i`'s stdin, and reads it back: `-i` says nothing by its exit.
-fn keychain_set_seq(run: Run, id: &str, seq: u64) -> anyhow::Result<()> {
+/// down `security -i`'s stdin, and reads it back: `-i` says nothing by its exit. A count it holds
+/// already at or above `seq` is left: the count never goes down. Returns the count it holds.
+fn keychain_set_seq(run: Run, id: &str, seq: u64) -> anyhow::Result<u64> {
+    if let Some(held) = keychain_seq(run, id)?.filter(|h| *h >= seq) {
+        return Ok(held);
+    }
     let line = format!(
         "add-generic-password -U -s {RECORDS_SERVICE} -a {id} -T {SECURITY} -w {seq} {LOGIN_KEYCHAIN}\n"
     );
@@ -893,7 +937,7 @@ fn keychain_set_seq(run: Run, id: &str, seq: u64) -> anyhow::Result<()> {
         |error: &str| anyhow::anyhow!(tf("sgw.hostkey.seq_not_stored", &[("error", error)]));
     let a = run(&["-i"], Some(line.as_bytes())).map_err(|e| not_kept(&format!("security: {e}")))?;
     match keychain_seq(run, id)? {
-        Some(n) if n == seq => Ok(()),
+        Some(n) if n == seq => Ok(n),
         _ => Err(not_kept(&said(&a))),
     }
 }

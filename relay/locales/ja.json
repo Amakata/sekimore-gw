@@ -828,6 +828,7 @@
   "sgw.hostkey.seq_unavailable": "macOS の Keychain から、このプロジェクトの記録の番号を読めない（{error}）。Keychain がロックされているか、このセッションでは尋ねられない（SSH など）か、security を動かせない。記録は何も信用しない。Keychain を解錠する（security unlock-keychain）か、Mac 本体のセッションで sgw を動かして、もう一度実行する",
   "sgw.hostkey.seq_bad": "macOS の Keychain の項目 {service} / {account} が sgw の番号ではない。記録は何も信用しない。項目を消して（security delete-generic-password -s {service} -a {account}）、sgw record reset を実行する",
   "sgw.hostkey.seq_not_stored": "macOS の Keychain に、このプロジェクトの記録の番号を保存できない（{error}）。記録は保存した。Keychain が解錠されているか確かめて（security unlock-keychain）もう一度実行する",
+  "sgw.hostkey.record_changed": "このコマンドの実行中に、別の sgw がこのホストのプロジェクトの記録を保存した。何も保存していない。コマンドをもう一度実行する",
   "sgw.local.not_written_here": "このホストで sgw が書いたものと違う（{files}）。Rebuild Container はそのまま使う。sgw update --apply で書き直す",
   "sgw.local.drift": "{file} が devcontainer.json を作ったあとで変わった: sgw update --apply で devcontainer.json を作り直し、Rebuild Container する",
   "sgw.local.compose_missing": "devcontainer.json が {file} を挙げているが無く、Dev Containers はそこで止まる: sgw update --apply が書く",

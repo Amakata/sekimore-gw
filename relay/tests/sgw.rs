@@ -12483,7 +12483,8 @@ fn a_record_put_back_or_deleted_is_refused_until_the_host_starts_it_over() {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stdout.contains("The record was started over."), "{stdout}");
     let reset = std::fs::read(&file).unwrap();
-    assert_eq!(seq_of(&reset), seq_of(&installed) + 1);
+    // counted from the time: above any copy saved while the Keychain did not take its count
+    assert!(seq_of(&reset) > 1_700_000_000_000, "{}", seq_of(&reset));
     assert_eq!(seq_of(&reset), newest());
     let (_, _, stderr) = on_mac(&f, &["check"]);
     assert!(
@@ -12521,6 +12522,34 @@ fn a_record_put_back_or_deleted_is_refused_until_the_host_starts_it_over() {
     assert_eq!(code, Some(0), "{stderr}");
 }
 
+/// #818: a directory made again where a project was has no compose file yet: `sgw init` there is
+/// refused for the record, and `sgw record reset` runs there all the same.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_record_is_started_over_in_a_directory_with_no_project_yet() {
+    let f = fixture();
+    init_on_mac(&f);
+    let file = record_file_of(&f, &f.project);
+    std::fs::remove_dir_all(&f.project).unwrap();
+    std::fs::create_dir(&f.project).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let p = f.project.to_str().unwrap();
+    let (code, _, stderr) = on_mac(&f, &["init", p]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is gone, but sgw saved one here"),
+        "{stderr}"
+    );
+    let (code, stdout, stderr) = on_mac(&f, &["record", "reset", "--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains(&format!("This starts this host's record of {p} over")),
+        "{stdout}"
+    );
+    let (code, _, stderr) = on_mac(&f, &["init", p]);
+    assert_eq!(code, Some(0), "{stderr}");
+}
+
 /// #818: a Keychain that cannot answer for the count stops what reads or saves the record, as
 /// for the key; one that does not keep the count fails the save, and the record saved is still
 /// believed (its count is above the Keychain's) until the next save puts the count there.
@@ -12554,6 +12583,22 @@ fn a_keychain_that_cannot_keep_the_count_fails_safe() {
     );
     let saved = std::fs::read(&file).unwrap();
     assert_eq!(seq_of(&saved), seq_of(&before) + 1);
+    // the same command again saves nothing, and the record's count is put in the Keychain as it
+    // is read: the record from before the install put back is refused
+    let (code, _, stderr) = on_mac(&f, &["plugin", "install", "jira"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    std::fs::write(&file, &before).unwrap();
+    let (code, _, stderr) = on_mac(&f, &["plugin", "remove", "jira"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "is older (count {}) than the one sgw last saved here (count {}, kept in the Keychain)",
+            seq_of(&before),
+            seq_of(&saved)
+        )),
+        "{stderr}"
+    );
+    std::fs::write(&file, &saved).unwrap();
     let (code, _, stderr) = on_mac(&f, &["plugin", "remove", "jira"]);
     assert_eq!(code, Some(0), "{stderr}");
     let held = std::fs::read_dir(f._tmp.path().join("keychain.records"))
