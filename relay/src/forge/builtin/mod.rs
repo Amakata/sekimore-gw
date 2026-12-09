@@ -1468,7 +1468,7 @@ mod tests {
             let d = describe(b, "anyname");
             // #743: both schemas are in the subset the gateway reads
             crate::forge::schema::check(d.config_schema.as_ref().unwrap()).unwrap();
-            crate::forge::schema::check(d.target_schema.as_ref().expect(k)).unwrap();
+            crate::forge::schema::check_target(d.target_schema.as_ref().expect(k)).unwrap();
             let declared: Vec<String> = b.resources().iter().map(|s| s.to_string()).collect();
             crate::forge::command::check_describe_for(&d, "anyname", &declared, Some(*k)).unwrap();
             assert!(d.guide.contains("untrusted"), "{}", d.guide);

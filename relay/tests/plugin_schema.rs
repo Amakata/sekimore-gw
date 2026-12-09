@@ -287,6 +287,22 @@ async fn a_schema_the_gateway_cannot_read_refuses_the_plugin() {
         said.contains("its config_schema /properties/timezone/format: \"format\" is not a keyword the gateway reads"),
         "{said}"
     );
+    // a secret outside the credentials would have the operator write it into config.yml, which
+    // dev reads: the plugin is refused, and the setting never sent
+    let (code, said, seen) = ping("      api_secret: hunter2\n", "", |d| {
+        d["config_schema"]["properties"]["api_secret"] =
+            json!({"type": "string", "x-sekimore-secret": true});
+    })
+    .await;
+    assert_eq!(code, 503, "{said}");
+    assert!(
+        said.contains(
+            "its config_schema /properties/api_secret/x-sekimore-secret: only a credential"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(seen.is_empty());
 }
 
 /// `builtin:` (and a sidecar of one's own) takes no setting the gateway does not know: refused

@@ -45,10 +45,18 @@ const ANNOTATIONS: &[&str] = &[
     "description",
     "default",
     "examples",
-    // a secret's value (never shown back); the title in other languages (`{"ja": …}`)
-    "x-sekimore-secret",
+    // the title in other languages (`{"ja": …}`)
     "x-sekimore-title",
 ];
+
+/// A setting whose value is a secret: only a credential, whose value in config.yml is a reference
+/// to the secret store (`"{jira/token}"`). Anywhere else it would have the operator write the
+/// secret itself into config.yml, which dev can read.
+pub const SECRET: &str = "x-sekimore-secret";
+
+/// The longest error the gateway says of a value, in characters, and how many it says.
+const ERROR_MAX: usize = 300;
+const ERRORS_MAX: usize = 10;
 
 /// A string setting that names a host the plugin reaches: it has to be an `https-relay` domain.
 pub const HOST: &str = "x-sekimore-host";
@@ -63,17 +71,65 @@ const MAX_DEPTH: usize = 32;
 /// The largest compiled `pattern`, in bytes (the regex crate's size limit).
 const PATTERN_SIZE: usize = 1 << 16;
 
-/// Whether `schema` is one the gateway reads: the subset, objects closed, patterns that compile.
-/// The error names where in the schema.
+/// Whether `schema` (an instance's settings) is one the gateway reads: the subset, objects
+/// closed, patterns that compile, secrets only among the credentials. The error names where in the
+/// schema.
 pub fn check(schema: &Value) -> Result<(), String> {
+    check_as(schema, true)
+}
+
+/// [`check`] for a target's settings, which hold no credential: no setting is a secret.
+pub fn check_target(schema: &Value) -> Result<(), String> {
+    check_as(schema, false)
+}
+
+fn check_as(schema: &Value, credentials: bool) -> Result<(), String> {
     // the settings are a map: one the schema leaves open would take any key
     if schema.get("type") != Some(&Value::String("object".into())) {
         return Err("/: the settings' schema is type: object".into());
     }
-    check_at(schema, "", 0)
+    check_at(
+        schema,
+        "",
+        0,
+        Ctx {
+            credentials,
+            in_if: false,
+        },
+    )
 }
 
-fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
+#[derive(Clone, Copy)]
+struct Ctx {
+    /// a secret may be marked under `/properties/credentials/`
+    credentials: bool,
+    /// inside an `if`: a value there is tested, not taken, so a host mark would check nothing
+    in_if: bool,
+}
+
+/// Whether the schema at `at` describes a credential: `/properties/credentials/…`, reached from
+/// the top through `allOf` / `then` / `else` only.
+fn under_credentials(at: &str) -> bool {
+    let mut rest = at;
+    loop {
+        if let Some(r) = rest
+            .strip_prefix("/then")
+            .or_else(|| rest.strip_prefix("/else"))
+        {
+            rest = r;
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("/allOf/") {
+            rest = r.trim_start_matches(|c: char| c.is_ascii_digit());
+            continue;
+        }
+        break;
+    }
+    rest.starts_with("/properties/credentials/")
+}
+
+fn check_at(s: &Value, at: &str, depth: usize, ctx: Ctx) -> Result<(), String> {
+    let node = at;
     let here = || if at.is_empty() { "/" } else { at };
     if depth > MAX_DEPTH {
         return Err(format!("{}: nested deeper than {MAX_DEPTH}", here()));
@@ -86,9 +142,25 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
         if ANNOTATIONS.contains(&k.as_str()) {
             continue;
         }
+        if k == SECRET {
+            if v != &Value::Bool(true) {
+                return Err(format!("{at}: true or absent"));
+            }
+            if !(ctx.credentials && under_credentials(node)) {
+                return Err(format!(
+                    "{at}: only a credential (/properties/credentials/…) is a secret: its value in config.yml is a reference to the secret store; any other setting is written there as it is, where dev can read it"
+                ));
+            }
+            continue;
+        }
         if k == HOST {
             if v != &Value::Bool(true) {
                 return Err(format!("{at}: true or absent"));
+            }
+            if ctx.in_if {
+                return Err(format!(
+                    "{at}: not inside if: a value there is tested, not taken"
+                ));
             }
             // a host is a string; on anything else the mark would check nothing
             if o.get("type") != Some(&Value::String("string".into())) {
@@ -126,7 +198,7 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
                     return Err(format!("{at}: a map of schemas"));
                 };
                 for (name, p) in ps {
-                    check_at(p, &format!("{at}/{}", pointer_escape(name)), depth + 1)?;
+                    check_at(p, &format!("{at}/{}", pointer_escape(name)), depth + 1, ctx)?;
                 }
             }
             "required" => {
@@ -139,7 +211,7 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
             }
             "additionalProperties" => {
                 if !v.is_boolean() {
-                    check_at(v, &at, depth + 1)?;
+                    check_at(v, &at, depth + 1, ctx)?;
                 }
             }
             "enum" => {
@@ -152,15 +224,12 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
                     return Err(format!("{at}: a regular expression"));
                 };
                 // the regex crate's message quotes the pattern over several lines: not shown
-                regex::RegexBuilder::new(p)
-                    .size_limit(PATTERN_SIZE)
-                    .build()
-                    .map_err(|_| {
-                        format!(
-                            "{at}: {} does not compile as a regular expression (Rust regex syntax)",
-                            quoted(p)
-                        )
-                    })?;
+                compiled(p).ok_or_else(|| {
+                    format!(
+                        "{at}: {} does not compile as a regular expression (Rust regex syntax)",
+                        quoted(p)
+                    )
+                })?;
             }
             "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => {
                 if !v.is_number() {
@@ -177,13 +246,14 @@ fn check_at(s: &Value, at: &str, depth: usize) -> Result<(), String> {
                     return Err(format!("{at}: true or false"));
                 }
             }
-            "items" | "if" | "then" | "else" => check_at(v, &at, depth + 1)?,
+            "if" => check_at(v, &at, depth + 1, Ctx { in_if: true, ..ctx })?,
+            "items" | "then" | "else" => check_at(v, &at, depth + 1, ctx)?,
             "allOf" => {
                 let Some(xs) = v.as_array().filter(|xs| !xs.is_empty()) else {
                     return Err(format!("{at}: a list of schemas"));
                 };
                 for (i, x) in xs.iter().enumerate() {
-                    check_at(x, &format!("{at}/{i}"), depth + 1)?;
+                    check_at(x, &format!("{at}/{i}"), depth + 1, ctx)?;
                 }
             }
             // "const" takes any value
@@ -219,10 +289,51 @@ pub fn validate(schema: &Value, value: &Value) -> Result<Checked, Vec<String>> {
     let mut errors = Vec::new();
     walk(schema, value, "", &mut out, &mut errors);
     if errors.is_empty() {
-        Ok(out)
-    } else {
-        Err(errors)
+        return Ok(out);
     }
+    // what reaches the operator's terminal and the agent stays short
+    let n = errors.len();
+    let mut shown: Vec<String> = errors
+        .into_iter()
+        .take(ERRORS_MAX)
+        .map(|e| {
+            if e.chars().count() > ERROR_MAX {
+                format!("{}…", e.chars().take(ERROR_MAX).collect::<String>())
+            } else {
+                e
+            }
+        })
+        .collect();
+    if n > ERRORS_MAX {
+        shown.push(format!("and {} more", n - ERRORS_MAX));
+    }
+    Err(shown)
+}
+
+/// The most patterns kept compiled.
+const PATTERNS_KEPT: usize = 1024;
+
+/// `pattern` compiled, once: [`check`] compiles each, and [`validate`] finds it here.
+fn compiled(p: &str) -> Option<std::sync::Arc<regex::Regex>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static KEPT: OnceLock<Mutex<HashMap<String, Arc<regex::Regex>>>> = OnceLock::new();
+    let kept = KEPT.get_or_init(Mutex::default);
+    if let Some(r) = kept.lock().unwrap_or_else(|e| e.into_inner()).get(p) {
+        return Some(r.clone());
+    }
+    let r = Arc::new(
+        regex::RegexBuilder::new(p)
+            .size_limit(PATTERN_SIZE)
+            .build()
+            .ok()?,
+    );
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if kept.len() >= PATTERNS_KEPT {
+        kept.clear();
+    }
+    kept.insert(p.to_string(), r.clone());
+    Some(r)
 }
 
 fn walk(s: &Value, v: &Value, at: &str, out: &mut Checked, errors: &mut Vec<String>) {
@@ -299,10 +410,7 @@ fn walk(s: &Value, v: &Value, at: &str, out: &mut Checked, errors: &mut Vec<Stri
         }
         if let Some(p) = o.get("pattern").and_then(Value::as_str) {
             // compiled once by `check`; a schema that did not pass it is not walked
-            let ok = regex::RegexBuilder::new(p)
-                .size_limit(PATTERN_SIZE)
-                .build()
-                .is_ok_and(|r| r.is_match(text));
+            let ok = compiled(p).is_some_and(|r| r.is_match(text));
             if !ok {
                 fail(
                     errors,
@@ -600,6 +708,23 @@ mod tests {
                 "/properties/a/x-sekimore-host: only beside type: string",
             ),
             (one(json!(true)), "/properties/a: a schema is an object"),
+            // a secret anywhere but a credential would be written into config.yml as it is
+            (
+                one(json!({"type": "string", "x-sekimore-secret": true})),
+                "/properties/a/x-sekimore-secret: only a credential",
+            ),
+            (
+                json!({"type": "object", "additionalProperties": false, "properties": {"a": {"type": "object", "additionalProperties": false,
+                    "properties": {"credentials": {"type": "object", "additionalProperties": {"type": "string", "x-sekimore-secret": true}}}}}}),
+                "only a credential",
+            ),
+            // a host is taken, never only tested
+            (
+                json!({"type": "object", "additionalProperties": false,
+                    "if": {"additionalProperties": true, "properties": {"a": {"type": "string", "x-sekimore-host": true}}},
+                    "then": {"additionalProperties": true}}),
+                "/if/properties/a/x-sekimore-host: not inside if",
+            ),
             (json!(true), "/: the settings' schema is type: object"),
             (json!({}), "/: the settings' schema is type: object"),
             (
@@ -616,6 +741,33 @@ mod tests {
             deep = json!({"items": deep});
         }
         assert!(check(&one(deep)).unwrap_err().contains("nested deeper"));
+        // credentials are secrets, at the top and by deployment; a target has none
+        let creds = json!({"type": "object", "additionalProperties": false,
+            "properties": {"credentials": {"type": "object", "additionalProperties": false,
+                "properties": {"token": {"type": "string", "x-sekimore-secret": true}}}},
+            "allOf": [{"if": {"additionalProperties": true}, "then": {"additionalProperties": true,
+                "properties": {"credentials": {"type": "object", "additionalProperties": {"type": "string", "x-sekimore-secret": true}}}}}]});
+        check(&creds).unwrap();
+        assert!(check_target(&creds)
+            .unwrap_err()
+            .contains("only a credential"));
+    }
+
+    /// What the gateway says of a value stays short, however many errors.
+    #[test]
+    fn errors_are_capped() {
+        let s = json!({"type": "object", "additionalProperties": false, "properties": {}});
+        let mut v = serde_json::Map::new();
+        for i in 0..20 {
+            v.insert(format!("{}{i}", "k".repeat(400)), json!(1));
+        }
+        let e = validate(&s, &Value::Object(v)).unwrap_err();
+        assert_eq!(e.len(), ERRORS_MAX + 1);
+        assert_eq!(e.last().unwrap(), "and 10 more");
+        assert!(
+            e.iter().all(|x| x.chars().count() <= ERROR_MAX + 1),
+            "{e:?}"
+        );
     }
 
     #[test]
