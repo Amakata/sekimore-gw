@@ -48,7 +48,10 @@ keeps its name: `init --force` keeps `.env`, and `update` never writes it. Chang
 before the first start: the host records the one sgw's files were first read with (below), and
 a later change shows as a change to the gateway's volumes. `sgw verify` and `sgw check` warn when
 a volume of the gateway's or dev's was made by another compose project, a volume shared on purpose
-(`external: true` in compose.local.yml) included. A project this host has started keeps the name it
+(`external: true` in compose.local.yml) included, in one warning. After the project's directory was
+renamed, its volumes carry the old compose project: `sgw volumes adopt` records on this host that
+they are this project's (in the host's signed record, out of dev's reach), and the warning stays away
+until a volume's label changes or another compose project's containers mount it. A project this host has started keeps the name it
 recorded: `sgw init` over it with a new `.env` writes that name, not a derived one or `--name`.
 With no `DEVCONTAINER_ID` in `.env`, compose stops rather than name the volumes `gateway-data-`.
 

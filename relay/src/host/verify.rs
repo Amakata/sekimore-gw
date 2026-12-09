@@ -1513,15 +1513,24 @@ fn volumes_own(ctx: &mut Ctx) -> anyhow::Result<()> {
         ));
         return Ok(());
     }
-    // English, as every item here says it (the module's note); `sgw check` says the same in the
-    // person's language (`volumes::said`)
-    for f in &foreign {
-        ctx.warn(&format!(
-            "volume {} was made by compose project {}, not by this one ({project}){}. Either another project with the same DEVCONTAINER_ID uses it too, or this project's directory was renamed since (then it is this project's own). The name is DEVCONTAINER_ID in .devcontainer/.env; this host keeps the one it first started with, and moving a started project to a name of its own is not supported yet (sekimore-gw #791)",
-            f.volume,
-            f.owner,
-            if f.gateway_data { ": it holds the gateway's data" } else { "" }
+    let all = foreign.len();
+    // #806: the record is read only when there is something to compare it with
+    let adopted = super::volumes::adopted(&ctx.project.root);
+    let pending = super::volumes::pending(foreign, &adopted, |v| {
+        super::volumes::users(ctx.docker, v, &project)
+    });
+    if pending.is_empty() {
+        ctx.ok(&format!(
+            "{all} made by another compose project than {project}, adopted on this host (sgw volumes adopt)"
         ));
+        return Ok(());
+    }
+    // English, as every item here says it (the module's note); `sgw check` says the same in the
+    // person's language
+    let said = super::volumes::said("en", &project, &pending);
+    if let Some((head, rest)) = said.split_first() {
+        ctx.warn(head);
+        ctx.detail(&rest.join("\n"));
     }
     Ok(())
 }

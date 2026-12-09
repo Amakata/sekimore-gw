@@ -490,6 +490,11 @@ pub struct Record {
     /// is signed as it was
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<ApprovedConfig>,
+    /// #806: the volumes another compose project made that the person said are this project's
+    /// (`sgw volumes adopt`), each with the project its label named then. Left out when none, so
+    /// a record from before is signed as it was
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adopted_volumes: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -647,6 +652,7 @@ mod tests {
             ..Record::default()
         };
         assert!(!serde_json::to_string(&r).unwrap().contains("config"));
+        assert!(!serde_json::to_string(&r).unwrap().contains("adopted"));
     }
 
     #[test]

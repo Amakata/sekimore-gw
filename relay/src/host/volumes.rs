@@ -6,6 +6,14 @@
 //! socket and sidecar sockets. Compose labels a volume it creates with its project
 //! (`com.docker.compose.project`), and the running containers with theirs; a volume whose label
 //! names another project than the container mounting it is one of those.
+//!
+//! #806: a project whose directory was renamed has the same: its volumes carry the compose
+//! project of the old name. `sgw volumes adopt` records them, with the label seen, in the host's
+//! signed record (`hostkey::Record::adopted_volumes`), out of dev's reach; check and verify then
+//! say nothing of them until their label changes or another compose project's containers mount
+//! them.
+
+use std::collections::BTreeMap;
 
 use serde_json::Value;
 
@@ -107,22 +115,125 @@ pub fn owner(docker: &Docker, name: &str) -> Option<String> {
     (c.code == 0).then(|| owner_of(&c.stdout)).flatten()
 }
 
-/// The line `sgw check` prints for each, in the person's language.
-pub fn said(project: &str, f: &Foreign) -> String {
-    let gateway = if f.gateway_data {
-        crate::i18n::t("sgw.volumes.foreign_gateway")
-    } else {
-        String::new()
+/// The compose projects other than `ours` with a container (running or not) that mounts
+/// `volume`. Empty when docker cannot say.
+pub fn users(docker: &Docker, volume: &str, ours: &str) -> Vec<String> {
+    let args: Vec<String> = [
+        "ps",
+        "-a",
+        "--filter",
+        &format!("volume={volume}"),
+        "--format",
+        &format!("{{{{.Label \"{PROJECT_LABEL}\"}}}}"),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let Ok(c) = docker.run_capture(&args, None) else {
+        return Vec::new();
     };
-    crate::i18n::tf(
-        "sgw.volumes.foreign",
-        &[
-            ("volume", &f.volume),
-            ("owner", &f.owner),
-            ("project", project),
-            ("gateway", &gateway),
-        ],
-    )
+    if c.code != 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = c
+        .stdout
+        .lines()
+        .map(str::trim)
+        // a container compose did not make (sgw's own one-shot ones) has no project
+        .filter(|p| !p.is_empty() && *p != "<no value>" && *p != ours)
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// A foreign volume still to be said, with the other compose projects whose containers mount it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    pub foreign: Foreign,
+    pub users: Vec<String>,
+}
+
+/// The foreign volumes to warn about: all but those adopted with the label they carry now, unless
+/// another compose project's containers mount them (then they are shared, adopted or not).
+pub fn pending(
+    foreign: Vec<Foreign>,
+    adopted: &BTreeMap<String, String>,
+    users: impl Fn(&str) -> Vec<String>,
+) -> Vec<Pending> {
+    foreign
+        .into_iter()
+        .filter_map(|f| {
+            let users = users(&f.volume);
+            let quiet = users.is_empty() && adopted.get(&f.volume) == Some(&f.owner);
+            (!quiet).then_some(Pending { foreign: f, users })
+        })
+        .collect()
+}
+
+/// The volumes adopted on this host for the project at `root`: none when its record cannot be
+/// read or does not hold (then everything is said).
+pub fn adopted(root: &std::path::Path) -> BTreeMap<String, String> {
+    super::hostkey::load_record(root)
+        .map(|r| r.adopted_volumes)
+        .unwrap_or_default()
+}
+
+/// What check (the person's language) and verify (`en`) say of `pending`: a heading, a line for
+/// each volume, then what to do. Empty when there is nothing to say.
+pub fn said(lang: &str, project: &str, pending: &[Pending]) -> Vec<String> {
+    use crate::i18n::t_in;
+    let fill = |key: &str, vars: &[(&str, &str)]| {
+        vars.iter().fold(t_in(lang, key), |s, (k, v)| {
+            s.replace(&format!("{{{k}}}"), v)
+        })
+    };
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![fill("sgw.volumes.foreign_head", &[("project", project)])];
+    for p in pending {
+        let gateway = if p.foreign.gateway_data {
+            t_in(lang, "sgw.volumes.foreign_gateway")
+        } else {
+            String::new()
+        };
+        let users = if p.users.is_empty() {
+            String::new()
+        } else {
+            fill(
+                "sgw.volumes.foreign_users",
+                &[("users", &p.users.join(", "))],
+            )
+        };
+        out.push(fill(
+            "sgw.volumes.foreign_item",
+            &[
+                ("volume", &p.foreign.volume),
+                ("owner", &p.foreign.owner),
+                ("gateway", &gateway),
+                ("users", &users),
+            ],
+        ));
+    }
+    // #791 only when another project does use them; adopt only for those no other one uses
+    if pending.iter().any(|p| !p.users.is_empty()) {
+        out.push(t_in(lang, "sgw.volumes.foreign_shared"));
+    }
+    if pending.iter().any(|p| p.users.is_empty()) {
+        out.push(t_in(lang, "sgw.volumes.foreign_adopt"));
+    }
+    out
+}
+
+/// The hash `sgw volumes adopt --approve` takes: of exactly these volumes and their labels.
+pub fn adopt_hash(pending: &[Pending]) -> String {
+    let rows: Vec<String> = pending
+        .iter()
+        .map(|p| format!("{}\t{}", p.foreign.volume, p.foreign.owner))
+        .collect();
+    crate::gateway::approvals::hash_of(&rows)
 }
 
 #[cfg(test)]
@@ -146,5 +257,44 @@ mod tests {
         );
         assert!(volumes_of("").is_empty());
         assert!(volumes_of("[]").is_empty());
+    }
+
+    fn foreign(volume: &str, owner: &str) -> Foreign {
+        Foreign {
+            volume: volume.into(),
+            owner: owner.into(),
+            gateway_data: false,
+        }
+    }
+
+    #[test]
+    fn an_adopted_volume_is_quiet_until_its_label_changes_or_another_project_mounts_it() {
+        let adopted = BTreeMap::from([("a".to_string(), "old".to_string())]);
+        let none = |_: &str| Vec::new();
+        assert!(pending(vec![foreign("a", "old")], &adopted, none).is_empty());
+        // another label
+        assert_eq!(
+            pending(vec![foreign("a", "other")], &adopted, none).len(),
+            1
+        );
+        // not adopted
+        assert_eq!(pending(vec![foreign("b", "old")], &adopted, none).len(), 1);
+        // adopted, and another compose project's containers mount it
+        let p = pending(vec![foreign("a", "old")], &adopted, |_| {
+            vec!["old".to_string()]
+        });
+        assert_eq!(p[0].users, ["old"]);
+    }
+
+    #[test]
+    fn the_adopt_hash_is_of_the_volumes_and_their_labels() {
+        let p = |v: &str, o: &str| Pending {
+            foreign: foreign(v, o),
+            users: Vec::new(),
+        };
+        let h = adopt_hash(&[p("a", "x"), p("b", "x")]);
+        assert_eq!(h, adopt_hash(&[p("b", "x"), p("a", "x")]));
+        assert_ne!(h, adopt_hash(&[p("a", "x"), p("b", "y")]));
+        assert_ne!(h, adopt_hash(&[p("a", "x")]));
     }
 }
