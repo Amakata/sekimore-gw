@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.9 -->
+<!-- reviewed-up-to: 0.3.2-beta.10 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -70,6 +70,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.0 – 0.3.2-beta.6 | [0.3.2-beta.7](#032-beta7-sgws-files-and-your-own-files-are-apart-prerelease), **everyone (the Web UI port, commit signing); the files of sgw's you edited only if you did (most projects edited the Dockerfile or devcontainer.json)** |
 | 0.3.2-beta.7 | [0.3.2-beta.8](#032-beta8-the-approvals-key-moves-to-the-macos-keychain-prerelease), **only on macOS: approve once more** |
 | 0.3.2-beta.8 | [0.3.2-beta.9](#032-beta9-configyml-is-a-request-and-sgw-lives-outside-the-home-prerelease), **everyone: reinstall `sgw` outside the home, approve `config.yml` once with `sgw restart`; Jira users: `read_fields`** |
+| 0.3.2-beta.9 | [0.3.2-beta.10](#032-beta10-sgw-reserves-the-project-name-and-volumes-can-be-adopted-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a project renamed in the past: `sgw volumes adopt`** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1557,3 +1558,20 @@ Also from this version:
 - `sgw` runs `docker` by a fixed path (`SGW_DOCKER`), against `unix://` daemons only (`SGW_DOCKER_HOST`), with `DOCKER_CONFIG=/var/empty` and anonymous pulls
 - `sgw update` prints the install command when `sgw` is in a directory of root's; `sgw check` and `sgw verify` warn about a copy in the home and about a shared volume
 - Jira `--jql` refuses `text~`, `filter`, app fields and old `--next` tokens
+
+## 0.3.2-beta.10 sgw reserves the project name, and volumes can be adopted (prerelease)
+
+**Everyone.** Do these in order on the host:
+
+1. Reinstall `sgw` with the pinned install script (the command now quotes `--proto '=https'`):
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.10/install.sh | sh -s -- --version 0.3.2-beta.10
+   ```
+2. `sgw update --apply --to 0.3.2-beta.10`
+3. Rebuild Container
+
+Also from this version:
+
+- A project that was renamed in the past can silence the warning about volumes made by another compose project with `sgw volumes adopt`
+- `sgw init` reserves the project name in the host's record, and refuses a name whose volumes exist unless `--reuse-volumes`
+- Rolling back to an older `sgw` after `sgw volumes adopt` or a reservation: the older `sgw` sees the host's record as unsigned
