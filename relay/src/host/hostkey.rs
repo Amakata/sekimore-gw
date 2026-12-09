@@ -495,6 +495,12 @@ pub struct Record {
     /// a record from before is signed as it was
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub adopted_volumes: BTreeMap<String, String>,
+    /// #807: the `DEVCONTAINER_ID` `sgw init` wrote into a new `.env`, held for the project until
+    /// its first start records `devcontainer_id`: another directory's `sgw init` is refused it.
+    /// Not the id sgw's files are read with (`.env` may still be changed before the first start).
+    /// Left out when none, so a record from before is signed as it was
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -511,6 +517,11 @@ fn record_path(dir: &Path, root: &Path) -> PathBuf {
 
 fn record_mac(key: &Key, r: &Record) -> anyhow::Result<String> {
     Ok(key.mac(&[b"sgw-record-v1", serde_json::to_string(r)?.as_bytes()]))
+}
+
+/// The file the record of the project at `root` is kept in on this host, to name in a message.
+pub fn record_file(root: &Path) -> Option<PathBuf> {
+    safe_dir(root).ok().map(|dir| record_path(&dir, root))
 }
 
 /// The record of the project at `root`. None when there is none on this host, or it is not one
@@ -571,7 +582,10 @@ fn signed_any(key: &Key, path: &Path) -> Option<Record> {
 }
 
 /// #776: the roots of the other projects this host recorded with `DEVCONTAINER_ID` `id`: their
-/// volumes are named by it. Only records signed with this host's key count; none is made.
+/// volumes are named by it. A project not started yet counts by the id `sgw init` reserved for it
+/// (#807), a started one by the id it was started with only. A root that is no longer a directory
+/// does not count: the project is gone. Only records signed with this host's key count; none is
+/// made.
 pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
     let Ok(dir) = safe_dir(root) else {
         return Vec::new();
@@ -586,7 +600,11 @@ pub fn roots_with_id(root: &Path, id: &str) -> Vec<String> {
     let mut out: Vec<String> = entries
         .flatten()
         .filter_map(|e| signed_any(&key, &e.path()))
-        .filter(|r| r.devcontainer_id.as_deref() == Some(id) && r.root != me)
+        .filter(|r| {
+            r.devcontainer_id.as_deref().or(r.reserved_id.as_deref()) == Some(id)
+                && r.root != me
+                && Path::new(&r.root).is_dir()
+        })
         .map(|r| r.root)
         .collect();
     out.sort();
@@ -653,6 +671,7 @@ mod tests {
         };
         assert!(!serde_json::to_string(&r).unwrap().contains("config"));
         assert!(!serde_json::to_string(&r).unwrap().contains("adopted"));
+        assert!(!serde_json::to_string(&r).unwrap().contains("reserved"));
     }
 
     #[test]

@@ -777,15 +777,39 @@ fn init(
     // started keeps the id it recorded: dev can delete .env, and a new one must not move the
     // gateway onto another project's volumes (#741)
     let fresh_env = std::fs::symlink_metadata(dir.join(".devcontainer/.env")).is_err();
-    let recorded = fresh_env
-        .then(|| super::hostkey::load_record(&shown).and_then(|r| r.devcontainer_id))
-        .flatten();
+    // #807: a record that does not hold may have had the id: it is neither read as none nor
+    // written over with a reservation, so nothing is written
+    let recorded = if fresh_env {
+        use super::hostkey::RecordState;
+        match super::hostkey::record_state(&shown) {
+            RecordState::Good(r) => r.devcontainer_id,
+            RecordState::None => None,
+            RecordState::Bad => anyhow::bail!(tf(
+                "sgw.init.record_bad",
+                &[(
+                    "file",
+                    &super::hostkey::record_file(&shown)
+                        .unwrap_or_default()
+                        .display()
+                        .to_string()
+                )]
+            )),
+            RecordState::Unread(e) => anyhow::bail!(e),
+        }
+    } else {
+        None
+    };
     match &recorded {
         Some(id) => name = id.clone(),
         None if fresh_env => refuse_taken_name(&shown, &name)?,
         None => {}
     }
     let written = super::templates::write(dir, &name, force, debian, accept_local)?;
+    // #807: the name is held for this directory from now on, not from its first start: another
+    // directory's init is refused it before either project has started
+    if fresh_env && recorded.is_none() {
+        super::hostkey::update_record(&shown, |r| r.reserved_id = Some(name.clone()))?;
+    }
     let report = &written.report;
     println!(
         "{}",

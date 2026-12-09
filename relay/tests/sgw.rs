@@ -9802,6 +9802,124 @@ fn init_refuses_a_derived_name_two_directory_names_share() {
     assert!(!second.join(".devcontainer").exists());
 }
 
+/// The file the host's record of the project at `root` is kept in.
+fn record_file_of(f: &Fixture, root: &Path) -> PathBuf {
+    let root = root.canonicalize().unwrap().display().to_string();
+    let id = sha256_hex(&format!("{root}\n"));
+    f._tmp
+        .path()
+        .join("host-config/sgw/projects")
+        .join(format!("{}.json", &id[..32]))
+}
+
+/// #807: `sgw init` holds the name it writes for its directory in the host's record, so a second
+/// directory of the same name is refused it before either project has started; a directory that
+/// is gone holds nothing; a record not signed by this host's key is not believed, and init does
+/// not write over its own.
+#[test]
+fn init_reserves_the_name_for_its_directory_until_the_directory_is_gone() {
+    let f = fixture();
+    let init = |dir: &Path, extra: &[&str]| {
+        let mut args = vec!["init"];
+        args.extend(extra);
+        args.push(dir.to_str().unwrap());
+        let out = sgw(&f, &args).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let ok = |dir: &Path, extra: &[&str]| {
+        let (ok, stderr) = init(dir, extra);
+        assert!(ok, "init {} {extra:?}: {stderr}", dir.display());
+    };
+    let refused = |dir: &Path, extra: &[&str], name: &str, other: &Path| {
+        let (ok, stderr) = init(dir, extra);
+        assert!(!ok, "init {} {extra:?} was not refused", dir.display());
+        assert!(
+            stderr.contains(&format!(
+                "the name {name} is this host's project at {}",
+                other.canonicalize().unwrap().display()
+            )) && stderr.contains("--name"),
+            "{stderr}"
+        );
+        assert!(!dir.join(".devcontainer").exists());
+    };
+    let env_of = |dir: &Path| std::fs::read_to_string(dir.join(".devcontainer/.env")).unwrap();
+
+    // two directories named app, neither started
+    let a = f._tmp.path().join("projects/a/app");
+    let b = f._tmp.path().join("projects/app");
+    ok(&a, &[]);
+    refused(&b, &[], "app", &a);
+    // a name given with --name is held as well
+    ok(&b, &["--name", "app-b"]);
+    assert!(env_of(&b).contains("DEVCONTAINER_ID=app-b\n"));
+    let c = f._tmp.path().join("projects/c");
+    refused(&c, &["--name", "app-b"], "app-b", &b);
+    // the directory itself may be given its name again, and init --force before the first start
+    // may give it another (the old one is free then)
+    ok(&b, &["--force"]);
+    std::fs::remove_file(b.join(".devcontainer/.env")).unwrap();
+    ok(&b, &["--force", "--name", "app-b2"]);
+    assert!(env_of(&b).contains("DEVCONTAINER_ID=app-b2\n"));
+    // the refused one held nothing: c, still there, does not hold app-b
+    ok(&f._tmp.path().join("projects/d"), &["--name", "app-b"]);
+
+    // the first directory gone: its name is free
+    std::fs::remove_dir_all(&a).unwrap();
+    ok(&b.parent().unwrap().join("e/app"), &[]);
+
+    // a started project holds the id it was started with, not the one init reserved
+    ok(&f.project, &["--force"]);
+    std::fs::write(
+        f.project.join(".devcontainer/.env"),
+        "DEVCONTAINER_ID=proj-started\n",
+    )
+    .unwrap();
+    fresh_log(&f);
+    sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
+    assert!(
+        log(&f).contains("BASEENV: DEVCONTAINER_ID=proj-started \n"),
+        "{}",
+        log(&f)
+    );
+    ok(&f._tmp.path().join("elsewhere/proj"), &[]);
+    refused(
+        &f._tmp.path().join("other"),
+        &["--name", "proj-started"],
+        "proj-started",
+        &f.project,
+    );
+
+    // another directory's record not signed by this host's key is not believed
+    let g = f._tmp.path().join("projects/g/web");
+    ok(&g, &[]);
+    let rec = record_file_of(&f, &g);
+    let text = std::fs::read_to_string(&rec).unwrap();
+    assert!(text.contains("\"reserved_id\": \"web\""), "{text}");
+    std::fs::write(&rec, text.replace("\"mac\": \"", "\"mac\": \"0")).unwrap();
+    ok(&f._tmp.path().join("projects/web"), &[]);
+    // and init does not write over this directory's own: it may have held the started id
+    std::fs::remove_file(g.join(".devcontainer/.env")).unwrap();
+    let (ok_g, stderr) = init(&g, &["--force"]);
+    assert!(!ok_g);
+    assert!(
+        stderr.contains(&format!(
+            "this host's record of the project ({}) is not one sgw signed",
+            rec.display()
+        )) && stderr.contains("init wrote nothing"),
+        "{stderr}"
+    );
+    assert!(!g.join(".devcontainer/.env").exists());
+    assert!(std::fs::read_to_string(&rec)
+        .unwrap()
+        .contains("\"mac\": \"0"));
+    // removed, as the message says: init runs again
+    std::fs::remove_file(&rec).unwrap();
+    ok(&g, &["--force", "--name", "web-g"]);
+}
+
 // ---- #790: docker by a fixed path, its plugins from trusted directories only ------------------
 
 /// A `docker` that only leaves `marker` behind, as one dev planted would be run.
