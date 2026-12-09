@@ -259,8 +259,8 @@ dev がマウントできるのは Docker Desktop が共有するもの（Settin
 `/Users` があり、dev はホーム全体に届く（#814）。絞る:
 
 1. `/Users` を外す（ホームそのものやその上のディレクトリの項目も）
-2. プロジェクトのあるフォルダを足す（例: `~/src`）。その外のプロジェクトは起動しない
-3. `/private`、`/tmp`、`/var/folders` は残してよい: Docker Desktop と dev コンテナのビルドが使い、ホームではない
+2. プロジェクトのあるフォルダを足す（例: `~/src`）。その外のプロジェクトはワークスペースをマウントできない
+3. `/private`、`/tmp`、`/var/folders` は残してよい: ホームではなく、dev コンテナのビルドは `$TMPDIR`（`/var/folders`）に Dockerfile を書く
 4. Apply & restart
 
 - 設定は Docker Desktop のもので、この Mac のすべてのコンテナに効く。sgw だけのものではない
