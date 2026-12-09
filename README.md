@@ -58,7 +58,7 @@ You need:
    the release publishes; the [Releases page](https://github.com/Amakata/sekimore-gw/releases)
    has the same archives to install by hand:
    ```bash
-   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.10/install.sh | sh -s -- --version 0.3.2-beta.10
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.11/install.sh | sh -s -- --version 0.3.2-beta.11
    ```
    Name the release: until a stable 0.3 is out, `releases/latest/` serves 0.2's script, which
    installs into `~/.local/bin`. An older `sgw` in `~/.local/bin`: remove it afterwards (the
