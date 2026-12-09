@@ -666,3 +666,67 @@ fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
         assert!(stderr.lines().any(|x| x.starts_with(l)), "{l}: {stderr}");
     }
 }
+
+/// #743: the operator's commands take `plugin:` as they take `builtin:`: `check` verifies each
+/// instance of a kind (two `echo`, one with its own resource), and `redact-test` names one.
+#[test]
+fn check_and_redact_test_take_plugin_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    for name in ["echo", "echo-old"] {
+        let sock = dir.path().join(format!("{name}.sock"));
+        let _guard = rt.enter();
+        let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
+        let server = Arc::new(Server::new(name, builtin::kind("echo").unwrap(), None));
+        rt.spawn(builtin::run(listener, server));
+    }
+    let config = dir.path().join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {s}\n  sidecars:\n    echo:\n      plugin: echo\n      socket: {d}/echo.sock\n    echo-old:\n      plugin: echo\n      socket: {d}/echo-old.sock\n      redact: {{ mode: secrets, keys: [社員番号] }}\n  project:\n    name: x\n    repos:\n      - {{ name: ExampleOrg/app, mode: read-write }}\n",
+            s = state.display(),
+            d = dir.path().display()
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+            .env("SEKIMORE_CONFIG_PATH", &config)
+            .env("SEKIMORE_LANG", "en")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    for name in ["echo", "echo-old"] {
+        let line = stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("sidecar {name}:")))
+            .unwrap_or_else(|| panic!("{name}: {stdout}"));
+        assert!(line.contains(" ok "), "{line}");
+    }
+    assert!(
+        stdout.contains("redact echo-old:") && stdout.contains("社員番号"),
+        "{stdout}"
+    );
+    let text = dir.path().join("t.txt");
+    std::fs::write(&text, "社員番号: 00123456\n").unwrap();
+    let out = run(&[
+        "redact-test",
+        "--sidecar",
+        "echo-old",
+        text.to_str().unwrap(),
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!stdout.contains("00123456"), "{stdout}");
+}
