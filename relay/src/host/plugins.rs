@@ -139,8 +139,8 @@ pub fn render(plugins: &BTreeMap<String, String>) -> String {
       - --socket={sock}
       - --via=sekimore-gw
     labels:
-      {INSTANCE_LABEL}: {i}
-      io.sekimore.plugin: {p}@{GATEWAY}
+      {INSTANCE_LABEL}: \"{i}\"
+      io.sekimore.plugin: \"{p}@{GATEWAY}\"
     depends_on: [sekimore-gw]
     networks:
       internal-net: {{}}
@@ -175,12 +175,14 @@ pub fn render_at(
     super::update::render(&render(plugins), gw, base, debian)
 }
 
-/// The gateway's version the project runs: docker-compose.yml's pin, else sgw.toml's.
+/// The gateway's version the project runs: docker-compose.yml's pin, else sgw.toml's, else this
+/// sgw's (as `approvals` reads the pins). sgw.toml is dev's to write: only a version is taken.
 fn gateway_pin(root: &Path, toml: &SgwToml) -> String {
     std::fs::read_to_string(root.join(".devcontainer/docker-compose.yml"))
         .ok()
         .and_then(|c| super::update::pinned_gateway(&c))
-        .unwrap_or_else(|| toml.version.clone())
+        .or_else(|| crate::version::ver_key(&toml.version).map(|_| toml.version.clone()))
+        .unwrap_or_else(|| super::update::VERSION.to_string())
 }
 
 /// A built-in sidecar in the project's config.yml: its name, kind and socket.
@@ -527,7 +529,10 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
         if *have != want {
             bail!(tf(
                 "sgw.plugin.taken",
-                &[("name", instance), ("spec", have)]
+                &[
+                    ("name", instance),
+                    ("spec", &super::approvals::escape(have))
+                ]
             ));
         }
     }
@@ -540,11 +545,22 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
     {
         bail!(tf(
             "sgw.plugin.one_per_kind",
-            &[("plugin", plugin), ("other", other)]
+            &[
+                ("plugin", plugin),
+                ("other", &super::approvals::escape(other))
+            ]
         ));
     }
-    let again = toml.plugins.get(instance) == Some(&want)
-        && recorded_plugins(root).get(instance) == Some(&want);
+    let recorded = recorded_plugins(root);
+    let again = toml.plugins.get(instance) == Some(&want) && recorded.get(instance) == Some(&want);
+    // sgw.toml's other plugins this host did not install are written too: said, so the person
+    // does not take them for this one when sgw recreate asks about them
+    let others: Vec<String> = toml
+        .plugins
+        .iter()
+        .filter(|(i, s)| i.as_str() != instance && recorded.get(*i) != Some(*s))
+        .map(|(i, s)| super::approvals::escape(&format!("{i} ({s})")))
+        .collect();
     let mut plugins = toml.plugins.clone();
     plugins.insert(instance.to_string(), want.clone());
     let edited = write_all(root, toml, plugins, |r| {
@@ -559,6 +575,12 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
     );
     if edited {
         println!("{}", tf("sgw.plugin.replaced_edit", &[("file", FILE)]));
+    }
+    if !others.is_empty() {
+        println!(
+            "{}",
+            tf("sgw.plugin.others", &[("plugins", &others.join(", "))])
+        );
     }
     println!(
         "{}",

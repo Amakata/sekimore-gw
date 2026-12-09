@@ -11713,3 +11713,123 @@ fn update_keeps_an_installed_plugin_and_moves_its_pin() {
     let (_, stdout, _) = plugin(&f, &["list"]);
     assert!(stdout.contains(&format!("{own} (gateway)")), "{stdout}");
 }
+
+/// #743: what dev wrote into sgw.toml reaches the operator's terminal escaped from `install`'s
+/// refusals too, and plugins it lists that this host did not install are named when written.
+#[test]
+fn install_escapes_sgw_toml_and_names_what_this_host_did_not_install() {
+    let f = fixture();
+    init_here(&f);
+    let toml = f.project.join("sgw.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        text.replace(
+            "[plugins]\n",
+            "[plugins]\n\"jira\" = \"x\u{1b}[2J\"\n\"t\u{1b}[2J\" = \"redmine@gateway\"\n",
+        ),
+    )
+    .unwrap();
+    for args in [&["install", "jira"][..], &["install", "redmine"]] {
+        let (code, stdout, stderr) = plugin(&f, args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}{stderr}");
+        assert!(!stderr.contains('\u{1b}'), "{args:?}: {stderr:?}");
+        assert!(stderr.contains("\\u{1b}[2J"), "{args:?}: {stderr}");
+    }
+    // a plugin dev listed is written with the one installed, and said so
+    std::fs::write(
+        &toml,
+        text.replace(
+            "[plugins]\n",
+            "[plugins]\n\"notes\" = \"redmine@gateway\"\n",
+        ),
+    )
+    .unwrap();
+    let (code, stdout, _) = plugin(&f, &["install", "jira"]);
+    assert_eq!(code, Some(0));
+    assert!(
+        stdout.contains(
+            "also written from sgw.toml, not installed on this host: notes (redmine@gateway)"
+        ),
+        "{stdout}"
+    );
+    assert_eq!(
+        services_of(&project_file(&f, PLUGINS_FILE)),
+        ["sekimore-gw", "sekimore-jira", "sekimore-notes"]
+    );
+}
+
+/// #743: `update --apply` writes the plugins file from sgw.toml; one there this host did not
+/// install is asked about before anything is written (its baseline is the host's record).
+#[test]
+fn update_apply_asks_about_a_plugin_this_host_did_not_install() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    // a project from before the plugins file, with a plugin in its sgw.toml
+    let old = project_file(&f, ".devcontainer/devcontainer.json")
+        .replace("\"docker-compose.plugins.yml\", ", "");
+    std::fs::write(f.project.join(".devcontainer/devcontainer.json"), &old).unwrap();
+    std::fs::remove_file(f.project.join(PLUGINS_FILE)).unwrap();
+    record(&f.project, ".devcontainer/devcontainer.json", &sha(&old));
+    let toml = f.project.join("sgw.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        text.replace("[plugins]\n", "[plugins]\n\"jira\" = \"jira@gateway\"\n"),
+    )
+    .unwrap();
+    let (code, stdout, stderr) =
+        real_cmd(&f, &docker, &["update", "--apply", "--yes", "--offline"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        diff_lines(&stderr)
+            .iter()
+            .any(|l| l.starts_with("  + sekimore-jira image ghcr.io/amakata/sekimore-gw:")),
+        "{stderr}"
+    );
+    assert!(!f.project.join(PLUGINS_FILE).exists(), "nothing written");
+}
+
+/// #743: `init --force` keeps sgw.toml's plugins in the file, but records on this host only those
+/// it had installed: one dev added is asked about at the next start.
+#[test]
+fn init_force_keeps_the_plugins_and_records_only_this_hosts() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    assert_eq!(plugin(&f, &["install", "jira"]).0, Some(0));
+    let toml = f.project.join("sgw.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        text.replace(
+            "[plugins]\n",
+            "[plugins]\n\"notes\" = \"redmine@gateway\"\n",
+        ),
+    )
+    .unwrap();
+    let out = sgw(&f, &["init", "--force", f.project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        services_of(&project_file(&f, PLUGINS_FILE)),
+        ["sekimore-gw", "sekimore-jira", "sekimore-notes"]
+    );
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["restart"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let lines = diff_lines(&stderr);
+    assert!(
+        lines.iter().any(|l| l.starts_with("  + sekimore-notes ")),
+        "{stderr}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("sekimore-jira")),
+        "{stderr}"
+    );
+}

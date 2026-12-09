@@ -477,6 +477,7 @@
   "sgw.plugin.one_per_kind": "{plugin} は {other} として入っている。ゲートウェイは種類の権限をサイドカー 1 つに与えるので、今は 1 種類 1 インスタンス。先に {other} を外すか、それを使ってください",
   "sgw.plugin.installed": "{name}: {spec}、ゲートウェイ {gw} に組み込み",
   "sgw.plugin.replaced_edit": "{file} は sgw の外で変えられていた: sgw.toml の [plugins] から書き直した（自分の変更は compose.local.yml へ）",
+  "sgw.plugin.others": "sgw.toml から一緒に書いた、このホストでは入れていないもの: {plugins}。sgw recreate が確認を求める。外すなら sgw plugin remove",
   "sgw.plugin.wrote": "{toml}、{file} を書いた",
   "sgw.plugin.already": "すでに入っていた: 書き直し、このホストに記録した",
   "sgw.plugin.delete_by_hand": "compose.local.yml がまだ {service} を手書きで動かしており、Compose は両方を合わせる: {file} から {service} を消してください",

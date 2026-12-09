@@ -477,6 +477,7 @@
   "sgw.plugin.one_per_kind": "{plugin} is installed as {other} already. The gateway gives a kind's permissions to one sidecar, so one instance of a kind for now; remove {other} first, or use it",
   "sgw.plugin.installed": "{name}: {spec}, built into the gateway {gw}",
   "sgw.plugin.replaced_edit": "{file} had been changed outside sgw: sgw wrote it again from sgw.toml's [plugins] (a change of your own goes in compose.local.yml)",
+  "sgw.plugin.others": "also written from sgw.toml, not installed on this host: {plugins}. sgw recreate asks about them; sgw plugin remove takes one out",
   "sgw.plugin.wrote": "wrote {toml}, {file}",
   "sgw.plugin.already": "it was installed already: written again, and recorded on this host",
   "sgw.plugin.delete_by_hand": "compose.local.yml still runs {service} by hand, and Compose merges the two: delete {service} from {file}",

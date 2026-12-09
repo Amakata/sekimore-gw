@@ -165,10 +165,13 @@ pub fn compose_sidecars(config_json: &str, running_gateway_image: &str) -> Vec<D
             svc.get("restart").and_then(|r| r.as_str()),
             None | Some("no")
         );
+        // the label any service may carry (labels are not asked about): only with the name
+        // a plugin's service has
         let plugin = svc
             .get("labels")
             .and_then(|l| l.get(super::plugins::INSTANCE_LABEL))
-            .is_some();
+            .and_then(|v| v.as_str())
+            .is_some_and(|i| *name == sidecar_service(i));
         if plugin || mounts_sockets || (same_image && !one_shot) {
             out.push(DeclaredSidecar {
                 service: name.clone(),
@@ -2175,6 +2178,7 @@ mod tests {
     fn a_plugin_is_a_sidecar_by_its_label() {
         let json = r#"{"services":{"sekimore-gw":{"image":"ghcr.io/amakata/sekimore-gw:0.3.2"},
           "sekimore-notes":{"image":"example.com/notes:1","labels":{"io.sekimore.instance":"notes"}},
+          "other":{"image":"example.com/other:1","labels":{"io.sekimore.instance":"notes"}},
           "db":{"image":"postgres:16"}}}"#;
         let found: Vec<String> = compose_sidecars(json, "")
             .into_iter()
