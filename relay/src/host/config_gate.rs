@@ -205,7 +205,10 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
     }
     // dev writes config.yml: a broken or declined one must not keep the operator from restarting
     // what was approved. `update --apply` stops, as it does for anything it cannot take
-    let go_on = |why: &str| -> Outcome {
+    // #804: one message either way: what goes on, or that nothing was done (`stopped`). A
+    // gateway on a configuration not approved here says so instead, after `first` (what the
+    // person decided, when that is not said already)
+    let go_on = |why: &str, stopped: &str, first: Option<&str>| -> Outcome {
         if approved && !matches!(gate.files, Files::Next { .. }) {
             let v = cur.as_ref().map_or(0, |c| c.version);
             println!(
@@ -218,7 +221,12 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
             Outcome::Same
         } else {
             if let (Some(_), Trust::NotHere(_)) = (&cur, &trust) {
+                if let Some(f) = first {
+                    eprintln!("{f}");
+                }
                 eprintln!("{}", t("sgw.config.runs_unapproved"));
+            } else {
+                eprintln!("{stopped}");
             }
             Outcome::Stop(1)
         }
@@ -235,7 +243,11 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
                 ]
             )
         );
-        return Ok(go_on(&t("sgw.config.why_refused")));
+        return Ok(go_on(
+            &t("sgw.config.why_refused"),
+            &t("sgw.config.nothing_done"),
+            None,
+        ));
     }
     let lines = changes(c, cur.as_ref(), approved, &request, true)?;
     if lines.is_empty() && (approved || cur.is_none()) {
@@ -280,8 +292,11 @@ pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
     {
         print(&shown, false);
         if !super::approvals::ask(&tf("sgw.config.ask", &[("project", &gate.project.name())])) {
-            eprintln!("{}", t("sgw.config.declined"));
-            return Ok(go_on(&t("sgw.config.why_declined")));
+            return Ok(go_on(
+                &t("sgw.config.why_declined"),
+                &t("sgw.config.declined"),
+                Some(&t("sgw.config.not_approved")),
+            ));
         }
     } else {
         print(&shown, true);

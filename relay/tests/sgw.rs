@@ -1850,6 +1850,29 @@ fn an_sgw_older_than_the_pins_says_so() {
     }
 }
 
+/// #793: the gateway allows nothing until the host approves config.yml, so `init`'s next steps
+/// say `sgw restart` after the container is opened and before the rest, in both languages.
+#[test]
+fn init_says_to_approve_config_yml_with_restart_before_unlock() {
+    let f = fixture();
+    for (lang, dir, restart) in [
+        ("en", "next-en", "sgw restart     # approve config.yml"),
+        ("ja", "next-ja", "sgw restart     # config.yml を承認する"),
+    ] {
+        let dir = f._tmp.path().join(dir);
+        let out = sgw(&f, &["init", dir.to_str().unwrap()])
+            .env("SEKIMORE_LANG", lang)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = text(&out);
+        assert!(out.status.success(), "{lang}: {stderr}");
+        let at = |s: &str| stdout.find(s).unwrap_or_else(|| panic!("{s} in {stdout}"));
+        assert!(at("Reopen in Container") < at(restart), "{lang}: {stdout}");
+        assert!(at(restart) < at("sgw unlock "), "{lang}: {stdout}");
+        assert!(at("sgw unlock ") < at("sgw verify "), "{lang}: {stdout}");
+    }
+}
+
 /// `init` makes a project the other commands then find, and refuses to run twice over it.
 #[test]
 fn init_writes_the_template_and_the_project_is_then_found() {
@@ -10240,6 +10263,130 @@ fn config_verify_warns_when_an_older_approved_version_runs() {
     );
 }
 
+/// `c` run with its stdin and stdout on a terminal, `answer` typed into it: (what the terminal
+/// showed, stderr, the exit code). The prompts sgw asks only on a terminal are answered this way.
+fn in_terminal(mut c: Command, answer: &str) -> (String, String, Option<i32>) {
+    use std::io::{Read, Write};
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut m, mut s) = (0, 0);
+    // SAFETY: openpty writes the two descriptors it is given and reads nothing else
+    let r = unsafe {
+        libc::openpty(
+            &mut m,
+            &mut s,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(r, 0, "openpty");
+    // not inherited by what other tests spawn meanwhile: the terminal would stay open in them
+    for fd in [m, s] {
+        // SAFETY: fcntl on a descriptor this function owns
+        unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    // SAFETY: both were just opened, and nothing else owns them
+    let mut master = unsafe { std::fs::File::from_raw_fd(m) };
+    let slave = unsafe { OwnedFd::from_raw_fd(s) };
+    c.stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    // the terminal's other end is the child's alone, so reading it ends when the child is done
+    drop(c);
+    master.write_all(answer.as_bytes()).unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut shown = Vec::new();
+        let mut buf = [0u8; 4096];
+        // Linux says EIO once the other end is closed, macOS 0
+        while let Ok(n) = master.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            shown.extend_from_slice(&buf[..n]);
+        }
+        shown
+    });
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let code = child.wait().unwrap().code();
+    let shown = String::from_utf8_lossy(&reader.join().unwrap()).replace("\r\n", "\n");
+    (shown, stderr, code)
+}
+
+/// #804: a config.yml change declined at the prompt, with a configuration approved before: one
+/// message says the gateway is restarted with the approved one, never that nothing was done.
+#[test]
+fn config_declined_after_approval_says_once_that_it_restarts_with_the_approved_one() {
+    let f = fixture();
+    approve(&f, CFG_A);
+    fresh_log(&f);
+    let (shown, stderr, code) = in_terminal(config_cmd(&f, &["restart"], CFG_B), "n\n");
+    assert_eq!(code, Some(0), "{shown}{stderr}");
+    assert!(shown.contains("Run this configuration for "), "{shown}");
+    assert!(
+        shown.contains(
+            "config.yml was not approved: restarting with the configuration approved on this host (version 1)."
+        ),
+        "{shown}"
+    );
+    let all = format!("{shown}{stderr}");
+    assert!(!all.contains("othing was done"), "{all}");
+    assert!(!all.contains("Not approved"), "{all}");
+    assert!(log(&f).contains("restart cid123"), "{}", log(&f));
+    assert_eq!(running_config(&f).unwrap().0, 1);
+}
+
+/// A configuration this host did not approve runs, and the change is declined: what was decided,
+/// then that the gateway runs an unapproved one; nothing restarted.
+#[test]
+fn config_declined_while_an_unapproved_one_runs_says_both() {
+    let f = fixture();
+    let db = format!("{}.db", f.log.display());
+    {
+        use std::io::Write;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+            .args(["config-approvals", "add", "--version", "1"])
+            .args(["--sha256", &sha256_hex(CFG_A), "--mac", &"ab".repeat(32)])
+            .args(["--by", "dev", "--project", "proj", "--db", &db])
+            .arg("--audit")
+            .arg(f._tmp.path().join("audit.jsonl"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(CFG_A.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success());
+    }
+    let (shown, stderr, code) = in_terminal(config_cmd(&f, &["restart"], CFG_A), "n\n");
+    assert_eq!(code, Some(1), "{shown}{stderr}");
+    assert!(shown.contains("Run this configuration for "), "{shown}");
+    assert!(
+        stderr.contains("config.yml was not approved.\nThe gateway runs a configuration that was not approved on this host. Nothing was done."),
+        "{stderr}"
+    );
+    assert!(!log(&f).contains("restart cid123"));
+}
+
+/// The same with nothing approved before: nothing runs, and it says so.
+#[test]
+fn config_declined_with_nothing_approved_does_nothing_and_says_so() {
+    let f = fixture();
+    let (shown, stderr, code) = in_terminal(config_cmd(&f, &["restart"], CFG_A), "n\n");
+    assert_eq!(code, Some(1), "{shown}{stderr}");
+    assert!(
+        stderr.contains("Not approved: nothing was done."),
+        "{stderr}"
+    );
+    assert!(!shown.contains("restarting with"), "{shown}");
+    assert!(!log(&f).contains("restart cid123"), "{}", log(&f));
+    assert_eq!(running_config(&f), None);
+}
+
 /// What was approved is restarted even when config.yml is broken or its change is declined:
 /// dev cannot keep the operator from restarting with a file of its own.
 #[test]
@@ -10258,10 +10405,12 @@ fn config_broken_after_approval_restarts_with_the_approved_one() {
     );
     assert!(
         stdout.contains(
-            "the gateway goes on with the configuration approved on this host (version 1)"
+            "config.yml cannot be approved: restarting with the configuration approved on this host (version 1)"
         ),
         "{stdout}"
     );
+    // #804: what goes on is said once, never that nothing was done
+    assert!(!stderr.contains("Nothing was done"), "{stderr}");
     assert!(log(&f).contains("restart cid123"), "{}", log(&f));
     assert_eq!(running_config(&f).unwrap().0, 1);
 }
