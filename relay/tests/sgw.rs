@@ -10277,17 +10277,17 @@ fn in_terminal(mut c: Command, answer: &str) -> (String, String, Option<i32>) {
     // the terminal's other end is the child's alone, so reading it ends when the child is done
     drop(c);
     master.write_all(answer.as_bytes()).unwrap();
-    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let into = shown.clone();
-    std::thread::spawn(move || {
+    let reader = std::thread::spawn(move || {
+        let mut shown = Vec::new();
         let mut buf = [0u8; 4096];
         // Linux says EIO once the other end is closed, macOS 0
         while let Ok(n) = master.read(&mut buf) {
             if n == 0 {
                 break;
             }
-            into.lock().unwrap().extend_from_slice(&buf[..n]);
+            shown.extend_from_slice(&buf[..n]);
         }
+        shown
     });
     let mut stderr = String::new();
     child
@@ -10297,9 +10297,7 @@ fn in_terminal(mut c: Command, answer: &str) -> (String, String, Option<i32>) {
         .read_to_string(&mut stderr)
         .unwrap();
     let code = child.wait().unwrap().code();
-    // what the child wrote last is in the terminal's buffer still
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    let shown = String::from_utf8_lossy(&shown.lock().unwrap()).replace("\r\n", "\n");
+    let shown = String::from_utf8_lossy(&reader.join().unwrap()).replace("\r\n", "\n");
     (shown, stderr, code)
 }
 
