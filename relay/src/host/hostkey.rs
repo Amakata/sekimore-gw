@@ -621,6 +621,27 @@ pub fn roots_with_id(root: &Path, id: &str) -> Vec<Holder> {
     out
 }
 
+/// #807: an exclusive lock on this host's records, held while the returned file is open: two
+/// `sgw init`s at once must not both find a name free and both take it.
+pub fn lock_records(root: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = safe_dir(root)?;
+    make_dir(&dir)?;
+    let path = dir.join(".records.lock");
+    refuse_link(&path)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    f.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(f)
+}
+
 /// The project's directory is not there, or is not a directory. A directory that cannot be read
 /// (permissions, an I/O error) is not gone: its name stays held.
 fn gone(root: &str) -> bool {

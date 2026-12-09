@@ -105,10 +105,14 @@ fi
 # #776: a volume's labels as Docker 29 prints them (`--format '{{{{json .Labels}}}}'`): made by
 # another compose project when FAKE_SHARED names it, by none (null) when FAKE_UNLABELLED does,
 # not there when FAKE_GONE does; else by this stack's
+# #807: `volume ls --format '{{{{.Name}}}}'`: the volumes FAKE_VOLUME_LIST names, one a line;
+# FAKE_VOLUMES_UNANSWERED: a daemon that does not answer
+case "$1 $2" in "volume ls")
+  [ -n "${{FAKE_VOLUMES_UNANSWERED:-}}" ] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; }}
+  for v in ${{FAKE_VOLUME_LIST:-}}; do echo "$v"; done
+  exit 0 ;; esac
 case "$1 $2 $4" in "volume inspect {{{{json .Labels}}}}")
   v="$5"
-  # #807: FAKE_VOLUMES_UNANSWERED: a daemon that does not answer
-  [ -n "${{FAKE_VOLUMES_UNANSWERED:-}}" ] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; }}
   # no volume at all unless the containers mount some (FAKE_MOUNTS) or FAKE_VOLUMES_EXIST says so
   [ -n "${{FAKE_MOUNTS:-}}${{FAKE_VOLUMES_EXIST:-}}" ] || {{ echo "Error response from daemon: get $v: no such volume" >&2; exit 1; }}
   case " ${{FAKE_GONE:-}} " in *" $v "*) echo "Error response from daemon: get $v: no such volume" >&2; exit 1 ;; esac
@@ -9858,7 +9862,10 @@ fn a_started_project_whose_directory_is_gone_holds_its_name_while_its_volumes_ar
         )
     };
     // every volume of its still there
-    let (ok, stderr) = init(&[("FAKE_VOLUMES_EXIST", "1")]);
+    let all = "gateway-data-app sekimore-signing-app sekimore-sidecars-app \
+               sekimore-agent-keys-app docker-store-app mise-store-app pnpm-store-app \
+               claude-code-config-app claude-code-commandhistory-app gateway-data-app2";
+    let (ok, stderr) = init(&[("FAKE_VOLUME_LIST", all)]);
     assert!(!ok, "{stderr}");
     assert!(
         stderr.contains(&held_by) && stderr.contains("--name"),
@@ -9878,12 +9885,10 @@ fn a_started_project_whose_directory_is_gone_holds_its_name_while_its_volumes_ar
         assert!(stderr.contains(&format!(" {v}")), "{v}: {stderr}");
     }
     assert!(stderr.contains("docker volume rm "), "{stderr}");
+    assert!(!stderr.contains("gateway-data-app2"), "{stderr}");
     assert!(!second.join(".devcontainer").exists());
     // one left: only it is named
-    let others = "sekimore-signing-app sekimore-sidecars-app sekimore-agent-keys-app \
-                  docker-store-app mise-store-app pnpm-store-app claude-code-config-app \
-                  claude-code-commandhistory-app";
-    let (ok, stderr) = init(&[("FAKE_VOLUMES_EXIST", "1"), ("FAKE_GONE", others)]);
+    let (ok, stderr) = init(&[("FAKE_VOLUME_LIST", "gateway-data-app other-volume")]);
     assert!(!ok, "{stderr}");
     assert!(
         stderr.contains("(gateway-data-app)")
@@ -9901,11 +9906,172 @@ fn a_started_project_whose_directory_is_gone_holds_its_name_while_its_volumes_ar
     );
     assert!(!second.join(".devcontainer").exists());
     // its volumes removed: the name is free
-    let (ok, stderr) = init(&[]);
+    let (ok, stderr) = init(&[("FAKE_VOLUME_LIST", "other-volume gateway-data-app2")]);
     assert!(ok, "{stderr}");
     assert!(std::fs::read_to_string(second.join(".devcontainer/.env"))
         .unwrap()
         .contains("DEVCONTAINER_ID=app\n"));
+}
+
+/// #807 review: volumes named after the name are refused whatever the records say (a started
+/// project's record deleted, its directory still there and of the same compose project name);
+/// `--reuse-volumes` takes them over, asked on a terminal, off one only with `--yes`, and records
+/// the name as a started project's. A first start leaves no reservation in the record, and an
+/// init that fails holds no name.
+#[test]
+fn volumes_named_after_the_name_are_refused_unless_taken_over() {
+    let f = fixture();
+    let first = f._tmp.path().join("one/app");
+    assert!(sgw(&f, &["init", first.to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(std::fs::read_to_string(record_file_of(&f, &first))
+        .unwrap()
+        .contains("\"reserved_id\": \"app\""));
+    fresh_log(&f);
+    sgw(&f, &["recreate", "--no-unlock"])
+        .current_dir(&first)
+        .env("FAKE_WD", first.join(".devcontainer"))
+        .output()
+        .unwrap();
+    assert!(
+        log(&f).contains("BASEENV: DEVCONTAINER_ID=app \n"),
+        "{}",
+        log(&f)
+    );
+    // started: the record is of the shape it was before #807
+    let rec = std::fs::read_to_string(record_file_of(&f, &first)).unwrap();
+    assert!(
+        rec.contains("\"devcontainer_id\": \"app\"") && !rec.contains("reserved_id"),
+        "{rec}"
+    );
+    // its record gone: the volumes still say the name is taken
+    std::fs::remove_file(record_file_of(&f, &first)).unwrap();
+    let vols = "gateway-data-app docker-store-app";
+    let second = f._tmp.path().join("two/app");
+    let run = |extra: &[&str], envs: &[(&str, &str)]| {
+        let mut c = sgw(&f, &["init"]);
+        c.args(extra).arg(second.to_str().unwrap());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c
+    };
+    let out = run(&[], &[("FAKE_VOLUME_LIST", vols)]).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(!out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            "the name app is taken: volumes named by it are on this host (docker-store-app, gateway-data-app)"
+        ) && stderr.contains("--name")
+            && stderr.contains("--reuse-volumes")
+            && stderr.contains("docker volume rm docker-store-app gateway-data-app"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
+    assert!(!record_file_of(&f, &second).exists());
+    // asked for, off a terminal: refused, nothing written
+    let out = run(&["--reuse-volumes"], &[("FAKE_VOLUME_LIST", vols)])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(!out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("not on a terminal, so nothing was asked") && stderr.contains("--yes"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
+    // --yes alone is not a way round it
+    let out = run(&["--yes"], &[("FAKE_VOLUME_LIST", vols)])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!second.join(".devcontainer").exists());
+    // declined on a terminal
+    let (shown, stderr, code) = in_terminal(
+        run(&["--reuse-volumes"], &[("FAKE_VOLUME_LIST", vols)]),
+        "n\n",
+    );
+    assert_eq!(code, Some(1), "{shown}{stderr}");
+    assert!(
+        shown.contains("takes over the volumes on this host"),
+        "{shown}"
+    );
+    assert!(
+        stderr.contains("not taken over: init wrote nothing"),
+        "{stderr}"
+    );
+    assert!(!second.join(".devcontainer").exists());
+    // taken over on a terminal: recorded as a started project's
+    let (shown, stderr, code) = in_terminal(
+        run(&["--reuse-volumes"], &[("FAKE_VOLUME_LIST", vols)]),
+        "y\n",
+    );
+    assert_eq!(code, Some(0), "{shown}{stderr}");
+    assert!(shown.contains("volumes taken over"), "{shown}");
+    assert!(std::fs::read_to_string(second.join(".devcontainer/.env"))
+        .unwrap()
+        .contains("DEVCONTAINER_ID=app\n"));
+    let rec = std::fs::read_to_string(record_file_of(&f, &second)).unwrap();
+    assert!(
+        rec.contains("\"devcontainer_id\": \"app\"") && !rec.contains("reserved_id"),
+        "{rec}"
+    );
+    // so a third directory is refused it by the record, volumes or not
+    let third = f._tmp.path().join("three/app");
+    let out = sgw(&f, &["init", third.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = text(&out).1;
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "the name app is this host's project at {}",
+            second.canonicalize().unwrap().display()
+        )),
+        "{stderr}"
+    );
+    // off a terminal with --yes
+    let other = f._tmp.path().join("other");
+    let out = sgw(
+        &f,
+        &[
+            "init",
+            "--name",
+            "app2",
+            "--reuse-volumes",
+            "--yes",
+            other.to_str().unwrap(),
+        ],
+    )
+    .env("FAKE_VOLUME_LIST", "gateway-data-app2")
+    .output()
+    .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("volumes taken over"), "{stdout}");
+    assert!(std::fs::read_to_string(record_file_of(&f, &other))
+        .unwrap()
+        .contains("\"devcontainer_id\": \"app2\""));
+
+    // an init that fails after the check holds no name: sgw's files there, no --force
+    let failing = f._tmp.path().join("four/web");
+    std::fs::create_dir_all(failing.join(".devcontainer")).unwrap();
+    std::fs::write(failing.join(".devcontainer/devcontainer.json"), "{}").unwrap();
+    let out = sgw(&f, &["init", failing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{}", text(&out).1);
+    assert!(!failing.join(".devcontainer/.env").exists());
+    let out = sgw(
+        &f,
+        &["init", f._tmp.path().join("five/web").to_str().unwrap()],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
 }
 
 /// The file the host's record of the project at `root` is kept in.

@@ -135,18 +135,29 @@ pub fn named_after(id: &str) -> Vec<String> {
     .collect()
 }
 
-/// #807: whether the volume `name` is on this host. None: docker did not say (not running, say).
-pub fn exists(docker: &Docker, name: &str) -> Option<bool> {
-    // the same question as `owner`'s: Docker answers a missing volume with "no such volume"
-    let args: Vec<String> = ["volume", "inspect", "--format", "{{json .Labels}}", name]
+/// #807: the names of the volumes on this host. None: docker did not answer (not running, say).
+pub fn all(docker: &Docker) -> Option<std::collections::BTreeSet<String>> {
+    let args: Vec<String> = ["volume", "ls", "--format", "{{.Name}}"]
         .iter()
         .map(|s| s.to_string())
         .collect();
     let c = docker.run_capture(&args, None).ok()?;
-    if c.code == 0 {
-        return Some(true);
-    }
-    c.stderr.contains("no such volume").then_some(false)
+    (c.code == 0).then(|| {
+        c.stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// #807: those of the volumes named after `id` that are in `all`.
+pub fn left_of(id: &str, all: &std::collections::BTreeSet<String>) -> Vec<String> {
+    named_after(id)
+        .into_iter()
+        .filter(|v| all.contains(v))
+        .collect()
 }
 
 /// The compose projects other than `ours` with a container (running or not) that mounts

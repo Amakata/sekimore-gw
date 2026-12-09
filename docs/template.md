@@ -46,8 +46,10 @@ or from `--name`. It refuses a name another project on this host has (recorded f
 directory, or a `gateway-data-<name>` made by another compose project). `sgw init` records the name
 it writes for its directory in the host's record (#807), so a second directory of the same name is
 refused before either project has started. A project whose directory is gone holds its name only
-if it was started and its volumes are still on the host; init then names them and the
-`docker volume rm` that frees the name. It
+if it was started and its volumes are still on the host. Volumes named after the name refuse it
+too, whatever the records say; init names them and the `docker volume rm` that frees the name.
+`sgw init --reuse-volumes` takes them over instead (asked on a terminal; elsewhere add `--yes`), and
+the host then records the name as the project's, as at a first start. It
 writes the same name as `relay.project.name` in `config.yml`. A project made before
 keeps its name: `init --force` keeps `.env`, and `update` never writes it. Change the name, if at all,
 before the first start: the host records the one sgw's files were first read with (below), and

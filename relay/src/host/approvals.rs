@@ -971,7 +971,11 @@ fn devcontainer_id(project: &Project, env_file: Option<&str>) -> anyhow::Result<
         .ok()
         .and_then(|t| devcontainer_id_in(&t));
     if let Some(id) = &id {
-        super::hostkey::update_record(&project.root, |r| r.devcontainer_id = Some(id.clone()))?;
+        // #807: the reservation init made is done with: a started record is of the shape it was
+        super::hostkey::update_record(&project.root, |r| {
+            r.devcontainer_id = Some(id.clone());
+            r.reserved_id = None;
+        })?;
     }
     Ok(id)
 }
