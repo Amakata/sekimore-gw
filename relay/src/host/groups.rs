@@ -129,6 +129,11 @@ pub const GROUPS: &[Group] = &[
             leaf("remove", "plugin-remove", "sgw.cmd.plugin_remove"),
         ],
     },
+    Group {
+        name: "record",
+        key: "sgw.group.record",
+        leaves: &[leaf("reset", "record-reset", "sgw.cmd.record_reset")],
+    },
 ];
 
 /// `dev` is also the flat command that runs anything in the dev container (`sgw dev cat …`),

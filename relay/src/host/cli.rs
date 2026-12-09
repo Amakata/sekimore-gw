@@ -168,6 +168,11 @@ macro_rules! passthrough {
                 #[arg(value_name = "INSTANCE", help = t("sgw.cmd.plugin_remove.instance"))]
                 instance: String,
             },
+            #[command(hide = true, name = "record-reset", about = t("sgw.cmd.record_reset"))]
+            RecordReset {
+                #[arg(long, help = t("sgw.cmd.record_reset.yes"))]
+                yes: bool,
+            },
             #[command(hide = true, about = t("sgw.cmd.down"))]
             Down,
             #[command(hide = true, about = t("sgw.cmd.init"))]
@@ -530,6 +535,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         PluginInstall { spec, as_ } => super::plugins::install(&proj.root, &spec, as_.as_deref()),
         PluginList => super::plugins::list(&proj.root),
         PluginRemove { instance } => super::plugins::remove(&proj.root, &instance),
+        RecordReset { yes } => record_reset(&proj.root, yes, no_tty),
         Port {
             service,
             container_port,
@@ -745,6 +751,40 @@ fn volumes_adopt(
     // the rest, and why the exit is 1
     refusals.iter().for_each(|l| eprintln!("{l}"));
     Ok(if refusals.is_empty() { 0 } else { 1 })
+}
+
+/// #818: `sgw record reset [--yes]`: this host's record of the project started over, empty
+/// (`hostkey::reset_record`). Asked on a terminal; elsewhere only with `--yes`.
+fn record_reset(root: &std::path::Path, yes: bool, no_tty: bool) -> anyhow::Result<i32> {
+    use crate::i18n::{t, tf};
+    let file = super::hostkey::record_file(root)
+        .unwrap_or_default()
+        .display()
+        .to_string();
+    let head = tf(
+        "sgw.record.reset_head",
+        &[("root", &root.display().to_string()), ("file", &file)],
+    );
+    if !yes {
+        if no_tty
+            || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+            || !std::io::IsTerminal::is_terminal(&std::io::stdout())
+        {
+            eprintln!("{head}");
+            eprintln!("{}", t("sgw.record.reset_how"));
+            return Ok(1);
+        }
+        println!("{head}");
+        if !approvals::ask(&t("sgw.record.reset_ask")) {
+            eprintln!("{}", t("sgw.record.reset_declined"));
+            return Ok(1);
+        }
+    } else {
+        println!("{head}");
+    }
+    super::hostkey::reset_record(root)?;
+    println!("{}", t("sgw.record.reset_done"));
+    Ok(0)
 }
 
 /// #776: refuses `name` for the project at `root` when another project on this host has it: the
