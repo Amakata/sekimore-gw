@@ -810,6 +810,10 @@ pub fn rows(root: &Path) -> anyhow::Result<Vec<Row>> {
 
 /// `sgw plugin list`.
 pub fn list(root: &Path) -> anyhow::Result<i32> {
+    // #818: a record that is not to be believed is said, not listed as nothing installed here
+    if let super::hostkey::RecordState::Unread(e) = super::hostkey::record_state(root) {
+        bail!(e);
+    }
     let rows = rows(root)?;
     if rows.is_empty() {
         println!(
