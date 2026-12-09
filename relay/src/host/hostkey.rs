@@ -578,8 +578,15 @@ pub enum RecordState {
 
 /// The record of the project at `root`, said apart from a record that does not hold.
 pub fn record_state(root: &Path) -> RecordState {
-    let Ok(dir) = safe_dir(root) else {
-        return RecordState::None;
+    state(root, false)
+}
+
+/// `record_state`; `locked`: the caller holds the record's lock (`update_record`).
+fn state(root: &Path, locked: bool) -> RecordState {
+    // a directory sgw cannot keep its records in says nothing of whether one was kept
+    let dir = match safe_dir(root) {
+        Ok(d) => d,
+        Err(e) => return RecordState::Unread(format!("{e:#}")),
     };
     let path = record_path(&dir, root);
     // #818: the newest count sgw saved the record with (macOS), asked first: a record that is
@@ -600,7 +607,7 @@ pub fn record_state(root: &Path) -> RecordState {
     };
     if std::fs::symlink_metadata(&path).is_err() {
         return match newest {
-            Some(n) => said("sgw.hostkey.record_missing", 0, n),
+            Some(n) => said("sgw.hostkey.record_missing", 0, n.seq),
             None => RecordState::None,
         };
     }
@@ -608,26 +615,54 @@ pub fn record_state(root: &Path) -> RecordState {
         Ok(Some(k)) => k,
         Ok(None) => {
             return match newest {
-                Some(n) => said("sgw.hostkey.record_unsigned", 0, n),
+                Some(n) => said("sgw.hostkey.record_unsigned", 0, n.seq),
                 None => RecordState::Bad,
             }
         }
         // a Keychain that did not answer says nothing of the record
         Err(e) => return RecordState::Unread(format!("{e:#}")),
     };
-    match (signed_record(&key, root, &path), newest) {
+    let Some((r, mac)) = signed_mac(&key, path.as_path()).filter(|(r, _)| r.root == root_id(root))
+    else {
         // sgw saved one: what is there now is not started over from
-        (None, Some(n)) => said("sgw.hostkey.record_unsigned", 0, n),
-        (None, None) => RecordState::Bad,
-        (Some(r), Some(n)) if r.seq < n => said("sgw.hostkey.record_stale", r.seq, n),
-        // one above is a save whose count the Keychain did not take: the count is put there now,
-        // or the record it was saved over could be put back and match it
-        (Some(r), n) if r.seq > n.unwrap_or(0) => match set_newest_seq(root, r.seq) {
-            Ok(kept) if kept > r.seq => said("sgw.hostkey.record_stale", r.seq, kept),
-            Ok(_) => RecordState::Good(r),
-            Err(e) => RecordState::Unread(format!("{e:#}")),
-        },
-        (Some(r), _) => RecordState::Good(r),
+        return match newest {
+            Some(n) => said("sgw.hostkey.record_unsigned", 0, n.seq),
+            None => RecordState::Bad,
+        };
+    };
+    // one above is a save whose count the Keychain did not keep: the count is put there now,
+    // or the record it was saved over could be put back and match it
+    let newest = if r.seq > newest.as_ref().map_or(0, |n| n.seq) {
+        match catch_up(root, locked, r.seq, &mac) {
+            Ok(n) => Some(n),
+            Err(e) => return RecordState::Unread(format!("{e:#}")),
+        }
+    } else {
+        newest
+    };
+    match newest {
+        Some(n) if r.seq < n.seq => said("sgw.hostkey.record_stale", r.seq, n.seq),
+        // the same count, another record: one saved when the Keychain did not keep its count,
+        // then saved over
+        Some(n) if r.seq == n.seq && !mac.starts_with(&n.mac) => {
+            said("sgw.hostkey.record_other", r.seq, n.seq)
+        }
+        _ => RecordState::Good(r),
+    }
+}
+
+/// #818: the Keychain's count brought up to a record's `seq` (signed `mac`), under the record's
+/// lock (taken unless `locked`), read again first: never lowered. Returns what it holds.
+fn catch_up(root: &Path, locked: bool, seq: u64, mac: &str) -> anyhow::Result<Newest> {
+    let _lock = if locked {
+        None
+    } else {
+        Some(lock_record(root)?)
+    };
+    forget_newest(root);
+    match newest_seq(root)? {
+        Some(held) if held.seq >= seq => Ok(held),
+        _ => set_newest(root, Newest::of(seq, mac)),
     }
 }
 
@@ -637,6 +672,11 @@ fn signed_record(key: &Key, root: &Path, path: &Path) -> Option<Record> {
 
 /// The record in the file at `path` when this host's key signed it, whichever root it is of.
 fn signed_any(key: &Key, path: &Path) -> Option<Record> {
+    signed_mac(key, path).map(|(r, _)| r)
+}
+
+/// `signed_any`, with the record's signature.
+fn signed_mac(key: &Key, path: &Path) -> Option<(Record, String)> {
     refuse_link(path).ok()?;
     let text = std::fs::read_to_string(path).ok()?;
     let s: Signed = serde_json::from_str(&text).ok()?;
@@ -647,7 +687,7 @@ fn signed_any(key: &Key, path: &Path) -> Option<Record> {
             .zip(s.mac.bytes())
             .fold(0u8, |a, (x, y)| a | (x ^ y))
             == 0;
-    same.then_some(s.record)
+    same.then_some((s.record, s.mac))
 }
 
 /// Another project on this host that holds a `DEVCONTAINER_ID`.
@@ -708,7 +748,10 @@ fn lock_record(root: &Path) -> anyhow::Result<std::fs::File> {
     // beside the records, not among them
     let dir = safe_dir(root)?;
     make_dir(&dir)?;
-    lock_at(&dir.join(format!(".record-{}.lock", record_id(root))), None)
+    lock_at(
+        &dir.join(format!(".record-{}.lock", record_id(root))),
+        Some(&crate::i18n::t("sgw.hostkey.record_waiting")),
+    )
 }
 
 /// An exclusive lock on the file at `path`, made if need be; `waiting` is said when another
@@ -750,59 +793,72 @@ fn gone(root: &str) -> bool {
     }
 }
 
-/// Keeps `r` as the record of the project at `root`, signed (the key is made if need be).
-pub fn save_record(root: &Path, r: Record) -> anyhow::Result<()> {
-    let _lock = lock_record(root)?;
-    save_locked(root, r)
-}
-
-/// `save_record`, the record's lock held. The count is one above both the record's and the
-/// newest the Keychain holds; the file is saved first, then the count (#818): a count the
-/// Keychain did not take fails the command, and leaves the record as saved.
+/// Keeps `r` as the record of the project at `root`, signed (the key is made if need be); the
+/// record's lock held, and the Keychain's count read under it (#818). The count is one above both
+/// the record's and the Keychain's; the file is saved first, then the count: a count the
+/// Keychain did not keep fails the command, and the record as saved is caught up to at its next
+/// read.
 fn save_locked(root: &Path, mut r: Record) -> anyhow::Result<()> {
     let key = key(root, true)?.context("no key")?;
     let dir = safe_dir(root)?;
     let path = record_path(&dir, root);
     make_dir(path.parent().unwrap_or(&dir))?;
     r.root = root_id(root);
-    r.seq = r.seq.max(newest_seq(root)?.unwrap_or(0)).saturating_add(1);
+    r.seq = r
+        .seq
+        .max(newest_seq(root)?.map_or(0, |n| n.seq))
+        .saturating_add(1);
     let seq = r.seq;
     let mac = record_mac(&key, &r)?;
+    let newest = Newest::of(seq, &mac);
     let text = serde_json::to_string_pretty(&Signed { record: r, mac })?;
     refuse_link(&path)?;
     let tmp = private_tmp(&path, text.as_bytes())?;
     std::fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))?;
-    let kept = set_newest_seq(root, seq)?;
-    if kept != seq {
-        // another count above this save's: never read here under the lock, but never lowered
-        bail!(tf(
-            "sgw.hostkey.seq_not_stored",
-            &[("error", &format!("it holds {kept}"))]
-        ));
-    }
-    Ok(())
+    set_newest(root, newest).map(|_| ())
 }
 
-/// #818: `sgw record reset`: the record of the project at `root` started over, empty, counted
-/// above every record sgw saved for it here: none of them is believed afterwards. What it held is
-/// confirmed again (`sgw update --apply`, `sgw plugin install`, `sgw volumes adopt`).
+/// #818: whether this host has anything of the project at `root` to start over: a record file,
+/// or a count in the Keychain.
+pub fn resettable(root: &Path) -> anyhow::Result<bool> {
+    let dir = safe_dir(root)?;
+    if std::fs::symlink_metadata(record_path(&dir, root)).is_ok() {
+        return Ok(true);
+    }
+    Ok(newest_seq(root)?.is_some())
+}
+
+/// #818: `sgw record reset`: the record of the project at `root` started over, counted above every
+/// record sgw saved for it here: none of them is believed afterwards. Only the project's name
+/// (the id it was started with, or the one `sgw init` reserved) is kept, from a record there that
+/// this host's key signed for this project; the rest is confirmed again (`sgw update --apply`,
+/// `sgw plugin install`, `sgw volumes adopt`).
 pub fn reset_record(root: &Path) -> anyhow::Result<()> {
     let _lock = lock_record(root)?;
     forget_newest(root);
-    // counted from now (in milliseconds), and above the record there: a copy saved while the
-    // Keychain did not take its count, kept away by dev, is below it too
+    if !resettable(root)? {
+        bail!(tf(
+            "sgw.record.nothing_to_reset",
+            &[("root", &root.display().to_string())]
+        ));
+    }
     let dir = safe_dir(root)?;
-    let there = key(root, false)?
-        .and_then(|k| signed_record(&k, root, &record_path(&dir, root)))
-        .map_or(0, |r| r.seq);
+    let there = key(root, false)?.and_then(|k| signed_record(&k, root, &record_path(&dir, root)));
+    // counted from now (in milliseconds), and above the record there: a copy saved while the
+    // Keychain did not keep its count, kept away by dev, is below it too
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let seq = there.max(now);
+    let (seq, devcontainer_id, reserved_id) = match there {
+        Some(r) => (r.seq.max(now), r.devcontainer_id, r.reserved_id),
+        None => (now, None, None),
+    };
     save_locked(
         root,
         Record {
             seq,
+            devcontainer_id,
+            reserved_id,
             ..Record::default()
         },
     )
@@ -819,7 +875,7 @@ pub fn shas<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> BTreeMa
 /// Changes the record of the project at `root` (a new one when there is none).
 pub fn update_record(root: &Path, change: impl FnOnce(&mut Record)) -> anyhow::Result<()> {
     let _lock = lock_record(root)?;
-    let (mut r, was) = match record_state(root) {
+    let (mut r, was) = match state(root, true) {
         RecordState::Good(r) => (r.clone(), Some(r)),
         // not written over a record that could not be checked
         RecordState::Unread(e) => bail!(e),
@@ -833,8 +889,8 @@ pub fn update_record(root: &Path, change: impl FnOnce(&mut Record)) -> anyhow::R
     // the count read again under the lock: another sgw may have saved since this run read it,
     // and a record put back since would be saved over as if it were the newest
     forget_newest(root);
-    if newest_seq(root)?.is_some_and(|n| was.as_ref().map_or(0, |w| w.seq) < n) {
-        match record_state(root) {
+    if newest_seq(root)?.is_some_and(|n| was.as_ref().map_or(0, |w| w.seq) < n.seq) {
+        match state(root, true) {
             RecordState::Unread(e) => bail!(e),
             _ => bail!(crate::i18n::t("sgw.hostkey.record_changed")),
         }
@@ -842,39 +898,75 @@ pub fn update_record(root: &Path, change: impl FnOnce(&mut Record)) -> anyhow::R
     save_locked(root, r)
 }
 
-/// #818: the newest count sgw saved the record of the project at `root` with: on macOS the
-/// Keychain's, read once a run (as the key is); None off macOS, and before the first save.
-fn newest_seq(root: &Path) -> anyhow::Result<Option<u64>> {
+/// #818: what the Keychain keeps of a project's newest record: its count, and the head of its
+/// signature, so another record of the same count is told apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Newest {
+    seq: u64,
+    mac: String,
+}
+
+/// Hex digits of the record's signature the Keychain keeps.
+const MAC_KEPT: usize = 16;
+
+impl Newest {
+    fn of(seq: u64, mac: &str) -> Newest {
+        Newest {
+            seq,
+            mac: mac.get(..MAC_KEPT).unwrap_or(mac).to_string(),
+        }
+    }
+
+    /// As the Keychain item holds it: `<count>:<head of the signature>` (no space: `security
+    /// -i` splits its line on them).
+    fn value(&self) -> String {
+        format!("{}:{}", self.seq, self.mac)
+    }
+
+    fn parse(text: &str) -> Option<Newest> {
+        let (seq, mac) = text.split_once(':')?;
+        let seq = seq.parse::<u64>().ok().filter(|n| *n > 0)?;
+        (mac.len() == MAC_KEPT && mac.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Newest {
+            seq,
+            mac: mac.to_string(),
+        })
+    }
+}
+
+/// #818: what the Keychain keeps of the newest record of the project at `root`: read once a run
+/// (as the key is), and again where `forget_newest` says. None off macOS, and before the first
+/// save.
+fn newest_seq(root: &Path) -> anyhow::Result<Option<Newest>> {
     let Store::Keychain(program) = store() else {
         return Ok(None);
     };
     let id = record_id(root);
     let mut seen = newest_seen();
     if let Some(n) = seen.get(&(program.clone(), id.clone())) {
-        return Ok(*n);
+        return Ok(n.clone());
     }
     let n = keychain_seq(
         &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
         &id,
     )?;
-    seen.insert((program, id), n);
+    seen.insert((program, id), n.clone());
     Ok(n)
 }
 
-/// #818: `seq` kept in the Keychain as the newest count of the record of the project at `root`,
-/// unless it holds a higher one. Returns the count it holds.
-fn set_newest_seq(root: &Path, seq: u64) -> anyhow::Result<u64> {
+/// #818: `newest` kept in the Keychain for the project at `root`. The caller holds the record's
+/// lock and read the count under it: none above `newest` is written over.
+fn set_newest(root: &Path, newest: Newest) -> anyhow::Result<Newest> {
     let Store::Keychain(program) = store() else {
-        return Ok(seq);
+        return Ok(newest);
     };
     let id = record_id(root);
-    let kept = keychain_set_seq(
+    keychain_set_seq(
         &|args: &[&str], input: Option<&[u8]>| security(&program, args, input),
         &id,
-        seq,
+        &newest,
     )?;
-    newest_seen().insert((program, id), Some(kept));
-    Ok(kept)
+    newest_seen().insert((program, id), Some(newest.clone()));
+    Ok(newest)
 }
 
 /// #818: the count this run read for the project at `root` is read again at the next ask.
@@ -883,7 +975,7 @@ fn forget_newest(root: &Path) {
     newest_seen().retain(|(_, i), _| *i != id);
 }
 
-type Seen = BTreeMap<(PathBuf, String), Option<u64>>;
+type Seen = BTreeMap<(PathBuf, String), Option<Newest>>;
 
 /// The counts this run read or wrote, by `security` and record id.
 fn newest_seen() -> std::sync::MutexGuard<'static, Seen> {
@@ -891,9 +983,9 @@ fn newest_seen() -> std::sync::MutexGuard<'static, Seen> {
     SEEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// #818: the count the Keychain holds for the record `id`; None when it holds none. Anything
-/// else it answers is an error, never "none": "none" would believe any record.
-fn keychain_seq(run: Run, id: &str) -> anyhow::Result<Option<u64>> {
+/// #818: what the Keychain keeps for the record `id`; None when it holds nothing. Anything else
+/// it answers is an error, never "none": "none" would believe any record.
+fn keychain_seq(run: Run, id: &str) -> anyhow::Result<Option<Newest>> {
     let unavailable =
         |error: &str| anyhow::anyhow!(tf("sgw.hostkey.seq_unavailable", &[("error", error)]));
     let a = run(
@@ -914,30 +1006,27 @@ fn keychain_seq(run: Run, id: &str) -> anyhow::Result<Option<u64>> {
         Some(SECURITY_NOT_FOUND) => return Ok(None),
         _ => return Err(unavailable(&said(&a))),
     }
-    match a.out.trim().parse::<u64>() {
-        Ok(n) if n > 0 => Ok(Some(n)),
-        _ => bail!(tf(
+    match Newest::parse(a.out.trim()) {
+        Some(n) => Ok(Some(n)),
+        None => bail!(tf(
             "sgw.hostkey.seq_bad",
             &[("service", RECORDS_SERVICE), ("account", id)]
         )),
     }
 }
 
-/// #818: keeps `seq` as the Keychain's count for the record `id` (`-U`: the item is replaced),
-/// down `security -i`'s stdin, and reads it back: `-i` says nothing by its exit. A count it holds
-/// already at or above `seq` is left: the count never goes down. Returns the count it holds.
-fn keychain_set_seq(run: Run, id: &str, seq: u64) -> anyhow::Result<u64> {
-    if let Some(held) = keychain_seq(run, id)?.filter(|h| *h >= seq) {
-        return Ok(held);
-    }
+/// #818: keeps `newest` as what the Keychain holds for the record `id` (`-U`: the item is
+/// replaced), down `security -i`'s stdin, and reads it back: `-i` says nothing by its exit.
+fn keychain_set_seq(run: Run, id: &str, newest: &Newest) -> anyhow::Result<()> {
     let line = format!(
-        "add-generic-password -U -s {RECORDS_SERVICE} -a {id} -T {SECURITY} -w {seq} {LOGIN_KEYCHAIN}\n"
+        "add-generic-password -U -s {RECORDS_SERVICE} -a {id} -T {SECURITY} -w {} {LOGIN_KEYCHAIN}\n",
+        newest.value()
     );
     let not_kept =
         |error: &str| anyhow::anyhow!(tf("sgw.hostkey.seq_not_stored", &[("error", error)]));
     let a = run(&["-i"], Some(line.as_bytes())).map_err(|e| not_kept(&format!("security: {e}")))?;
     match keychain_seq(run, id)? {
-        Some(n) if n == seq => Ok(n),
+        Some(n) if n == *newest => Ok(()),
         _ => Err(not_kept(&said(&a))),
     }
 }

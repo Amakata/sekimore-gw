@@ -235,9 +235,11 @@ host, and when there is no record (or one this host's key did not sign). On anot
 another clone) the first `sgw update --apply` asks once.
 
 The record counts its saves (#818). On macOS the newest count is also kept in the login Keychain
-(item `sekimore-gw-records`, one per project), where dev cannot write it. A record with a lower
-count (an older copy put back), or no record where the Keychain says sgw saved one, is not
-believed: `check`, `verify`, `recreate`, `init`, `update --apply` and the `plugin` commands stop
+(item `sekimore-gw-records`, one per project, with the head of the record's signature). dev
+cannot write that item while Docker Desktop's File sharing leaves your home out; with `/Users`
+shared it can replace the keychain files (#814, below). A record with a lower count (an older
+copy put back), another record of the same count, or no record where the Keychain says sgw saved
+one, is not believed: `check`, `verify`, `recreate`, `init`, `update --apply` and the `plugin` commands stop
 and say so. To start the record over, run on the host:
 
 ```
@@ -245,7 +247,10 @@ sgw record reset
 ```
 
 It writes an empty record counted above every copy from before, so none of them is believed
-afterwards. Confirm the project again: `sgw update --apply`, then `sgw plugin install` and
+afterwards. It keeps only the project's name, from a record there that sgw signed for it.
+Going back to an sgw from before #818 is the same case: that sgw cannot check the record and
+writes it again without a count, and this sgw then refuses it. Run `sgw record reset` after
+coming back. Confirm the project again: `sgw update --apply`, then `sgw plugin install` and
 `sgw volumes adopt` for what the record had. On Linux there is no count: the key is a file beside
 the records, so whatever can put a record back can sign one.
 

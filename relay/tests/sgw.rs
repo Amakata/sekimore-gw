@@ -7554,7 +7554,9 @@ fn approve_records_the_settings_and_goes_on_and_the_next_run_asks_nothing() {
 /// Keychain that cannot ask (an SSH session). The words and exits are from memory of macOS's
 /// `security`, not taken off a Mac: 44 for no item, 36 for no way to ask. #818: the records'
 /// counts (`sekimore-gw-records`, one item a project) in `keychain.records/<account>`, replaced
-/// by `add-generic-password -U`; FAKE_KEYCHAIN_DROPS_SEQ: an add of a count that keeps nothing.
+/// by `add-generic-password -U`; FAKE_KEYCHAIN_DROPS_SEQ: an add of a count that keeps nothing;
+/// FAKE_RECORDS_SWAP=`<n>|<from>|<to>|<value>`: at the n-th read of a count, before it answers,
+/// another sgw's save (the file `from` copied to `to`, the count set to `value`).
 #[cfg(feature = "test-hooks")]
 fn keychain(f: &Fixture) -> (PathBuf, PathBuf) {
     let item = f._tmp.path().join("keychain.item");
@@ -7578,6 +7580,11 @@ case "$1" in
     fi
     [ "$2 $3 $4 $6 $7 $#" = "-s sekimore-gw-records -a -w login.keychain 7" ] || exit 99
     case "$5" in *[!0-9a-f]*|"") exit 99 ;; esac
+    n=$(( $(cat "{records}.reads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "{records}.reads"
+    if [ -n "${{FAKE_RECORDS_SWAP:-}}" ]; then
+      IFS='|' read -r at from to value <<< "$FAKE_RECORDS_SWAP"
+      if [ "$n" = "$at" ]; then cp "$from" "$to"; printf '%s' "$value" > "{records}/$5"; fi
+    fi
     if [ -f "{records}/$5" ]; then cat "{records}/$5"; echo; exit 0; fi
     not_found ;;
   -i)
@@ -12414,7 +12421,7 @@ fn a_record_put_back_or_deleted_is_refused_until_the_host_starts_it_over() {
             .map(|e| std::fs::read_to_string(e.path()).unwrap())
             .collect();
         assert_eq!(held.len(), 1, "one count a project: {held:?}");
-        held[0].parse::<u64>().unwrap()
+        held[0].split(':').next().unwrap().parse::<u64>().unwrap()
     };
     let after_init = std::fs::read(&file).unwrap();
     assert_eq!(seq_of(&after_init), newest());
@@ -12464,7 +12471,7 @@ fn a_record_put_back_or_deleted_is_refused_until_the_host_starts_it_over() {
     std::fs::write(&file, &forged).unwrap();
     let (_, _, stderr) = on_mac(&f, &["check"]);
     assert!(
-        stderr.contains(&format!("this host's record of the project ({file_s}) is not one sgw signed, but sgw saved one here (count {}, kept in the Keychain)", seq_of(&installed))),
+        stderr.contains(&format!("this host's record of the project ({file_s}) is not one sgw signed for this project, but sgw saved one here (count {}, kept in the Keychain)", seq_of(&installed))),
         "{stderr}"
     );
     std::fs::remove_file(&file).unwrap();
@@ -12607,7 +12614,10 @@ fn a_keychain_that_cannot_keep_the_count_fails_safe() {
         .map(|e| std::fs::read_to_string(e.path()).unwrap())
         .next()
         .unwrap();
-    assert_eq!(held, (seq_of(&saved) + 1).to_string());
+    assert!(
+        held.starts_with(&format!("{}:", seq_of(&saved) + 1)),
+        "{held}"
+    );
 }
 
 /// #818: off macOS there is no count to keep: the key is a file beside the records, so whatever
@@ -12628,4 +12638,174 @@ fn off_macos_a_record_put_back_is_believed_as_before() {
         "{stdout}"
     );
     assert!(!f._tmp.path().join("keychain.records").exists());
+}
+
+/// #818: what the fake Keychain holds for the fixture's one project.
+#[cfg(feature = "test-hooks")]
+fn held_count(f: &Fixture) -> (PathBuf, String) {
+    let p = std::fs::read_dir(f._tmp.path().join("keychain.records"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .next()
+        .unwrap();
+    let v = std::fs::read_to_string(&p).unwrap();
+    (p, v)
+}
+
+/// #818: another sgw saves the record between this one's read and its save: nothing is saved
+/// over it, and the command says to run again.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_record_another_sgw_saved_meanwhile_is_not_saved_over() {
+    let f = fixture();
+    init_on_mac(&f);
+    let file = record_file_of(&f, &f.project);
+    let a = std::fs::read(&file).unwrap();
+    let (count, a_held) = held_count(&f);
+    let (code, _, stderr) = on_mac(&f, &["plugin", "install", "jira"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let b = f._tmp.path().join("record-b.json");
+    std::fs::copy(&file, &b).unwrap();
+    let (_, b_held) = held_count(&f);
+    // as it was before the other sgw's save
+    std::fs::write(&file, &a).unwrap();
+    std::fs::write(&count, &a_held).unwrap();
+    let reads = f._tmp.path().join("keychain.records.reads");
+    std::fs::write(&reads, "0").unwrap();
+    let swap = format!("2|{}|{}|{b_held}", b.display(), file.display());
+    let out = in_keychain(&mut sgw(&f, &["plugin", "install", "confluence"]))
+        .env("FAKE_RECORDS_SWAP", &swap)
+        .output()
+        .unwrap();
+    let stderr = text(&out).1;
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("another sgw saved this host's record of the project while this one ran: nothing was saved. Run the command again"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&file).unwrap(), std::fs::read(&b).unwrap());
+    assert_eq!(held_count(&f).1, b_held);
+}
+
+/// #818: another project's record, signed by this host's key, put in this project's place is
+/// not this project's: refused.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn another_projects_record_put_in_its_place_is_refused() {
+    let f = fixture();
+    init_on_mac(&f);
+    let other = f._tmp.path().join("other");
+    let (code, _, stderr) = on_mac(&f, &["init", other.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let file = record_file_of(&f, &f.project);
+    std::fs::copy(record_file_of(&f, &other), &file).unwrap();
+    let (_, _, stderr) = on_mac(&f, &["check"]);
+    assert!(
+        stderr.contains("is not one sgw signed for this project, but sgw saved one here"),
+        "{stderr}"
+    );
+    let (code, _, stderr) = on_mac(&f, &["plugin", "install", "jira"]);
+    assert_eq!(code, Some(1), "{stderr}");
+}
+
+/// #818: `sgw record reset` keeps the name from a record there that this host signed for the
+/// project, and refuses where this host has nothing of the project.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn record_reset_keeps_the_name_and_needs_something_to_reset() {
+    let f = fixture();
+    keychain(&f);
+    let (code, _, stderr) = on_mac(&f, &["record", "reset", "--yes"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("nothing to reset here"), "{stderr}");
+    assert!(!record_file_of(&f, &f.project).exists());
+
+    std::fs::remove_dir_all(f.project.join(".devcontainer")).unwrap();
+    let (code, _, stderr) = on_mac(&f, &["init", f.project.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let file = record_file_of(&f, &f.project);
+    let a = std::fs::read(&file).unwrap();
+    let (code, _, stderr) = on_mac(&f, &["plugin", "install", "jira"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    std::fs::write(&file, &a).unwrap();
+    let (code, _, stderr) = on_mac(&f, &["record", "reset", "--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(v["record"]["reserved_id"], "proj", "{v}");
+    assert!(v["record"]["plugins"].is_null(), "{v}");
+    assert!(v["record"]["files"].as_object().unwrap().is_empty(), "{v}");
+}
+
+/// #818: volumes adopted in a record later started over, put back: not believed, and adopt
+/// refuses before it asks.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn volumes_adopted_in_a_record_put_back_are_not_believed() {
+    let f = fixture();
+    keychain(&f);
+    let mounts = r#"[{"Type":"volume","Name":"pnpm-store-app","Source":"/var/lib/docker/volumes/pnpm-store-app/_data","Destination":"/pnpm","Driver":"local","Mode":"z","RW":true,"Propagation":""}]"#;
+    let run = |args: &[&str]| {
+        let mut c = sgw(&f, args);
+        in_keychain(&mut c)
+            .env("FAKE_MOUNTS", mounts)
+            .env("FAKE_SHARED", "pnpm-store-app");
+        let out = c.output().unwrap();
+        let (stdout, stderr) = text(&out);
+        (out.status.code(), stdout, stderr)
+    };
+    let (code, _, stderr) = run(&["volumes", "adopt"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    let at = stderr.find("--approve ").unwrap() + "--approve ".len();
+    let hash = stderr[at..].split_whitespace().next().unwrap().to_string();
+    let (code, stdout, stderr) = run(&["volumes", "adopt", "--approve", &hash]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let file = record_file_of(&f, &f.project);
+    let adopted = std::fs::read(&file).unwrap();
+    let (code, _, stderr) = run(&["record", "reset", "--yes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    std::fs::write(&file, &adopted).unwrap();
+    let (_, _, stderr) = run(&["check"]);
+    assert!(
+        stderr.contains("This host's record of the project could not be checked (this host's record of the project"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("is older (count"), "{stderr}");
+    let (code, stdout, stderr) = run(&["volumes", "adopt", "--approve", &hash]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("is older (count"), "{stderr}");
+    assert!(!stdout.contains("Adopted"), "{stdout}");
+}
+
+/// #818: a save whose count the Keychain did not keep, and a record of the same count saved over
+/// it afterwards: the first, put back, has the Keychain's count but not its signature: refused.
+#[cfg(feature = "test-hooks")]
+#[test]
+fn a_record_of_the_keychains_count_but_another_signature_is_refused() {
+    let f = fixture();
+    init_on_mac(&f);
+    let file = record_file_of(&f, &f.project);
+    let before = std::fs::read(&file).unwrap();
+    let out = in_keychain(&mut sgw(&f, &["plugin", "install", "jira"]))
+        .env("FAKE_KEYCHAIN_DROPS_SEQ", "1")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out).1);
+    let dropped = std::fs::read(&file).unwrap();
+    // put back before anything read it: its count is the Keychain's
+    std::fs::write(&file, &before).unwrap();
+    let (code, _, stderr) = on_mac(&f, &["plugin", "install", "confluence"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let saved = std::fs::read(&file).unwrap();
+    assert_eq!(seq_of(&saved), seq_of(&dropped));
+    std::fs::write(&file, &dropped).unwrap();
+    let (code, _, stderr) = on_mac(&f, &["plugin", "list"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "has the count sgw last saved here ({}, kept in the Keychain), but is not that record",
+            seq_of(&saved)
+        )),
+        "{stderr}"
+    );
 }

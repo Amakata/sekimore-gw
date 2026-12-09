@@ -772,6 +772,12 @@ fn volumes_adopt(
 /// (`hostkey::reset_record`). Asked on a terminal; elsewhere only with `--yes`.
 fn record_reset(root: &std::path::Path, yes: bool, no_tty: bool) -> anyhow::Result<i32> {
     use crate::i18n::{t, tf};
+    if !super::hostkey::resettable(root)? {
+        anyhow::bail!(tf(
+            "sgw.record.nothing_to_reset",
+            &[("root", &root.display().to_string())]
+        ));
+    }
     let file = super::hostkey::record_file(root)
         .unwrap_or_default()
         .display()
