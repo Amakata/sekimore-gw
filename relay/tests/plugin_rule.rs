@@ -217,6 +217,28 @@ async fn the_gateway_enforces_the_rule_the_plugin_makes() {
     );
     assert_eq!(asked[0]["permission"], "read");
     assert_eq!(asked[0]["credentials"], json!({}));
+    // each command's rule is audited, with the gateway's own beside it where it differs
+    let audit = std::fs::read_to_string(&r.f.audit_path).unwrap_or_default();
+    let line = audit
+        .lines()
+        .find(|l| l.contains("\"plugin_rule\""))
+        .unwrap_or_else(|| panic!("{audit}"));
+    for field in [
+        "\"rule\":\"a and below\"",
+        "\"differs\":\"yes\"",
+        "\"own\":\"b only\"",
+        "\"target\":\"t\"",
+    ] {
+        assert!(line.contains(field), "{field}: {line}");
+    }
+    assert_eq!(
+        audit
+            .lines()
+            .filter(|l| l.contains("\"plugin_rule\""))
+            .count(),
+        2,
+        "one a command"
+    );
     // `sgw check` shows the rule the plugin made
     let rules = r.sidecar.plugin_rules(&r.project).await.unwrap();
     assert_eq!(rules.len(), 1);
@@ -516,4 +538,183 @@ async fn the_built_in_answers_rule_with_its_kind_s_rule() {
         "{v}"
     );
     drop(tmp);
+}
+
+// ---- the gateway's code for a kind it knows still holds ---------------------------------------
+
+/// A stand-in Confluence plugin that makes its rules: `/resolve` answers the target's settings
+/// with the excluded tree's title turned into `resolved_to` (or left a title: not resolved), and
+/// `/rule` always the whole space, open.
+fn serve_confluence(sock: &Path, resolved_to: Value) -> Seen {
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
+    let seen: Seen = Arc::default();
+    let d = Arc::new(
+        serde_json::to_value(builtin::describe(
+            builtin::kind("confluence").unwrap(),
+            "confluence",
+        ))
+        .unwrap(),
+    );
+    let resolved_to = Arc::new(resolved_to);
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (d, seen, to) = (d.clone(), keep.clone(), resolved_to.clone());
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(
+                    move |req: hyper::Request<hyper::body::Incoming>| {
+                        let (d, seen, to) = (d.clone(), seen.clone(), to.clone());
+                        async move {
+                            let path = req.uri().path().to_string();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+                            let reply = match path.as_str() {
+                                "/describe" => (*d).clone(),
+                                "/resolve" => {
+                                    let mut s = v["target"]["settings"].clone();
+                                    s["read"]["exclude"]["trees"][0] = (*to).clone();
+                                    let unresolved: Vec<&str> = if to.is_string() {
+                                        vec!["read.exclude.trees \"Secret\": no such page"]
+                                    } else {
+                                        vec![]
+                                    };
+                                    json!({"data": {"settings": s, "said": [], "unresolved": unresolved, "names": []}, "calls": []})
+                                }
+                                "/rule" => {
+                                    json!({"rule": {"root": "HB", "subtree": true, "root_first": true}})
+                                }
+                                _ => {
+                                    json!({"items": [{"scope": {"path": ["HB", "1001"]}, "data": {"id": "1001"}}], "calls": []})
+                                }
+                            };
+                            if path != "/describe" {
+                                seen.lock().unwrap().push((path, v));
+                            }
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                                bytes::Bytes::from(reply.to_string()),
+                            )))
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    seen
+}
+
+/// `page show` on a Confluence target that excludes the tree `Secret`, through the stand-in.
+async fn confluence_show(resolved_to: Value) -> (u16, String, Vec<(String, Value)>, String) {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("confluence/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+    let seen = serve_confluence(&sock, resolved_to);
+    let text = format!(
+        r#"
+allow_domains: [github.com, wiki.example]
+domain_handlers:
+  github.com: {{ handler: github }}
+  wiki.example: {{ handler: https-relay }}
+relay:
+  plugin_socket_root: {root}
+  sidecars:
+    confluence:
+      plugin: confluence
+      host: wiki.example
+      deployment: cloud
+      credentials: {{ email: "{{c/e}}", api_token: "{{c/t}}" }}
+  project:
+    name: case-rule-closed
+    repos:
+      - {{ name: LibOrg/awesome-lib, mode: read-write }}
+    permissions:
+      allow: [pr:create]
+      confluence:
+        t: {{ space: HB, read: {{ exclude: {{ trees: [Secret] }} }}, allow: [read] }}
+"#,
+        root = tmp.path().display()
+    );
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let (project, s) = (r.project.clone(), r.relay.sidecars["confluence"].clone());
+    let vars = Vars::new();
+    vars.replace_all(std::collections::HashMap::from([
+        (
+            "c/e".to_string(),
+            sekimore_relay::vars::State::Set("bot@example.com".into()),
+        ),
+        (
+            "c/t".to_string(),
+            sekimore_relay::vars::State::Set("t".into()),
+        ),
+    ]));
+    let for_sidecar = project.clone();
+    let f = start_api_with_commands(
+        project,
+        BootstrapMode::Auto,
+        true,
+        vec![],
+        None,
+        Forge::BuiltIn,
+        move |audit| {
+            let c = CommandSidecar::configured("confluence", &s, &for_sidecar, vars, audit);
+            BTreeMap::from([("confluence".to_string(), Arc::new(c))])
+        },
+    )
+    .await;
+    let req = ApiRequest {
+        args: json!({"id": "1001"}).as_object().unwrap().clone(),
+        target: "t".into(),
+        ..ApiRequest::default()
+    };
+    let (code, resp) = post(f.addr, "/x/confluence/page/show", Some(&f.token), &req).await;
+    let audit = std::fs::read_to_string(&f.audit_path).unwrap_or_default();
+    let seen = seen.lock().unwrap().clone();
+    std::mem::forget(tmp);
+    (code, resp.error.unwrap_or_default(), seen, audit)
+}
+
+/// The excluded tree's title did not resolve, so the gateway's code for Confluence closes the
+/// target. The plugin's rule says the whole space is open; the target stays closed: refused
+/// (403, `target_closed`), nothing located or sent.
+#[tokio::test]
+async fn what_the_kind_s_code_closes_stays_closed_whatever_the_plugin_s_rule() {
+    let (code, said, seen, audit) = confluence_show(json!("Secret")).await;
+    assert_eq!(code, 403, "{said}");
+    assert!(said.contains("closed"), "{said}");
+    assert!(audit.contains("\"target_closed\""), "{audit}");
+    let asked: Vec<&str> = seen.iter().map(|(p, _)| p.as_str()).collect();
+    assert!(asked.contains(&"/rule"), "{asked:?}");
+    assert!(
+        !asked.contains(&"/locate") && !asked.contains(&"/command"),
+        "{asked:?}"
+    );
+}
+
+/// Settings the gateway's code for the kind cannot make a rule of (here a tree resolved to an
+/// id that is not a page id) refuse the command (502, `rule_refused`) rather than be left to the
+/// plugin's rule.
+#[tokio::test]
+async fn settings_the_kind_s_code_refuses_refuse_the_command() {
+    let (code, said, seen, audit) = confluence_show(json!(-1)).await;
+    assert_eq!(code, 502, "{said}");
+    assert!(
+        said.contains("the gateway's own rule for its settings does not hold"),
+        "{said}"
+    );
+    assert!(audit.contains("\"rule_refused\""), "{audit}");
+    assert!(!seen.iter().any(|(p, _)| p == "/locate" || p == "/command"));
+    // a tree that resolved: the plugin's rule is applied, and audited
+    let (code, said, _, audit) = confluence_show(json!(77)).await;
+    assert_ne!(code, 502, "{said}");
+    assert!(audit.contains("\"plugin_rule\""), "{audit}");
 }

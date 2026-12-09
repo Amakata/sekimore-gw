@@ -521,7 +521,9 @@ by), `target: {name, settings}` (resolved, #717), `service`; `credentials` is `{
   gateway never falls back to its own code for a plugin that lists `rule`.
 - It is asked before each command on a target (the rule follows the settings as resolved then).
   What the gateway's code for the kind closes (a name that did not resolve) stays closed whatever
-  the plugin's rule says. A `builtin:` instance is held to the gateway's code even when its sidecar
+  the plugin's rule says, and settings that code cannot make a rule of refuse the command (502,
+  `rule_refused`). Each command's rule is audited (`plugin_rule`: the rule, whether it differs from
+  the gateway's own, and the gateway's own when it does). A `builtin:` instance is held to the gateway's code even when its sidecar
   lists `rule`.
 - `sgw check` prints each target's rule per permission it grants, marked as the plugin's
   (`rule jira ops read:  OPS only; not labels secret (the plugin's)`), and fails on one it could

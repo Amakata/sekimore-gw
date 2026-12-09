@@ -153,6 +153,8 @@ pub const AUDIT_EVENTS: &[(&str, &str)] = &[
     (RELAY_SIDECAR, "target_closed"),
     // #743: a plugin's answer to POST /rule the gateway cannot hold a target to
     (RELAY_SIDECAR, "rule_refused"),
+    // #743: the rule a plugin made, applied to a command (and whether the gateway's code differs)
+    (RELAY_SIDECAR, "plugin_rule"),
     (RELAY_SIDECAR, "target_changed"),
     // #715: secrets masked in a built-in's reply (counts by rule, never a value), and an argument
     // that carried the placeholder back

@@ -1142,21 +1142,52 @@ impl CommandSidecar {
             let made = self
                 .plugin_rule(&t.name, settings, permission, project)
                 .await?;
-            // what the gateway's code for the kind closes (a name that did not resolve) stays
-            // closed, whatever the plugin's rule says
-            if let Some(b) = self.builtin {
-                let known = crate::config::known_target_keys(b);
-                let mut own = settings.clone();
-                own.retain(|k, _| known.contains(k));
-                if let Ok(
-                    r @ ScopeRule {
-                        closed: Some(_), ..
-                    },
-                ) = b.scope_rule(&own, permission)
-                {
-                    return Ok(r);
+            // the gateway's code for the kind, on the settings it knows: what it closes (a name
+            // that did not resolve) stays closed whatever the plugin's rule says, and settings
+            // it cannot make a rule of refuse the command rather than be left to the plugin
+            let own = match self.builtin {
+                Some(b) => {
+                    let known = crate::config::known_target_keys(b);
+                    let mut own = settings.clone();
+                    own.retain(|k, _| known.contains(k));
+                    match b.scope_rule(&own, permission) {
+                        Ok(r) if r.closed.is_some() => return Ok(r),
+                        Ok(r) => Some(r),
+                        Err(e) => {
+                            return Err(self.rule_refused(
+                                &t.name,
+                                permission,
+                                format!(
+                                    "the gateway's own rule for its settings does not hold: {}",
+                                    e.escape_debug()
+                                ),
+                            ))
+                        }
+                    }
                 }
+                None => None,
+            };
+            // what the target was held to, with every command: the plugin's rule, and whether it
+            // is the one the gateway's code would have made
+            let summary = made.summary();
+            let differs = if own.as_ref() == Some(&made) {
+                "no"
+            } else {
+                "yes"
+            };
+            let mut fields: Vec<(&str, &str)> = vec![
+                ("sidecar", &self.name),
+                ("target", &t.name),
+                ("permission", permission),
+                ("rule", &summary),
+                ("differs", differs),
+            ];
+            let own_summary = own.as_ref().map(ScopeRule::summary);
+            if let (Some(o), "yes") = (&own_summary, differs) {
+                fields.push(("own", o));
             }
+            self.audit
+                .log_edge(paths::RELAY_SIDECAR, "plugin_rule", Actor::System, &fields);
             return Ok(made);
         }
         let Some(b) = self.builtin else {
@@ -1172,6 +1203,28 @@ impl CommandSidecar {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: format!("relay.project.permissions.{}.{}: {e}", self.name, t.name),
         })
+    }
+
+    /// #743: a command refused for its rule (502), audited `rule_refused` with why.
+    fn rule_refused(&self, target: &str, permission: &str, why: String) -> ApiError {
+        self.audit.deny_edge(
+            paths::RELAY_SIDECAR,
+            "rule_refused",
+            Actor::System,
+            &why,
+            &[
+                ("sidecar", &self.name),
+                ("target", target),
+                ("permission", permission),
+            ],
+        );
+        ApiError {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!(
+                "the {} sidecar did not give a rule the gateway can hold the target {target} to ({why}); nothing was done",
+                self.name
+            ),
+        }
     }
 
     /// #743: whether this sidecar makes its targets' rules: a `plugin:` instance that lists the
@@ -1208,26 +1261,7 @@ impl CommandSidecar {
             service: self.service.clone(),
             targets: Vec::new(),
         };
-        let refuse = |why: String| {
-            self.audit.deny_edge(
-                paths::RELAY_SIDECAR,
-                "rule_refused",
-                Actor::System,
-                &why,
-                &[
-                    ("sidecar", &self.name),
-                    ("target", target),
-                    ("permission", permission),
-                ],
-            );
-            ApiError {
-                status: StatusCode::BAD_GATEWAY,
-                message: format!(
-                    "the {} sidecar did not give a rule the gateway can hold the target {target} to ({why}); nothing was done",
-                    self.name
-                ),
-            }
-        };
+        let refuse = |why: String| self.rule_refused(target, permission, why);
         let bytes = serde_json::to_vec(&body).map_err(|e| refuse(e.to_string()))?;
         // a describe that cannot be read is said as such (sidecar_unavailable / _refused);
         // anything after it is the rule's
