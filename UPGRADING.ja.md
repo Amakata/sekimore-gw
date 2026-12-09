@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.9 -->
+<!-- reviewed-up-to: 0.3.2-beta.10 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -69,6 +69,7 @@
 | 0.3.0 – 0.3.2-beta.6 | 下の 0.3.2-beta.7。**全員（Web UI のポートとコミット署名）。sgw が書く `.devcontainer/` のファイルの編集は、していた場合だけ（多くのプロジェクトは Dockerfile か devcontainer.json を編集している）** |
 | 0.3.2-beta.7 | 下の 0.3.2-beta.8。**macOS だけ: もう一度承認する** |
 | 0.3.2-beta.8 | 下の 0.3.2-beta.9。**全員: `sgw` をホームの外に入れ直し、`sgw restart` で `config.yml` を一度承認する。Jira を使う人: `read_fields`** |
+| 0.3.2-beta.9 | 下の 0.3.2-beta.10。**全員: `sgw` を入れ直し、update して Rebuild する。過去に名前を変えたプロジェクト: `sgw volumes adopt`** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1425,3 +1426,20 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 - `sgw` は `docker` を固定のパス（`SGW_DOCKER`）で、`unix://` のデーモンにだけ（`SGW_DOCKER_HOST`）、`DOCKER_CONFIG=/var/empty` と匿名の pull で実行する
 - `sgw` が root のディレクトリにあるとき、`sgw update` はインストールのコマンドを表示する。`sgw check` と `sgw verify` はホームにあるコピーと共有ボリュームを警告する
 - Jira の `--jql` は `text~`、`filter`、アプリのフィールド、古い `--next` のトークンを拒む
+
+## 0.3.2-beta.10 sgw はプロジェクト名を予約し、ボリュームを引き取れる（プレリリース）
+
+**全員。** ホストで次の順に行う。
+
+1. 版を固定した install.sh で `sgw` を入れ直す（コマンドは `--proto '=https'` を引用符で囲むようになった）:
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.10/install.sh | sh -s -- --version 0.3.2-beta.10
+   ```
+2. `sgw update --apply --to 0.3.2-beta.10`
+3. Rebuild Container
+
+この版からほかに:
+
+- 過去に名前を変えたプロジェクトは、`sgw volumes adopt` で、別の compose プロジェクトが作ったボリュームの警告を消せる
+- `sgw init` はプロジェクト名をホストの記録に予約し、ボリュームが既にある名前は `--reuse-volumes` がなければ断る
+- `sgw volumes adopt` や予約のあとで古い `sgw` に戻すと、古い `sgw` はホストの記録を署名なしと見る

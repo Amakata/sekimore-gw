@@ -12,6 +12,17 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.10 (2026-12-09)
+
+A prerelease of the 0.3 line. `sgw init` now reserves the project name in the host's signed record, and `sgw volumes adopt` records volumes made by another compose project. See UPGRADING (0.3.2-beta.10). The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes nothing in them.
+
+### Fix
+
+- The install command that `sgw` prints quotes `--proto '=https'`, so zsh does not expand it (#805)
+- A declined `config.yml` says once that the approved configuration is restarted; the next steps of `sgw init` include approving `config.yml` (#808)
+- `sgw check` and `sgw verify` give one warning for the volumes made by another compose project, and `sgw volumes adopt` records them in the host's signed record. An older `sgw` sees such a record as unsigned (#809)
+- `sgw init` reserves the project name in the host's record, and refuses a name whose volumes exist unless `--reuse-volumes` is given (y/N on a terminal, or `--yes` off one). It needs Docker running when it writes a new `.env` (#810)
+
 ## 0.3.2-beta.9 (2026-12-08)
 
 A prerelease of the 0.3 line. `config.yml` is now a request: the gateway runs only the configuration approved on the host, so approve it once with `sgw restart` on a terminal, and until then it allows no domain. `sgw` is installed outside the home. See UPGRADING (0.3.2-beta.9). The built-in sidecars (Jira, Confluence, Redmine) are experimental; this release changes the Jira sidecar's custom fields and `--jql`.
