@@ -230,6 +230,10 @@ mod tests {
         // three lines by default, the full report for --check; the store and the next steps are
         // this module's, so the script has no mise task and no store call left
         assert!(super::VSCODE_SH.contains("report full"));
+        // #799: the script is bash's argument, so a `pgrep -f` pattern must not match its own
+        // text (Docker Desktop would always look running)
+        assert!(super::VSCODE_SH.contains("pgrep -f 'com[.]docker[.]backend'"));
+        assert!(!super::VSCODE_SH.contains("com.docker.backend"));
         // the dev container build needs this until docker/compose#14286 ships (#401); both launch lines carry it
         assert_eq!(
             super::VSCODE_SH

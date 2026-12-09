@@ -1828,17 +1828,15 @@ fn verify_never_runs_a_pgrep_or_ssh_add_found_on_path() {
     let mut dotenv = std::fs::read_to_string(&env).unwrap_or_default();
     dotenv.push_str(&format!("\nSEKIMORE_AGENT_SOCK={}\n", socks.display()));
     std::fs::write(&env, dotenv).unwrap();
+    let path = format!(
+        "{}:{}:{}",
+        home_bin.display(),
+        f.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let out = sgw(&f, &["verify"])
         .env("HOME", f._tmp.path().join("home"))
-        .env(
-            "PATH",
-            format!(
-                "{}:{}:{}",
-                home_bin.display(),
-                f.bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
+        .env("PATH", &path)
         .output()
         .unwrap();
     let (stdout, _) = text(&out);
@@ -1852,6 +1850,26 @@ fn verify_never_runs_a_pgrep_or_ssh_add_found_on_path() {
         stdout.contains("no agent answers at") || stdout.contains("ssh-add is not available"),
         "{stdout}"
     );
+
+    // the ones in the system's directories are the ones run
+    let sys = f._tmp.path().join("sys");
+    let ran = f._tmp.path().join("system.log");
+    for name in ["pgrep", "ssh-add"] {
+        planted(&sys, name, &ran);
+    }
+    let out = sgw(&f, &["verify"])
+        .env("HOME", f._tmp.path().join("home"))
+        .env("PATH", &path)
+        .env("SGW_TEST_SYSTEM_BIN_DIRS", &sys)
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(!marker.exists());
+    let ran = std::fs::read_to_string(&ran).unwrap_or_default();
+    assert!(ran.contains("ssh-add -l"), "{ran}\n{stdout}");
+    if Path::new("/proc/self/environ").exists() {
+        assert!(ran.contains("pgrep -f"), "{ran}\n{stdout}");
+    }
 }
 
 /// #521: the gateway, its sidecar and dev's base, each against the version the project pins;

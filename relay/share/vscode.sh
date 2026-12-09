@@ -147,7 +147,7 @@ has_agent_env() {
   esac
 }
 launchd_sock() { if [ "$os" = Darwin ]; then launchctl getenv SSH_AUTH_SOCK 2>/dev/null || true; fi; }
-docker_backend_pid() { pgrep -f 'com.docker.backend' 2>/dev/null | head -1 || true; }
+docker_backend_pid() { pgrep -f 'com[.]docker[.]backend' 2>/dev/null | head -1 || true; }
 
 # report [full]: returns 0 = VS Code is running and has SSH_AUTH_SOCK. Three lines by default;
 # `full` (sgw open --check) adds the shell's socket, the rc files, the app's path and the processes.
