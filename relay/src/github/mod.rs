@@ -1766,7 +1766,7 @@ impl GitHub {
                     per_page: PR_FILES_PER_PAGE,
                 })),
                 |_| true,
-                &Budget::new(PR_FILES_PAGES, paging::WALK_TIME),
+                &Budget::new(PR_FILES_PAGES, paging::walk_time()),
                 None,
             )
             .await?;
@@ -1803,7 +1803,7 @@ impl GitHub {
         let mut target: Option<(usize, PrFile)> = None;
         let mut next_path: Option<String> = None;
         let mut stopped = false;
-        let budget = Budget::new(paging::DIFF_PAGES, paging::WALK_TIME);
+        let budget = Budget::new(paging::DIFF_PAGES, paging::walk_time());
         self.rest_each(
             &format!(
                 "/repos/{}/pulls/{number}/files?per_page={PR_FILES_PER_PAGE}",
@@ -3197,6 +3197,7 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         path: &str,
         limit: u32,
         offset: u32,
+        clock: &Budget,
     ) -> Result<(Vec<Value>, bool), GhError> {
         let limit = limit.clamp(1, COMMENTS_MAX) as usize;
         // Fixed for the whole walk: `page` counts in pages of this size
@@ -3209,12 +3210,8 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         let mut skip = offset as usize % per_page;
         let mut out = Vec::new();
         for page in first.. {
-            let answer: Value = self
-                .rest(
-                    "GET",
-                    &format!("{path}?per_page={per_page}&page={page}"),
-                    None,
-                )
+            let (answer, _) = self
+                .get_within(&format!("{path}?per_page={per_page}&page={page}"), clock)
                 .await
                 .map_err(GhError::in_list)?;
             let got = answer.as_array().cloned().unwrap_or_default();
@@ -3231,15 +3228,21 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
     }
 
     /// #778: one end of a comment listing.
+    ///
+    /// #827: each page on `clock`, the request's, so that one request reading three sources and
+    /// the review conversations stays within the agent's wait.
     async fn comment_window(
         &self,
         path: &str,
         window: CommentWindow,
+        clock: &Budget,
     ) -> Result<(Vec<Value>, bool), GhError> {
         match window {
-            CommentWindow::Oldest(n) => self.comment_pages(path, n, 0).await,
-            CommentWindow::Newest(n) => self.comment_pages_last(path, n).await,
-            CommentWindow::Skip { offset, count } => self.comment_pages(path, count, offset).await,
+            CommentWindow::Oldest(n) => self.comment_pages(path, n, 0, clock).await,
+            CommentWindow::Newest(n) => self.comment_pages_last(path, n, clock).await,
+            CommentWindow::Skip { offset, count } => {
+                self.comment_pages(path, count, offset, clock).await
+            }
         }
     }
 
@@ -3254,12 +3257,13 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         &self,
         path: &str,
         last: u32,
+        clock: &Budget,
     ) -> Result<(Vec<Value>, bool), GhError> {
         let want = last.clamp(1, COMMENTS_MAX) as usize;
         let per_page = COMMENTS_PER_PAGE;
         let page_at = |page: u32| format!("{path}?per_page={per_page}&page={page}");
         let (first, link) = self
-            .rest_page_and_link(&page_at(1))
+            .get_within(&page_at(1), clock)
             .await
             .map_err(GhError::in_list)?;
         let first = first.as_array().cloned().unwrap_or_default();
@@ -3273,7 +3277,9 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
             // A full page with no `rel="last"` to say where the end is. Not labelled newest on
             // a guess: the listing is read forward to its end, within the budget, and refused
             // past it.
-            return self.comment_pages_forward_tail(path, first, want).await;
+            return self
+                .comment_pages_forward_tail(path, first, want, clock)
+                .await;
         };
         // Newest page first; each page itself oldest first
         let mut pages: Vec<Vec<Value>> = Vec::new();
@@ -3284,8 +3290,8 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         let mut budget = COMMENTS_PAGES + 1;
         while page > 1 && got < want && budget > 0 {
             budget -= 1;
-            let answer: Value = self
-                .rest("GET", &page_at(page), None)
+            let (answer, _) = self
+                .get_within(&page_at(page), clock)
                 .await
                 .map_err(GhError::in_list)?;
             let batch = answer.as_array().cloned().unwrap_or_default();
@@ -3312,16 +3318,13 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         path: &str,
         first: Vec<Value>,
         want: usize,
+        clock: &Budget,
     ) -> Result<(Vec<Value>, bool), GhError> {
         let per_page = COMMENTS_PER_PAGE as usize;
         let mut out = first;
         for page in 2..=COMMENTS_PAGES + 1 {
-            let answer: Value = self
-                .rest(
-                    "GET",
-                    &format!("{path}?per_page={per_page}&page={page}"),
-                    None,
-                )
+            let (answer, _) = self
+                .get_within(&format!("{path}?per_page={per_page}&page={page}"), clock)
                 .await
                 .map_err(GhError::in_list)?;
             let batch = answer.as_array().cloned().unwrap_or_default();
@@ -3564,11 +3567,17 @@ impl GitHub {
     ) -> Result<CommentsRead, GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
         let repo = auth.repo();
+        // #827: one clock for the three sources and the review conversations
+        let clock = Budget::standard();
         // Oldest first: GitHub orders these ascending and the relay asks for no other order.
         let mut out: Vec<CommentItem> = Vec::new();
 
         let (conv, conv_more) = self
-            .comment_window(&format!("/repos/{repo}/issues/{number}/comments"), window)
+            .comment_window(
+                &format!("/repos/{repo}/issues/{number}/comments"),
+                window,
+                &clock,
+            )
             .await?;
         for c in &conv {
             out.push(CommentItem {
@@ -3588,7 +3597,11 @@ impl GitHub {
         }
 
         let (reviews, reviews_more) = self
-            .comment_window(&format!("/repos/{repo}/pulls/{number}/reviews"), window)
+            .comment_window(
+                &format!("/repos/{repo}/pulls/{number}/reviews"),
+                window,
+                &clock,
+            )
             .await?;
         for r in &reviews {
             let body = str_at(r, "body");
@@ -3619,7 +3632,11 @@ impl GitHub {
         }
 
         let (inline, inline_more) = self
-            .comment_window(&format!("/repos/{repo}/pulls/{number}/comments"), window)
+            .comment_window(
+                &format!("/repos/{repo}/pulls/{number}/comments"),
+                window,
+                &clock,
+            )
             .await?;
         for c in &inline {
             out.push(CommentItem {
@@ -4066,9 +4083,19 @@ impl GitHub {
         auth.ensure(Resource::Issue, Action::Read)?;
         let base = format!("/repos/{}/issues/{number}/{SUB_ISSUES}", auth.repo());
         let mut out = Vec::new();
+        // #827: to the last page, within one request's pages and clock; past them, no answer
+        let budget = Budget::standard();
         for page in 1.. {
+            if !budget.take() {
+                return Err(GhError::Unfinished(format!(
+                    "the sub-issues of #{number}: GitHub holds more than the relay reads for one \
+                     request ({}); the {} read so far are not all of them",
+                    budget.describe(),
+                    out.len()
+                )));
+            }
             let (answer, link) = match self
-                .rest_page_and_link(&format!("{base}?per_page={LIST_PAGE}&page={page}"))
+                .get_within(&format!("{base}?per_page={LIST_PAGE}&page={page}"), &budget)
                 .await
             {
                 Ok(x) => x,
@@ -4152,6 +4179,7 @@ impl GitHub {
             .comment_window(
                 &format!("/repos/{}/issues/{number}/comments", auth.repo()),
                 window,
+                &Budget::standard(),
             )
             .await?;
         let items = out
