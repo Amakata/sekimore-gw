@@ -509,8 +509,10 @@ fn fixture_issue(repo: &str, number: u64, state: &str) -> serde_json::Value {
 /// `GET /issues/N` (with `id`), `GET …/sub_issues` a page at a time with its `Link` header,
 /// `POST …/sub_issues` and `DELETE …/sub_issue`. #950 is a pull request; #960's sub-issues
 /// answer 404 as a server without them does while #960 itself is there (a pull request's, #950,
-/// answer 404 too); a link to child #970 is refused as GitHub refuses one for a child that
-/// already has a parent; #999 does not exist.
+/// answer 404 too); a link to child #970, and any link to parent #971, is refused as GitHub
+/// refuses one for a child that already has a parent; #913 is already a sub-issue of
+/// LibOrg/awesome-lib#900; unlinking #914 answers 404 as a child that is not linked;
+/// #999 does not exist.
 fn sub_issues(
     method: &str,
     path: &str,
@@ -557,6 +559,11 @@ fn sub_issues(
                     iss["parent_issue_url"] =
                         serde_json::json!("https://api.github.example/repos/Other/Secret/issues/5");
                 }
+                913 => {
+                    iss["parent_issue_url"] = serde_json::json!(
+                        "https://api.github.example/repos/LibOrg/awesome-lib/issues/900"
+                    );
+                }
                 _ => {
                     iss["parent_issue_url"] = serde_json::Value::Null;
                     iss["sub_issues_summary"] =
@@ -588,9 +595,10 @@ fn sub_issues(
             Some((StatusCode::OK, json, link))
         }
         ("POST", Some("sub_issues"))
-            if body["sub_issue_id"]
-                .as_u64()
-                .is_some_and(|id| id % 1_000_000 == 970) =>
+            if number == 971
+                || body["sub_issue_id"]
+                    .as_u64()
+                    .is_some_and(|id| id % 1_000_000 == 970) =>
         {
             Some((
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -607,6 +615,14 @@ fn sub_issues(
             fixture_issue(&repo, number, "open"),
             None,
         )),
+        // a child that is not linked: GitHub's 404 for it (from memory; a real check is listed)
+        ("DELETE", Some("sub_issue"))
+            if body["sub_issue_id"]
+                .as_u64()
+                .is_some_and(|id| id % 1_000_000 == 914) =>
+        {
+            not_found()
+        }
         ("DELETE", Some("sub_issue")) => {
             Some((StatusCode::OK, fixture_issue(&repo, number, "open"), None))
         }

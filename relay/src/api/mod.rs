@@ -494,11 +494,19 @@ pub async fn handle(
     }
 
     // #595: a sidecar command's target, by logical name, when the call names one
-    let target: Vec<(&str, &str)> = if apireq.target.is_empty() {
+    let mut target: Vec<(&str, &str)> = if apireq.target.is_empty() {
         Vec::new()
     } else {
         vec![("target", apireq.target.as_str())]
     };
+    // #826: a sub-issue link touches issues beyond `repo`; which ones, as the agent named them
+    let sub_issues = apireq.sub_issues.join(",");
+    if !sub_issues.is_empty() {
+        target.push(("sub_issues", &sub_issues));
+    }
+    if !apireq.parent_issue.is_empty() {
+        target.push(("parent_issue", &apireq.parent_issue));
+    }
     match handlers::dispatch(&ctx, &path, &apireq, &rec).await {
         Ok(mut resp) => {
             resp.ok = true;

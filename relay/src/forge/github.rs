@@ -1107,17 +1107,21 @@ fn update_grant<'g>(grants: &'g [Grant], repo: &str) -> Result<&'g Grant, ApiErr
         .ok_or_else(|| ApiError::forbidden(format!("no issue:update proof for {repo}")))
 }
 
-/// #826: a child's id, read under its own repository's proof. A pull request is refused: only
-/// an issue can be a sub-issue.
-async fn sub_issue_id(gh: &GitHub, child: &Grant, number: u64) -> Result<u64, ApiError> {
-    let (id, is_pr) = gh.sub_issue_target(child, number).await?;
-    if is_pr {
+/// #826: a child as a link needs it, read under its own repository's proof. A pull request is
+/// refused: only an issue can be a sub-issue.
+async fn sub_issue_target(
+    gh: &GitHub,
+    child: &Grant,
+    number: u64,
+) -> Result<crate::github::SubIssueTarget, ApiError> {
+    let t = gh.sub_issue_target(child, number).await?;
+    if t.is_pull_request {
         return Err(ApiError::bad_request(format!(
             "{}#{number} is a pull request; only an issue can be a sub-issue",
             child.repo()
         )));
     }
-    Ok(id)
+    Ok(t)
 }
 
 /// #826: `issue sub add` / `issue sub remove`. Every child is looked up first, so a number that
@@ -1133,17 +1137,25 @@ async fn issue_sub_link(
     let parent = &grants[0];
     parent.ensure(Resource::Issue, Action::Update)?;
     let mut children = Vec::new();
+    let mut done: Vec<String> = Vec::new();
     for s in &req.sub_issues {
         let (repo, n) = split_issue(s)?;
         let child = update_grant(grants, repo)?;
         let name = issue_name(parent.repo(), child.repo(), n);
-        let id = sub_issue_id(gh, child, n).await.map_err(|mut e| {
+        let t = sub_issue_target(gh, child, n).await.map_err(|mut e| {
             e.message = format!("{name}: {}", e.message);
             e
         })?;
-        children.push((name, id));
+        // Already where it is asked to be: a second run of the same command changes nothing
+        let linked_here = t.parent.as_ref().is_some_and(|p| {
+            p.number == req.number && p.repository.eq_ignore_ascii_case(parent.repo())
+        });
+        if add && linked_here {
+            done.push(format!("{name} is already a sub-issue of #{}", req.number));
+            continue;
+        }
+        children.push((name, t.id));
     }
-    let mut done: Vec<String> = Vec::new();
     for (name, id) in children {
         let step = if add {
             gh.add_sub_issue(parent, req.number, id).await
@@ -1151,7 +1163,13 @@ async fn issue_sub_link(
             gh.remove_sub_issue(parent, req.number, id).await
         };
         if let Err(e) = step {
+            // a 404 the server's support did not explain: most likely not linked here
+            let hint = !add && matches!(e, GhError::Status { status: 404, .. });
             let mut e = ApiError::from(e);
+            if hint {
+                e.message
+                    .push_str(&format!("; is {name} a sub-issue of #{}?", req.number));
+            }
             e.message = if done.is_empty() {
                 format!("{name}: {}", e.message)
             } else {
@@ -1200,7 +1218,7 @@ async fn issue_sub_list(
     let hidden = total - shown.len();
     if hidden > 0 {
         lines.push(format!(
-            "{hidden} more in repositories outside this project, not shown"
+            "{hidden} more in repositories this project cannot read, not shown"
         ));
     }
     if lines.is_empty() {
@@ -1209,7 +1227,7 @@ async fn issue_sub_list(
     Ok(ApiResponse {
         number: Some(req.number),
         message: Some(lines.join("\n")),
-        raw: serde_json::to_value(&shown).ok(),
+        raw: Some(serde_json::json!({ "sub_issues": shown, "hidden": hidden })),
         ..ApiResponse::ok()
     })
 }
@@ -1229,6 +1247,10 @@ async fn issue_sub_create(
         .iter()
         .find(|x| x.is(Resource::Issue, Action::Label));
     let labels = label_grant.map(|a| (a, req.labels.as_slice()));
+    // A server without sub-issues would take the issue and refuse the link: nothing is opened
+    if !gh.sub_issues_supported(parent, parent_number).await? {
+        return Err(ApiError::forbidden(crate::github::SUB_ISSUES_UNSUPPORTED));
+    }
     let iss = gh
         .create_issue(create, &req.title, &req.body, labels)
         .await?;
@@ -1237,7 +1259,7 @@ async fn issue_sub_create(
         let id = if iss.id != 0 {
             iss.id
         } else {
-            gh.sub_issue_target(child, iss.number).await?.0
+            gh.sub_issue_target(child, iss.number).await?.id
         };
         gh.add_sub_issue(parent, parent_number, id).await
     }

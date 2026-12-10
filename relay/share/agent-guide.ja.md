@@ -203,6 +203,10 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `head X is not allowed` | PR の head が `push` の範囲外か、fork を指している | 先に関所経由でブランチを push し、そのブランチから PR を作成する |
 | `merging #N is not allowed: its base branch X …` | pull request の base が `bases` の範囲外 | マージのために base を変えない。人間にマージを頼む |
 | `merging #N is not allowed: its head X …` | 自分で push できるブランチから開かれた pull request ではない（他人やボットのブランチ、fork） | 人間にマージを頼む。こうした pull request をマージする役目なら、`merge_any_head` の設定を頼む |
+| `… a sub-issue has to be on its parent's server` | 子と親が別の上流（github.com と GHE）にある。 | 同じサーバの Issue どうしだけをつなぐ。 |
+| `… is a pull request; only an issue has sub-issues` / `… can be a sub-issue` | 番号が Pull Request を指している。 | 親にも子にも Issue の番号を使う。 |
+| `… this server does not support sub-issues …` | GitHub Enterprise Server がサブ Issue より前の版。何も変更していない。 | コメントかチェックリストで代える。サーバを上げるべきかは人に相談する。 |
+| `opened #N (…) but did not make it a sub-issue of P: …` | Issue は作られたが、GitHub がつなぐのを断った。 | 作り直さない。原因を直してから `sekimore issue sub add --number P --sub N` を実行する。 |
 | サイドカーの出力に `[masked secret: see it in the service]` | 秘密らしい値をゲートウェイが伏せた | 推測しない。書き戻さない。作業に要るなら人間に頼む |
 | `--<arg> holds [masked secret: see it in the service] …` | プレースホルダを送り返した（監査は `masked_value_refused`）。何もしていない | コメントなら伏せた部分を外す。ページや説明の全体は書けないので、サービスでの変更を人間に頼む |
 | `rate limited by <service>; retry after N s` | サービス（Jira、Confluence、Redmine）が呼び出しを制限している | N 秒待ってからやり直す。繰り返し試すより、一度に呼ぶ数を減らす |

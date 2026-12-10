@@ -459,6 +459,20 @@ pub struct SubIssuesSummary {
     pub percent_completed: u64,
 }
 
+/// #826: what a link needs to know of the issue that becomes a sub-issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubIssueTarget {
+    /// The REST id, which the link takes rather than the number
+    pub id: u64,
+    pub is_pull_request: bool,
+    /// The parent it has now, from `parent_issue_url`
+    pub parent: Option<IssueRef>,
+}
+
+/// #826: what a server without sub-issues is told as.
+pub const SUB_ISSUES_UNSUPPORTED: &str = "this server does not support sub-issues (a GitHub \
+     Enterprise Server from before sub-issues answers this way)";
+
 /// #826: one sub-issue, as `issue sub list` shows it.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SubIssue {
@@ -3623,7 +3637,7 @@ impl GitHub {
         &self,
         auth: &Grant,
         number: u64,
-    ) -> Result<(u64, bool), GhError> {
+    ) -> Result<SubIssueTarget, GhError> {
         auth.ensure(Resource::Issue, Action::Update)?;
         let iss: Value = self
             .rest(
@@ -3635,7 +3649,35 @@ impl GitHub {
         let id = iss.get("id").and_then(Value::as_u64).ok_or_else(|| {
             GhError::Parse(format!("{}#{number} came back without an id", auth.repo()))
         })?;
-        Ok((id, iss.get("pull_request").is_some()))
+        Ok(SubIssueTarget {
+            id,
+            is_pull_request: iss.get("pull_request").is_some(),
+            parent: iss
+                .get("parent_issue_url")
+                .and_then(Value::as_str)
+                .and_then(issue_ref_of_url),
+        })
+    }
+
+    /// #826: whether this server has sub-issues, asked of an issue that exists: GitHub answers
+    /// its (possibly empty) list, a GitHub Enterprise Server from before sub-issues 404. Not a
+    /// read of the list's content, so the link's own proof is enough (as `names_a_pull_request`).
+    pub async fn sub_issues_supported(&self, auth: &Grant, number: u64) -> Result<bool, GhError> {
+        match self
+            .rest::<Value>(
+                "GET",
+                &format!(
+                    "/repos/{}/issues/{number}/{SUB_ISSUES}?per_page=1",
+                    auth.repo()
+                ),
+                None,
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(GhError::Status { status: 404, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// #826: make the issue whose id is `child_id` a sub-issue of `number`.
@@ -3743,10 +3785,14 @@ impl GitHub {
                 auth.repo()
             ));
         }
-        GhError::Refused(format!(
-            "{method} {path}: HTTP 404 while #{number} exists: this server does not support \
-             sub-issues (a GitHub Enterprise Server from before sub-issues answers this way)"
-        ))
+        // The issue is there; only the list says whether the server knows sub-issues. When it
+        // answers, the 404 was about something else (a child that is not linked) and is GitHub's
+        match self.sub_issues_supported(auth, number).await {
+            Ok(false) => GhError::Refused(format!(
+                "{method} {path}: HTTP 404 while #{number} exists: {SUB_ISSUES_UNSUPPORTED}"
+            )),
+            _ => e,
+        }
     }
 
     /// The conversation on an issue. Issues have only the one kind of comment.

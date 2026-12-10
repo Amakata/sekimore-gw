@@ -1034,7 +1034,8 @@ fn older_sub_issues(path: &str, error: &str) -> Option<&'static str> {
 
 /// #826: what an agent is told when the gateway predates sub-issues.
 const OLDER_SUB_ISSUES: &str =
-    "the gateway doesn't support sub-issues; it needs sekimore-gw 0.3.2-beta.13 or later";
+    "the gateway doesn't support sub-issues; it needs sekimore-gw 0.3.2-beta.13 or later \
+     (where the github forge runs as a sidecar of its own, the sidecar may be the older part)";
 
 /// #778: what an agent is told when the gateway would read the oldest comments for `--last`.
 const OLDER_COMMENTS: &str =

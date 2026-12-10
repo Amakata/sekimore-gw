@@ -115,6 +115,13 @@ async fn add_links_each_child_by_its_id_here_and_in_another_project_repository()
             .map(|c| c.path)
             .collect();
         assert!(gets.contains(&"/api/v3/repos/LibOrg/other-lib/issues/902".to_string()));
+        // the audit names the children, not only the parent's repository
+        let audit = std::fs::read_to_string(f.dir.path().join("audit.jsonl")).unwrap();
+        let line = audit
+            .lines()
+            .find(|l| l.contains("api_ok") && l.contains("/issue/sub/add"))
+            .unwrap_or_else(|| panic!("{audit}"));
+        assert!(line.contains("LibOrg/other-lib#902"), "{line}");
     }
 }
 
@@ -193,9 +200,10 @@ async fn list_reads_every_page_whatever_the_count() {
             run(&cli, &["issue", "sub", "list", "--number", "902", "--json"]).await;
         assert_eq!(code, 0, "{err}");
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v.as_array().unwrap().len(), 75);
-        assert_eq!(v[0]["repository"], AWESOME);
-        assert_eq!(v[0]["number"], 10001);
+        assert_eq!(v["sub_issues"].as_array().unwrap().len(), 75);
+        assert_eq!(v["sub_issues"][0]["repository"], AWESOME);
+        assert_eq!(v["sub_issues"][0]["number"], 10001);
+        assert_eq!(v["hidden"], 0);
     }
 }
 
@@ -209,10 +217,13 @@ async fn list_names_a_child_elsewhere_in_the_project_and_counts_one_outside_it()
             out,
             "#920 [open] sub 920\n\
              LibOrg/other-lib#921 [closed] sub 921\n\
-             1 more in repositories outside this project, not shown\n"
+             1 more in repositories this project cannot read, not shown\n"
         );
         let (_, json, _) = run(&cli, &["issue", "sub", "list", "--number", "903", "--json"]).await;
         assert!(!json.contains("Secret"), "{json}");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["sub_issues"].as_array().unwrap().len(), 2);
+        assert_eq!(v["hidden"], 1);
     }
 }
 
@@ -399,8 +410,28 @@ async fn a_server_without_sub_issues_says_so() {
         .await;
         assert_eq!(code, 1);
         assert!(err.contains("does not support sub-issues"), "{err}");
-        assert!(list_reads(&f.ghe_recorder).len() == 1);
+        // the listing, then the probe that tells "no such server feature" from other 404s
+        assert_eq!(list_reads(&f.ghe_recorder).len(), 2);
         assert!(recorded(&f.recorder).is_empty());
+
+        // create --parent opens nothing on such a server
+        let (code, _, err) = sgw_agent(
+            &cli,
+            &[
+                "--repo",
+                "ghe.example.com/Corp/tool",
+                "issue",
+                "create",
+                "--title",
+                "t",
+                "--parent",
+                "960",
+            ],
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(err.contains("does not support sub-issues"), "{err}");
+        assert!(writes(&f.ghe_recorder).is_empty(), "nothing is opened");
 
         for verb in ["add", "remove"] {
             let (code, _, err) = sgw_agent(
@@ -482,6 +513,88 @@ async fn a_child_that_is_missing_or_a_pull_request_stops_the_command_before_any_
 }
 
 #[tokio::test]
+async fn an_issue_opened_but_not_linked_is_named_so_it_is_not_opened_twice() {
+    for forge in forges() {
+        let (f, cli) = start(ALL, forge).await;
+        let (code, out, err) = run(
+            &cli,
+            &["issue", "create", "--title", "t", "--parent", "971"],
+        )
+        .await;
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            err.contains(
+                "opened #7 (https://github.example/issues/7) but did not make it a sub-issue of #971: "
+            ),
+            "{err}"
+        );
+        assert!(err.contains("Sub issue may only have one parent"), "{err}");
+        let w = writes(&f.recorder);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert_eq!(w[0].path, "/api/v3/repos/LibOrg/awesome-lib/issues");
+    }
+}
+
+#[tokio::test]
+async fn adding_a_child_already_under_this_parent_changes_nothing() {
+    for forge in forges() {
+        let (f, cli) = start(ALL, forge).await;
+        let (code, out, err) = run(
+            &cli,
+            &["issue", "sub", "add", "--number", "900", "--sub", "913,901"],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "#913 is already a sub-issue of #900\nadded #901 as a sub-issue of #900\n"
+        );
+        let w = writes(&f.recorder);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(
+            w[0].body,
+            serde_json::json!({"sub_issue_id": fixture_issue_id(AWESOME, 901)})
+        );
+        // #913's parent is #900 of awesome-lib, not of other-lib: there it is linked again
+        f.recorder.lock().unwrap().clear();
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "--repo",
+                OTHER,
+                "issue",
+                "sub",
+                "add",
+                "--number",
+                "900",
+                "--sub",
+                "LibOrg/awesome-lib#913",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(out.starts_with("added "), "{out}");
+        assert_eq!(writes(&f.recorder).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn removing_a_child_that_is_not_linked_passes_githubs_404_on() {
+    for forge in forges() {
+        let (_f, cli) = start(ALL, forge).await;
+        let (code, _, err) = run(
+            &cli,
+            &["issue", "sub", "remove", "--number", "900", "--sub", "914"],
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(err.contains("HTTP 404"), "{err}");
+        assert!(err.contains("is #914 a sub-issue of #900?"), "{err}");
+        assert!(!err.contains("does not support"), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn listing_a_pull_request_says_it_is_one() {
     for forge in forges() {
         let (_f, cli) = start(&["issue:read"], forge).await;
@@ -504,7 +617,7 @@ async fn a_repository_without_issue_read_is_not_shown_from_a_parent() {
         assert_eq!(code, 0, "{err}");
         assert_eq!(
             out,
-            "#920 [open] sub 920\n2 more in repositories outside this project, not shown\n"
+            "#920 [open] sub 920\n2 more in repositories this project cannot read, not shown\n"
         );
         let (_, out, _) = run(&cli, &["issue", "view", "--number", "910"]).await;
         assert!(

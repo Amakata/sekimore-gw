@@ -203,6 +203,10 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `head X is not allowed` | The PR's head is outside `push`, or it refers to a fork. | Push the branch through the relay first, then open the PR from that branch. |
 | `merging #N is not allowed: its base branch X …` | The pull request targets a base outside `bases`. | Do not retarget it to get it merged. Ask a human to merge it. |
 | `merging #N is not allowed: its head X …` | The pull request was not opened from a branch you can push (someone else's branch, a bot's, or a fork). | Ask a human to merge it, or to set `merge_any_head` if you are meant to merge such pull requests. |
+| `… a sub-issue has to be on its parent's server` | The child and the parent are on different upstreams (github.com and a GHE). | Link issues on the same server only. |
+| `… is a pull request; only an issue has sub-issues` / `… can be a sub-issue` | A number named a pull request. | Use issue numbers for both the parent and the children. |
+| `… this server does not support sub-issues …` | The GitHub Enterprise Server predates sub-issues. Nothing was changed. | Say so in a comment or a task list instead. Ask a human if the server should be upgraded. |
+| `opened #N (…) but did not make it a sub-issue of P: …` | The issue was created; GitHub refused the link. | Do not create it again. Fix the cause, then run `sekimore issue sub add --number P --sub N`. |
 | `[masked secret: see it in the service]` in what a sidecar shows | The gateway masked a value that looks like a secret. | Do not guess it or write it back. Ask a human if the task needs it. |
 | `--<arg> holds [masked secret: see it in the service] …` | You sent the placeholder back (audited `masked_value_refused`). Nothing was done. | A comment: leave the masked part out. A whole page or description: you cannot write it; ask a human to make the change in the service. |
 | `rate limited by <service>; retry after N s` | The service (Jira, Confluence, Redmine) is rate limiting. | Wait N seconds, then run it again. Make fewer calls at once rather than retrying in a loop. |
