@@ -377,6 +377,9 @@ pub struct PrStatus {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct IssueResult {
     pub number: u64,
+    /// #826: the issue's REST id, which linking a sub-issue takes rather than its number
+    #[serde(default)]
+    pub id: u64,
     #[serde(default)]
     pub html_url: String,
     #[serde(default)]
@@ -425,6 +428,82 @@ pub struct IssueView {
     pub comments: u64,
     /// GitHub serves pull requests from the issues endpoint too. True when this one is really a PR.
     pub is_pull_request: bool,
+    /// #826: the issue this one is a sub-issue of, from `parent_issue_url`. Absent when it has
+    /// none, and on a server that does not know sub-issues
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<IssueRef>,
+    /// #826: the parent is in a repository outside the project, so which one is not said
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub parent_outside_project: bool,
+    /// #826: how many sub-issues it has and how many are closed (`sub_issues_summary`). Absent
+    /// when it has none
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_issues: Option<SubIssuesSummary>,
+}
+
+/// #826: an issue named by its repository and number.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IssueRef {
+    pub repository: String,
+    pub number: u64,
+}
+
+/// #826: GitHub's `sub_issues_summary` on an issue.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubIssuesSummary {
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub completed: u64,
+    #[serde(default)]
+    pub percent_completed: u64,
+}
+
+/// #826: one sub-issue, as `issue sub list` shows it.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SubIssue {
+    pub repository: String,
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub html_url: String,
+}
+
+/// #826: the sub-issue endpoints. Linking and listing share one path; unlinking is the
+/// singular `sub_issue`, as GitHub's REST reference writes it.
+const SUB_ISSUES: &str = "sub_issues";
+const SUB_ISSUE_REMOVE: &str = "sub_issue";
+
+/// #826: `Org/Repo` and the number of an issue's API URL (`…/repos/Org/Repo/issues/12`).
+fn issue_ref_of_url(url: &str) -> Option<IssueRef> {
+    let mut parts = url.trim_end_matches('/').rsplitn(5, '/');
+    let number = parts.next()?.parse().ok()?;
+    if parts.next()? != "issues" {
+        return None;
+    }
+    let name = parts.next()?;
+    let owner = parts.next()?;
+    Some(IssueRef {
+        repository: format!("{owner}/{name}"),
+        number,
+    })
+}
+
+/// #826: `Org/Repo` of a `repository_url` (`…/repos/Org/Repo`).
+fn repo_of_url(url: &str) -> String {
+    let mut parts = url.trim_end_matches('/').rsplitn(3, '/');
+    match (parts.next(), parts.next()) {
+        (Some(name), Some(owner)) => format!("{owner}/{name}"),
+        _ => String::new(),
+    }
+}
+
+/// #826: whether a `Link` header names a next page.
+fn has_next(link: &str) -> bool {
+    link.split(',').any(|part| {
+        part.split_once(';')
+            .is_some_and(|(_, rel)| rel.split(';').any(|r| r.trim() == "rel=\"next\""))
+    })
 }
 
 /// 0.2.8: one entry of a discussion, whichever of the three endpoints it came from.
@@ -3474,6 +3553,15 @@ impl GitHub {
             html_url: str_at(&iss, "html_url"),
             comments: u64_at(&iss, "comments"),
             is_pull_request: iss.get("pull_request").is_some(),
+            parent: iss
+                .get("parent_issue_url")
+                .and_then(Value::as_str)
+                .and_then(issue_ref_of_url),
+            parent_outside_project: false,
+            sub_issues: iss
+                .get("sub_issues_summary")
+                .and_then(|v| serde_json::from_value::<SubIssuesSummary>(v.clone()).ok())
+                .filter(|s| s.total > 0),
         })
     }
 
@@ -3526,6 +3614,133 @@ impl GitHub {
             )
             .await?;
         Ok(iss.get("pull_request").is_some())
+    }
+
+    /// #826: what linking needs of an issue that is to become a sub-issue: its REST id (the
+    /// link takes the id, not the number) and whether the number is really a pull request.
+    /// Read under the `issue:update` the link needs on that issue's repository.
+    pub async fn sub_issue_target(
+        &self,
+        auth: &Grant,
+        number: u64,
+    ) -> Result<(u64, bool), GhError> {
+        auth.ensure(Resource::Issue, Action::Update)?;
+        let iss: Value = self
+            .rest(
+                "GET",
+                &format!("/repos/{}/issues/{number}", auth.repo()),
+                None,
+            )
+            .await?;
+        let id = iss.get("id").and_then(Value::as_u64).ok_or_else(|| {
+            GhError::Parse(format!("{}#{number} came back without an id", auth.repo()))
+        })?;
+        Ok((id, iss.get("pull_request").is_some()))
+    }
+
+    /// #826: make the issue whose id is `child_id` a sub-issue of `number`.
+    pub async fn add_sub_issue(
+        &self,
+        auth: &Grant,
+        number: u64,
+        child_id: u64,
+    ) -> Result<(), GhError> {
+        auth.ensure(Resource::Issue, Action::Update)?;
+        let path = format!("/repos/{}/issues/{number}/{SUB_ISSUES}", auth.repo());
+        match self
+            .rest::<Value>("POST", &path, Some(json!({ "sub_issue_id": child_id })))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.sub_issues_404(auth, number, e).await),
+        }
+    }
+
+    /// #826: take the issue whose id is `child_id` out of `number`'s sub-issues.
+    pub async fn remove_sub_issue(
+        &self,
+        auth: &Grant,
+        number: u64,
+        child_id: u64,
+    ) -> Result<(), GhError> {
+        auth.ensure(Resource::Issue, Action::Update)?;
+        let path = format!("/repos/{}/issues/{number}/{SUB_ISSUE_REMOVE}", auth.repo());
+        match self
+            .rest::<Value>("DELETE", &path, Some(json!({ "sub_issue_id": child_id })))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(self.sub_issues_404(auth, number, e).await),
+        }
+    }
+
+    /// #826: every sub-issue of `number`, in GitHub's order. Read a page at a time until
+    /// GitHub names no next page; the relay sets no count of its own.
+    pub async fn sub_issues(&self, auth: &Grant, number: u64) -> Result<Vec<SubIssue>, GhError> {
+        auth.ensure(Resource::Issue, Action::Read)?;
+        let base = format!("/repos/{}/issues/{number}/{SUB_ISSUES}", auth.repo());
+        let mut out = Vec::new();
+        for page in 1.. {
+            let (answer, link) = match self
+                .rest_page_and_link(&format!("{base}?per_page={LIST_PAGE}&page={page}"))
+                .await
+            {
+                Ok(x) => x,
+                Err(e) => return Err(self.sub_issues_404(auth, number, e).await),
+            };
+            let items = answer.as_array().cloned().unwrap_or_default();
+            if items.is_empty() {
+                break;
+            }
+            out.extend(items.iter().map(|it| {
+                SubIssue {
+                    repository: it
+                        .get("repository_url")
+                        .and_then(Value::as_str)
+                        .map(repo_of_url)
+                        .unwrap_or_else(|| auth.repo().to_string()),
+                    number: u64_at(it, "number"),
+                    title: str_at(it, "title"),
+                    state: str_at(it, "state"),
+                    html_url: str_at(it, "html_url"),
+                }
+            }));
+            if !link.as_deref().is_some_and(has_next) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// #826: a 404 from a sub-issue endpoint is either an issue that does not exist or a
+    /// server that has no sub-issues (an older GitHub Enterprise Server). The issue is read to
+    /// tell which: when it is there, its sub-issues are what the server does not know. Any
+    /// other answer is GitHub's own, passed on as it came.
+    async fn sub_issues_404(&self, auth: &Grant, number: u64, e: GhError) -> GhError {
+        let (method, path) = match &e {
+            GhError::Status {
+                status: 404,
+                method,
+                path,
+                ..
+            } => (method.clone(), path.clone()),
+            _ => return e,
+        };
+        let exists = self
+            .rest::<Value>(
+                "GET",
+                &format!("/repos/{}/issues/{number}", auth.repo()),
+                None,
+            )
+            .await
+            .is_ok();
+        if !exists {
+            return e;
+        }
+        GhError::Refused(format!(
+            "{method} {path}: HTTP 404 while #{number} exists: this server does not support \
+             sub-issues (a GitHub Enterprise Server from before sub-issues answers this way)"
+        ))
     }
 
     /// The conversation on an issue. Issues have only the one kind of comment.

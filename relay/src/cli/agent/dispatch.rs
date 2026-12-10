@@ -10,7 +10,7 @@ use super::board;
 use super::client::AgentClient;
 use super::cmd::{
     AgentCmd, BoardFlags, CiCmd, IssueCmd, ListFilters, MilestoneCmd, MilestoneSet, PrCmd,
-    ProjectCmd, ReleaseCmd, RepoCmd, SecurityCmd,
+    ProjectCmd, ReleaseCmd, RepoCmd, SecurityCmd, SubCmd,
 };
 use super::print::{
     more_items, print_ci_log, print_pr_diff, print_pr_status, print_project_items, print_response,
@@ -507,17 +507,46 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
             }
         }
         AgentCmd::Issue { cmd } => {
-            let leaf = cmd.path();
+            // Every leaf but the `sub` group has an endpoint; that group answers below
+            let leaf = cmd.path().unwrap_or_default();
             match cmd {
                 IssueCmd::Create {
                     title,
                     body,
                     labels,
+                    parent,
                 } => {
                     req.title = title;
                     req.body = body;
                     req.labels = labels.map(|l| split_csv(&l)).unwrap_or_default();
-                    leaf
+                    match parent {
+                        None => leaf,
+                        Some(p) => {
+                            // #826: its own endpoint, so a gateway that predates it opens
+                            // nothing rather than an issue it leaves unlinked
+                            req.parent_issue = p;
+                            return call_sub(&client, "/issue/sub/create", &req, false).await;
+                        }
+                    }
+                }
+                IssueCmd::Sub { cmd } => {
+                    let path = cmd.path();
+                    let json = match cmd {
+                        SubCmd::Add { number, sub } | SubCmd::Remove { number, sub } => {
+                            req.number = number;
+                            req.sub_issues = sub
+                                .into_iter()
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            false
+                        }
+                        SubCmd::List { number, json } => {
+                            req.number = number;
+                            json
+                        }
+                    };
+                    return call_sub(&client, path, &req, json).await;
                 }
                 IssueCmd::Comment { number, body } => {
                     req.number = number;
@@ -976,6 +1005,37 @@ async fn call_comments(
     Ok(0)
 }
 
+/// #826: the sub-issue commands. A gateway that predates them answers `unknown endpoint`, which
+/// is said as the version it needs rather than passed on.
+async fn call_sub(
+    client: &AgentClient,
+    path: &str,
+    req: &ApiRequest,
+    json: bool,
+) -> anyhow::Result<i32> {
+    let resp = client.call(path, req).await?;
+    if !resp.ok {
+        let e = resp.error.unwrap_or_default();
+        eprintln!("{NAME}: {}", older_sub_issues(path, &e).unwrap_or(&e));
+        return Ok(1);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp.raw)?);
+    } else {
+        print_response(&resp);
+    }
+    Ok(0)
+}
+
+/// #826: the message for a gateway that does not know `path`, or None for any other error.
+fn older_sub_issues(path: &str, error: &str) -> Option<&'static str> {
+    (error == format!("unknown endpoint {path}")).then_some(OLDER_SUB_ISSUES)
+}
+
+/// #826: what an agent is told when the gateway predates sub-issues.
+const OLDER_SUB_ISSUES: &str =
+    "the gateway doesn't support sub-issues; it needs sekimore-gw 0.3.2-beta.13 or later";
+
 /// #778: what an agent is told when the gateway would read the oldest comments for `--last`.
 const OLDER_COMMENTS: &str =
     "the gateway doesn't support --last; it needs sekimore-gw 0.3.2-beta.8 or later";
@@ -1013,5 +1073,21 @@ mod tests {
         assert!(!super::predates_652(Some(&new)));
         assert!(!super::predates_652(Some(&json!([]))));
         assert!(!super::predates_652(None));
+    }
+
+    /// #826: a gateway that predates sub-issues answers each of their endpoints `unknown
+    /// endpoint …`; that, and only that, is told as the version it needs.
+    #[test]
+    fn a_gateway_without_sub_issues_is_told_apart() {
+        for path in [
+            "/issue/sub/add",
+            "/issue/sub/remove",
+            "/issue/sub/list",
+            "/issue/sub/create",
+        ] {
+            let said = super::older_sub_issues(path, &format!("unknown endpoint {path}"));
+            assert!(said.unwrap().contains("0.3.2-beta.13"), "{path}");
+        }
+        assert!(super::older_sub_issues("/issue/sub/add", "operation not allowed").is_none());
     }
 }

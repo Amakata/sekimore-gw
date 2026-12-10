@@ -94,6 +94,7 @@ sekimore security dismiss --number N --reason not_used        [security:dismiss]
 sekimore security reopen --number N                           [security:dismiss]  the inverse of dismiss
 sekimore issue create --title "…" --body="…" [--labels a,b]   [issue:create]
 sekimore issue view --number N                                [issue:read]  title, body, labels, assignees
+                                                              #   and its parent and sub-issue count when it has them
 sekimore issue comments --number N                            [issue:read]
                                                               #   --last 30 for the newest 30
 sekimore issue list [--state open] [--labels bug]             [issue:read]  number, state, title, author, comments; assignees when it has any
@@ -114,6 +115,13 @@ sekimore milestone list [--state open|closed|all]             [issue:read]  titl
                                                               #   a project with a sidecar named milestone: sekimore github milestone …
 sekimore issue milestone --number N --milestone "0.3.2"       [issue:milestone]  --clear takes it out; an unknown title is refused
 sekimore pr milestone --number N --milestone "0.3.2"          [pr:milestone]  the same for a pull request
+sekimore issue sub add --number P --sub N[,Org/Repo#N]        [issue:update]  make issues sub-issues of #P
+                                                              #   issue:update on P's repository and on each child's;
+                                                              #   a child in another repository must be one of the project's
+sekimore issue sub remove --number P --sub N                  [issue:update]  the inverse of add
+sekimore issue sub list --number P [--json]                   [issue:read]  every sub-issue of #P, all pages
+sekimore issue create --title "…" --parent P                  [issue:create] + [issue:update]  open it as a sub-issue of P
+                                                              #   P is N or Org/Repo#N; a missing parent opens nothing
 sekimore search "is:open label:bug"                           [search:read]  across every repository in the project; assignees and milestone when set
 sekimore repo vocabulary                                      [repo:read]  the labels and assignable users of this repository
 sekimore release create --tag vX.Y.Z                          [release:create]  after the tag is pushed; GitHub generates the notes

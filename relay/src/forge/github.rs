@@ -153,7 +153,7 @@ impl ForgeRelay for GitHubRelay {
             "/pr/diff" => pr_diff(gh, g, req).await,
             "/pr/list" => pr_list(gh, g, req).await,
             "/pr/request-review" => pr_request_review(gh, g, req).await,
-            "/issue/view" => issue_view(gh, g, req).await,
+            "/issue/view" => issue_view(gh, g, req, resolved).await,
             "/issue/comments" => issue_comments(gh, g, req).await,
             "/issue/list" => issue_list(gh, g, req).await,
             "/issue/create" => issue_create(gh, grants, req).await,
@@ -166,6 +166,10 @@ impl ForgeRelay for GitHubRelay {
             "/issue/assign" => issue_assign(gh, g, req).await,
             "/issue/unassign" => issue_unassign(gh, g, req).await,
             "/issue/milestone" => issue_milestone(gh, g, req).await,
+            "/issue/sub/add" => issue_sub_link(gh, grants, req, true).await,
+            "/issue/sub/remove" => issue_sub_link(gh, grants, req, false).await,
+            "/issue/sub/list" => issue_sub_list(gh, g, req, resolved).await,
+            "/issue/sub/create" => issue_sub_create(gh, grants, req).await,
             "/milestone/list" => milestone_list(gh, g, req).await,
             "/project/add-item" => project_add_item(gh, g, req, resolved).await,
             "/project/update-item" => project_update_item(gh, g, req, resolved).await,
@@ -960,8 +964,20 @@ fn assignees_part(logins: &[String]) -> String {
 
 /// One issue. GitHub serves pull requests from this endpoint too, so the answer says which it got
 /// rather than presenting a PR as an issue; the payload is still returned.
-async fn issue_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
-    let iss = gh.issue_view(g, req.number).await?;
+async fn issue_view(
+    gh: &GitHub,
+    g: &Grant,
+    req: &ApiRequest,
+    resolved: &Resolved,
+) -> Result<ApiResponse, ApiError> {
+    let mut iss = gh.issue_view(g, req.number).await?;
+    // #826: a parent outside the project is said to exist, not named
+    if let Some(p) = &iss.parent {
+        if !in_repos(resolved, g, &p.repository) {
+            iss.parent = None;
+            iss.parent_outside_project = true;
+        }
+    }
     let mut msg = format!(
         "#{} {} [{}] by {}",
         iss.number, iss.title, iss.state, iss.author
@@ -971,6 +987,20 @@ async fn issue_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
     }
     if !iss.assignees.is_empty() {
         msg.push_str(&format!("\nassignees: {}", iss.assignees.join(", ")));
+    }
+    if let Some(p) = &iss.parent {
+        msg.push_str(&format!(
+            "\nparent: {}",
+            issue_name(g.repo(), &p.repository, p.number)
+        ));
+    } else if iss.parent_outside_project {
+        msg.push_str("\nparent: an issue in a repository outside this project");
+    }
+    if let Some(s) = &iss.sub_issues {
+        msg.push_str(&format!(
+            "\nsub-issues: {} of {} closed ({}%)",
+            s.completed, s.total, s.percent_completed
+        ));
     }
     msg.push_str(&format!("\n{} comments\n{}", iss.comments, iss.html_url));
     if iss.is_pull_request {
@@ -1038,6 +1068,192 @@ async fn issue_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespo
     Ok(ApiResponse {
         message: Some(msg),
         raw: serde_json::to_value(&issues).ok(),
+        ..ApiResponse::ok()
+    })
+}
+
+/// #826: `#N` for an issue in `here`, `Org/Repo#N` for one elsewhere.
+fn issue_name(here: &str, repo: &str, number: u64) -> String {
+    if repo.eq_ignore_ascii_case(here) {
+        format!("#{number}")
+    } else {
+        format!("{repo}#{number}")
+    }
+}
+
+/// #826: whether `repo` is one of the project's repositories the gateway listed. A gateway
+/// that listed none allows the grant's own repository only.
+fn in_repos(resolved: &Resolved, g: &Grant, repo: &str) -> bool {
+    if resolved.repos.is_empty() {
+        return repo.eq_ignore_ascii_case(g.repo());
+    }
+    resolved.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
+}
+
+/// #826: `Org/Repo#N`, as the gateway rewrote what the agent named.
+fn split_issue(s: &str) -> Result<(&str, u64), ApiError> {
+    s.rsplit_once('#')
+        .and_then(|(repo, n)| Some((repo, n.parse::<u64>().ok()?)))
+        .filter(|(repo, _)| !repo.is_empty())
+        .ok_or_else(|| ApiError::bad_request(format!("{s:?} is not Org/Repo#N")))
+}
+
+/// #826: the `issue:update` proof the gateway handed over for `repo`. Every issue the relay
+/// touches is read or linked under the proof for its own repository, never another's.
+fn update_grant<'g>(grants: &'g [Grant], repo: &str) -> Result<&'g Grant, ApiError> {
+    grants
+        .iter()
+        .find(|g| g.is(Resource::Issue, Action::Update) && g.repo().eq_ignore_ascii_case(repo))
+        .ok_or_else(|| ApiError::forbidden(format!("no issue:update proof for {repo}")))
+}
+
+/// #826: the child's id (read under its own repository's proof), then the link or the unlink
+/// on the parent. A pull request is refused: only an issue can be a sub-issue.
+async fn sub_link_one(
+    gh: &GitHub,
+    parent: &Grant,
+    number: u64,
+    child: &Grant,
+    child_number: u64,
+    add: bool,
+) -> Result<(), ApiError> {
+    let (id, is_pr) = gh.sub_issue_target(child, child_number).await?;
+    if is_pr {
+        return Err(ApiError::bad_request(format!(
+            "{}#{child_number} is a pull request; only an issue can be a sub-issue",
+            child.repo()
+        )));
+    }
+    if add {
+        gh.add_sub_issue(parent, number, id).await?;
+    } else {
+        gh.remove_sub_issue(parent, number, id).await?;
+    }
+    Ok(())
+}
+
+/// #826: `issue sub add` / `issue sub remove`, one child at a time in the order named. One that
+/// fails stops the rest, and the answer says which were done before it.
+async fn issue_sub_link(
+    gh: &GitHub,
+    grants: &[Grant],
+    req: &ApiRequest,
+    add: bool,
+) -> Result<ApiResponse, ApiError> {
+    let parent = &grants[0];
+    parent.ensure(Resource::Issue, Action::Update)?;
+    let mut done: Vec<String> = Vec::new();
+    for s in &req.sub_issues {
+        let (repo, n) = split_issue(s)?;
+        let child = update_grant(grants, repo)?;
+        let name = issue_name(parent.repo(), child.repo(), n);
+        if let Err(mut e) = sub_link_one(gh, parent, req.number, child, n, add).await {
+            e.message = if done.is_empty() {
+                format!("{name}: {}", e.message)
+            } else {
+                format!("{}\n{name}: {}", done.join("\n"), e.message)
+            };
+            return Err(e);
+        }
+        done.push(if add {
+            format!("added {name} as a sub-issue of #{}", req.number)
+        } else {
+            format!("removed {name} from the sub-issues of #{}", req.number)
+        });
+    }
+    Ok(ApiResponse {
+        number: Some(req.number),
+        message: Some(done.join("\n")),
+        ..ApiResponse::ok()
+    })
+}
+
+/// #826: every sub-issue of an issue, one line each. One in a repository outside the project is
+/// counted and not shown.
+async fn issue_sub_list(
+    gh: &GitHub,
+    g: &Grant,
+    req: &ApiRequest,
+    resolved: &Resolved,
+) -> Result<ApiResponse, ApiError> {
+    let all = gh.sub_issues(g, req.number).await?;
+    let total = all.len();
+    let shown: Vec<_> = all
+        .into_iter()
+        .filter(|s| in_repos(resolved, g, &s.repository))
+        .collect();
+    let mut lines: Vec<String> = shown
+        .iter()
+        .map(|s| {
+            format!(
+                "{} [{}] {}",
+                issue_name(g.repo(), &s.repository, s.number),
+                s.state,
+                s.title
+            )
+        })
+        .collect();
+    let hidden = total - shown.len();
+    if hidden > 0 {
+        lines.push(format!(
+            "{hidden} more in repositories outside this project, not shown"
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(format!("#{} has no sub-issues", req.number));
+    }
+    Ok(ApiResponse {
+        number: Some(req.number),
+        message: Some(lines.join("\n")),
+        raw: serde_json::to_value(&shown).ok(),
+        ..ApiResponse::ok()
+    })
+}
+
+/// #826: `issue create --parent`: open the issue, then link it. When the link fails the issue
+/// stays, and the answer names it so it is not opened twice.
+async fn issue_sub_create(
+    gh: &GitHub,
+    grants: &[Grant],
+    req: &ApiRequest,
+) -> Result<ApiResponse, ApiError> {
+    let create = &grants[0];
+    let child = update_grant(grants, create.repo())?;
+    let (parent_repo, parent_number) = split_issue(&req.parent_issue)?;
+    let parent = update_grant(grants, parent_repo)?;
+    let label_grant = grants[1..]
+        .iter()
+        .find(|x| x.is(Resource::Issue, Action::Label));
+    let labels = label_grant.map(|a| (a, req.labels.as_slice()));
+    let iss = gh
+        .create_issue(create, &req.title, &req.body, labels)
+        .await?;
+    let parent_name = issue_name(create.repo(), parent.repo(), parent_number);
+    let linked = async {
+        let id = if iss.id != 0 {
+            iss.id
+        } else {
+            gh.sub_issue_target(child, iss.number).await?.0
+        };
+        gh.add_sub_issue(parent, parent_number, id).await
+    }
+    .await;
+    if let Err(e) = linked {
+        let mut e = ApiError::from(e);
+        e.message = format!(
+            "opened #{} ({}) but did not make it a sub-issue of {parent_name}: {}",
+            iss.number, iss.html_url, e.message
+        );
+        return Err(e);
+    }
+    Ok(ApiResponse {
+        number: Some(iss.number),
+        url: Some(iss.html_url.clone()),
+        node_id: Some(iss.node_id),
+        message: Some(format!(
+            "#{} {}\nsub-issue of {parent_name}",
+            iss.number, iss.html_url
+        )),
         ..ApiResponse::ok()
     })
 }

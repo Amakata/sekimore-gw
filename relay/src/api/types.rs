@@ -102,6 +102,16 @@ pub struct ApiRequest {
     pub task_id: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub uncheck: bool,
+    /// #826: the issues `issue sub add` / `issue sub remove` link to or unlink from the parent
+    /// (`number`), each as `N`, `#N` or `Org/Repo#N`. The gateway rewrites each as
+    /// `Org/Repo#N`, with the repository's name as the project writes it, before the relay sees
+    /// it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_issues: Vec<String>,
+    /// #826: `issue create --parent`: the issue the new one becomes a sub-issue of, in the same
+    /// forms. Not `parent`, which is the task-list item `issue check` names
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_issue: String,
     /// 0.2.33 (#168): the workflow file `ci dispatch` starts
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub workflow: String,

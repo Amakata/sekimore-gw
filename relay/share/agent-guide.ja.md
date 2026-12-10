@@ -94,6 +94,7 @@ sekimore security dismiss --number N --reason not_used        [security:dismiss]
 sekimore security reopen --number N                           [security:dismiss]  dismiss の逆
 sekimore issue create --title "…" --body="…" [--labels a,b]   [issue:create]
 sekimore issue view --number N                                [issue:read]  タイトル、本文、ラベル、担当者
+                                                              #   親とサブ Issue の件数があれば付く
 sekimore issue comments --number N                            [issue:read]
                                                               #   新しい 30 件は --last 30
 sekimore issue list [--state open] [--labels bug]             [issue:read]  番号、状態、タイトル、作成者、コメント数。担当者がいれば担当者も
@@ -114,6 +115,13 @@ sekimore milestone list [--state open|closed|all]             [issue:read]  タ�
                                                               #   milestone という名前のサイドカーがある案件では sekimore github milestone …
 sekimore issue milestone --number N --milestone "0.3.2"       [issue:milestone]  --clear で外す。無いタイトルは拒否
 sekimore pr milestone --number N --milestone "0.3.2"          [pr:milestone]  Pull Request に同じことをする
+sekimore issue sub add --number P --sub N[,Org/Repo#N]        [issue:update]  Issue を #P のサブ Issue にする
+                                                              #   P のリポジトリと子それぞれのリポジトリに issue:update が要る。
+                                                              #   別リポジトリの子は案件のリポジトリに限る
+sekimore issue sub remove --number P --sub N                  [issue:update]  add の逆
+sekimore issue sub list --number P [--json]                   [issue:read]  #P のサブ Issue をすべて（全ページ）
+sekimore issue create --title "…" --parent P                  [issue:create] + [issue:update]  P のサブ Issue として作る
+                                                              #   P は N か Org/Repo#N。親が無ければ何も作らない
 sekimore search "is:open label:bug"                           [search:read]  案件のすべてのリポジトリを横断して検索。担当者とマイルストーンがあれば付く
 sekimore repo vocabulary                                      [repo:read]  そのリポジトリのラベルと担当者候補
 sekimore release create --tag vX.Y.Z                          [release:create]  タグを push した後に実行。本文は GitHub が生成する
