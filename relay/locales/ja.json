@@ -453,6 +453,8 @@
   "sgw.cmd.logs": "ゲートウェイのコンテナのログを追う",
   "sgw.cmd.logs.tail": "最初に出す行数",
   "sgw.cmd.audit": "関所の監査ログを追う（拒否と操作の全部。Ctrl-C で止める）",
+  "sgw.cmd.audit.tail": "最初に出す末尾の行数",
+  "sgw.cmd.audit.all": "ログの最初から出す",
   "sgw.cmd.shell": "ゲートウェイのシェル（root）",
   "sgw.cmd.db_stats": "ゲートウェイのログ DB の行数・期間・サイズ・索引",
   "sgw.cmd.db_prune": "N 日より古いログを消す: sgw gw db-prune --before-days 90 --yes [--vacuum]",

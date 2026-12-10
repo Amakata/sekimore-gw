@@ -84,7 +84,12 @@ macro_rules! passthrough {
                 tail: u32,
             },
             #[command(hide = true, about = t("sgw.cmd.audit"))]
-            Audit,
+            Audit {
+                #[arg(long, default_value_t = 50, help = t("sgw.cmd.audit.tail"))]
+                tail: u64,
+                #[arg(long, conflicts_with = "tail", help = t("sgw.cmd.audit.all"))]
+                all: bool,
+            },
             #[command(hide = true, about = t("sgw.cmd.shell"))]
             Shell,
             #[command(hide = true, name = "db-stats", about = t("sgw.cmd.db_stats"))]
@@ -499,12 +504,13 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             Ok(rc.max(gate.after(&hash, "sgw restart")))
         }
         Logs { tail } => ops::logs(&docker, tail),
-        Audit => ops::gateway(
+        // #827: the last `--tail` lines, or the whole log with `--all`, then follow it
+        Audit { tail, all } => ops::gateway(
             &docker,
             &[
                 "tail".into(),
                 "-n".into(),
-                "50".into(),
+                if all { "+1".into() } else { tail.to_string() },
                 "-f".into(),
                 "/data/relay/audit.jsonl".into(),
             ],

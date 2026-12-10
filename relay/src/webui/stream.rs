@@ -4,6 +4,8 @@
 //!   again whenever it sends `{"type": "resync"}`
 //! - One poller, shared by every client, reads the rows added since its cursors once a second and
 //!   sends them as one `{"type": "logs", "entries": [...]}`
+//! - `/api/live-logs?before=` pages back through the same entries, older than the oldest one
+//!   shown (#827)
 //! - The poller stops when the last client leaves; its cursors stay where they were, so rows
 //!   written while nobody watched arrive with the next client's first tick, as before
 
@@ -21,6 +23,7 @@ use tokio_tungstenite::WebSocketStream;
 
 use super::cfg::{Py, Raised};
 use super::db::{Db, Row, SqlVal};
+use super::http::paged;
 use super::json::{obj, Json};
 use super::logs::{fw_row, proxy_action_reason, proxy_columns};
 
@@ -215,6 +218,131 @@ pub fn snapshot(db_path: &Path, limit: i64) -> Py<String> {
         .saturating_sub(usize::try_from(limit).unwrap_or(0));
     let entries: Vec<Entry> = entries.into_iter().skip(skip).collect();
     Ok(message("snapshot", entries))
+}
+
+/// Where a page of the live log's older entries starts (#827). The entries are ordered newest
+/// first by `(timestamp, table, rowid)`; the cursor is the last entry of the page before it,
+/// `<timestamp>,<table>,<rowid>`. The page's first request gives `<timestamp>` alone, of the
+/// oldest entry it shows: that page includes the entries at that very timestamp, which the page
+/// tells apart from the ones it already has.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveCursor {
+    ts: f64,
+    /// The table's place in [`TABLES`] and the rowid
+    at: Option<(usize, i64)>,
+}
+
+impl LiveCursor {
+    pub fn parse(s: &str) -> Option<LiveCursor> {
+        let mut parts = s.split(',');
+        let ts: f64 = parts.next()?.parse().ok()?;
+        if !ts.is_finite() {
+            return None;
+        }
+        let at = match (parts.next(), parts.next(), parts.next()) {
+            (None, _, _) => None,
+            (Some(t), Some(r), None) => {
+                let t: usize = t.parse().ok()?;
+                if t >= TABLES.len() {
+                    return None;
+                }
+                Some((t, r.parse().ok()?))
+            }
+            _ => return None,
+        };
+        Some(LiveCursor { ts, at })
+    }
+
+    fn text(&self) -> String {
+        match self.at {
+            Some((t, r)) => format!("{},{t},{r}", self.ts),
+            None => format!("{}", self.ts),
+        }
+    }
+}
+
+/// `GET /api/live-logs?limit=&before=` (#827): the live log's entries older than the cursor,
+/// newest first, as `{"entries": [...], "next": "<cursor>" | null}`. No `before` (or an empty
+/// one) is the newest page. Each entry is the one `/ws` sends for the row.
+pub fn older(db_path: &Path, limit: i64, before: Option<LiveCursor>) -> Py<Json> {
+    let db = Db::open(db_path)?;
+    let fetch = limit.saturating_add(1);
+    let mut found: Vec<(f64, usize, i64, Option<Json>)> = Vec::new();
+    for (i, t) in TABLES.into_iter().enumerate() {
+        let mut conds: Vec<&str> = Vec::new();
+        if t == Table::Dns {
+            conds.push("status != 'ignored'");
+        }
+        // older than the cursor in (timestamp, table, rowid), newest first
+        let cond = match before {
+            None => None,
+            Some(LiveCursor { at: None, .. }) => Some("timestamp <= ?2"),
+            Some(LiveCursor {
+                at: Some((k, _)), ..
+            }) => Some(match i.cmp(&k) {
+                std::cmp::Ordering::Less => "timestamp <= ?2",
+                std::cmp::Ordering::Equal => "(timestamp < ?2 OR (timestamp = ?2 AND rowid < ?3))",
+                std::cmp::Ordering::Greater => "timestamp < ?2",
+            }),
+        };
+        conds.extend(cond);
+        let filter = if conds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conds.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT {} FROM {}{filter} ORDER BY timestamp DESC, rowid DESC LIMIT ?1",
+            t.columns(&db),
+            t.name()
+        );
+        let rows = match (before, cond) {
+            (Some(c), Some(s)) if s.contains("?3") => {
+                let rowid = c.at.map_or(0, |(_, r)| r);
+                db.rows(&sql, &[&fetch, &c.ts, &rowid])
+            }
+            (Some(c), Some(_)) => db.rows(&sql, &[&fetch, &c.ts]),
+            _ => db.rows(&sql, &[&fetch]),
+        };
+        let Ok(rows) = rows else {
+            continue;
+        };
+        for r in &rows {
+            let ts = match r.at(1)? {
+                SqlVal::Int(n) => *n as f64,
+                SqlVal::Real(f) => *f,
+                // a timestamp that is not a number does not order against the others
+                _ => continue,
+            };
+            let SqlVal::Int(rowid) = r.at(0)?.clone() else {
+                continue;
+            };
+            // a row that makes no entry (the snapshot stops at it) still holds its place, so
+            // the page and its cursor go past it instead of ending there
+            found.push((ts, i, rowid, t.entry(r).ok().map(|e| e.json)));
+        }
+    }
+    found.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+    });
+    let limit = usize::try_from(limit).unwrap_or(0);
+    let more = found.len() > limit;
+    found.truncate(limit);
+    let next = if more {
+        found.last().map(|(ts, t, r, _)| {
+            LiveCursor {
+                ts: *ts,
+                at: Some((*t, *r)),
+            }
+            .text()
+        })
+    } else {
+        None
+    };
+    Ok(paged(found.into_iter().filter_map(|f| f.3).collect(), next))
 }
 
 /// `parse_client_message`: the `type` of a client's JSON object, or None.

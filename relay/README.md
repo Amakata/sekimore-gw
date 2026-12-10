@@ -568,6 +568,8 @@ All of this runs from the dev container. There is no need to go to the host.
 curl -s http://sekimore-gw:8080/api/config | jq '.proxy, .squid.config_text'
 # the relay's refusal reasons
 curl -s http://sekimore-gw:8080/api/relay/audit | jq '.[0:5]'
+# older ones: before= answers {entries, next}; pass next back as before= until it is null
+curl -s 'http://sekimore-gw:8080/api/relay/audit?kind=blocked&before=' | jq '.entries[0:5], .next'
 # Squid's path (dev gets HTTP_PROXY from the gateway; -x names Squid whatever the environment says)
 curl -x http://sekimore-gw:3128 -sSI http://deb.debian.org/debian/dists/stable/Release | grep -i via
 # the relay's own path: 443 goes to the relay, with no proxy named

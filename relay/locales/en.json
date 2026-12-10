@@ -453,6 +453,8 @@
   "sgw.cmd.logs": "follow the gateway container's log",
   "sgw.cmd.logs.tail": "how many lines to start with",
   "sgw.cmd.audit": "follow the relay's audit log (every denial and every operation; Ctrl-C to stop)",
+  "sgw.cmd.audit.tail": "how many of the last lines to start with",
+  "sgw.cmd.audit.all": "start with the whole log",
   "sgw.cmd.shell": "a shell on the gateway (root)",
   "sgw.cmd.db_stats": "rows, period, size and indexes of the gateway's log DB",
   "sgw.cmd.db_prune": "delete logs older than N days: sgw gw db-prune --before-days 90 --yes [--vacuum]",
