@@ -66,6 +66,11 @@ pub const FEATURES: &[&str] = &[super::target::FEATURE];
 pub const PROTOCOL_HEADER: &str = "sekimore-protocol";
 /// #594: the header every request to a sidecar carries: [`FEATURES`], comma-separated.
 pub const FEATURES_HEADER: &str = "sekimore-features";
+/// #743: the header every request to a command sidecar carries: the resources
+/// `relay.sidecars.<name>.resources` gives it, comma-separated. A plugin describes itself with
+/// them (an instance `jira-legacy` serves `jira-legacy`, not `jira`); a sidecar that does not read
+/// it claims its own, and is held to the configuration as before.
+pub const RESOURCES_HEADER: &str = "sekimore-resources";
 
 fn joined<T: ToString>(xs: &[T]) -> String {
     xs.iter().map(T::to_string).collect::<Vec<_>>().join(",")
@@ -332,6 +337,17 @@ pub(crate) async fn exchange(
     path: &str,
     body: Bytes,
 ) -> Result<Bytes, String> {
+    exchange_with(socket, method, path, body, &[]).await
+}
+
+/// [`exchange`], with the resources the sidecar is configured with ([`RESOURCES_HEADER`]).
+pub(crate) async fn exchange_with(
+    socket: &Path,
+    method: Method,
+    path: &str,
+    body: Bytes,
+    resources: &[String],
+) -> Result<Bytes, String> {
     let fut = async {
         let stream = tokio::net::UnixStream::connect(socket)
             .await
@@ -342,13 +358,17 @@ pub(crate) async fn exchange(
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let req = Request::builder()
+        let mut req = Request::builder()
             .method(method)
             .uri(path)
             .header(hyper::header::HOST, "sidecar")
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .header(PROTOCOL_HEADER, joined(PROTOCOLS))
-            .header(FEATURES_HEADER, joined(FEATURES))
+            .header(FEATURES_HEADER, joined(FEATURES));
+        if !resources.is_empty() {
+            req = req.header(RESOURCES_HEADER, resources.join(","));
+        }
+        let req = req
             .body(Full::new(body))
             .map_err(|e| format!("request: {e}"))?;
         let resp = send

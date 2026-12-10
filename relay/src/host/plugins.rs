@@ -45,9 +45,9 @@ const CONFIG_YML: &str = ".devcontainer/config/config.yml";
 const IMAGE: &str = "ghcr.io/amakata/sekimore-gw";
 
 /// Names an instance may not have: the services and volumes of sgw's other files
-/// (`sekimore-gw`, `sekimore-github`), the forge relays, `sgw-agent`'s own first words, the
-/// keys an older sgw reads from any table of sgw.toml, and another kind's name (which phase 2
-/// gives that kind's resources).
+/// (`sekimore-gw`, `sekimore-github`), the forge relays, `sgw-agent`'s own first words, and the
+/// keys an older sgw reads from any table of sgw.toml. (Another kind's name is refused by
+/// [`installable_as`]: an instance serves the resource named after it.)
 fn reserved(name: &str) -> bool {
     ["gw", "version", "template"].contains(&name)
         || crate::config::FORGE_RELAYS.contains(&name)
@@ -85,9 +85,26 @@ fn runnable<'a>(instance: &str, spec: &'a str) -> Option<&'a str> {
     (valid_instance(instance) && version == GATEWAY && kinds().contains(&plugin)).then_some(plugin)
 }
 
-/// The socket an instance listens on, in its own volume.
+/// The socket an instance listens on, in its own volume: the gateway's default for `plugin:`.
 pub fn socket_of(instance: &str) -> String {
-    format!("{SOCKET_DIR}/{instance}/plugin.sock")
+    crate::config::plugin_socket(instance)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// #743: the first gateway that reads `plugin:` (a socket and resources of the instance's own,
+/// several instances of a kind).
+const PLUGIN_KEY_SINCE: &str = "0.3.2-beta.12";
+
+/// #743: whether the gateway at `pin` reads `plugin:`. The pin of this sgw's own version does
+/// (they are one build); a pin it cannot read is taken as old: `builtin:` reads on both.
+fn reads_plugin_key(pin: &str) -> bool {
+    use crate::version::ver_key;
+    pin == env!("CARGO_PKG_VERSION")
+        || match (ver_key(pin), ver_key(PLUGIN_KEY_SINCE)) {
+            (Some(p), Some(since)) => p >= since,
+            _ => false,
+        }
 }
 
 fn volume_of(instance: &str) -> String {
@@ -198,7 +215,8 @@ fn gateway_pin(root: &Path, toml: &SgwToml) -> String {
         .unwrap_or_else(|| super::update::VERSION.to_string())
 }
 
-/// A built-in sidecar in the project's config.yml: its name, kind and socket.
+/// A plugin in the project's config.yml (`plugin:`, or its older spelling `builtin:`): its
+/// name, kind and socket (with `plugin:`, the gateway's default when not written).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Configured {
     pub name: String,
@@ -206,8 +224,8 @@ pub struct Configured {
     pub socket: String,
 }
 
-/// The built-in sidecars `relay.sidecars` names in a config.yml. Only that much is read: whether
-/// the rest holds is the gateway's to say. Nothing when it does not parse.
+/// The plugins `relay.sidecars` names in a config.yml. Only that much is read: whether the rest
+/// holds is the gateway's to say. Nothing when it does not parse.
 pub fn configured_builtins(config_yml: &str) -> Vec<Configured> {
     let Ok(v) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(config_yml) else {
         return Vec::new();
@@ -222,15 +240,16 @@ pub fn configured_builtins(config_yml: &str) -> Vec<Configured> {
     sidecars
         .iter()
         .filter_map(|(k, v)| {
-            Some(Configured {
-                name: k.as_str()?.to_string(),
-                kind: v.get("builtin")?.as_str()?.to_string(),
-                socket: v
-                    .get("socket")
-                    .and_then(|s| s.as_str())
-                    .unwrap_or_default()
-                    .to_string(),
-            })
+            let name = k.as_str()?.to_string();
+            let plugin = v.get("plugin").and_then(|p| p.as_str());
+            let kind = plugin.or_else(|| v.get("builtin")?.as_str())?.to_string();
+            let socket = match v.get("socket").and_then(|s| s.as_str()) {
+                Some(s) => s.to_string(),
+                // #743: the gateway's default for `plugin:`, where sgw runs it
+                None if plugin.is_some() => socket_of(&name),
+                None => String::new(),
+            };
+            Some(Configured { name, kind, socket })
         })
         .collect()
 }
@@ -473,9 +492,11 @@ pub fn listed_in(devcontainer_json: &str) -> bool {
         })
 }
 
-/// What config.yml takes for a built-in `kind` named `name`: the lines to add under
-/// `relay.sidecars`, with every credential the kind takes.
-fn config_snippet(kind: &str, name: &str) -> Vec<String> {
+/// What config.yml takes for a plugin `kind` named `name`: the lines to add under
+/// `relay.sidecars`, with every credential the kind takes. #743: `plugin:`, whose socket and
+/// resources (`[<name>]`) the gateway knows; for a gateway from before it (`plugin_key` false),
+/// `builtin:` with both written out.
+fn config_snippet(kind: &str, name: &str, plugin_key: bool) -> Vec<String> {
     let Some(b) = crate::forge::builtin::kind(kind) else {
         return Vec::new();
     };
@@ -483,10 +504,14 @@ fn config_snippet(kind: &str, name: &str) -> Vec<String> {
         "relay:".to_string(),
         "  sidecars:".to_string(),
         format!("    {name}:"),
-        format!("      builtin: {kind}"),
-        format!("      socket: {}", socket_of(name)),
-        format!("      resources: [{}]", b.resources().join(", ")),
     ];
+    if plugin_key {
+        l.push(format!("      plugin: {kind}"));
+    } else {
+        l.push(format!("      builtin: {kind}"));
+        l.push(format!("      socket: {}", socket_of(name)));
+        l.push(format!("      resources: [{}]", b.resources().join(", ")));
+    }
     if b.needs_host() {
         l.push(format!(
             "      host: {kind}.example.com     # also under domain_handlers, handler: https-relay"
@@ -584,20 +609,23 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
             ));
         }
     }
-    // the gateway gives a kind's resources to one sidecar: one instance of a kind, until each
-    // instance has resources of its own (#743 phase 2)
-    if let Some((other, _)) = toml
-        .plugins
-        .iter()
-        .find(|(i, s)| i.as_str() != instance && parse_spec(s).0 == plugin)
-    {
-        bail!(tf(
-            "sgw.plugin.one_per_kind",
-            &[
-                ("plugin", plugin),
-                ("other", &super::approvals::escape(other))
-            ]
-        ));
+    // #743: a gateway from before plugin: gives a kind's resources to one sidecar
+    let plugin_key = reads_plugin_key(&gw);
+    if !plugin_key {
+        if let Some((other, _)) = toml
+            .plugins
+            .iter()
+            .find(|(i, s)| i.as_str() != instance && parse_spec(s).0 == plugin)
+        {
+            bail!(tf(
+                "sgw.plugin.one_per_kind",
+                &[
+                    ("plugin", plugin),
+                    ("other", &super::approvals::escape(other)),
+                    ("gw", &gw)
+                ]
+            ));
+        }
     }
     let recorded = recorded_plugins(root);
     let again = toml.plugins.get(instance) == Some(&want) && recorded.get(instance) == Some(&want);
@@ -689,7 +717,7 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
                     &[("file", CONFIG_YML), ("doc", &format!("docs/{plugin}.md"))]
                 )
             );
-            for l in config_snippet(plugin, instance) {
+            for l in config_snippet(plugin, instance, plugin_key) {
                 println!("       {l}");
             }
             step += 1;
@@ -967,7 +995,24 @@ mod tests {
             }]
         );
         assert!(configured_builtins("not: [yaml").is_empty());
-        let local = "services:\n  sekimore-jira:\n    image: ghcr.io/amakata/sekimore-gw:0.3.2\n    entrypoint: [sekimore-relay, sidecar, jira, --name=jira]\n  db:\n    image: postgres\n  other:\n    command: sekimore-relay sidecar redmine --name=other\n";
+        // #743: `plugin:`, its socket the gateway's default when not written
+        let config = "relay:\n  sidecars:\n    jira-legacy: { plugin: jira }\n    wiki: { plugin: confluence, socket: /run/x.sock }\n";
+        assert_eq!(
+            configured_builtins(config),
+            [
+                Configured {
+                    name: "jira-legacy".into(),
+                    kind: "jira".into(),
+                    socket: "/run/sekimore-plugins/jira-legacy/plugin.sock".into()
+                },
+                Configured {
+                    name: "wiki".into(),
+                    kind: "confluence".into(),
+                    socket: "/run/x.sock".into()
+                }
+            ]
+        );
+        let local ="services:\n  sekimore-jira:\n    image: ghcr.io/amakata/sekimore-gw:0.3.2\n    entrypoint: [sekimore-relay, sidecar, jira, --name=jira]\n  db:\n    image: postgres\n  other:\n    command: sekimore-relay sidecar redmine --name=other\n";
         assert_eq!(
             hand_written(local),
             [
@@ -979,15 +1024,30 @@ mod tests {
 
     #[test]
     fn the_config_snippet_names_every_credential_of_the_kind() {
-        let s = config_snippet("jira", "ops").join("\n");
-        assert!(s.contains("    ops:\n      builtin: jira\n      socket: /run/sekimore-plugins/ops/plugin.sock\n      resources: [jira]"), "{s}");
+        let s = config_snippet("jira", "ops", true).join("\n");
+        assert!(
+            s.contains("    ops:\n      plugin: jira\n      host: "),
+            "{s}"
+        );
+        assert!(!s.contains("socket:") && !s.contains("resources:"), "{s}");
         assert!(s.contains("email: \"{ops/email}\""), "{s}");
         assert!(s.contains("#   token: \"{ops/token}\""), "{s}");
         assert_eq!(credential_names("jira"), ["api_token", "email", "token"]);
         assert_eq!(credential_names("redmine"), ["api_key"]);
         // what the snippet says loads as YAML once the comments are read as such
         let v: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(&config_snippet("redmine", "redmine").join("\n")).unwrap();
-        assert_eq!(v["relay"]["sidecars"]["redmine"]["builtin"], "redmine");
+            serde_yaml_ng::from_str(&config_snippet("redmine", "redmine", true).join("\n"))
+                .unwrap();
+        assert_eq!(v["relay"]["sidecars"]["redmine"]["plugin"], "redmine");
+        // #743: for a gateway from before plugin:, builtin: with the socket and resources
+        let s = config_snippet("jira", "ops", false).join("\n");
+        assert!(
+            s.contains("    ops:\n      builtin: jira\n      socket: /run/sekimore-plugins/ops/plugin.sock\n      resources: [jira]\n"),
+            "{s}"
+        );
+        assert!(reads_plugin_key(env!("CARGO_PKG_VERSION")));
+        assert!(reads_plugin_key("0.3.2-beta.12") && reads_plugin_key("0.3.3"));
+        assert!(!reads_plugin_key("0.3.2-beta.10") && !reads_plugin_key("0.2.63"));
+        assert!(!reads_plugin_key("latest") && !reads_plugin_key(""));
     }
 }

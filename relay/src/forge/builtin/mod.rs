@@ -901,6 +901,71 @@ pub fn guide_footer(name: &str, has_targets: bool, has_files: bool) -> String {
 
 /// The `/describe` of a built-in, under the name it is configured as.
 pub fn describe(b: &dyn Builtin, name: &str) -> Describe {
+    describe_as(b, name, &[])
+}
+
+/// #743: [`describe`], serving `resources` (the gateway's [`super::sidecar::RESOURCES_HEADER`])
+/// in place of the kind's: a plugin instance `jira-legacy` serves `jira-legacy`, so two
+/// instances of one kind claim no resource twice. Only a kind with one resource, given one word;
+/// anything else describes the kind's, and the gateway holds that to its configuration.
+pub fn describe_as(b: &dyn Builtin, name: &str, resources: &[String]) -> Describe {
+    let mut d = described(b, name);
+    let [own] = b.resources() else {
+        return d;
+    };
+    let [to] = resources else {
+        return d;
+    };
+    if to == own || !crate::config::valid_word(to) {
+        return d;
+    }
+    let from = format!("{own}:");
+    let into = format!("{to}:");
+    d.resources = vec![to.clone()];
+    for c in &mut d.commands {
+        if let Some(action) = c.permission.strip_prefix(&from) {
+            c.permission = format!("{into}{action}");
+        }
+    }
+    d.guide = rename_in_guide(&d.guide, &from, &into);
+    d
+}
+
+/// #743: `from` renamed `into` where a guide names a permission: at the start of a code span
+/// (`` `echo:ping` ``), and anywhere a bracket lists one (`[echo:ping, echo:x]`). Prose is left as
+/// it is.
+fn rename_in_guide(guide: &str, from: &str, into: &str) -> String {
+    let guide = guide.replace(&format!("`{from}"), &format!("`{into}"));
+    let mut out = String::with_capacity(guide.len());
+    let mut rest = guide.as_str();
+    while let Some(open) = rest.find('[') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        let Some(close) = after.find(']') else {
+            rest = after;
+            break;
+        };
+        let inner = &after[1..close];
+        let renamed: Vec<String> = inner
+            .split(',')
+            .map(|part| {
+                let lead = part.len() - part.trim_start().len();
+                match part.trim_start().strip_prefix(from) {
+                    Some(action) => format!("{}{into}{action}", &part[..lead]),
+                    None => part.to_string(),
+                }
+            })
+            .collect();
+        out.push('[');
+        out.push_str(&renamed.join(","));
+        out.push(']');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn described(b: &dyn Builtin, name: &str) -> Describe {
     let commands = b.commands();
     let has_targets = commands.iter().any(|c| c.target);
     let has_files = commands.iter().any(|c| c.file);
@@ -1110,7 +1175,17 @@ impl Server {
         let at = match (method, path.as_str()) {
             (Method::GET, "/healthz") => return plain(StatusCode::OK, "ok\n"),
             (Method::GET, "/describe") => {
-                return json(StatusCode::OK, &describe(self.kind, &self.name))
+                // #743: the resources the gateway configured this instance with
+                let resources: Vec<String> = req
+                    .headers()
+                    .get(super::sidecar::RESOURCES_HEADER)
+                    .and_then(|h| h.to_str().ok())
+                    .map(|h| h.split(',').map(|r| r.trim().to_string()).collect())
+                    .unwrap_or_default();
+                return json(
+                    StatusCode::OK,
+                    &describe_as(self.kind, &self.name, &resources),
+                );
             }
             (Method::POST, "/command") => Endpoint::Command,
             (Method::POST, "/locate") => Endpoint::Locate,
@@ -1252,6 +1327,61 @@ mod tests {
             assert!(d.guide.contains("untrusted"), "{}", d.guide);
         }
         assert!(kind("nope").is_none());
+    }
+
+    /// #743: `plugin:` renames a kind's one resource; a kind with more could not run as one.
+    #[test]
+    fn every_kind_has_one_resource() {
+        for k in KINDS {
+            assert_eq!(kind(k).unwrap().resources(), [*k], "{k}");
+        }
+    }
+
+    /// #743: an instance serves the resource the gateway configures it with: its permissions and
+    /// guide say it, and the gateway's check holds. Anything but one word keeps the kind's.
+    #[test]
+    fn an_instance_describes_the_resource_it_is_configured_with() {
+        let echo = kind(EXAMPLE).unwrap();
+        let d = describe_as(echo, "echo-old", &["echo-old".to_string()]);
+        assert_eq!(d.resources, ["echo-old"]);
+        let ping = d.commands.iter().find(|c| c.name == "ping").unwrap();
+        assert_eq!(ping.permission, "echo-old:ping");
+        assert!(d.guide.contains("[echo-old:ping]"), "{}", d.guide);
+        assert!(!d.guide.contains("[echo:"), "{}", d.guide);
+        // a target's names are words, not the resource's
+        assert!(d
+            .commands
+            .iter()
+            .any(|c| c.target && c.permission == "read"));
+        crate::forge::command::check_describe_for(
+            &d,
+            "echo-old",
+            &["echo-old".to_string()],
+            Some(EXAMPLE),
+        )
+        .unwrap();
+        for given in [
+            vec![],
+            vec!["echo".to_string()],
+            vec!["Echo Old".to_string()],
+            vec!["a".to_string(), "b".to_string()],
+        ] {
+            assert_eq!(
+                describe_as(echo, "echo", &given),
+                describe(echo, "echo"),
+                "{given:?}"
+            );
+        }
+        assert_eq!(describe(echo, "echo").resources, ["echo"]);
+        // only where a permission is named: a bracket's list, a code span; not prose
+        assert_eq!(
+            rename_in_guide(
+                "x [echo:ping, echo:x] and `echo:ping` but echo: prose [read]",
+                "echo:",
+                "old:"
+            ),
+            "x [old:ping, old:x] and `old:ping` but echo: prose [read]"
+        );
     }
 
     /// #666: a context path is a plain path under the host, normalised; anything else is refused.

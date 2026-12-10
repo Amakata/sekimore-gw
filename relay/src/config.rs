@@ -931,10 +931,13 @@ fn d_signing_socket_uid() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct SidecarConfig {
     /// Where the sidecar listens, on a volume the gateway and the sidecar share and the dev
-    /// container does not
+    /// container does not. #743: with `plugin:`, [`plugin_socket`] when not written
+    #[serde(default)]
     pub socket: PathBuf,
     /// The resources it may serve (`pr`, `issue`, …). A sidecar that claims one not listed here is
-    /// not connected: the claim is checked against this, not trusted
+    /// not connected: the claim is checked against this, not trusted. #743: with `plugin:`,
+    /// `[<name>]` when not written
+    #[serde(default)]
     pub resources: Vec<String>,
     /// The upstreams (git-relay domains) whose API it serves. Empty: every upstream. A forge
     /// relay's only
@@ -949,6 +952,11 @@ pub struct SidecarConfig {
     /// built-in's commands may act on a target
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<String>,
+    /// #743: the plugin this instance runs (`jira`), the spelling of `builtin` that gives each
+    /// instance resources of its own (`[<name>]`) and a socket on its own volume by default, so
+    /// several instances of one kind can run side by side. Not with `builtin`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
     /// #595: the host a built-in reaches (an `https-relay` domain), sent with each call
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
@@ -985,6 +993,50 @@ pub struct SidecarConfig {
 /// is a command sidecar (#366).
 pub const FORGE_RELAYS: &[&str] = &["github"];
 
+/// #743: where a plugin instance listens when `relay.sidecars.<name>.socket` is not written: on
+/// the volume of its own sgw mounts for it and the gateway (`sgw plugin install`).
+pub fn plugin_socket(name: &str) -> PathBuf {
+    plugin_socket_in(Path::new(PLUGIN_SOCKET_ROOT), name)
+}
+
+/// #743: where every plugin's socket volume is mounted in the gateway, one directory per instance.
+pub const PLUGIN_SOCKET_ROOT: &str = "/run/sekimore-plugins";
+
+fn plugin_socket_in(root: &Path, name: &str) -> PathBuf {
+    root.join(name).join("plugin.sock")
+}
+
+/// #743: the root a plugin's socket is held under: [`PLUGIN_SOCKET_ROOT`], or in a test build
+/// `relay.plugin_socket_root` (a directory the test can make).
+fn plugin_socket_root(relay: &RelayConfig) -> PathBuf {
+    #[cfg(feature = "test-hooks")]
+    if let Some(r) = &relay.plugin_socket_root {
+        return r.clone();
+    }
+    let _ = relay;
+    PathBuf::from(PLUGIN_SOCKET_ROOT)
+}
+
+/// #743: a plugin instance's socket and resources, where `config.yml` leaves them out: the
+/// socket on its own volume, and the instance's name as its one resource (`jira-legacy:read`), so
+/// two instances of one kind never claim one resource. Done when the file is read, so every
+/// reader of the configuration sees them.
+fn fill_plugin_defaults(relay: &mut RelayConfig) {
+    let root = plugin_socket_root(relay);
+    for (name, s) in relay.sidecars.iter_mut() {
+        // a forge relay is not a plugin, and is told so where it is checked
+        if s.plugin.is_none() || !SidecarConfig::is_command(name) {
+            continue;
+        }
+        if s.socket.as_os_str().is_empty() {
+            s.socket = plugin_socket_in(&root, name);
+        }
+        if s.resources.is_empty() {
+            s.resources = vec![name.clone()];
+        }
+    }
+}
+
 /// #330: `sgw-agent`'s own first words. A command sidecar's name sits beside them, so it may not
 /// be one of them. A test holds this to the CLI.
 pub const AGENT_COMMANDS: &[&str] = &[
@@ -1007,6 +1059,12 @@ pub fn valid_word(s: &str) -> bool {
 }
 
 impl SidecarConfig {
+    /// #743: the kind it runs, `plugin` or its older spelling `builtin`; `None` for a sidecar of
+    /// one's own.
+    pub fn kind_name(&self) -> Option<&str> {
+        self.plugin.as_deref().or(self.builtin.as_deref())
+    }
+
     /// Whether this is a command sidecar rather than a forge relay.
     pub fn is_command(name: &str) -> bool {
         !FORGE_RELAYS.contains(&name)
@@ -1014,6 +1072,18 @@ impl SidecarConfig {
 
     pub fn validate(&self, name: &str, domains: &[String]) -> Result<(), ConfigError> {
         let bad = |m: String| ConfigError::Invalid(format!("relay.sidecars.{name}: {m}"));
+        if !Self::is_command(name) && (self.builtin.is_some() || self.plugin.is_some()) {
+            return Err(bad(
+                "builtin, plugin, host, path, deployment, timezone, attachment_max, rate and redact are for a built-in command sidecar; a forge relay is built in already"
+                    .to_string(),
+            ));
+        }
+        if self.socket.as_os_str().is_empty() {
+            return Err(bad(
+                "socket is missing: where the sidecar listens, on a volume the gateway and the sidecar share"
+                    .to_string(),
+            ));
+        }
         if !self.socket.is_absolute() {
             return Err(bad(format!(
                 "socket {} must be an absolute path on a volume the gateway and the sidecar share",
@@ -1047,6 +1117,7 @@ impl SidecarConfig {
             ));
         }
         if self.builtin.is_some()
+            || self.plugin.is_some()
             || self.host.is_some()
             || self.path.is_some()
             || self.deployment.is_some()
@@ -1056,7 +1127,7 @@ impl SidecarConfig {
             || self.redact.is_some()
         {
             return Err(bad(
-                "builtin, host, path, deployment, timezone, attachment_max, rate and redact are for a built-in command sidecar; a forge relay is built in already"
+                "builtin, plugin, host, path, deployment, timezone, attachment_max, rate and redact are for a built-in command sidecar; a forge relay is built in already"
                     .to_string(),
             ));
         }
@@ -1103,7 +1174,13 @@ impl SidecarConfig {
                     .to_string(),
             ));
         }
-        if self.builtin.is_none()
+        if self.builtin.is_some() && self.plugin.is_some() {
+            return Err(bad(
+                "builtin and plugin name the same thing; keep plugin (builtin is its older spelling)"
+                    .to_string(),
+            ));
+        }
+        if self.kind_name().is_none()
             && (self.host.is_some()
                 || self.path.is_some()
                 || self.deployment.is_some()
@@ -1113,7 +1190,7 @@ impl SidecarConfig {
                 || self.redact.is_some())
         {
             return Err(bad(
-                "host, path, deployment, timezone, attachment_max, rate and redact are for a built-in sidecar (builtin: <kind>); a sidecar of your own reaches its service through domain_handlers"
+                "host, path, deployment, timezone, attachment_max, rate and redact are for a built-in sidecar (plugin: <kind>); a sidecar of your own reaches its service through domain_handlers"
                     .to_string(),
             ));
         }
@@ -1159,30 +1236,53 @@ impl SidecarConfig {
         name: &str,
         https_domains: &[String],
     ) -> Result<Option<&'static dyn crate::forge::builtin::Builtin>, ConfigError> {
-        let Some(kind) = &self.builtin else {
+        let Some(kind) = self.kind_name() else {
             return Ok(None);
+        };
+        let key = if self.plugin.is_some() {
+            "plugin"
+        } else {
+            "builtin"
         };
         let bad = |m: String| ConfigError::Invalid(format!("relay.sidecars.{name}: {m}"));
         let b = crate::forge::builtin::kind(kind).ok_or_else(|| {
             bad(if kind == crate::forge::builtin::EXAMPLE {
-                format!("builtin {kind} is the example for the tests, and a release build does not have it")
+                format!("{key} {kind} is the example for the tests, and a release build does not have it")
             } else {
                 format!(
-                    "builtin {kind:?} is not a built-in sidecar of this gateway; the built-in ones are {}",
+                    "{key} {kind:?} is not a built-in sidecar of this gateway; the built-in ones are {}",
                     crate::forge::builtin::kinds_named()
                 )
             })
         })?;
-        let mut want: Vec<&str> = b.resources().to_vec();
+        // #743: a plugin instance serves the resource named after it (the kind's one, renamed),
+        // so two instances of one kind never claim one; `builtin` keeps the kind's, as before
+        if self.plugin.is_some() && b.resources().len() != 1 {
+            return Err(bad(format!(
+                "plugin {kind} serves {} resources, and an instance renames one: write builtin: {kind}",
+                b.resources().len()
+            )));
+        }
+        let mut want: Vec<&str> = if self.plugin.is_some() {
+            vec![name]
+        } else {
+            b.resources().to_vec()
+        };
         want.sort_unstable();
         let mut have: Vec<&str> = self.resources.iter().map(String::as_str).collect();
         have.sort_unstable();
         if want != have {
-            return Err(bad(format!(
-                "builtin {kind} serves the resources [{}]; write resources: [{}]",
-                want.join(", "),
-                want.join(", ")
-            )));
+            return Err(bad(if self.plugin.is_some() {
+                format!(
+                    "a plugin instance serves the resource named after it; write resources: [{name}], or leave resources out"
+                )
+            } else {
+                format!(
+                    "builtin {kind} serves the resources [{}]; write resources: [{}]",
+                    want.join(", "),
+                    want.join(", ")
+                )
+            }));
         }
         match (&self.host, b.needs_host()) {
             (None, true) => {
@@ -1302,8 +1402,46 @@ fn validate_sidecars(
             .map_err(|e| ConfigError::Invalid(format!("relay.redact: {e}")))?;
     }
     let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
+    // #743: one socket is one sidecar: another listening there would answer as it, and be sent
+    // its credentials
+    let mut sockets: BTreeMap<PathBuf, &str> = BTreeMap::new();
+    let root = plugin_socket_root(relay);
     for (name, s) in &relay.sidecars {
         s.validate(name, domains)?;
+        // compared as paths, `.` and `..` taken out (`/a/./b`, `/a/x/../b`)
+        let mut at = PathBuf::new();
+        for c in s.socket.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    at.pop();
+                }
+                std::path::Component::CurDir => {}
+                c => at.push(c),
+            }
+        }
+        if let Some(other) = sockets.insert(at, name) {
+            return Err(ConfigError::Invalid(format!(
+                "relay.sidecars: {other} and {name} have one socket ({}); each sidecar listens on its own",
+                s.socket.display()
+            )));
+        }
+        // #743: a plugin's socket is on the volume sgw mounts for it alone, in the gateway and in
+        // its own container: anywhere else (the shared sidecar volume) another can bind it
+        if s.plugin.is_some() && SidecarConfig::is_command(name) {
+            let own = root.join(name);
+            if !s.socket.starts_with(&own)
+                || s.socket
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "relay.sidecars.{name}: socket {} is not on the plugin's own volume; leave socket out (it is {}) or put it under {}/",
+                    s.socket.display(),
+                    plugin_socket_in(&root, name).display(),
+                    own.display()
+                )));
+            }
+        }
         if !SidecarConfig::is_command(name) {
             continue;
         }
@@ -1395,11 +1533,7 @@ pub fn sidecar_targets(
             }
             // #595: a built-in's targets are what it acts on: their names and settings are its
             // kind's, checked now — a misspelt deny or exclude would otherwise widen the target
-            if let Some(kind) = sidecar
-                .builtin
-                .as_deref()
-                .and_then(crate::forge::builtin::kind)
-            {
+            if let Some(kind) = sidecar.kind_name().and_then(crate::forge::builtin::kind) {
                 let names = crate::forge::builtin::target_permissions(kind);
                 if let Some(k) = t.allow.iter().chain(&t.deny).find(|k| !names.contains(k)) {
                     return Err(ConfigError::Invalid(format!(
@@ -1592,6 +1726,11 @@ pub struct RelayConfig {
     #[cfg(feature = "test-hooks")]
     #[serde(default)]
     pub upstream_local_roots: BTreeMap<String, PathBuf>,
+    /// Test only (#743): the root plugin sockets are held under, in place of
+    /// `/run/sekimore-plugins`
+    #[cfg(feature = "test-hooks")]
+    #[serde(default)]
+    pub plugin_socket_root: Option<PathBuf>,
 }
 
 fn d_signed_tags() -> bool {
@@ -1699,7 +1838,7 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
 }
 
 pub fn parse(path: &Path, text: &str) -> Result<Loaded, ConfigError> {
-    let gateway: GatewayConfig = if text.trim().is_empty() {
+    let mut gateway: GatewayConfig = if text.trim().is_empty() {
         GatewayConfig::default()
     } else {
         serde_yaml_ng::from_str(text).map_err(|e| ConfigError::Parse {
@@ -1707,6 +1846,10 @@ pub fn parse(path: &Path, text: &str) -> Result<Loaded, ConfigError> {
             message: e.to_string(),
         })?
     };
+    // #743
+    if let Some(relay) = gateway.relay.as_mut() {
+        fill_plugin_defaults(relay);
+    }
     let mut handlers = BTreeMap::new();
     let mut handler_specs = BTreeMap::new();
     for (key, h) in &gateway.domain_handlers {
@@ -4563,5 +4706,120 @@ mod upstream_body_tests {
             e.contains("relay.limits.upstream_body_max_bytes: 65535"),
             "{e}"
         );
+    }
+
+    /// #743: `plugin:` gives each instance a socket on its own volume and the resource named
+    /// after it, so two instances of one kind load side by side, each with targets of its own;
+    /// `builtin:` keeps the kind's resource, and two of those still clash.
+    #[test]
+    fn two_plugin_instances_of_one_kind_load_side_by_side() {
+        let body = |sidecars: &str, targets: &str| {
+            format!(
+                "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  project:\n    name: case-plugins\n    repos:\n      - {{ name: Org/App, mode: read-write }}\n    permissions:\n      allow: [pr:create]\n{targets}  sidecars:\n{sidecars}"
+            )
+        };
+        let p = |text: &str| parse(Path::new("test.yml"), text);
+        let two = "    echo: { plugin: echo }\n    echo-old: { plugin: echo }\n";
+        let targets = "      echo:\n        a: { space: a, allow: [read] }\n      echo-old:\n        b: { space: b, allow: [read, write] }\n";
+        let r = p(&body(two, targets)).unwrap().resolve().unwrap();
+        let s = &r.relay.sidecars;
+        assert_eq!(
+            s["echo"].socket,
+            PathBuf::from("/run/sekimore-plugins/echo/plugin.sock")
+        );
+        assert_eq!(s["echo"].resources, ["echo"]);
+        assert_eq!(
+            s["echo-old"].socket,
+            PathBuf::from("/run/sekimore-plugins/echo-old/plugin.sock")
+        );
+        assert_eq!(s["echo-old"].resources, ["echo-old"]);
+        assert_eq!(s["echo-old"].kind_name(), Some("echo"));
+        let names: Vec<(&str, &str)> = r
+            .project
+            .targets
+            .iter()
+            .map(|t| (t.service.as_str(), t.name.as_str()))
+            .collect();
+        assert_eq!(names, [("echo", "a"), ("echo-old", "b")]);
+        // the project-wide keys name each instance's resource
+        let r =
+            p(&body(two, "").replace("allow: [pr:create]", "allow: [pr:create, echo-old:ping]"))
+                .unwrap()
+                .resolve()
+                .unwrap();
+        assert_eq!(r.project.granted_commands(), vec!["echo-old:ping"]);
+        // written out, the same
+        p(&body(
+            "    echo: { plugin: echo, socket: /run/sekimore-plugins/echo/plugin.sock, resources: [echo] }\n    echo-old: { plugin: echo, resources: [echo-old] }\n",
+            "",
+        ))
+        .unwrap()
+        .resolve()
+        .unwrap();
+        // builtin: as before, beside a plugin of its kind
+        p(&body(
+            "    echo: { builtin: echo, socket: /run/x/e.sock, resources: [echo] }\n    echo-old: { plugin: echo }\n",
+            "",
+        ))
+        .unwrap()
+        .resolve()
+        .unwrap();
+        for (sidecars, says) in [
+            (
+                "    echo: { builtin: echo, socket: /run/x/e.sock, resources: [echo] }\n    echo-old: { builtin: echo, socket: /run/x/o.sock, resources: [echo] }\n",
+                "resource \"echo\" is claimed by both echo and echo-old",
+            ),
+            (
+                "    echo-old: { plugin: echo, resources: [echo] }\n",
+                "write resources: [echo-old], or leave resources out",
+            ),
+            (
+                "    echo: { plugin: echo, builtin: echo }\n",
+                "builtin and plugin name the same thing",
+            ),
+            (
+                "    echo: { builtin: echo, resources: [echo] }\n",
+                "socket is missing",
+            ),
+            ("    notes: { resources: [notes] }\n", "socket is missing"),
+            (
+                "    notes: { plugin: notes }\n",
+                "plugin \"notes\" is not a built-in sidecar of this gateway",
+            ),
+            ("    github: { plugin: echo }\n", "builtin, plugin, host"),
+            // one socket is one sidecar: another there would answer as it, with its credentials
+            (
+                "    echo: { plugin: echo }\n    echo-old: { plugin: echo, socket: /run/sekimore-plugins/echo/plugin.sock }\n",
+                "echo and echo-old have one socket (/run/sekimore-plugins/echo/plugin.sock)",
+            ),
+            (
+                "    echo: { builtin: echo, socket: /run/x/s.sock, resources: [echo] }\n    notes: { socket: /run/x/s.sock, resources: [notes] }\n",
+                "echo and notes have one socket",
+            ),
+            (
+                "    echo: { builtin: echo, socket: /run/x/s.sock, resources: [echo] }\n    notes: { socket: /run/x/./y/../s.sock, resources: [notes] }\n",
+                "echo and notes have one socket",
+            ),
+            // a plugin's socket is on its own volume
+            (
+                "    echo-old: { plugin: echo, socket: /run/sekimore-sidecars/echo-old.sock }\n",
+                "relay.sidecars.echo-old: socket /run/sekimore-sidecars/echo-old.sock is not on the plugin's own volume; leave socket out (it is /run/sekimore-plugins/echo-old/plugin.sock)",
+            ),
+            (
+                "    echo-old: { plugin: echo, socket: /run/sekimore-plugins/echo/plugin.sock }\n",
+                "is not on the plugin's own volume",
+            ),
+            (
+                "    echo-old: { plugin: echo, socket: /run/sekimore-plugins/echo-old/../echo/plugin.sock }\n",
+                "is not on the plugin's own volume",
+            ),
+        ] {
+            let e = p(&body(sidecars, ""))
+                .unwrap()
+                .resolve()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(says), "{sidecars}: {e}");
+        }
     }
 }

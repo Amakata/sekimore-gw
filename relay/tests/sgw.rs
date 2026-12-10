@@ -12236,7 +12236,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
         "wrote sgw.toml [plugins] jira = \"jira@gateway\", .devcontainer/docker-compose.plugins.yml\n",
         "next:\n",
         "  1. add this to .devcontainer/config/config.yml, with the targets and permissions of docs/jira.md",
-        "       relay:\n         sidecars:\n           jira:\n             builtin: jira\n             socket: /run/sekimore-plugins/jira/plugin.sock\n             resources: [jira]\n",
+        "       relay:\n         sidecars:\n           jira:\n             plugin: jira\n             host: jira.example.com",
         "               email: \"{jira/email}\"\n",
         "       sgw var set jira/api_token --secret\n       sgw var set jira/email --secret\n       sgw var set jira/token --secret\n",
         "       sgw recreate\n",
@@ -12316,11 +12316,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     // refused, and nothing written
     for (args, said) in [
         (
-            &["install", "jira", "--as", "jira-old"][..],
-            "jira is installed as jira already",
-        ),
-        (
-            &["install", "jira@0.0.1", "--as", "x"],
+            &["install", "jira@0.0.1", "--as", "x"][..],
             "its version is the gateway's",
         ),
         (
@@ -12335,7 +12331,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
             &["install", "notes"],
             "notes is not a plugin this sgw can install",
         ),
-        // another kind's name: phase 2 gives it that kind's resources
+        // another kind's name: its resources would read as that kind's
         (
             &["install", "confluence", "--as", "redmine"],
             "redmine cannot name a plugin",
@@ -12353,7 +12349,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     let (code, stdout, stderr) = plugin(&f, &["install", "confluence", "--as", "wiki"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(
-        stdout.contains("    wiki:\n             builtin: confluence\n"),
+        stdout.contains("    wiki:\n             plugin: confluence\n"),
         "{stdout}"
     );
     assert!(
@@ -12366,6 +12362,51 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
         ["sekimore-gw", "sekimore-jira", "sekimore-wiki"]
     );
     assert!(both.contains("--name=wiki\n"), "{both}");
+
+    // #743: a second instance of a kind, beside the first: its own service, socket volume and
+    // credentials
+    let (code, stdout, stderr) = plugin(&f, &["install", "jira", "--as", "jira-legacy"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("    jira-legacy:\n             plugin: jira\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("sgw var set jira-legacy/token --secret"),
+        "{stdout}"
+    );
+    let three = project_file(&f, PLUGINS_FILE);
+    assert_eq!(
+        services_of(&three),
+        [
+            "sekimore-gw",
+            "sekimore-jira",
+            "sekimore-jira-legacy",
+            "sekimore-wiki"
+        ]
+    );
+    for l in [
+        "      - --name=jira-legacy\n",
+        "      - --socket=/run/sekimore-plugins/jira-legacy/plugin.sock\n",
+        "      - sekimore-plugin-jira-legacy:/run/sekimore-plugins/jira-legacy\n",
+    ] {
+        assert!(three.contains(l), "{l}\n---\n{three}");
+    }
+    // configured with plugin: and no socket, it is where the plugin listens
+    std::fs::write(
+        &config,
+        "relay:\n  sidecars:\n    jira:\n      builtin: jira\n      socket: /run/sekimore-plugins/jira/plugin.sock\n    jira-legacy:\n      plugin: jira\n",
+    )
+    .unwrap();
+    let (_, stdout, _) = plugin(&f, &["list"]);
+    let row = stdout
+        .lines()
+        .find(|l| l.starts_with("jira-legacy "))
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(row.ends_with("  ok"), "{stdout}");
+    let (code, _, _) = plugin(&f, &["remove", "jira-legacy"]);
+    assert_eq!(code, Some(0));
+    assert_eq!(project_file(&f, PLUGINS_FILE), both);
 
     let (code, stdout, _) = plugin(&f, &["remove", "wiki"]);
     assert_eq!(code, Some(0));
@@ -12705,6 +12746,37 @@ fn update_keeps_an_installed_plugin_and_moves_its_pin() {
     assert!(stdout.contains(&format!("{own} (gateway)")), "{stdout}");
 }
 
+/// #743: a project pinned to a gateway from before `plugin:` is told the `builtin:` form (socket
+/// and resources written out), which that gateway reads, and a second instance of a kind waits
+/// for `sgw update --apply`.
+#[test]
+fn install_on_a_pin_from_before_plugin_instances_prints_what_that_gateway_reads() {
+    let f = fixture();
+    init_here(&f);
+    let compose = f.project.join(".devcontainer/docker-compose.yml");
+    let v = env!("CARGO_PKG_VERSION");
+    let text = std::fs::read_to_string(&compose).unwrap();
+    let old = text.replace(
+        &format!("ghcr.io/amakata/sekimore-gw:{v}"),
+        "ghcr.io/amakata/sekimore-gw:0.3.2-beta.10",
+    );
+    assert_ne!(old, text);
+    std::fs::write(&compose, old).unwrap();
+    let (code, stdout, stderr) = plugin(&f, &["install", "jira"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("           jira:\n             builtin: jira\n             socket: /run/sekimore-plugins/jira/plugin.sock\n             resources: [jira]\n"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = plugin(&f, &["install", "jira", "--as", "jira-legacy"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("jira is installed as jira already, and the gateway 0.3.2-beta.10 gives"),
+        "{stderr}"
+    );
+    assert!(!project_file(&f, "sgw.toml").contains("jira-legacy"));
+}
+
 /// #743: what dev wrote into sgw.toml reaches the operator's terminal escaped from `install`'s
 /// refusals too, and plugins it lists that this host did not install are named when written.
 #[test]
@@ -12721,12 +12793,16 @@ fn install_escapes_sgw_toml_and_names_what_this_host_did_not_install() {
         ),
     )
     .unwrap();
-    for args in [&["install", "jira"][..], &["install", "redmine"]] {
-        let (code, stdout, stderr) = plugin(&f, args);
-        assert_eq!(code, Some(1), "{args:?}: {stdout}{stderr}");
-        assert!(!stderr.contains('\u{1b}'), "{args:?}: {stderr:?}");
-        assert!(stderr.contains("\\u{1b}[2J"), "{args:?}: {stderr}");
-    }
+    let (code, stdout, stderr) = plugin(&f, &["install", "jira"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(stderr.contains("\\u{1b}[2J"), "{stderr}");
+    // #743: a second instance of redmine is installed beside it; the one dev listed is named,
+    // escaped
+    let (code, stdout, stderr) = plugin(&f, &["install", "redmine"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(stdout.contains("t\\u{1b}[2J (redmine@gateway)"), "{stdout}");
     // a plugin dev listed is written with the one installed, and said so
     std::fs::write(
         &toml,

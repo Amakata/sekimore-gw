@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::builtin::{Builtin, ServiceSettings};
-use super::sidecar::{exchange, protocol_of, read_describe, CallRecord, Describe, WireError};
+use super::sidecar::{exchange_with, protocol_of, read_describe, CallRecord, Describe, WireError};
 use super::target::{ScopeRule, ScopedItem, WireTarget, FEATURE, TARGETS_WORD, TARGET_ARG};
 use crate::api::types::ApiResponse;
 use crate::api::ApiError;
@@ -308,7 +308,7 @@ pub fn check_describe_for(
     }
     if builtin.is_none() {
         return Err(format!(
-            "command {:?} declares a target; in 0.3.x only a built-in sidecar's commands may (relay.sidecars.{name}.builtin)",
+            "command {:?} declares a target; in 0.3.x only a built-in sidecar's commands may (relay.sidecars.{name}.plugin)",
             first.name
         ));
     }
@@ -622,7 +622,7 @@ impl CommandSidecar {
             vars,
             audit,
         );
-        let Some(kind) = s.builtin.as_deref().and_then(super::builtin::kind) else {
+        let Some(kind) = s.kind_name().and_then(super::builtin::kind) else {
             return sidecar;
         };
         let names: std::collections::BTreeSet<String> = project
@@ -889,9 +889,15 @@ impl CommandSidecar {
         if let Some(d) = held.as_ref() {
             return Ok(d.clone());
         }
-        let raw = exchange(&self.socket, Method::GET, "/describe", Bytes::new())
-            .await
-            .map_err(|e| self.unavailable(&e))?;
+        let raw = exchange_with(
+            &self.socket,
+            Method::GET,
+            "/describe",
+            Bytes::new(),
+            &self.declared,
+        )
+        .await
+        .map_err(|e| self.unavailable(&e))?;
         let mut d = read_describe(&raw, &self.name).map_err(|e| self.refused(e))?;
         // #595: a target is a field a check depends on, read only from a sidecar that announces
         // the feature; without it every command is decided as before
@@ -908,7 +914,22 @@ impl CommandSidecar {
             &self.declared,
             self.builtin.map(|b| b.kind()),
         )
-        .map_err(|e| self.refused(e))?;
+        .map_err(|e| {
+            // #743: a plugin built before instances had resources of their own claims its
+            // kind's, whatever it is named
+            let older = d.resources != self.declared
+                && self.builtin.is_some_and(|b| {
+                    d.resources
+                        .iter()
+                        .map(String::as_str)
+                        .eq(b.resources().iter().copied())
+                });
+            self.refused(if older {
+                format!("{e}; it serves its kind's resources, as a plugin from before instances did: run this instance from the gateway's image at its version (sgw update, then sgw recreate)")
+            } else {
+                e
+            })
+        })?;
         self.check_target_names(&d).map_err(|e| self.refused(e))?;
         log::info!(
             "{} sidecar {} at {} ({}{}): {} command(s) on {}",
@@ -1037,11 +1058,12 @@ impl CommandSidecar {
         bytes: &[u8],
         command: &str,
     ) -> Result<CommandReply, ApiError> {
-        let raw = exchange(
+        let raw = exchange_with(
             &self.socket,
             Method::POST,
             path,
             Bytes::from(bytes.to_vec()),
+            &self.declared,
         )
         .await
         .map_err(|e| self.unavailable(&e))?;

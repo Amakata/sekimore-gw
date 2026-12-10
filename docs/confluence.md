@@ -2,7 +2,7 @@
 
 *[日本語版](confluence.ja.md)*
 
-> **Experimental in 0.3.x** (Issue #596). Off unless `relay.sidecars.<name>` says `builtin: confluence`.
+> **Experimental in 0.3.x** (Issue #596). Off unless `relay.sidecars.<name>` says `plugin: confluence` (or `builtin: confluence`, its older spelling).
 
 A built-in command sidecar ([protocol](sidecar-protocol.md#built-in-sidecars)): the agent reads
 Confluence pages, comments on them, creates and updates them, in the spaces the project names. Confluence Cloud and
@@ -26,9 +26,7 @@ Data Center; the agent's commands are the same for both.
    relay:
      sidecars:
        confluence:
-         builtin: confluence
-         socket: /run/sekimore-plugins/confluence/plugin.sock
-         resources: [confluence]
+         plugin: confluence                       # socket and resources: the plugin's own (#743)
          host: example.atlassian.net
          deployment: cloud                 # or datacenter
          # attachment_max: 20971520        # the largest attachment returned, bytes (20 MiB)
