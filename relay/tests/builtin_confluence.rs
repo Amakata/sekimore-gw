@@ -4699,6 +4699,32 @@ async fn every_page_named_is_looked_up() {
                 "{dep:?} {format}: {out}"
             );
         }
+
+        // more than one call looks up (200): the rest not looked up, none outside
+        {
+            let mut m = r.mock.lock().unwrap();
+            let mut body = String::new();
+            for i in 0..205 {
+                let id = format!("{}", 400 + i);
+                m.pages.insert(
+                    id,
+                    page("HB", Some("10"), &format!("Many {i:03}"), &["public"]),
+                );
+                body.push_str(&format!(
+                    r#"<p><ac:link><ri:page ri:content-title="Many {i:03}"/></ac:link></p>"#
+                ));
+            }
+            m.pages.get_mut("11").unwrap().body = body;
+        }
+        let (code, resp) = show_page(&r, "11", json!({})).await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        let md = printed_text(&resp);
+        assert!(md.contains("[Many 199](page: Many 199, id 599)"), "{dep:?}");
+        assert!(
+            !md.contains("Many 200") && !md.contains("outside the target"),
+            "{dep:?}"
+        );
+        assert_eq!(md.matches("(page not looked up)").count(), 5, "{dep:?}");
     }
 }
 
@@ -5252,7 +5278,7 @@ async fn an_ambiguous_title_or_path_does_not_resolve() {
 #[tokio::test]
 async fn a_title_many_pages_share_resolves_past_a_page_of_them() {
     for dep in BOTH {
-        for (others, reads) in [(24, 1), (40, 2), (49, 2), (60, 3)] {
+        for (others, reads) in [(24, 1), (40, 2), (49, 2), (60, 3), (250, 11)] {
             let r = start_with(
                 dep,
                 &titled("{ exclude: { trees: [Writable/Dup] } }", "{}"),
@@ -5260,7 +5286,7 @@ async fn a_title_many_pages_share_resolves_past_a_page_of_them() {
             )
             .await;
             for i in 0..others {
-                add(&r, &format!("{}", 900 + i), "11", "Dup");
+                add(&r, &format!("{}", 20000 + i), "11", "Dup");
             }
             add(&r, "990", "40", "Dup");
             let dup = |r: &Run| {
@@ -5275,6 +5301,17 @@ async fn a_title_many_pages_share_resolves_past_a_page_of_them() {
             };
             let before = dup(&r).len();
             let said = r.sidecar.verify("case-confluence").await;
+            if others >= 250 {
+                // more than are read back: refused as such, with what to do
+                let e = said.unwrap_err().message;
+                assert!(
+                    e.contains("more than 250 pages in HB are titled \"Dup\"")
+                        && e.contains("name it by its page id"),
+                    "{dep:?}: {e}"
+                );
+                assert_eq!(dup(&r).len() - before, reads, "{dep:?}");
+                continue;
+            }
             let said = said.unwrap_or_else(|e| panic!("{dep:?} {others}: {}", e.message));
             assert!(
                 said.contains("read.exclude.trees \"Writable/Dup\" → 990"),
@@ -5287,7 +5324,7 @@ async fn a_title_many_pages_share_resolves_past_a_page_of_them() {
                 assert!(l.ends_with(&format!("&{key}={}", 25 * n)), "{dep:?}: {l}");
             }
             assert_eq!(show(&r, "990").await.0, 403, "{dep:?} {others}");
-            assert_eq!(show(&r, "900").await.0, 200, "{dep:?} {others}");
+            assert_eq!(show(&r, "20000").await.0, 200, "{dep:?} {others}");
         }
     }
 }
@@ -6139,6 +6176,21 @@ async fn an_attachment_past_many_pages_of_them_is_found() {
         assert_ne!(code, 200, "{dep:?}");
         let pages = asked(&r, "attachment").len() - before;
         assert!(pages >= 23, "{dep:?}: {pages}");
+        // more pages than one call looks through (100): refused as such, not as missing
+        {
+            let mut m = r.mock.lock().unwrap();
+            m.att_cap = Some(1);
+            for i in 45..120 {
+                m.attach("41", &format!("f{i:03}.txt"), "text/plain", b"x");
+            }
+        }
+        let (code, resp) = get_att(&r, json!({"page": "41", "name": "f119.txt"})).await;
+        assert_eq!(code, 422, "{dep:?}");
+        let e = resp.error.unwrap();
+        assert!(
+            e.contains("more attachments than one call looks through"),
+            "{e}"
+        );
     }
 }
 

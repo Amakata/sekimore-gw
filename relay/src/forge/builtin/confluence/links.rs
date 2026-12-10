@@ -17,6 +17,9 @@ use super::storage::{one_line, tokens, Token};
 /// are said to be not looked up. A safety on the call's time (the gateway gives up at 120 s),
 /// not a count.
 pub const LOOKUP_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+/// #827: and how many pages one `page show` looks up at most, a safety on its requests (each
+/// lookup is one or two): the rest are said to be not looked up
+pub const LOOKUP_PAGES: usize = 200;
 
 /// What a page reference names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

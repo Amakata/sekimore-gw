@@ -1214,11 +1214,15 @@ fn custom_keys(issues: &[&Value], read: &[fields::Field]) -> Vec<String> {
 /// brings no issue not seen before (a Jira that does not move on), or once it has found every
 /// issue the query names (`maxResults` of them, a batch, each `asked`). A refused page ends it:
 /// what the pages before it found, and the refusal (its status and Jira's answer).
+///
+/// Each request takes one of `left`; with none left it ends, and says it is not complete
+/// (`false`).
 async fn search_every_page(
     api: &Api<'_>,
     body: Value,
     asked: impl Fn(&Value) -> bool,
-) -> Result<(Vec<Value>, Option<(u16, Value)>), WireError> {
+    left: &mut usize,
+) -> Result<(Vec<Value>, Option<(u16, Value)>, bool), WireError> {
     let path = if api.cloud { "/search/jql" } else { "/search" };
     let mut out: Vec<Value> = Vec::new();
     let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1234,9 +1238,13 @@ async fn search_every_page(
         } else {
             b["startAt"] = json!(start);
         }
+        if *left == 0 {
+            return Ok((out, None, false));
+        }
+        *left -= 1;
         let (status, v) = api.send(Method::POST, path, Some(&b)).await?;
         if !(200..300).contains(&status) {
-            return Ok((out, Some((status, v))));
+            return Ok((out, Some((status, v)), true));
         }
         let page = v["issues"].as_array().cloned().unwrap_or_default();
         let got = page.len() as i64;
@@ -1246,19 +1254,19 @@ async fn search_every_page(
                 .filter(|i| ids.insert(s(i, &["id"]).to_string())),
         );
         if out.len() == before || out.iter().filter(|i| asked(i)).count() >= most {
-            return Ok((out, None));
+            return Ok((out, None, true));
         }
         if api.cloud {
             match v["nextPageToken"].as_str().filter(|t| !t.is_empty()) {
                 Some(t) if v["isLast"].as_bool() != Some(true) && token.as_deref() != Some(t) => {
                     token = Some(t.to_string());
                 }
-                _ => return Ok((out, None)),
+                _ => return Ok((out, None, true)),
             }
         } else {
             start = start.saturating_add(got);
             if start >= v["total"].as_i64().unwrap_or(0) {
-                return Ok((out, None));
+                return Ok((out, None, true));
             }
         }
     }
@@ -1602,6 +1610,9 @@ const STANDARD_FIELDS: &[&str] = &[
 /// #827: the most issues one lookup's query names (`id in (…)`, `issuekey in (…)`): more are
 /// looked up in batches of this many, each read to its last page
 const LOOKUP_BATCH: usize = 50;
+/// #827: the most requests one call's lookups make (searches, and issues read alone), a safety
+/// on its time: what is past them is said to be not looked up, never outside the target
+const LOOKUP_REQUESTS: usize = 20;
 
 /// #714: what `issue show` prints its bodies as.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1643,6 +1654,10 @@ struct Related {
     subtasks_outside: usize,
     links: Vec<Value>,
     links_outside: usize,
+    /// #827: not looked up within one call's [`LOOKUP_REQUESTS`]
+    parent_unread: bool,
+    subtasks_unread: usize,
+    links_unread: usize,
 }
 
 /// `OPS-5 [Open] summary`, of a related issue in the target.
@@ -2170,8 +2185,9 @@ impl Jira {
     /// #720: of `keys`, those of issues in the target, by key: a search under the target's
     /// condition, each answer held to its rule here too. A key of another project is not looked
     /// up. #827: every key of the target's project is, [`LOOKUP_BATCH`] to a query, each query
-    /// read to its last page. A search Jira refuses finds none of its batch: those issues are
-    /// counted as outside, the audit has why.
+    /// read to its last page, within [`LOOKUP_REQUESTS`]: more is refused, with what to do,
+    /// rather than any of them said to be outside. A search Jira refuses finds none of its
+    /// batch: those issues are counted as outside, the audit has why.
     async fn inside_keys(
         &self,
         api: &Api<'_>,
@@ -2189,8 +2205,21 @@ impl Jira {
             }
         }
         let mut out = Vec::new();
+        let mut left = LOOKUP_REQUESTS;
         for batch in ours.chunks(LOOKUP_BATCH) {
-            out.extend(self.inside_keys_batch(api, t, types, batch).await?);
+            let (found, whole) = self
+                .inside_keys_batch(api, t, types, batch, &mut left)
+                .await?;
+            if !whole {
+                return Err(err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "the custom fields name {} issues, more than one call looks up ({LOOKUP_REQUESTS} requests); list fewer at a time (--limit)",
+                        ours.len()
+                    ),
+                ));
+            }
+            out.extend(found);
         }
         Ok(out)
     }
@@ -2202,7 +2231,8 @@ impl Jira {
         t: &Target,
         types: Option<&Types>,
         ours: &[&String],
-    ) -> Result<Vec<String>, WireError> {
+        left: &mut usize,
+    ) -> Result<(Vec<String>, bool), WireError> {
         let constraint = match types {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
@@ -2214,12 +2244,17 @@ impl Jira {
             &[format!("issuekey in ({})", list.join(", "))],
             false,
         ) else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         };
         let fields: Vec<&str> = BASE_FIELDS.to_vec();
         let body = json!({"jql": jql, "maxResults": ours.len(), "fields": fields});
-        let (issues, refused) =
-            search_every_page(api, body, |i| ours.iter().any(|k| *k == s(i, &["key"]))).await?;
+        let (issues, refused, whole) = search_every_page(
+            api,
+            body,
+            |i| ours.iter().any(|k| *k == s(i, &["key"])),
+            left,
+        )
+        .await?;
         let rule = t.rule(READ);
         let mut found: Vec<String> = issues
             .iter()
@@ -2228,7 +2263,7 @@ impl Jira {
             .map(|i| s(i, &["key"]).to_string())
             .collect();
         let Some((status, v)) = refused else {
-            return Ok(found);
+            return Ok((found, whole));
         };
         if status == 401 || status == 429 {
             return Err(upstream_error(
@@ -2242,7 +2277,7 @@ impl Jira {
             jira_messages(&v)
         ));
         if status != 400 {
-            return Ok(found);
+            return Ok((found, true));
         }
         // a key Jira does not have (a deleted epic) refuses the whole query (as remembered);
         // each is then read alone and held to the target, so the others are still shown
@@ -2250,6 +2285,10 @@ impl Jira {
             if found.iter().any(|f| f == *k) {
                 continue;
             }
+            if *left == 0 {
+                return Ok((found, false));
+            }
+            *left -= 1;
             if let Some(i) = api.issue_if_shown(k, &[]).await? {
                 let now = s(&i, &["key"]);
                 if now == k.as_str()
@@ -2259,7 +2298,7 @@ impl Jira {
                 }
             }
         }
-        Ok(found)
+        Ok((found, true))
     }
 
     async fn show(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
@@ -2492,6 +2531,10 @@ impl Jira {
         match (&related.parent, related.parent_outside) {
             (Some(p), _) => head.push(("parent".into(), related_line(p))),
             (None, true) => head.push(("parent".into(), "an issue outside the target".into())),
+            _ if related.parent_unread => head.push((
+                "parent".into(),
+                "an issue not looked up (more than one call looks up)".into(),
+            )),
             _ => {}
         }
         for name in &t.fields {
@@ -2510,6 +2553,17 @@ impl Jira {
             1 => Some(format!("1 {one} outside the target")),
             n => Some(format!("{n} {many} outside the target")),
         };
+        // #827: past one call's lookups; a search lists them
+        let key_now = s(&issue, &["key"]).to_string();
+        let unread = |n: usize, one: &str, many: &str, jql: &str| match n {
+            0 => None,
+            1 => Some(format!(
+                "1 {one} not looked up (more than one call looks up): issue search --jql '{jql}'"
+            )),
+            n => Some(format!(
+                "{n} {many} not looked up (more than one call looks up): issue search --jql '{jql}'"
+            )),
+        };
         let mut lists: Vec<(&str, Vec<String>)> = vec![
             (
                 "Sub-tasks",
@@ -2518,6 +2572,12 @@ impl Jira {
                     .iter()
                     .map(related_line)
                     .chain(outside(related.subtasks_outside, "sub-task", "sub-tasks"))
+                    .chain(unread(
+                        related.subtasks_unread,
+                        "sub-task",
+                        "sub-tasks",
+                        &format!("parent = {key_now}"),
+                    ))
                     .collect(),
             ),
             (
@@ -2530,6 +2590,12 @@ impl Jira {
                         related.links_outside,
                         "link to an issue",
                         "links to issues",
+                    ))
+                    .chain(unread(
+                        related.links_unread,
+                        "link to an issue",
+                        "links to issues",
+                        &format!("issue in linkedIssues({key_now})"),
                     ))
                     .collect(),
             ),
@@ -2664,6 +2730,11 @@ impl Jira {
             "subtasks": related.subtasks_outside,
             "links": related.links_outside,
         });
+        data["not_looked_up"] = json!({
+            "parent": u8::from(related.parent_unread),
+            "subtasks": related.subtasks_unread,
+            "links": related.links_unread,
+        });
         data["attachments"] = attachments_value;
         if !custom.is_empty() {
             data["custom_fields"] = custom_json(&custom, &|fd, sh| {
@@ -2754,18 +2825,21 @@ impl Jira {
                 ids.push(id.clone());
             }
         }
-        let found = self.inside(api, t, types, &ids).await?;
+        let (found, unread) = self.inside(api, t, types, &ids).await?;
         let entry = |id: &str| found.iter().find(|(i, _)| i == id).map(|(_, v)| v.clone());
+        let not_read = |id: &str| unread.iter().any(|u| u == id);
         let mut out = Related::default();
         if let Some(p) = &parent {
             match entry(p) {
                 Some(v) => out.parent = Some(v),
+                None if not_read(p) => out.parent_unread = true,
                 None => out.parent_outside = true,
             }
         }
         for id in &subtasks {
             match entry(id) {
                 Some(v) => out.subtasks.push(v),
+                None if not_read(id) => out.subtasks_unread += 1,
                 None => out.subtasks_outside += 1,
             }
         }
@@ -2775,6 +2849,7 @@ impl Jira {
                     v["type"] = Value::from(one_line(kind));
                     out.links.push(v);
                 }
+                None if not_read(id) => out.links_unread += 1,
                 None => out.links_outside += 1,
             }
         }
@@ -2783,19 +2858,24 @@ impl Jira {
 
     /// #714: of `ids`, those of issues in the target: a search under the target's condition,
     /// each answer held to its rule here too. `(id, {key, summary, status})`. #827: in batches of
-    /// [`LOOKUP_BATCH`], each read to its last page.
+    /// [`LOOKUP_BATCH`], each read to its last page, within [`LOOKUP_REQUESTS`]; with them, the
+    /// ids not looked up for want of requests.
     async fn inside(
         &self,
         api: &Api<'_>,
         t: &Target,
         types: Option<&Types>,
         ids: &[String],
-    ) -> Result<Vec<(String, Value)>, WireError> {
+    ) -> Result<(Vec<(String, Value)>, Vec<String>), WireError> {
         let mut out = Vec::new();
+        let mut unread = Vec::new();
+        let mut left = LOOKUP_REQUESTS;
         for batch in ids.chunks(LOOKUP_BATCH) {
-            out.extend(self.inside_batch(api, t, types, batch).await?);
+            let (found, not_read) = self.inside_batch(api, t, types, batch, &mut left).await?;
+            unread.extend(not_read);
+            out.extend(found);
         }
-        Ok(out)
+        Ok((out, unread))
     }
 
     /// [`Self::inside`] of one batch. A search Jira refuses finds none of what it has not
@@ -2806,9 +2886,10 @@ impl Jira {
         t: &Target,
         types: Option<&Types>,
         ids: &[String],
-    ) -> Result<Vec<(String, Value)>, WireError> {
+        left: &mut usize,
+    ) -> Result<(Vec<(String, Value)>, Vec<String>), WireError> {
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let constraint = match types {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
@@ -2826,7 +2907,7 @@ impl Jira {
                 api.call
                     .upstream
                     .note(&format!("the related issues' query: {e}"));
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
         };
         let fields: Vec<&str> = BASE_FIELDS.to_vec();
@@ -2838,8 +2919,8 @@ impl Jira {
         } else {
             json!({"jql": jql, "maxResults": max, "fields": fields})
         };
-        let (issues, refused) =
-            search_every_page(api, body, |i| ids.iter().any(|x| x == s(i, &["id"]))).await?;
+        let (issues, refused, whole) =
+            search_every_page(api, body, |i| ids.iter().any(|x| x == s(i, &["id"])), left).await?;
         if let Some((status, v)) = refused {
             if status == 401 || status == 429 {
                 return Err(upstream_error(status, &v, "the related issues"));
@@ -2850,8 +2931,17 @@ impl Jira {
                 jira_messages(&v)
             ));
         }
+        // what the requests ran out before: not looked up (what Jira gave is, in or out)
+        let unread: Vec<String> = if whole {
+            Vec::new()
+        } else {
+            ids.iter()
+                .filter(|x| !issues.iter().any(|i| s(i, &["id"]) == x.as_str()))
+                .cloned()
+                .collect()
+        };
         let rule = t.rule(READ);
-        Ok(issues
+        let found = issues
             .iter()
             .filter(|i| ids.iter().any(|x| x == s(i, &["id"])))
             .filter(|i| scope_of(i, types).is_some_and(|sc| rule.admits(&sc).is_ok()))
@@ -2865,7 +2955,8 @@ impl Jira {
                     }),
                 )
             })
-            .collect())
+            .collect();
+        Ok((found, unread))
     }
 
     /// The issue a write acts on, read now and held to the target's rule for `permission` by the

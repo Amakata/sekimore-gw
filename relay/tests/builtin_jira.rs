@@ -6208,6 +6208,30 @@ async fn the_related_issues_lookup_is_the_target_s_and_complete() {
                 "{page:?}: {out}"
             );
         }
+        // more than one call's 20 requests (Jira giving 5 a page): the first two batches are
+        // read, the rest said to be not looked up, with the search that lists them; never
+        // counted as outside
+        r.jira.lock().unwrap().lookup_page = Some(5);
+        let before = lookups(&r).len();
+        let (code, out, err) = sgw_agent(&cli, &show("ops", "OPS-3")).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(lookups(&r).len() - before, 20);
+        assert_eq!(out.matches("\n- OPS-").count(), 100, "{out}");
+        assert!(
+            out.contains("\n- 1 sub-task not looked up (more than one call looks up): issue search --jql 'parent = OPS-3'\n")
+                && !out.contains("outside the target"),
+            "{out}"
+        );
+        let (_, js, _) = sgw_agent(
+            &cli,
+            &[
+                "jira", "issue", "show", "--target", "ops", "--key", "OPS-3", "--json",
+            ],
+        )
+        .await;
+        let v: Value = serde_json::from_str(&js).unwrap();
+        assert_eq!(v["items"][0]["not_looked_up"]["subtasks"], 1, "{js}");
+        assert_eq!(v["items"][0]["outside_target"]["subtasks"], 0, "{js}");
         r.jira.lock().unwrap().lookup_page = None;
     }
 }
@@ -6276,6 +6300,18 @@ async fn custom_field_issues_past_a_batch_are_looked_up() {
             assert_eq!(keys.len(), 2, "{page:?}");
             assert!(keys[1] > 10 && keys[1] <= 50, "{page:?}: {keys:?}");
         }
+        // more than one call's 20 requests (Jira giving 2 a page): refused with what to do,
+        // none said to be outside
+        r.jira.lock().unwrap().lookup_page = Some(2);
+        let (code, out, err) =
+            sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
+        assert_ne!(code, 0, "{out}");
+        assert!(
+            err.contains(
+                "more than one call looks up (20 requests); list fewer at a time (--limit)"
+            ),
+            "{err}"
+        );
     }
 }
 

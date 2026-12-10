@@ -157,7 +157,8 @@ A target is one space. Its keys:
   - `/` always separates. A title holding `/` is written `\/`, and `\` as `\\`:
     `"Plans/Q1\\/Q2"` in YAML's double quotes (`'Plans/Q1\/Q2'` in single quotes)
   - a title is matched exactly as written: case, and spaces too (write no space around `/`). Two
-    pages with the title at the same place do not resolve
+    pages with the title at the same place do not resolve, nor does a title more than 250 pages
+    of the space share (each is read back); name such a page by its id
   - `sgw-agent confluence page tree --json` gives each page's `path`, escaped, to copy
 - Titles are resolved to page ids when the gateway starts — a target is closed until it has
   been — then on a call every 10 minutes (every minute while one does not resolve), and on each
@@ -247,7 +248,7 @@ macro's parameters — are looked up, every one, in the body's order (#827). One
 shows its title and id; any other (outside or excluded, in another space, a blog post, not there,
 or whose lookup failed) shows its link text and `(page outside the target)`, with nothing of its
 title, id or address. A file of such a page is `(a file of a page outside the target)`. The
-lookups stop after 30 seconds, or when Confluence asks to slow down (429): a page not looked up
+lookups stop after 30 seconds or 200 pages, or when Confluence asks to slow down (429): a page not looked up
 then shows `(page not looked up)`, with nothing of it either. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
 
 Macros described by an allowlist of their parameters, in Markdown and text:

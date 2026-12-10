@@ -37,6 +37,12 @@ pub enum Deployment {
 
 /// #827: the ancestors one Cloud call gives at most; a page deeper is read on from the topmost
 const ANCESTORS_PAGE: usize = 250;
+/// #827: safeties on one page's reads: the calls for its ancestors and the pages of its labels.
+/// Past them it is left without a place (left out, fail closed)
+const ANCESTOR_CALLS: usize = 40;
+const LABEL_PAGES: usize = 40;
+/// #827: the most pages one title lookup lists (each is read back), a safety on its time
+pub const TITLE_IDS: usize = 250;
 
 /// [`ItemScope::kind`] of a page the credential's account created
 pub const OWN: &str = "own";
@@ -399,7 +405,7 @@ impl<'a> Api<'a> {
     async fn cloud_ancestors(&self, id: &str) -> Result<Option<Vec<String>>, WireError> {
         let mut out: Vec<String> = Vec::new();
         let mut from = id.to_string();
-        loop {
+        for _ in 0..ANCESTOR_CALLS {
             let path = format!("/wiki/api/v2/pages/{from}/ancestors?limit={ANCESTORS_PAGE}");
             let (status, a) = self.send(Method::GET, &path, None).await?;
             match status {
@@ -429,6 +435,7 @@ impl<'a> Api<'a> {
                 _ => return Ok(Some(out)),
             }
         }
+        Ok(None)
     }
 
     /// A Cloud page's labels, every page of them (#827: to the last); `None` when an answer is
@@ -439,7 +446,7 @@ impl<'a> Api<'a> {
         let mut asked: Vec<String> = Vec::new();
         loop {
             // a service that gives the same next link again does not move on
-            if asked.contains(&path) {
+            if asked.contains(&path) || asked.len() >= LABEL_PAGES {
                 return Ok(None);
             }
             asked.push(path.clone());
@@ -715,7 +722,8 @@ impl<'a> Api<'a> {
                     out.push(id);
                 }
             }
-            if out.len() == before {
+            // more than are read back: the caller refuses the title, saying so
+            if out.len() == before || out.len() > TITLE_IDS {
                 return Ok(out);
             }
             let Some(next) = next_cursor(&v, self.deployment) else {

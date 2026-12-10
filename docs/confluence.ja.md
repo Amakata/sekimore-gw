@@ -147,7 +147,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
   - 数値はページ id（ページの URL にある数字）: `123456`
   - 文字列はタイトルのパス: `Onboarding`、`Guides/Onboarding`。最初の部分はスペース内のページ、次の部分はその前のページの子。引用符で囲んだ数字もタイトル: `"2026"`
   - `/` は常に区切り。`/` を含むタイトルは `\/`、`\` は `\\` と書く: YAML の二重引用符なら `"Plans/Q1\\/Q2"`（一重引用符なら `'Plans/Q1\/Q2'`）
-  - タイトルは書いたとおりに（大文字・小文字も、空白も）一致させる。`/` の前後に空白を入れない。同じ場所に同じタイトルのページが 2 つあれば解決しない
+  - タイトルは書いたとおりに（大文字・小文字も、空白も）一致させる。`/` の前後に空白を入れない。同じ場所に同じタイトルのページが 2 つあれば解決しない。スペースの 250 を超えるページが同じタイトルのときも解決しない（それぞれ読み直すため）。そのページは id で書く
   - `sgw-agent confluence page tree --json` は各ページの `path` をエスケープ済みで出す。そのまま写せる
 - タイトルは、ゲートウェイの起動時（解決するまでその対象は閉じる）、その後は 10 分ごと（解決しないものがある間は 1 分ごと）の呼び出しのとき、それと `sgw check` のたびにページ id に解決する。`sgw check` はタイトル → id を表示し、解決しないものがあれば失敗する。規則は id で判断する
 - 除外と書き込み先（`write.trees`、それが無ければ `read.trees`）が解決した id は、起動時と `sgw check` からゲートウェイの `/data`（`resolved-names.json`）に残す。この記録を読めない・書けないときは対象を閉じ、`sgw check` が理由を示す（ファイルを退避すると記録をやり直す）。後で別のページを指すようになったら（名前の変更、移動、別のページが同じタイトルになった）:
@@ -191,7 +191,7 @@ Attachments: 4
 
 Markdown ではリンク先も示す: リンクは `[text](page: <タイトル>, id <id>)`、`[text](attachment: <ファイル>)`、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。
 
-**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順にすべて調べる（#827）。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。調べるのは 30 秒まで、または Confluence が速度を落とすよう求める（429）まで。そこで調べなかったページは `(page not looked up)` とし、これも何も出さない。テキスト形式も同じ。`raw` はストレージ形式そのまま。
+**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順にすべて調べる（#827）。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。調べるのは 30 秒または 200 ページまで、または Confluence が速度を落とすよう求める（429）まで。そこで調べなかったページは `(page not looked up)` とし、これも何も出さない。テキスト形式も同じ。`raw` はストレージ形式そのまま。
 
 パラメータの許可リストで示すマクロ（Markdown とテキスト）: `jira`（`[jira: <key>]`、`[jira: jql=<query>]`）、`status`（`[status: <title> (<colour>)]`）、`children`・`subpage_list`（`[child pages: page children --target <t> --under <id>]`）、`pagetree`（`[page tree: page tree --target <t> [--under <id>]]`）、`recently-updated`（`[recently updated pages: page list --target <t> --sort updated]`）、`view-file`・`image`（`[view-file: <file>]`。ほかのページのものは対象の中のときだけ）、`drawio`（`[drawio: <diagram>]`）、Mermaid（ソースがあれば `mermaid` ブロック、無ければファイル名）。それ以外は `[name]` と、パラメータが指すページを上のとおり（`[include: page outside the target]`）。
 

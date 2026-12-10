@@ -79,6 +79,10 @@ pub const ATTACHMENT: &str = super::attachment::PERMISSION;
 /// get` looks through every page of them, #827)
 const ATT_LIMIT: i64 = 50;
 const ATT_LIMIT_MAX: i64 = 100;
+/// #827: the most pages of attachments `attachment get` reads for one, a safety on its time; a
+/// page with more is refused with how to get it (by its id, from `page attachments`), never as
+/// one it does not have
+const ATT_PAGES: usize = 100;
 
 /// A listing's or a search's page size, by default and at most
 const LIMIT: i64 = 25;
@@ -1192,7 +1196,7 @@ impl Confluence {
     /// #714: what `page show` knows of the pages page `id`'s body names: each, in its order,
     /// looked up and held to the read rule. One not found, outside, in another space, or whose
     /// lookup failed is not named; nothing of a lookup's answer is passed on. #827: every one,
-    /// for as long as [`links::LOOKUP_TIME`]; the rest, and those from one the service's rate
+    /// for as long as [`links::LOOKUP_TIME`] and up to [`links::LOOKUP_PAGES`]; the rest, and those from one the service's rate
     /// turned away (429), are said to be not looked up, never outside.
     async fn link_ctx(
         &self,
@@ -1212,14 +1216,16 @@ impl Confluence {
         let rule = s.read_rule();
         let until = std::time::Instant::now() + links::LOOKUP_TIME;
         let mut stopped = false;
+        let mut looked = 0usize;
         // a lookup the service's rate turned away: this one and the rest are not looked up
         let limited = |e: &WireError| e.status == StatusCode::TOO_MANY_REQUESTS.as_u16();
         for r in links::refs(raw, &ctx) {
-            if stopped || std::time::Instant::now() >= until {
+            if stopped || looked >= links::LOOKUP_PAGES || std::time::Instant::now() >= until {
                 stopped = true;
                 ctx.unread.insert(r);
                 continue;
             }
+            looked += 1;
             let found = match &r {
                 links::Ref::Title { space, title } if *space == s.space => {
                     match api.page_by_title(space, title).await {
@@ -1316,6 +1322,15 @@ impl Confluence {
         let mut all: Vec<Listed> = Vec::new();
         let mut asked: Vec<String> = Vec::new();
         loop {
+            if asked.len() >= ATT_PAGES {
+                return Err(fail(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "page {id} has more attachments than one call looks through ({} pages of {ATT_LIMIT_MAX}); find its id with page attachments (--cursor) and get it by --id",
+                        ATT_PAGES
+                    ),
+                ));
+            }
             let Some(found) = api
                 .attachments(id, ATT_LIMIT_MAX as u64, cursor.as_deref())
                 .await?
