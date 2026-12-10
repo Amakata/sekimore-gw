@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.11 -->
+<!-- reviewed-up-to: 0.3.2-beta.12 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -72,6 +72,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.8 | [0.3.2-beta.9](#032-beta9-configyml-is-a-request-and-sgw-lives-outside-the-home-prerelease), **everyone: reinstall `sgw` outside the home, approve `config.yml` once with `sgw restart`; Jira users: `read_fields`** |
 | 0.3.2-beta.9 | [0.3.2-beta.10](#032-beta10-sgw-reserves-the-project-name-and-volumes-can-be-adopted-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a project renamed in the past: `sgw volumes adopt`** |
 | 0.3.2-beta.10 | [0.3.2-beta.11](#032-beta11-sgw-runs-the-plugins-from-its-own-compose-file-prerelease), **everyone: reinstall `sgw`, update, Rebuild, narrow Docker Desktop File sharing; a project that runs Jira / Confluence / Redmine by a hand-written service: `sgw plugin install`** |
+| 0.3.2-beta.11 | [0.3.2-beta.12](#032-beta12-the-host-record-carries-a-count-and-plugins-carry-their-own-rules-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a first start refused for an unrecorded name: `sgw init --reuse-volumes`** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1599,3 +1600,25 @@ Also from this version:
 Also from this version:
 
 - `sgw open` finds VS Code in `/Applications` or the system paths (`SEKIMORE_VSCODE_APP` or `SEKIMORE_VSCODE_CODE` name it by hand); a host without `/bin/bash` cannot run it
+
+## 0.3.2-beta.12 the host record carries a count, and plugins carry their own rules (prerelease)
+
+**Everyone.** Do these in order on the host:
+
+1. Reinstall `sgw` with the pinned install script:
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.12/install.sh | sh -s -- --version 0.3.2-beta.12
+   ```
+2. `sgw update --apply --to 0.3.2-beta.12`
+3. Rebuild Container
+
+**A first start is refused for an unrecorded name:** a project that has no recorded name is refused once. Run `sgw init --reuse-volumes` once, then start again.
+
+**A record is refused after rolling back `sgw`:** an `sgw` from before this version does not know the signed count. Run `sgw record reset`.
+
+Also from this version:
+
+- The host's records carry a signed count, mirrored in the macOS login Keychain; a record that was put back, deleted or left unsigned is refused. Linux has no Keychain, so it cannot detect a put-back record
+- `sgw init` fails closed when the Keychain cannot be read
+- The first start refuses to record `DEVCONTAINER_ID` when another project holds the name, when named volumes exist that this directory did not reserve, when the gateway mounts another project's data volume, or when docker does not answer
+- `sgw plugin install jira --as jira-legacy` runs a second instance of one kind; plugin sockets are under `/run/sekimore-plugins/<name>/`
