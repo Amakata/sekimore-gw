@@ -10,7 +10,7 @@ networks:
 
 services:
   sekimore-gw:
-    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.11
+    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.12
     cap_add:
       - NET_ADMIN
       - NET_RAW
@@ -52,7 +52,7 @@ services:
       dockerfile: Dockerfile
       args:
         # The base image, for a Dockerfile.local that starts with `ARG SGW_BASE` / `FROM ${SGW_BASE}`
-        SGW_BASE: ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.11
+        SGW_BASE: ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.12
     command: sleep infinity
     init: true
     volumes:

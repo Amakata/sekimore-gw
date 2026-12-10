@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.11 -->
+<!-- reviewed-up-to: 0.3.2-beta.12 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -71,6 +71,7 @@
 | 0.3.2-beta.8 | 下の 0.3.2-beta.9。**全員: `sgw` をホームの外に入れ直し、`sgw restart` で `config.yml` を一度承認する。Jira を使う人: `read_fields`** |
 | 0.3.2-beta.9 | 下の 0.3.2-beta.10。**全員: `sgw` を入れ直し、update して Rebuild する。過去に名前を変えたプロジェクト: `sgw volumes adopt`** |
 | 0.3.2-beta.10 | 下の 0.3.2-beta.11。**全員: `sgw` を入れ直し、update して Rebuild し、Docker Desktop の File sharing を絞る。Jira / Confluence / Redmine を手書きのサービスで動かしているプロジェクト: `sgw plugin install`** |
+| 0.3.2-beta.11 | 下の 0.3.2-beta.12。**全員: `sgw` を入れ直し、update して Rebuild する。名前の記録がなく最初の起動を断られたとき: `sgw init --reuse-volumes`** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1467,3 +1468,25 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 この版からほかに:
 
 - `sgw open` は VS Code を `/Applications` かシステムのパスから探す（`SEKIMORE_VSCODE_APP`、`SEKIMORE_VSCODE_CODE` で手動で指定できる）。`/bin/bash` のないホストでは実行できない
+
+## 0.3.2-beta.12 ホストの記録が回数を持ち、プラグインが自分のルールを持つ（プレリリース）
+
+**全員。** ホストで次の順に行う。
+
+1. 版を固定した install.sh で `sgw` を入れ直す:
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.12/install.sh | sh -s -- --version 0.3.2-beta.12
+   ```
+2. `sgw update --apply --to 0.3.2-beta.12`
+3. Rebuild Container
+
+**名前の記録がなく、最初の起動を断られたとき:** 名前の記録がないプロジェクトは一度断られる。`sgw init --reuse-volumes` を一度実行して、もう一度起動する。
+
+**`sgw` を戻したあと、記録を断られるとき:** これより前の `sgw` は署名つきの回数を知らない。`sgw record reset` を実行する。
+
+この版からほかに:
+
+- ホストの記録は署名つきの回数を持ち、macOS のログインキーチェーンに写しを置く。戻された記録、消された記録、署名のない記録は断る。Linux にはキーチェーンがないため、戻された記録は見つけられない
+- `sgw init` は、キーチェーンを読めないとき失敗して止まる
+- 最初の起動は、別のプロジェクトがその名前を持つとき、このディレクトリが予約していない名前つきボリュームがあるとき、ゲートウェイが別のプロジェクトのデータボリュームをマウントしているとき、docker が応答しないとき、`DEVCONTAINER_ID` の記録を断る
+- `sgw plugin install jira --as jira-legacy` で同じ種類の 2 つ目のインスタンスを動かせる。プラグインのソケットは `/run/sekimore-plugins/<name>/` の下に置く

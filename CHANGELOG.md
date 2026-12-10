@@ -12,6 +12,31 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.12 (2026-12-10)
+
+A prerelease of the 0.3 line. The host's records carry a signed count that the macOS login Keychain mirrors, `sgw init` and the first start no longer give out a project name unchecked, a project can run several instances of one plugin, and plugins publish the schema of their settings and make their targets' rules. See UPGRADING (0.3.2-beta.12). The built-in sidecars are experimental.
+
+### Security
+
+- The host's records carry a signed count, mirrored in the macOS login Keychain; a record that was put back, deleted or left unsigned is refused (#820)
+- `sgw record reset` starts a new count. Linux has no Keychain, and the limit is documented (#820)
+- Going back to an `sgw` from before this makes `sgw` refuse the record until `sgw record reset` (#820)
+- `sgw init` fails closed when the Keychain cannot be read (#822)
+- The first start refuses to record `DEVCONTAINER_ID` when another project holds the name, when named volumes exist that this directory did not reserve, when the gateway mounts another project's data volume, or when docker does not answer (#822)
+- A plugin's settings are held to the schema it publishes; `x-sekimore-secret` is accepted only under `credentials` (#823)
+- A rule a plugin makes for jira, confluence or redmine that is wider than the gateway's own is refused (`rule_wider`); each applied rule is audited as `plugin_rule` (#824)
+
+### Fix
+
+- `sgw init --reuse-volumes` works on an existing `.env`. A project with no recorded name is refused once and let through with `sgw init --reuse-volumes` (#822)
+- Plugin sockets are under `/run/sekimore-plugins/<name>/`, one per instance; a duplicate socket is refused (#821)
+
+### Enhancement
+
+- `plugin: <kind>` and several instances of one kind: `sgw plugin install jira --as jira-legacy`, with resources per instance (#821)
+- Plugins publish `config_schema` and `target_schema`, and the gateway validates settings and targets against them (#823)
+- Plugins make their targets' rules (`POST /rule`) (#824)
+
 ## 0.3.2-beta.11 (2026-12-09)
 
 A prerelease of the 0.3 line. `sgw plugin install` runs the built-in sidecars (Jira, Confluence, Redmine) from a compose file that `sgw` owns, `sgw` runs the host's programs by system paths, and `sgw check` / `sgw verify` warn about Docker Desktop's File sharing. See UPGRADING (0.3.2-beta.11). The built-in sidecars are experimental; their socket moves, so a project that runs one by a hand-written service must change it.

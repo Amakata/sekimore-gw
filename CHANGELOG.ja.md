@@ -11,6 +11,31 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.12（2026-12-10）
+
+0.3 系列のプレリリース。ホストの記録が署名つきの回数を持ち、macOS のログインキーチェーンに写しを置く。`sgw init` と最初の起動は、確かめずにプロジェクト名を渡さない。1 つのプラグインを複数のインスタンスで動かせる。プラグインは設定のスキーマを公開し、対象のルールを作る。UPGRADING（0.3.2-beta.12）を読む。組み込みサイドカーは実験的。
+
+### Security
+
+- ホストの記録は署名つきの回数を持ち、macOS のログインキーチェーンに写しを置く。戻された記録、消された記録、署名のない記録は断る (#820)
+- `sgw record reset` で数え直す。Linux にはキーチェーンがなく、限界はドキュメントに書いた (#820)
+- これより前の `sgw` に戻すと、`sgw record reset` まで `sgw` は記録を断る (#820)
+- `sgw init` は、キーチェーンを読めないとき失敗して止まる (#822)
+- 最初の起動は、別のプロジェクトがその名前を持つとき、このディレクトリが予約していない名前つきボリュームがあるとき、ゲートウェイが別のプロジェクトのデータボリュームをマウントしているとき、docker が応答しないとき、`DEVCONTAINER_ID` の記録を断る (#822)
+- プラグインの設定は、プラグインが公開するスキーマに従わせる。`x-sekimore-secret` は `credentials` の下だけで受け付ける (#823)
+- プラグインが jira、confluence、redmine に作るルールが、ゲートウェイ自身のルールより広いときは断る（`rule_wider`）。適用したルールは `plugin_rule` として監査に残す (#824)
+
+### Fix
+
+- `sgw init --reuse-volumes` が既存の `.env` でも動く。名前の記録がないプロジェクトは一度断り、`sgw init --reuse-volumes` で通す (#822)
+- プラグインのソケットは `/run/sekimore-plugins/<name>/` の下に、インスタンスごとに 1 つ置く。ソケットの重複は断る (#821)
+
+### Enhancement
+
+- `plugin: <kind>` と、同じ種類の複数のインスタンス。`sgw plugin install jira --as jira-legacy` で作り、リソースはインスタンスごと (#821)
+- プラグインが `config_schema` と `target_schema` を公開し、ゲートウェイが設定と対象をそれに照らして検証する (#823)
+- プラグインが対象のルールを作る（`POST /rule`） (#824)
+
 ## 0.3.2-beta.11（2026-12-09）
 
 0.3 系列のプレリリース。`sgw plugin install` が、`sgw` の持つ compose ファイルで組み込みサイドカー（Jira、Confluence、Redmine）を動かす。`sgw` はホストのプログラムをシステムのパスで実行する。`sgw check` と `sgw verify` は Docker Desktop の File sharing を警告する。UPGRADING（0.3.2-beta.11）を読む。組み込みサイドカーは実験的で、ソケットの場所が変わるため、手書きのサービスで動かしているプロジェクトは直す必要がある。
