@@ -80,6 +80,13 @@ pub async fn mock_github() -> (Url, Recorder) {
                             .unwrap_or_default();
                         let body: serde_json::Value =
                             serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                        // #827: a slow upstream, for a request's clock to run out on
+                        if path.contains("/repos/Slow/")
+                            || body.pointer("/variables/owner").and_then(|o| o.as_str())
+                                == Some("Slow")
+                        {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
                         rec.lock().unwrap().push(Recorded {
                             method: method.clone(),
                             path: path.clone(),
@@ -1319,6 +1326,11 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 "PRRT_newest" => at(411, "LibOrg/awesome-lib"),
                 "PRRT_elsewhere" => at(7, "Elsewhere/awesome-lib"),
                 "PRRT_next_door" => at(8, "LibOrg/awesome-lib"),
+                "PRRT_fork" => at(7, "LibOrg/awesome-lib-fork"),
+                "PRRT_rate_limited" => {
+                    serde_json::json!({"data": null, "errors": [{"type": "RATE_LIMITED",
+                    "message": "API rate limit exceeded for installation ID 1."}]})
+                }
                 "IC_a_comment" => {
                     serde_json::json!({"data": {"node": {"__typename": "IssueComment"}}})
                 }

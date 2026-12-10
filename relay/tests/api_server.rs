@@ -1986,7 +1986,12 @@ async fn a_thread_is_settled_however_many_conversations_the_pull_request_has() {
 #[tokio::test]
 async fn a_thread_the_answer_places_elsewhere_is_refused_before_the_mutation() {
     let f = start_api(project_case_a(&["pr:resolve"]), BootstrapMode::Auto, true).await;
-    for id in ["PRRT_next_door", "IC_a_comment", "PRRT_unknown"] {
+    for id in [
+        "PRRT_next_door",
+        "PRRT_fork",
+        "IC_a_comment",
+        "PRRT_unknown",
+    ] {
         let r = ApiRequest {
             number: 7,
             thread_id: id.into(),
@@ -2000,6 +2005,28 @@ async fn a_thread_the_answer_places_elsewhere_is_refused_before_the_mutation() {
             format!("thread {id} is not a review conversation on #7")
         );
     }
+    let rec = common::recorded(&f.recorder);
+    assert!(rec
+        .iter()
+        .filter_map(|c| c.body.get("query").and_then(|q| q.as_str()))
+        .all(|q| !q.starts_with("mutation")));
+}
+
+/// Only "no such node" says the thread is not on this pull request; GitHub's other errors are
+/// passed on as they came, not turned into a refusal that sends the agent looking for a mistake.
+#[tokio::test]
+async fn a_thread_lookup_github_refused_for_another_reason_says_so() {
+    let f = start_api(project_case_a(&["pr:resolve"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number: 7,
+        thread_id: "PRRT_rate_limited".into(),
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/resolve", Some(&f.token), &r).await;
+    assert_eq!(code, 502, "{:?}", resp.error);
+    let err = resp.error.unwrap_or_default();
+    assert!(err.contains("API rate limit exceeded"), "{err}");
+    assert!(!err.contains("is not a review conversation"), "{err}");
     let rec = common::recorded(&f.recorder);
     assert!(rec
         .iter()

@@ -907,6 +907,63 @@ async fn a_board_past_a_thousand_is_summed_and_filtered_whole() {
     }
 }
 
+/// #827: a board of none, of one page, and of exactly ten: each page one request of the gateway,
+/// and no request past the last.
+#[tokio::test]
+async fn boards_of_none_one_page_and_exactly_a_thousand() {
+    for sidecar in forges() {
+        let forge = if sidecar {
+            Forge::Sidecar
+        } else {
+            Forge::BuiltIn
+        };
+        let f = start_api_on(
+            project(&["LibOrg/awesome-lib"], &["project:read"]),
+            BootstrapMode::Auto,
+            true,
+            vec![
+                board(3, "PVT_n0"),
+                board(4, "PVT_n50"),
+                board(5, "PVT_n1000"),
+            ],
+            None,
+            forge,
+        )
+        .await;
+        let cli = agent_cli(&f).await;
+        let repo = "LibOrg/awesome-lib";
+        let item_reads = || {
+            recorded(&f.recorder)
+                .iter()
+                .filter(|c| {
+                    c.body
+                        .get("query")
+                        .and_then(|q| q.as_str())
+                        .is_some_and(|q| q.contains("items(first:$first,after:$after)"))
+                })
+                .count()
+        };
+        let (code, out, err) = run(&cli, repo, &["project", "summary", "--board", "3"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(out.starts_with("0 items\n"), "{out}");
+        assert_eq!(item_reads(), 1);
+
+        let (code, out, err) = run(&cli, repo, &["project", "summary", "--board", "4"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.starts_with("50 items\nby Status: Todo 25, Done 25\n"),
+            "{out}"
+        );
+        assert_eq!(item_reads(), 2);
+
+        let (code, out, err) = run(&cli, repo, &["project", "list", "--board", "5", "--all"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.lines().count(), 1000);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(item_reads(), 2 + 10);
+    }
+}
+
 /// #827 row 25: every field of a board, a page of `--first` at a time.
 #[tokio::test]
 async fn project_fields_reads_every_page() {

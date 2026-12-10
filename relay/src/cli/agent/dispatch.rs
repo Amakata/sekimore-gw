@@ -70,45 +70,62 @@ fn board_filter(b: BoardFlags) -> anyhow::Result<board::BoardFilter> {
     Ok(f)
 }
 
-/// #827: a whole board. The gateway answers `--all` a chunk at a time and hands back the cursor
-/// where it stopped; this asks again from there until GitHub has no more, and folds the chunks
-/// into one answer of the same shape. Each chunk is one request of the gateway, so none of them
-/// reads without end, and a board of any size is read. `req.after` is where to start (`--all
-/// --after`). A gateway's refusal comes back as `Err`.
+/// #827: a whole board, a page of 100 (GitHub's most) per request of the gateway, so each
+/// request reads one page and the board is read however large it is. Each page goes on from the
+/// cursor the one before ended at, and the pages are folded into one answer of the same shape.
+/// `req.after` is where to start (`--all --after`). A gateway's refusal, and a board that does
+/// not add up — a page that names a cursor already read, an empty page that claims more, fewer
+/// items than the board counts — come back as `Err`, never as the board.
 async fn read_board(
     client: &AgentClient,
     path: &str,
     req: &mut ApiRequest,
 ) -> anyhow::Result<Result<ApiResponse, String>> {
-    req.all = true;
+    const PAGE: u32 = 100;
+    req.all = false;
+    req.first = PAGE;
+    let from_start = req.after.is_empty();
+    let mut seen = std::collections::HashSet::new();
     let mut whole = client.call(path, req).await?;
+    let mut total: Option<u64> = None;
+    let mut last = whole.clone();
     loop {
-        if !whole.ok {
-            return Ok(Err(whole.error.unwrap_or_default()));
+        if !last.ok {
+            return Ok(Err(last.error.unwrap_or_default()));
         }
-        let items = whole
+        let items = last
             .raw
             .as_ref()
             .and_then(|r| r.pointer("/data/node/items"));
+        total = total.or(items
+            .and_then(|i| i.get("totalCount"))
+            .and_then(Value::as_u64));
+        let shown = items
+            .and_then(|i| i.get("nodes"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
         let next = items
             .and_then(|i| i.get("pageInfo"))
             .filter(|p| p.get("hasNextPage").and_then(Value::as_bool) == Some(true))
             .and_then(|p| p.get("endCursor").and_then(Value::as_str))
             .map(str::to_string);
-        let Some(next) = next else {
-            return Ok(Ok(whole));
-        };
-        if next == req.after {
+        let Some(next) = next else { break };
+        if shown == 0 {
             return Ok(Err(
-                "the gateway handed back the cursor it was given; stopped".into(),
+                "GitHub sent an empty page of the board and said there is more; stopped".into(),
+            ));
+        }
+        if !seen.insert(next.clone()) || next == req.after {
+            return Ok(Err(
+                "the gateway handed back a cursor already read; stopped".into(),
             ));
         }
         req.after = next;
-        let chunk = client.call(path, req).await?;
-        if !chunk.ok {
-            return Ok(Err(chunk.error.unwrap_or_default()));
+        last = client.call(path, req).await?;
+        if !last.ok {
+            continue;
         }
-        let chunk_items = chunk
+        let page = last
             .raw
             .as_ref()
             .and_then(|r| r.pointer("/data/node/items"))
@@ -121,13 +138,26 @@ async fn read_board(
         {
             if let (Some(nodes), Some(more)) = (
                 items.get_mut("nodes").and_then(Value::as_array_mut),
-                chunk_items.get("nodes").and_then(Value::as_array),
+                page.get("nodes").and_then(Value::as_array),
             ) {
                 nodes.extend(more.iter().cloned());
             }
-            items["pageInfo"] = chunk_items.get("pageInfo").cloned().unwrap_or_default();
+            items["pageInfo"] = page.get("pageInfo").cloned().unwrap_or_default();
         }
     }
+    // Read from the start to the end, the board has as many items as it counts
+    let read = whole
+        .raw
+        .as_ref()
+        .and_then(|r| r.pointer("/data/node/items/nodes"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as u64;
+    if let Some(t) = total.filter(|t| from_start && *t != read) {
+        return Ok(Err(format!(
+            "the board counts {t} items but its pages held {read}; stopped"
+        )));
+    }
+    Ok(Ok(whole))
 }
 
 /// #652: `project list` narrowed, ordered or as JSON. A line is what 0.3.1 printed for the item,

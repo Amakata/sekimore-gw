@@ -1676,6 +1676,9 @@ async fn project_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse,
     // `--all`: every page, oldest first, folded into one answer of the same shape. Bounded, like
     // the review threads (#315): a board past this is answered as far as it goes, with the cursor
     // to carry on from. The relay answers one page at a time; the folding is here
+    // #827: the clock of this request, from before its first page. The agent CLI asks again from
+    // the cursor this hands back, so a board of any size is read, a chunk per request
+    let budget = crate::github::paging::Budget::new(u32::MAX, crate::github::paging::walk_time());
     let mut page_req = req.clone();
     page_req.all = false;
     page_req.first = PROJECT_PAGE;
@@ -1690,9 +1693,6 @@ async fn project_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse,
         .cloned()
         .unwrap_or_default();
     let mut page = raw.pointer("/data/node/items/pageInfo").cloned();
-    // #827: and within the clock of one request. The agent CLI asks again from the cursor this
-    // hands back, so a board of any size is read, a chunk per request
-    let budget = crate::github::paging::Budget::new(u32::MAX, crate::github::paging::WALK_TIME);
     while nodes.len() < PROJECT_ALL_MAX && budget.take() {
         let next = page
             .as_ref()

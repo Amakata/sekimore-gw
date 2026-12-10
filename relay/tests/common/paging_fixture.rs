@@ -19,9 +19,8 @@ use hyper::StatusCode;
 use serde_json::{json, Value};
 
 /// #827: the board whose items run past what one `--all` request reads: 2500 items, a Status of
-/// Todo or Done by turns.
-pub const BIG_BOARD: &str = "PVT_big";
-pub const BIG_BOARD_ITEMS: u64 = 2500;
+/// Todo or Done by turns. Any `PVT_n<N>` holds N such items.
+pub const BIG_BOARD: &str = "PVT_n2500";
 
 /// #827: GraphQL, as GitHub pages a connection: `first` and `after`, `pageInfo { hasNextPage
 /// endCursor }`, and each node's own cursor under `edges`. A cursor here is `<prefix>_<k>`, "after
@@ -29,7 +28,9 @@ pub const BIG_BOARD_ITEMS: u64 = 2500;
 ///
 /// - `pullRequests` of `Paged/n<n>`: pull requests #n down to #1 (newest first, by creation and
 ///   by update alike). Even numbers carry the label `even`; #1 alone carries `rare`.
-/// - the items of [`BIG_BOARD`].
+/// - the items of a board `PVT_n<N>` ([`BIG_BOARD`]).
+///
+/// `Slow/…` serves what `Paged/…` does, each answer 300 ms late (see `mock_github`).
 pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
     if path != "/api/graphql" {
         return None;
@@ -46,7 +47,7 @@ pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
     if query.contains("pullRequests(") {
         let owner = var("owner")?.as_str()?;
         let name = var("name")?.as_str()?;
-        if owner != "Paged" {
+        if owner != "Paged" && owner != "Slow" {
             return None;
         }
         let n: usize = name.strip_prefix('n')?.parse().ok()?;
@@ -81,10 +82,10 @@ pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
                 "edges": edges, "nodes": nodes}}}}),
         ));
     }
-    if query.contains("items(first:$first,after:$after)")
-        && var("project").and_then(Value::as_str) == Some(BIG_BOARD)
-    {
-        let n = BIG_BOARD_ITEMS as usize;
+    let board_size = var("project")
+        .and_then(Value::as_str)
+        .and_then(|p| p.strip_prefix("PVT_n")?.parse::<usize>().ok());
+    if let Some(n) = board_size.filter(|_| query.contains("items(first:$first,after:$after)")) {
         let from = after("I_");
         let to = (from + first.min(100)).min(n);
         let nodes: Vec<Value> = (from..to)
@@ -115,7 +116,9 @@ pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
 
 /// The length a `Paged/<kind><n>` repository's listings have, and its kind.
 fn paged_repo(path: &str) -> Option<(char, u64, &str)> {
-    let rest = path.strip_prefix("/api/v3/repos/Paged/")?;
+    let rest = path
+        .strip_prefix("/api/v3/repos/Paged/")
+        .or_else(|| path.strip_prefix("/api/v3/repos/Slow/"))?;
     let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let mut chars = name.chars();
     let kind = chars.next()?;

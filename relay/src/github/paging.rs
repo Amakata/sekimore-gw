@@ -17,6 +17,19 @@ pub const WALK_PAGES: u32 = 30;
 /// it ([`Budget::time_left`]), so a walk is over within `WALK_TIME + GRACE` = 30 s of the budget
 /// being made — well inside the 60 s the agent CLI waits for the gateway, whatever GitHub's pace.
 pub const WALK_TIME: Duration = Duration::from_secs(20);
+/// [`WALK_TIME`], or with the `test-hooks` feature `SEKIMORE_TEST_WALK_TIME_MS`: a test that
+/// needs the clock to run out cannot wait 20 s for it.
+pub fn walk_time() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(ms) = std::env::var("SEKIMORE_TEST_WALK_TIME_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    WALK_TIME
+}
+
 /// How long the last request of a walk may still take once [`WALK_TIME`] has run out.
 pub const GRACE: Duration = Duration::from_secs(10);
 /// The longest any one upstream request waits, as the client's own timeout does.
@@ -46,9 +59,9 @@ impl Budget {
         }
     }
 
-    /// [`WALK_PAGES`] pages within [`WALK_TIME`].
+    /// [`WALK_PAGES`] pages within [`walk_time`].
     pub fn standard() -> Self {
-        Budget::new(WALK_PAGES, WALK_TIME)
+        Budget::new(WALK_PAGES, walk_time())
     }
 
     /// Another count of `pages` on the same clock: for a request that walks several lists, each
