@@ -131,8 +131,19 @@ endpoints_root! {
             limit: u32,
             #[arg(long, help = t("agent.search.json"))]
             json: bool,
+            #[command(flatten)]
+            pages: Box<Pages>,
         },
     }
+}
+
+/// #827: `--after` / `--all`, on every listing that comes back a page at a time.
+#[derive(Args, Debug, Default)]
+pub struct Pages {
+    #[arg(long, help = t("agent.page.after"), conflicts_with = "all")]
+    pub after: Option<String>,
+    #[arg(long, help = t("agent.page.all"))]
+    pub all: bool,
 }
 
 /// #652: the filters `pr list` shares with `issue list` (which keeps its own `--labels` and
@@ -357,6 +368,8 @@ endpoints! {
             limit: u32,
             #[arg(long, conflicts_with = "limit", value_parser = clap::value_parser!(u32).range(1..), help = t("agent.comments.last"))]
             last: Option<u32>,
+            #[arg(long, conflicts_with = "last", help = t("agent.comments.offset"))]
+            offset: Option<u32>,
             #[arg(long, help = t("agent.json"))]
             json: bool,
         },
@@ -365,6 +378,8 @@ endpoints! {
             number: u64,
             #[arg(long, help = t("agent.json"))]
             json: bool,
+            #[arg(long, help = t("agent.page.after"))]
+            after: Option<String>,
         },
         Diff("/pr/diff") = t("agent.pr.diff") => {
             #[arg(long, help = t("agent.number"))]
@@ -395,6 +410,8 @@ endpoints! {
             draft: bool,
             #[arg(long, help = t("agent.pr.list.no_draft"))]
             no_draft: bool,
+            #[command(flatten)]
+            pages: Box<Pages>,
         },
         Milestone("/issue/milestone") = t("agent.pr.milestone") => {
             #[command(flatten)]
@@ -410,6 +427,8 @@ endpoints! {
             state: String,
             #[arg(long, help = t("agent.json"))]
             json: bool,
+            #[command(flatten)]
+            pages: Pages,
         },
         View("/security/alert") = t("agent.security.view") => {
             #[arg(long, help = t("agent.security.number"))]
@@ -590,6 +609,8 @@ endpoints_root! {
             limit: u32,
             #[arg(long, conflicts_with = "limit", value_parser = clap::value_parser!(u32).range(1..), help = t("agent.comments.last"))]
             last: Option<u32>,
+            #[arg(long, conflicts_with = "last", help = t("agent.comments.offset"))]
+            offset: Option<u32>,
             #[arg(long, help = t("agent.json"))]
             json: bool,
         },
@@ -612,6 +633,8 @@ endpoints_root! {
             since: Option<String>,
             #[arg(long, value_parser = ["updated"], help = t("agent.list.sort"))]
             sort: Option<String>,
+            #[command(flatten)]
+            pages: Box<Pages>,
         },
         Milestone("/issue/milestone") = t("agent.issue.milestone") => {
             #[command(flatten)]
@@ -682,6 +705,8 @@ endpoints! {
         List("/release/list") = t("agent.release.list") => {
             #[arg(long, default_value_t = 20, help = t("agent.release.limit"))]
             limit: u32,
+            #[command(flatten)]
+            pages: Pages,
         },
     }
 }
@@ -695,6 +720,8 @@ endpoints! {
             limit: u32,
             #[arg(long, help = t("agent.json"))]
             json: bool,
+            #[command(flatten)]
+            pages: Pages,
         },
     }
 }

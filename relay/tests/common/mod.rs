@@ -1,6 +1,8 @@
 //! Shared fixtures for the integration tests: a temp state dir, a mock GitHub, API server startup, and HTTP helpers.
 #![allow(dead_code)]
 
+pub mod paging_fixture;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -78,6 +80,13 @@ pub async fn mock_github() -> (Url, Recorder) {
                             .unwrap_or_default();
                         let body: serde_json::Value =
                             serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                        // #827: a slow upstream, for a request's clock to run out on
+                        if path.contains("/repos/Slow/")
+                            || body.pointer("/variables/owner").and_then(|o| o.as_str())
+                                == Some("Slow")
+                        {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
                         rec.lock().unwrap().push(Recorded {
                             method: method.clone(),
                             path: path.clone(),
@@ -100,6 +109,13 @@ pub async fn mock_github() -> (Url, Recorder) {
                             (StatusCode::UNAUTHORIZED, BAD_CREDENTIALS.to_string())
                         } else if wants_sha && path.contains("/commits/") {
                             (StatusCode::OK, RESOLVED_SHA.to_string())
+                        } else if let Some((status, json)) = paging_fixture::graphql(&path, &body) {
+                            (status, json.to_string())
+                        } else if let Some((status, json, l)) =
+                            paging_fixture::serve(&method, &path)
+                        {
+                            link = l;
+                            (status, json.to_string())
                         } else if let Some((status, json, l)) = sub_issues(&method, &path, &body) {
                             link = l;
                             (status, json.to_string())
@@ -681,6 +697,25 @@ fn paged_listing(method: &str, path: &str) -> Option<(serde_json::Value, Option<
     if number_before("/reviews") == Some(MIXED_PR) {
         return Some(rest_page(&decoded, mixed_source("reviews"), true));
     }
+    // #730: 70 issues (`paged`) or 120 (`many`), served page by page as GitHub does, with the
+    // `Link` header that says where the next page is (#827), for a listing read in pages
+    if p.ends_with("/issues")
+        && (decoded.contains("labels=paged") || decoded.contains("labels=many"))
+    {
+        let count = if decoded.contains("labels=many") {
+            120
+        } else {
+            70
+        };
+        let all = (0..count)
+            .map(|i| {
+                serde_json::json!({"number": 1100 - i, "title": format!("issue {i}"),
+                "state": "open", "user": {"login": "alice"}, "labels": [{"name": "paged"}],
+                "comments": 0, "html_url": "https://github.example/issues/x"})
+            })
+            .collect();
+        return Some(rest_page(&decoded, all, true));
+    }
     if p.ends_with("/pulls/411/comments") {
         return Some(rest_page(&decoded, vec![far_thread_comment()], true));
     }
@@ -982,37 +1017,6 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         );
     }
     // #652: sorted by update, the listing carries what 0.3.1 did not show: a milestone, and when
-    // #730: 70 issues (`paged`) or 120 (`many`), served page by page as GitHub does, for a listing read in pages
-    if method == "GET"
-        && p.ends_with("/issues")
-        && (decoded.contains("labels=paged") || decoded.contains("labels=many"))
-    {
-        let count = if decoded.contains("labels=many") {
-            120
-        } else {
-            70
-        };
-        let q = |k: &str| {
-            decoded
-                .split(['?', '&'])
-                .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
-                .and_then(|v| v.parse::<usize>().ok())
-        };
-        let (per, page) = (q("per_page").unwrap_or(30), q("page").unwrap_or(1));
-        let all: Vec<serde_json::Value> = (0..count)
-            .map(|i| {
-                serde_json::json!({"number": 1100 - i, "title": format!("issue {i}"),
-                "state": "open", "user": {"login": "alice"}, "labels": [{"name": "paged"}],
-                "comments": 0, "html_url": "https://github.example/issues/x"})
-            })
-            .collect();
-        let from = (per * (page - 1)).min(all.len());
-        let to = (from + per).min(all.len());
-        return (
-            StatusCode::OK,
-            serde_json::Value::Array(all[from..to].to_vec()),
-        );
-    }
     // #462: the runs on a commit
     if method == "GET" && p.ends_with("/actions/runs") {
         return (
@@ -1274,10 +1278,15 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 .unwrap_or(0);
             let to = (from + first.min(2)).min(all.len());
             let nodes = all.get(from..to).unwrap_or_default().to_vec();
+            // #827: each pull request's own cursor, the one to go on after it
+            let edges: Vec<serde_json::Value> = (from + 1..=to)
+                .map(|k| serde_json::json!({"cursor": format!("PRC_{k}")}))
+                .collect();
             return (
                 StatusCode::OK,
                 serde_json::json!({"data": {"repository": {"pullRequests": {
                     "pageInfo": {"hasNextPage": to < all.len(), "endCursor": format!("PRC_{to}")},
+                    "edges": edges,
                     "nodes": nodes}}}}),
             );
         }
@@ -1298,6 +1307,41 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         // comment the REST mock serves at /pulls/7/comments (2451) and is already settled, so the
         // renderer's "(resolved)" marker has something to mark. PRRT_two holds a comment id that
         // is in no REST page, which is the case where the join finds nothing.
+        // #827: `pr resolve` asks the thread itself which pull request it is on. PRRT_elsewhere
+        // is on a #7 of another repository; an id that is no thread answers as GitHub does
+        if query.contains("node(id:$thread)") {
+            let thread = body
+                .pointer("/variables/thread")
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            let at = |n: u64, repo: &str| {
+                serde_json::json!({"data": {"node": {"__typename": "PullRequestReviewThread",
+                    "pullRequest": {"number": n, "repository": {"nameWithOwner": repo}}}}})
+            };
+            let answer = match thread {
+                "PRRT_one" | "PRRT_two" => at(7, "LibOrg/awesome-lib"),
+                "PRRT_page2" => at(409, "LibOrg/awesome-lib"),
+                "PRRT_far_down" => at(408, "LibOrg/awesome-lib"),
+                "PRRT_long" => at(410, "LibOrg/awesome-lib"),
+                "PRRT_newest" => at(411, "LibOrg/awesome-lib"),
+                "PRRT_elsewhere" => at(7, "Elsewhere/awesome-lib"),
+                "PRRT_next_door" => at(8, "LibOrg/awesome-lib"),
+                "PRRT_fork" => at(7, "LibOrg/awesome-lib-fork"),
+                "PRRT_rate_limited" => {
+                    serde_json::json!({"data": null, "errors": [{"type": "RATE_LIMITED",
+                    "message": "API rate limit exceeded for installation ID 1."}]})
+                }
+                "IC_a_comment" => {
+                    serde_json::json!({"data": {"node": {"__typename": "IssueComment"}}})
+                }
+                other => {
+                    serde_json::json!({"data": {"node": null}, "errors": [{"type": "NOT_FOUND",
+                    "path": ["node"],
+                    "message": format!("Could not resolve to a node with the global id of '{other}'")}]})
+                }
+            };
+            return (StatusCode::OK, answer);
+        }
         if query.contains("reviewThreads(") {
             let number = body
                 .pointer("/variables/number")
@@ -1461,13 +1505,27 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         }
         let asks_for_fields = query.contains(" fields(first:");
         if asks_for_fields {
+            // #827: paged by `first` / `after` as GitHub pages a connection
+            let all = [
+                serde_json::json!({"id": "PVTF_status", "name": "Status", "dataType": "SINGLE_SELECT",
+                 "options": [{"id": "OPT_todo", "name": "Todo"}, {"id": "OPT_done", "name": "Done"}]}),
+                serde_json::json!({"id": "PVTF_text", "name": "Notes", "dataType": "TEXT"}),
+            ];
+            let first = body
+                .pointer("/variables/first")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            let from: usize = body
+                .pointer("/variables/after")
+                .and_then(|v| v.as_str())
+                .and_then(|c| c.strip_prefix("F_")?.parse().ok())
+                .unwrap_or(0);
+            let to = (from + first).min(all.len());
             return (
                 StatusCode::OK,
-                serde_json::json!({"data": {"node": {"title": "Board", "fields": {"nodes": [
-                    {"id": "PVTF_status", "name": "Status", "dataType": "SINGLE_SELECT",
-                     "options": [{"id": "OPT_todo", "name": "Todo"}, {"id": "OPT_done", "name": "Done"}]},
-                    {"id": "PVTF_text", "name": "Notes", "dataType": "TEXT"}
-                ]}}}}),
+                serde_json::json!({"data": {"node": {"title": "Board", "fields": {
+                    "pageInfo": {"hasNextPage": to < all.len(), "endCursor": format!("F_{to}")},
+                    "nodes": all[from..to]}}}}),
             );
         }
         // #344: a board read page by page. Three items, two to a page: the first page ends at

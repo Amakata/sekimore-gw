@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::board;
 use super::client::AgentClient;
 use super::cmd::{
-    AgentCmd, BoardFlags, CiCmd, IssueCmd, ListFilters, MilestoneCmd, MilestoneSet, PrCmd,
+    AgentCmd, BoardFlags, CiCmd, IssueCmd, ListFilters, MilestoneCmd, MilestoneSet, Pages, PrCmd,
     ProjectCmd, ReleaseCmd, RepoCmd, SecurityCmd, SubCmd,
 };
 use super::print::{
@@ -17,7 +17,8 @@ use super::print::{
     project_lines,
 };
 use super::NAME;
-use crate::api::types::ApiRequest;
+use crate::api::types::{ApiRequest, ApiResponse};
+use crate::github::paging;
 
 /// #652: the list filters shared by `issue list` and `pr list`, onto the request.
 fn apply_filters(req: &mut ApiRequest, f: ListFilters) {
@@ -67,6 +68,96 @@ fn board_filter(b: BoardFlags) -> anyhow::Result<board::BoardFilter> {
     };
     f.check().map_err(|e| anyhow!(e))?;
     Ok(f)
+}
+
+/// #827: a whole board, a page of 100 (GitHub's most) per request of the gateway, so each
+/// request reads one page and the board is read however large it is. Each page goes on from the
+/// cursor the one before ended at, and the pages are folded into one answer of the same shape.
+/// `req.after` is where to start (`--all --after`). A gateway's refusal, and a board that does
+/// not add up — a page that names a cursor already read, an empty page that claims more, fewer
+/// items than the board counts — come back as `Err`, never as the board.
+async fn read_board(
+    client: &AgentClient,
+    path: &str,
+    req: &mut ApiRequest,
+) -> anyhow::Result<Result<ApiResponse, String>> {
+    const PAGE: u32 = 100;
+    req.all = false;
+    req.first = PAGE;
+    let from_start = req.after.is_empty();
+    let mut seen = std::collections::HashSet::new();
+    let mut whole = client.call(path, req).await?;
+    let mut total: Option<u64> = None;
+    let mut last = whole.clone();
+    loop {
+        if !last.ok {
+            return Ok(Err(last.error.unwrap_or_default()));
+        }
+        let items = last
+            .raw
+            .as_ref()
+            .and_then(|r| r.pointer("/data/node/items"));
+        total = total.or(items
+            .and_then(|i| i.get("totalCount"))
+            .and_then(Value::as_u64));
+        let shown = items
+            .and_then(|i| i.get("nodes"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let next = items
+            .and_then(|i| i.get("pageInfo"))
+            .filter(|p| p.get("hasNextPage").and_then(Value::as_bool) == Some(true))
+            .and_then(|p| p.get("endCursor").and_then(Value::as_str))
+            .map(str::to_string);
+        let Some(next) = next else { break };
+        if shown == 0 {
+            return Ok(Err(
+                "GitHub sent an empty page of the board and said there is more; stopped".into(),
+            ));
+        }
+        if !seen.insert(next.clone()) || next == req.after {
+            return Ok(Err(
+                "the gateway handed back a cursor already read; stopped".into(),
+            ));
+        }
+        req.after = next;
+        last = client.call(path, req).await?;
+        if !last.ok {
+            continue;
+        }
+        let page = last
+            .raw
+            .as_ref()
+            .and_then(|r| r.pointer("/data/node/items"))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(items) = whole
+            .raw
+            .as_mut()
+            .and_then(|r| r.pointer_mut("/data/node/items"))
+        {
+            if let (Some(nodes), Some(more)) = (
+                items.get_mut("nodes").and_then(Value::as_array_mut),
+                page.get("nodes").and_then(Value::as_array),
+            ) {
+                nodes.extend(more.iter().cloned());
+            }
+            items["pageInfo"] = page.get("pageInfo").cloned().unwrap_or_default();
+        }
+    }
+    // Read from the start to the end, the board has as many items as it counts
+    let read = whole
+        .raw
+        .as_ref()
+        .and_then(|r| r.pointer("/data/node/items/nodes"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as u64;
+    if let Some(t) = total.filter(|t| from_start && *t != read) {
+        return Ok(Err(format!(
+            "the board counts {t} items but its pages held {read}; stopped"
+        )));
+    }
+    Ok(Ok(whole))
 }
 
 /// #652: `project list` narrowed, ordered or as JSON. A line is what 0.3.1 printed for the item,
@@ -356,6 +447,10 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                 PrCmd::Status { number, json } => {
                     req.number = number;
                     let resp = client.call(leaf, &req).await?;
+                    // #827: why there is no status, which a refusal used to leave unsaid
+                    if let Some(e) = resp.error.as_deref().filter(|_| !resp.ok) {
+                        eprintln!("{NAME}: {e}");
+                    }
                     if json {
                         println!("{}", serde_json::to_string_pretty(&resp.raw)?);
                     } else {
@@ -367,9 +462,14 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.number = number;
                     return call_and_print(&client, leaf, &req, json).await;
                 }
-                PrCmd::Files { number, json } => {
+                PrCmd::Files {
+                    number,
+                    json,
+                    after,
+                } => {
                     req.number = number;
-                    return call_and_print(&client, leaf, &req, json).await;
+                    let pages = Pages { after, all: false };
+                    return call_pages(&client, leaf, &mut req, json, pages, "", no_check).await;
                 }
                 PrCmd::Diff {
                     number,
@@ -398,11 +498,13 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     number,
                     limit,
                     last,
+                    offset,
                     json,
                 } => {
                     req.number = number;
                     req.first = limit;
                     req.last = last.unwrap_or(0);
+                    req.offset = offset.unwrap_or(0);
                     return call_comments(&client, leaf, &req, json).await;
                 }
                 PrCmd::List {
@@ -414,6 +516,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     review_requested,
                     draft,
                     no_draft,
+                    pages,
                 } => {
                     req.state = state;
                     req.base = base.unwrap_or_default();
@@ -425,7 +528,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                         (_, true) => Some(false),
                         _ => None,
                     };
-                    return call_list(&client, leaf, &req, json, true).await;
+                    return call_list(&client, leaf, &mut req, json, true, *pages).await;
                 }
                 PrCmd::Milestone { set } => {
                     apply_milestone(&mut req, set);
@@ -637,11 +740,13 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     number,
                     limit,
                     last,
+                    offset,
                     json,
                 } => {
                     req.number = number;
                     req.first = limit;
                     req.last = last.unwrap_or(0);
+                    req.offset = offset.unwrap_or(0);
                     return call_comments(&client, leaf, &req, json).await;
                 }
                 IssueCmd::List {
@@ -654,6 +759,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     author,
                     since,
                     sort,
+                    pages,
                 } => {
                     req.state = state;
                     req.first = limit;
@@ -668,7 +774,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                             sort,
                         },
                     );
-                    return call_list(&client, leaf, &req, json, false).await;
+                    return call_list(&client, leaf, &mut req, json, false, *pages).await;
                 }
                 IssueCmd::Milestone { set } => {
                     apply_milestone(&mut req, set);
@@ -723,20 +829,34 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.all = all;
                     let f = board_filter(*filters)?;
                     let sorted = sort.is_some();
+                    // Narrowing or ordering a page would say something false about the board,
+                    // so either reads all of it
+                    let whole = !f.is_empty() || sorted;
+                    if all || whole {
+                        let resp = match read_board(&client, leaf, &mut req).await? {
+                            Ok(r) => r,
+                            Err(e) => {
+                                eprintln!("{NAME}: denied: {e}");
+                                return Ok(1);
+                            }
+                        };
+                        if f.is_empty() && !sorted && !json {
+                            print_project_items(&resp);
+                        } else {
+                            print_board(&resp, &f, sorted, json, false)?;
+                        }
+                        return Ok(0);
+                    }
                     if f.is_empty() && !sorted && !json {
                         // What 0.3.1 did, with the tail #652 appends to a line
                         leaf
                     } else {
-                        // Narrowing or ordering a page would say something false about the
-                        // board, so either reads all of it
-                        let whole = !f.is_empty() || sorted;
-                        req.all |= whole;
                         let resp = client.call(leaf, &req).await?;
                         if !resp.ok {
                             eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
                             return Ok(1);
                         }
-                        print_board(&resp, &f, sorted, json, !whole)?;
+                        print_board(&resp, &f, sorted, json, true)?;
                         return Ok(0);
                     }
                 }
@@ -748,13 +868,14 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                 } => {
                     req.board = board;
                     req.project_id = project_id.unwrap_or_default();
-                    req.all = true;
                     let f = board_filter(*filters)?;
-                    let resp = client.call(leaf, &req).await?;
-                    if !resp.ok {
-                        eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
-                        return Ok(1);
-                    }
+                    let resp = match read_board(&client, leaf, &mut req).await? {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("{NAME}: denied: {e}");
+                            return Ok(1);
+                        }
+                    };
                     let raw = resp.raw.unwrap_or_default();
                     if board::predates_652(&raw) {
                         eprintln!("{NAME}: {OLDER_BOARD}");
@@ -782,10 +903,15 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
         AgentCmd::Milestone { cmd } => {
             let leaf = cmd.path();
             match cmd {
-                MilestoneCmd::List { state, limit, json } => {
+                MilestoneCmd::List {
+                    state,
+                    limit,
+                    json,
+                    pages,
+                } => {
                     req.state = state;
                     req.first = limit;
-                    return call_and_print(&client, leaf, &req, json).await;
+                    return call_pages(&client, leaf, &mut req, json, pages, "", no_check).await;
                 }
             }
         }
@@ -798,9 +924,9 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
         AgentCmd::Security { cmd } => {
             let leaf = cmd.path();
             let json = match cmd {
-                SecurityCmd::Alerts { state, json } => {
+                SecurityCmd::Alerts { state, json, pages } => {
                     req.state = state;
-                    json
+                    return call_pages(&client, leaf, &mut req, json, pages, "", no_check).await;
                 }
                 SecurityCmd::View { number, json } => {
                     req.number = number;
@@ -823,20 +949,15 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
             };
             return call_and_print(&client, leaf, &req, json).await;
         }
-        AgentCmd::Search { query, limit, json } => {
+        AgentCmd::Search {
+            query,
+            limit,
+            json,
+            pages,
+        } => {
             req.query = query;
             req.first = limit;
-            let resp = client.call(group, &req).await?;
-            if !resp.ok {
-                eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
-                return Ok(1);
-            }
-            if json {
-                println!("{}", serde_json::to_string_pretty(&resp.raw)?);
-            } else if let Some(m) = &resp.message {
-                println!("{m}");
-            }
-            return Ok(0);
+            return call_pages(&client, group, &mut req, json, *pages, "denied: ", no_check).await;
         }
         AgentCmd::Release { cmd } => {
             let leaf = cmd.path();
@@ -905,9 +1026,10 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.tag = tag;
                     leaf
                 }
-                ReleaseCmd::List { limit } => {
+                ReleaseCmd::List { limit, pages } => {
                     req.first = limit;
-                    leaf
+                    return call_pages(&client, leaf, &mut req, false, pages, "denied: ", no_check)
+                        .await;
                 }
             }
         }
@@ -932,9 +1054,10 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
 async fn call_list(
     client: &AgentClient,
     path: &str,
-    req: &ApiRequest,
+    req: &mut ApiRequest,
     json: bool,
     is_pr: bool,
+    pages: Pages,
 ) -> anyhow::Result<i32> {
     let new_filter = !req.milestone.is_empty()
         || !req.author.is_empty()
@@ -943,25 +1066,107 @@ async fn call_list(
         || !req.review_requested.is_empty()
         || req.draft_filter.is_some()
         || (is_pr && (!req.labels.is_empty() || !req.assignee.is_empty()));
-    let resp = client.call(path, req).await?;
-    if !resp.ok {
-        eprintln!("{NAME}: {}", resp.error.unwrap_or_default());
-        return Ok(1);
+    let check = move |resp: &ApiResponse| {
+        (new_filter && predates_652(resp.raw.as_ref())).then_some(
+            "the gateway predates these filters and listed without them; \
+             it needs sekimore-gw 0.3.2 or later",
+        )
+    };
+    call_pages(client, path, req, json, pages, "", check).await
+}
+
+/// #827: a listing that comes back a page at a time.
+///
+/// One page, and under `--json` its more line on stderr, where it cannot break what reads
+/// stdout. `--all` asks again with each page's cursor until there is none and joins the pages:
+/// one array under `--json`, otherwise each page's lines without its more line. Each page is one
+/// request of the gateway, so the gateway never spends more on one than a page costs.
+///
+/// A gateway that predates paging ignores the cursor and answers with the first page again; its
+/// answer carries no `page`, and is refused rather than printed as the page asked for.
+async fn call_pages(
+    client: &AgentClient,
+    path: &str,
+    req: &mut ApiRequest,
+    json: bool,
+    pages: Pages,
+    err_prefix: &str,
+    check: impl Fn(&ApiResponse) -> Option<&'static str>,
+) -> anyhow::Result<i32> {
+    req.after = pages.after.unwrap_or_default();
+    let mut joined: Vec<Value> = Vec::new();
+    let mut printed = false;
+    loop {
+        let resp = client.call(path, req).await?;
+        if !resp.ok {
+            eprintln!("{NAME}: {err_prefix}{}", resp.error.unwrap_or_default());
+            return Ok(1);
+        }
+        if let Some(e) = check(&resp) {
+            eprintln!("{NAME}: {e}");
+            return Ok(1);
+        }
+        if (pages.all || !req.after.is_empty()) && resp.page.is_none() {
+            eprintln!("{NAME}: {OLDER_PAGES}");
+            return Ok(1);
+        }
+        let next = resp.page.as_ref().and_then(|p| p.next.clone());
+        let raw = resp.raw.as_ref().and_then(Value::as_array);
+        if json && pages.all {
+            joined.extend(raw.cloned().unwrap_or_default());
+        } else if json {
+            println!("{}", serde_json::to_string_pretty(&resp.raw)?);
+            if let Some(n) = &next {
+                eprintln!("{NAME}: {}", paging::more_line_paged(n));
+            }
+        } else if !pages.all || raw.is_some_and(|a| !a.is_empty()) || (next.is_none() && !printed) {
+            // Under --all an empty page adds nothing, unless nothing came before it and it is
+            // the last: then its "no … issues" is the answer
+            if let Some(m) = &resp.message {
+                let m = match (&next, pages.all) {
+                    (Some(n), true) => without_more_line(m, n),
+                    _ => m.as_str(),
+                };
+                if !m.is_empty() {
+                    println!("{m}");
+                    printed = true;
+                }
+            }
+        }
+        match next {
+            Some(n) if pages.all => {
+                if n == req.after {
+                    eprintln!("{NAME}: the gateway handed back the cursor it was given; stopped");
+                    return Ok(1);
+                }
+                req.after = n;
+            }
+            _ => break,
+        }
     }
-    if new_filter && predates_652(resp.raw.as_ref()) {
-        eprintln!(
-            "{NAME}: the gateway predates these filters and listed without them; \
-             it needs sekimore-gw 0.3.2 or later"
-        );
-        return Ok(1);
-    }
-    if json {
-        println!("{}", serde_json::to_string_pretty(&resp.raw)?);
-    } else if let Some(m) = &resp.message {
-        println!("{m}");
+    if json && pages.all {
+        println!("{}", serde_json::to_string_pretty(&Value::Array(joined))?);
     }
     Ok(0)
 }
+
+/// A page's message without the more line the relay ended it with.
+fn without_more_line<'a>(msg: &'a str, next: &str) -> &'a str {
+    let line = paging::more_line(next);
+    msg.strip_suffix(line.as_str())
+        .map(|m| m.strip_suffix('\n').unwrap_or(m))
+        .unwrap_or(msg)
+}
+
+/// No check of the answer beyond the paging one.
+fn no_check(_: &ApiResponse) -> Option<&'static str> {
+    None
+}
+
+/// #827: what an agent is told when the gateway would answer `--after` with the first page.
+const OLDER_PAGES: &str =
+    "the gateway doesn't support --after / --all here; it needs sekimore-gw 0.3.2-beta.13 or \
+     later (where the github forge runs as a sidecar of its own, the sidecar may be the older part)";
 
 /// Whether a listing's items come from a gateway before #652: they have no `updated_at`.
 fn predates_652(raw: Option<&Value>) -> bool {
@@ -989,6 +1194,11 @@ async fn call_comments(
     }
     if req.last != 0 && resp.window.is_none() {
         eprintln!("{NAME}: {OLDER_COMMENTS}");
+        return Ok(1);
+    }
+    // #827: a gateway before `--offset` reads from the oldest and says no offset
+    if req.offset != 0 && resp.window.as_ref().and_then(|w| w.offset).is_none() {
+        eprintln!("{NAME}: {OLDER_OFFSET}");
         return Ok(1);
     }
     if json {
@@ -1036,6 +1246,10 @@ fn older_sub_issues(path: &str, error: &str) -> Option<&'static str> {
 const OLDER_SUB_ISSUES: &str =
     "the gateway doesn't support sub-issues; it needs sekimore-gw 0.3.2-beta.13 or later \
      (where the github forge runs as a sidecar of its own, the sidecar may be the older part)";
+
+/// #827: the same for `--offset`.
+const OLDER_OFFSET: &str =
+    "the gateway doesn't support --offset; it needs sekimore-gw 0.3.2-beta.13 or later";
 
 /// #778: what an agent is told when the gateway would read the oldest comments for `--last`.
 const OLDER_COMMENTS: &str =

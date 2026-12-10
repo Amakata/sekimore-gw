@@ -297,7 +297,8 @@ impl From<GhError> for ApiError {
             | GhError::TooLarge { .. }
             | GhError::Graphql(_)
             | GhError::Elsewhere(_)
-            | GhError::Offsite { .. } => StatusCode::BAD_GATEWAY,
+            | GhError::Offsite { .. }
+            | GhError::Unfinished(_) => StatusCode::BAD_GATEWAY,
         };
         ApiError {
             status,

@@ -1696,7 +1696,8 @@ async fn the_file_list_is_asked_for_in_small_pages() {
         "a page of patches must fit under RESPONSE_CAP: {}",
         call.path
     );
-    assert!(call.path.contains("page=1"), "{}", call.path);
+    // The first page, asked for without a page number (#827)
+    assert!(!call.path.contains("page=2"), "{}", call.path);
     // The fixture returns fewer files than a page holds, so the walk stops without asking again
     assert_eq!(
         rec.iter()
@@ -1954,12 +1955,11 @@ async fn pr_comment_does_not_carry_pr_resolve() {
     );
 }
 
-/// The ownership check follows the cursor, but not forever. On a pull request with more
-/// conversations than the page budget covers, a thread the relay did not see is still refused —
-/// but it must not be called foreign, because the relay does not know that it is. The two
-/// refusals have to read differently.
+/// #827: the ownership check asks the thread which pull request it is on, so a conversation is
+/// settled however many came before it. #408's conversations never run out: walking them, the
+/// relay used to give up at its page budget and refuse.
 #[tokio::test]
-async fn a_thread_past_the_page_budget_is_refused_as_unseen_not_as_foreign() {
+async fn a_thread_is_settled_however_many_conversations_the_pull_request_has() {
     let f = start_api(project_case_a(&["pr:resolve"]), BootstrapMode::Auto, true).await;
     let r = ApiRequest {
         number: 408,
@@ -1967,29 +1967,89 @@ async fn a_thread_past_the_page_budget_is_refused_as_unseen_not_as_foreign() {
         ..req("LibOrg/awesome-lib")
     };
     let (code, resp) = post(f.addr, "/pr/resolve", Some(&f.token), &r).await;
-    assert_eq!(code, 403);
-    let err = resp.error.unwrap_or_default();
-    assert!(
-        err.contains("reads no further"),
-        "the refusal says the relay could not see far enough: {err}"
-    );
-    assert!(
-        !err.contains("is not a review conversation on"),
-        "and does not claim the thread belongs elsewhere: {err}"
-    );
-    // The mock's #408 never runs out of pages, so the walk stopped at the budget and not before:
-    // it spent the whole budget and then gave up, rather than reading one page and calling it a day.
-    let rec = common::recorded(&f.recorder);
+    assert_eq!(code, 200, "{:?}", resp.error);
     assert_eq!(
-        reads(&rec).len(),
-        10,
-        "the walk stops at the page budget, having asked for every page of it: {rec:?}"
+        resp.message.unwrap_or_default(),
+        "resolved PRRT_far_down on #408"
     );
-    // still nothing written
+    let rec = common::recorded(&f.recorder);
+    assert!(
+        reads(&rec).is_empty(),
+        "no walk of the conversations: {rec:?}"
+    );
+    assert_eq!(where_asked(&rec), ["PRRT_far_down"]);
+}
+
+/// The thread's own answer is held to the pull request and the repository the caller named:
+/// another pull request of the same repository, a thing that is no thread, and an id GitHub
+/// cannot resolve are each refused as foreign, and nothing is written.
+#[tokio::test]
+async fn a_thread_the_answer_places_elsewhere_is_refused_before_the_mutation() {
+    let f = start_api(project_case_a(&["pr:resolve"]), BootstrapMode::Auto, true).await;
+    for id in [
+        "PRRT_next_door",
+        "PRRT_fork",
+        "IC_a_comment",
+        "PRRT_unknown",
+    ] {
+        let r = ApiRequest {
+            number: 7,
+            thread_id: id.into(),
+            ..req("LibOrg/awesome-lib")
+        };
+        let (code, resp) = post(f.addr, "/pr/resolve", Some(&f.token), &r).await;
+        assert_eq!(code, 403, "{id}");
+        let err = resp.error.unwrap_or_default();
+        assert_eq!(
+            err,
+            format!("thread {id} is not a review conversation on #7")
+        );
+    }
+    let rec = common::recorded(&f.recorder);
     assert!(rec
         .iter()
         .filter_map(|c| c.body.get("query").and_then(|q| q.as_str()))
         .all(|q| !q.starts_with("mutation")));
+}
+
+/// Only "no such node" says the thread is not on this pull request; GitHub's other errors are
+/// passed on as they came, not turned into a refusal that sends the agent looking for a mistake.
+#[tokio::test]
+async fn a_thread_lookup_github_refused_for_another_reason_says_so() {
+    let f = start_api(project_case_a(&["pr:resolve"]), BootstrapMode::Auto, true).await;
+    let r = ApiRequest {
+        number: 7,
+        thread_id: "PRRT_rate_limited".into(),
+        ..req("LibOrg/awesome-lib")
+    };
+    let (code, resp) = post(f.addr, "/pr/resolve", Some(&f.token), &r).await;
+    assert_eq!(code, 502, "{:?}", resp.error);
+    let err = resp.error.unwrap_or_default();
+    assert!(err.contains("API rate limit exceeded"), "{err}");
+    assert!(!err.contains("is not a review conversation"), "{err}");
+    let rec = common::recorded(&f.recorder);
+    assert!(rec
+        .iter()
+        .filter_map(|c| c.body.get("query").and_then(|q| q.as_str()))
+        .all(|q| !q.starts_with("mutation")));
+}
+
+/// The thread ids `pr resolve` asked GitHub to place, in order.
+fn where_asked(rec: &[common::Recorded]) -> Vec<String> {
+    rec.iter()
+        .filter(|c| {
+            c.body
+                .get("query")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|q| q.contains("node(id:$thread)"))
+        })
+        .filter_map(|c| {
+            c.body
+                .pointer("/variables/thread")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect()
 }
 
 /// The regression the outer paging exists for: a conversation that GitHub puts on the second
@@ -2010,25 +2070,10 @@ async fn a_thread_on_the_second_page_is_found_and_resolved() {
         resp.message.unwrap_or_default(),
         "resolved PRRT_page2 on #409"
     );
-
-    // Two reads, and the second one carried the first one's cursor: that is what makes it the
-    // *next* page rather than the same page asked for twice.
+    // #827: the thread is asked where it is; no page of conversations is walked for it
     let rec = common::recorded(&f.recorder);
-    let pages = reads(&rec);
-    assert_eq!(pages.len(), 2, "{rec:?}");
-    assert!(
-        pages[0]
-            .pointer("/variables/after")
-            .is_none_or(serde_json::Value::is_null),
-        "the first page starts from the beginning: {:?}",
-        pages[0]
-    );
-    assert_eq!(
-        pages[1].pointer("/variables/after"),
-        Some(&serde_json::Value::from("CUR_409_1")),
-        "the second page is asked for from where the first one ended: {:?}",
-        pages[1]
-    );
+    assert!(reads(&rec).is_empty(), "{rec:?}");
+    assert_eq!(where_asked(&rec), ["PRRT_page2"]);
 }
 
 /// The walk costs one request when one request is enough. `pr comments` is a read an agent runs
@@ -2044,11 +2089,9 @@ async fn a_pull_request_whose_threads_fit_on_one_page_asks_once() {
     let (code, resp) = post(f.addr, "/pr/resolve", Some(&f.token), &r).await;
     assert_eq!(code, 200, "{:?}", resp.error);
     let rec = common::recorded(&f.recorder);
-    assert_eq!(
-        reads(&rec).len(),
-        1,
-        "a full first page that says there is no next one ends the walk: {rec:?}"
-    );
+    // #827: one question to the thread, then the mutation
+    assert!(reads(&rec).is_empty(), "{rec:?}");
+    assert_eq!(where_asked(&rec), ["PRRT_one"]);
 }
 
 /// The ids have to reach the reader, not only the ownership check: a conversation on the second
@@ -2252,10 +2295,11 @@ async fn one_past_the_limit_says_there_is_more() {
     let (resp, _) = paged_comments(101, 100).await;
     assert_eq!(printed_ids(&resp), (1..=100).collect::<Vec<_>>());
     let msg = resp.message.unwrap_or_default();
+    // 0.3.1's line, then where the rest is (#827)
     assert!(
         msg.ends_with(
             "(more on GitHub: this is the oldest 100 of each kind; read further with --limit, \
-             up to 1000)"
+             up to 1000)\n(the next 100 of each kind: --offset 100)"
         ),
         "{msg}"
     );
@@ -2285,10 +2329,10 @@ async fn the_default_window_is_one_request_and_says_there_is_more() {
     assert_eq!(pages, ["per_page=31&page=1"]);
 }
 
-/// The relay reads no further than `COMMENTS_MAX` of a source, however much is asked for, and
-/// says so in words that do not send the reader to a `--limit` that would not help.
+/// One read takes no more than `COMMENTS_MAX` of a source, however much is asked for, and says
+/// where the rest is: `--offset` reads on from there (#827), so none is out of reach.
 #[tokio::test]
-async fn the_ceiling_is_a_thousand_and_says_it_is_the_relays() {
+async fn a_read_takes_a_thousand_and_says_where_the_rest_is() {
     let (resp, pages) = paged_comments(1001, 5000).await;
     let ids = printed_ids(&resp);
     assert_eq!(ids.len(), 1000);
@@ -2296,7 +2340,7 @@ async fn the_ceiling_is_a_thousand_and_says_it_is_the_relays() {
     let msg = resp.message.unwrap_or_default();
     assert!(
         msg.ends_with(
-            "(more on GitHub: this is the oldest 1000 of each kind, as far as the relay reads)"
+            "(more on GitHub: this is the oldest 1000 of each kind; the next 1000: --offset 1000)"
         ),
         "{msg}"
     );
@@ -2613,7 +2657,8 @@ async fn the_answer_carries_the_window_it_read() {
         Some(CommentPage {
             end: "newest".into(),
             count: 80,
-            more: true
+            more: true,
+            offset: Some(0),
         })
     );
     let (resp, _) = paged_comments(20, 0).await;
@@ -2622,7 +2667,8 @@ async fn the_answer_carries_the_window_it_read() {
         Some(CommentPage {
             end: "oldest".into(),
             count: 30,
-            more: false
+            more: false,
+            offset: Some(0),
         })
     );
 }
@@ -2706,7 +2752,8 @@ async fn a_walk_that_runs_out_says_so() {
         ),
         "{msg}"
     );
-    assert_eq!(threads, 10);
+    // #827: the budget of one request
+    assert_eq!(threads, 30);
 }
 
 /// #414 has all three sources, 150 of each, interleaved. `--last 2` takes the newest two of
