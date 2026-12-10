@@ -161,6 +161,8 @@ pub struct UiView {
     pub env_proxy_username_set: bool,
     /// The credential's state, kept current by `serve`
     pub credential: watch::Receiver<CredentialState>,
+    /// #827: the 24-hour counts of the relay's audit log, kept between requests
+    pub audit_counts: relay_view::AuditCounts,
 }
 
 impl UiView {
@@ -176,6 +178,7 @@ impl UiView {
             env_proxy_username_set: std::env::var("SEKIMORE_UPSTREAM_PROXY_USERNAME")
                 .is_ok_and(|v| !v.is_empty()),
             credential,
+            audit_counts: Default::default(),
         }
     }
 
@@ -216,7 +219,7 @@ fn now() -> f64 {
 }
 
 /// The routes, all `GET`. Their own table: none is the API's.
-pub const ROUTES: [&str; 26] = [
+pub const ROUTES: [&str; 27] = [
     "/",
     "/api/gateway-info",
     "/api/proxy-env",
@@ -229,6 +232,8 @@ pub const ROUTES: [&str; 26] = [
     "/api/proxy-logs",
     "/api/proxy-blocks",
     "/api/blocked-ips",
+    // #827: the live log's older entries
+    "/api/live-logs",
     "/api/domains/allowed",
     "/api/domains/blocked",
     "/api/domains/blocked-actual",
@@ -263,6 +268,7 @@ pub fn route(view: &UiView, req: &Req, now: f64) -> Resp {
         }
     };
     let limit = || http::int_param(req, "limit", 100);
+    let rows_before = || http::before_param(req, "before", logs::RowCursor::parse);
     match req.path.as_str() {
         "/" => Resp {
             headers: vec![(
@@ -277,25 +283,40 @@ pub fn route(view: &UiView, req: &Req, now: f64) -> Resp {
         "/api/i18n" => answer(config_api::i18n(view, req)),
         "/api/stats" => answer(logs::stats(view, now)),
         "/api/cache-stats" => answer(logs::cache_stats(view)),
-        "/api/logs" => match limit() {
-            Ok(l) => answer(logs::logs(view, l)),
-            Err(r) => r,
+        "/api/logs" => match (limit(), rows_before()) {
+            (Ok(l), Ok(b)) => answer(logs::logs(view, l, b)),
+            (Err(r), _) | (_, Err(r)) => r,
         },
-        "/api/firewall-blocks" => match limit() {
-            Ok(l) => answer(logs::firewall_blocks(view, l)),
-            Err(r) => r,
+        "/api/firewall-blocks" => match (limit(), rows_before()) {
+            (Ok(l), Ok(b)) => answer(logs::firewall_blocks(view, l, b)),
+            (Err(r), _) | (_, Err(r)) => r,
         },
-        "/api/proxy-logs" => match limit() {
-            Ok(l) => answer(logs::proxy_logs(view, l, false)),
-            Err(r) => r,
+        "/api/proxy-logs" => match (limit(), rows_before()) {
+            (Ok(l), Ok(b)) => answer(logs::proxy_logs(view, l, false, b)),
+            (Err(r), _) | (_, Err(r)) => r,
         },
-        "/api/proxy-blocks" => match limit() {
-            Ok(l) => answer(logs::proxy_logs(view, l, true)),
-            Err(r) => r,
+        "/api/proxy-blocks" => match (limit(), rows_before()) {
+            (Ok(l), Ok(b)) => answer(logs::proxy_logs(view, l, true, b)),
+            (Err(r), _) | (_, Err(r)) => r,
         },
-        "/api/blocked-ips" => match limit() {
-            Ok(l) => answer(logs::blocked_ips(view, l)),
-            Err(r) => r,
+        "/api/blocked-ips" => match (
+            limit(),
+            http::before_param(req, "offset", logs::offset_cursor),
+        ) {
+            (Ok(l), Ok(o)) => answer(logs::blocked_ips(view, l, o)),
+            (Err(r), _) | (_, Err(r)) => r,
+        },
+        // #827: the live log's older entries, a page at a time
+        "/api/live-logs" => match (
+            http::int_param(req, "limit", i128::from(stream::SNAPSHOT_LIMIT)),
+            http::before_param(req, "before", stream::LiveCursor::parse),
+        ) {
+            (Ok(l), Ok(b)) => answer(stream::older(
+                &view.db_path,
+                l.clamp(1, 1000) as i64,
+                b.at(),
+            )),
+            (Err(r), _) | (_, Err(r)) => r,
         },
         "/api/domains/allowed" => answer(logs::config_list(view, "allow_domains")),
         "/api/domains/blocked" => answer(logs::config_list(view, "block_domains")),
@@ -309,9 +330,12 @@ pub fn route(view: &UiView, req: &Req, now: f64) -> Resp {
         "/api/compose-approvals" => answer(approvals::compose_approvals(view)),
         "/api/config-approval" => answer(config_approval::config_approval(view)),
         agent_bin::META_ROUTE | agent_bin::BINARY_ROUTE => agent_bin::route(&req.path),
-        "/api/relay/audit" => match limit() {
-            Ok(l) => answer(relay_view::audit(view, l, req.param("kind"))),
-            Err(r) => r,
+        "/api/relay/audit" => match (
+            limit(),
+            http::before_param(req, "before", relay_view::audit_cursor),
+        ) {
+            (Ok(l), Ok(b)) => answer(relay_view::audit(view, l, req.param("kind"), b)),
+            (Err(r), _) | (_, Err(r)) => r,
         },
         _ => Resp::not_found(),
     }

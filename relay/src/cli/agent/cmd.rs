@@ -479,7 +479,7 @@ endpoints! {
     }
 }
 
-endpoints! {
+endpoints_root! {
     pub enum IssueCmd {
         Create("/issue/create") = t("agent.issue.create") => {
             #[arg(long, help = t("agent.issue.title"))]
@@ -488,6 +488,12 @@ endpoints! {
             body: String,
             #[arg(long, help = t("agent.issue.labels"))]
             labels: Option<String>,
+            #[arg(long, help = t("agent.issue.create.parent"))]
+            parent: Option<String>,
+        },
+        Sub(_) = t("agent.issue.sub") => {
+            #[command(subcommand)]
+            cmd: SubCmd,
         },
         Comment("/issue/comment") = t("agent.issue.comment") => {
             #[arg(long, help = t("agent.number"))]
@@ -610,6 +616,29 @@ endpoints! {
         Milestone("/issue/milestone") = t("agent.issue.milestone") => {
             #[command(flatten)]
             set: MilestoneSet,
+        },
+    }
+}
+
+endpoints! {
+    pub enum SubCmd {
+        Add("/issue/sub/add") = t("agent.issue.sub.add") => {
+            #[arg(long, help = t("agent.issue.sub.parent"))]
+            number: u64,
+            #[arg(long = "sub", required = true, value_delimiter = ',', help = t("agent.issue.sub.sub"))]
+            sub: Vec<String>,
+        },
+        Remove("/issue/sub/remove") = t("agent.issue.sub.remove") => {
+            #[arg(long, help = t("agent.issue.sub.parent"))]
+            number: u64,
+            #[arg(long = "sub", required = true, value_delimiter = ',', help = t("agent.issue.sub.sub"))]
+            sub: Vec<String>,
+        },
+        List("/issue/sub/list") = t("agent.issue.sub.list") => {
+            #[arg(long, help = t("agent.issue.sub.parent"))]
+            number: u64,
+            #[arg(long, help = t("agent.json"))]
+            json: bool,
         },
     }
 }

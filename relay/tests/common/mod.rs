@@ -100,6 +100,9 @@ pub async fn mock_github() -> (Url, Recorder) {
                             (StatusCode::UNAUTHORIZED, BAD_CREDENTIALS.to_string())
                         } else if wants_sha && path.contains("/commits/") {
                             (StatusCode::OK, RESOLVED_SHA.to_string())
+                        } else if let Some((status, json, l)) = sub_issues(&method, &path, &body) {
+                            link = l;
+                            (status, json.to_string())
                         } else if let Some((json, l)) = paged_listing(&method, &path) {
                             link = l;
                             (StatusCode::OK, json.to_string())
@@ -458,6 +461,173 @@ fn far_thread_comment() -> serde_json::Value {
         "body": "the newest note", "created_at": stamp(1),
         "path": "src/main.rs", "line": 7, "pull_request_review_id": 902,
         "pull_request_url": "https://api.github.example/repos/LibOrg/awesome-lib/pulls/411"})
+}
+
+/// #826: the issues numbered here, in any repository, are the sub-issue fixtures.
+pub const SUB_ISSUE_FIXTURES: std::ops::RangeInclusive<u64> = 900..=999;
+
+/// #826: an issue's REST id in the fixtures. Never its number, so a link sent with the number
+/// instead of the id is caught.
+pub fn fixture_issue_id(repo: &str, number: u64) -> u64 {
+    let base = match repo {
+        "LibOrg/awesome-lib" => 1_000_000,
+        "LibOrg/other-lib" => 2_000_000,
+        _ => 3_000_000,
+    };
+    base + number
+}
+
+/// #826: how many sub-issues each fixture parent has. 901 fills exactly one page of the 30 the
+/// relay asks for, 902 runs to three pages and ends on a short one.
+pub fn fixture_sub_issue_count(parent: u64) -> Option<usize> {
+    match parent {
+        900 => Some(0),
+        901 => Some(30),
+        902 => Some(75),
+        _ => None,
+    }
+}
+
+/// #826: an issue as GitHub's REST answers it (the fields the relay reads, and `id`).
+/// `parent_issue_url` and `sub_issues_summary` are from memory of GitHub's schema, not from a
+/// recorded answer: a check on real GitHub is listed in the pull request.
+fn fixture_issue(repo: &str, number: u64, state: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": fixture_issue_id(repo, number),
+        "node_id": format!("I_{number}"),
+        "number": number,
+        "title": format!("sub {number}"),
+        "state": state,
+        "user": {"login": "alice"},
+        "labels": [], "assignees": [], "comments": 0, "body": "",
+        "repository_url": format!("https://api.github.example/repos/{repo}"),
+        "html_url": format!("https://github.example/{repo}/issues/{number}"),
+    })
+}
+
+/// #826: the sub-issue endpoints, ahead of everything else for the fixture numbers:
+/// `GET /issues/N` (with `id`), `GET …/sub_issues` a page at a time with its `Link` header,
+/// `POST …/sub_issues` and `DELETE …/sub_issue`. #950 is a pull request; #960's sub-issues
+/// answer 404 as a server without them does while #960 itself is there (a pull request's, #950,
+/// answer 404 too); a link to child #970, and any link to parent #971, is refused as GitHub
+/// refuses one for a child that already has a parent; #913 is already a sub-issue of
+/// LibOrg/awesome-lib#900; unlinking #914 answers 404 as a child that is not linked;
+/// #999 does not exist.
+fn sub_issues(
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Option<(StatusCode, serde_json::Value, Option<String>)> {
+    let decoded = percent_decode(path);
+    let p = decoded.split('?').next().unwrap_or(&decoded);
+    let rest = p.strip_prefix("/api/v3/repos/")?;
+    let mut parts = rest.splitn(5, '/');
+    let (owner, name, kind, number) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let tail = parts.next();
+    if kind != "issues" {
+        return None;
+    }
+    let number: u64 = number.parse().ok()?;
+    if !SUB_ISSUE_FIXTURES.contains(&number) {
+        return None;
+    }
+    let repo = format!("{owner}/{name}");
+    let not_found = || {
+        Some((
+            StatusCode::NOT_FOUND,
+            serde_json::json!({"message": "Not Found",
+                "documentation_url": "https://docs.github.com/rest", "status": "404"}),
+            None,
+        ))
+    };
+    if number == 999 {
+        return not_found();
+    }
+    match (method, tail) {
+        ("GET", None) => {
+            let mut iss = fixture_issue(&repo, number, "open");
+            match number {
+                950 => iss["pull_request"] = serde_json::json!({"url": "…"}),
+                910 => {
+                    iss["parent_issue_url"] = serde_json::json!(
+                        "https://api.github.example/repos/LibOrg/other-lib/issues/900"
+                    );
+                    iss["sub_issues_summary"] =
+                        serde_json::json!({"total": 3, "completed": 1, "percent_completed": 33});
+                }
+                911 => {
+                    iss["parent_issue_url"] =
+                        serde_json::json!("https://api.github.example/repos/Other/Secret/issues/5");
+                }
+                913 => {
+                    iss["parent_issue_url"] = serde_json::json!(
+                        "https://api.github.example/repos/LibOrg/awesome-lib/issues/900"
+                    );
+                }
+                _ => {
+                    iss["parent_issue_url"] = serde_json::Value::Null;
+                    iss["sub_issues_summary"] =
+                        serde_json::json!({"total": 0, "completed": 0, "percent_completed": 0});
+                }
+            }
+            Some((StatusCode::OK, iss, None))
+        }
+        (_, Some("sub_issues") | Some("sub_issue")) if number == 960 || number == 950 => {
+            not_found()
+        }
+        ("GET", Some("sub_issues")) => {
+            let all: Vec<serde_json::Value> = match fixture_sub_issue_count(number) {
+                Some(n) => (1..=n as u64)
+                    .map(|i| {
+                        let state = if i % 3 == 0 { "closed" } else { "open" };
+                        fixture_issue(&repo, 10_000 + i, state)
+                    })
+                    .collect(),
+                // the rest hold one child here, one in another of the project's repositories
+                // and one outside the project
+                None => vec![
+                    fixture_issue(&repo, 920, "open"),
+                    fixture_issue("LibOrg/other-lib", 921, "closed"),
+                    fixture_issue("Other/Secret", 5, "open"),
+                ],
+            };
+            let (json, link) = rest_page(&decoded, all, true);
+            Some((StatusCode::OK, json, link))
+        }
+        ("POST", Some("sub_issues"))
+            if number == 971
+                || body["sub_issue_id"]
+                    .as_u64()
+                    .is_some_and(|id| id % 1_000_000 == 970) =>
+        {
+            Some((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({"message": "Validation Failed",
+                "errors": [{"resource": "Issue", "code": "custom", "field": "sub_issue_id",
+                            "message": "Sub issue may only have one parent"}],
+                "documentation_url": "https://docs.github.com/rest/issues/sub-issues#add-sub-issue",
+                "status": "422"}),
+                None,
+            ))
+        }
+        ("POST", Some("sub_issues")) => Some((
+            StatusCode::CREATED,
+            fixture_issue(&repo, number, "open"),
+            None,
+        )),
+        // a child that is not linked: GitHub's 404 for it (from memory; a real check is listed)
+        ("DELETE", Some("sub_issue"))
+            if body["sub_issue_id"]
+                .as_u64()
+                .is_some_and(|id| id % 1_000_000 == 914) =>
+        {
+            not_found()
+        }
+        ("DELETE", Some("sub_issue")) => {
+            Some((StatusCode::OK, fixture_issue(&repo, number, "open"), None))
+        }
+        _ => None,
+    }
 }
 
 /// #778: the listings served a page at a time with their `Link` header, ahead of `canned`.
@@ -986,7 +1156,7 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
     if method == "POST" && p.ends_with("/issues") {
         return (
             StatusCode::CREATED,
-            serde_json::json!({"number": 7, "html_url": "https://github.example/issues/7", "node_id": "I_7"}),
+            serde_json::json!({"id": 7007, "number": 7, "html_url": "https://github.example/issues/7", "node_id": "I_7"}),
         );
     }
     if p == "/api/v3/user" {

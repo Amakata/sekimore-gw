@@ -287,6 +287,11 @@ fn every_answer(ui: SocketAddr) -> Vec<(String, u16, String)> {
             "/api/relay/audit?kind=allowed&limit=1000",
             "/api/relay/audit?kind=blocked",
             "/api/logs?limit=-1",
+            // #827: the pages
+            "/api/relay/audit?kind=blocked&before=",
+            "/api/logs?before=",
+            "/api/live-logs?before=",
+            "/api/blocked-ips?offset=",
             "/api/i18n?lang=ja",
         ]
         .map(String::from),

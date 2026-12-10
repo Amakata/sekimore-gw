@@ -15,6 +15,7 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 
 use super::cfg::{self, int_or, py_get, py_str, truthy, Py, Raised};
+use super::http::{paged, Before};
 use super::json::{obj, Json};
 use super::UiView;
 use crate::policy::{parse_permission, Mode};
@@ -1197,88 +1198,145 @@ fn to_entry(o: &serde_json::Map<String, Value>) -> Py<Option<AuditEntry>> {
     }))
 }
 
-/// `str.splitlines()`: every line boundary Python knows.
-fn splitlines(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let boundary = matches!(
-            c,
-            '\n' | '\r'
-                | '\u{b}'
-                | '\u{c}'
-                | '\u{1c}'
-                | '\u{1d}'
-                | '\u{1e}'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        );
-        if !boundary {
-            continue;
-        }
-        out.push(text.get(start..i).unwrap_or_default());
-        let mut next = i + c.len_utf8();
-        if c == '\r' {
-            if let Some((j, '\n')) = chars.peek().copied() {
-                chars.next();
-                next = j + 1;
+/// How much of the audit log one `/api/relay/audit` request reads at most (#827). A page that
+/// runs out of it is short, and its `next` cursor goes on from where the reading stopped.
+pub const AUDIT_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+/// How much is read at a time, backward.
+const CHUNK: u64 = 64 * 1024;
+/// A line longer than this is skipped, not held in memory. Well under [`AUDIT_SCAN_BYTES`], so
+/// that every request gets past at least one line: a line that fits is read whole within the
+/// budget, and one that does not is left behind.
+const LINE_MAX: usize = 1024 * 1024;
+const _: () = assert!(LINE_MAX as u64 + 2 * CHUNK <= AUDIT_SCAN_BYTES);
+
+/// The lines of a file, newest first, read backward in chunks from an offset (#827). Lines end at
+/// `\n` in the raw bytes, so each one's offset is where it starts in the file: the cursor of the
+/// audit log's pages.
+struct BackLines {
+    file: std::fs::File,
+    /// Where `carry` starts in the file
+    pos: u64,
+    /// The bytes from `pos` up to the start of the last line handed out (its `\n` excluded)
+    carry: Vec<u8>,
+    /// How much of the front of `carry` has not been searched for a `\n` yet
+    fresh: usize,
+    read: u64,
+    budget: Option<u64>,
+    /// Inside a line longer than `LINE_MAX`, which is dropped
+    skipping: bool,
+    /// The budget ran out before the start of the file
+    stopped: bool,
+    done: bool,
+}
+
+impl BackLines {
+    /// The lines that end at or before `end` (the end of the file when None or past it).
+    fn open(path: &Path, end: Option<u64>, budget: Option<u64>) -> Option<BackLines> {
+        let file = std::fs::File::open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        Some(BackLines {
+            file,
+            pos: end.map_or(size, |e| e.min(size)),
+            carry: Vec::new(),
+            fresh: 0,
+            read: 0,
+            budget,
+            skipping: false,
+            stopped: false,
+            done: false,
+        })
+    }
+
+    /// The next older line and the offset it starts at.
+    fn next_line(&mut self) -> Option<(u64, Vec<u8>)> {
+        use std::io::{Read, Seek, SeekFrom};
+        loop {
+            let fresh = self.carry.get(..self.fresh).unwrap_or_default();
+            if let Some(nl) = fresh.iter().rposition(|&b| b == b'\n') {
+                let line = self.carry.split_off(nl + 1);
+                self.carry.truncate(nl);
+                self.fresh = nl;
+                if std::mem::take(&mut self.skipping) {
+                    continue;
+                }
+                return Some((self.pos + nl as u64 + 1, line));
             }
+            self.fresh = 0;
+            if self.done || self.stopped {
+                return None;
+            }
+            if self.pos == 0 {
+                self.done = true;
+                if self.skipping {
+                    return None;
+                }
+                return Some((0, std::mem::take(&mut self.carry)));
+            }
+            if self.carry.len() > LINE_MAX {
+                self.carry.clear();
+                self.skipping = true;
+            }
+            if self.budget.is_some_and(|b| self.read >= b) {
+                self.stopped = true;
+                return None;
+            }
+            let n = CHUNK.min(self.pos);
+            let at = self.pos - n;
+            let mut buf = vec![0; n as usize];
+            if self.file.seek(SeekFrom::Start(at)).is_err()
+                || self.file.read_exact(&mut buf).is_err()
+            {
+                // the file shrank under us: what is left is not a line
+                self.done = true;
+                return None;
+            }
+            buf.extend_from_slice(&self.carry);
+            self.carry = buf;
+            self.fresh = n as usize;
+            self.pos = at;
+            self.read += n;
         }
-        start = next;
     }
-    if start < text.len() {
-        out.push(text.get(start..).unwrap_or_default());
+
+    /// Where the next request goes on from, when the budget ran out before the start of the file.
+    fn resume_at(&self) -> Option<u64> {
+        let at = self.pos + self.carry.len() as u64;
+        (self.stopped && at > 0).then_some(at)
     }
-    out
 }
 
-/// `_tail_lines`: up to `max_lines` lines from the last 4 MiB, the first one dropped when the
-/// read began mid-file.
-fn tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
-    use std::io::{Read, Seek, SeekFrom};
-    const MAX_BYTES: u64 = 4 * 1024 * 1024;
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return vec![];
-    };
-    let Ok(size) = f.metadata().map(|m| m.len()) else {
-        return vec![];
-    };
-    let start = size.saturating_sub(MAX_BYTES);
-    let mut buf = Vec::new();
-    if f.seek(SeekFrom::Start(start)).is_err() || f.read_to_end(&mut buf).is_err() {
-        return vec![];
+/// One audit line as an entry, or None for a line that is not one.
+fn audit_entry(raw: &[u8]) -> Py<Option<AuditEntry>> {
+    let text = String::from_utf8_lossy(raw);
+    let line = py::strip(&text);
+    if line.is_empty() {
+        return Ok(None);
     }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines = splitlines(&text);
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    let skip = lines.len().saturating_sub(max_lines);
-    lines
-        .into_iter()
-        .skip(if max_lines > 0 { skip } else { 0 })
-        .map(String::from)
-        .collect()
+    let Ok(Value::Object(o)) = serde_json::from_str::<Value>(line) else {
+        return Ok(None);
+    };
+    to_entry(&o)
 }
 
-/// `read_audit`: newest first, `kind` = all | allowed | blocked.
-fn read_audit(state_dir: &Path, limit: usize, kind: &str) -> Py<Vec<AuditEntry>> {
-    let raw = tail_lines(
+/// `read_audit`: one page, newest first, `kind` = all | allowed | blocked, of the entries that end
+/// at or before `before`, and where the next page starts (None at the start of the log). The
+/// filter is applied while reading, so a page is short only when the read budget ran out.
+fn read_audit(
+    state_dir: &Path,
+    before: Option<u64>,
+    limit: usize,
+    kind: &str,
+) -> Py<(Vec<AuditEntry>, Option<u64>)> {
+    let Some(mut lines) = BackLines::open(
         &state_dir.join("audit.jsonl"),
-        (limit.saturating_mul(8)).max(400),
-    );
+        before,
+        Some(AUDIT_SCAN_BYTES),
+    ) else {
+        return Ok((vec![], None));
+    };
     let mut out = Vec::new();
-    for line in raw.iter().rev() {
-        let line = py::strip(line);
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(Value::Object(o)) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let Some(entry) = to_entry(&o)? else {
+    while let Some((start, raw)) = lines.next_line() {
+        let Some(entry) = audit_entry(&raw)? else {
             continue;
         };
         if (kind == "allowed" && entry.action != "ALLOWED")
@@ -1288,10 +1346,227 @@ fn read_audit(state_dir: &Path, limit: usize, kind: &str) -> Py<Vec<AuditEntry>>
         }
         out.push(entry);
         if out.len() >= limit {
-            break;
+            return Ok((out, (start > 0).then_some(start)));
         }
     }
-    Ok(out)
+    Ok((out, lines.resume_at()))
+}
+
+/// How much of the audit log one `/api/relay/stats` request reads at most (#827), forward and
+/// backward together. A request that runs out of it answers what it has counted with
+/// `partial: true`, and the next one goes on from there.
+pub const STATS_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The 24-hour counts of the audit log, kept between requests (#827) so that a request reads
+/// only what was appended since the one before it. One request counts at a time; the others wait
+/// for it and then read only what is newer still.
+#[derive(Default)]
+pub struct AuditCounts(std::sync::Mutex<Option<Counted>>);
+
+/// Counts of entries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    allowed: i128,
+    blocked: i128,
+    large: i128,
+    capped: i128,
+}
+
+impl Tally {
+    fn of(e: &AuditEntry) -> Tally {
+        Tally {
+            allowed: i128::from(e.action == "ALLOWED"),
+            blocked: i128::from(e.action == "BLOCKED"),
+            large: i128::from(e.large),
+            capped: i128::from(e.event == "https_upload_capped"),
+        }
+    }
+
+    fn add(&mut self, t: Tally) {
+        self.allowed += t.allowed;
+        self.blocked += t.blocked;
+        self.large += t.large;
+        self.capped += t.capped;
+    }
+}
+
+/// Entries next to each other in the log, in the same second and in time order.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    second: i64,
+    first: f64,
+    last: f64,
+    tally: Tally,
+}
+
+impl Run {
+    fn new(e: &AuditEntry) -> Run {
+        Run {
+            second: e.timestamp.floor() as i64,
+            first: e.timestamp,
+            last: e.timestamp,
+            tally: Tally::of(e),
+        }
+    }
+}
+
+/// What is counted of one file.
+struct Counted {
+    path: PathBuf,
+    /// The file's device and inode: a new file (rotated, replaced) is counted again
+    id: (u64, u64),
+    /// Counted forward up to here, a line start
+    end: u64,
+    /// Where reading backward goes on, until it reaches an entry older than the cutoff or the
+    /// start of the file
+    back: Option<u64>,
+    /// The entries after the last one older than the cutoff, in the order of the log. As
+    /// before #827, the count stops at the newest entry older than the cutoff, to the second.
+    runs: std::collections::VecDeque<Run>,
+}
+
+impl Counted {
+    fn open(path: &Path) -> Option<(std::fs::File, (u64, u64), u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open(path).ok()?;
+        let m = file.metadata().ok()?;
+        Some((file, (m.dev(), m.ino()), m.len()))
+    }
+
+    /// Start on a file: forward from after its last complete line, backward from there.
+    fn start(path: &Path, id: (u64, u64), size: u64) -> Counted {
+        // the last line has no `\n` yet while it is being written: it is counted forward later
+        let end = BackLines::open(path, Some(size), Some(STATS_SCAN_BYTES))
+            .and_then(|mut l| l.next_line())
+            .map_or(size, |(start, _)| start);
+        Counted {
+            path: path.to_path_buf(),
+            id,
+            end,
+            back: Some(end),
+            runs: Default::default(),
+        }
+    }
+
+    /// Drop the runs up to the newest one older than the cutoff; reading backward is then done.
+    fn prune(&mut self, cutoff: f64) {
+        if let Some(i) = self.runs.iter().rposition(|r| r.first < cutoff) {
+            self.runs.drain(..=i);
+            self.back = None;
+        }
+    }
+
+    /// Read backward toward the cutoff with `budget` bytes.
+    fn read_back(&mut self, cutoff: f64, budget: u64) -> Py<()> {
+        let Some(at) = self.back else {
+            return Ok(());
+        };
+        let Some(mut lines) = BackLines::open(&self.path, Some(at), Some(budget)) else {
+            self.back = None;
+            return Ok(());
+        };
+        while let Some((_, raw)) = lines.next_line() {
+            let Some(e) = audit_entry(&raw)? else {
+                continue;
+            };
+            if e.timestamp < cutoff {
+                self.back = None;
+                return Ok(());
+            }
+            match self.runs.front_mut() {
+                Some(r) if r.second == e.timestamp.floor() as i64 && e.timestamp <= r.first => {
+                    r.first = e.timestamp;
+                    r.tally.add(Tally::of(&e));
+                }
+                _ => self.runs.push_front(Run::new(&e)),
+            }
+        }
+        self.back = lines.resume_at();
+        Ok(())
+    }
+
+    /// Read what was appended after `end` with `budget` bytes, whole lines only: how much was
+    /// read, and whether that was all of it.
+    fn read_forward(
+        &mut self,
+        file: &mut std::fs::File,
+        size: u64,
+        budget: u64,
+    ) -> Py<(u64, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let start = self.end;
+        let want = size.saturating_sub(start).min(budget);
+        if want == 0 {
+            return Ok((0, true));
+        }
+        let mut buf = vec![0; want as usize];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+            return Ok((0, true));
+        }
+        let done = start + want >= size;
+        let Some(nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            // a line longer than the budget is passed over; a shorter one is still being written
+            if !done {
+                self.end += want;
+            }
+            return Ok((want, done));
+        };
+        for raw in buf.get(..nl).unwrap_or_default().split(|&b| b == b'\n') {
+            let Some(e) = audit_entry(raw)? else {
+                continue;
+            };
+            match self.runs.back_mut() {
+                Some(r) if r.second == e.timestamp.floor() as i64 && e.timestamp >= r.last => {
+                    r.last = e.timestamp;
+                    r.tally.add(Tally::of(&e));
+                }
+                _ => self.runs.push_back(Run::new(&e)),
+            }
+        }
+        self.end += nl as u64 + 1;
+        Ok((want, done))
+    }
+
+    fn total(&self) -> Tally {
+        let mut t = Tally::default();
+        for r in &self.runs {
+            t.add(r.tally);
+        }
+        t
+    }
+}
+
+impl AuditCounts {
+    /// The counts of the entries after the newest one older than `cutoff`, and whether the
+    /// request ran out of its read budget before it had all of them.
+    fn count(&self, path: &Path, cutoff: f64) -> Py<(Tally, bool)> {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((mut file, id, size)) = Counted::open(path) else {
+            *state = None;
+            return Ok((Tally::default(), false));
+        };
+        let fresh = match &*state {
+            Some(c) => c.path != path || c.id != id || c.end > size,
+            None => true,
+        };
+        if fresh {
+            *state = Some(Counted::start(path, id, size));
+        }
+        let Some(c) = state.as_mut() else {
+            return Ok((Tally::default(), false));
+        };
+        let result = (|| {
+            let (used, done) = c.read_forward(&mut file, size, STATS_SCAN_BYTES / 2)?;
+            c.prune(cutoff);
+            c.read_back(cutoff, STATS_SCAN_BYTES - used)?;
+            Ok((c.total(), !done || c.back.is_some()))
+        })();
+        if result.is_err() {
+            // an entry that cannot be read fails the request, as it always did; start over
+            *state = None;
+        }
+        result
+    }
 }
 
 // ---- the endpoints -----------------------------------------------------------------------------
@@ -1313,14 +1588,31 @@ pub fn tokens(view: &UiView, now: f64) -> Py<Json> {
     Ok(Json::Arr(rows.into_iter().map(|t| t.json).collect()))
 }
 
-/// `GET /api/relay/audit?limit=&kind=`.
-pub fn audit(view: &UiView, limit: i128, kind: Option<&str>) -> Py<Json> {
+/// `GET /api/relay/audit?limit=&kind=&before=`: a page of at most 1000 entries, newest first.
+///
+/// Without `before` the answer is the page as a list, as it always was. With it (#827) the answer
+/// is `{"entries": [...], "next": "<offset>" | null}`: `before=` (empty) starts at the newest
+/// entry, and `before=<next>` gives the page after the last one. `next` is null only at the start
+/// of the log; a page that read [`AUDIT_SCAN_BYTES`] without filling up is short and has a `next`.
+pub fn audit(view: &UiView, limit: i128, kind: Option<&str>, before: Before<u64>) -> Py<Json> {
     let limit = limit.clamp(1, 1000) as usize;
     let kind = kind
         .filter(|k| matches!(*k, "allowed" | "blocked"))
         .unwrap_or("all");
-    let entries = read_audit(&state_dir_of(view)?, limit, kind)?;
-    Ok(Json::Arr(entries.into_iter().map(|e| e.json).collect()))
+    let (entries, next) = read_audit(&state_dir_of(view)?, before.at(), limit, kind)?;
+    let entries = entries.into_iter().map(|e| e.json).collect();
+    Ok(match before {
+        Before::Absent => Json::Arr(entries),
+        _ => paged(entries, next.map(|n| n.to_string())),
+    })
+}
+
+/// An audit cursor: the offset a line starts at.
+pub fn audit_cursor(s: &str) -> Option<u64> {
+    s.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| s.parse().ok())
+        .flatten()
 }
 
 /// `GET /api/relay/stats`: the last 24 hours of the audit log, and the tokens and keys.
@@ -1339,26 +1631,14 @@ pub fn stats(view: &UiView, now: f64) -> Py<Json> {
         ]));
     }
     let sd = PathBuf::from(&cfgv.state_dir);
-    let cutoff = now - 24.0 * 3600.0;
-    let (mut allowed, mut blocked, mut large, mut capped) = (0, 0, 0, 0);
-    for e in read_audit(&sd, 5000, "all")? {
-        if e.timestamp < cutoff {
-            break;
-        }
-        match e.action {
-            "ALLOWED" => allowed += 1,
-            "BLOCKED" => blocked += 1,
-            _ => {}
-        }
-        if e.large {
-            large += 1;
-        }
-        if e.event == "https_upload_capped" {
-            capped += 1;
-        }
-    }
+    // #827: back to the newest entry older than the cutoff, however long the log, reading only
+    // what is new since the request before
+    let (t, partial) = view
+        .audit_counts
+        .count(&sd.join("audit.jsonl"), now - 24.0 * 3600.0)?;
+    let (allowed, blocked, large, capped) = (t.allowed, t.blocked, t.large, t.capped);
     let tokens = read_tokens(&sd, now)?;
-    Ok(obj([
+    let mut out = obj([
         ("enabled", Json::Bool(true)),
         ("allowed", Json::Int(allowed)),
         ("blocked", Json::Int(blocked)),
@@ -1370,7 +1650,12 @@ pub fn stats(view: &UiView, now: f64) -> Py<Json> {
         ("keys", Json::Int(cfgv.authorized_keys.unwrap_or(0))),
         ("large_uploads", Json::Int(large)),
         ("upload_capped", Json::Int(capped)),
-    ]))
+    ]);
+    // only when it is so, so that the answer is otherwise the one it always was
+    if let (true, Json::Obj(fields)) = (partial, &mut out) {
+        fields.push(("partial".into(), Json::Bool(true)));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1484,11 +1769,5 @@ mod tests {
         };
         assert_eq!(recs.len(), 2);
         assert!(matches!(recs.get(1), Some(Record::NotADict)));
-    }
-
-    #[test]
-    fn splitlines_knows_every_boundary() {
-        assert_eq!(splitlines("a\r\nb\rc\u{2028}d\n"), ["a", "b", "c", "d"]);
-        assert_eq!(splitlines("a\n\nb"), ["a", "", "b"]);
     }
 }

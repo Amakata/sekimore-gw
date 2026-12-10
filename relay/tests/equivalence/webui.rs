@@ -325,6 +325,7 @@ impl Comparison for WebUi {
             iptables: m.bin.join("iptables-legacy"),
             env_proxy_username_set: sc["env_username"].as_bool().unwrap_or(false),
             credential: rx,
+            audit_counts: Default::default(),
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let addr = rt.block_on(async {

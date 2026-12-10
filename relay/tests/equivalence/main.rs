@@ -257,9 +257,13 @@ fn read_only_repositories_list_no_writes() {
 
 /// #741 departs from the Web UI's record in the dictionary alone: `/api/i18n` has the Approvals
 /// tab's strings (`tab.approvals`, `approvals.*`), in each language. Every case marked so is the
-/// record with exactly those keys taken out, and every one of them loses some.
+/// record with exactly those keys taken out, and every one of them loses some. #827 adds the
+/// "Load older" / "Show more" buttons (`btn.load_older`, `btn.load_more`) and drops "latest 100"
+/// from the history titles (`relay.access_title`, `relay.block_title`, taken out of the record
+/// too).
 #[test]
 fn the_approvals_tab_adds_only_its_strings() {
+    const CHANGED_827: [&str; 2] = ["relay.access_title", "relay.block_title"];
     fn drop_strings(v: &mut Value, dropped: &mut usize) {
         match v {
             Value::Object(m) => {
@@ -270,12 +274,27 @@ fn the_approvals_tab_adds_only_its_strings() {
                         k != "tab.approvals"
                             && !k.starts_with("approvals.")
                             && !k.starts_with("configapproval.")
+                            && k != "btn.load_older"
+                            && k != "btn.load_more"
+                            && !CHANGED_827.contains(&k.as_str())
                     });
                     *dropped += before - strings.len();
                 }
                 m.values_mut().for_each(|x| drop_strings(x, dropped));
             }
             Value::Array(a) => a.iter_mut().for_each(|x| drop_strings(x, dropped)),
+            _ => {}
+        }
+    }
+    fn drop_changed(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Object(strings)) = m.get_mut("strings") {
+                    strings.retain(|k, _| !CHANGED_827.contains(&k.as_str()));
+                }
+                m.values_mut().for_each(drop_changed);
+            }
+            Value::Array(a) => a.iter_mut().for_each(drop_changed),
             _ => {}
         }
     }
@@ -291,7 +310,9 @@ fn the_approvals_tab_adds_only_its_strings() {
         let mut dropped = 0;
         drop_strings(&mut rust, &mut dropped);
         assert!(dropped > 0, "{}", case.id);
-        let differences = diff(&rust, &record[&case.id]);
+        let mut expected = record[&case.id].clone();
+        drop_changed(&mut expected);
+        let differences = diff(&rust, &expected);
         assert!(differences.is_empty(), "{}: {differences:#?}", case.id);
     }
 }
@@ -304,7 +325,8 @@ fn the_approvals_tab_adds_only_its_strings() {
 /// the page to the one the 0.2 line serves: its tests pin the same hash
 /// (`tests/unit/test_web_ui.py`, `DASHBOARD_SHA256`), but for #652: the page lists
 /// `issue:milestone` and `pr:milestone`, which the 0.2 line does not have, and for #741: the
-/// Approvals tab (#793: with its Configuration section), which it does not have either. The response headers the page gained
+/// Approvals tab (#793: with its Configuration section), which it does not have either, and for
+/// #827: the "Load older" / "Show more" controls of its lists. The response headers the page gained
 /// (`Content-Security-Policy`, `X-Content-Type-Options`, `Referrer-Policy`) are not in the record,
 /// which holds no such header; `webui::tests` checks them.
 #[test]
@@ -312,7 +334,7 @@ fn the_dashboard_departs_only_by_its_page() {
     use sha2::{Digest, Sha256};
     const RECORDED: &str = "2594164411186680f070e391b62d7aad0d3a4ccee5f4c3d0aef2ac21081e68a3";
     const DASHBOARD_SHA256: &str =
-        "8212c32d52cc175f0fccf4ece38a0026bd6faf116233a9a99a1d3bee7c99d353";
+        "0ac147b73413a7ce0f8edf80666eb542710860ce0bd3e91d64400e95fce11a4e";
     let now = hex::encode(Sha256::digest(include_str!(
         "../../src/webui/dashboard.html"
     )));

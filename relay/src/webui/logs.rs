@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 use super::cfg::{self, Py, Raised};
 use super::db::{limit_param, Db, Row, SqlVal};
+use super::http::{paged, Before};
 use super::json::{obj, Json};
 use super::UiView;
 use crate::settings::py;
@@ -111,16 +112,115 @@ pub fn cache_stats(view: &UiView) -> Py<Json> {
     })
 }
 
-/// `GET /api/logs?limit=`: DNS, newest first, without the ignored names.
-pub fn logs(view: &UiView, limit: i128) -> Py<Json> {
+/// Where a page of a log table starts (#827): `<timestamp>,<rowid>` of the last row of the page
+/// before it, in the order `timestamp DESC, rowid DESC`, so rows that share a timestamp are
+/// neither skipped nor repeated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowCursor {
+    pub ts: f64,
+    pub rowid: i64,
+}
+
+impl RowCursor {
+    pub fn parse(s: &str) -> Option<RowCursor> {
+        let (ts, rowid) = s.split_once(',')?;
+        let ts: f64 = ts.parse().ok()?;
+        if !ts.is_finite() {
+            return None;
+        }
+        Some(RowCursor {
+            ts,
+            rowid: rowid.parse().ok()?,
+        })
+    }
+
+    /// The cursor of a row read with its rowid and its timestamp in front.
+    fn of(r: &Row) -> Option<RowCursor> {
+        let SqlVal::Int(rowid) = r.at(0).ok()? else {
+            return None;
+        };
+        Some(RowCursor {
+            ts: r.at(1).ok()?.float().ok()?,
+            rowid: *rowid,
+        })
+    }
+
+    /// `{}` of an f64 is the shortest text that reads back as the same number.
+    pub fn text(&self) -> String {
+        format!("{},{}", self.ts, self.rowid)
+    }
+}
+
+/// The rows of a log list, newest first: `SELECT <columns> FROM <table> [WHERE <filter>]`.
+///
+/// Without `before`, the query is the Python handler's and the answer the bare list. With it
+/// (#827), the answer is a page, `{"entries": [...], "next": "<cursor>" | null}` of
+/// [`page_size`] rows; one row more is read to know whether a next page exists.
+fn log_list(
+    db: &Db,
+    table: &str,
+    columns: &str,
+    filter: Option<&str>,
+    limit: i128,
+    before: Before<RowCursor>,
+    entry: impl Fn(&Row) -> Py<Json>,
+) -> Py<Json> {
+    if before == Before::Absent {
+        let limit = limit_param(limit)?;
+        let filter = filter.map_or(String::new(), |f| format!("WHERE {f} "));
+        let rows = db.rows(
+            &format!("SELECT {columns} FROM {table} {filter}ORDER BY timestamp DESC LIMIT ?"),
+            &[&limit],
+        )?;
+        return rows
+            .iter()
+            .map(entry)
+            .collect::<Py<Vec<_>>>()
+            .map(Json::Arr);
+    }
+    let mut conds: Vec<&str> = filter.into_iter().collect();
+    if before.at().is_some() {
+        conds.push("(timestamp < ?2 OR (timestamp = ?2 AND rowid < ?3))");
+    }
+    let filter = if conds.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {} ", conds.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT rowid, {columns} FROM {table} {filter}ORDER BY timestamp DESC, rowid DESC LIMIT ?1"
+    );
+    let limit = page_size(limit);
+    let fetch = limit + 1;
+    let mut rows = match before.at() {
+        Some(c) => db.rows(&sql, &[&fetch, &c.ts, &c.rowid])?,
+        None => db.rows(&sql, &[&fetch])?,
+    };
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
+    let next = if more {
+        rows.last().and_then(RowCursor::of).map(|c| c.text())
+    } else {
+        None
+    };
+    let entries = rows
+        .into_iter()
+        .map(|r| entry(&Row(r.0.into_iter().skip(1).collect())))
+        .collect::<Py<Vec<_>>>()?;
+    Ok(paged(entries, next))
+}
+
+/// `GET /api/logs?limit=&before=`: DNS, newest first, without the ignored names.
+pub fn logs(view: &UiView, limit: i128, before: Before<RowCursor>) -> Py<Json> {
     let db = Db::open(&view.db_path)?;
-    let rows = db.rows(
-        "SELECT timestamp, client_ip, query_domain, response_ips, status FROM dns_queries \
-         WHERE status != 'ignored' ORDER BY timestamp DESC LIMIT ?",
-        &[&limit_param(limit)?],
-    )?;
-    rows.iter()
-        .map(|r| {
+    log_list(
+        &db,
+        "dns_queries",
+        "timestamp, client_ip, query_domain, response_ips, status",
+        Some("status != 'ignored'"),
+        limit,
+        before,
+        |r| {
             let action = match r.at(4)?.as_str() {
                 Some("allowed") => "ALLOWED",
                 Some("ignored") => "IGNORED",
@@ -137,9 +237,8 @@ pub fn logs(view: &UiView, limit: i128) -> Py<Json> {
                 r.at(2)?.opt_string()?,
                 None,
             ))
-        })
-        .collect::<Py<Vec<Json>>>()
-        .map(Json::Arr)
+        },
+    )
 }
 
 /// The firewall row as the Python handler reshaped it (also the WebSocket's `_fw_entry`).
@@ -180,16 +279,17 @@ pub fn fw_row(src: &SqlVal, dst: &SqlVal, proto: &SqlVal) -> FwRow {
     }
 }
 
-/// `GET /api/firewall-blocks?limit=`.
-pub fn firewall_blocks(view: &UiView, limit: i128) -> Py<Json> {
+/// `GET /api/firewall-blocks?limit=&before=`.
+pub fn firewall_blocks(view: &UiView, limit: i128, before: Before<RowCursor>) -> Py<Json> {
     let db = Db::open(&view.db_path)?;
-    let rows = db.rows(
-        "SELECT timestamp, src_ip, dst_ip, dst_port, protocol FROM firewall_blocks \
-         ORDER BY timestamp DESC LIMIT ?",
-        &[&limit_param(limit)?],
-    )?;
-    rows.iter()
-        .map(|r| {
+    log_list(
+        &db,
+        "firewall_blocks",
+        "timestamp, src_ip, dst_ip, dst_port, protocol",
+        None,
+        limit,
+        before,
+        |r| {
             let fw = fw_row(r.at(1)?, r.at(2)?, r.at(4)?);
             Ok(log_entry(
                 r.at(0)?.float()?,
@@ -201,9 +301,8 @@ pub fn firewall_blocks(view: &UiView, limit: i128) -> Py<Json> {
                 None,
                 Some(fw.reason),
             ))
-        })
-        .collect::<Py<Vec<Json>>>()
-        .map(Json::Arr)
+        },
+    )
 }
 
 /// The reason of a proxy row: `<method> via proxy (<result>)` or
@@ -270,21 +369,23 @@ pub fn proxy_action_reason(r: &Row, blocked_only: bool) -> Py<(&'static str, Str
     Ok((action, reason))
 }
 
-/// `GET /api/proxy-logs?limit=` and `GET /api/proxy-blocks?limit=` (the blocked rows only).
-pub fn proxy_logs(view: &UiView, limit: i128, blocked_only: bool) -> Py<Json> {
+/// `GET /api/proxy-logs?limit=&before=` and `GET /api/proxy-blocks?limit=&before=` (the blocked
+/// rows only).
+pub fn proxy_logs(
+    view: &UiView,
+    limit: i128,
+    blocked_only: bool,
+    before: Before<RowCursor>,
+) -> Py<Json> {
     let db = Db::open(&view.db_path)?;
-    let filter = if blocked_only {
-        "WHERE action = 'blocked' "
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SELECT {} FROM proxy_logs {filter}ORDER BY timestamp DESC LIMIT ?",
-        proxy_columns(&db)
-    );
-    let rows = db.rows(&sql, &[&limit_param(limit)?])?;
-    rows.iter()
-        .map(|r| {
+    log_list(
+        &db,
+        "proxy_logs",
+        proxy_columns(&db),
+        blocked_only.then_some("action = 'blocked'"),
+        limit,
+        before,
+        |r| {
             let (action, reason) = proxy_action_reason(r, blocked_only)?;
             Ok(log_entry(
                 r.at(0)?.float()?,
@@ -296,23 +397,47 @@ pub fn proxy_logs(view: &UiView, limit: i128, blocked_only: bool) -> Py<Json> {
                 r.at(3)?.opt_string()?,
                 Some(reason),
             ))
-        })
-        .collect::<Py<Vec<Json>>>()
-        .map(Json::Arr)
+        },
+    )
 }
 
-/// `GET /api/blocked-ips?limit=`.
-pub fn blocked_ips(view: &UiView, limit: i128) -> Py<Json> {
-    let db = Db::open(&view.db_path)?;
-    let rows = db.rows(
-        "SELECT dst_ip, COUNT(*) as block_count, MAX(timestamp) as last_blocked, \
+/// The rows of a page (#827): 1 to 1000. Each request stays bounded; `next` reaches the rest.
+fn page_size(limit: i128) -> i64 {
+    limit.clamp(1, 1000) as i64
+}
+
+/// An `offset` of `/api/blocked-ips` (#827): a count of addresses.
+pub fn offset_cursor(s: &str) -> Option<i64> {
+    s.parse().ok().filter(|n: &i64| *n >= 0)
+}
+
+/// `GET /api/blocked-ips?limit=&offset=`: the addresses, most blocked first.
+///
+/// Without `offset`, the Python handler's query and its bare list. With it (#827), a page,
+/// `{"entries": [...], "next": "<offset>" | null}` (`offset=` is the first), in the order
+/// `block_count DESC, dst_ip` so that the pages neither skip nor repeat an address.
+pub fn blocked_ips(view: &UiView, limit: i128, offset: Before<i64>) -> Py<Json> {
+    const SELECT: &str = "SELECT dst_ip, COUNT(*) as block_count, MAX(timestamp) as last_blocked, \
          GROUP_CONCAT(DISTINCT dst_port) as ports, GROUP_CONCAT(DISTINCT protocol) as protocols \
          FROM firewall_blocks \
          WHERE dst_ip IS NOT NULL AND dst_ip != 'blocked' AND dst_ip != 'unknown' AND dst_ip != '' \
-         GROUP BY dst_ip ORDER BY block_count DESC LIMIT ?",
-        &[&limit_param(limit)?],
-    )?;
-    rows.iter()
+         GROUP BY dst_ip";
+    let db = Db::open(&view.db_path)?;
+    let (rows, next) = if offset == Before::Absent {
+        let limit = limit_param(limit)?;
+        let sql = format!("{SELECT} ORDER BY block_count DESC LIMIT ?");
+        (db.rows(&sql, &[&limit])?, None)
+    } else {
+        let from = offset.at().unwrap_or(0);
+        let sql = format!("{SELECT} ORDER BY block_count DESC, dst_ip LIMIT ? OFFSET ?");
+        let limit = page_size(limit);
+        let mut rows = db.rows(&sql, &[&(limit + 1), &from])?;
+        let more = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        (rows, more.then(|| from.saturating_add(limit).to_string()))
+    };
+    let entries = rows
+        .iter()
         .map(|r| {
             let mut ports: BTreeSet<i128> = BTreeSet::new();
             let ports_v = r.at(3)?;
@@ -350,8 +475,12 @@ pub fn blocked_ips(view: &UiView, limit: i128) -> Py<Json> {
                 ),
             ]))
         })
-        .collect::<Py<Vec<Json>>>()
-        .map(Json::Arr)
+        .collect::<Py<Vec<Json>>>()?;
+    Ok(if offset == Before::Absent {
+        Json::Arr(entries)
+    } else {
+        paged(entries, next)
+    })
 }
 
 /// A `GROUP_CONCAT` result, which is text whenever it is not NULL.

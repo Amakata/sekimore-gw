@@ -548,6 +548,8 @@ Dev Containers 構成では、`sgw tokens` / `sgw revoke-project` / `sgw audit` 
 curl -s http://sekimore-gw:8080/api/config | jq '.proxy, .squid.config_text'
 # 関所が拒否した理由
 curl -s http://sekimore-gw:8080/api/relay/audit | jq '.[0:5]'
+# さらに古いもの: before= は {entries, next} を返す。next を before= に渡して null まで辿る
+curl -s 'http://sekimore-gw:8080/api/relay/audit?kind=blocked&before=' | jq '.entries[0:5], .next'
 # Squid の経路（dev はゲートウェイから HTTP_PROXY を受け取ります。-x は環境によらず Squid を指定します）
 curl -x http://sekimore-gw:3128 -sSI http://deb.debian.org/debian/dists/stable/Release | grep -i via
 # 関所自身の経路: 443 はプロキシを指定しなくても関所に向きます
