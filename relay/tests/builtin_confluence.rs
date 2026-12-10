@@ -1021,9 +1021,10 @@ domain_handlers:
   github.com: {{ handler: github }}
   {HOST}: {{ handler: https-relay }}
 relay:
+  plugin_socket_root: {root}
   sidecars:
     confluence:
-      builtin: confluence
+      plugin: confluence
       socket: {}
       resources: [confluence]
       host: {HOST}
@@ -1040,7 +1041,12 @@ relay:
       allow: [pr:create]
 {targets}"#,
         sock.display(),
-        dep.word()
+        dep.word(),
+        root = sock
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(sock)
+            .display(),
     )
 }
 
@@ -1125,7 +1131,8 @@ async fn start_any(
     let kept = kept.map(|(p, t, at_start)| (p.to_path_buf(), t, at_start));
     let at_start = kept.as_ref().is_some_and(|k| k.2);
     let tmp = tempfile::tempdir().unwrap();
-    let sock: PathBuf = tmp.path().join("confluence.sock");
+    let sock: PathBuf = tmp.path().join("confluence/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let mut site = site();
     site.prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
     site.dc = dep == Dep::DataCenter;
@@ -2002,7 +2009,7 @@ async fn data_center_under_a_context_path_is_called_there() {
 
 #[tokio::test]
 async fn the_configuration_is_held_to_the_deployment() {
-    let sock = Path::new("/run/s/confluence.sock");
+    let sock = Path::new("/run/s/confluence/plugin.sock");
     for (from, to, says) in [
         (
             "deployment: cloud",
@@ -5173,7 +5180,7 @@ async fn a_tree_gives_each_page_s_title_path() {
 /// #717: what a tree's YAML becomes: a number is an id, anything else a number is not.
 #[test]
 fn a_tree_s_yaml_number_is_an_id_and_a_string_a_title() {
-    let sock = Path::new("/run/s/confluence.sock");
+    let sock = Path::new("/run/s/confluence/plugin.sock");
     let with = |trees: &str| -> Result<(), String> {
         sekimore_relay::config::parse(
             Path::new("t.yml"),

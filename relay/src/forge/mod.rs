@@ -17,6 +17,7 @@
 pub mod builtin;
 pub mod command;
 pub mod github;
+pub mod schema;
 pub mod sidecar;
 pub mod slice;
 pub mod target;

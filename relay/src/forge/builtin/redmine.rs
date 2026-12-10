@@ -1878,6 +1878,22 @@ impl Builtin for Redmine {
         vec![API_KEY]
     }
 
+    fn target_schema(&self) -> Option<Value> {
+        Some(super::closed_schema(
+            &[
+                ("project", json!({"type": ["string", "number"]})),
+                ("subprojects", super::flag_schema()),
+                ("exclude", super::names_schema()),
+                (
+                    "transitions",
+                    json!({"type": "object", "additionalProperties": super::names_schema()}),
+                ),
+                ("fields", super::names_schema()),
+            ],
+            &["project"],
+        ))
+    }
+
     fn scope_rule(
         &self,
         settings: &Map<String, Value>,

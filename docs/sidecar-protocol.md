@@ -157,6 +157,8 @@ Who the sidecar is and what it offers.
 | `protocol` | yes | The protocol version it speaks ([above](#protocol-version)). Without it: [0.3.0](#compatibility-rule) |
 | `features` | no | The optional features it has: `targets` ([Targets](#targets)) |
 | `resources` | yes | The resources its permissions use |
+| `config_schema` | no | A plugin's: the schema of its instance's settings ([Settings schemas](#settings-schemas)) |
+| `target_schema` | no | A plugin's: the schema of a target's settings |
 | `about` | no | One line for the sidecar's entry in `sgw-agent --help`. Without it, the entry lists the commands |
 | `guide` | yes | How to use it, for the agent ([below](#writing-the-guide)) |
 | `commands` | no | The commands |
@@ -611,6 +613,58 @@ gateway from before `plugin:`, and refuses a second instance of a kind there.
 ```sh
 sgw plugin install jira --as jira-legacy
 ```
+
+### Settings schemas
+
+A plugin publishes the shape of its settings in its describe (#743), so it can add a setting
+without an update of the gateway or of sgw, and a settings form can be drawn from it:
+
+- `config_schema`: `relay.sidecars.<name>` without the gateway's own keys (`plugin`, `builtin`,
+  `socket`, `resources`, `redact`), with `credentials` as written (references, never values);
+- `target_schema`: a target's keys but `allow` / `deny`.
+
+They are JSON Schema 2020-12, in a subset the gateway reads whole:
+
+| Keywords | |
+|---|---|
+| `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const` | |
+| `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`, `uniqueItems` | `pattern` is unanchored, as JSON Schema's |
+| `if` / `then` / `else`, `allOf` | credentials by deployment |
+| `title`, `description`, `default`, `examples`, `$schema`, `$comment` | not checked |
+| `x-sekimore-host: true` | the string is a host the plugin reaches: it has to be an `https-relay` domain. Beside `type: string`, and not inside `if` |
+| `x-sekimore-secret: true` | a credential (under `/properties/credentials/`, whose value in `config.yml` is a reference to the secret store); anywhere else, and in a `target_schema`, it refuses the schema: the operator would write the secret into `config.yml`, which dev reads |
+| `x-sekimore-title: {ja: …}` | for a settings form; not checked |
+
+A schema with any other keyword, a schema whose top is not `type: object`, an object (`type:
+object`, `properties` or `required`) that does not state `additionalProperties`, or
+`x-sekimore-host` on anything but `type: string` refuses the plugin: a constraint the gateway
+ignored, or a key it took without knowing it, would let through what the plugin meant to refuse.
+`pattern` is Rust regex syntax (close to ECMA-262 for common patterns; `\d` matches any Unicode
+digit); `enum` and `const` compare JSON values exactly (`1` is not `1.0`).
+
+When a `plugin:` instance connects, the gateway holds its settings to `config_schema` and each of
+its targets to `target_schema`. A failure refuses it (503, `sidecar_refused`) with where and whose
+schema, and `sgw check` says it on the plugin's line:
+
+```
+sidecar jira-legacy: error — the jira-legacy sidecar is not connected: relay.sidecars.jira-legacy: /deployment: "server" is not one of "cloud", "datacenter" (the schema jira-legacy 0.3.2 publishes)
+```
+
+- What the gateway knows (`host`, `deployment`, `credentials`, …, and a built-in kind's targets)
+  is still checked when `config.yml` is loaded, as for `builtin:`. A key it does not know is taken
+  for a `plugin:` instance only, kept as written, held to the schema, and sent with each call in
+  `service`. On `builtin:` or a sidecar of one's own it refuses the configuration, as before.
+- A plugin that publishes no `config_schema` (one from before 0.3.2-beta.12) is connected as
+  before, unless the instance has a key the gateway does not know: that cannot be checked, and
+  refuses it.
+- A target's settings are still turned into the rule by the gateway's own code for the kind, so a
+  new target setting needs a gateway update until a plugin makes its rules (`POST /rule`).
+- The built-ins publish both schemas.
+- `config.yml` is approved on the host (#793): a plugin's own setting is a line of the diff like
+  any other.
+
+The gateway image says what it speaks in its labels, read without running it:
+`io.sekimore.protocols=1`, `io.sekimore.features=targets`.
 
 **`host` is reachable from dev too.** An `https-relay` domain resolves to the gateway for every
 container, and the 443 passthrough forwards dev's TLS to it as it does the sidecar's (SNI check,

@@ -3482,6 +3482,23 @@ impl Builtin for Jira {
         }
     }
 
+    fn target_schema(&self) -> Option<Value> {
+        let props: Vec<(&str, Value)> = SETTINGS
+            .iter()
+            .map(|k| {
+                (
+                    *k,
+                    if *k == "project" {
+                        json!({"type": ["string", "number"]})
+                    } else {
+                        super::names_schema()
+                    },
+                )
+            })
+            .collect();
+        Some(super::closed_schema(&props, &["project"]))
+    }
+
     fn scope_rule(
         &self,
         settings: &Map<String, Value>,

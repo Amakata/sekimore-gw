@@ -143,6 +143,11 @@ pub trait Builtin: Send + Sync + 'static {
     }
     /// The names under `relay.sidecars.<name>.credentials` it needs, for a deployment
     fn credentials(&self, deployment: Option<&str>) -> Vec<&'static str>;
+    /// #743: the shape of a target's settings, as JSON Schema ([`crate::forge::schema`]),
+    /// published in the describe. Its rule ([`Builtin::scope_rule`]) still checks what they mean
+    fn target_schema(&self) -> Option<Value> {
+        None
+    }
     /// The gateway's side: the rule an item is held to on a target with these settings, for a
     /// command needing `permission`. Also how a target's settings are checked when `config.yml`
     /// is loaded: an error here stops the configuration
@@ -336,6 +341,22 @@ pub struct ServiceSettings {
     /// #718: `relay.sidecars.<name>.rate`. `None`: [`pace::DEFAULT`]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<pace::Rate>,
+    /// #743: a plugin's settings this gateway does not know, as written (`relay.sidecars.<name>`,
+    /// held to the plugin's `config_schema`). A kind reads what it knows of them
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
+}
+
+impl ServiceSettings {
+    /// The settings the gateway knows, as JSON, without [`ServiceSettings::extra`].
+    pub fn known(&self) -> Map<String, Value> {
+        let mut s = self.clone();
+        s.extra = Map::new();
+        match serde_json::to_value(s) {
+            Ok(Value::Object(m)) => m,
+            _ => Map::new(),
+        }
+    }
 }
 
 impl ServiceSettings {
@@ -879,6 +900,127 @@ async fn read_capped(
     }
 }
 
+/// #743: the schema of a kind's instance settings, from what the kind says it needs: its host
+/// and path, deployment, credentials by deployment, and the settings every kind has.
+pub fn config_schema(b: &dyn Builtin) -> Value {
+    let mut props = Map::new();
+    let mut required: Vec<&str> = Vec::new();
+    if b.needs_host() {
+        props.insert(
+            "host".into(),
+            serde_json::json!({"type": "string", "minLength": 1, crate::forge::schema::HOST: true,
+                "title": "Host", "description": "The service's host name: an https-relay domain"}),
+        );
+        props.insert(
+            "path".into(),
+            serde_json::json!({"type": "string", "pattern": "^/", "title": "Context path"}),
+        );
+        required.push("host");
+    }
+    let deployments = b.deployments();
+    if !deployments.is_empty() {
+        props.insert(
+            "deployment".into(),
+            serde_json::json!({"enum": deployments, "title": "Deployment"}),
+        );
+        required.push("deployment");
+    }
+    props.insert(
+        "timezone".into(),
+        serde_json::json!({"type": "string", "title": "Time zone"}),
+    );
+    props.insert(
+        "attachment_max".into(),
+        serde_json::json!({"type": "integer", "minimum": 1, "maximum": attachment::MAX_MAX,
+            "title": "Largest attachment, bytes"}),
+    );
+    props.insert(
+        "rate".into(),
+        serde_json::json!({"type": "object", "additionalProperties": false,
+        "required": ["per_second", "burst"],
+        "properties": {
+            "per_second": {"type": "number", "minimum": 0.1, "maximum": 1000},
+            "burst": {"type": "integer", "minimum": 1, "maximum": 10000}
+        }}),
+    );
+    let creds = |names: Vec<&str>| {
+        let p: Map<String, Value> = names
+            .iter()
+            .map(|n| {
+                (
+                    n.to_string(),
+                    serde_json::json!({"type": "string", "x-sekimore-secret": true}),
+                )
+            })
+            .collect();
+        serde_json::json!({"type": "object", "additionalProperties": false,
+            "required": names, "properties": p})
+    };
+    let mut all = Vec::new();
+    if deployments.is_empty() {
+        let names = b.credentials(None);
+        if !names.is_empty() {
+            props.insert("credentials".into(), creds(names));
+            required.push("credentials");
+        }
+    } else {
+        let mut every: Vec<&str> = deployments
+            .iter()
+            .flat_map(|d| b.credentials(Some(d)))
+            .collect();
+        every.sort_unstable();
+        every.dedup();
+        props.insert(
+            "credentials".into(),
+            serde_json::json!({"type": "object", "additionalProperties": false,
+                "properties": every.iter().map(|n| (n.to_string(),
+                    serde_json::json!({"type": "string", "x-sekimore-secret": true})))
+                    .collect::<Map<String, Value>>()}),
+        );
+        required.push("credentials");
+        for d in deployments {
+            all.push(serde_json::json!({
+                "if": {"required": ["deployment"], "additionalProperties": true,
+                    "properties": {"deployment": {"const": d}}},
+                "then": {"additionalProperties": true,
+                    "properties": {"credentials": creds(b.credentials(Some(d)))}}
+            }));
+        }
+    }
+    let mut s = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": required,
+        "properties": props,
+    });
+    if !all.is_empty() {
+        s["allOf"] = Value::Array(all);
+    }
+    s
+}
+
+/// #743: a target setting that is a list of names (or one name), as `target::string_list`
+/// reads it.
+pub fn names_schema() -> Value {
+    serde_json::json!({"type": ["string", "array", "null"], "items": {"type": ["string", "number"]}})
+}
+
+/// #743: a target setting that is `true` or `false`.
+pub fn flag_schema() -> Value {
+    serde_json::json!({"type": ["boolean", "null"]})
+}
+
+/// #743: an object of these settings and no other, `required` among them.
+pub fn closed_schema(props: &[(&str, Value)], required: &[&str]) -> Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": required,
+        "properties": props.iter().map(|(k, v)| (k.to_string(), v.clone()))
+            .collect::<Map<String, Value>>(),
+    })
+}
+
 /// The paragraphs every built-in's guide ends with. `has_files`: a command returns a file
 /// ([`CommandSpec::file`]).
 pub fn guide_footer(name: &str, has_targets: bool, has_files: bool) -> String {
@@ -976,6 +1118,8 @@ fn described(b: &dyn Builtin, name: &str) -> Describe {
         protocol: PROTOCOLS.last().copied(),
         features: vec![FEATURE.to_string()],
         resources: b.resources().iter().map(|s| s.to_string()).collect(),
+        config_schema: Some(config_schema(b)),
+        target_schema: b.target_schema(),
         about: b.about().to_string(),
         guide: format!(
             "{}{}",
@@ -1322,6 +1466,9 @@ mod tests {
             let b = kind(k).unwrap();
             assert_eq!(b.kind(), *k);
             let d = describe(b, "anyname");
+            // #743: both schemas are in the subset the gateway reads
+            crate::forge::schema::check(d.config_schema.as_ref().unwrap()).unwrap();
+            crate::forge::schema::check_target(d.target_schema.as_ref().expect(k)).unwrap();
             let declared: Vec<String> = b.resources().iter().map(|s| s.to_string()).collect();
             crate::forge::command::check_describe_for(&d, "anyname", &declared, Some(*k)).unwrap();
             assert!(d.guide.contains("untrusted"), "{}", d.guide);
@@ -1337,6 +1484,66 @@ mod tests {
         }
     }
 
+    /// #743: what each kind's schemas say is what its configuration check takes: the forms its
+    /// documentation writes pass, and a misspelt key does not. (The meaning — an identifier's
+    /// case, a field that cannot be updated — is the rule's to check.)
+    #[test]
+    fn each_kind_s_schemas_take_what_its_configuration_takes() {
+        use crate::forge::schema::validate;
+        use serde_json::json;
+        let cases: [(&str, Value, Value, &str); 3] = [
+            (
+                "redmine",
+                json!({"host": "r.example", "credentials": {"api_key": "{r/k}"}, "rate": {"per_second": 5, "burst": 10}}),
+                json!({"project": "ops", "subprojects": true, "exclude": ["ops-secret"],
+                    "transitions": {"New": ["In Progress"], "*": "Closed", "1": ["2"]},
+                    "fields": ["subject", "cf_3"]}),
+                "exlude",
+            ),
+            (
+                "jira",
+                json!({"host": "j.example", "deployment": "datacenter", "path": "/jira",
+                    "credentials": {"token": "{j/t}"}, "timezone": "Asia/Tokyo", "attachment_max": 1000}),
+                json!({"project": "OPS", "read_exclude_labels": "secret", "write_types": [10002, "Bug"],
+                    "transitions": ["Done"], "fields": ["summary"], "create_types": ["Task"], "read_fields": ["Sprint"]}),
+                "read_exlude_labels",
+            ),
+            (
+                "confluence",
+                json!({"host": "c.example", "deployment": "cloud",
+                    "credentials": {"email": "{c/e}", "api_token": "{c/t}"}}),
+                json!({"space": "HB", "read": {"trees": [10, "Guide"], "exclude": {"trees": 11, "labels": ["secret"]}},
+                    "write": {"trees": [40], "own_pages_only": true, "labels": "draft"},
+                    "body": {"allow": ["*"], "mermaid": {"macro": "mermaid-cloud"}}}),
+                "writ",
+            ),
+        ];
+        for (k, config, target, misspelt) in cases {
+            let d = describe(kind(k).unwrap(), k);
+            let (cs, ts) = (d.config_schema.unwrap(), d.target_schema.unwrap());
+            validate(&cs, &config).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+            validate(&ts, &target).unwrap_or_else(|e| panic!("{k}: {e:?}"));
+            let mut bad = target.as_object().unwrap().clone();
+            bad.insert(misspelt.into(), json!(1));
+            assert!(validate(&ts, &Value::Object(bad)).is_err(), "{k}");
+        }
+        // credentials follow the deployment
+        let jira = describe(kind("jira").unwrap(), "jira")
+            .config_schema
+            .unwrap();
+        let wrong = serde_json::json!({"host": "j", "deployment": "datacenter",
+            "credentials": {"email": "{e}", "api_token": "{t}"}});
+        let e = validate(&jira, &wrong).unwrap_err();
+        assert!(
+            e.iter().any(|x| x.contains("\"token\" is required")),
+            "{e:?}"
+        );
+        assert!(
+            e.iter()
+                .any(|x| x.contains("/credentials/email: \"email\" is not a setting here")),
+            "{e:?}"
+        );
+    }
     /// #743: an instance serves the resource the gateway configures it with: its permissions and
     /// guide say it, and the gateway's check holds. Anything but one word keeps the kind's.
     #[test]
@@ -1425,6 +1632,7 @@ mod tests {
             timezone: None,
             attachment_max: None,
             rate: None,
+            extra: Map::new(),
         };
         assert_eq!(
             serde_json::to_string(&s).unwrap(),

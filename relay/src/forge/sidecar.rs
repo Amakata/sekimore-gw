@@ -317,6 +317,13 @@ pub struct Describe {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
     pub resources: Vec<String>,
+    /// #743: the schema of the instance's settings (`relay.sidecars.<name>`, the gateway's keys
+    /// aside), JSON Schema in the subset [`super::schema`] reads. A plugin's only
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_schema: Option<serde_json::Value>,
+    /// #743: the schema of a target's settings (its keys but `allow` / `deny`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_schema: Option<serde_json::Value>,
     /// #480: one line for the sidecar's entry in `sgw-agent --help`. Optional; without it the CLI
     /// lists the sidecar's commands there
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -775,6 +782,8 @@ impl Sidecar {
             ]
             .map(String::from)
             .to_vec(),
+            config_schema: None,
+            target_schema: None,
             about: String::new(),
             guide: "GitHub: pull requests, issues, CI, releases, Projects v2, search and Dependabot alerts; see `sgw-agent guide`.".into(),
             commands: Vec::new(),
@@ -1081,6 +1090,20 @@ pub async fn run(listener: tokio::net::UnixListener, sidecar: Arc<Sidecar>) -> a
 
 #[cfg(test)]
 mod tests {
+
+    /// #743: the gateway image's labels say the protocols and features this code speaks.
+    #[test]
+    fn the_image_labels_say_the_protocols_and_features() {
+        use super::{joined, FEATURES, PROTOCOLS};
+        let dockerfile =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../Dockerfile")).unwrap();
+        let want = format!(
+            "LABEL io.sekimore.protocols=\"{}\" io.sekimore.features=\"{}\"",
+            joined(PROTOCOLS),
+            joined(FEATURES)
+        );
+        assert!(dockerfile.lines().any(|l| l == want), "{want}");
+    }
 
     /// #730: a gateway before the cap was handed over sends no `response_cap`; it still reads,
     /// and the sidecar keeps its default. A gateway with it sends the number.

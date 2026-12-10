@@ -162,6 +162,17 @@ impl Builtin for Echo {
         Vec::new()
     }
 
+    fn target_schema(&self) -> Option<Value> {
+        Some(super::closed_schema(
+            &[
+                ("space", json!({"type": ["string", "number"]})),
+                ("subtree", super::flag_schema()),
+                ("exclude", super::names_schema()),
+            ],
+            &["space"],
+        ))
+    }
+
     fn scope_rule(
         &self,
         settings: &Map<String, Value>,

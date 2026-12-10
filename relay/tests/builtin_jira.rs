@@ -735,9 +735,10 @@ domain_handlers:
   github.com: {{ handler: github }}
   {HOST}: {{ handler: https-relay }}
 relay:
+  plugin_socket_root: {root}
   sidecars:
     jira:
-      builtin: jira
+      plugin: jira
       socket: {}
       resources: [jira]
       host: {HOST}
@@ -752,7 +753,12 @@ relay:
     permissions:
       allow: [pr:create]
 {TARGETS}{extra}"#,
-        sock.display()
+        sock.display(),
+        root = sock
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(sock)
+            .display()
     )
 }
 
@@ -777,7 +783,8 @@ async fn start_with(cloud: bool, under: Option<(&str, &str)>, extra: &str) -> Ru
     jira.lock().unwrap().prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
     let addr = serve_mock(jira.clone(), cloud).await;
     let tmp = tempfile::tempdir().unwrap();
-    let sock: PathBuf = tmp.path().join("jira.sock");
+    let sock: PathBuf = tmp.path().join("jira/plugin.sock");
+    std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let listener = sekimore_relay::forge::sidecar::bind(&sock).unwrap();
     let server = Arc::new(
         Server::new(
@@ -1480,7 +1487,7 @@ async fn each_permission_is_its_own() {
 
 #[tokio::test]
 async fn a_jira_configuration_is_checked_when_it_is_loaded() {
-    let sock = Path::new("/run/s/jira.sock");
+    let sock = Path::new("/run/s/jira/plugin.sock");
     for (from, to, says) in [
         (
             "deployment: cloud",
