@@ -410,6 +410,8 @@ endpoints! {
             draft: bool,
             #[arg(long, help = t("agent.pr.list.no_draft"))]
             no_draft: bool,
+            #[command(flatten)]
+            pages: Box<Pages>,
         },
         Milestone("/issue/milestone") = t("agent.pr.milestone") => {
             #[command(flatten)]

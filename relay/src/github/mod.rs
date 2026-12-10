@@ -90,14 +90,14 @@ pub enum CommentWindow {
 /// 0.2.59: review conversations read per `reviewThreads` query. GitHub's own maximum for the
 /// connection, and not derived from a caller's comment limit: the two count different things.
 const THREADS_PER_PAGE: u32 = 100;
-/// 0.2.59: how many such pages are walked. A pull request with more than a hundred review
-/// conversations is ordinary, not an edge case, and a conversation the relay never read is one
-/// the agent cannot settle — so the read follows the cursor instead of stopping at the first
-/// page. 100 × 10 = 1000 conversations, the same shape as `PR_FILES_PAGES`, and far past any
-/// review still being worked through one thread at a time. It costs nothing in the usual case:
-/// the walk ends as soon as a page says there is no next one, so a pull request whose
-/// conversations fit on one page is still one request.
-const THREADS_PAGES: u32 = 10;
+/// 0.2.59: how many such pages `pr comments` walks to join thread ids onto its line comments.
+/// It costs nothing in the usual case: the walk ends as soon as a page says there is no next
+/// one, so a pull request whose conversations fit on one page is still one request.
+///
+/// #827: a budget of one request, with the clock of [`paging::Budget`], not a count of the
+/// conversations: `pr resolve` asks the thread itself which pull request it is on and walks
+/// nothing, and a comment shown without its thread id says so.
+const THREADS_PAGES: u32 = paging::WALK_PAGES;
 
 #[derive(Debug)]
 pub enum GhError {
@@ -683,8 +683,23 @@ impl ListFilter {
     }
 }
 
-/// #652: how many pull requests a filtered `pr list` reads at most, as the board's `--all` does.
-pub const PR_SCAN_CAP: usize = 1000;
+/// #827: upstream pages one filtered `pr list` page reads (of [`PR_PAGE`]), before it hands back
+/// the cursor of where it stopped. Not a count of the listing: the next page reads on from there.
+const PR_SCAN_PAGES: u32 = 20;
+
+/// #827: a page of `pr list`.
+#[derive(Debug, Default)]
+pub struct PrPage {
+    pub items: Vec<PrBrief>,
+    /// What `--after` takes for the next page; None on the last
+    pub next: Option<String>,
+    /// `--since` without `--sort updated`: how many more matched than the page shows. They are
+    /// put in creation order, so the rest cannot be handed out as a cursor
+    pub gather_more: usize,
+    /// The same, when the read stopped at its budget after this many pull requests, before it
+    /// reached the date
+    pub gather_cut: Option<usize>,
+}
 /// #730: items asked for at once by a REST listing (`issue list`, `search`). Each carries its
 /// body, up to 64 KiB of text, so a page of GitHub's 100 can go past the response cap.
 pub const LIST_PAGE: usize = 30;
@@ -2631,9 +2646,11 @@ impl GitHub {
         after: Option<&str>,
     ) -> Result<Value, GhError> {
         auth.ensure(Resource::Project, Action::Read)?;
-        /// Field values fetched per item. A board with more than this many fields has the rest
-        /// left out of the listing; `project fields` still shows them all.
-        const FIELDS_PER_ITEM: u32 = 20;
+        /// Field values fetched per item. #827: GitHub's most for a connection, and past the
+        /// number of fields a board can have, so no value of an item is left out of the listing.
+        /// The labels (at most 100 on an issue) and assignees (at most 10) are asked for the
+        /// same way.
+        const FIELDS_PER_ITEM: u32 = 100;
         const Q: &str = r#"
 query($project:ID!,$first:Int!,$after:String,$fields:Int!){
   node(id:$project){ ... on ProjectV2 { title
@@ -2641,10 +2658,10 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
       id type updatedAt
       content{
         ... on Issue       { number title repository{ nameWithOwner } issueState: state updatedAt
-                             assignees(first:10){ nodes{ login } } milestone{ title } labels(first:20){ nodes{ name } } }
+                             assignees(first:100){ nodes{ login } } milestone{ title } labels(first:100){ nodes{ name } } }
         ... on PullRequest { number title repository{ nameWithOwner } prState: state updatedAt
-                             assignees(first:10){ nodes{ login } } milestone{ title } labels(first:20){ nodes{ name } } }
-        ... on DraftIssue  { draftTitle: title updatedAt assignees(first:10){ nodes{ login } } }
+                             assignees(first:100){ nodes{ login } } milestone{ title } labels(first:100){ nodes{ name } } }
+        ... on DraftIssue  { draftTitle: title updatedAt assignees(first:100){ nodes{ login } } }
       }
       fieldValues(first:$fields){ nodes{
         __typename
@@ -2669,6 +2686,10 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
     /// `project update-item` needs a `field_id`, and for a single-select the option's id rather
     /// than its name. Without this the ids had to come from a human, which made the update
     /// command unusable on its own.
+    ///
+    /// #827: every field, `first` a page, following the cursor: a field past the first page is
+    /// one `update-item` could not be pointed at. Within one request's budget; past it, an error
+    /// rather than a board with fields missing.
     pub async fn list_project_fields(
         &self,
         auth: &Grant,
@@ -2676,9 +2697,57 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         first: u32,
     ) -> Result<Value, GhError> {
         auth.ensure(Resource::Project, Action::Read)?;
-        const Q: &str = "query($project:ID!,$first:Int!){ node(id:$project){ ... on ProjectV2 { title fields(first:$first){ nodes{ ... on ProjectV2FieldCommon { id name dataType } ... on ProjectV2SingleSelectField { id name dataType options{ id name } } ... on ProjectV2IterationField { id name dataType configuration{ iterations{ id title } } } } } } } }";
-        self.graphql(Q, json!({"project": project_id, "first": first}))
-            .await
+        const Q: &str = "query($project:ID!,$first:Int!,$after:String){ node(id:$project){ ... on ProjectV2 { title fields(first:$first,after:$after){ pageInfo{ hasNextPage endCursor } nodes{ ... on ProjectV2FieldCommon { id name dataType } ... on ProjectV2SingleSelectField { id name dataType options{ id name } } ... on ProjectV2IterationField { id name dataType configuration{ iterations{ id title } } } } } } } }";
+        let budget = Budget::standard();
+        let mut after: Option<String> = None;
+        let mut first_answer: Option<Value> = None;
+        let mut nodes: Vec<Value> = Vec::new();
+        loop {
+            if !budget.take() {
+                return Err(GhError::Unfinished(format!(
+                    "the fields of this board: GitHub holds more than the relay reads for one \
+                     request ({}); the {} read so far are not all of them",
+                    budget.describe(),
+                    nodes.len()
+                )));
+            }
+            let out = self
+                .graphql_within(
+                    Q,
+                    json!({"project": project_id, "first": first, "after": after}),
+                    &budget,
+                )
+                .await?;
+            nodes.extend(
+                out.pointer("/data/node/fields/nodes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            let page = out.pointer("/data/node/fields/pageInfo");
+            let more = page
+                .and_then(|p| p.get("hasNextPage"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let end = page
+                .and_then(|p| p.get("endCursor"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            first_answer.get_or_insert(out);
+            if !more || end.is_none() || end == after {
+                break;
+            }
+            after = end;
+        }
+        // The first answer, with every page's fields under it
+        let mut raw = first_answer.unwrap_or(Value::Null);
+        if let Some(fields) = raw.pointer_mut("/data/node/fields") {
+            fields["nodes"] = Value::Array(nodes);
+            if let Some(o) = fields.as_object_mut() {
+                o.remove("pageInfo");
+            }
+        }
+        Ok(raw)
     }
 
     /// 0.2.7: resolve `orgs/<org>/projects/<n>` (or the user form) to its Projects v2 node id.
@@ -3392,6 +3461,22 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
     }
 
     async fn graphql(&self, query: &str, variables: Value) -> Result<Value, GhError> {
+        self.graphql_timed(query, variables, None).await
+    }
+
+    /// #827: [`Self::graphql`] for one page of a walk: cut off when `budget`'s time is up.
+    async fn graphql_within(
+        &self,
+        query: &str,
+        variables: Value,
+        budget: &Budget,
+    ) -> Result<Value, GhError> {
+        self.graphql_timed(query, variables, Some(budget.time_left()))
+            .await
+    }
+
+    /// #827: the whole answer, `errors` and all, for a caller that tells GitHub's errors apart.
+    async fn graphql_answer(&self, query: &str, variables: Value) -> Result<Value, GhError> {
         let token = self.tokens.token().await?;
         let req = self
             .http
@@ -3400,6 +3485,26 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
             .header(reqwest::header::USER_AGENT, http::USER_AGENT)
             .header("X-GitHub-Api-Version", API_VERSION)
             .json(&json!({"query": query, "variables": variables}));
+        self.send(req, "POST", "/graphql").await
+    }
+
+    async fn graphql_timed(
+        &self,
+        query: &str,
+        variables: Value,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<Value, GhError> {
+        let token = self.tokens.token().await?;
+        let mut req = self
+            .http
+            .post(self.graphql_base.clone())
+            .bearer_auth(&token)
+            .header(reqwest::header::USER_AGENT, http::USER_AGENT)
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .json(&json!({"query": query, "variables": variables}));
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
         let out: Value = self.send(req, "POST", "/graphql").await?;
         if let Some(errs) = out.get("errors").and_then(Value::as_array) {
             if let Some(first) = errs.first() {
@@ -3675,7 +3780,13 @@ impl GitHub {
         if out.iter().any(|c| c.kind == "inline") {
             let from_end = matches!(window, CommentWindow::Newest(_));
             let (threads, cut) = self
-                .review_threads(auth, number, THREADS_PAGES, THREADS_PER_PAGE, from_end)
+                .review_threads(
+                    auth,
+                    number,
+                    &clock.sharing_clock(THREADS_PAGES),
+                    THREADS_PER_PAGE,
+                    from_end,
+                )
                 .await?;
             // #778: the thread read holds both ends of each conversation, and a paged read can
             // show a comment from its middle. Its reply chain still leads to the conversation's
@@ -3730,41 +3841,33 @@ impl GitHub {
     ///
     /// `pr:read`, not `pr:resolve` — this only reads, and `pr comments` is what calls it.
     ///
-    /// Walked to `pages`. A pull request with more review conversations than the budget covers
-    /// has the rest left out, and `fetch_review_threads` reports whether that happened so a
-    /// caller that must not guess — the ownership check in `resolve_review_thread` — can say so
-    /// instead of refusing wrongly. #778: a reader gets the flag too, to say that a comment it
-    /// shows without a thread id may be in a conversation past the walk. `from_end` walks the
-    /// newest conversations first, for a `--last` read.
+    /// Walked to `pages`, within the clock of one request (#827). A pull request with more review
+    /// conversations than that has the rest left out, and the flag says so. #778: a reader uses
+    /// it to say that a comment it shows without a thread id may be in a conversation past the
+    /// walk. `from_end` walks the newest conversations first, for a `--last` read.
     pub async fn review_threads(
         &self,
         auth: &Grant,
         number: u64,
-        pages: u32,
+        budget: &Budget,
         per_page: u32,
         from_end: bool,
     ) -> Result<(HashMap<u64, (String, bool)>, bool), GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
-        self.fetch_review_threads(auth, number, pages, per_page, from_end)
+        self.fetch_review_threads(auth, number, budget, per_page, from_end)
             .await
     }
 
-    /// The query behind `review_threads`, without a permission check of its own, and with the
-    /// "there are conversations past the budget" flag that `review_threads` drops.
+    /// The query behind `review_threads`, without a permission check of its own.
     ///
-    /// `resolve_review_thread` needs the same answer to decide whether the thread it was handed is
-    /// on the pull request the caller named, and its proof is `pr:resolve`, not `pr:read`. This is
-    /// the same shape `own_comment` has: the check that makes a write safe is not a second
-    /// permission the caller has to hold, it is part of the write.
-    ///
-    /// `pages` bounds the walk, the way it does in `pull_request_files_paged`. The connection is
-    /// followed by its cursor, and the flag means "GitHub still had more when the budget ran
-    /// out" — not "there was a second page", which is the usual case and is read.
+    /// `budget` bounds the walk. The connection is followed by its cursor, and the flag means
+    /// "GitHub still had more when the budget ran out" — not "there was a second page", which is
+    /// the usual case and is read.
     async fn fetch_review_threads(
         &self,
         auth: &Grant,
         number: u64,
-        pages: u32,
+        budget: &Budget,
         per_page: u32,
         from_end: bool,
     ) -> Result<(HashMap<u64, (String, bool)>, bool), GhError> {
@@ -3796,7 +3899,8 @@ impl GitHub {
         };
         let mut map = HashMap::new();
         let mut after = Value::Null;
-        for _ in 0..pages {
+        // #827: the pages and the clock of one request
+        while budget.take() {
             let size = per_page.clamp(1, 100);
             let (q, vars) = if from_end {
                 (
@@ -3809,7 +3913,7 @@ impl GitHub {
                     json!({"owner": owner, "name": name, "number": number, "first": size, "after": after, "comments": COMMENTS_PER_THREAD}),
                 )
             };
-            let out = self.graphql(q, vars).await?;
+            let out = self.graphql_within(q, vars, budget).await?;
             let nodes = out
                 .pointer("/data/repository/pullRequest/reviewThreads/nodes")
                 .and_then(Value::as_array)
@@ -3859,8 +3963,13 @@ impl GitHub {
     /// The mutation takes a global node id, and a node id names its object without naming a
     /// repository: an agent holding `pr:resolve` on one repository could otherwise hand in a
     /// thread from any repository the upstream token can reach, and the relay would pass it on.
-    /// So the thread is looked up on the pull request the caller named first, and refused when it
-    /// is not there — the same shape as `own_comment` (#172), and for the same reason.
+    /// So the thread is asked which pull request it is on first, and refused unless that is the
+    /// one the caller named in the repository the grant is for — the same shape as `own_comment`
+    /// (#172), and for the same reason.
+    ///
+    /// #827: asked of the thread itself rather than found among the pull request's
+    /// conversations, which took a walk that had to stop somewhere: a conversation past it could
+    /// not be settled. One request, however many conversations the pull request has.
     pub async fn resolve_review_thread(
         &self,
         auth: &Grant,
@@ -3869,24 +3978,47 @@ impl GitHub {
         resolved: bool,
     ) -> Result<bool, GhError> {
         auth.ensure(Resource::Pr, Action::Resolve)?;
-        let (on_this_pr, more) = self
-            .fetch_review_threads(auth, number, THREADS_PAGES, THREADS_PER_PAGE, false)
+        const Q_WHERE: &str = "query($thread:ID!){ node(id:$thread){ __typename ... on PullRequestReviewThread { pullRequest{ number repository{ nameWithOwner } } } } }";
+        let foreign = || {
+            GhError::Refused(format!(
+                "thread {thread_id} is not a review conversation on #{number}"
+            ))
+        };
+        let at = self
+            .graphql_answer(Q_WHERE, json!({"thread": thread_id}))
             .await?;
-        if !on_this_pr.values().any(|(id, _)| id == thread_id) {
-            // Refusing is the safe direction either way, but the two cases need different words:
-            // one says the caller is reaching outside the pull request, the other says the relay
-            // could not see far enough to tell. Saying the first when it is the second sends
-            // someone hunting for a mistake they did not make.
-            return Err(GhError::Refused(if more {
-                format!(
-                    "thread {thread_id} is not among the first {} review conversations of \
-                     #{number}, and this relay reads no further, so it cannot tell that the \
-                     thread is on this pull request",
-                    THREADS_PAGES * THREADS_PER_PAGE
-                )
-            } else {
-                format!("thread {thread_id} is not a review conversation on #{number}")
-            }));
+        if let Some(errs) = at.get("errors").and_then(Value::as_array) {
+            // An id GitHub cannot resolve is no conversation on this pull request either. Any
+            // other error (rate limited, …) is GitHub's, and passed on as it came
+            let not_found = |e: &Value| e.get("type").and_then(Value::as_str) == Some("NOT_FOUND");
+            if !errs.is_empty() && errs.iter().all(not_found) {
+                return Err(foreign());
+            }
+            if let Some(first) = errs.first() {
+                return Err(GhError::Graphql(
+                    first
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                        .to_string(),
+                ));
+            }
+        }
+        let node = at.pointer("/data/node");
+        let is_thread = node
+            .and_then(|n| n.get("__typename"))
+            .and_then(Value::as_str)
+            == Some("PullRequestReviewThread");
+        let on_number = node
+            .and_then(|n| n.pointer("/pullRequest/number"))
+            .and_then(Value::as_u64)
+            == Some(number);
+        let in_repo = node
+            .and_then(|n| n.pointer("/pullRequest/repository/nameWithOwner"))
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.eq_ignore_ascii_case(auth.repo()));
+        if !(is_thread && on_number && in_repo) {
+            return Err(foreign());
         }
         const Q_RESOLVE: &str = "mutation($thread:ID!){ resolveReviewThread(input:{threadId:$thread}){ thread{ id isResolved } } }";
         const Q_UNRESOLVE: &str = "mutation($thread:ID!){ unresolveReviewThread(input:{threadId:$thread}){ thread{ id isResolved } } }";
@@ -4278,8 +4410,8 @@ impl GitHub {
         })
     }
 
-    /// The repository's pull requests, and whether a filtered listing stopped at
-    /// [`PR_SCAN_CAP`] before it found `limit`.
+    /// The repository's pull requests: a page of `limit`, from `after` (a cursor a previous page
+    /// handed out; None for the first), and where the next page starts.
     ///
     /// #730: read over GraphQL, asking for the fields a line shows and nothing else. The REST
     /// listing carries every body and both repositories in full, and a page of a hundred went
@@ -4287,7 +4419,13 @@ impl GitHub {
     /// listing is never one large answer.
     ///
     /// #652: `pullRequests` filters on the state and the base only. Without any other filter this
-    /// reads up to `limit`; with one, it reads pages and keeps what passes, up to the cap.
+    /// reads up to `limit`; with one, it reads pages and keeps what passes.
+    ///
+    /// #827: a filtered page reads at most [`PR_SCAN_PAGES`] upstream pages and then hands back
+    /// the cursor of where it stopped, with what it found so far, so no pull request is out of
+    /// reach and no request reads without end. Each pull request's own cursor (`edges`) is what
+    /// lets a page end in the middle of an upstream page.
+    #[allow(clippy::too_many_arguments)]
     pub async fn list_pull_requests(
         &self,
         auth: &Grant,
@@ -4295,23 +4433,26 @@ impl GitHub {
         base: Option<&str>,
         f: &ListFilter,
         limit: u32,
-    ) -> Result<(Vec<PrBrief>, bool), GhError> {
+        after: Option<&str>,
+        clock: &Budget,
+    ) -> Result<PrPage, GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
         let Some((owner, name)) = auth.repo().split_once('/') else {
-            return Ok((Vec::new(), false));
+            return Ok(PrPage::default());
         };
         const Q: &str = r#"
 query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullRequestState!],$base:String,$order:IssueOrderField!){
   repository(owner:$owner,name:$name){
     pullRequests(first:$first,after:$after,states:$states,baseRefName:$base,orderBy:{field:$order,direction:DESC}){
       pageInfo{ hasNextPage endCursor }
+      edges{ cursor }
       nodes{
         number title state isDraft url updatedAt headRefName baseRefName reviewDecision
         author{ __typename login }
-        assignees(first:20){ nodes{ login } }
+        assignees(first:100){ nodes{ login } }
         labels(first:100){ nodes{ name } }
         milestone{ title }
-        reviewRequests(first:50){ nodes{ requestedReviewer{ __typename ... on User{ login } ... on Bot{ login } ... on Mannequin{ login } } } }
+        reviewRequests(first:100){ nodes{ requestedReviewer{ __typename ... on User{ login } ... on Bot{ login } ... on Mannequin{ login } } } }
       }
     }
   }
@@ -4330,25 +4471,33 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
         };
         // Back in creation order, all of them must be in hand before the newest `limit` are kept
         let gather = by_updated && !f.sort_updated;
-        let mut prs = Vec::new();
-        let mut capped = false;
+        let budget = clock.sharing_clock(PR_SCAN_PAGES);
+        let mut out = PrPage::default();
         let mut read = 0usize;
-        let mut after: Option<String> = None;
+        let mut after: Option<String> = after.map(str::to_string);
+        // Set when the budget ended the page, with where the next one starts
+        let mut stopped: Option<Option<String>> = None;
         'pages: loop {
+            if !budget.take() {
+                // Every pull request up to `after` was looked at
+                stopped = Some(after.clone());
+                break;
+            }
             let first = if scan {
                 PR_PAGE
             } else {
-                (limit - prs.len()).min(PR_PAGE)
+                (limit - out.items.len()).min(PR_PAGE)
             };
-            let out = self
-                .graphql(
+            let answer = self
+                .graphql_within(
                     Q,
                     json!({"owner": owner, "name": name, "first": first, "after": after,
                            "states": states, "base": base, "order": order}),
+                    &budget,
                 )
                 .await
                 .map_err(GhError::in_list)?;
-            let Some(conn) = out.pointer("/data/repository/pullRequests") else {
+            let Some(conn) = answer.pointer("/data/repository/pullRequests") else {
                 break;
             };
             let nodes = conn
@@ -4356,61 +4505,127 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            for node in &nodes {
-                let mut p = pr_brief(node);
-                read += 1;
-                // Newest-updated first: past `since`, nothing further can pass
-                if scan && by_updated && !f.since.is_empty() && p.updated_at < f.since {
-                    break 'pages;
-                }
-                if asks_a_team(node) {
-                    p.requested_reviewers = self.requested_reviewers(auth, p.number).await?;
-                }
-                if !scan {
-                    prs.push(p);
-                    continue;
-                }
-                if f.admits_pr(&p) {
-                    prs.push(p);
-                    if prs.len() == limit && !gather {
-                        break 'pages;
-                    }
-                }
-            }
+            let cursors: Vec<Option<String>> = conn
+                .get("edges")
+                .and_then(Value::as_array)
+                .map(|e| {
+                    e.iter()
+                        .map(|c| c.get("cursor").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             let more = conn
                 .pointer("/pageInfo/hasNextPage")
                 .and_then(Value::as_bool)
                 == Some(true);
-            after = conn
+            let end = conn
                 .pointer("/pageInfo/endCursor")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            if !more || after.is_none() || nodes.is_empty() || (prs.len() >= limit && !gather) {
+            // Where a page that stops before node i goes on from: after node i - 1
+            let before = |i: usize| -> Option<String> {
+                if i == 0 {
+                    after.clone()
+                } else {
+                    cursors.get(i - 1).cloned().flatten()
+                }
+            };
+            for (i, node) in nodes.iter().enumerate() {
+                let mut p = pr_brief(node);
+                // Newest-updated first: past `since`, nothing further can pass
+                if scan && by_updated && !f.since.is_empty() && p.updated_at < f.since {
+                    break 'pages;
+                }
+                // A team is read over REST, one request each, so only for a pull request that
+                // is shown or whose reviewers the filter asks about. Each is a request of the
+                // budget: past it the page ends before this pull request
+                let team = asks_a_team(node);
+                let now = team && (!scan || !f.review_requested.is_empty());
+                if now {
+                    if !budget.take() {
+                        stopped = Some(before(i));
+                        break 'pages;
+                    }
+                    p.requested_reviewers =
+                        self.requested_reviewers(auth, p.number, &budget).await?;
+                }
+                if scan && !f.admits_pr(&p) {
+                    read += 1;
+                    continue;
+                }
+                if team && !now {
+                    if !budget.take() {
+                        stopped = Some(before(i));
+                        break 'pages;
+                    }
+                    p.requested_reviewers =
+                        self.requested_reviewers(auth, p.number, &budget).await?;
+                }
+                read += 1;
+                out.items.push(p);
+                if out.items.len() == limit && !gather {
+                    // The next page starts after this one, wherever in the upstream page it is
+                    if i + 1 < nodes.len() || more {
+                        let here = cursors
+                            .get(i)
+                            .cloned()
+                            .flatten()
+                            .or_else(|| (i + 1 == nodes.len()).then(|| end.clone()).flatten());
+                        out.next = Some(here.ok_or_else(|| {
+                            GhError::Unfinished(
+                                "GitHub gave no cursor to go on from this pull request".into(),
+                            )
+                        })?);
+                    }
+                    break 'pages;
+                }
+            }
+            if !more || end.is_none() || nodes.is_empty() {
                 break;
             }
-            if scan && read >= PR_SCAN_CAP {
-                capped = true;
-                break;
+            after = end;
+        }
+        if let Some(next) = stopped {
+            // Nothing read in the time this request had is no answer, and no "no pull
+            // requests" either
+            if read == 0 {
+                return Err(GhError::Unfinished(format!(
+                    "the pull requests: the time one request may take ({}) ran out before any \
+                     was read",
+                    budget.describe()
+                )));
+            }
+            if gather {
+                out.gather_cut = Some(read);
+            } else {
+                out.next = next;
             }
         }
         if gather {
             // A pull request's number is the order it was opened in
-            prs.sort_by(|a, b| b.number.cmp(&a.number));
-            prs.truncate(limit);
+            out.items.sort_by(|a, b| b.number.cmp(&a.number));
+            if out.items.len() > limit {
+                out.gather_more = out.items.len() - limit;
+                out.items.truncate(limit);
+            }
         }
-        Ok((prs, capped))
+        Ok(out)
     }
 
     /// #730: whom a pull request waits on, as REST lists them: people, then teams as `@slug`.
     /// Asked only for a pull request that waits on a team. A team's fields over GraphQL need
     /// `read:org`, which the relay's token does not carry; this endpoint does not.
-    async fn requested_reviewers(&self, auth: &Grant, number: u64) -> Result<Vec<String>, GhError> {
+    async fn requested_reviewers(
+        &self,
+        auth: &Grant,
+        number: u64,
+        budget: &Budget,
+    ) -> Result<Vec<String>, GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
-        let out: Value = self
-            .rest(
-                "GET",
+        let (out, _) = self
+            .get_within(
                 &format!("/repos/{}/pulls/{number}/requested_reviewers", auth.repo()),
-                None,
+                budget,
             )
             .await
             .map_err(GhError::in_list)?;

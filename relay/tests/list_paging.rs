@@ -740,6 +740,262 @@ async fn pr_diff_finds_a_file_past_three_hundred() {
     }
 }
 
+// ---- pr list (GraphQL) ----
+
+#[tokio::test]
+async fn pr_list_pages_by_githubs_cursor() {
+    for forge in forges() {
+        let (_f, cli) = start(&["Paged/n0"], &["pr:read"], forge).await;
+        let (code, out, _) = run(&cli, "Paged/n0", &["pr", "list"]).await;
+        assert_eq!((code, out.as_str()), (0, "no open pull requests\n"));
+
+        let (_f, cli) = start(&["Paged/n20"], &["pr:read"], forge).await;
+        let (_, out, _) = run(&cli, "Paged/n20", &["pr", "list"]).await;
+        assert_eq!(issue_numbers(&out).len(), 20);
+        assert!(!out.contains(MORE), "{out}");
+
+        let (_f, cli) = start(&["Paged/n45"], &["pr:read"], forge).await;
+        let (code, out, _) = run(&cli, "Paged/n45", &["pr", "list"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(issue_numbers(&out), (26..=45).rev().collect::<Vec<_>>());
+        // the line 0.3.1 printed, and the more line after the last one
+        assert_eq!(
+            out.lines().next(),
+            Some("#45 [open] pr 45 (alice, main ← sekimore/45)")
+        );
+        assert!(out.ends_with("--after P_20 for the next page, or --all for every page)\n"));
+        let (_, out, _) = run(&cli, "Paged/n45", &["pr", "list", "--after", "P_40"]).await;
+        assert_eq!(issue_numbers(&out), [5, 4, 3, 2, 1]);
+        assert!(!out.contains(MORE), "{out}");
+        let (_, out, _) = run(&cli, "Paged/n45", &["pr", "list", "--all"]).await;
+        assert_eq!(issue_numbers(&out), (1..=45).rev().collect::<Vec<_>>());
+    }
+}
+
+/// #827 rows 3 and 7: a filtered page ends in the middle of an upstream page, and the next
+/// starts right after it; a filter that matches far back is reached page by page, each page
+/// reading at most a thousand pull requests.
+#[tokio::test]
+async fn filtered_pr_list_goes_on_from_where_its_page_ended() {
+    for forge in forges() {
+        let (f, cli) = start(&["Paged/n45"], &["pr:read"], forge).await;
+        let (code, out, err) = run(&cli, "Paged/n45", &["pr", "list", "--labels", "even"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            issue_numbers(&out),
+            (6..=44).rev().filter(|n| n % 2 == 0).collect::<Vec<_>>()
+        );
+        assert!(out.contains("--after P_40 "), "{out}");
+        let (_, out, _) = run(
+            &cli,
+            "Paged/n45",
+            &["pr", "list", "--labels", "even", "--after", "P_40"],
+        )
+        .await;
+        assert_eq!(issue_numbers(&out), [4, 2]);
+        assert!(!out.contains(MORE), "{out}");
+        drop(f);
+
+        let (f, cli) = start(&["Paged/n3000"], &["pr:read"], forge).await;
+        let (code, out, _) = run(&cli, "Paged/n3000", &["pr", "list", "--labels", "rare"]).await;
+        assert_eq!(code, 0);
+        // nothing in the first thousand, and where to go on
+        assert_eq!(
+            out,
+            "(more on GitHub: --after P_1000 for the next page, or --all for every page)\n"
+        );
+        let graphql = || {
+            recorded(&f.recorder)
+                .iter()
+                .filter(|c| c.path.contains("graphql"))
+                .count()
+        };
+        assert_eq!(graphql(), 20);
+        let (code, out, _) = run(
+            &cli,
+            "Paged/n3000",
+            &["pr", "list", "--labels", "rare", "--all"],
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(issue_numbers(&out), [1]);
+        assert_eq!(graphql(), 20 + 60);
+    }
+}
+
+/// `--since` alone lists in creation order, which a cursor cannot go on in: the rest is said,
+/// with the way to page through them.
+#[tokio::test]
+async fn pr_list_since_says_how_many_more_matched() {
+    for forge in forges() {
+        let (_f, cli) = start(&["Paged/n10"], &["pr:read"], forge).await;
+        let (code, out, _) = run(
+            &cli,
+            "Paged/n10",
+            &["pr", "list", "--since", "2026-12-01", "--limit", "3"],
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(issue_numbers(&out), [10, 9, 8]);
+        assert!(
+            out.ends_with(
+                "(7 more updated since then; --sort updated lists them all, page by page)\n"
+            ),
+            "{out}"
+        );
+        let (_, out, _) = run(
+            &cli,
+            "Paged/n10",
+            &[
+                "pr",
+                "list",
+                "--since",
+                "2026-12-01",
+                "--sort",
+                "updated",
+                "--limit",
+                "3",
+            ],
+        )
+        .await;
+        assert!(out.contains("--after P_3 "), "{out}");
+    }
+}
+
+// ---- boards ----
+
+/// #827 row 8: a board past what one `--all` request reads (1000) is read to its end: the CLI
+/// asks again from the cursor each chunk ends at.
+#[tokio::test]
+async fn a_board_past_a_thousand_is_summed_and_filtered_whole() {
+    for sidecar in forges() {
+        let forge = if sidecar {
+            Forge::Sidecar
+        } else {
+            Forge::BuiltIn
+        };
+        let f = start_api_on(
+            project(&["LibOrg/awesome-lib"], &["project:read"]),
+            BootstrapMode::Auto,
+            true,
+            vec![board(7, common::paging_fixture::BIG_BOARD)],
+            None,
+            forge,
+        )
+        .await;
+        let cli = agent_cli(&f).await;
+        let repo = "LibOrg/awesome-lib";
+        let (code, out, err) = run(&cli, repo, &["project", "summary", "--board", "7"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.starts_with("2500 items\nby Status: Todo 1250, Done 1250\n"),
+            "{out}"
+        );
+        assert!(!err.contains("stopped"), "{err}");
+        let (code, out, err) = run(
+            &cli,
+            repo,
+            &["project", "list", "--board", "7", "--status", "Done"],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.lines().count(), 1250);
+        assert!(out.contains("#2500 "), "{out}");
+        let (code, out, _) = run(&cli, repo, &["project", "list", "--board", "7", "--all"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(out.lines().count(), 2500);
+    }
+}
+
+/// #827: a board of none, of one page, and of exactly ten: each page one request of the gateway,
+/// and no request past the last.
+#[tokio::test]
+async fn boards_of_none_one_page_and_exactly_a_thousand() {
+    for sidecar in forges() {
+        let forge = if sidecar {
+            Forge::Sidecar
+        } else {
+            Forge::BuiltIn
+        };
+        let f = start_api_on(
+            project(&["LibOrg/awesome-lib"], &["project:read"]),
+            BootstrapMode::Auto,
+            true,
+            vec![
+                board(3, "PVT_n0"),
+                board(4, "PVT_n50"),
+                board(5, "PVT_n1000"),
+            ],
+            None,
+            forge,
+        )
+        .await;
+        let cli = agent_cli(&f).await;
+        let repo = "LibOrg/awesome-lib";
+        let item_reads = || {
+            recorded(&f.recorder)
+                .iter()
+                .filter(|c| {
+                    c.body
+                        .get("query")
+                        .and_then(|q| q.as_str())
+                        .is_some_and(|q| q.contains("items(first:$first,after:$after)"))
+                })
+                .count()
+        };
+        let (code, out, err) = run(&cli, repo, &["project", "summary", "--board", "3"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(out.starts_with("0 items\n"), "{out}");
+        assert_eq!(item_reads(), 1);
+
+        let (code, out, err) = run(&cli, repo, &["project", "summary", "--board", "4"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.starts_with("50 items\nby Status: Todo 25, Done 25\n"),
+            "{out}"
+        );
+        assert_eq!(item_reads(), 2);
+
+        let (code, out, err) = run(&cli, repo, &["project", "list", "--board", "5", "--all"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.lines().count(), 1000);
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(item_reads(), 2 + 10);
+    }
+}
+
+/// #827 row 25: every field of a board, a page of `--first` at a time.
+#[tokio::test]
+async fn project_fields_reads_every_page() {
+    for forge in forges() {
+        let f = start_api_on(
+            project(&["LibOrg/awesome-lib"], &["project:read"]),
+            BootstrapMode::Auto,
+            true,
+            vec![board(TEST_BOARD_NUMBER, TEST_BOARD)],
+            None,
+            if forge {
+                Forge::Sidecar
+            } else {
+                Forge::BuiltIn
+            },
+        )
+        .await;
+        let cli = agent_cli(&f).await;
+        let (code, out, err) = run(
+            &cli,
+            "LibOrg/awesome-lib",
+            &["project", "fields", "--board", "2", "--first", "1"],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains("PVTF_status") && out.contains("PVTF_text"),
+            "{out}"
+        );
+    }
+}
+
 // ---- comments: the middle of a long discussion ----
 
 #[tokio::test]

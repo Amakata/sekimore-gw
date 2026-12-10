@@ -18,9 +18,107 @@
 use hyper::StatusCode;
 use serde_json::{json, Value};
 
+/// #827: the board whose items run past what one `--all` request reads: 2500 items, a Status of
+/// Todo or Done by turns. Any `PVT_n<N>` holds N such items.
+pub const BIG_BOARD: &str = "PVT_n2500";
+
+/// #827: GraphQL, as GitHub pages a connection: `first` and `after`, `pageInfo { hasNextPage
+/// endCursor }`, and each node's own cursor under `edges`. A cursor here is `<prefix>_<k>`, "after
+/// the k-th".
+///
+/// - `pullRequests` of `Paged/n<n>`: pull requests #n down to #1 (newest first, by creation and
+///   by update alike). Even numbers carry the label `even`; #1 alone carries `rare`.
+/// - the items of a board `PVT_n<N>` ([`BIG_BOARD`]).
+///
+/// `Slow/…` serves what `Paged/…` does, each answer 300 ms late (see `mock_github`).
+pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
+    if path != "/api/graphql" {
+        return None;
+    }
+    let query = body.get("query")?.as_str()?;
+    let var = |k: &str| body.pointer(&format!("/variables/{k}"));
+    let first = var("first").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let after = |prefix: &str| -> usize {
+        var("after")
+            .and_then(Value::as_str)
+            .and_then(|c| c.strip_prefix(prefix)?.parse().ok())
+            .unwrap_or(0)
+    };
+    if query.contains("pullRequests(") {
+        let owner = var("owner")?.as_str()?;
+        let name = var("name")?.as_str()?;
+        if owner != "Paged" && owner != "Slow" {
+            return None;
+        }
+        let n: usize = name.strip_prefix('n')?.parse().ok()?;
+        let from = after("P_");
+        let to = (from + first.min(100)).min(n);
+        let nodes: Vec<Value> = (from..to)
+            .map(|k| {
+                let number = (n - k) as u64;
+                let mut labels = Vec::new();
+                if number % 2 == 0 {
+                    labels.push(json!({"name": "even"}));
+                }
+                if number == 1 {
+                    labels.push(json!({"name": "rare"}));
+                }
+                json!({"number": number, "url": format!("https://github.example/pr/{number}"),
+                    "title": format!("pr {number}"), "state": "OPEN", "isDraft": false,
+                    "author": {"__typename": "User", "login": "alice"},
+                    "headRefName": format!("sekimore/{number}"), "baseRefName": "main",
+                    "reviewDecision": null, "assignees": {"nodes": []},
+                    "labels": {"nodes": labels}, "milestone": null,
+                    "reviewRequests": {"nodes": []}, "updatedAt": stamp(number)})
+            })
+            .collect();
+        let edges: Vec<Value> = (from + 1..=to)
+            .map(|k| json!({"cursor": format!("P_{k}")}))
+            .collect();
+        return Some((
+            StatusCode::OK,
+            json!({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": to < n, "endCursor": format!("P_{to}")},
+                "edges": edges, "nodes": nodes}}}}),
+        ));
+    }
+    let board_size = var("project")
+        .and_then(Value::as_str)
+        .and_then(|p| p.strip_prefix("PVT_n")?.parse::<usize>().ok());
+    if let Some(n) = board_size.filter(|_| query.contains("items(first:$first,after:$after)")) {
+        let from = after("I_");
+        let to = (from + first.min(100)).min(n);
+        let nodes: Vec<Value> = (from..to)
+            .map(|k| {
+                let number = k as u64 + 1;
+                let status = if number % 2 == 0 { "Done" } else { "Todo" };
+                json!({"id": format!("PVTI_big{number}"), "type": "ISSUE",
+                    "updatedAt": stamp(number),
+                    "content": {"number": number, "title": format!("item {number}"),
+                        "repository": {"nameWithOwner": "LibOrg/awesome-lib"},
+                        "issueState": "OPEN", "updatedAt": stamp(number),
+                        "assignees": {"nodes": []}, "milestone": null, "labels": {"nodes": []}},
+                    "fieldValues": {"nodes": [
+                        {"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": status,
+                         "field": {"name": "Status"}}]}})
+            })
+            .collect();
+        return Some((
+            StatusCode::OK,
+            json!({"data": {"node": {"title": "Big", "items": {
+                "totalCount": n,
+                "pageInfo": {"hasNextPage": to < n, "endCursor": format!("I_{to}")},
+                "nodes": nodes}}}}),
+        ));
+    }
+    None
+}
+
 /// The length a `Paged/<kind><n>` repository's listings have, and its kind.
 fn paged_repo(path: &str) -> Option<(char, u64, &str)> {
-    let rest = path.strip_prefix("/api/v3/repos/Paged/")?;
+    let rest = path
+        .strip_prefix("/api/v3/repos/Paged/")
+        .or_else(|| path.strip_prefix("/api/v3/repos/Slow/"))?;
     let (name, tail) = rest.split_once('/').unwrap_or((rest, ""));
     let mut chars = name.chars();
     let kind = chars.next()?;

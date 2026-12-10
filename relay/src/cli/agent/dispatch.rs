@@ -70,6 +70,96 @@ fn board_filter(b: BoardFlags) -> anyhow::Result<board::BoardFilter> {
     Ok(f)
 }
 
+/// #827: a whole board, a page of 100 (GitHub's most) per request of the gateway, so each
+/// request reads one page and the board is read however large it is. Each page goes on from the
+/// cursor the one before ended at, and the pages are folded into one answer of the same shape.
+/// `req.after` is where to start (`--all --after`). A gateway's refusal, and a board that does
+/// not add up — a page that names a cursor already read, an empty page that claims more, fewer
+/// items than the board counts — come back as `Err`, never as the board.
+async fn read_board(
+    client: &AgentClient,
+    path: &str,
+    req: &mut ApiRequest,
+) -> anyhow::Result<Result<ApiResponse, String>> {
+    const PAGE: u32 = 100;
+    req.all = false;
+    req.first = PAGE;
+    let from_start = req.after.is_empty();
+    let mut seen = std::collections::HashSet::new();
+    let mut whole = client.call(path, req).await?;
+    let mut total: Option<u64> = None;
+    let mut last = whole.clone();
+    loop {
+        if !last.ok {
+            return Ok(Err(last.error.unwrap_or_default()));
+        }
+        let items = last
+            .raw
+            .as_ref()
+            .and_then(|r| r.pointer("/data/node/items"));
+        total = total.or(items
+            .and_then(|i| i.get("totalCount"))
+            .and_then(Value::as_u64));
+        let shown = items
+            .and_then(|i| i.get("nodes"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        let next = items
+            .and_then(|i| i.get("pageInfo"))
+            .filter(|p| p.get("hasNextPage").and_then(Value::as_bool) == Some(true))
+            .and_then(|p| p.get("endCursor").and_then(Value::as_str))
+            .map(str::to_string);
+        let Some(next) = next else { break };
+        if shown == 0 {
+            return Ok(Err(
+                "GitHub sent an empty page of the board and said there is more; stopped".into(),
+            ));
+        }
+        if !seen.insert(next.clone()) || next == req.after {
+            return Ok(Err(
+                "the gateway handed back a cursor already read; stopped".into(),
+            ));
+        }
+        req.after = next;
+        last = client.call(path, req).await?;
+        if !last.ok {
+            continue;
+        }
+        let page = last
+            .raw
+            .as_ref()
+            .and_then(|r| r.pointer("/data/node/items"))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(items) = whole
+            .raw
+            .as_mut()
+            .and_then(|r| r.pointer_mut("/data/node/items"))
+        {
+            if let (Some(nodes), Some(more)) = (
+                items.get_mut("nodes").and_then(Value::as_array_mut),
+                page.get("nodes").and_then(Value::as_array),
+            ) {
+                nodes.extend(more.iter().cloned());
+            }
+            items["pageInfo"] = page.get("pageInfo").cloned().unwrap_or_default();
+        }
+    }
+    // Read from the start to the end, the board has as many items as it counts
+    let read = whole
+        .raw
+        .as_ref()
+        .and_then(|r| r.pointer("/data/node/items/nodes"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as u64;
+    if let Some(t) = total.filter(|t| from_start && *t != read) {
+        return Ok(Err(format!(
+            "the board counts {t} items but its pages held {read}; stopped"
+        )));
+    }
+    Ok(Ok(whole))
+}
+
 /// #652: `project list` narrowed, ordered or as JSON. A line is what 0.3.1 printed for the item,
 /// with its tail appended; `--json` is the items by name.
 fn print_board(
@@ -426,6 +516,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     review_requested,
                     draft,
                     no_draft,
+                    pages,
                 } => {
                     req.state = state;
                     req.base = base.unwrap_or_default();
@@ -437,7 +528,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                         (_, true) => Some(false),
                         _ => None,
                     };
-                    return call_list(&client, leaf, &mut req, json, true, Pages::default()).await;
+                    return call_list(&client, leaf, &mut req, json, true, *pages).await;
                 }
                 PrCmd::Milestone { set } => {
                     apply_milestone(&mut req, set);
@@ -738,20 +829,34 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.all = all;
                     let f = board_filter(*filters)?;
                     let sorted = sort.is_some();
+                    // Narrowing or ordering a page would say something false about the board,
+                    // so either reads all of it
+                    let whole = !f.is_empty() || sorted;
+                    if all || whole {
+                        let resp = match read_board(&client, leaf, &mut req).await? {
+                            Ok(r) => r,
+                            Err(e) => {
+                                eprintln!("{NAME}: denied: {e}");
+                                return Ok(1);
+                            }
+                        };
+                        if f.is_empty() && !sorted && !json {
+                            print_project_items(&resp);
+                        } else {
+                            print_board(&resp, &f, sorted, json, false)?;
+                        }
+                        return Ok(0);
+                    }
                     if f.is_empty() && !sorted && !json {
                         // What 0.3.1 did, with the tail #652 appends to a line
                         leaf
                     } else {
-                        // Narrowing or ordering a page would say something false about the
-                        // board, so either reads all of it
-                        let whole = !f.is_empty() || sorted;
-                        req.all |= whole;
                         let resp = client.call(leaf, &req).await?;
                         if !resp.ok {
                             eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
                             return Ok(1);
                         }
-                        print_board(&resp, &f, sorted, json, !whole)?;
+                        print_board(&resp, &f, sorted, json, true)?;
                         return Ok(0);
                     }
                 }
@@ -763,13 +868,14 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                 } => {
                     req.board = board;
                     req.project_id = project_id.unwrap_or_default();
-                    req.all = true;
                     let f = board_filter(*filters)?;
-                    let resp = client.call(leaf, &req).await?;
-                    if !resp.ok {
-                        eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
-                        return Ok(1);
-                    }
+                    let resp = match read_board(&client, leaf, &mut req).await? {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("{NAME}: denied: {e}");
+                            return Ok(1);
+                        }
+                    };
                     let raw = resp.raw.unwrap_or_default();
                     if board::predates_652(&raw) {
                         eprintln!("{NAME}: {OLDER_BOARD}");
