@@ -11,7 +11,7 @@
 
 use serde_json::{Map, Value};
 
-use super::api::{Api, TITLE_IDS};
+use super::api::Api;
 use super::{valid_id, Settings, TITLE_MAX};
 use crate::forge::builtin::{Named, Resolved};
 use crate::forge::sidecar::WireError;
@@ -97,11 +97,6 @@ async fn one(
             .into_iter()
             .filter(|id| valid_id(id))
             .collect();
-        if ids.len() >= TITLE_IDS {
-            return Ok(Err(format!(
-                "{TITLE_IDS} or more pages in {space} are titled {part:?}"
-            )));
-        }
         // what the service matched is read back: the title exactly, the space, the parent
         let mut hits = Vec::new();
         for id in ids {

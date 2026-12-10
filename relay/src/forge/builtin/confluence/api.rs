@@ -35,8 +35,8 @@ pub enum Deployment {
     DataCenter,
 }
 
-/// The most pages of labels a Cloud page is read with; a page with more is left without a place.
-const LABEL_PAGES: usize = 5;
+/// #827: the ancestors one Cloud call gives at most; a page deeper is read on from the topmost
+const ANCESTORS_PAGE: usize = 250;
 
 /// [`ItemScope::kind`] of a page the credential's account created
 pub const OWN: &str = "own";
@@ -175,8 +175,8 @@ fn id_of(v: &Value) -> Option<String> {
     }
 }
 
-/// #717: the most pages one title lookup reads; that many is refused as too many to tell apart
-pub const TITLE_IDS: usize = 25;
+/// #717: the pages one title lookup asks for a page; #827: every page of them is read
+const TITLE_PAGE: usize = 25;
 
 /// `+`-free percent-encoding of a query value.
 pub fn enc(s: &str) -> String {
@@ -386,34 +386,61 @@ impl<'a> Api<'a> {
                 .await?;
             page.space = s["key"].as_str().map(String::from);
         }
-        let a = self
-            .get_ok(
-                &format!("/wiki/api/v2/pages/{id}/ancestors?limit=250"),
-                "the pages above it",
-            )
-            .await?;
-        // #679: as many as asked for may be cut short without a next link
-        let full = a["results"].as_array().is_some_and(|xs| xs.len() >= 250);
-        if a["_links"]["next"].is_null() && !full {
-            page.ancestors = a["results"]
-                .as_array()
-                .map(|xs| {
-                    xs.iter()
-                        .map(|x| id_of(&x["id"]))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .unwrap_or(None);
-        }
+        page.ancestors = self.cloud_ancestors(id).await?;
         page.labels = self.cloud_labels(id).await?;
         Ok(Some(page))
     }
 
-    /// A Cloud page's labels, every page of them; `None` when there are more than
-    /// [`LABEL_PAGES`] pages.
+    /// A Cloud page's ancestors, the topmost first. One call gives at most [`ANCESTORS_PAGE`]
+    /// and no link to the rest (#679: as many as asked for may be cut short): #827 a full answer
+    /// is read on from its topmost page, whose ancestors go before it, to the space's top.
+    /// `None` (left without a place) when an answer is not one this can read: a next link, an
+    /// entry without an id, a page seen twice.
+    async fn cloud_ancestors(&self, id: &str) -> Result<Option<Vec<String>>, WireError> {
+        let mut out: Vec<String> = Vec::new();
+        let mut from = id.to_string();
+        loop {
+            let a = self
+                .get_ok(
+                    &format!("/wiki/api/v2/pages/{from}/ancestors?limit={ANCESTORS_PAGE}"),
+                    "the pages above it",
+                )
+                .await?;
+            if !a["_links"]["next"].is_null() {
+                return Ok(None);
+            }
+            let Some(above) = a["results"].as_array().and_then(|xs| {
+                xs.iter()
+                    .map(|x| id_of(&x["id"]))
+                    .collect::<Option<Vec<_>>>()
+            }) else {
+                return Ok(None);
+            };
+            if above.iter().any(|x| *x == id || out.contains(x)) {
+                return Ok(None);
+            }
+            let full = above.len() >= ANCESTORS_PAGE;
+            let top = above.first().cloned();
+            out.splice(0..0, above);
+            match top {
+                Some(t) if full => from = t,
+                _ => return Ok(Some(out)),
+            }
+        }
+    }
+
+    /// A Cloud page's labels, every page of them (#827: to the last); `None` when an answer is
+    /// not one this can read.
     async fn cloud_labels(&self, id: &str) -> Result<Option<Vec<String>>, WireError> {
         let mut path = format!("/wiki/api/v2/pages/{id}/labels?limit=250");
         let mut out = Vec::new();
-        for _ in 0..LABEL_PAGES {
+        let mut asked: Vec<String> = Vec::new();
+        loop {
+            // a service that gives the same next link again does not move on
+            if asked.contains(&path) {
+                return Ok(None);
+            }
+            asked.push(path.clone());
             let v = self.get_ok(&path, "its labels").await?;
             let Some(xs) = v["results"].as_array() else {
                 return Ok(None);
@@ -431,7 +458,6 @@ impl<'a> Api<'a> {
                 Some(_) => return Ok(None),
             }
         }
-        Ok(None)
     }
 
     /// A CQL query, one page of `limit` results from `cursor`, each page with where it is.
@@ -646,33 +672,55 @@ impl<'a> Api<'a> {
             .and_then(|x| id_of(&x["id"])))
     }
 
-    /// #717: the ids of the current pages titled `title` in the space `key`, at most
-    /// [`TITLE_IDS`]: the service may match a title more loosely than it is written, and Cloud
-    /// lets a space have a title at more than one place. The caller reads each back.
+    /// #717: the ids of the current pages titled `title` in the space `key`: the service may
+    /// match a title more loosely than it is written, and Cloud lets a space have a title at
+    /// more than one place. The caller reads each back. #827: every page of them, to the last
+    /// (Cloud by its cursor, Data Center by `start`); a page that brings no id not seen before
+    /// ends it.
     pub async fn page_ids_by_title(
         &self,
         key: &str,
         title: &str,
     ) -> Result<Vec<String>, WireError> {
-        let path = match self.deployment {
+        let first = match self.deployment {
             Deployment::Cloud => format!(
-                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit={TITLE_IDS}",
+                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit={TITLE_PAGE}",
                 self.cloud_space_id(key).await?,
                 enc(title)
             ),
             Deployment::DataCenter => format!(
-                "/rest/api/content?type=page&spaceKey={}&title={}&limit={TITLE_IDS}",
+                "/rest/api/content?type=page&spaceKey={}&title={}&limit={TITLE_PAGE}",
                 enc(key),
                 enc(title)
             ),
         };
-        let v = self.get_ok(&path, "a page by its title").await?;
-        Ok(v["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| id_of(&x["id"]))
-            .collect())
+        let mut out: Vec<String> = Vec::new();
+        let mut path = first.clone();
+        loop {
+            let v = self.get_ok(&path, "a page by its title").await?;
+            let before = out.len();
+            for id in v["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| id_of(&x["id"]))
+            {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            if out.len() == before {
+                return Ok(out);
+            }
+            let Some(next) = next_cursor(&v, self.deployment) else {
+                return Ok(out);
+            };
+            let key = match self.deployment {
+                Deployment::Cloud => "cursor",
+                Deployment::DataCenter => "start",
+            };
+            path = format!("{first}&{key}={}", enc(&next));
+        }
     }
 
     /// #739: [`Api::page_ids_by_title`], read once in this call.

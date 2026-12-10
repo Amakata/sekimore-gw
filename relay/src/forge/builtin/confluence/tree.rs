@@ -6,7 +6,9 @@
 //! to the read rule here. A page outside the target is not shown, not counted and not followed.
 //! The level below the deepest shown is read for its counts only. One call makes at most
 //! [`reads`] reads upstream; a tree larger than that is cut short, and says which branch to show
-//! with `--under`.
+//! with `--under`. #827: `page children` ([`listing`]) is not cut: it lists what its reads reach
+//! and gives a cursor to go on from, so a page with any number of children is listed whole over
+//! several calls.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,8 +43,6 @@ pub enum Start {
     Pages(Vec<String>),
     /// The space's top-level pages
     Top,
-    /// What is under this page, the page itself not shown (nor read)
-    Below(String),
 }
 
 /// One page shown.
@@ -58,6 +58,8 @@ pub struct Node {
 
 pub struct Tree {
     pub nodes: Vec<Node>,
+    /// #827: the space's top pages were not all read
+    pub top_cut: bool,
     /// The first page shown whose children were not read, when the tree was cut short
     pub cut_at: Option<String>,
     /// Pages could not be read whole within the reads, and were not shown
@@ -72,6 +74,8 @@ struct Reader<'a> {
     cql: String,
     left: usize,
     cut: bool,
+    /// #827: [`Reader::top`] stopped before the last of the space's top pages
+    top_cut: bool,
 }
 
 impl Reader<'_> {
@@ -94,20 +98,26 @@ impl Reader<'_> {
 
     /// `p` placed and in the target, read by id when a search did not bring what is needed.
     async fn place(&mut self, p: Page) -> Option<Page> {
+        self.place_or_fail(p).await.ok().flatten()
+    }
+
+    /// [`Self::place`], a read that failed (the service's rate, say) an error: #827 a listing
+    /// that goes on from where it stopped does not pass over a page it could not read.
+    async fn place_or_fail(&mut self, p: Page) -> Result<Option<Page>, WireError> {
         let p = if self.whole(&p) {
             p
         } else {
             if !self.take() {
-                return None;
+                return Ok(None);
             }
-            match self.api.page(&p.id, false).await {
-                Ok(Some(q)) if q.id == p.id && self.whole(&q) => q,
-                _ => return None,
+            match self.api.page(&p.id, false).await? {
+                Some(q) if q.id == p.id && self.whole(&q) => q,
+                _ => return Ok(None),
             }
         };
-        let scope = p.scope()?;
-        self.rule.admits(&scope).ok()?;
-        Some(p)
+        Ok(p.scope()
+            .filter(|scope| self.rule.admits(scope).is_ok())
+            .map(|_| p))
     }
 
     /// The page `id` by id, placed and in the target.
@@ -131,6 +141,7 @@ impl Reader<'_> {
         let mut start: Option<String> = None;
         loop {
             if !self.take() {
+                self.top_cut = true;
                 return Ok(out);
             }
             let found = self.api.space_top(key, start.as_deref()).await?;
@@ -217,6 +228,7 @@ pub async fn read(
         cql,
         left: budget,
         cut: false,
+        top_cut: false,
     };
     // the first level: (page, shown); a start page outside the target is not shown, and what is
     // under it is shown from the top
@@ -228,7 +240,6 @@ pub async fn read(
                 first.push((p, id));
             }
         }
-        Start::Below(id) => first.push((None, id)),
         Start::Top => first = r.top(space).await?,
     }
     first.sort_by(|a, b| {
@@ -302,6 +313,179 @@ pub async fn read(
         nodes,
         cut_at,
         cut: r.cut,
+        top_cut: r.top_cut,
+        reads: budget,
+    })
+}
+
+/// #827: whose children a `page children` lists.
+pub enum Of {
+    /// This page's
+    Page(String),
+    /// The space's top-level pages
+    Top,
+}
+
+/// #827: where a `page children` listing goes on: the service's cursor of the page of its
+/// listing to read (`None`: the first), and how many pages of that page were listed already.
+pub type Pos = (Option<String>, usize);
+
+/// #827: a [`Pos`] as `--cursor` carries it. Data Center's listing is by `start`, an offset:
+/// one number, where the next page to list is (a result of its listing that was not a page counts
+/// as one listed, so it lists a page again rather than skip one). Cloud's: `<listed>\n<cursor>`,
+/// which [`super::cursor`] keeps in the sidecar.
+pub fn pos_word(d: Deployment, (cursor, listed): &Pos) -> String {
+    match d {
+        Deployment::DataCenter => {
+            let start: usize = cursor.as_deref().and_then(|c| c.parse().ok()).unwrap_or(0);
+            (start + listed).to_string()
+        }
+        Deployment::Cloud => format!("{listed}\n{}", cursor.as_deref().unwrap_or_default()),
+    }
+}
+
+/// The [`Pos`] a [`pos_word`] names; `None`: not one.
+pub fn pos_of(d: Deployment, w: &str) -> Option<Pos> {
+    match d {
+        Deployment::DataCenter => {
+            let n: usize = w.parse().ok()?;
+            Some(((n > 0).then(|| n.to_string()), 0))
+        }
+        Deployment::Cloud => {
+            let (listed, cursor) = w.split_once('\n')?;
+            Some((
+                (!cursor.is_empty()).then(|| cursor.to_string()),
+                listed.parse().ok()?,
+            ))
+        }
+    }
+}
+
+/// #827: one call's part of a `page children` listing.
+pub struct Listing {
+    /// Each child in the target, at depth 0, with its count of children (`None`: not read)
+    pub nodes: Vec<Node>,
+    /// Where the next call goes on; `None`: this was the last
+    pub next: Option<Pos>,
+    /// Some counts were not read within the reads
+    pub cut: bool,
+    pub reads: usize,
+}
+
+/// #827: the children in the target of `of`, from `from`, as many as one call's [`reads`] list
+/// with their counts of children; where the next call goes on. A page of the service's listing
+/// is read only while there are reads left to place its pages and count their children; a page
+/// is listed only when it could be placed, else the next call starts at it, so nothing is
+/// passed over. Each call lists at least one of the service's pages, so the listing moves on.
+pub async fn listing(
+    api: &Api<'_>,
+    rule: &ScopeRule,
+    space: &str,
+    cql: String,
+    of: &Of,
+    from: Pos,
+) -> Result<Listing, WireError> {
+    let budget = reads(api.deployment);
+    let dc = api.deployment == Deployment::DataCenter;
+    // the reads that count `n` pages' children at the least
+    let count = |n: usize| if dc { n } else { n.div_ceil(BATCH) };
+    let mut r = Reader {
+        api,
+        rule,
+        cql,
+        left: budget,
+        cut: false,
+        top_cut: false,
+    };
+    // under a page in a tree the target excludes nothing is in it: answered as under a page
+    // that is not there, before any of it is read (else a cursor would tell the two apart)
+    if let Of::Page(u) = of {
+        r.take();
+        let excluded = r
+            .api
+            .page(u, false)
+            .await?
+            .and_then(|p| p.scope())
+            .is_some_and(|sc| {
+                !sc.path_unread && sc.path.iter().skip(1).any(|x| rule.exclude.contains(x))
+            });
+        if excluded {
+            return Ok(Listing {
+                nodes: Vec::new(),
+                next: None,
+                cut: false,
+                reads: budget,
+            });
+        }
+    }
+    let (mut cursor, mut skip) = from;
+    let mut pages: Vec<Page> = Vec::new();
+    let mut moved = false;
+    let next = loop {
+        // this page's read, one to place a page of it, and the counts
+        if moved && r.left < 2 + count(pages.len() + 1) {
+            break Some((cursor, skip));
+        }
+        r.take();
+        let found = match of {
+            Of::Page(id) if dc => r.api.dc_children(id, cursor.as_deref()).await?,
+            Of::Page(id) => {
+                let cql = format!("{} and parent in ({id})", r.cql);
+                r.api.search(&cql, PAGE, cursor.as_deref()).await?
+            }
+            Of::Top => r.api.space_top(space, cursor.as_deref()).await?,
+        };
+        let mut stopped = None;
+        for (i, p) in found.pages.into_iter().enumerate().skip(skip) {
+            let place = usize::from(!r.whole(&p));
+            if moved && r.left < place + count(pages.len() + 1) {
+                stopped = Some(i);
+                break;
+            }
+            moved = true;
+            let Some(p) = r.place_or_fail(p).await? else {
+                continue;
+            };
+            let under = match of {
+                Of::Page(id) => p.parent() == Some(id.as_str()),
+                Of::Top => p.parent().is_none() && p.ancestors.is_some(),
+            };
+            if under {
+                pages.push(p);
+            }
+        }
+        if let Some(i) = stopped {
+            break Some((cursor, i));
+        }
+        match found.next {
+            Some(n) if cursor.as_deref() != Some(n.as_str()) => {
+                cursor = Some(n);
+                skip = 0;
+            }
+            _ => break None,
+        }
+    };
+    let ids: Vec<String> = pages.iter().map(|p| p.id.clone()).collect();
+    let (kids, done) = r.children(&ids).await?;
+    pages.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
+    let nodes = pages
+        .into_iter()
+        .map(|p| {
+            let children = done
+                .contains(&p.id)
+                .then(|| kids.get(&p.id).map_or(0, Vec::len));
+            Node {
+                page: p,
+                depth: 0,
+                children,
+                folded: false,
+            }
+        })
+        .collect();
+    Ok(Listing {
+        nodes,
+        next,
+        cut: r.cut,
         reads: budget,
     })
 }
@@ -339,12 +523,19 @@ pub fn cut_message(t: &Tree) -> Option<String> {
         return None;
     }
     let n = t.reads;
-    Some(match &t.cut_at {
+    // #827: page children lists any number of children, a call at a time
+    let mut m = match &t.cut_at {
         Some(id) => format!(
-            "The tree is larger than one call reads ({n} reads); show the rest a branch at a time with --under, from {id}"
+            "The tree is larger than one call reads ({n} reads); show the rest a branch at a time with --under, from {id}, or list a page's children with page children --under <id>, which goes on with --cursor"
         ),
         None => format!(
-            "The tree is larger than one call reads ({n} reads): some pages were not read; show a branch with --under"
+            "The tree is larger than one call reads ({n} reads): some pages were not read; show a branch with --under, or list a page's children with page children --under <id>, which goes on with --cursor"
         ),
-    })
+    };
+    if t.top_cut {
+        m.push_str(
+            "; the space's top pages were not all read: page children without --under lists them",
+        );
+    }
+    Some(m)
 }

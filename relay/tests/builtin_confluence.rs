@@ -70,6 +70,8 @@ struct Mock {
     full: Vec<String>,
     /// #718: answer every request 429 with this Retry-After (an HTTP date)
     limited: Option<String>,
+    /// #827: answer 429 (Retry-After: 1) to each request whose query holds this, once
+    limited_on: Option<String>,
     /// After this many requests to this path, move the page under the parent
     move_after: Option<(String, usize, String, String)>,
     comments: Vec<(String, String)>,
@@ -103,6 +105,8 @@ struct Mock {
     stray: bool,
     /// #685: a download is sent to the sign-in page
     login: bool,
+    /// #827: a listing of attachments gives at most this many a page, whatever is asked
+    att_cap: Option<usize>,
 }
 
 /// #685: an attachment
@@ -162,6 +166,7 @@ impl Mock {
         }
         let all: Vec<&MockAtt> = self.atts.iter().filter(|a| a.page == page).collect();
         let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+        let limit = self.att_cap.map_or(limit, |c| limit.min(c));
         let key = if dep == Dep::Cloud { "cursor" } else { "start" };
         let start: usize = q.get(key).and_then(|c| c.parse().ok()).unwrap_or(0);
         let stray: Vec<MockAtt> = if self.stray {
@@ -582,16 +587,36 @@ fn answer(
         | (Dep::DataCenter, "GET", ["rest", "api", "content", id, "child", "attachment"]) => {
             m.att_list(dep, id, &q)
         }
-        (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "ancestors"]) => (
-            200,
-            json!({"results": m.ancestors(id).iter().map(|a| json!({"id": a, "type": "page"})).collect::<Vec<_>>(),
-                   "_links": if m.bare_by_id { json!({"next": "/wiki/api/v2/pages/x/ancestors?cursor=n"}) } else { json!({}) }}),
-        ),
-        (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "labels"]) => (
-            200,
-            json!({"results": m.pages[*id].labels.iter().map(|l| json!({"id": "9", "name": l, "prefix": "global"})).collect::<Vec<_>>(),
-                   "_links": if m.bare_by_id { json!({"next": "https://elsewhere.example.com/x"}) } else { json!({}) }}),
-        ),
+        // #827: as remembered: the nearest `limit` (25 when not asked), the topmost first, and no
+        // link to the rest: those are the topmost one's ancestors
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "ancestors"]) => {
+            let all = m.ancestors(id);
+            let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+            let near = &all[all.len().saturating_sub(limit)..];
+            (
+                200,
+                json!({"results": near.iter().map(|a| json!({"id": a, "type": "page"})).collect::<Vec<_>>(),
+                       "_links": if m.bare_by_id { json!({"next": "/wiki/api/v2/pages/x/ancestors?cursor=n"}) } else { json!({}) }}),
+            )
+        }
+        // #827: paged by a cursor, `limit` at a time (25 when not asked)
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "labels"]) => {
+            let all = &m.pages[*id].labels;
+            let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+            let start: usize = q.get("cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+            let links = if m.bare_by_id {
+                json!({"next": "https://elsewhere.example.com/x"})
+            } else if start + limit < all.len() {
+                json!({"next": format!("/wiki/api/v2/pages/{id}/labels?limit={limit}&cursor={}", start + limit)})
+            } else {
+                json!({})
+            };
+            (
+                200,
+                json!({"results": all.iter().skip(start).take(limit).map(|l| json!({"id": "9", "name": l, "prefix": "global"})).collect::<Vec<_>>(),
+                       "_links": links}),
+            )
+        }
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "spaces", sid]) => {
             let key = if *sid == "100" { "HB" } else { "XX" };
             (200, json!({"id": sid, "key": key}))
@@ -822,7 +847,23 @@ fn answer(
                 })
                 .map(|(id, _)| json!({"id": id}))
                 .collect();
-            (200, json!({"results": found}))
+            // #827: paged as each deployment pages, `limit` at a time (25 when not asked)
+            let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
+            let key = if dep == Dep::Cloud { "cursor" } else { "start" };
+            let start: usize = q.get(key).and_then(|c| c.parse().ok()).unwrap_or(0);
+            let results: Vec<Value> = found.iter().skip(start).take(limit).cloned().collect();
+            let mut links = json!({});
+            if start + limit < found.len() {
+                let rest: Vec<&str> = query
+                    .split('&')
+                    .filter(|kv| !kv.starts_with(&format!("{key}=")))
+                    .collect();
+                links["next"] = json!(format!("{path}?{}&{key}={}", rest.join("&"), start + limit));
+            }
+            (
+                200,
+                json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
+            )
         }
         (Dep::Cloud, "POST", ["wiki", "api", "v2", "pages"])
         | (Dep::DataCenter, "POST", ["rest", "api", "content"]) => {
@@ -914,6 +955,17 @@ async fn mock_confluence(dep: Dep, state: Arc<Mutex<Mock>>) -> SocketAddr {
                             .strip_prefix(m.prefix.as_str())
                             .filter(|p| p.starts_with('/'))
                             .map(String::from);
+                        let once = m.limited_on.as_deref().is_some_and(|q| query.contains(q));
+                        if once {
+                            m.limited_on = None;
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(429)
+                                    .header("retry-after", "1")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
                         if let Some(at) = m.limited.clone() {
                             return Ok::<_, std::convert::Infallible>(
                                 Response::builder()
@@ -2783,8 +2835,13 @@ async fn children_are_the_direct_ones_in_the_target() {
                 "{dep:?} {under}"
             );
         }
-        let (code, _) = call(&r, "/x/confluence/page/children", json!({}), "hb").await;
-        assert_eq!(code, 400, "--under is required");
+        // #827: without --under, the space's top pages in the target, as the tree's first level
+        let (code, top) = call(&r, "/x/confluence/page/children", json!({}), "hb").await;
+        assert_eq!(code, 200, "{:?}", top.error);
+        let (_, tree) = call(&r, "/x/confluence/page/tree", json!({"depth": 1}), "hb").await;
+        assert!(!ids(&top).is_empty(), "{dep:?}");
+        assert_eq!(ids(&top), ids(&tree), "{dep:?}");
+        assert_eq!(top.message, None, "{dep:?}");
     }
 }
 
@@ -3081,21 +3138,34 @@ async fn a_tree_larger_than_one_call_reads_says_which_branch_to_show() {
         );
         let m = resp.message.unwrap();
         assert!(m.contains("--under") && m.contains(from), "{m}");
+        assert!(m.contains("page children --under <id>"), "{m}");
         assert!(!m.contains("Leaf") && !m.contains("Writable"), "{m}");
-        // the branch on its own fits more
-        let before = r.mock.lock().unwrap().log.len();
-        let (_, resp) = call(
-            &r,
-            "/x/confluence/page/children",
-            json!({"under": "41"}),
-            "hb",
-        )
-        .await;
-        assert!(ids(&resp).len() > 40, "{dep:?} {}", ids(&resp).len());
-        assert!(resp.message.is_some());
-        // a bounded number of reads, whatever the tree
-        let reads = r.mock.lock().unwrap().log.len() - before;
-        assert!(reads <= 4 * 50, "{dep:?} {reads}");
+        // the branch on its own fits more; #827: and page children goes on with its cursor to
+        // the last child, each page read by id, each once
+        let mut args = json!({"under": "41"});
+        let mut all: Vec<String> = Vec::new();
+        let mut calls = 0;
+        loop {
+            calls += 1;
+            let before = r.mock.lock().unwrap().log.len();
+            let (code, resp) = call(&r, "/x/confluence/page/children", args.clone(), "hb").await;
+            assert_eq!(code, 200, "{dep:?} {:?}", resp.error);
+            if calls == 1 {
+                assert!(ids(&resp).len() > 40, "{dep:?} {}", ids(&resp).len());
+            }
+            all.extend(ordered(&resp));
+            // a bounded number of reads, whatever the tree
+            let reads = r.mock.lock().unwrap().log.len() - before;
+            assert!(reads <= 4 * 50, "{dep:?} {reads}");
+            let Some(m) = resp.message else { break };
+            let c = m.strip_prefix("There is more: add --cursor ").unwrap();
+            args = json!({"under": "41", "cursor": c});
+            assert!(calls < 20, "{dep:?}");
+        }
+        assert!(calls > 1, "{dep:?}");
+        all.sort();
+        let want: Vec<String> = (0..160).map(|i| format!("{}", 5000 + i)).collect();
+        assert_eq!(all, want, "{dep:?}");
     }
 }
 
@@ -3700,8 +3770,9 @@ async fn a_large_page_is_shown_a_part_at_a_time() {
             (json!({"offset": size + 1}), "--offset"),
             (json!({"max": 0}), "--max"),
             (json!({"max": 200_001}), "--max"),
-            // #714: an outline of the storage form is taken (a_page_shows_in_each_format…)
-            (json!({"outline": true, "offset": 0}), "--outline"),
+            // #714: an outline of the storage form is taken (a_page_shows_in_each_format…);
+            // #827: --offset is where its headings start, within the page
+            (json!({"outline": true, "offset": size + 1}), "--offset"),
             (json!({"outline": true, "max": 9}), "--outline"),
         ] {
             let (code, resp) = show(args.clone()).await;
@@ -3814,21 +3885,48 @@ async fn an_outline_lists_the_page_s_own_headings() {
             .await;
             assert_eq!(printed_text(&resp), name, "{dep:?}");
         }
-        // many headings: the first 500, and the message says so
-        let many: String = (0..600).map(|i| format!("<h2>H{i}</h2><p>x</p>")).collect();
-        r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = many;
-        let (_, resp) = show_page(&r, "11", json!({"outline": true})).await;
-        let heads = resp.raw.as_ref().unwrap()["items"][0]["outline"]
-            .as_array()
-            .unwrap()
-            .clone();
-        assert_eq!(heads.len(), 500, "{dep:?}");
-        assert_eq!(heads[499]["heading"], "## H499");
-        let m = resp.message.unwrap();
-        assert!(
-            m.contains("600 headings") && m.contains("the first 500"),
-            "{m}"
-        );
+        // #827: 500 headings at a time, and the offset the next ones start at, to the last:
+        // none, exactly one call's, more, and a last call that is full
+        for n in [0, 500, 600, 1000] {
+            let many: String = (0..n).map(|i| format!("<h2>H{i}</h2><p>x</p>")).collect();
+            r.mock.lock().unwrap().pages.get_mut("11").unwrap().body = many;
+            let mut args = json!({"outline": true});
+            let mut all: Vec<String> = Vec::new();
+            let mut calls = 0;
+            loop {
+                calls += 1;
+                let (code, resp) = show_page(&r, "11", args.clone()).await;
+                assert_eq!(code, 200, "{dep:?} {n}: {:?}", resp.error);
+                let heads = resp.raw.as_ref().unwrap()["items"][0]["outline"]
+                    .as_array()
+                    .unwrap()
+                    .clone();
+                assert!(heads.len() <= 500, "{dep:?} {n}");
+                all.extend(
+                    heads
+                        .iter()
+                        .map(|h| h["heading"].as_str().unwrap().to_string()),
+                );
+                let m = resp.message.unwrap();
+                assert!(m.contains(&format!("{n} headings")), "{m}");
+                let Some(at) = m.split("the next headings: --outline --offset ").nth(1) else {
+                    break;
+                };
+                let at: u64 = at
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                // the next start where the next heading does, in the page shown
+                let (_, part) = show_page(&r, "11", json!({"offset": at, "max": 6})).await;
+                assert!(printed_text(&part).starts_with("## H"), "{dep:?} {n}");
+                args = json!({"outline": true, "offset": at});
+            }
+            let want: Vec<String> = (0..n).map(|i| format!("## H{i}")).collect();
+            assert_eq!(all, want, "{dep:?} {n}");
+            assert_eq!(calls, (n as usize).div_ceil(500).max(1), "{dep:?} {n}");
+        }
     }
 }
 
@@ -4528,36 +4626,80 @@ async fn links_and_macros_name_only_what_is_inside_the_target() {
     }
 }
 
-/// #714: the pages a body names are looked up the first 20 only, in its order: the rest are
-/// said to be outside, every time alike.
+/// #827: every page a body names is looked up, in its order (once each): the 21st and later
+/// are named, not said to be outside the target. One the service's rate turns away (429), and
+/// those after it, are "not looked up", never "outside", and nothing of them is said; in
+/// Markdown and in text.
 #[tokio::test]
-async fn only_the_first_pages_named_are_looked_up() {
-    let r = start(Dep::DataCenter).await;
-    {
-        let mut m = r.mock.lock().unwrap();
-        let mut body = String::new();
-        for i in 0..25 {
-            let id = format!("{}", 300 + i);
-            m.pages.insert(
-                id,
-                page("HB", Some("10"), &format!("Named {i:02}"), &["public"]),
-            );
-            body.push_str(&format!(
-                r#"<p><ac:link><ri:page ri:content-title="Named {i:02}"/></ac:link></p>"#
-            ));
+async fn every_page_named_is_looked_up() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        {
+            let mut m = r.mock.lock().unwrap();
+            let mut body = String::new();
+            for i in 0..45 {
+                let id = format!("{}", 300 + i);
+                m.pages.insert(
+                    id,
+                    page("HB", Some("10"), &format!("Named {i:02}"), &["public"]),
+                );
+                body.push_str(&format!(
+                    r#"<p><ac:link><ri:page ri:content-title="Named {i:02}"/></ac:link></p>"#
+                ));
+            }
+            // and one named twice: looked up once
+            body.push_str(r#"<p><ac:link><ri:page ri:content-title="Named 00"/></ac:link></p>"#);
+            m.pages.get_mut("11").unwrap().body = body;
         }
-        m.pages.get_mut("11").unwrap().body = body;
+        let titled = |r: &Run| {
+            r.mock
+                .lock()
+                .unwrap()
+                .full
+                .iter()
+                .filter(|l| l.contains("title=Named"))
+                .count()
+        };
+        let before = titled(&r);
+        let (code, resp) = show_page(&r, "11", json!({})).await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        let md = printed_text(&resp);
+        for i in 0..45 {
+            let want = format!("[Named {i:02}](page: Named {i:02}, id {})", 300 + i);
+            assert!(md.contains(&want), "{dep:?} {want}\n{md}");
+        }
+        assert!(
+            !md.contains("outside the target") && !md.contains("not looked up"),
+            "{md}"
+        );
+        assert_eq!(titled(&r) - before, 45, "{dep:?}");
+        let (_, again) = show_page(&r, "11", json!({})).await;
+        assert_eq!(printed_text(&again), md);
+
+        // the 23rd turned away: it and the rest not looked up, in both formats
+        for format in ["markdown", "text"] {
+            r.mock.lock().unwrap().limited_on = Some("title=Named%2022".into());
+            let (code, resp) = show_page(&r, "11", json!({"format": format})).await;
+            assert_eq!(code, 200, "{dep:?} {format}: {:?}", resp.error);
+            let out = printed_text(&resp);
+            assert!(out.contains("Named 21"), "{dep:?} {format}: {out}");
+            for i in 22..45 {
+                assert!(
+                    !out.contains(&format!("Named {i}")),
+                    "{dep:?} {format} {i}: {out}"
+                );
+            }
+            assert_eq!(
+                out.matches("(page not looked up)").count(),
+                23,
+                "{dep:?} {format}: {out}"
+            );
+            assert!(
+                !out.contains("outside the target"),
+                "{dep:?} {format}: {out}"
+            );
+        }
     }
-    let (code, resp) = show_page(&r, "11", json!({})).await;
-    assert_eq!(code, 200, "{:?}", resp.error);
-    let md = printed_text(&resp);
-    assert!(md.contains("[Named 19](page: Named 19, id 319)"), "{md}");
-    assert!(
-        md.contains("\n\n(page outside the target)\n\n") && !md.contains("Named 20"),
-        "{md}"
-    );
-    let (_, again) = show_page(&r, "11", json!({})).await;
-    assert_eq!(printed_text(&again), md);
 }
 
 /// #715: with `relay.redact`, a page's secrets are masked in its text and its storage form,
@@ -5101,6 +5243,52 @@ async fn an_ambiguous_title_or_path_does_not_resolve() {
         add(&r, "81", "40", "Guide child");
         assert_eq!(show(&r, "81").await.0, 403, "{dep:?}");
         assert_eq!(show(&r, "11").await.0, 200, "{dep:?}");
+    }
+}
+
+/// #827: a title many pages share is looked up page by page to the last: the one at the path's
+/// place resolves whatever the number of others (exactly one page of them, more pages, a last
+/// page that is full), and the lookups follow the service's next link.
+#[tokio::test]
+async fn a_title_many_pages_share_resolves_past_a_page_of_them() {
+    for dep in BOTH {
+        for (others, reads) in [(24, 1), (40, 2), (49, 2), (60, 3)] {
+            let r = start_with(
+                dep,
+                &titled("{ exclude: { trees: [Writable/Dup] } }", "{}"),
+                true,
+            )
+            .await;
+            for i in 0..others {
+                add(&r, &format!("{}", 900 + i), "11", "Dup");
+            }
+            add(&r, "990", "40", "Dup");
+            let dup = |r: &Run| {
+                r.mock
+                    .lock()
+                    .unwrap()
+                    .full
+                    .iter()
+                    .filter(|l| l.contains("title=Dup"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let before = dup(&r).len();
+            let said = r.sidecar.verify("case-confluence").await;
+            let said = said.unwrap_or_else(|e| panic!("{dep:?} {others}: {}", e.message));
+            assert!(
+                said.contains("read.exclude.trees \"Writable/Dup\" → 990"),
+                "{dep:?} {others}: {said}"
+            );
+            let asked = dup(&r)[before..].to_vec();
+            assert_eq!(asked.len(), reads, "{dep:?} {others}: {asked:?}");
+            let key = if dep == Dep::Cloud { "cursor" } else { "start" };
+            for (n, l) in asked.iter().enumerate().skip(1) {
+                assert!(l.ends_with(&format!("&{key}={}", 25 * n)), "{dep:?}: {l}");
+            }
+            assert_eq!(show(&r, "990").await.0, 403, "{dep:?} {others}");
+            assert_eq!(show(&r, "900").await.0, 200, "{dep:?} {others}");
+        }
     }
 }
 
@@ -5811,6 +5999,202 @@ async fn a_tree_path_copied_into_an_exclusion_names_that_page() {
             }
             assert_eq!(show(&r, id).await.0, 403, "{dep:?} {path:?}");
             assert_eq!(show(&r, "11").await.0, 200, "{dep:?} {path:?}");
+        }
+    }
+}
+
+// ---- #827: no item-count caps: every page of what a call needs ----------------------------
+
+/// The requests the mock saw, with their query, that hold `part`
+fn asked(r: &Run, part: &str) -> Vec<String> {
+    r.mock
+        .lock()
+        .unwrap()
+        .full
+        .iter()
+        .filter(|l| l.contains(part))
+        .cloned()
+        .collect()
+}
+
+/// #827: a Cloud page's labels are read page by page to the last: a page whose admitting label
+/// is on its sixth page of labels is in a target narrowed by labels (none, exactly one page,
+/// more pages, a last page that is full).
+#[tokio::test]
+async fn a_cloud_page_s_labels_are_read_to_the_last_page() {
+    for (labels, reads) in [(0usize, 1usize), (250, 1), (251, 2), (500, 2), (1300, 6)] {
+        let r = start(Dep::Cloud).await;
+        {
+            let mut m = r.mock.lock().unwrap();
+            let mut l: Vec<String> = (0..labels.saturating_sub(1))
+                .map(|i| format!("l{i:04}"))
+                .collect();
+            if labels > 0 {
+                l.push("public".into());
+            }
+            let mut p = page("HB", Some("10"), "Many labels", &[]);
+            p.labels = l;
+            m.pages.insert("500".into(), p);
+        }
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/show",
+            json!({"page": "500"}),
+            "public",
+        )
+        .await;
+        assert_eq!(
+            code,
+            if labels > 0 { 200 } else { 403 },
+            "{labels}: {:?}",
+            resp.error
+        );
+        // each time the page is read (to place it, to show it), every page of its labels
+        let got = asked(&r, "/wiki/api/v2/pages/500/labels");
+        let firsts = got.iter().filter(|l| !l.contains("cursor=")).count();
+        assert!(firsts > 0, "{labels}: {got:?}");
+        assert_eq!(got.len(), firsts * reads, "{labels}: {got:?}");
+        for k in 1..reads {
+            assert!(
+                got.iter()
+                    .any(|l| l.ends_with(&format!("cursor={}", 250 * k))),
+                "{labels}: {got:?}"
+            );
+        }
+    }
+}
+
+/// #827: a Cloud page more than 250 levels deep has its ancestors read on from the topmost one
+/// a call gives, so a target narrowed to a tree takes it (a call that is not full, exactly
+/// full, more, the last full).
+#[tokio::test]
+async fn a_cloud_page_s_ancestors_are_read_past_one_call() {
+    // (levels under page 10, calls per read of the ancestors); the ancestors are 1, 10 and the
+    // levels above the deepest
+    for (depth, calls) in [(10usize, 1usize), (248, 1), (249, 2), (260, 2), (499, 3)] {
+        let r = start(Dep::Cloud).await;
+        {
+            let mut m = r.mock.lock().unwrap();
+            let mut parent = "10".to_string();
+            for i in 0..depth {
+                let id = format!("{}", 3000 + i);
+                m.pages.insert(
+                    id.clone(),
+                    page("HB", Some(&parent), &format!("Level {i}"), &["public"]),
+                );
+                parent = id;
+            }
+        }
+        let deepest = format!("{}", 3000 + depth - 1);
+        let (code, resp) = call(
+            &r,
+            "/x/confluence/page/show",
+            json!({"page": deepest}),
+            "guide",
+        )
+        .await;
+        assert_eq!(code, 200, "{depth}: {:?}", resp.error);
+        let got = asked(&r, "/ancestors?limit=250");
+        let firsts = got
+            .iter()
+            .filter(|l| l.contains(&format!("/pages/{deepest}/ancestors")))
+            .count();
+        assert!(firsts > 0, "{depth}: {got:?}");
+        assert_eq!(got.len(), firsts * calls, "{depth}: {got:?}");
+    }
+}
+
+/// #827: `attachment get` looks through every page of a page's attachments: one on the 23rd
+/// page of them (two a page) is found by name and by id.
+#[tokio::test]
+async fn an_attachment_past_many_pages_of_them_is_found() {
+    for dep in BOTH {
+        let (r, _) = att_start(dep).await;
+        let last = {
+            let mut m = r.mock.lock().unwrap();
+            m.att_cap = Some(2);
+            let mut last = String::new();
+            for i in 0..45 {
+                last = m.attach(
+                    "41",
+                    &format!("f{i:02}.txt"),
+                    "text/plain",
+                    format!("file {i}").as_bytes(),
+                );
+            }
+            last
+        };
+        for args in [
+            json!({"page": "41", "name": "f44.txt"}),
+            json!({"page": "41", "id": last}),
+        ] {
+            let (code, resp) = get_att(&r, args.clone()).await;
+            assert_eq!(code, 200, "{dep:?} {args}: {:?}", resp.error);
+            let out = render_target_reply(&resp, false).unwrap();
+            assert!(out.contains("file 44"), "{dep:?} {args}: {out}");
+        }
+        // a name no page of them has: read to the last page, then not found
+        let before = asked(&r, "attachment").len();
+        let (code, _) = get_att(&r, json!({"page": "41", "name": "nope.txt"})).await;
+        assert_ne!(code, 200, "{dep:?}");
+        let pages = asked(&r, "attachment").len() - before;
+        assert!(pages >= 23, "{dep:?}: {pages}");
+    }
+}
+
+/// #827: `page children` lists any number of children, as many as one call reads and a
+/// `--cursor` for the rest, each child once and in order, every count read: none, exactly one
+/// page of the service's listing, more calls, and a last call that ends on a full page.
+#[tokio::test]
+async fn page_children_goes_on_with_a_cursor_to_the_last() {
+    for (dep, sizes) in [
+        (
+            Dep::DataCenter,
+            vec![(0usize, 1usize), (100, 1), (294, 2), (400, 3)],
+        ),
+        (Dep::Cloud, vec![(0, 1), (100, 1), (1700, 2)]),
+    ] {
+        for (n, want_calls) in sizes {
+            let r = start(dep).await;
+            {
+                let mut m = r.mock.lock().unwrap();
+                for i in 0..n {
+                    m.pages.insert(
+                        format!("{}", 10000 + i),
+                        page("HB", Some("41"), &format!("Leaf {i:04}"), &["public"]),
+                    );
+                }
+            }
+            let mut args = json!({"under": "41"});
+            let mut titles: Vec<String> = Vec::new();
+            let mut calls = 0;
+            loop {
+                calls += 1;
+                assert!(calls <= 10, "{dep:?} {n}: does not end");
+                let (code, resp) =
+                    call(&r, "/x/confluence/page/children", args.clone(), "hb").await;
+                assert_eq!(code, 200, "{dep:?} {n}: {:?}", resp.error);
+                let printed = render_target_reply(&resp, false).unwrap();
+                assert!(!printed.contains("not read"), "{dep:?} {n}: {printed}");
+                for i in resp.raw.as_ref().unwrap()["items"].as_array().unwrap() {
+                    titles.push(i["title"].as_str().unwrap().to_string());
+                    assert_eq!(i["children"], 0, "{dep:?} {n}: {i}");
+                }
+                let Some(m) = resp.message.clone() else {
+                    break;
+                };
+                let c = m
+                    .strip_prefix("There is more: add --cursor ")
+                    .unwrap_or_else(|| panic!("{dep:?} {n}: {m}"));
+                if dep == Dep::Cloud {
+                    // the service's cursor stays in the sidecar
+                    assert!(c.starts_with('c') && !c.contains('\n'), "{c}");
+                }
+                args = json!({"under": "41", "cursor": c});
+            }
+            let want: Vec<String> = (0..n).map(|i| format!("Leaf {i:04}")).collect();
+            assert_eq!(titles, want, "{dep:?} {n}");
+            assert_eq!(calls, want_calls, "{dep:?} {n}");
         }
     }
 }

@@ -20,7 +20,8 @@ use serde_json::{json, Map, Value};
 
 use crate::redact::{Counts, Redactor, PLACEHOLDER};
 
-/// The most headings an outline lists, and the characters of each it shows.
+/// The most headings an outline lists at a time (#827: `--outline --offset` for the next), and
+/// the characters of each it shows.
 pub const OUTLINE_MAX: usize = 500;
 pub const HEADING_MAX: usize = 200;
 
@@ -30,7 +31,8 @@ pub const HEADING_MAX: usize = 200;
 pub struct Slice {
     /// The item's field that holds the whole text (`text`, `storage`)
     pub key: String,
-    /// The part asked for, in characters of the masked text, as the agent gave it
+    /// The part asked for, in characters of the masked text, as the agent gave it; for an
+    /// outline, where its headings start (#827)
     #[serde(default)]
     pub offset: Option<i64>,
     pub max: u64,
@@ -51,7 +53,7 @@ pub struct Slice {
     #[serde(default)]
     pub outline_next: String,
     /// Each heading: where it starts and ends, in characters of the text sent (ascending), and
-    /// its words. At most [`OUTLINE_MAX`]
+    /// its words. #827: all of them; the gateway lists [`OUTLINE_MAX`] at a time
     #[serde(default)]
     pub headings: Vec<Heading>,
     /// How many headings there are, when the built-in sent only the first
@@ -247,7 +249,7 @@ fn cut(
     let size = m.text.chars().count();
     obj.insert("size".into(), json!(size));
     if s.outline {
-        return Ok(Some(outline(obj, &m, s, size, redactor, counts)));
+        return outline(obj, &m, s, size, redactor, counts).map(Some);
     }
     if s.max == 0 {
         return Err(Error::BuiltIn("the built-in's slice has max 0".into()));
@@ -290,6 +292,9 @@ fn cut(
     Ok(Some(msg))
 }
 
+/// The outline: the headings from `--offset` (characters of the masked text; 0 when not given),
+/// at most [`OUTLINE_MAX`] of them, and (#827) where the next ones start. Headings that a mask
+/// puts at one offset are listed together, so the next offset is always further on.
 fn outline(
     obj: &mut Map<String, Value>,
     m: &Mapped,
@@ -297,18 +302,38 @@ fn outline(
     size: usize,
     redactor: Option<&Redactor>,
     counts: &mut Counts,
-) -> String {
-    let listed: Vec<Value> = s
+) -> Result<String, Error> {
+    let from = match s.offset {
+        None => 0,
+        Some(n) if n >= 0 && n as usize <= size => n as usize,
+        Some(_) => {
+            return Err(Error::Agent(format!(
+                "--offset: 0 to {size}, the {}'s size in characters",
+                s.noun
+            )))
+        }
+    };
+    // where each heading starts in the masked text
+    let placed: Vec<(usize, &Heading)> = s
         .headings
         .iter()
-        .take(OUTLINE_MAX)
-        .map(|h| {
+        .map(|h| (m.place(h.offset as usize), h))
+        .filter(|(at, _)| *at >= from)
+        .collect();
+    let mut shown = placed.len().min(OUTLINE_MAX);
+    while shown > 0 && shown < placed.len() && placed[shown].0 == placed[shown - 1].0 {
+        shown += 1;
+    }
+    let next = placed.get(shown).map(|(at, _)| *at);
+    let listed: Vec<Value> = placed[..shown]
+        .iter()
+        .map(|(at, h)| {
+            let at = *at;
             let words: String = h.heading.chars().take(HEADING_MAX).collect();
             let start = h.offset as usize;
             let end = h
                 .end
                 .map_or(start + h.heading.chars().count(), |e| e as usize);
-            let at = m.place(start);
             // A heading a mask reaches into is what the masked text shows there: its own words
             // masked alone could show what only the text around it says is secret (a table
             // cell under `Password`, a line in a key block). Words that are the text itself
@@ -346,14 +371,23 @@ fn outline(
         "{} is {size} characters, {total} headings; show a part from one with --offset <offset>{}",
         s.label, s.outline_next
     );
-    if listed.len() < total {
-        message.push_str(&format!(
+    if from > 0 {
+        message.push_str(&format!("; {} from offset {from} are listed", listed.len()));
+    }
+    match next {
+        Some(n) => message.push_str(&format!(
+            "; the next headings: --outline --offset {n}{}",
+            s.outline_next
+        )),
+        // a built-in that sent only the first of them
+        None if s.headings.len() < total => message.push_str(&format!(
             "; the first {} are listed: show the rest a part at a time",
-            listed.len()
-        ));
+            s.headings.len()
+        )),
+        None => {}
     }
     obj.insert("outline".into(), Value::Array(listed));
-    message
+    Ok(message)
 }
 
 #[cfg(test)]
@@ -457,6 +491,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #827: an outline lists [`OUTLINE_MAX`] headings at a time from `--offset`, and the
+    /// message names the offset the next ones start at, to the last: none, exactly one call's,
+    /// more, a last call that is full; past the end is the agent's error.
+    #[test]
+    fn an_outline_goes_on_from_an_offset_to_the_last_heading() {
+        for n in [0usize, OUTLINE_MAX, OUTLINE_MAX + 1, 2 * OUTLINE_MAX, 1234] {
+            let text: String = (0..n).map(|i| format!("# H{i:04}\n")).collect();
+            let heads: Vec<Value> = (0..n)
+                .map(|i| json!({"offset": i * 8, "heading": format!("# H{i:04}")}))
+                .collect();
+            let mut offset: Option<usize> = None;
+            let mut all: Vec<String> = Vec::new();
+            let mut calls = 0;
+            loop {
+                calls += 1;
+                let mut v = json!({"text": text, "slice": {"key": "text", "max": 10,
+                    "label": "page 1", "noun": "page", "outline": true, "offset": offset,
+                    "headings": heads}});
+                let msg = apply(&mut v, None, &mut Counts::default())
+                    .unwrap()
+                    .unwrap()
+                    .message
+                    .unwrap();
+                let listed = v["outline"].as_array().unwrap();
+                assert!(listed.len() <= OUTLINE_MAX, "{n}");
+                all.extend(listed.iter().map(|h| h["heading"].as_str().unwrap().into()));
+                assert!(msg.contains(&format!("{n} headings")), "{msg}");
+                match msg.split("the next headings: --outline --offset ").nth(1) {
+                    Some(at) => offset = Some(at.parse().unwrap()),
+                    None => break,
+                }
+            }
+            let want: Vec<String> = (0..n).map(|i| format!("# H{i:04}")).collect();
+            assert_eq!(all, want, "{n}");
+            assert_eq!(calls, n.div_ceil(OUTLINE_MAX).max(1), "{n}");
+        }
+        // past the end
+        let mut v = json!({"text": "# A", "slice": {"key": "text", "max": 10, "label": "page 1",
+            "noun": "page", "outline": true, "offset": 4, "headings": []}});
+        assert!(matches!(
+            apply(&mut v, None, &mut Counts::default()),
+            Err(Error::Agent(_))
+        ));
     }
 
     #[test]

@@ -97,10 +97,10 @@ Data Center; the agent's commands are the same for both.
 
 | Command | Permission |
 |---|---|
-| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — a page as Markdown (the default), plain text, or raw storage format ([Formats](#formats)), 30000 characters at a time, offsets in the format shown (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`, at most 500), each with the offset it starts at. A part carries `part: true` (never a body to send back on its own); `complete` is `false` while more remains, `true` on the whole page and on the last part; compare `version` across parts. `raw` is cut the same way: join every part before sending it back as `--body`. Without `--json` the text follows one line, `<id>  <title>  (v<version>, <size> characters, complete)`, or for a part `(v<version>, part: characters <from> to <to> of <size>)`, `complete` on the last (#745); `--json` has every field (`parent`, `labels`, `space`, `attachments`, …) | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — a page as Markdown (the default), plain text, or raw storage format ([Formats](#formats)), 30000 characters at a time, offsets in the format shown (`--max` up to 200000); the reply gives its `size`, and the message the `--offset` of the next part. `--outline`: its headings (`h1`–`h6`), each with the offset it starts at, 500 at a time: `--outline --offset <n>` lists those from offset n, and the message gives the offset the next ones start at. A part carries `part: true` (never a body to send back on its own); `complete` is `false` while more remains, `true` on the whole page and on the last part; compare `version` across parts. `raw` is cut the same way: join every part before sending it back as `--body`. Without `--json` the text follows one line, `<id>  <title>  (v<version>, <size> characters, complete)`, or for a part `(v<version>, part: characters <from> to <to> of <size>)`, `complete` on the last (#745); `--json` has every field (`parent`, `labels`, `space`, `attachments`, …) | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — words, `"a phrase"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` right after a Japanese, Chinese or Korean word matches nothing (Confluence's search splits such text into characters), and a full-width `＊` is no wildcard: search for the word, or a phrase; an empty result says so | `read` |
-| `page children --under <id>` — the direct children, each with how many it has; a line each, `id title (N children)` | `read` |
+| `page children [--under <id>] [--cursor <c>]` — the direct children (without `--under`, the space's top pages, where the target names no trees), each with how many it has; a line each, `id title (N children)`. As many as one call reads; the message gives `--cursor` for the rest | `read` |
 | `page tree [--under <id>] [--depth <n>]` — an indented tree, 3 levels by default (at most 6); a deeper branch folded as `… (N children)`. Without `--under`: from the space's top, or the target's trees. `sgw-agent` prints the tree; `--json` prints the items (`id`, `title`, `depth`, `children`, `line`, and `path`: the titles from the top of the tree joined by `/`, which a target's `trees` takes); with `--json` the next-page cursor and any note are in the `message` field | `read` |
 | `page show --page <id> --format raw` — its storage form, to edit (`--storage` is the same) | `read` |
 | `page attachments --page <id> [--limit <n>] [--cursor <c>]` — a page's attachments, a line each: `id \| media type \| size \| updated <when> by <who> \| file name`; 50 at a time (at most 100) | `read` |
@@ -243,11 +243,12 @@ Markdown also shows where things point: a link as `[text](page: <title>, id <id>
 
 **A page is named only inside the target** (#714). The pages a body names — by `ri:page`, by an
 address of this site (`…/pages/<id>/…`, `pageId=<id>`, `/display/<space>/<title>`), or in a
-macro's parameters — are looked up, the first 20 in the body's order. One inside the target shows
-its title and id; any other (outside or excluded, in another space, a blog post, not there, past
-the 20th, or whose lookup failed) shows its link text and `(page outside the target)`, with
-nothing of its title, id or address. A file of such a page is `(a file of a page outside the
-target)`. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
+macro's parameters — are looked up, every one, in the body's order (#827). One inside the target
+shows its title and id; any other (outside or excluded, in another space, a blog post, not there,
+or whose lookup failed) shows its link text and `(page outside the target)`, with nothing of its
+title, id or address. A file of such a page is `(a file of a page outside the target)`. The
+lookups stop after 30 seconds, or when Confluence asks to slow down (429): a page not looked up
+then shows `(page not looked up)`, with nothing of it either. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
 
 Macros described by an allowlist of their parameters, in Markdown and text:
 
@@ -356,4 +357,7 @@ A page of results that were all left out says how many, and the `--cursor` to go
 that is outside it; a page found only under one (a label its parent lacks) is in `page list`. One
 call makes at most 50 reads on Cloud and 150 on Data Center, which reads a page's children a page
 at a time, so a wide tree stops sooner there. A larger tree shows `… (not read)` where it stopped
-and says which branch to show with `--under`.
+and says which branch to show with `--under`. `page children` is not cut (#827): it lists as many
+children as its reads reach and gives a `--cursor` for the rest, so a page with any number of
+children is listed whole over several calls; without `--under` it lists the space's top pages
+the same way.
