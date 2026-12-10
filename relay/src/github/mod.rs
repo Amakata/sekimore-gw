@@ -14,6 +14,7 @@
 
 pub mod device_flow;
 pub mod http;
+pub mod paging;
 pub mod redirect;
 pub mod upstream_token;
 
@@ -31,6 +32,7 @@ use crate::forge::Grant;
 use crate::paths;
 use crate::policy::{Action, Denied, Resource};
 use http::{read_capped, read_limited, truncate};
+use paging::{Budget, PageCursor};
 use upstream_token::{TokenError, UpstreamTokenStore};
 
 pub const API_VERSION: &str = "2022-11-28";
@@ -43,9 +45,9 @@ pub const CI_LOG_CAP: usize = 16 << 20;
 /// #173: how many files of a pull request are asked for at once. Every file's patch comes with it
 /// whether or not it is wanted, and `rest` refuses an answer past `RESPONSE_CAP`, which the
 /// operator may set lower, so the page is kept well inside it rather than GitHub's 100.
-const PR_FILES_PER_PAGE: u32 = 30;
-/// #173: how many such pages are walked. 30 × 10 = 300 files, past which listing a pull request
-/// file by file has stopped being a way to read it.
+pub const PR_FILES_PER_PAGE: u32 = 30;
+/// #173: how many such pages one `pr files` page reads: 300 files. #827: a pull request with
+/// more goes on with `--after`; `pr diff --path` looks through all of them ([`paging::DIFF_PAGES`]).
 const PR_FILES_PAGES: u32 = 10;
 /// #173: the most diff lines one `pr diff` page returns, matching the cap on a CI log page.
 const PR_DIFF_MAX_LINES: usize = 2000;
@@ -80,6 +82,9 @@ pub enum CommentWindow {
     Oldest(u32),
     /// The newest n: `--last`, where the comments still to be answered usually are
     Newest(u32),
+    /// #827: n from the oldest, after skipping the first `offset` of them: `--offset`, which
+    /// reaches the middle of a discussion longer than both ends together
+    Skip { offset: u32, count: u32 },
 }
 
 /// 0.2.59: review conversations read per `reviewThreads` query. GitHub's own maximum for the
@@ -123,6 +128,10 @@ pub enum GhError {
     /// [`redirect::Fetcher`] to follow it with — a sidecar's, which has no egress. The caller
     /// hands the URL to the gateway, which does.
     Elsewhere(Url),
+    /// #827: a listing the relay reads to the end ran past what one request may spend on it
+    /// ([`paging::Budget`]). An error rather than the part that was read: a part passed off as
+    /// the whole is the wrong answer
+    Unfinished(String),
     /// #485: the fetch of an answer on another host failed in transport. `at` is `host[:port]`
     /// and the path; `error` has had its URL dropped, because the query on a storage host is a
     /// signature and reqwest prints the URL in full
@@ -178,6 +187,7 @@ impl fmt::Display for GhError {
             ),
             GhError::Graphql(m) => write!(f, "graphql: {m}"),
             GhError::Refused(m) => write!(f, "{m}"),
+            GhError::Unfinished(m) => write!(f, "{m}"),
             // The query is left out: on a storage host it is a signature
             GhError::Elsewhere(u) => write!(
                 f,
@@ -677,7 +687,29 @@ impl ListFilter {
 pub const PR_SCAN_CAP: usize = 1000;
 /// #730: items asked for at once by a REST listing (`issue list`, `search`). Each carries its
 /// body, up to 64 KiB of text, so a page of GitHub's 100 can go past the response cap.
-const LIST_PAGE: usize = 30;
+pub const LIST_PAGE: usize = 30;
+/// #827: how many results GitHub's search serves at most, whatever the page.
+pub const SEARCH_SERVES: usize = 1000;
+/// #827: a page of a listing an agent reads, untyped, and where the next one starts.
+#[derive(Debug, Default)]
+struct Window {
+    items: Vec<Value>,
+    /// None when GitHub holds no more
+    next: Option<PageCursor>,
+    /// `total_count`, for a listing that carries one (search)
+    total: Option<u64>,
+}
+
+/// #827: one page of a listing an agent reads, and where the next page starts.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    /// What `--after` takes to read the next page; None when this is the last
+    pub next: Option<String>,
+    /// How many GitHub counts in all, when it says
+    pub total: Option<u64>,
+}
+
 /// #730: pull requests asked for at once. A line's fields come to a few hundred bytes, so a page
 /// stays far inside the response cap.
 const PR_PAGE: usize = 50;
@@ -864,16 +896,17 @@ impl GitHub {
         repo: &str,
         tag: &str,
     ) -> Result<Option<ReleaseResult>, GhError> {
+        // #827: the lookup and the listing it may fall back to, on one request's clock
+        let budget = Budget::standard();
         match self
-            .rest::<Value>(
-                "GET",
+            .get_within(
                 &format!("/repos/{repo}/releases/tags/{}", path_segment(tag)),
-                None,
+                &budget,
             )
             .await
         {
-            Ok(v) => Ok(serde_json::from_value::<ReleaseResult>(v).ok()),
-            Err(GhError::Status { status: 404, .. }) => self.draft_by_tag(repo, tag).await,
+            Ok((v, _)) => Ok(serde_json::from_value::<ReleaseResult>(v).ok()),
+            Err(GhError::Status { status: 404, .. }) => self.draft_by_tag(repo, tag, &budget).await,
             Err(e) => Err(e),
         }
     }
@@ -883,39 +916,67 @@ impl GitHub {
     /// Only `release_by_tag` calls this, and only after the tag lookup came back 404, so whatever
     /// proved that call proves this one. A 404 here — a repository that is gone — stays `None`, so
     /// the caller still says "no release for tag …" rather than an upstream error.
-    async fn draft_by_tag(&self, repo: &str, tag: &str) -> Result<Option<ReleaseResult>, GhError> {
-        match self
-            .rest::<Value>("GET", &format!("/repos/{repo}/releases?per_page=100"), None)
-            .await
-        {
-            Ok(v) => Ok(serde_json::from_value::<Vec<ReleaseResult>>(v)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|r| r.tag_name == tag)),
+    ///
+    /// #827: every page until the tag is found, not the newest hundred: a release past them is
+    /// still that tag's. A listing longer than one request reads is an error, never "no release".
+    async fn draft_by_tag(
+        &self,
+        repo: &str,
+        tag: &str,
+        budget: &Budget,
+    ) -> Result<Option<ReleaseResult>, GhError> {
+        let mut found = None;
+        let walk = self
+            .rest_each(
+                &format!("/repos/{repo}/releases?per_page=100"),
+                None,
+                "the releases searched for this tag",
+                budget,
+                |batch| {
+                    found = batch
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value::<ReleaseResult>(v).ok())
+                        .find(|r| r.tag_name == tag);
+                    found.is_some()
+                },
+            )
+            .await;
+        match walk {
+            Ok(()) => Ok(found),
             Err(GhError::Status { status: 404, .. }) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    /// 0.2.6: the most recent releases, newest first.
+    /// 0.2.6: the most recent releases, newest first. #827: a page of `limit`, from `from`, and
+    /// the cursor of the next.
     pub async fn list_releases(
         &self,
         auth: &Grant,
         limit: u32,
-    ) -> Result<Vec<ReleaseResult>, GhError> {
+        from: Option<PageCursor>,
+    ) -> Result<Page<ReleaseResult>, GhError> {
         auth.ensure(Resource::Release, Action::Read)?;
-        let out: Value = self
-            .rest(
-                "GET",
-                &format!(
-                    "/repos/{}/releases?per_page={}",
-                    auth.repo(),
-                    limit.clamp(1, 100)
-                ),
+        let window = self
+            .rest_window(
+                &format!("/repos/{}/releases?per_page={{per_page}}", auth.repo()),
+                None,
+                limit.clamp(1, 100) as usize,
+                from,
+                |_| true,
+                &Budget::standard(),
                 None,
             )
             .await?;
-        Ok(serde_json::from_value::<Vec<ReleaseResult>>(out).unwrap_or_default())
+        Ok(Page {
+            items: window
+                .items
+                .into_iter()
+                .filter_map(|v| serde_json::from_value::<ReleaseResult>(v).ok())
+                .collect(),
+            next: window.next.map(|c| c.to_string()),
+            total: None,
+        })
     }
 
     /// 0.2.9: the release for a tag, for a caller that is about to edit it.
@@ -1227,8 +1288,12 @@ impl GitHub {
     ) -> Result<PrStatus, GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
         let repo = auth.repo();
-        let pr: Value = self
-            .rest("GET", &format!("/repos/{repo}/pulls/{number}"), None)
+        // #827: the pull request and both lists to their last page, on one request's clock. A
+        // failing check on a page the relay did not read would let the rollup read green, so
+        // past the budget there is no answer
+        let budget = Budget::standard();
+        let (pr, _) = self
+            .get_within(&format!("/repos/{repo}/pulls/{number}"), &budget)
             .await?;
         let head_sha = pr
             .pointer("/head/sha")
@@ -1246,64 +1311,62 @@ impl GitHub {
         let mut checks: Vec<CheckItem> = Vec::new();
         if !head_sha.is_empty() {
             // check-runs（GitHub Actions / Checks API）
-            let runs: Value = self
-                .rest(
-                    "GET",
+            let runs = self
+                .rest_all(
                     &format!("/repos/{repo}/commits/{head_sha}/check-runs?per_page=100"),
-                    None,
+                    Some("check_runs"),
+                    "the check runs of this pull request",
+                    &budget,
                 )
                 .await?;
-            if let Some(arr) = runs.get("check_runs").and_then(Value::as_array) {
-                for r in arr {
-                    let name = r
-                        .get("name")
+            for r in &runs {
+                let name = r
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                // Use the conclusion once finished; while running, treat the status (queued / in_progress) as pending.
+                let state = match r.get("conclusion").and_then(Value::as_str) {
+                    Some(c) if !c.is_empty() => c.to_string(),
+                    _ => "pending".to_string(),
+                };
+                checks.push(CheckItem {
+                    name,
+                    state,
+                    source: "check-run".into(),
+                    url: r
+                        .get("html_url")
                         .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    // Use the conclusion once finished; while running, treat the status (queued / in_progress) as pending.
-                    let state = match r.get("conclusion").and_then(Value::as_str) {
-                        Some(c) if !c.is_empty() => c.to_string(),
-                        _ => "pending".to_string(),
-                    };
-                    checks.push(CheckItem {
-                        name,
-                        state,
-                        source: "check-run".into(),
-                        url: r
-                            .get("html_url")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    });
-                }
+                        .map(str::to_string),
+                });
             }
             // Commit statuses (the older Status API used by Travis and others: only the latest per context)
-            let st: Value = self
-                .rest(
-                    "GET",
-                    &format!("/repos/{repo}/commits/{head_sha}/status"),
-                    None,
+            let statuses = self
+                .rest_all(
+                    &format!("/repos/{repo}/commits/{head_sha}/status?per_page=100"),
+                    Some("statuses"),
+                    "the commit statuses of this pull request",
+                    &budget,
                 )
                 .await?;
-            if let Some(arr) = st.get("statuses").and_then(Value::as_array) {
-                for s in arr {
-                    checks.push(CheckItem {
-                        name: s
-                            .get("context")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        state: s
-                            .get("state")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        source: "status".into(),
-                        url: s
-                            .get("target_url")
-                            .and_then(Value::as_str)
-                            .map(str::to_string),
-                    });
-                }
+            for s in &statuses {
+                checks.push(CheckItem {
+                    name: s
+                        .get("context")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    state: s
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    source: "status".into(),
+                    url: s
+                        .get("target_url")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                });
             }
         }
         let rollup = rollup_state(&checks);
@@ -1432,34 +1495,44 @@ impl GitHub {
 
     /// Actions runs attached to a ref, newest first. Used to see runs with no PR, such as Docker Publish on a tag push.
     pub async fn ci_runs(&self, auth: &Grant, git_ref: &str) -> Result<Vec<CiRun>, GhError> {
+        self.ci_runs_within(auth, git_ref, &Budget::standard())
+            .await
+    }
+
+    /// #827: every run of the commit, to the last page, within `budget`.
+    async fn ci_runs_within(
+        &self,
+        auth: &Grant,
+        git_ref: &str,
+        budget: &Budget,
+    ) -> Result<Vec<CiRun>, GhError> {
         auth.ensure(Resource::Ci, Action::Read)?;
         let repo = auth.repo();
         let sha = self.resolve_sha(repo, git_ref).await?;
-        let runs: Value = self
-            .rest(
-                "GET",
+        let runs = self
+            .rest_all(
                 &format!("/repos/{repo}/actions/runs?head_sha={sha}&per_page=100"),
-                None,
+                Some("workflow_runs"),
+                "the workflow runs of this commit",
+                budget,
             )
             .await?;
         let mut out: Vec<CiRun> = Vec::new();
-        if let Some(arr) = runs.get("workflow_runs").and_then(Value::as_array) {
-            for r in arr {
-                let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                out.push(CiRun {
-                    id: r.get("id").and_then(Value::as_u64).unwrap_or(0),
-                    name: s("name"),
-                    event: s("event"),
-                    status: s("status"),
-                    conclusion: s("conclusion"),
-                    head_sha: s("head_sha"),
-                    created_at: s("created_at"),
-                    url: r
-                        .get("html_url")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                });
-            }
+        for r in &runs {
+            let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            out.push(CiRun {
+                id: r.get("id").and_then(Value::as_u64).unwrap_or(0),
+                name: s("name"),
+                event: s("event"),
+                status: s("status"),
+                conclusion: s("conclusion"),
+                head_sha: s("head_sha"),
+                created_at: s("created_at"),
+                url: r
+                    .get("html_url")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
         }
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         Ok(out)
@@ -1468,11 +1541,16 @@ impl GitHub {
     /// The repository's Dependabot alerts (0.2.28, #132). `state` is GitHub's filter — open /
     /// dismissed / fixed / auto_dismissed — or `all` for no filter. Needs the `security_events`
     /// OAuth scope on the upstream token; without it GitHub answers 403 and this says so.
+    ///
+    /// #827: one page of a hundred, and where the next starts. Dependabot pages by a cursor of
+    /// its own (`after=`), which is handed to the agent as the `Link` header gave it and checked
+    /// on the way back ([`paging::parse_param`]); `after` is that, or None for the first page.
     pub async fn security_alerts(
         &self,
         auth: &Grant,
         state: &str,
-    ) -> Result<Vec<SecurityAlert>, GhError> {
+        after: Option<&str>,
+    ) -> Result<Page<SecurityAlert>, GhError> {
         auth.ensure(Resource::Security, Action::Read)?;
         let repo = auth.repo();
         let filter = if state == "all" {
@@ -1480,18 +1558,33 @@ impl GitHub {
         } else {
             format!("&state={state}")
         };
-        let v: Value = self
-            .rest(
-                "GET",
-                &format!(
-                    "/repos/{repo}/dependabot/alerts?per_page=100&sort=created&direction=desc{filter}"
-                ),
-                None,
-            )
+        let at = after.map(|a| format!("&{a}")).unwrap_or_default();
+        let (v, link) = self
+            .rest_page_and_link(&format!(
+                "/repos/{repo}/dependabot/alerts?per_page=100&sort=created&direction=desc{filter}{at}"
+            ))
             .await?;
-        Ok(v.as_array()
-            .map(|arr| arr.iter().map(SecurityAlert::from_json).collect())
-            .unwrap_or_default())
+        let next = if link.as_deref().is_some_and(has_next) {
+            Some(
+                link.as_deref()
+                    .and_then(paging::next_param)
+                    .ok_or_else(|| {
+                        GhError::Unfinished(
+                            "GitHub says there are more alerts but not how to ask for them".into(),
+                        )
+                    })?,
+            )
+        } else {
+            None
+        };
+        Ok(Page {
+            items: v
+                .as_array()
+                .map(|arr| arr.iter().map(SecurityAlert::from_json).collect())
+                .unwrap_or_default(),
+            next,
+            total: None,
+        })
     }
 
     pub async fn security_alert(
@@ -1547,26 +1640,36 @@ impl GitHub {
 
     /// The jobs of a run.
     pub async fn ci_jobs_for_run(&self, auth: &Grant, run_id: u64) -> Result<Vec<CiJob>, GhError> {
+        self.ci_jobs_within(auth, run_id, &Budget::standard()).await
+    }
+
+    /// #827: every job of the run, to the last page, within `budget`. A large matrix runs past
+    /// one page, and the failing job is as likely to be on the second.
+    async fn ci_jobs_within(
+        &self,
+        auth: &Grant,
+        run_id: u64,
+        budget: &Budget,
+    ) -> Result<Vec<CiJob>, GhError> {
         auth.ensure(Resource::Ci, Action::Read)?;
         let repo = auth.repo();
-        let jobs: Value = self
-            .rest(
-                "GET",
+        let jobs = self
+            .rest_all(
                 &format!("/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100"),
-                None,
+                Some("jobs"),
+                "the jobs of this run",
+                budget,
             )
             .await?;
         let mut out = Vec::new();
-        if let Some(arr) = jobs.get("jobs").and_then(Value::as_array) {
-            for j in arr {
-                let s = |k: &str| j.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                out.push(CiJob {
-                    id: j.get("id").and_then(Value::as_u64).unwrap_or(0),
-                    name: s("name"),
-                    status: s("status"),
-                    conclusion: s("conclusion"),
-                });
-            }
+        for j in &jobs {
+            let s = |k: &str| j.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            out.push(CiJob {
+                id: j.get("id").and_then(Value::as_u64).unwrap_or(0),
+                name: s("name"),
+                status: s("status"),
+                conclusion: s("conclusion"),
+            });
         }
         Ok(out)
     }
@@ -1575,8 +1678,12 @@ impl GitHub {
     pub async fn ci_jobs(&self, auth: &Grant, number: u64) -> Result<Vec<CiJob>, GhError> {
         auth.ensure(Resource::Ci, Action::Read)?;
         let repo = auth.repo();
-        let pr: Value = self
-            .rest("GET", &format!("/repos/{repo}/pulls/{number}"), None)
+        // #827: one clock for the pull request, its runs and every run's jobs, which is what this
+        // one request costs. Each list has a list's pages, so many workflows on one commit do
+        // not crowd each other out; the clock is what bounds the whole
+        let budget = Budget::standard();
+        let (pr, _) = self
+            .get_within(&format!("/repos/{repo}/pulls/{number}"), &budget)
             .await?;
         let head_sha = pr
             .pointer("/head/sha")
@@ -1588,14 +1695,15 @@ impl GitHub {
         }
         // A single SHA can have several workflow runs (relay.yml / test.yml / lint.yml …), so collect jobs from all of them.
         // If a workflow was re-run, keep only the newest one (first by descending created_at).
-        let runs = self.ci_runs(auth, &head_sha).await?;
+        let runs = self.ci_runs_within(auth, &head_sha, &budget).await?;
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut out = Vec::new();
         for run in &runs {
             if !seen.insert(run.name.clone()) {
                 continue;
             }
-            for mut j in self.ci_jobs_for_run(auth, run.id).await? {
+            let jobs = budget.sharing_clock(paging::WALK_PAGES);
+            for mut j in self.ci_jobs_within(auth, run.id, &jobs).await? {
                 if !run.name.is_empty() {
                     j.name = format!("{} / {}", run.name, j.name);
                 }
@@ -1631,58 +1739,46 @@ impl GitHub {
     /// The cheap half of reading a diff: which files, and how much moved in each. `pr diff` then
     /// asks for one of them.
     ///
-    /// `pages` bounds how much is fetched. Every patch of every file arrives on this endpoint, and
-    /// `rest` refuses an answer past `RESPONSE_CAP` (#730), which is exactly what a wide pull
-    /// request would send. So the list is walked a page at a time
-    /// and stops rather than asking for one oversized response.
-    async fn pull_request_files_paged(
-        &self,
-        auth: &Grant,
-        number: u64,
-        pages: u32,
-        per_page: u32,
-    ) -> Result<(Vec<PrFile>, bool), GhError> {
-        auth.ensure(Resource::Pr, Action::Read)?;
-        let mut all = Vec::new();
-        for page in 1..=pages {
-            let out: Value = self
-                .rest(
-                    "GET",
-                    &format!(
-                        "/repos/{}/pulls/{number}/files?per_page={per_page}&page={page}",
-                        auth.repo()
-                    ),
-                    None,
-                )
-                .await?;
-            let batch = out.as_array().map(Vec::as_slice).unwrap_or_default();
-            let short = batch.len() < per_page as usize;
-            all.extend(batch.iter().map(pr_file));
-            if short {
-                return Ok((all, false));
-            }
-        }
-        // A full last page means GitHub may hold more than was asked for
-        Ok((all, true))
-    }
-
-    /// #173: the file list alone.
-    ///
     /// The patches ride along whether or not they are wanted — GitHub has no way to ask for the
     /// list without them — so the page is kept small enough that a page of large ones still fits
     /// under `RESPONSE_CAP`, and each patch is dropped once its counts have been read.
+    ///
+    /// #827: up to [`PR_FILES_PAGES`] upstream pages from `from` (None: the first file), and the
+    /// cursor of the next file when GitHub holds more.
     pub async fn pull_request_files(
         &self,
         auth: &Grant,
         number: u64,
-    ) -> Result<(Vec<PrFile>, bool), GhError> {
-        let (mut files, more) = self
-            .pull_request_files_paged(auth, number, PR_FILES_PAGES, PR_FILES_PER_PAGE)
+        from: Option<PageCursor>,
+    ) -> Result<(Vec<PrFile>, Option<String>), GhError> {
+        auth.ensure(Resource::Pr, Action::Read)?;
+        let window = self
+            .rest_window(
+                &format!(
+                    "/repos/{}/pulls/{number}/files?per_page={{per_page}}",
+                    auth.repo()
+                ),
+                None,
+                (PR_FILES_PER_PAGE * PR_FILES_PAGES) as usize,
+                from.or(Some(PageCursor {
+                    page: 1,
+                    skip: 0,
+                    per_page: PR_FILES_PER_PAGE,
+                })),
+                |_| true,
+                &Budget::new(PR_FILES_PAGES, paging::walk_time()),
+                None,
+            )
             .await?;
-        for f in &mut files {
-            f.patch = None;
-        }
-        Ok((files, more))
+        let files = window
+            .items
+            .iter()
+            .map(|v| PrFile {
+                patch: None,
+                ..pr_file(v)
+            })
+            .collect();
+        Ok((files, window.next.map(|c| c.to_string())))
     }
 
     /// #173: one file's patch, with GitHub's line numbers, a window at a time.
@@ -1698,34 +1794,61 @@ impl GitHub {
         window: usize,
         from: usize,
     ) -> Result<PrDiffPage, GhError> {
-        // Keeps the patches: this is the one caller that renders them
-        let (files, truncated) = self
-            .pull_request_files_paged(auth, number, PR_FILES_PAGES, PR_FILES_PER_PAGE)
-            .await?;
-        if files.is_empty() {
+        auth.ensure(Resource::Pr, Action::Read)?;
+        // #827: the files are read page by page until the one asked for and the one after it are
+        // in hand — through the whole pull request if need be, within its own budget (GitHub
+        // lists at most 3000 files). Only that file's patch is kept; the others' are dropped as
+        // each page is read, so a long pull request costs requests, not memory
+        let mut seen = 0usize;
+        let mut target: Option<(usize, PrFile)> = None;
+        let mut next_path: Option<String> = None;
+        let mut stopped = false;
+        let budget = Budget::new(paging::DIFF_PAGES, paging::walk_time());
+        self.rest_each(
+            &format!(
+                "/repos/{}/pulls/{number}/files?per_page={PR_FILES_PER_PAGE}",
+                auth.repo()
+            ),
+            None,
+            &format!("the files of #{number}"),
+            &budget,
+            |batch| {
+                for v in &batch {
+                    seen += 1;
+                    if target.is_some() {
+                        next_path = Some(str_at(v, "filename"));
+                        stopped = true;
+                        return true;
+                    }
+                    let f = pr_file(v);
+                    if path.is_none_or(|p| f.path == p) {
+                        target = Some((seen, f));
+                    }
+                }
+                false
+            },
+        )
+        .await?;
+        if seen == 0 {
             return Err(GhError::Refused(format!(
                 "pull request #{number} touches no files"
             )));
         }
-        let idx = match path {
-            None => 0,
-            Some(p) => files.iter().position(|f| f.path == p).ok_or_else(|| {
-                // Saying which it is matters: "not in this pull request" and "past the point
-                // where the relay stopped listing" call for different next steps
-                let tail = if truncated {
-                    format!(
-                        "; #{number} touches more files than the relay lists ({} so far)",
-                        files.len()
-                    )
-                } else {
-                    String::new()
-                };
-                GhError::Refused(format!(
-                    "#{number} does not touch {p}{tail}; sekimore pr files --number {number} lists what it does"
-                ))
-            })?,
+        let Some((file_index, f)) = target else {
+            return Err(GhError::Refused(format!(
+                "#{number} does not touch {}; sekimore pr files --number {number} lists what it does",
+                path.unwrap_or_default()
+            )));
         };
-        let f = &files[idx];
+        // Read to the end, the count is what was seen; stopped early, GitHub's own count
+        let file_count = if stopped {
+            let (pr, _) = self
+                .get_within(&format!("/repos/{}/pulls/{number}", auth.repo()), &budget)
+                .await?;
+            (u64_at(&pr, "changed_files") as usize).max(seen)
+        } else {
+            seen
+        };
         let all = f.patch.as_deref().map(parse_patch).unwrap_or_default();
         let total = all.len();
         let window = window.clamp(1, PR_DIFF_MAX_LINES);
@@ -1741,10 +1864,10 @@ impl GitHub {
             start,
             end,
             has_more_after: end < total,
-            next_path: files.get(idx + 1).map(|n| n.path.clone()),
+            next_path,
             no_patch: f.no_patch.clone(),
-            file_index: idx + 1,
-            file_count: files.len(),
+            file_index,
+            file_count,
         })
     }
 
@@ -2610,11 +2733,16 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         repos: &[String],
         query: &str,
         limit: u32,
-    ) -> Result<Vec<SearchHit>, GhError> {
+        from: Option<PageCursor>,
+    ) -> Result<Page<SearchHit>, GhError> {
         auth.ensure(Resource::Search, Action::Read)?;
         let scope: Vec<String> = repos.iter().map(|r| format!("repo:{r}")).collect();
         if scope.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Page {
+                items: Vec::new(),
+                next: None,
+                total: None,
+            });
         }
         // `a OR b` over repo: qualifiers is how the search API takes several repositories
         let scoped = format!("{query} {}", scope.join(" "));
@@ -2622,9 +2750,22 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
             "/search/issues?q={}&per_page={{per_page}}",
             url_escape(&scoped)
         );
-        let items = self.rest_list(&path, Some("items"), limit).await?;
+        // #827: a page of `limit` (GitHub's most, 100, at a time), and the cursor of the next.
+        // GitHub's search itself stops at its first 1000 results; its `Link` header names no
+        // page past them, so neither does the cursor
+        let window = self
+            .rest_window(
+                &path,
+                Some("items"),
+                limit.clamp(1, 100) as usize,
+                from,
+                |_| true,
+                &Budget::standard(),
+                Some(SEARCH_SERVES),
+            )
+            .await?;
         let mut hits = Vec::new();
-        for it in items {
+        for it in window.items {
             // repository_url is `…/repos/<owner>/<name>`; the search API gives no plain full name
             let repo = it
                 .get("repository_url")
@@ -2679,7 +2820,11 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
                 milestone: milestone_title(&it),
             });
         }
-        Ok(hits)
+        Ok(Page {
+            items: hits,
+            next: window.next.map(|c| c.to_string()),
+            total: window.total,
+        })
     }
 
     /// 0.2.9: the vocabularies a repository defines — labels, the people who may be assigned, and
@@ -2688,28 +2833,44 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
     /// `issue label` and `issue assign` take free text today, so an agent guesses: GitHub silently
     /// creates a label that does not exist, and 422s on an assignee who cannot be assigned. This is
     /// what `repo:read` is for; until now that key was declared and nothing checked it.
-    pub async fn repo_vocabulary(&self, auth: &Grant, limit: u32) -> Result<Value, GhError> {
+    ///
+    /// #827: every page of each, not the first hundred: a label the agent is not shown is one it
+    /// creates again. A list longer than one request reads is reported as that list's error,
+    /// like any other failure, never as a shorter list.
+    pub async fn repo_vocabulary(&self, auth: &Grant) -> Result<Value, GhError> {
         auth.ensure(Resource::Repo, Action::Read)?;
-        let n = limit.clamp(1, 100);
+        // GitHub's largest page: these are names, small
+        let n = 100;
         let repo = auth.repo();
+        let clock = Budget::standard();
         // Three independent reads; a failure on one should not lose the others
         let labels = self
-            .rest::<Value>("GET", &format!("/repos/{repo}/labels?per_page={n}"), None)
-            .await;
+            .rest_all(
+                &format!("/repos/{repo}/labels?per_page={n}"),
+                None,
+                "the labels",
+                &clock,
+            )
+            .await
+            .map(Value::from);
         let assignees = self
-            .rest::<Value>(
-                "GET",
+            .rest_all(
                 &format!("/repos/{repo}/assignees?per_page={n}"),
                 None,
+                "the assignable users",
+                &clock.sharing_clock(paging::WALK_PAGES),
             )
-            .await;
+            .await
+            .map(Value::from);
         let milestones = self
-            .rest::<Value>(
-                "GET",
+            .rest_all(
                 &format!("/repos/{repo}/milestones?state=open&per_page={n}"),
                 None,
+                "the open milestones",
+                &clock.sharing_clock(paging::WALK_PAGES),
             )
-            .await;
+            .await
+            .map(Value::from);
         // A failed read reports the failure rather than an empty list. This command exists so
         // an agent can reuse the labels a repository already has; told there are none, it
         // creates new ones, and GitHub accepts an unknown label name silently — the very
@@ -2794,6 +2955,28 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         Ok((value, link))
     }
 
+    /// #827: a GET of one page within `budget`'s time: cut off when the walk's time is up, so a
+    /// slow upstream cannot hold one agent request past the agent's own wait. The page itself is
+    /// not counted here; [`Budget::take`] is, before the walk asks for one.
+    async fn get_within(
+        &self,
+        path: &str,
+        budget: &Budget,
+    ) -> Result<(Value, Option<String>), GhError> {
+        let req = self
+            .rest_request("GET", path, None)
+            .await?
+            .timeout(budget.time_left());
+        let (body, link) = self.send_raw_link(req, "GET", path).await?;
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&body)
+                .map_err(|e| GhError::Parse(format!("{e}: {}", truncate(&body))))?
+        };
+        Ok((value, link))
+    }
+
     async fn rest_request(
         &self,
         method: &str,
@@ -2816,42 +2999,186 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         Ok(req)
     }
 
-    /// #730: up to `limit` (at most 100) items of a REST listing, read [`LIST_PAGE`] at a time:
-    /// the same items one page of `limit` would hold, without one answer that large. `path` has
-    /// `{per_page}` where the page size goes; `items` is the key the array is under, or None
-    /// for an answer that is the array.
-    async fn rest_list(
+    /// #827: one page of a REST listing an agent reads: up to `want` items that `keep` admits,
+    /// starting at `from` (None: the start), and the cursor of the next page while GitHub holds
+    /// more. `path` has `{per_page}` where the page size goes; `items` is the key the array is
+    /// under, or None for an answer that is the array.
+    ///
+    /// #730: an upstream page is at most [`LIST_PAGE`] long, since each item can carry a long
+    /// body; a page of `want` is read a few upstream pages at a time. Within `budget` — past it
+    /// the page comes back short, with the cursor of where it stopped, so nothing is out of
+    /// reach. The next upstream page is read only when the `Link` header names one, so a listing
+    /// that fits on one page is one request.
+    ///
+    /// `serves` is how many items the upstream serves at most whatever the page (search: 1000).
+    /// The page size then divides it, so the last page ends on it, and no page past it is asked
+    /// for: GitHub refuses one.
+    #[allow(clippy::too_many_arguments)]
+    async fn rest_window(
         &self,
         path: &str,
         items: Option<&str>,
-        limit: u32,
-    ) -> Result<Vec<Value>, GhError> {
-        let limit = limit.clamp(1, 100) as usize;
-        let per_page = limit.min(LIST_PAGE);
+        want: usize,
+        from: Option<PageCursor>,
+        keep: impl Fn(&Value) -> bool,
+        budget: &Budget,
+        serves: Option<usize>,
+    ) -> Result<Window, GhError> {
+        let want = want.max(1);
+        let natural = want.min(LIST_PAGE);
+        let per_page = from.map_or_else(
+            || match serves {
+                Some(s) => (1..=natural).rev().find(|d| s % d == 0).unwrap_or(1) as u32,
+                None => natural as u32,
+            },
+            |c| c.per_page,
+        );
+        let (mut page, mut skip) = from.map_or((1, 0), |c| (c.page, c.skip));
         let path = path.replace("{per_page}", &per_page.to_string());
-        let mut out = Vec::new();
-        for page in 1.. {
+        let mut out = Window::default();
+        loop {
+            if !budget.take() {
+                out.next = Some(PageCursor {
+                    page,
+                    skip,
+                    per_page,
+                });
+                return Ok(out);
+            }
             // The first page is asked for as it always was
             let p = if page == 1 {
                 path.clone()
             } else {
                 format!("{path}&page={page}")
             };
-            let answer: Value = self.rest("GET", &p, None).await.map_err(GhError::in_list)?;
-            let got = match items {
+            let (answer, link) = self
+                .get_within(&p, budget)
+                .await
+                .map_err(GhError::in_list)?;
+            if out.total.is_none() {
+                out.total = answer.get("total_count").and_then(Value::as_u64);
+            }
+            let batch = match items {
                 Some(k) => answer.get(k),
                 None => Some(&answer),
             }
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-            let n = got.len();
-            out.extend(got);
-            if n < per_page || out.len() >= limit {
-                break;
+            let within = serves.is_none_or(|s| (page as usize) * (per_page as usize) < s);
+            let more = within && link.as_deref().is_some_and(has_next);
+            for (i, item) in batch.iter().enumerate().skip(skip as usize) {
+                if !keep(item) {
+                    continue;
+                }
+                out.items.push(item.clone());
+                if out.items.len() == want {
+                    out.next = if batch[i + 1..].iter().any(&keep) {
+                        Some(PageCursor {
+                            page,
+                            skip: (i + 1) as u32,
+                            per_page,
+                        })
+                    } else if more {
+                        Some(PageCursor {
+                            page: page + 1,
+                            skip: 0,
+                            per_page,
+                        })
+                    } else {
+                        None
+                    };
+                    return Ok(out);
+                }
             }
+            if !more {
+                return Ok(out);
+            }
+            page += 1;
+            skip = 0;
         }
-        out.truncate(limit);
+    }
+
+    /// #827: every page of a REST listing the relay reads to answer something else, in order,
+    /// until GitHub names no next page. `path` has a query string; `items` is the key the array
+    /// is under, or None for an answer that is the array. `f` is handed each page and returns
+    /// true to stop there (what it looked for is found).
+    ///
+    /// The next page is asked for with the `page=` or `after=` of the `Link` header's `next`, on
+    /// this path. Past `budget` it is [`GhError::Unfinished`] naming `what`: the part that was
+    /// read is not the answer.
+    async fn rest_each(
+        &self,
+        path: &str,
+        items: Option<&str>,
+        what: &str,
+        budget: &Budget,
+        mut f: impl FnMut(Vec<Value>) -> bool,
+    ) -> Result<(), GhError> {
+        let mut next: Option<String> = None;
+        let mut read = 0usize;
+        let mut total: Option<u64> = None;
+        loop {
+            if !budget.take() {
+                return Err(GhError::Unfinished(format!(
+                    "{what}: GitHub holds more than the relay reads for one request ({}); \
+                     the {read} read so far are not all of them, so there is no answer",
+                    budget.describe()
+                )));
+            }
+            let p = match &next {
+                None => path.to_string(),
+                Some(q) => format!("{path}&{q}"),
+            };
+            let (answer, link) = self.get_within(&p, budget).await?;
+            if total.is_none() {
+                total = answer.get("total_count").and_then(Value::as_u64);
+            }
+            let batch = match items {
+                Some(k) => answer.get(k),
+                None => Some(&answer),
+            }
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+            read += batch.len();
+            if f(batch) {
+                return Ok(());
+            }
+            if !link.as_deref().is_some_and(has_next) {
+                // A listing that counts itself and holds more than its pages gave: the pages
+                // did not say where the rest is, and a part is not the answer
+                if let Some(t) = total.filter(|t| (read as u64) < *t) {
+                    return Err(GhError::Unfinished(format!(
+                        "{what}: GitHub counts {t} but its pages held {read}, so there is no answer"
+                    )));
+                }
+                return Ok(());
+            }
+            let Some(q) = link.as_deref().and_then(paging::next_param) else {
+                return Err(GhError::Unfinished(format!(
+                    "{what}: GitHub says there is a next page but not how to ask for it; the \
+                     {read} read so far are not all of them, so there is no answer"
+                )));
+            };
+            next = Some(q);
+        }
+    }
+
+    /// #827: [`Self::rest_each`] to the end, every item.
+    async fn rest_all(
+        &self,
+        path: &str,
+        items: Option<&str>,
+        what: &str,
+        budget: &Budget,
+    ) -> Result<Vec<Value>, GhError> {
+        let mut out = Vec::new();
+        self.rest_each(path, items, what, budget, |batch| {
+            out.extend(batch);
+            false
+        })
+        .await?;
         Ok(out)
     }
 
@@ -2861,23 +3188,36 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
     /// One more than `limit` is asked for, so "there are more" is told from "that was all"
     /// without a count GitHub does not give: a source that holds exactly `limit` costs one short
     /// page more when `limit` fills whole pages, and nothing more otherwise.
-    async fn comment_pages(&self, path: &str, limit: u32) -> Result<(Vec<Value>, bool), GhError> {
+    ///
+    /// #827: from `offset` on: the oldest `offset` are skipped, read as whole pages of GitHub's
+    /// largest so that the offset falls inside one, so the walk costs what reading `limit` does
+    /// plus at most one page.
+    async fn comment_pages(
+        &self,
+        path: &str,
+        limit: u32,
+        offset: u32,
+        clock: &Budget,
+    ) -> Result<(Vec<Value>, bool), GhError> {
         let limit = limit.clamp(1, COMMENTS_MAX) as usize;
         // Fixed for the whole walk: `page` counts in pages of this size
-        let per_page = (limit + 1).min(COMMENTS_PER_PAGE as usize);
+        let per_page = if offset == 0 {
+            (limit + 1).min(COMMENTS_PER_PAGE as usize)
+        } else {
+            COMMENTS_PER_PAGE as usize
+        };
+        let first = offset as usize / per_page + 1;
+        let mut skip = offset as usize % per_page;
         let mut out = Vec::new();
-        for page in 1.. {
-            let answer: Value = self
-                .rest(
-                    "GET",
-                    &format!("{path}?per_page={per_page}&page={page}"),
-                    None,
-                )
+        for page in first.. {
+            let (answer, _) = self
+                .get_within(&format!("{path}?per_page={per_page}&page={page}"), clock)
                 .await
                 .map_err(GhError::in_list)?;
             let got = answer.as_array().cloned().unwrap_or_default();
             let n = got.len();
-            out.extend(got);
+            out.extend(got.into_iter().skip(skip));
+            skip = 0;
             if n < per_page || out.len() > limit {
                 break;
             }
@@ -2888,14 +3228,21 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
     }
 
     /// #778: one end of a comment listing.
+    ///
+    /// #827: each page on `clock`, the request's, so that one request reading three sources and
+    /// the review conversations stays within the agent's wait.
     async fn comment_window(
         &self,
         path: &str,
         window: CommentWindow,
+        clock: &Budget,
     ) -> Result<(Vec<Value>, bool), GhError> {
         match window {
-            CommentWindow::Oldest(n) => self.comment_pages(path, n).await,
-            CommentWindow::Newest(n) => self.comment_pages_last(path, n).await,
+            CommentWindow::Oldest(n) => self.comment_pages(path, n, 0, clock).await,
+            CommentWindow::Newest(n) => self.comment_pages_last(path, n, clock).await,
+            CommentWindow::Skip { offset, count } => {
+                self.comment_pages(path, count, offset, clock).await
+            }
         }
     }
 
@@ -2910,12 +3257,13 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         &self,
         path: &str,
         last: u32,
+        clock: &Budget,
     ) -> Result<(Vec<Value>, bool), GhError> {
         let want = last.clamp(1, COMMENTS_MAX) as usize;
         let per_page = COMMENTS_PER_PAGE;
         let page_at = |page: u32| format!("{path}?per_page={per_page}&page={page}");
         let (first, link) = self
-            .rest_page_and_link(&page_at(1))
+            .get_within(&page_at(1), clock)
             .await
             .map_err(GhError::in_list)?;
         let first = first.as_array().cloned().unwrap_or_default();
@@ -2929,7 +3277,9 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
             // A full page with no `rel="last"` to say where the end is. Not labelled newest on
             // a guess: the listing is read forward to its end, within the budget, and refused
             // past it.
-            return self.comment_pages_forward_tail(path, first, want).await;
+            return self
+                .comment_pages_forward_tail(path, first, want, clock)
+                .await;
         };
         // Newest page first; each page itself oldest first
         let mut pages: Vec<Vec<Value>> = Vec::new();
@@ -2940,8 +3290,8 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         let mut budget = COMMENTS_PAGES + 1;
         while page > 1 && got < want && budget > 0 {
             budget -= 1;
-            let answer: Value = self
-                .rest("GET", &page_at(page), None)
+            let (answer, _) = self
+                .get_within(&page_at(page), clock)
                 .await
                 .map_err(GhError::in_list)?;
             let batch = answer.as_array().cloned().unwrap_or_default();
@@ -2968,16 +3318,13 @@ query($project:ID!,$first:Int!,$after:String,$fields:Int!){
         path: &str,
         first: Vec<Value>,
         want: usize,
+        clock: &Budget,
     ) -> Result<(Vec<Value>, bool), GhError> {
         let per_page = COMMENTS_PER_PAGE as usize;
         let mut out = first;
         for page in 2..=COMMENTS_PAGES + 1 {
-            let answer: Value = self
-                .rest(
-                    "GET",
-                    &format!("{path}?per_page={per_page}&page={page}"),
-                    None,
-                )
+            let (answer, _) = self
+                .get_within(&format!("{path}?per_page={per_page}&page={page}"), clock)
                 .await
                 .map_err(GhError::in_list)?;
             let batch = answer.as_array().cloned().unwrap_or_default();
@@ -3220,11 +3567,17 @@ impl GitHub {
     ) -> Result<CommentsRead, GhError> {
         auth.ensure(Resource::Pr, Action::Read)?;
         let repo = auth.repo();
+        // #827: one clock for the three sources and the review conversations
+        let clock = Budget::standard();
         // Oldest first: GitHub orders these ascending and the relay asks for no other order.
         let mut out: Vec<CommentItem> = Vec::new();
 
         let (conv, conv_more) = self
-            .comment_window(&format!("/repos/{repo}/issues/{number}/comments"), window)
+            .comment_window(
+                &format!("/repos/{repo}/issues/{number}/comments"),
+                window,
+                &clock,
+            )
             .await?;
         for c in &conv {
             out.push(CommentItem {
@@ -3244,7 +3597,11 @@ impl GitHub {
         }
 
         let (reviews, reviews_more) = self
-            .comment_window(&format!("/repos/{repo}/pulls/{number}/reviews"), window)
+            .comment_window(
+                &format!("/repos/{repo}/pulls/{number}/reviews"),
+                window,
+                &clock,
+            )
             .await?;
         for r in &reviews {
             let body = str_at(r, "body");
@@ -3275,7 +3632,11 @@ impl GitHub {
         }
 
         let (inline, inline_more) = self
-            .comment_window(&format!("/repos/{repo}/pulls/{number}/comments"), window)
+            .comment_window(
+                &format!("/repos/{repo}/pulls/{number}/comments"),
+                window,
+                &clock,
+            )
             .await?;
         for c in &inline {
             out.push(CommentItem {
@@ -3722,9 +4083,19 @@ impl GitHub {
         auth.ensure(Resource::Issue, Action::Read)?;
         let base = format!("/repos/{}/issues/{number}/{SUB_ISSUES}", auth.repo());
         let mut out = Vec::new();
+        // #827: to the last page, within one request's pages and clock; past them, no answer
+        let budget = Budget::standard();
         for page in 1.. {
+            if !budget.take() {
+                return Err(GhError::Unfinished(format!(
+                    "the sub-issues of #{number}: GitHub holds more than the relay reads for one \
+                     request ({}); the {} read so far are not all of them",
+                    budget.describe(),
+                    out.len()
+                )));
+            }
             let (answer, link) = match self
-                .rest_page_and_link(&format!("{base}?per_page={LIST_PAGE}&page={page}"))
+                .get_within(&format!("{base}?per_page={LIST_PAGE}&page={page}"), &budget)
                 .await
             {
                 Ok(x) => x,
@@ -3808,6 +4179,7 @@ impl GitHub {
             .comment_window(
                 &format!("/repos/{}/issues/{number}/comments", auth.repo()),
                 window,
+                &Budget::standard(),
             )
             .await?;
         let items = out
@@ -3841,7 +4213,9 @@ impl GitHub {
         state: &str,
         f: &ListFilter,
         limit: u32,
-    ) -> Result<Vec<IssueBrief>, GhError> {
+        from: Option<PageCursor>,
+        budget: &Budget,
+    ) -> Result<Page<IssueBrief>, GhError> {
         auth.ensure(Resource::Issue, Action::Read)?;
         let mut path = format!(
             "/repos/{}/issues?state={}&per_page={{per_page}}",
@@ -3868,10 +4242,22 @@ impl GitHub {
         if f.sort_updated {
             path.push_str("&sort=updated&direction=desc");
         }
-        let out = self.rest_list(&path, None, limit).await?;
-        Ok(out
+        // #827: `limit` issues a page. The pull requests GitHub mixes in are skipped as the page
+        // is read, not after it is filled, so a page is `limit` issues while there are that many
+        let window = self
+            .rest_window(
+                &path,
+                None,
+                limit.clamp(1, 100) as usize,
+                from,
+                |i| i.get("pull_request").is_none(),
+                budget,
+                None,
+            )
+            .await?;
+        let items = window
+            .items
             .iter()
-            .filter(|i| i.get("pull_request").is_none())
             .map(|i| IssueBrief {
                 number: i.get("number").and_then(Value::as_u64).unwrap_or(0),
                 title: str_at(i, "title"),
@@ -3884,7 +4270,12 @@ impl GitHub {
                 milestone: milestone_title(i),
                 updated_at: str_at(i, "updated_at"),
             })
-            .collect())
+            .collect();
+        Ok(Page {
+            items,
+            next: window.next.map(|c| c.to_string()),
+            total: None,
+        })
     }
 
     /// The repository's pull requests, and whether a filtered listing stopped at
@@ -4028,60 +4419,71 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
 
     /// #652: one page of the repository's milestones. Reading them is reading issues; the
     /// grants that set one, or filter a pull request listing by one, read them too.
+    /// #827: `per_page` of them from `from`, and the cursor of the next page.
     pub async fn list_milestones(
         &self,
         auth: &Grant,
         state: &str,
         per_page: u32,
-        page: u32,
-    ) -> Result<Vec<Milestone>, GhError> {
+        from: Option<PageCursor>,
+    ) -> Result<Page<Milestone>, GhError> {
+        Self::may_read_milestones(auth)?;
+        let window = self
+            .rest_window(
+                &format!(
+                    "/repos/{}/milestones?state={}&per_page={{per_page}}",
+                    auth.repo(),
+                    url_escape(state),
+                ),
+                None,
+                per_page.clamp(1, 100) as usize,
+                from,
+                |_| true,
+                &Budget::standard(),
+                None,
+            )
+            .await?;
+        Ok(Page {
+            items: window.items.iter().map(milestone).collect(),
+            next: window.next.map(|c| c.to_string()),
+            total: None,
+        })
+    }
+
+    fn may_read_milestones(auth: &Grant) -> Result<(), GhError> {
         auth.ensure_any(&[
             (Resource::Issue, Action::Read),
             (Resource::Pr, Action::Read),
             (Resource::Issue, Action::Milestone),
             (Resource::Pr, Action::Milestone),
         ])?;
-        let path = format!(
-            "/repos/{}/milestones?state={}&per_page={}&page={}",
-            auth.repo(),
-            url_escape(state),
-            per_page.clamp(1, 100),
-            page.max(1)
-        );
-        let out: Value = self.rest("GET", &path, None).await?;
-        Ok(out
-            .as_array()
-            .unwrap_or(&Vec::new())
-            .iter()
-            .map(|m| Milestone {
-                number: u64_at(m, "number"),
-                title: str_at(m, "title"),
-                state: str_at(m, "state"),
-                due_on: m.get("due_on").and_then(Value::as_str).map(str::to_string),
-                open_issues: u64_at(m, "open_issues"),
-                closed_issues: u64_at(m, "closed_issues"),
-                html_url: str_at(m, "html_url"),
-            })
-            .collect())
+        Ok(())
     }
 
     /// #652: the milestone titled exactly `title`, open or closed. Never creates one.
+    ///
+    /// #827: every page until it is found. A repository with more milestones than one request
+    /// reads is an error, never "no such milestone".
     pub async fn find_milestone(
         &self,
         auth: &Grant,
         title: &str,
+        budget: &Budget,
     ) -> Result<Option<Milestone>, GhError> {
-        for page in 1..=5 {
-            let ms = self.list_milestones(auth, "all", 100, page).await?;
-            let last = ms.len() < 100;
-            if let Some(m) = ms.into_iter().find(|m| m.title == title) {
-                return Ok(Some(m));
-            }
-            if last {
-                break;
-            }
-        }
-        Ok(None)
+        Self::may_read_milestones(auth)?;
+        let mut found = None;
+        self.rest_each(
+            &format!("/repos/{}/milestones?state=all&per_page=100", auth.repo()),
+            None,
+            "the milestones searched for this title",
+            budget,
+            |batch| {
+                found = batch.iter().map(milestone).find(|m| m.title == title);
+                found.is_some()
+            },
+        )
+        .await?;
+        Ok(found)
     }
 
     /// #652: put an issue or a pull request in milestone `number`, or in none.
@@ -4103,6 +4505,19 @@ query($owner:String!,$name:String!,$first:Int!,$after:String,$states:[PullReques
         )
         .await?;
         Ok(())
+    }
+}
+
+/// #652: one item of `/milestones`.
+fn milestone(m: &Value) -> Milestone {
+    Milestone {
+        number: u64_at(m, "number"),
+        title: str_at(m, "title"),
+        state: str_at(m, "state"),
+        due_on: m.get("due_on").and_then(Value::as_str).map(str::to_string),
+        open_issues: u64_at(m, "open_issues"),
+        closed_issues: u64_at(m, "closed_issues"),
+        html_url: str_at(m, "html_url"),
     }
 }
 

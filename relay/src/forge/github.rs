@@ -14,11 +14,12 @@ use serde_json::Value;
 use url::Url;
 
 use super::{Answer, ForgeRelay, Grant, OpenPrError, OpenedPr, Query, ReleaseRef, Resolved};
-use crate::api::types::{ApiRequest, ApiResponse, CommentPage};
+use crate::api::types::{ApiRequest, ApiResponse, CommentPage, ListPage};
 use crate::api::ApiError;
+use crate::github::paging::{self, Budget, PageCursor};
 use crate::github::{
     since_timestamp, CiLogPage, CommentItem, CommentWindow, GhError, GitHub, ListFilter,
-    MilestoneFilter, SecurityAlert, COMMENTS_MAX,
+    MilestoneFilter, SecurityAlert, COMMENTS_MAX, LIST_PAGE, PR_FILES_PER_PAGE, SEARCH_SERVES,
 };
 use crate::policy::{Action, Resource};
 
@@ -176,7 +177,7 @@ impl ForgeRelay for GitHubRelay {
             "/project/list" => project_list(gh, g, req, resolved).await,
             "/project/fields" => project_fields(gh, g, req, resolved).await,
             "/search/issues" => search_issues(gh, g, req, resolved).await,
-            "/repo/vocabulary" => repo_vocabulary(gh, g, req).await,
+            "/repo/vocabulary" => repo_vocabulary(gh, g).await,
             "/release/create" => release_create(gh, g, req).await,
             "/release/view" => release_view(gh, g, req).await,
             "/release/list" => release_list(gh, g, req).await,
@@ -288,29 +289,81 @@ fn limit_or(first: u32, default: u32) -> u32 {
     }
 }
 
+/// #827: the cursor `--after` carried, read the way the relay writes one; None for the first page.
+///
+/// A page larger than `per_page_max`, the listing's own, is no cursor the relay wrote: it would
+/// undo what keeps one answer under the response cap.
+fn page_cursor(req: &ApiRequest, per_page_max: usize) -> Result<Option<PageCursor>, ApiError> {
+    let after = req.after.trim();
+    if after.is_empty() {
+        return Ok(None);
+    }
+    PageCursor::parse_within(after, per_page_max as u32)
+        .map(Some)
+        .ok_or_else(|| bad(paging::BAD_CURSOR))
+}
+
+/// #827: a page of a listing: its lines, the line that says where the rest is when GitHub holds
+/// more, and the cursor itself for the agent CLI. `none` is said only when there is nothing at
+/// all; an empty page with more after it is only the more line.
+fn page_of(lines: Vec<String>, none: String, next: Option<String>) -> (String, ListPage) {
+    let mut msg = if lines.is_empty() && next.is_none() {
+        none
+    } else {
+        lines.join("\n")
+    };
+    if let Some(n) = &next {
+        if !msg.is_empty() {
+            msg.push('\n');
+        }
+        msg.push_str(&paging::more_line(n));
+    }
+    (msg, ListPage { next })
+}
+
 /// #778: which comments to read from each source: the newest `--last` when it is given, else the
 /// oldest `--limit`. Not `limit_or`: a comment read is walked page by page, so its ceiling is
 /// [`COMMENTS_MAX`], not one page.
-fn comments_window(req: &ApiRequest) -> CommentWindow {
-    if req.last != 0 {
-        CommentWindow::Newest(req.last.clamp(1, COMMENTS_MAX))
-    } else if req.first == 0 {
-        CommentWindow::Oldest(30)
+///
+/// #827: `--offset` skips the oldest that many first, so a discussion of any length can be read
+/// through. It counts from the oldest, so it does not go with `--last`.
+fn comments_window(req: &ApiRequest) -> Result<CommentWindow, ApiError> {
+    let count = if req.first == 0 {
+        30
     } else {
-        CommentWindow::Oldest(req.first.clamp(1, COMMENTS_MAX))
-    }
+        req.first.clamp(1, COMMENTS_MAX)
+    };
+    Ok(if req.last != 0 {
+        if req.offset != 0 {
+            return Err(bad(
+                "--offset counts from the oldest comment; it does not go with --last",
+            ));
+        }
+        CommentWindow::Newest(req.last.clamp(1, COMMENTS_MAX))
+    } else if req.offset != 0 {
+        CommentWindow::Skip {
+            offset: req.offset,
+            count,
+        }
+    } else {
+        CommentWindow::Oldest(count)
+    })
 }
 
 /// #778: the window a comment read took, as the response carries it to the agent.
 fn comment_page(window: CommentWindow, more: bool) -> CommentPage {
-    let (end, count) = match window {
-        CommentWindow::Oldest(n) => ("oldest", n),
-        CommentWindow::Newest(n) => ("newest", n),
+    let (end, count, offset) = match window {
+        CommentWindow::Oldest(n) => ("oldest", n, 0),
+        CommentWindow::Newest(n) => ("newest", n, 0),
+        CommentWindow::Skip { offset, count } => ("oldest", count, offset),
     };
     CommentPage {
         end: end.into(),
         count,
         more,
+        // #827: always said, so an agent can tell a gateway that took `--offset` from one that
+        // predates it and read from the start
+        offset: Some(offset),
     }
 }
 
@@ -328,20 +381,31 @@ fn comments_message(
         comment_lines(items)
     };
     if more {
-        let (end, n, flag) = match window {
-            CommentWindow::Oldest(n) => ("oldest", n, "--limit"),
-            CommentWindow::Newest(n) => ("newest", n, "--last"),
-        };
-        msg.push_str(&if n < COMMENTS_MAX {
-            format!(
-                "\n\n(more on GitHub: this is the {end} {n} of each kind; \
-                 read further with {flag}, up to {COMMENTS_MAX})"
-            )
-        } else {
-            format!(
-                "\n\n(more on GitHub: this is the {end} {COMMENTS_MAX} of each kind, \
-                 as far as the relay reads)"
-            )
+        // #827: what 0.3.1 said is kept where it is still true, and the way on is a line of its
+        // own: `--offset` reaches every comment past the window, whatever its length
+        msg.push_str(&match window {
+            CommentWindow::Oldest(n) if n < COMMENTS_MAX => format!(
+                "\n\n(more on GitHub: this is the oldest {n} of each kind; \
+                 read further with --limit, up to {COMMENTS_MAX})\n\
+                 (the next {n} of each kind: --offset {n})"
+            ),
+            CommentWindow::Oldest(n) => format!(
+                "\n\n(more on GitHub: this is the oldest {n} of each kind; \
+                 the next {n}: --offset {n})"
+            ),
+            CommentWindow::Skip { offset, count } => format!(
+                "\n\n(more on GitHub: these are {count} of each kind after the oldest {offset}; \
+                 the next {count}: --offset {})",
+                offset.saturating_add(count)
+            ),
+            CommentWindow::Newest(n) if n < COMMENTS_MAX => format!(
+                "\n\n(more on GitHub: this is the newest {n} of each kind; \
+                 read further with --last, up to {COMMENTS_MAX})"
+            ),
+            CommentWindow::Newest(n) => format!(
+                "\n\n(more on GitHub: this is the newest {n} of each kind; \
+                 the older ones, from the oldest on: --limit {n}, then --offset {n} and so on)"
+            ),
         });
     }
     msg
@@ -711,7 +775,7 @@ async fn pr_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 /// The conversation, the reviews and the comments on the diff, as one ordered list. Each of the
 /// three is a separate GitHub endpoint, and reading one of them misses most of a review.
 async fn pr_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
-    let window = comments_window(req);
+    let window = comments_window(req)?;
     let read = gh.pull_request_comments(g, req.number, window).await?;
     let mut msg = comments_message(
         &read.items,
@@ -736,7 +800,9 @@ async fn pr_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResp
 
 /// #173: which files a pull request touches, and how much moved in each.
 async fn pr_files(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
-    let (files, truncated) = gh.pull_request_files(g, req.number).await?;
+    let (files, next) = gh
+        .pull_request_files(g, req.number, page_cursor(req, PR_FILES_PER_PAGE as usize)?)
+        .await?;
     let (add, del): (u64, u64) = files
         .iter()
         .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
@@ -757,21 +823,27 @@ async fn pr_files(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespons
         })
         .collect::<Vec<_>>()
         .join("\n");
-    if files.is_empty() {
+    if files.is_empty() && next.is_none() {
         msg = format!("PR #{} touches no files", req.number);
     } else {
         msg.push_str(&format!(
             "\n{}{} files, +{add} -{del}. sekimore pr diff --number {} --path <path>",
             files.len(),
             // Say so rather than let a file the relay never listed look like one that is not there
-            if truncated { "+" } else { "" },
+            if next.is_some() { "+" } else { "" },
             req.number
         ));
+    }
+    // #827: and where the rest are
+    if let Some(n) = &next {
+        msg.push('\n');
+        msg.push_str(&paging::more_line_paged(n));
     }
     Ok(ApiResponse {
         number: Some(req.number),
         message: Some(msg),
         raw: serde_json::to_value(&files).ok(),
+        page: Some(ListPage { next }),
         ..ApiResponse::ok()
     })
 }
@@ -805,7 +877,7 @@ async fn pr_diff(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 
 async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
-    let f = list_filter(gh, g, req).await?;
+    let f = list_filter(gh, g, req, &Budget::standard()).await?;
     let (prs, capped) = gh
         .list_pull_requests(
             g,
@@ -863,7 +935,14 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 
 /// #652: the filters of `issue list` / `pr list`, with a milestone title found by its number.
 /// A title the repository does not have is the caller's mistake, not an unfiltered listing.
-async fn list_filter(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ListFilter, ApiError> {
+///
+/// #827: a milestone by title is looked up within `budget`, the request's.
+async fn list_filter(
+    gh: &GitHub,
+    g: &Grant,
+    req: &ApiRequest,
+    budget: &Budget,
+) -> Result<ListFilter, ApiError> {
     let since = if req.since.is_empty() {
         String::new()
     } else {
@@ -878,7 +957,7 @@ async fn list_filter(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ListFil
             "none" => MilestoneFilter::None,
             title => {
                 let m = gh
-                    .find_milestone(g, title)
+                    .find_milestone(g, title, budget)
                     .await?
                     .ok_or_else(|| no_such_milestone(title, g))?;
                 MilestoneFilter::Is {
@@ -1020,7 +1099,7 @@ async fn issue_view(
 }
 
 async fn issue_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
-    let window = comments_window(req);
+    let window = comments_window(req)?;
     let (items, more) = gh.issue_comments(g, req.number, window).await?;
     let msg = comments_message(
         &items,
@@ -1039,35 +1118,36 @@ async fn issue_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiR
 
 async fn issue_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
-    let f = list_filter(gh, g, req).await?;
+    let from = page_cursor(req, LIST_PAGE)?;
+    // #827: one clock for the milestone lookup and the listing
+    let clock = Budget::standard();
+    let f = list_filter(gh, g, req, &clock.sharing_clock(paging::WALK_PAGES)).await?;
     let issues = gh
-        .list_issues(g, state, &f, limit_or(req.first, 20))
+        .list_issues(g, state, &f, limit_or(req.first, 20), from, &clock)
         .await?;
     let shows_updated = shows_updated(req);
-    let msg = if issues.is_empty() {
-        format!("no {state} issues")
-    } else {
-        issues
-            .iter()
-            .map(|i| {
-                format!(
-                    "#{} [{}] {} ({}, {} comments{}{}{})",
-                    i.number,
-                    i.state,
-                    i.title,
-                    i.author,
-                    i.comments,
-                    assignees_part(&i.assignees),
-                    milestone_part(&i.milestone),
-                    updated_part(shows_updated, &i.updated_at),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let lines = issues
+        .items
+        .iter()
+        .map(|i| {
+            format!(
+                "#{} [{}] {} ({}, {} comments{}{}{})",
+                i.number,
+                i.state,
+                i.title,
+                i.author,
+                i.comments,
+                assignees_part(&i.assignees),
+                milestone_part(&i.milestone),
+                updated_part(shows_updated, &i.updated_at),
+            )
+        })
+        .collect();
+    let (msg, page) = page_of(lines, format!("no {state} issues"), issues.next);
     Ok(ApiResponse {
         message: Some(msg),
-        raw: serde_json::to_value(&issues).ok(),
+        raw: serde_json::to_value(&issues.items).ok(),
+        page: Some(page),
         ..ApiResponse::ok()
     })
 }
@@ -1295,7 +1375,7 @@ async fn issue_milestone(
         (None, format!("cleared the milestone of #{}", req.number))
     } else {
         let m = gh
-            .find_milestone(g, &req.milestone)
+            .find_milestone(g, &req.milestone, &Budget::standard())
             .await?
             .ok_or_else(|| no_such_milestone(&req.milestone, g))?;
         (
@@ -1314,32 +1394,32 @@ async fn issue_milestone(
 /// #652: the repository's milestones, with how far along each is.
 async fn milestone_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
+    let from = page_cursor(req, LIST_PAGE)?;
     let ms = gh
-        .list_milestones(g, state, limit_or(req.first, 30), 1)
+        .list_milestones(g, state, limit_or(req.first, 30), from)
         .await?;
-    let msg = if ms.is_empty() {
-        format!("no {state} milestones")
-    } else {
-        ms.iter()
-            .map(|m| {
-                format!(
-                    "{} [{}]{}, {} open / {} closed",
-                    m.title,
-                    m.state,
-                    m.due_on
-                        .as_deref()
-                        .map(|d| format!(" due {}", d.get(..10).unwrap_or(d)))
-                        .unwrap_or_default(),
-                    m.open_issues,
-                    m.closed_issues
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let lines = ms
+        .items
+        .iter()
+        .map(|m| {
+            format!(
+                "{} [{}]{}, {} open / {} closed",
+                m.title,
+                m.state,
+                m.due_on
+                    .as_deref()
+                    .map(|d| format!(" due {}", d.get(..10).unwrap_or(d)))
+                    .unwrap_or_default(),
+                m.open_issues,
+                m.closed_issues
+            )
+        })
+        .collect();
+    let (msg, page) = page_of(lines, format!("no {state} milestones"), ms.next);
     Ok(ApiResponse {
         message: Some(msg),
-        raw: serde_json::to_value(&ms).ok(),
+        raw: serde_json::to_value(&ms.items).ok(),
+        page: Some(page),
         ..ApiResponse::ok()
     })
 }
@@ -1604,46 +1684,60 @@ async fn search_issues(
     r: &Resolved,
 ) -> Result<ApiResponse, ApiError> {
     let limit = if req.first == 0 { 20 } else { req.first };
-    let hits = gh.search_issues(g, &r.repos, &req.query, limit).await?;
-    let msg = if hits.is_empty() {
-        "no match in this project".to_string()
-    } else {
-        // #652: the updated time when the query sorts by it, as `issue list --sort updated`
-        let shows_updated = req.query.contains("sort:updated");
-        hits.iter()
-            .map(|h| {
-                format!(
-                    "{}#{} [{}] {} ({}{}{}{})",
-                    h.repository,
-                    h.number,
-                    h.state,
-                    h.title,
-                    h.kind,
-                    assignees_part(&h.assignees),
-                    milestone_part(&h.milestone),
-                    updated_part(shows_updated, &h.updated_at),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let from = page_cursor(req, LIST_PAGE)?;
+    let hits = gh
+        .search_issues(g, &r.repos, &req.query, limit, from)
+        .await?;
+    // #652: the updated time when the query sorts by it, as `issue list --sort updated`
+    let shows_updated = req.query.contains("sort:updated");
+    let lines = hits
+        .items
+        .iter()
+        .map(|h| {
+            format!(
+                "{}#{} [{}] {} ({}{}{}{})",
+                h.repository,
+                h.number,
+                h.state,
+                h.title,
+                h.kind,
+                assignees_part(&h.assignees),
+                milestone_part(&h.milestone),
+                updated_part(shows_updated, &h.updated_at),
+            )
+        })
+        .collect();
+    let last = hits.next.is_none();
+    let (mut msg, page) = page_of(lines, "no match in this project".to_string(), hits.next);
+    // #827: GitHub's search answers with its first 1000 results and names no page past them.
+    // Said, so the end of what it serves is not taken for the end of what matches
+    if let Some(total) = hits.total.filter(|t| last && *t > SEARCH_SERVES as u64) {
+        msg.push_str(&format!(
+            "\n(GitHub's search serves the first {SEARCH_SERVES} of its {total} results; \
+             narrow the query for the rest)"
+        ));
+    }
     Ok(ApiResponse {
         message: Some(msg),
-        raw: serde_json::to_value(&hits).ok(),
+        raw: serde_json::to_value(&hits.items).ok(),
+        page: Some(page),
         ..ApiResponse::ok()
     })
 }
 
 /// 0.2.9: the labels, assignees and milestones a repository defines, so `issue label` and
 /// `issue assign` can use a value that exists instead of guessing at one.
-async fn repo_vocabulary(
-    gh: &GitHub,
-    g: &Grant,
-    req: &ApiRequest,
-) -> Result<ApiResponse, ApiError> {
-    let limit = if req.first == 0 { 100 } else { req.first };
-    let raw = gh.repo_vocabulary(g, limit).await?;
+async fn repo_vocabulary(gh: &GitHub, g: &Grant) -> Result<ApiResponse, ApiError> {
+    let raw = gh.repo_vocabulary(g).await?;
     let line = |key: &str| {
+        // #827: a list that could not be read says so; "(none)" would read as a repository
+        // without any, and an agent creates the label it was not shown
+        if let Some(e) = raw
+            .pointer(&format!("/{key}/error"))
+            .and_then(|e| e.as_str())
+        {
+            return format!("(not read: {e})");
+        }
         raw.get(key)
             .and_then(|v| v.as_array())
             .map(|a| {
@@ -1716,8 +1810,10 @@ async fn release_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRes
 
 async fn release_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let limit = if req.first == 0 { 20 } else { req.first };
-    let rels = gh.list_releases(g, limit).await?;
-    let msg = rels
+    let from = page_cursor(req, LIST_PAGE)?;
+    let rels = gh.list_releases(g, limit, from).await?;
+    let lines = rels
+        .items
         .iter()
         .map(|r| {
             format!(
@@ -1728,11 +1824,13 @@ async fn release_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRes
                 r.html_url
             )
         })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect();
+    // Nothing to say for none, as before
+    let (msg, page) = page_of(lines, String::new(), rels.next);
     Ok(ApiResponse {
         message: Some(msg),
-        raw: serde_json::to_value(&rels).ok(),
+        raw: serde_json::to_value(&rels.items).ok(),
+        page: Some(page),
         ..ApiResponse::ok()
     })
 }
@@ -1967,17 +2065,27 @@ async fn security_alerts(
     req: &ApiRequest,
 ) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
-    let alerts = gh.security_alerts(g, state).await?;
-    let raw = serde_json::to_value(&alerts).unwrap_or(Value::Null);
-    let msg = alerts.iter().map(alert_line).collect::<Vec<_>>().join("\n");
+    // #827: Dependabot's own cursor, as the previous page printed it
+    let after = req.after.trim();
+    let after = if after.is_empty() {
+        None
+    } else {
+        Some(paging::parse_param(after).ok_or_else(|| {
+            bad("--after takes the cursor a previous page of alerts printed, unchanged")
+        })?)
+    };
+    let alerts = gh.security_alerts(g, state, after.as_deref()).await?;
+    let raw = serde_json::to_value(&alerts.items).unwrap_or(Value::Null);
+    let (msg, page) = page_of(
+        alerts.items.iter().map(alert_line).collect(),
+        format!("no {state} Dependabot alerts in {}", req.repo),
+        alerts.next,
+    );
     Ok(ApiResponse {
         ok: true,
         raw: Some(raw),
-        message: Some(if msg.is_empty() {
-            format!("no {state} Dependabot alerts in {}", req.repo)
-        } else {
-            msg
-        }),
+        message: Some(msg),
+        page: Some(page),
         ..Default::default()
     })
 }
