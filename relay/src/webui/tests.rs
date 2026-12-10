@@ -25,6 +25,9 @@ fn ui_view_is_exactly_these_fields() {
         env_proxy_username_set,
         // a receiver of a value with nothing secret in it
         credential,
+        // #827: counts of the audit log's entries and where they were read up to; no entry's
+        // text is kept
+        audit_counts,
     } = view;
     let _: PathBuf = config_path;
     let _: PathBuf = request_path;
@@ -33,6 +36,7 @@ fn ui_view_is_exactly_these_fields() {
     let _: PathBuf = iptables;
     let _: bool = env_proxy_username_set;
     let _: watch::Receiver<CredentialState> = credential;
+    let _: relay_view::AuditCounts = audit_counts;
     // and the value carries no data: every variant is a bare name
     let all = [
         CredentialState::Unreachable,
@@ -2431,6 +2435,11 @@ fn the_dashboard_pages_its_lists() {
     assert!(!page.contains("fetch('/api/relay/audit?kind=allowed&limit=100')"));
     assert!(!page.contains("fetch('/api/blocked-ips')"));
     assert!(!page.contains("maxLogs"));
+    // the timed refresh leaves a list with older entries alone, and a click reads a bounded
+    // number of pages
+    assert!(page.contains("loadRelay(true); }, 10000);"));
+    assert!(page.contains("rounds < AUDIT_ROUNDS"));
+    assert!(page.contains("if (auto && (auditExpanded[kind] || auditLoading[kind]))"));
     // every control named in ACTIONS
     let actions = &page[page.find("const ACTIONS = {").unwrap()..];
     let actions = &actions[..actions.find('}').unwrap()];
@@ -2442,4 +2451,94 @@ fn the_dashboard_pages_its_lists() {
     ] {
         assert!(actions.contains(a), "{a}");
     }
+}
+
+fn stats_at(v: &UiView, now: f64) -> serde_json::Value {
+    let r = dispatch(
+        v,
+        "GET",
+        &Req::new("/api/relay/stats", None, None, None, None),
+        now,
+        "x",
+    );
+    assert_eq!(r.status, 200);
+    serde_json::from_slice(&r.body).unwrap()
+}
+
+fn counts(body: &serde_json::Value) -> (i64, i64, bool) {
+    (
+        body["allowed"].as_i64().unwrap(),
+        body["blocked"].as_i64().unwrap(),
+        body["partial"] == serde_json::Value::Bool(true),
+    )
+}
+
+/// The counts are kept between requests: a request reads what was appended since the one
+/// before, a line still being written waits for its end, and a new file is counted anew.
+#[test]
+fn the_24_hour_counts_follow_appends_and_a_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut text: String = (0..5)
+        .map(|i| audit_line("relay_ok", i, 0, true, 0))
+        .collect();
+    text.push_str(&audit_line("relay_ok", 100, 0, false, 0));
+    text.push_str(&audit_line("repo_denied", 101, 0, false, 0));
+    let v = audit_view(dir.path(), Some(&text));
+    let log = dir.path().join("relay/audit.jsonl");
+    assert_eq!(counts(&stats_at(&v, NOW_827)), (1, 1, false));
+
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+    f.write_all(audit_line("relay_ok", 102, 0, false, 0).as_bytes())
+        .unwrap();
+    let half = audit_line("repo_denied", 103, 0, false, 0);
+    let (a, b) = half.split_at(20);
+    f.write_all(a.as_bytes()).unwrap();
+    assert_eq!(counts(&stats_at(&v, NOW_827)), (2, 1, false));
+    f.write_all(b.as_bytes()).unwrap();
+    assert_eq!(counts(&stats_at(&v, NOW_827)), (2, 2, false));
+    // the day moves on: what falls out of it is no longer counted
+    assert_eq!(counts(&stats_at(&v, NOW_827 + 101.5)), (1, 1, false));
+
+    // a new file in its place (rotated, replaced) is counted from the start
+    let replaced = dir.path().join("relay/audit.jsonl.new");
+    std::fs::write(&replaced, audit_line("repo_denied", 200, 0, false, 0)).unwrap();
+    std::fs::rename(&replaced, &log).unwrap();
+    assert_eq!(counts(&stats_at(&v, NOW_827)), (0, 1, false));
+}
+
+/// A request reads at most its budget of the log: over it, the answer says `partial`, and the
+/// requests after it go on until the counts are whole.
+#[test]
+fn the_24_hour_counts_of_a_log_over_the_read_budget_come_in_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let pad = 4000;
+    let n = (relay_view::STATS_SCAN_BYTES as usize) * 5 / 2 / pad;
+    let mut text: String = (0..3)
+        .map(|i| audit_line("relay_ok", i, 0, true, 0))
+        .collect();
+    for i in 0..n {
+        let event = if i % 4 == 0 {
+            "repo_denied"
+        } else {
+            "relay_ok"
+        };
+        text.push_str(&audit_line(event, 10, i as u32, false, pad));
+    }
+    let v = audit_view(dir.path(), Some(&text));
+    let blocked = n.div_ceil(4) as i64;
+    let mut answers = vec![];
+    loop {
+        let c = counts(&stats_at(&v, NOW_827));
+        answers.push(c);
+        if !c.2 || answers.len() > 10 {
+            break;
+        }
+    }
+    assert!(answers.len() >= 3, "{answers:?}");
+    assert!(answers[0].0 + answers[0].1 < n as i64, "{answers:?}");
+    assert_eq!(
+        answers.last().copied(),
+        Some((n as i64 - blocked, blocked, false))
+    );
 }

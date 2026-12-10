@@ -1352,6 +1352,223 @@ fn read_audit(
     Ok((out, lines.resume_at()))
 }
 
+/// How much of the audit log one `/api/relay/stats` request reads at most (#827), forward and
+/// backward together. A request that runs out of it answers what it has counted with
+/// `partial: true`, and the next one goes on from there.
+pub const STATS_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The 24-hour counts of the audit log, kept between requests (#827) so that a request reads
+/// only what was appended since the one before it. One request counts at a time; the others wait
+/// for it and then read only what is newer still.
+#[derive(Default)]
+pub struct AuditCounts(std::sync::Mutex<Option<Counted>>);
+
+/// Counts of entries.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Tally {
+    allowed: i128,
+    blocked: i128,
+    large: i128,
+    capped: i128,
+}
+
+impl Tally {
+    fn of(e: &AuditEntry) -> Tally {
+        Tally {
+            allowed: i128::from(e.action == "ALLOWED"),
+            blocked: i128::from(e.action == "BLOCKED"),
+            large: i128::from(e.large),
+            capped: i128::from(e.event == "https_upload_capped"),
+        }
+    }
+
+    fn add(&mut self, t: Tally) {
+        self.allowed += t.allowed;
+        self.blocked += t.blocked;
+        self.large += t.large;
+        self.capped += t.capped;
+    }
+}
+
+/// Entries next to each other in the log, in the same second and in time order.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    second: i64,
+    first: f64,
+    last: f64,
+    tally: Tally,
+}
+
+impl Run {
+    fn new(e: &AuditEntry) -> Run {
+        Run {
+            second: e.timestamp.floor() as i64,
+            first: e.timestamp,
+            last: e.timestamp,
+            tally: Tally::of(e),
+        }
+    }
+}
+
+/// What is counted of one file.
+struct Counted {
+    path: PathBuf,
+    /// The file's device and inode: a new file (rotated, replaced) is counted again
+    id: (u64, u64),
+    /// Counted forward up to here, a line start
+    end: u64,
+    /// Where reading backward goes on, until it reaches an entry older than the cutoff or the
+    /// start of the file
+    back: Option<u64>,
+    /// The entries after the last one older than the cutoff, in the order of the log. As
+    /// before #827, the count stops at the newest entry older than the cutoff, to the second.
+    runs: std::collections::VecDeque<Run>,
+}
+
+impl Counted {
+    fn open(path: &Path) -> Option<(std::fs::File, (u64, u64), u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let file = std::fs::File::open(path).ok()?;
+        let m = file.metadata().ok()?;
+        Some((file, (m.dev(), m.ino()), m.len()))
+    }
+
+    /// Start on a file: forward from after its last complete line, backward from there.
+    fn start(path: &Path, id: (u64, u64), size: u64) -> Counted {
+        // the last line has no `\n` yet while it is being written: it is counted forward later
+        let end = BackLines::open(path, Some(size), Some(STATS_SCAN_BYTES))
+            .and_then(|mut l| l.next_line())
+            .map_or(size, |(start, _)| start);
+        Counted {
+            path: path.to_path_buf(),
+            id,
+            end,
+            back: Some(end),
+            runs: Default::default(),
+        }
+    }
+
+    /// Drop the runs up to the newest one older than the cutoff; reading backward is then done.
+    fn prune(&mut self, cutoff: f64) {
+        if let Some(i) = self.runs.iter().rposition(|r| r.first < cutoff) {
+            self.runs.drain(..=i);
+            self.back = None;
+        }
+    }
+
+    /// Read backward toward the cutoff with `budget` bytes.
+    fn read_back(&mut self, cutoff: f64, budget: u64) -> Py<()> {
+        let Some(at) = self.back else {
+            return Ok(());
+        };
+        let Some(mut lines) = BackLines::open(&self.path, Some(at), Some(budget)) else {
+            self.back = None;
+            return Ok(());
+        };
+        while let Some((_, raw)) = lines.next_line() {
+            let Some(e) = audit_entry(&raw)? else {
+                continue;
+            };
+            if e.timestamp < cutoff {
+                self.back = None;
+                return Ok(());
+            }
+            match self.runs.front_mut() {
+                Some(r) if r.second == e.timestamp.floor() as i64 && e.timestamp <= r.first => {
+                    r.first = e.timestamp;
+                    r.tally.add(Tally::of(&e));
+                }
+                _ => self.runs.push_front(Run::new(&e)),
+            }
+        }
+        self.back = lines.resume_at();
+        Ok(())
+    }
+
+    /// Read what was appended after `end` with `budget` bytes, whole lines only: how much was
+    /// read, and whether that was all of it.
+    fn read_forward(
+        &mut self,
+        file: &mut std::fs::File,
+        size: u64,
+        budget: u64,
+    ) -> Py<(u64, bool)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let start = self.end;
+        let want = size.saturating_sub(start).min(budget);
+        if want == 0 {
+            return Ok((0, true));
+        }
+        let mut buf = vec![0; want as usize];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+            return Ok((0, true));
+        }
+        let done = start + want >= size;
+        let Some(nl) = buf.iter().rposition(|&b| b == b'\n') else {
+            // a line longer than the budget is passed over; a shorter one is still being written
+            if !done {
+                self.end += want;
+            }
+            return Ok((want, done));
+        };
+        for raw in buf.get(..nl).unwrap_or_default().split(|&b| b == b'\n') {
+            let Some(e) = audit_entry(raw)? else {
+                continue;
+            };
+            match self.runs.back_mut() {
+                Some(r) if r.second == e.timestamp.floor() as i64 && e.timestamp >= r.last => {
+                    r.last = e.timestamp;
+                    r.tally.add(Tally::of(&e));
+                }
+                _ => self.runs.push_back(Run::new(&e)),
+            }
+        }
+        self.end += nl as u64 + 1;
+        Ok((want, done))
+    }
+
+    fn total(&self) -> Tally {
+        let mut t = Tally::default();
+        for r in &self.runs {
+            t.add(r.tally);
+        }
+        t
+    }
+}
+
+impl AuditCounts {
+    /// The counts of the entries after the newest one older than `cutoff`, and whether the
+    /// request ran out of its read budget before it had all of them.
+    fn count(&self, path: &Path, cutoff: f64) -> Py<(Tally, bool)> {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((mut file, id, size)) = Counted::open(path) else {
+            *state = None;
+            return Ok((Tally::default(), false));
+        };
+        let fresh = match &*state {
+            Some(c) => c.path != path || c.id != id || c.end > size,
+            None => true,
+        };
+        if fresh {
+            *state = Some(Counted::start(path, id, size));
+        }
+        let Some(c) = state.as_mut() else {
+            return Ok((Tally::default(), false));
+        };
+        let result = (|| {
+            let (used, done) = c.read_forward(&mut file, size, STATS_SCAN_BYTES / 2)?;
+            c.prune(cutoff);
+            c.read_back(cutoff, STATS_SCAN_BYTES - used)?;
+            Ok((c.total(), !done || c.back.is_some()))
+        })();
+        if result.is_err() {
+            // an entry that cannot be read fails the request, as it always did; start over
+            *state = None;
+        }
+        result
+    }
+}
+
 // ---- the endpoints -----------------------------------------------------------------------------
 
 /// `GET /api/relay/config`.
@@ -1414,32 +1631,14 @@ pub fn stats(view: &UiView, now: f64) -> Py<Json> {
         ]));
     }
     let sd = PathBuf::from(&cfgv.state_dir);
-    let cutoff = now - 24.0 * 3600.0;
-    let (mut allowed, mut blocked, mut large, mut capped) = (0, 0, 0, 0);
-    // #827: back to the first entry older than the cutoff, however many lines that is; one chunk
-    // in memory at a time
-    let mut lines = BackLines::open(&sd.join("audit.jsonl"), None, None);
-    while let Some((_, raw)) = lines.as_mut().and_then(BackLines::next_line) {
-        let Some(e) = audit_entry(&raw)? else {
-            continue;
-        };
-        if e.timestamp < cutoff {
-            break;
-        }
-        match e.action {
-            "ALLOWED" => allowed += 1,
-            "BLOCKED" => blocked += 1,
-            _ => {}
-        }
-        if e.large {
-            large += 1;
-        }
-        if e.event == "https_upload_capped" {
-            capped += 1;
-        }
-    }
+    // #827: back to the newest entry older than the cutoff, however long the log, reading only
+    // what is new since the request before
+    let (t, partial) = view
+        .audit_counts
+        .count(&sd.join("audit.jsonl"), now - 24.0 * 3600.0)?;
+    let (allowed, blocked, large, capped) = (t.allowed, t.blocked, t.large, t.capped);
     let tokens = read_tokens(&sd, now)?;
-    Ok(obj([
+    let mut out = obj([
         ("enabled", Json::Bool(true)),
         ("allowed", Json::Int(allowed)),
         ("blocked", Json::Int(blocked)),
@@ -1451,7 +1650,12 @@ pub fn stats(view: &UiView, now: f64) -> Py<Json> {
         ("keys", Json::Int(cfgv.authorized_keys.unwrap_or(0))),
         ("large_uploads", Json::Int(large)),
         ("upload_capped", Json::Int(capped)),
-    ]))
+    ]);
+    // only when it is so, so that the answer is otherwise the one it always was
+    if let (true, Json::Obj(fields)) = (partial, &mut out) {
+        fields.push(("partial".into(), Json::Bool(true)));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

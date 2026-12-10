@@ -815,7 +815,8 @@
                 }
                 if (!shown.length && entries.length) logsDiv.innerHTML = '';
                 entries.forEach(e => logsDiv.appendChild(buildLogEntry(e)));
-                logLimit = Math.min(Math.max(logLimit, logsDiv.children.length), LOG_KEEP_MAX);
+                // room for new entries above what was loaded, so they do not push it out at once
+                logLimit = Math.min(Math.max(logLimit, logsDiv.children.length + LOG_WINDOW), LOG_KEEP_MAX);
                 liveNext = page.next || null;
                 document.getElementById('logs-older').style.display = page.next ? '' : 'none';
             } catch (error) {
@@ -1373,28 +1374,43 @@
         }
 
         // The history lists page back through the audit log with before= (#827). The relay reads
-        // a bounded part of the log per request, so a page of a rare kind can take several
+        // a bounded part of the log per request, so a page of a rare kind can take several; a
+        // click or a refresh makes at most AUDIT_ROUNDS of them and shows what they found
         const AUDIT_PAGE = 100;
+        const AUDIT_ROUNDS = 8;
         const auditNext = { allowed: null, blocked: null };
+        // Older entries are shown: the timed refresh leaves the list as it is
+        const auditExpanded = { allowed: false, blocked: false };
+        const auditLoading = { allowed: false, blocked: false };
+        // Bumped whenever a list is redrawn, so a load that started before it is dropped
+        const auditGen = { allowed: 0, blocked: 0 };
         async function auditPage(kind, before) {
             let entries = [];
             let next = before;
+            let rounds = 0;
             do {
                 const response = await fetch(`/api/relay/audit?kind=${kind}&limit=${AUDIT_PAGE - entries.length}&before=${encodeURIComponent(next)}`);
                 const page = await response.json();
                 entries = entries.concat(Array.isArray(page.entries) ? page.entries : []);
                 next = page.next || null;
-            } while (next && entries.length < AUDIT_PAGE);
+                rounds++;
+            } while (next && entries.length < AUDIT_PAGE && rounds < AUDIT_ROUNDS);
+            return { entries, next };
+        }
+        function setAuditNext(kind, next) {
             auditNext[kind] = next;
             document.getElementById(kind === 'allowed' ? 'relay-access-older' : 'relay-blocks-older').style.display = next ? '' : 'none';
-            return entries;
         }
-        const auditLoading = { allowed: false, blocked: false };
         async function loadOlderAudit(kind, containerId) {
             if (!auditNext[kind] || auditLoading[kind]) return;
             auditLoading[kind] = true;
+            const gen = auditGen[kind];
             try {
-                renderRelayLog(containerId, await auditPage(kind, auditNext[kind]), '', true);
+                const page = await auditPage(kind, auditNext[kind]);
+                if (gen !== auditGen[kind]) return;
+                renderRelayLog(containerId, page.entries, '', true);
+                setAuditNext(kind, page.next);
+                auditExpanded[kind] = true;
             } catch (error) {
                 console.error('Failed to load older relay entries:', error);
             } finally {
@@ -1403,24 +1419,43 @@
         }
         function loadOlderAccess() { return loadOlderAudit('allowed', 'relay-access'); }
         function loadOlderBlocks() { return loadOlderAudit('blocked', 'relay-blocks'); }
+        // The first page of a history list, unless the timed refresh should leave it as it is
+        function auditFirstPage(kind, auto) {
+            if (auto && (auditExpanded[kind] || auditLoading[kind])) return Promise.resolve(null);
+            auditExpanded[kind] = false;
+            auditGen[kind]++;
+            return auditPage(kind, '');
+        }
+        function showAuditFirstPage(kind, containerId, page, emptyText) {
+            if (!page) return;
+            renderRelayLog(containerId, page.entries, emptyText);
+            setAuditNext(kind, page.next);
+        }
 
-        async function loadRelay() {
+        let relayLoading = false;
+        // auto: the timed refresh, which skips a tick while the last one is still running
+        async function loadRelay(auto) {
+            if (auto === true && relayLoading) return;
+            auto = auto === true;
+            relayLoading = true;
             const ids = ['relay-config-list', 'relay-permissions', 'relay-repos', 'relay-tokens', 'relay-state-files'];
             try {
                 const [cfgRes, statsRes, tokRes, access, blocks] = await Promise.all([
                     fetch('/api/relay/config'),
                     fetch('/api/relay/stats'),
                     fetch('/api/relay/tokens'),
-                    auditPage('allowed', ''),
-                    auditPage('blocked', ''),
+                    auditFirstPage('allowed', auto),
+                    auditFirstPage('blocked', auto),
                 ]);
                 const cfg = await cfgRes.json();
                 const stats = await statsRes.json();
                 const tokens = await tokRes.json();
 
                 document.getElementById('relay-disabled-note').style.display = cfg.enabled ? 'none' : 'inline';
-                document.getElementById('relay-stat-allowed').textContent = cfg.enabled ? stats.allowed : '-';
-                document.getElementById('relay-stat-blocked').textContent = cfg.enabled ? stats.blocked : '-';
+                // partial: the relay has not read the whole day yet; the counts are at least these
+                const atLeast = stats.partial === true ? '≥' : '';
+                document.getElementById('relay-stat-allowed').textContent = cfg.enabled ? `${atLeast}${stats.allowed}` : '-';
+                document.getElementById('relay-stat-blocked').textContent = cfg.enabled ? `${atLeast}${stats.blocked}` : '-';
                 document.getElementById('relay-stat-tokens').textContent = cfg.enabled ? `${stats.tokens_active} / ${stats.tokens_total}` : '-';
                 document.getElementById('relay-stat-keys').textContent = cfg.enabled ? stats.keys : '-';
 
@@ -1515,8 +1550,8 @@
                         <div>${relayBadge(t.state, t.state === 'active' ? 'badge-allowed' : (t.state === 'revoked' ? 'badge-blocked' : 'badge-ignored'))}</div>
                     </div>`).join('') : `<div class="empty-state">${tr('relay.no_tokens')}</div>`;
 
-                renderRelayLog('relay-access', access, tr('relay.no_access'));
-                renderRelayLog('relay-blocks', blocks, tr('relay.no_blocks'));
+                showAuditFirstPage('allowed', 'relay-access', access, tr('relay.no_access'));
+                showAuditFirstPage('blocked', 'relay-blocks', blocks, tr('relay.no_blocks'));
 
                 document.getElementById('relay-state-files').innerHTML = cfg.state_files.map(f =>
                     relayKV(f.name, f.count !== null && f.count !== undefined ? tr('relay.file.entries', {n: f.count}) : (f.present ? tr('relay.file.present') : tr('relay.file.missing')),
@@ -1525,6 +1560,8 @@
             } catch (error) {
                 console.error('Failed to load relay:', error);
                 ids.forEach(id => { document.getElementById(id).innerHTML = `<div class="empty-state">${tr('error.load_relay')}</div>`; });
+            } finally {
+                relayLoading = false;
             }
         }
 
@@ -1697,7 +1734,7 @@
 
         // Refresh the statistics periodically
         setInterval(refreshStats, 10000);
-        setInterval(() => { if (document.getElementById('tab-relay').classList.contains('active')) loadRelay(); }, 10000);
+        setInterval(() => { if (document.getElementById('tab-relay').classList.contains('active')) loadRelay(true); }, 10000);
     </script>
 </body>
 </html>

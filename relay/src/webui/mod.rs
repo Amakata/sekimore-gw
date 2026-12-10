@@ -161,6 +161,8 @@ pub struct UiView {
     pub env_proxy_username_set: bool,
     /// The credential's state, kept current by `serve`
     pub credential: watch::Receiver<CredentialState>,
+    /// #827: the 24-hour counts of the relay's audit log, kept between requests
+    pub audit_counts: relay_view::AuditCounts,
 }
 
 impl UiView {
@@ -176,6 +178,7 @@ impl UiView {
             env_proxy_username_set: std::env::var("SEKIMORE_UPSTREAM_PROXY_USERNAME")
                 .is_ok_and(|v| !v.is_empty()),
             credential,
+            audit_counts: Default::default(),
         }
     }
 

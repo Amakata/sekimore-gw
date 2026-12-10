@@ -267,7 +267,7 @@ impl LiveCursor {
 pub fn older(db_path: &Path, limit: i64, before: Option<LiveCursor>) -> Py<Json> {
     let db = Db::open(db_path)?;
     let fetch = limit.saturating_add(1);
-    let mut found: Vec<(f64, usize, i64, Json)> = Vec::new();
+    let mut found: Vec<(f64, usize, i64, Option<Json>)> = Vec::new();
     for (i, t) in TABLES.into_iter().enumerate() {
         let mut conds: Vec<&str> = Vec::new();
         if t == Table::Dns {
@@ -308,19 +308,18 @@ pub fn older(db_path: &Path, limit: i64, before: Option<LiveCursor>) -> Py<Json>
             continue;
         };
         for r in &rows {
-            let Ok(e) = t.entry(r) else {
-                break;
-            };
-            let ts = match e.ts {
-                SqlVal::Int(n) => n as f64,
-                SqlVal::Real(f) => f,
+            let ts = match r.at(1)? {
+                SqlVal::Int(n) => *n as f64,
+                SqlVal::Real(f) => *f,
                 // a timestamp that is not a number does not order against the others
                 _ => continue,
             };
             let SqlVal::Int(rowid) = r.at(0)?.clone() else {
                 continue;
             };
-            found.push((ts, i, rowid, e.json));
+            // a row that makes no entry (the snapshot stops at it) still holds its place, so
+            // the page and its cursor go past it instead of ending there
+            found.push((ts, i, rowid, t.entry(r).ok().map(|e| e.json)));
         }
     }
     found.sort_by(|a, b| {
@@ -343,7 +342,7 @@ pub fn older(db_path: &Path, limit: i64, before: Option<LiveCursor>) -> Py<Json>
     } else {
         None
     };
-    Ok(paged(found.into_iter().map(|f| f.3).collect(), next))
+    Ok(paged(found.into_iter().filter_map(|f| f.3).collect(), next))
 }
 
 /// `parse_client_message`: the `type` of a client's JSON object, or None.
