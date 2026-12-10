@@ -58,6 +58,10 @@ pub struct ApiRequest {
     /// instead of the oldest `first`
     #[serde(default, skip_serializing_if = "is_zero32")]
     pub last: u32,
+    /// #827: `pr comments` / `issue comments --offset`: skip the oldest this many of each source
+    /// first, to read the middle of a long discussion
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub offset: u32,
     /// #339: the dev container user's uid, for `/signing/owner`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<u32>,
@@ -173,7 +177,9 @@ pub struct ApiRequest {
     /// `project list --all` follows every page
     #[serde(default, skip_serializing_if = "is_false")]
     pub all: bool,
-    /// #344: where `project list` continues — the cursor the previous page ended at
+    /// #344: where `project list` continues — the cursor the previous page ended at. #827: and
+    /// every other listing that comes back a page at a time (`issue list`, `search`, …), each
+    /// with the cursor it printed
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub after: String,
     /// #652: a milestone by title — the filter of `issue list` / `pr list` (`none` for items
@@ -225,6 +231,19 @@ pub struct ApiResponse {
     /// gateway knows `--last`: one that predates it ignores the field and reads the oldest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<CommentPage>,
+    /// #827: a listing that comes back a page at a time, and where the next page starts. Its
+    /// presence is what tells an agent that the gateway took `--after`: one that predates it
+    /// ignores the cursor and answers with the first page again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<ListPage>,
+}
+
+/// #827: where a listing continues.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ListPage {
+    /// What `--after` takes for the next page; absent on the last
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 /// #778: which end of a discussion a comment read took, how many of each source, and whether
@@ -235,6 +254,9 @@ pub struct CommentPage {
     pub end: String,
     pub count: u32,
     pub more: bool,
+    /// #827: how many of the oldest were skipped (`--offset`). Absent from a gateway before it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
 }
 
 impl ApiResponse {

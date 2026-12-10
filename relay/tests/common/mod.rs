@@ -1,6 +1,8 @@
 //! Shared fixtures for the integration tests: a temp state dir, a mock GitHub, API server startup, and HTTP helpers.
 #![allow(dead_code)]
 
+pub mod paging_fixture;
+
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -100,6 +102,11 @@ pub async fn mock_github() -> (Url, Recorder) {
                             (StatusCode::UNAUTHORIZED, BAD_CREDENTIALS.to_string())
                         } else if wants_sha && path.contains("/commits/") {
                             (StatusCode::OK, RESOLVED_SHA.to_string())
+                        } else if let Some((status, json, l)) =
+                            paging_fixture::serve(&method, &path)
+                        {
+                            link = l;
+                            (status, json.to_string())
                         } else if let Some((status, json, l)) = sub_issues(&method, &path, &body) {
                             link = l;
                             (status, json.to_string())
@@ -681,6 +688,25 @@ fn paged_listing(method: &str, path: &str) -> Option<(serde_json::Value, Option<
     if number_before("/reviews") == Some(MIXED_PR) {
         return Some(rest_page(&decoded, mixed_source("reviews"), true));
     }
+    // #730: 70 issues (`paged`) or 120 (`many`), served page by page as GitHub does, with the
+    // `Link` header that says where the next page is (#827), for a listing read in pages
+    if p.ends_with("/issues")
+        && (decoded.contains("labels=paged") || decoded.contains("labels=many"))
+    {
+        let count = if decoded.contains("labels=many") {
+            120
+        } else {
+            70
+        };
+        let all = (0..count)
+            .map(|i| {
+                serde_json::json!({"number": 1100 - i, "title": format!("issue {i}"),
+                "state": "open", "user": {"login": "alice"}, "labels": [{"name": "paged"}],
+                "comments": 0, "html_url": "https://github.example/issues/x"})
+            })
+            .collect();
+        return Some(rest_page(&decoded, all, true));
+    }
     if p.ends_with("/pulls/411/comments") {
         return Some(rest_page(&decoded, vec![far_thread_comment()], true));
     }
@@ -982,37 +1008,6 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         );
     }
     // #652: sorted by update, the listing carries what 0.3.1 did not show: a milestone, and when
-    // #730: 70 issues (`paged`) or 120 (`many`), served page by page as GitHub does, for a listing read in pages
-    if method == "GET"
-        && p.ends_with("/issues")
-        && (decoded.contains("labels=paged") || decoded.contains("labels=many"))
-    {
-        let count = if decoded.contains("labels=many") {
-            120
-        } else {
-            70
-        };
-        let q = |k: &str| {
-            decoded
-                .split(['?', '&'])
-                .find_map(|kv| kv.strip_prefix(&format!("{k}=")))
-                .and_then(|v| v.parse::<usize>().ok())
-        };
-        let (per, page) = (q("per_page").unwrap_or(30), q("page").unwrap_or(1));
-        let all: Vec<serde_json::Value> = (0..count)
-            .map(|i| {
-                serde_json::json!({"number": 1100 - i, "title": format!("issue {i}"),
-                "state": "open", "user": {"login": "alice"}, "labels": [{"name": "paged"}],
-                "comments": 0, "html_url": "https://github.example/issues/x"})
-            })
-            .collect();
-        let from = (per * (page - 1)).min(all.len());
-        let to = (from + per).min(all.len());
-        return (
-            StatusCode::OK,
-            serde_json::Value::Array(all[from..to].to_vec()),
-        );
-    }
     // #462: the runs on a commit
     if method == "GET" && p.ends_with("/actions/runs") {
         return (

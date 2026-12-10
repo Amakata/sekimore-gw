@@ -1696,7 +1696,8 @@ async fn the_file_list_is_asked_for_in_small_pages() {
         "a page of patches must fit under RESPONSE_CAP: {}",
         call.path
     );
-    assert!(call.path.contains("page=1"), "{}", call.path);
+    // The first page, asked for without a page number (#827)
+    assert!(!call.path.contains("page=2"), "{}", call.path);
     // The fixture returns fewer files than a page holds, so the walk stops without asking again
     assert_eq!(
         rec.iter()
@@ -2252,10 +2253,11 @@ async fn one_past_the_limit_says_there_is_more() {
     let (resp, _) = paged_comments(101, 100).await;
     assert_eq!(printed_ids(&resp), (1..=100).collect::<Vec<_>>());
     let msg = resp.message.unwrap_or_default();
+    // 0.3.1's line, then where the rest is (#827)
     assert!(
         msg.ends_with(
             "(more on GitHub: this is the oldest 100 of each kind; read further with --limit, \
-             up to 1000)"
+             up to 1000)\n(the next 100 of each kind: --offset 100)"
         ),
         "{msg}"
     );
@@ -2285,10 +2287,10 @@ async fn the_default_window_is_one_request_and_says_there_is_more() {
     assert_eq!(pages, ["per_page=31&page=1"]);
 }
 
-/// The relay reads no further than `COMMENTS_MAX` of a source, however much is asked for, and
-/// says so in words that do not send the reader to a `--limit` that would not help.
+/// One read takes no more than `COMMENTS_MAX` of a source, however much is asked for, and says
+/// where the rest is: `--offset` reads on from there (#827), so none is out of reach.
 #[tokio::test]
-async fn the_ceiling_is_a_thousand_and_says_it_is_the_relays() {
+async fn a_read_takes_a_thousand_and_says_where_the_rest_is() {
     let (resp, pages) = paged_comments(1001, 5000).await;
     let ids = printed_ids(&resp);
     assert_eq!(ids.len(), 1000);
@@ -2296,7 +2298,7 @@ async fn the_ceiling_is_a_thousand_and_says_it_is_the_relays() {
     let msg = resp.message.unwrap_or_default();
     assert!(
         msg.ends_with(
-            "(more on GitHub: this is the oldest 1000 of each kind, as far as the relay reads)"
+            "(more on GitHub: this is the oldest 1000 of each kind; the next 1000: --offset 1000)"
         ),
         "{msg}"
     );
@@ -2613,7 +2615,8 @@ async fn the_answer_carries_the_window_it_read() {
         Some(CommentPage {
             end: "newest".into(),
             count: 80,
-            more: true
+            more: true,
+            offset: Some(0),
         })
     );
     let (resp, _) = paged_comments(20, 0).await;
@@ -2622,7 +2625,8 @@ async fn the_answer_carries_the_window_it_read() {
         Some(CommentPage {
             end: "oldest".into(),
             count: 30,
-            more: false
+            more: false,
+            offset: Some(0),
         })
     );
 }
