@@ -94,6 +94,7 @@ sekimore security dismiss --number N --reason not_used        [security:dismiss]
 sekimore security reopen --number N                           [security:dismiss]  the inverse of dismiss
 sekimore issue create --title "…" --body="…" [--labels a,b]   [issue:create]
 sekimore issue view --number N                                [issue:read]  title, body, labels, assignees
+                                                              #   and its parent and sub-issue count when it has them
 sekimore issue comments --number N                            [issue:read]
                                                               #   --last 30 for the newest 30
 sekimore issue list [--state open] [--labels bug]             [issue:read]  number, state, title, author, comments; assignees when it has any
@@ -114,6 +115,13 @@ sekimore milestone list [--state open|closed|all]             [issue:read]  titl
                                                               #   a project with a sidecar named milestone: sekimore github milestone …
 sekimore issue milestone --number N --milestone "0.3.2"       [issue:milestone]  --clear takes it out; an unknown title is refused
 sekimore pr milestone --number N --milestone "0.3.2"          [pr:milestone]  the same for a pull request
+sekimore issue sub add --number P --sub N[,Org/Repo#N]        [issue:update]  make issues sub-issues of #P
+                                                              #   issue:update on P's repository and on each child's;
+                                                              #   a child in another repository must be one of the project's
+sekimore issue sub remove --number P --sub N                  [issue:update]  the inverse of add
+sekimore issue sub list --number P [--json]                   [issue:read]  every sub-issue of #P, all pages
+sekimore issue create --title "…" --parent P                  [issue:create] + [issue:update]  open it as a sub-issue of P
+                                                              #   P is N or Org/Repo#N; a missing parent opens nothing
 sekimore search "is:open label:bug"                           [search:read]  across every repository in the project; assignees and milestone when set
 sekimore repo vocabulary                                      [repo:read]  the labels and assignable users of this repository
 sekimore release create --tag vX.Y.Z                          [release:create]  after the tag is pushed; GitHub generates the notes
@@ -195,6 +203,10 @@ sekimore project add-item / update-item --board 2             [project:add_item]
 | `head X is not allowed` | The PR's head is outside `push`, or it refers to a fork. | Push the branch through the relay first, then open the PR from that branch. |
 | `merging #N is not allowed: its base branch X …` | The pull request targets a base outside `bases`. | Do not retarget it to get it merged. Ask a human to merge it. |
 | `merging #N is not allowed: its head X …` | The pull request was not opened from a branch you can push (someone else's branch, a bot's, or a fork). | Ask a human to merge it, or to set `merge_any_head` if you are meant to merge such pull requests. |
+| `… a sub-issue has to be on its parent's server` | The child and the parent are on different upstreams (github.com and a GHE). | Link issues on the same server only. |
+| `… is a pull request; only an issue has sub-issues` / `… can be a sub-issue` | A number named a pull request. | Use issue numbers for both the parent and the children. |
+| `… this server does not support sub-issues …` | The GitHub Enterprise Server predates sub-issues. Nothing was changed. | Say so in a comment or a task list instead. Ask a human if the server should be upgraded. |
+| `opened #N (…) but did not make it a sub-issue of P: …` | The issue was created; GitHub refused the link. | Do not create it again. Fix the cause, then run `sekimore issue sub add --number P --sub N`. |
 | `[masked secret: see it in the service]` in what a sidecar shows | The gateway masked a value that looks like a secret. | Do not guess it or write it back. Ask a human if the task needs it. |
 | `--<arg> holds [masked secret: see it in the service] …` | You sent the placeholder back (audited `masked_value_refused`). Nothing was done. | A comment: leave the masked part out. A whole page or description: you cannot write it; ask a human to make the change in the service. |
 | `rate limited by <service>; retry after N s` | The service (Jira, Confluence, Redmine) is rate limiting. | Wait N seconds, then run it again. Make fewer calls at once rather than retrying in a loop. |

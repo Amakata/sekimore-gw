@@ -370,6 +370,9 @@ pub async fn dispatch(
         "/issue/assign" => issue_assign(ctx, req).await,
         "/issue/unassign" => issue_unassign(ctx, req).await,
         "/issue/milestone" => issue_milestone(ctx, req).await,
+        "/issue/sub/add" | "/issue/sub/remove" => issue_sub_link(ctx, path, req).await,
+        "/issue/sub/list" => issue_sub_list(ctx, req).await,
+        "/issue/sub/create" => issue_sub_create(ctx, req).await,
         "/milestone/list" => milestone_list(ctx, req).await,
         "/project/add-item" => project_add_item(ctx, req).await,
         "/project/update-item" => project_update_item(ctx, req).await,
@@ -1075,7 +1078,12 @@ async fn pr_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiE
 /// rather than presenting a PR as an issue; the payload is still returned.
 async fn issue_view(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let (auth, r) = numbered_scope(ctx, req, Resource::Issue, Action::Read)?;
-    forward(r, "/issue/view", &auth, req).await
+    // #826: its parent is named only when it is in one of these
+    let resolved = Resolved {
+        repos: repos_beside(ctx, &auth),
+        ..Resolved::default()
+    };
+    r.call("/issue/view", &[&auth], req, &resolved).await
 }
 
 async fn issue_comments(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
@@ -1301,6 +1309,171 @@ async fn issue_comment(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse
     )?;
     let (auth, r, _) = numbered_write_scope(ctx, req, Action::Comment).await?;
     forward(r, "/issue/comment", &auth, req).await
+}
+
+/// #826: the project's repositories on the same upstream as `auth`'s whose issues it may read:
+/// the ones a sub-issue or a parent is named from. One anywhere else is not shown, so reading
+/// a parent never reads into a repository whose `issue:read` is withheld.
+fn repos_beside(ctx: &ApiContext, auth: &Authorized<'_>) -> Vec<String> {
+    let host = ctx.project.host_of(auth.policy());
+    ctx.project
+        .repos
+        .iter()
+        .filter(|r| ctx.project.host_of(r).eq_ignore_ascii_case(host))
+        .filter(|r| {
+            ctx.project
+                .authorize(&r.full_name, Resource::Issue, Action::Read)
+                .is_ok()
+        })
+        .map(|r| r.full_name.clone())
+        .collect()
+}
+
+/// #826: an issue as the agent names it beside a parent or a child: `N`, `Org/Repo#N` or
+/// `host/Org/Repo#N` (and `#N`, which a shell takes for a comment unless quoted). A bare number
+/// is in `default_repo`.
+fn issue_ref<'a>(s: &'a str, default_repo: &'a str) -> Result<(&'a str, u64), ApiError> {
+    let s = s.trim();
+    let (repo, n) = match s.rsplit_once('#') {
+        Some(("", n)) => (default_repo, n),
+        Some((repo, n)) => (repo, n),
+        None => (default_repo, s),
+    };
+    let n = n.parse::<u64>().ok().filter(|n| *n != 0).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "{s:?} does not name an issue; write N or Org/Repo#N"
+        ))
+    })?;
+    Ok((repo, n))
+}
+
+/// #826: a sub-issue and its parent are one upstream's: GitHub links issues by id, and an id
+/// means nothing on another server.
+fn same_upstream(
+    ctx: &ApiContext,
+    parent: &Authorized<'_>,
+    child: &Authorized<'_>,
+) -> Result<(), ApiError> {
+    let (p, c) = (
+        ctx.project.host_of(parent.policy()),
+        ctx.project.host_of(child.policy()),
+    );
+    if p.eq_ignore_ascii_case(c) {
+        return Ok(());
+    }
+    Err(ApiError::bad_request(format!(
+        "{} is on {c} and {} on {p}; a sub-issue has to be on its parent's server",
+        child.repo(),
+        parent.repo()
+    )))
+}
+
+/// #826: refuse a parent that is a pull request. GitHub serves both from the issues endpoints,
+/// and only an issue has sub-issues.
+async fn parent_is_an_issue(
+    r: Handle<'_>,
+    auth: &Authorized<'_>,
+    number: u64,
+) -> Result<(), ApiError> {
+    if names_a_pull_request(r, auth, number).await? {
+        return Err(ApiError::bad_request(format!(
+            "{}#{number} is a pull request; only an issue has sub-issues",
+            auth.repo()
+        )));
+    }
+    Ok(())
+}
+
+/// #826: link issues to a parent as its sub-issues, or unlink them. A link changes both
+/// issues, so it takes `issue:update` on the parent's repository and on each child's, and each
+/// has to be one of the project's: all of it is checked before anything is asked upstream.
+/// The relay is handed one proof per repository and the children as `Org/Repo#N`.
+async fn issue_sub_link(
+    ctx: &ApiContext,
+    op: &str,
+    req: &ApiRequest,
+) -> Result<ApiResponse, ApiError> {
+    need_repo(req)?;
+    need(
+        req.number != 0 && !req.sub_issues.is_empty(),
+        "number and at least one sub-issue are required",
+    )?;
+    let parent = ctx
+        .project
+        .authorize(&req.repo, Resource::Issue, Action::Update)?;
+    let mut children = Vec::new();
+    for s in &req.sub_issues {
+        let (repo, n) = issue_ref(s, &req.repo)?;
+        let child = ctx
+            .project
+            .authorize(repo, Resource::Issue, Action::Update)?;
+        same_upstream(ctx, &parent, &child)?;
+        children.push((child, n));
+    }
+    let r = relay(ctx, &parent)?;
+    parent_is_an_issue(r, &parent, req.number).await?;
+    let mut fwd = req.clone();
+    fwd.sub_issues = children
+        .iter()
+        .map(|(a, n)| format!("{}#{n}", a.repo()))
+        .collect();
+    let mut auths: Vec<&Authorized<'_>> = vec![&parent];
+    for (a, _) in &children {
+        if !auths.iter().any(|x| x.repo() == a.repo()) {
+            auths.push(a);
+        }
+    }
+    r.call(op, &auths, &fwd, &Resolved::default()).await
+}
+
+/// #826: an issue's sub-issues. Reading them is reading the parent; one in a repository outside
+/// the project is counted, not shown.
+async fn issue_sub_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
+    let (auth, r) = numbered_scope(ctx, req, Resource::Issue, Action::Read)?;
+    let resolved = Resolved {
+        repos: repos_beside(ctx, &auth),
+        ..Resolved::default()
+    };
+    r.call("/issue/sub/list", &[&auth], req, &resolved).await
+}
+
+/// #826: `issue create --parent`: open an issue and link it to its parent in one step. It takes
+/// what each step does alone: `issue:create` (and `issue:label` for labels) where it is opened,
+/// and `issue:update` on both. The parent is looked at before anything is created, so a parent
+/// that is missing or a pull request leaves nothing behind.
+async fn issue_sub_create(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
+    need_repo(req)?;
+    need(!req.title.is_empty(), "title is required")?;
+    need(!req.parent_issue.is_empty(), "parent is required")?;
+    let create = ctx
+        .project
+        .authorize(&req.repo, Resource::Issue, Action::Create)?;
+    let label = if req.labels.is_empty() {
+        None
+    } else {
+        Some(
+            ctx.project
+                .authorize(&req.repo, Resource::Issue, Action::Label)?,
+        )
+    };
+    let child = ctx
+        .project
+        .authorize(&req.repo, Resource::Issue, Action::Update)?;
+    let (parent_repo, parent_number) = issue_ref(&req.parent_issue, &req.repo)?;
+    let parent = ctx
+        .project
+        .authorize(parent_repo, Resource::Issue, Action::Update)?;
+    same_upstream(ctx, &parent, &child)?;
+    let r = relay(ctx, &create)?;
+    parent_is_an_issue(r, &parent, parent_number).await?;
+    let mut fwd = req.clone();
+    fwd.parent_issue = format!("{}#{parent_number}", parent.repo());
+    let mut auths: Vec<&Authorized<'_>> = vec![&create, &child, &parent];
+    if let Some(l) = &label {
+        auths.push(l);
+    }
+    r.call("/issue/sub/create", &auths, &fwd, &Resolved::default())
+        .await
 }
 
 /// 0.2.15: correct an issue's title or body.
