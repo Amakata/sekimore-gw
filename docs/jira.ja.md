@@ -310,7 +310,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   ターゲットとオプションに結び付ける）。Jira のトークンにはクエリ、つまりターゲットの絞り込みが入りうるため。
   最初のページのクエリも封の中に持ち、次のページはそれで聞く。このターゲット・このオプションで
   サイドカーが出したものでないトークンは拒否する。Data Center は次の `startAt`
-  （0〜1000000）。
+  （0〜2147483647。Jira 自身の上限）。
 - Jira が拒んだクエリ（400）には決まった文で答える。Jira の文はターゲット外の課題があることを
   明かしうる。Jira の文は関所の監査ログ（`api_call` の `detail`）に残る。
 
@@ -444,7 +444,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 | `read_fields`、カスタムフィールドの `--set`（名前でも id でも、#720） | `GET /rest/api/3/field`（`id`、`name`、`untranslatedName`、`schema`: `type`、`items`、`custom`） | `GET /rest/api/2/field` |
 | カスタムフィールドが指す課題（#720） | `POST /rest/api/3/search/jql`（`<ターゲット> AND issuekey in (…)`） | `POST /rest/api/2/search` |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
-| 表示: ターゲット内の関連課題 | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
+| 表示: ターゲット内の関連課題（1 回の検索に 50 件、全ページ） | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
 | 添付の一覧（#685） | 課題の `attachment` フィールド（`GET /rest/api/3/issue/{key}?fields=…,attachment`） | `/2` で同じ |
 | 添付の中身（#685） | `GET /rest/api/3/attachment/content/{id}?redirect=false` | `GET /secure/attachment/{id}/{name}` |

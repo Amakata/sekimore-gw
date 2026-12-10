@@ -89,6 +89,17 @@ struct Jira {
     lookup_all: bool,
     /// #694 Q8: a Cloud site without `/priority/search`
     no_priority_search: bool,
+    /// #827: Cloud's priorities a page (2 when not set)
+    priority_page: Option<usize>,
+    /// #827: priorities beyond the three, `P<n>` with id `100 + n`
+    extra_priorities: usize,
+    /// #827: no priorities at all
+    no_priorities: bool,
+    /// #827: `/priority/search` answers its first page whatever `startAt` asks, never the last
+    priority_stuck: bool,
+    /// #827: the lookups by id and by key answer at most this many a page, as a Jira that caps
+    /// `maxResults` lower does (they always answer at most `maxResults`)
+    lookup_page: Option<usize>,
     /// #792: `/field` answers 500
     field_list_fails: bool,
     /// #701 review: (key, total): after the first read of its comments, the issue has this many
@@ -152,6 +163,49 @@ fn priorities(localized: bool) -> Vec<(&'static str, &'static str)> {
     all.iter()
         .map(|(id, ja, en)| (*id, if localized { *ja } else { *en }))
         .collect()
+}
+
+/// #827: the mock's priorities as Jira lists them, with [`Jira::extra_priorities`]
+fn priority_list(j: &Jira) -> Vec<Value> {
+    if j.no_priorities {
+        return Vec::new();
+    }
+    let mut all: Vec<Value> = priorities(j.localized)
+        .iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect();
+    for n in 0..j.extra_priorities {
+        all.push(json!({"id": (100 + n).to_string(), "name": format!("P{n}")}));
+    }
+    all
+}
+
+/// #827: one page of a lookup's answer, as `maxResults` and Cloud's `nextPageToken` (`p<start>`)
+/// or Data Center's `startAt` ask, at most [`Jira::lookup_page`] a page
+fn lookup_page(j: &Jira, cloud: bool, body: &Value, all: Vec<Value>) -> (u16, Value) {
+    let asked = body["maxResults"].as_u64().unwrap() as usize;
+    let max = j.lookup_page.map_or(asked, |p| p.min(asked));
+    let start = if cloud {
+        body["nextPageToken"]
+            .as_str()
+            .map_or(0, |t| t.strip_prefix('p').unwrap().parse().unwrap())
+    } else {
+        body["startAt"].as_u64().unwrap() as usize
+    };
+    let page: Vec<Value> = all.iter().skip(start).take(max).cloned().collect();
+    let end = start + page.len();
+    if cloud {
+        let mut v = json!({"issues": page, "isLast": end >= all.len()});
+        if end < all.len() {
+            v["nextPageToken"] = json!(format!("p{end}"));
+        }
+        (200, v)
+    } else {
+        (
+            200,
+            json!({"issues": page, "startAt": start, "maxResults": max, "total": all.len()}),
+        )
+    }
 }
 
 /// #678: Jira's ids for the issue types the mock knows
@@ -333,26 +387,22 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
         ),
         ("GET", ["priority", "search"]) if cloud && !j.no_priority_search => {
             // two to a page, as Cloud pages them
-            let all: Vec<Value> = priorities(j.localized)
-                .iter()
-                .map(|(id, name)| json!({"id": id, "name": name}))
-                .collect();
+            let all = priority_list(j);
+            let size = j.priority_page.unwrap_or(2);
             let q = query(full);
-            let start: usize = q.get("startAt").map_or(0, |v| v.parse().unwrap());
-            let page: Vec<Value> = all.iter().skip(start).take(2).cloned().collect();
-            let last = start + page.len() >= all.len();
+            let start: usize = if j.priority_stuck {
+                0
+            } else {
+                q.get("startAt").map_or(0, |v| v.parse().unwrap())
+            };
+            let page: Vec<Value> = all.iter().skip(start).take(size).cloned().collect();
+            let last = !j.priority_stuck && start + page.len() >= all.len();
             (
                 200,
-                json!({"values": page, "startAt": start, "maxResults": 2, "isLast": last}),
+                json!({"values": page, "startAt": start, "maxResults": size, "isLast": last, "total": all.len()}),
             )
         }
-        ("GET", ["priority"]) => {
-            let list: Vec<Value> = priorities(j.localized)
-                .iter()
-                .map(|(id, name)| json!({"id": id, "name": name}))
-                .collect();
-            (200, Value::Array(list))
-        }
+        ("GET", ["priority"]) => (200, Value::Array(priority_list(j))),
         ("GET", ["field"]) if j.field_list_fails => (
             500,
             json!({"errorMessages": ["Internal server error"], "errors": {}}),
@@ -391,15 +441,7 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                     json!({"errorMessages": [format!("An issue with key '{k}' does not exist for field 'issuekey'.")], "errors": {}}),
                 );
             }
-            if cloud {
-                (200, json!({"issues": issues, "isLast": true}))
-            } else {
-                let n = issues.len();
-                (
-                    200,
-                    json!({"issues": issues, "startAt": 0, "maxResults": 100, "total": n}),
-                )
-            }
+            lookup_page(j, cloud, body, issues)
         }
         ("POST", ["search", "jql"] | ["search"]) if j.paged.is_some() => {
             let all = j.paged.clone().unwrap();
@@ -455,15 +497,7 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
                 .filter(|i| j.lookup_all || ids.contains(&i["id"].as_str().unwrap()))
                 .cloned()
                 .collect();
-            if cloud {
-                (200, json!({"issues": issues, "isLast": true}))
-            } else {
-                let n = issues.len();
-                (
-                    200,
-                    json!({"issues": issues, "startAt": 0, "maxResults": 100, "total": n}),
-                )
-            }
+            lookup_page(j, cloud, body, issues)
         }
         ("POST", ["search", "jql"]) if cloud => {
             let issues: Vec<Value> = j.issues.values().cloned().collect();
@@ -2380,7 +2414,7 @@ async fn show_pages_to_the_last_comments() {
                 json!({"format": "text", "key": "OPS-1", "comments": -1}),
                 json!({"format": "text", "key": "OPS-1", "comments": 101}),
                 json!({"format": "text", "key": "OPS-1", "comments-offset": -1}),
-                json!({"format": "text", "key": "OPS-1", "comments-offset": 1_000_001}),
+                json!({"format": "text", "key": "OPS-1", "comments-offset": 2_147_483_648_i64}),
             ] {
                 let before = seen(&r).len();
                 let (code, _) = call(&r, "/x/jira/issue/show", bad.clone(), "ops").await;
@@ -2439,7 +2473,7 @@ async fn a_data_center_next_is_bounded() {
     for bad in [
         "-5",
         "-0x1",
-        "1000001",
+        "2147483648",
         "abc",
         "99999999999999999999",
         "1.5",
@@ -2449,9 +2483,15 @@ async fn a_data_center_next_is_bounded() {
         assert_eq!(code, 400, "{bad}: {:?}", resp.raw);
     }
     assert!(seen(&r).is_empty(), "{:?}", seen(&r));
-    let (code, resp) = call(&r, "/x/jira/issue/list", json!({"next": "1000000"}), "ops").await;
-    assert_eq!(code, 200, "{:?}", resp.error);
-    assert_eq!(seen(&r).last().unwrap().body["startAt"], 1_000_000);
+    // #827: as far as Jira's own `startAt` (an int) goes
+    for far in ["1000001", "2147483647"] {
+        let (code, resp) = call(&r, "/x/jira/issue/list", json!({"next": far}), "ops").await;
+        assert_eq!(code, 200, "{:?}", resp.error);
+        assert_eq!(
+            seen(&r).last().unwrap().body["startAt"],
+            far.parse::<i64>().unwrap()
+        );
+    }
 }
 
 /// #678: on Cloud, a paragraph (rich text) custom field is sent in ADF; another custom field as
@@ -3608,6 +3648,81 @@ const ID_TARGETS: &str = "        ops-meta: { project: OPS, read_exclude_types: 
         ops-ids: { project: OPS, read_exclude_types: [10002], write_exclude_types: [10003], create_types: [10001], transitions: [10001], allow: [read, comment, transition, create] }
         ops-to: { project: OPS, transitions: [\"10001\"], allow: [transition] }
 ";
+
+/// #827: `meta --kind priority` on Cloud lists every priority, page after page to the last
+/// (`isLast`), at sgw-agent's terminal: none, exactly one page, more pages, a last page that is
+/// full, and more than the 50 pages once read; a Jira that answers its first page again ends
+/// the reading.
+#[tokio::test]
+async fn meta_lists_every_priority_page_by_page() {
+    let r = start_with(true, None, ID_TARGETS).await;
+    let cli = cli_for(&r).await;
+    let reads = |r: &Run| -> Vec<String> {
+        seen(r)
+            .into_iter()
+            .filter(|s| s.path.contains("/priority/search"))
+            .map(|s| s.path)
+            .collect()
+    };
+    // (no priorities, a page's size, more priorities) → the lines, the `startAt`s read
+    for (none, size, extra, lines, starts) in [
+        (true, 2, 0, 0, vec![0]),
+        (false, 3, 0, 3, vec![0]),
+        (false, 2, 0, 3, vec![0, 2]),
+        (false, 2, 1, 4, vec![0, 2]),
+        (
+            false,
+            2,
+            120,
+            123,
+            (0..62).map(|n| n * 2).collect::<Vec<_>>(),
+        ),
+    ] {
+        {
+            let mut j = r.jira.lock().unwrap();
+            j.no_priorities = none;
+            j.priority_page = Some(size);
+            j.extra_priorities = extra;
+        }
+        let before = reads(&r).len();
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &["jira", "meta", "--target", "ops-meta", "--kind", "priority"],
+        )
+        .await;
+        assert_eq!(code, 0, "{extra}: {err}");
+        let got: Vec<&str> = out.lines().filter(|l| l.starts_with("priority ")).collect();
+        assert_eq!(got.len(), lines, "{size} {extra}: {out}");
+        if extra > 0 {
+            assert_eq!(
+                got.last().copied(),
+                Some(format!("priority {} P{}", 99 + extra, extra - 1).as_str()),
+                "{out}"
+            );
+        }
+        let want: Vec<String> = starts
+            .iter()
+            .map(|s| format!("/rest/api/3/priority/search?startAt={s}&maxResults=100"))
+            .collect();
+        assert_eq!(reads(&r)[before..], want, "{size} {extra}");
+    }
+    // a Jira that never moves on: its first page, once more, and no more
+    {
+        let mut j = r.jira.lock().unwrap();
+        j.priority_page = Some(2);
+        j.extra_priorities = 0;
+        j.priority_stuck = true;
+    }
+    let before = reads(&r).len();
+    let (code, out, err) = sgw_agent(
+        &cli,
+        &["jira", "meta", "--target", "ops-meta", "--kind", "priority"],
+    )
+    .await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert_eq!(reads(&r).len() - before, 2);
+}
 
 /// #716: a Jira whose display language is Japanese. Task, Bug and Epic have untranslated names;
 /// Story (a Jira Software type) has one on Cloud only (#710). Bug has a status of its own.
@@ -5924,10 +6039,11 @@ fn lookups(r: &Run) -> Vec<Seen> {
 
 /// #714 review: the lookup is the target's condition first (by type id where the target
 /// narrows by type), then the ids, each once; Cloud asks for them reconciled. A Jira that
-/// answers more than was asked adds nothing; more than 100 related issues count the rest; a
+/// answers more than was asked adds nothing; #827: more than 50 related issues are looked up in
+/// batches, each read to its last page, none counted as outside; a
 /// target narrowed by type counts the other types. Cloud's raw body is the ADF, as JSON.
 #[tokio::test]
-async fn the_related_issues_lookup_is_the_target_s_and_bounded() {
+async fn the_related_issues_lookup_is_the_target_s_and_complete() {
     for cloud in [true, false] {
         let r = start_with(
             cloud,
@@ -6016,7 +6132,9 @@ async fn the_related_issues_lookup_is_the_target_s_and_bounded() {
             assert_eq!(v["type"], "doc");
         }
 
-        // 101 sub-tasks in the target: 100 looked up, one counted
+        // #827: 101 sub-tasks in the target: every one looked up, 50 to a search, none counted
+        // as outside the target; each search read to its last page when Jira gives fewer a
+        // page than asked: exactly one page, more pages, a last page that is full
         {
             let mut j = r.jira.lock().unwrap();
             let mut subs = Vec::new();
@@ -6029,28 +6147,135 @@ async fn the_related_issues_lookup_is_the_target_s_and_bounded() {
             let f = &mut j.issues.get_mut("OPS-3").unwrap()["fields"];
             f["subtasks"] = json!(subs);
         }
-        let (code, out, err) = sgw_agent(&cli, &show("ops", "OPS-3")).await;
-        assert_eq!(code, 0, "{err}");
-        let q = lookups(&r).pop().unwrap().body["jql"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let ids = q
-            .split("id in (")
-            .nth(1)
-            .unwrap()
-            .split(')')
-            .next()
-            .unwrap();
-        assert_eq!(ids.split(", ").count(), 100, "{q}");
-        assert!(q.contains("id in (1100, ") && !q.contains("1200"), "{q}");
-        assert_eq!(out.matches("\n- OPS-").count(), 100, "{out}");
-        assert!(
-            out.contains(
-                "\n- OPS-199 [Open] summary of OPS-199\n- 1 sub-task outside the target\n"
-            ),
-            "{out}"
-        );
+        let ids_of = |s: &Seen| -> Vec<String> {
+            s.body["jql"]
+                .as_str()
+                .unwrap()
+                .split("id in (")
+                .nth(1)
+                .unwrap()
+                .split(')')
+                .next()
+                .unwrap()
+                .split(", ")
+                .map(String::from)
+                .collect()
+        };
+        // (Jira's page, the pages each search of 50, 50 and 1 ids is read in)
+        for (page, pages) in [
+            (None, [1, 1, 1]),
+            (Some(50), [1, 1, 1]),
+            (Some(25), [2, 2, 1]),
+            (Some(20), [3, 3, 1]),
+        ] {
+            r.jira.lock().unwrap().lookup_page = page;
+            let before = lookups(&r).len();
+            let (code, out, err) = sgw_agent(&cli, &show("ops", "OPS-3")).await;
+            assert_eq!(code, 0, "{page:?}: {err}");
+            let sent = lookups(&r)[before..].to_vec();
+            assert_eq!(
+                sent.len(),
+                pages.iter().sum::<usize>(),
+                "{page:?}: {sent:?}"
+            );
+            let mut at = 0;
+            let mut all: Vec<String> = Vec::new();
+            for (b, n) in pages.iter().enumerate() {
+                let first = ids_of(&sent[at]);
+                assert_eq!(first.len(), if b < 2 { 50 } else { 1 }, "{page:?}");
+                for p in 0..*n {
+                    let s = &sent[at + p];
+                    // the same query, from where the page before ended
+                    assert_eq!(ids_of(s), first, "{page:?}");
+                    let step = page.unwrap_or(50) * p;
+                    if cloud {
+                        let want = (p > 0).then(|| json!(format!("p{step}")));
+                        assert_eq!(s.body.get("nextPageToken"), want.as_ref(), "{page:?}");
+                    } else {
+                        assert_eq!(s.body["startAt"], json!(step), "{page:?}");
+                    }
+                }
+                all.extend(first);
+                at += n;
+            }
+            let want: Vec<String> = (1100..1201).map(|n| n.to_string()).collect();
+            assert_eq!(all, want, "{page:?}");
+            assert_eq!(out.matches("\n- OPS-").count(), 101, "{page:?}: {out}");
+            assert!(
+                out.contains("\n- OPS-200 [Open] summary of OPS-200\n")
+                    && !out.contains("sub-task outside")
+                    && !out.contains("sub-tasks outside"),
+                "{page:?}: {out}"
+            );
+        }
+        r.jira.lock().unwrap().lookup_page = None;
+    }
+}
+
+/// #827: the issues the custom fields of a listed page name are looked up whatever their number,
+/// 50 keys to a search, each search read to its last page: an Epic Link to the 51st and later
+/// issue is named, not said to be outside the target, on Cloud and Data Center.
+#[tokio::test]
+async fn custom_field_issues_past_a_batch_are_looked_up() {
+    for cloud in [true, false] {
+        let r = custom_run(cloud, "").await;
+        {
+            let mut j = r.jira.lock().unwrap();
+            for n in 300..360u32 {
+                let key = format!("OPS-{n}");
+                let mut i = issue(n, &key, "Task", &[]);
+                i["fields"]["customfield_10014"] = json!(format!("OPS-{}", n + 100));
+                j.issues.insert(key, i);
+                let to = format!("OPS-{}", n + 100);
+                j.issues
+                    .insert(to.clone(), issue(n + 100, &to, "Task", &[]));
+            }
+        }
+        let cli = agent_cli(&r.f).await;
+        let keyed = |r: &Run| -> Vec<Seen> {
+            seen(r)
+                .into_iter()
+                .filter(|s| {
+                    s.body["jql"]
+                        .as_str()
+                        .is_some_and(|q| q.contains("issuekey in ("))
+                })
+                .collect()
+        };
+        for (page, sent) in [(None, 2), (Some(50), 2), (Some(20), 3 + 1)] {
+            r.jira.lock().unwrap().lookup_page = page;
+            let before = keyed(&r).len();
+            let (code, out, err) =
+                sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
+            assert_eq!(code, 0, "{err}");
+            let mut lookups = keyed(&r)[before..].to_vec();
+            assert_eq!(lookups.len(), sent, "{page:?}: {lookups:?}");
+            for n in 300..360 {
+                let line = format!("Epic Link: OPS-{} |", n + 100);
+                assert!(out.contains(&line), "{page:?}: {line}: {out}");
+            }
+            // every key once over the searches, 50 to a search; a later page the same query
+            lookups.dedup_by(|a, b| a.body["jql"] == b.body["jql"]);
+            let keys: Vec<usize> = lookups
+                .iter()
+                .map(|s| {
+                    s.body["jql"]
+                        .as_str()
+                        .unwrap()
+                        .split("issuekey in (")
+                        .nth(1)
+                        .unwrap()
+                        .split(')')
+                        .next()
+                        .unwrap()
+                        .split(", ")
+                        .count()
+                })
+                .collect();
+            assert_eq!(keys[0], 50, "{page:?}");
+            assert_eq!(keys.len(), 2, "{page:?}");
+            assert!(keys[1] > 10 && keys[1] <= 50, "{page:?}: {keys:?}");
+        }
     }
 }
 
