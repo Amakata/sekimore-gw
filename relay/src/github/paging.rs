@@ -13,9 +13,14 @@ use std::time::{Duration, Instant};
 
 /// Upstream pages one agent request may read while walking listings.
 pub const WALK_PAGES: u32 = 30;
-/// And for how long it may keep asking for more. The agent CLI gives up on the gateway after 60 s
-/// and one upstream request may take 30 s, so the last page still has time to arrive.
+/// And for how long it may start new ones. A request started inside it is cut off [`GRACE`] after
+/// it ([`Budget::time_left`]), so a walk is over within `WALK_TIME + GRACE` = 30 s of the budget
+/// being made — well inside the 60 s the agent CLI waits for the gateway, whatever GitHub's pace.
 pub const WALK_TIME: Duration = Duration::from_secs(20);
+/// How long the last request of a walk may still take once [`WALK_TIME`] has run out.
+pub const GRACE: Duration = Duration::from_secs(10);
+/// The longest any one upstream request waits, as the client's own timeout does.
+const REQUEST_MAX: Duration = Duration::from_secs(30);
 /// #827: `pr diff --path` looks for its file through the whole pull request. GitHub lists at most
 /// 3000 files, 30 a page here ([`super::PR_FILES_PER_PAGE`]), so this covers all of them; the
 /// clock still stops it.
@@ -44,6 +49,26 @@ impl Budget {
     /// [`WALK_PAGES`] pages within [`WALK_TIME`].
     pub fn standard() -> Self {
         Budget::new(WALK_PAGES, WALK_TIME)
+    }
+
+    /// Another count of `pages` on the same clock: for a request that walks several lists, each
+    /// of which may take a list's pages, and all of which end when the request's time does.
+    pub fn sharing_clock(&self, pages: u32) -> Self {
+        Budget {
+            pages: AtomicU32::new(pages),
+            total: pages,
+            deadline: self.deadline,
+            time: self.time,
+        }
+    }
+
+    /// How long a request this budget allows may take: until [`GRACE`] past the deadline, and
+    /// never more than an upstream request waits anyway. At least a second, so a request made
+    /// right at the end still has a chance to answer.
+    pub fn time_left(&self) -> Duration {
+        (self.deadline + GRACE)
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_secs(1), REQUEST_MAX)
     }
 
     /// One more upstream page, or false when the count or the time is spent.
@@ -85,6 +110,13 @@ pub struct PageCursor {
 const PAGE_MAX: u32 = 1_000_000;
 
 impl PageCursor {
+    /// A cursor as the relay wrote it for a listing read at most `per_page_max` a page, or None
+    /// for anything else. A larger page than the listing's would undo what keeps one answer under
+    /// the response cap (#730).
+    pub fn parse_within(s: &str, per_page_max: u32) -> Option<Self> {
+        Self::parse(s).filter(|c| c.per_page <= per_page_max)
+    }
+
     /// A cursor as the relay wrote it, or None for anything else.
     pub fn parse(s: &str) -> Option<Self> {
         let mut it = s.trim().split('.');
@@ -265,5 +297,24 @@ mod tests {
     fn the_budget_runs_out_by_time() {
         let b = Budget::new(100, Duration::ZERO);
         assert!(!b.take());
+        // and a request still made then is cut off soon after
+        assert!(b.time_left() <= GRACE);
+        let shared = b.sharing_clock(5);
+        assert!(!shared.take());
+    }
+
+    #[test]
+    fn a_request_waits_no_longer_than_the_walk_has_left() {
+        let b = Budget::new(1, Duration::from_secs(5));
+        assert!(b.time_left() <= Duration::from_secs(5) + GRACE);
+        let long = Budget::new(1, Duration::from_secs(600));
+        assert_eq!(long.time_left(), REQUEST_MAX);
+    }
+
+    #[test]
+    fn a_cursor_with_a_page_larger_than_the_listings_is_refused() {
+        assert!(PageCursor::parse_within("2.0.30", 30).is_some());
+        assert!(PageCursor::parse_within("2.0.31", 30).is_none());
+        assert!(PageCursor::parse_within("2.0.100", 30).is_none());
     }
 }

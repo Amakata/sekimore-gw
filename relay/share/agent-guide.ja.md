@@ -54,6 +54,7 @@ sekimore pr diff --number N [--path p]                        [pr:read]  差分�
                                                               #   その行番号を pr review --comment に渡す
                                                               #   続きは --before <前ページの end>
 sekimore pr list [--state open]                               [pr:read]  番号、状態、タイトル、作成者、ブランチ。担当者がいれば担当者も
+                                                              #   1 ページ（--limit 件）。最後の行に出る --after <cursor> で次のページ、--all で全ページ
                                                               #   続けてマイルストーン、レビュー依頼先、approved / changes requested
                                                               #   --milestone T|none --assignee A|none --author A --labels a,b
                                                               #   --review-requested A --draft|--no-draft --since YYYY-MM-DD

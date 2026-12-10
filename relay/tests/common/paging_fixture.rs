@@ -5,7 +5,10 @@
 //! counted by its id: run `7_000_000 + k` has k jobs.
 //!
 //! - `Paged/m<n>`: its issue listing mixes pull requests in, every third item, as GitHub's does.
+//! - `Paged/p<n>`: its issue listing is all pull requests.
 //! - `Paged/f<n>`: the last check run failed.
+//! - `Paged/s<n>`: its commit statuses come without a `Link` header, so only the count
+//!   (`total_count`) says there are more than the first page.
 //!
 //! Page-numbered listings are [`super::rest_page`]'s: `per_page` (default 30, at most 100), a
 //! `Link` header with `next`/`last`/`prev`/`first`, none when one page holds them all.
@@ -14,6 +17,101 @@
 
 use hyper::StatusCode;
 use serde_json::{json, Value};
+
+/// #827: the board whose items run past what one `--all` request reads: 2500 items, a Status of
+/// Todo or Done by turns.
+pub const BIG_BOARD: &str = "PVT_big";
+pub const BIG_BOARD_ITEMS: u64 = 2500;
+
+/// #827: GraphQL, as GitHub pages a connection: `first` and `after`, `pageInfo { hasNextPage
+/// endCursor }`, and each node's own cursor under `edges`. A cursor here is `<prefix>_<k>`, "after
+/// the k-th".
+///
+/// - `pullRequests` of `Paged/n<n>`: pull requests #n down to #1 (newest first, by creation and
+///   by update alike). Even numbers carry the label `even`; #1 alone carries `rare`.
+/// - the items of [`BIG_BOARD`].
+pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
+    if path != "/api/graphql" {
+        return None;
+    }
+    let query = body.get("query")?.as_str()?;
+    let var = |k: &str| body.pointer(&format!("/variables/{k}"));
+    let first = var("first").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let after = |prefix: &str| -> usize {
+        var("after")
+            .and_then(Value::as_str)
+            .and_then(|c| c.strip_prefix(prefix)?.parse().ok())
+            .unwrap_or(0)
+    };
+    if query.contains("pullRequests(") {
+        let owner = var("owner")?.as_str()?;
+        let name = var("name")?.as_str()?;
+        if owner != "Paged" {
+            return None;
+        }
+        let n: usize = name.strip_prefix('n')?.parse().ok()?;
+        let from = after("P_");
+        let to = (from + first.min(100)).min(n);
+        let nodes: Vec<Value> = (from..to)
+            .map(|k| {
+                let number = (n - k) as u64;
+                let mut labels = Vec::new();
+                if number % 2 == 0 {
+                    labels.push(json!({"name": "even"}));
+                }
+                if number == 1 {
+                    labels.push(json!({"name": "rare"}));
+                }
+                json!({"number": number, "url": format!("https://github.example/pr/{number}"),
+                    "title": format!("pr {number}"), "state": "OPEN", "isDraft": false,
+                    "author": {"__typename": "User", "login": "alice"},
+                    "headRefName": format!("sekimore/{number}"), "baseRefName": "main",
+                    "reviewDecision": null, "assignees": {"nodes": []},
+                    "labels": {"nodes": labels}, "milestone": null,
+                    "reviewRequests": {"nodes": []}, "updatedAt": stamp(number)})
+            })
+            .collect();
+        let edges: Vec<Value> = (from + 1..=to)
+            .map(|k| json!({"cursor": format!("P_{k}")}))
+            .collect();
+        return Some((
+            StatusCode::OK,
+            json!({"data": {"repository": {"pullRequests": {
+                "pageInfo": {"hasNextPage": to < n, "endCursor": format!("P_{to}")},
+                "edges": edges, "nodes": nodes}}}}),
+        ));
+    }
+    if query.contains("items(first:$first,after:$after)")
+        && var("project").and_then(Value::as_str) == Some(BIG_BOARD)
+    {
+        let n = BIG_BOARD_ITEMS as usize;
+        let from = after("I_");
+        let to = (from + first.min(100)).min(n);
+        let nodes: Vec<Value> = (from..to)
+            .map(|k| {
+                let number = k as u64 + 1;
+                let status = if number % 2 == 0 { "Done" } else { "Todo" };
+                json!({"id": format!("PVTI_big{number}"), "type": "ISSUE",
+                    "updatedAt": stamp(number),
+                    "content": {"number": number, "title": format!("item {number}"),
+                        "repository": {"nameWithOwner": "LibOrg/awesome-lib"},
+                        "issueState": "OPEN", "updatedAt": stamp(number),
+                        "assignees": {"nodes": []}, "milestone": null, "labels": {"nodes": []}},
+                    "fieldValues": {"nodes": [
+                        {"__typename": "ProjectV2ItemFieldSingleSelectValue", "name": status,
+                         "field": {"name": "Status"}}]}})
+            })
+            .collect();
+        return Some((
+            StatusCode::OK,
+            json!({"data": {"node": {"title": "Big", "items": {
+                "totalCount": n,
+                "pageInfo": {"hasNextPage": to < n, "endCursor": format!("I_{to}")},
+                "nodes": nodes}}}}),
+        ));
+    }
+    None
+}
 
 /// The length a `Paged/<kind><n>` repository's listings have, and its kind.
 fn paged_repo(path: &str) -> Option<(char, u64, &str)> {
@@ -74,7 +172,7 @@ pub fn serve(method: &str, raw: &str) -> Option<(StatusCode, Value, Option<Strin
     match (method, tail) {
         ("GET", "issues") => ok(page(
             (1..=n)
-                .map(|i| issue(i, kind == 'm' && i % 3 == 0))
+                .map(|i| issue(i, kind == 'p' || (kind == 'm' && i % 3 == 0)))
                 .collect(),
         )),
         ("GET", "releases") => ok(page(
@@ -176,7 +274,7 @@ pub fn serve(method: &str, raw: &str) -> Option<(StatusCode, Value, Option<Strin
             ok((
                 json!({"state": "success", "sha": "feedface", "total_count": total,
                     "statuses": items}),
-                link,
+                link.filter(|_| kind != 's'),
             ))
         }
         ("GET", "actions/runs") => wrapped(

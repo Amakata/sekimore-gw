@@ -16,10 +16,10 @@ use url::Url;
 use super::{Answer, ForgeRelay, Grant, OpenPrError, OpenedPr, Query, ReleaseRef, Resolved};
 use crate::api::types::{ApiRequest, ApiResponse, CommentPage, ListPage};
 use crate::api::ApiError;
-use crate::github::paging::{self, PageCursor};
+use crate::github::paging::{self, Budget, PageCursor};
 use crate::github::{
     since_timestamp, CiLogPage, CommentItem, CommentWindow, GhError, GitHub, ListFilter,
-    MilestoneFilter, SecurityAlert, COMMENTS_MAX,
+    MilestoneFilter, SecurityAlert, COMMENTS_MAX, LIST_PAGE, PR_FILES_PER_PAGE, SEARCH_SERVES,
 };
 use crate::policy::{Action, Resource};
 
@@ -177,7 +177,7 @@ impl ForgeRelay for GitHubRelay {
             "/project/list" => project_list(gh, g, req, resolved).await,
             "/project/fields" => project_fields(gh, g, req, resolved).await,
             "/search/issues" => search_issues(gh, g, req, resolved).await,
-            "/repo/vocabulary" => repo_vocabulary(gh, g, req).await,
+            "/repo/vocabulary" => repo_vocabulary(gh, g).await,
             "/release/create" => release_create(gh, g, req).await,
             "/release/view" => release_view(gh, g, req).await,
             "/release/list" => release_list(gh, g, req).await,
@@ -290,12 +290,15 @@ fn limit_or(first: u32, default: u32) -> u32 {
 }
 
 /// #827: the cursor `--after` carried, read the way the relay writes one; None for the first page.
-fn page_cursor(req: &ApiRequest) -> Result<Option<PageCursor>, ApiError> {
+///
+/// A page larger than `per_page_max`, the listing's own, is no cursor the relay wrote: it would
+/// undo what keeps one answer under the response cap.
+fn page_cursor(req: &ApiRequest, per_page_max: usize) -> Result<Option<PageCursor>, ApiError> {
     let after = req.after.trim();
     if after.is_empty() {
         return Ok(None);
     }
-    PageCursor::parse(after)
+    PageCursor::parse_within(after, per_page_max as u32)
         .map(Some)
         .ok_or_else(|| bad(paging::BAD_CURSOR))
 }
@@ -798,7 +801,7 @@ async fn pr_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResp
 /// #173: which files a pull request touches, and how much moved in each.
 async fn pr_files(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let (files, next) = gh
-        .pull_request_files(g, req.number, page_cursor(req)?)
+        .pull_request_files(g, req.number, page_cursor(req, PR_FILES_PER_PAGE as usize)?)
         .await?;
     let (add, del): (u64, u64) = files
         .iter()
@@ -874,12 +877,14 @@ async fn pr_diff(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 
 async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
-    let f = list_filter(gh, g, req).await?;
     let after = req.after.trim();
     // #827: a GraphQL cursor, which goes to GitHub only as a variable; anything else is not one
     if after.len() > 512 || !after.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(bad(paging::BAD_CURSOR));
     }
+    // #827: one clock for the milestone lookup and the listing
+    let clock = Budget::standard();
+    let f = list_filter(gh, g, req, &clock.sharing_clock(paging::WALK_PAGES)).await?;
     let page = gh
         .list_pull_requests(
             g,
@@ -892,6 +897,7 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
             &f,
             limit_or(req.first, 20),
             (!after.is_empty()).then_some(after),
+            &clock,
         )
         .await?;
     let prs = page.items;
@@ -945,7 +951,14 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 
 /// #652: the filters of `issue list` / `pr list`, with a milestone title found by its number.
 /// A title the repository does not have is the caller's mistake, not an unfiltered listing.
-async fn list_filter(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ListFilter, ApiError> {
+///
+/// #827: a milestone by title is looked up within `budget`, the request's.
+async fn list_filter(
+    gh: &GitHub,
+    g: &Grant,
+    req: &ApiRequest,
+    budget: &Budget,
+) -> Result<ListFilter, ApiError> {
     let since = if req.since.is_empty() {
         String::new()
     } else {
@@ -960,7 +973,7 @@ async fn list_filter(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ListFil
             "none" => MilestoneFilter::None,
             title => {
                 let m = gh
-                    .find_milestone(g, title)
+                    .find_milestone(g, title, budget)
                     .await?
                     .ok_or_else(|| no_such_milestone(title, g))?;
                 MilestoneFilter::Is {
@@ -1121,10 +1134,12 @@ async fn issue_comments(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiR
 
 async fn issue_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
-    let f = list_filter(gh, g, req).await?;
-    let from = page_cursor(req)?;
+    let from = page_cursor(req, LIST_PAGE)?;
+    // #827: one clock for the milestone lookup and the listing
+    let clock = Budget::standard();
+    let f = list_filter(gh, g, req, &clock.sharing_clock(paging::WALK_PAGES)).await?;
     let issues = gh
-        .list_issues(g, state, &f, limit_or(req.first, 20), from)
+        .list_issues(g, state, &f, limit_or(req.first, 20), from, &clock)
         .await?;
     let shows_updated = shows_updated(req);
     let lines = issues
@@ -1376,7 +1391,7 @@ async fn issue_milestone(
         (None, format!("cleared the milestone of #{}", req.number))
     } else {
         let m = gh
-            .find_milestone(g, &req.milestone)
+            .find_milestone(g, &req.milestone, &Budget::standard())
             .await?
             .ok_or_else(|| no_such_milestone(&req.milestone, g))?;
         (
@@ -1395,7 +1410,7 @@ async fn issue_milestone(
 /// #652: the repository's milestones, with how far along each is.
 async fn milestone_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
-    let from = page_cursor(req)?;
+    let from = page_cursor(req, LIST_PAGE)?;
     let ms = gh
         .list_milestones(g, state, limit_or(req.first, 30), from)
         .await?;
@@ -1686,7 +1701,7 @@ async fn search_issues(
     r: &Resolved,
 ) -> Result<ApiResponse, ApiError> {
     let limit = if req.first == 0 { 20 } else { req.first };
-    let from = page_cursor(req)?;
+    let from = page_cursor(req, LIST_PAGE)?;
     let hits = gh
         .search_issues(g, &r.repos, &req.query, limit, from)
         .await?;
@@ -1713,7 +1728,7 @@ async fn search_issues(
     let (mut msg, page) = page_of(lines, "no match in this project".to_string(), hits.next);
     // #827: GitHub's search answers with its first 1000 results and names no page past them.
     // Said, so the end of what it serves is not taken for the end of what matches
-    if let Some(total) = hits.total.filter(|t| last && *t > SEARCH_SERVES) {
+    if let Some(total) = hits.total.filter(|t| last && *t > SEARCH_SERVES as u64) {
         msg.push_str(&format!(
             "\n(GitHub's search serves the first {SEARCH_SERVES} of its {total} results; \
              narrow the query for the rest)"
@@ -1727,18 +1742,10 @@ async fn search_issues(
     })
 }
 
-/// #827: how many results GitHub's search serves at most, whatever the page.
-const SEARCH_SERVES: u64 = 1000;
-
 /// 0.2.9: the labels, assignees and milestones a repository defines, so `issue label` and
 /// `issue assign` can use a value that exists instead of guessing at one.
-async fn repo_vocabulary(
-    gh: &GitHub,
-    g: &Grant,
-    req: &ApiRequest,
-) -> Result<ApiResponse, ApiError> {
-    let limit = if req.first == 0 { 100 } else { req.first };
-    let raw = gh.repo_vocabulary(g, limit).await?;
+async fn repo_vocabulary(gh: &GitHub, g: &Grant) -> Result<ApiResponse, ApiError> {
+    let raw = gh.repo_vocabulary(g).await?;
     let line = |key: &str| {
         // #827: a list that could not be read says so; "(none)" would read as a repository
         // without any, and an agent creates the label it was not shown
@@ -1820,7 +1827,7 @@ async fn release_view(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRes
 
 async fn release_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let limit = if req.first == 0 { 20 } else { req.first };
-    let from = page_cursor(req)?;
+    let from = page_cursor(req, LIST_PAGE)?;
     let rels = gh.list_releases(g, limit, from).await?;
     let lines = rels
         .items

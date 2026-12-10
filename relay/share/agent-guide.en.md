@@ -54,6 +54,7 @@ sekimore pr diff --number N [--path p]                        [pr:read]  one fil
                                                               #   pass these numbers to pr review --comment
                                                               #   --before <previous end> for the rest
 sekimore pr list [--state open]                               [pr:read]  number, state, title, author, branches; assignees when it has any
+                                                              #   one page (--limit); the last line names --after <cursor>; --all reads every page
                                                               #   then milestone, review requested, approved / changes requested
                                                               #   --milestone T|none --assignee A|none --author A --labels a,b
                                                               #   --review-requested A --draft|--no-draft --since YYYY-MM-DD

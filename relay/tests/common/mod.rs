@@ -102,6 +102,8 @@ pub async fn mock_github() -> (Url, Recorder) {
                             (StatusCode::UNAUTHORIZED, BAD_CREDENTIALS.to_string())
                         } else if wants_sha && path.contains("/commits/") {
                             (StatusCode::OK, RESOLVED_SHA.to_string())
+                        } else if let Some((status, json)) = paging_fixture::graphql(&path, &body) {
+                            (status, json.to_string())
                         } else if let Some((status, json, l)) =
                             paging_fixture::serve(&method, &path)
                         {
@@ -1491,13 +1493,27 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         }
         let asks_for_fields = query.contains(" fields(first:");
         if asks_for_fields {
+            // #827: paged by `first` / `after` as GitHub pages a connection
+            let all = [
+                serde_json::json!({"id": "PVTF_status", "name": "Status", "dataType": "SINGLE_SELECT",
+                 "options": [{"id": "OPT_todo", "name": "Todo"}, {"id": "OPT_done", "name": "Done"}]}),
+                serde_json::json!({"id": "PVTF_text", "name": "Notes", "dataType": "TEXT"}),
+            ];
+            let first = body
+                .pointer("/variables/first")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50) as usize;
+            let from: usize = body
+                .pointer("/variables/after")
+                .and_then(|v| v.as_str())
+                .and_then(|c| c.strip_prefix("F_")?.parse().ok())
+                .unwrap_or(0);
+            let to = (from + first).min(all.len());
             return (
                 StatusCode::OK,
-                serde_json::json!({"data": {"node": {"title": "Board", "fields": {"nodes": [
-                    {"id": "PVTF_status", "name": "Status", "dataType": "SINGLE_SELECT",
-                     "options": [{"id": "OPT_todo", "name": "Todo"}, {"id": "OPT_done", "name": "Done"}]},
-                    {"id": "PVTF_text", "name": "Notes", "dataType": "TEXT"}
-                ]}}}}),
+                serde_json::json!({"data": {"node": {"title": "Board", "fields": {
+                    "pageInfo": {"hasNextPage": to < all.len(), "endCursor": format!("F_{to}")},
+                    "nodes": all[from..to]}}}}),
             );
         }
         // #344: a board read page by page. Three items, two to a page: the first page ends at
