@@ -197,26 +197,7 @@ impl Mock {
             .chain(stray.iter())
             .skip(start)
             .take(limit)
-            .map(|a| {
-                let status = if a.name == "old.txt" { "archived" } else { "current" };
-                let size = a.said.unwrap_or(a.bytes.len());
-                match dep {
-                    Dep::Cloud => json!({
-                        "id": a.id, "status": status, "title": a.name, "mediaType": a.media,
-                        "fileSize": size, "pageId": a.page,
-                        "version": {"createdAt": "2026-12-01T00:00:00.000Z", "authorId": "someone"},
-                        "downloadLink": format!("/download/attachments/{}/{}?version=1&api=v2", a.page, a.name)
-                    }),
-                    Dep::DataCenter => json!({
-                        "id": a.id, "type": "attachment", "status": status, "title": a.name,
-                        "metadata": {"mediaType": a.media},
-                        "extensions": {"mediaType": a.media, "fileSize": size},
-                        "version": {"when": "2026-12-01T00:00:00.000Z", "by": self.user("someone")},
-                        "container": {"id": a.page, "type": "page"},
-                        "_links": {"download": format!("/download/attachments/{}/{}?version=1", a.page, a.name)}
-                    }),
-                }
-            })
+            .map(|a| self.att_json(dep, a))
             .collect();
         let mut links = json!({});
         if start + limit < all.len() {
@@ -235,6 +216,32 @@ impl Mock {
             200,
             json!({"results": results, "start": start, "limit": limit, "size": results.len(), "_links": links}),
         )
+    }
+
+    /// #685: an attachment as each deployment gives it
+    fn att_json(&self, dep: Dep, a: &MockAtt) -> Value {
+        let status = if a.name == "old.txt" {
+            "archived"
+        } else {
+            "current"
+        };
+        let size = a.said.unwrap_or(a.bytes.len());
+        match dep {
+            Dep::Cloud => json!({
+                "id": a.id, "status": status, "title": a.name, "mediaType": a.media,
+                "fileSize": size, "pageId": a.page,
+                "version": {"createdAt": "2026-12-01T00:00:00.000Z", "authorId": "someone"},
+                "downloadLink": format!("/download/attachments/{}/{}?version=1&api=v2", a.page, a.name)
+            }),
+            Dep::DataCenter => json!({
+                "id": a.id, "type": "attachment", "status": status, "title": a.name,
+                "metadata": {"mediaType": a.media},
+                "extensions": {"mediaType": a.media, "fileSize": size},
+                "version": {"when": "2026-12-01T00:00:00.000Z", "by": self.user("someone")},
+                "container": {"id": a.page, "type": "page"},
+                "_links": {"download": format!("/download/attachments/{}/{}?version=1", a.page, a.name)}
+            }),
+        }
     }
 
     /// #685: a download: the bytes, a redirect, or a 404
@@ -589,6 +596,19 @@ fn answer(
         }
         // #827: as remembered: the nearest `limit` (25 when not asked), the topmost first, and no
         // link to the rest: those are the topmost one's ancestors
+        // #827: an attachment by its id
+        (Dep::Cloud, "GET", ["wiki", "api", "v2", "attachments", id]) => {
+            match m.atts.iter().find(|a| a.id == *id) {
+                Some(a) => (200, m.att_json(dep, a)),
+                None => (404, json!({"errors": [{"status": 404}]})),
+            }
+        }
+        (Dep::DataCenter, "GET", ["rest", "api", "content", id])
+            if m.atts.iter().any(|a| a.id == *id) =>
+        {
+            let a = m.atts.iter().find(|a| a.id == *id).unwrap();
+            (200, m.att_json(dep, a))
+        }
         (Dep::Cloud, "GET", ["wiki", "api", "v2", "pages", id, "ancestors"]) => {
             let all = m.ancestors(id);
             let limit: usize = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(25);

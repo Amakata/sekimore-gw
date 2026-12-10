@@ -392,7 +392,9 @@ impl<'a> Api<'a> {
                 .await?;
             page.space = s["key"].as_str().map(String::from);
         }
-        page.ancestors = self.cloud_ancestors(id).await?;
+        page.ancestors = self
+            .cloud_ancestors(id, id_of(&v["parentId"]).as_deref())
+            .await?;
         page.labels = self.cloud_labels(id).await?;
         Ok(Some(page))
     }
@@ -402,7 +404,14 @@ impl<'a> Api<'a> {
     /// is read on from its topmost page, whose ancestors go before it, to the space's top.
     /// `None` (left without a place) when an answer is not one this can read: a next link, an
     /// entry without an id, a page seen twice.
-    async fn cloud_ancestors(&self, id: &str) -> Result<Option<Vec<String>>, WireError> {
+    ///
+    /// The first answer's nearest ancestor has to be the page's own `parentId` (when it has one),
+    /// else the answer is not this page's place.
+    async fn cloud_ancestors(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<Vec<String>>, WireError> {
         let mut out: Vec<String> = Vec::new();
         let mut from = id.to_string();
         for _ in 0..ANCESTOR_CALLS {
@@ -425,6 +434,9 @@ impl<'a> Api<'a> {
                 return Ok(None);
             };
             if above.iter().any(|x| *x == id || out.contains(x)) {
+                return Ok(None);
+            }
+            if from == id && parent.is_some() && above.last().map(String::as_str) != parent {
                 return Ok(None);
             }
             let full = above.len() >= ANCESTORS_PAGE;
@@ -970,6 +982,31 @@ impl Api<'_> {
             Deployment::DataCenter => next_start(&v),
         };
         Ok(Some(Attachments { list, next }))
+    }
+
+    /// #827: page `page`'s attachment `att`, read by its id: `None` when there is none, or it
+    /// is not said to be that page's (its page is required here, not only checked when given).
+    pub async fn attachment(&self, page: &str, att: &str) -> Result<Option<Listed>, WireError> {
+        let path = match self.deployment {
+            Deployment::Cloud => format!("/wiki/api/v2/attachments/{}", enc(att)),
+            Deployment::DataCenter => {
+                format!("/rest/api/content/{}?expand=version,container", enc(att))
+            }
+        };
+        let (status, v) = self.send(Method::GET, &path, None).await?;
+        match status {
+            200..=299 => {}
+            400 | 404 => return Ok(None),
+            s => return Err(refused(s, &format!("an attachment of page {page}"))),
+        }
+        let (of, listed) = match self.deployment {
+            Deployment::Cloud => (
+                v["pageId"].as_str().map(String::from),
+                cloud_attachment(&v, page),
+            ),
+            Deployment::DataCenter => (id_of(&v["container"]["id"]), v1_attachment(&v, page)),
+        };
+        Ok(listed.filter(|a| of.as_deref() == Some(page) && a.id == att))
     }
 
     /// #685: the bytes of page `page`'s attachment `name`, up to `max`. The path is made from the

@@ -4357,7 +4357,8 @@ async fn a_parent_outside_the_target_is_counted_and_a_refused_lookup_counts_all(
             .iter()
             .any(|s| s.method == "POST"));
 
-        // the lookup refused (a query Jira does not take): all counted
+        // the lookup refused (a query Jira does not take): #827 all said to be not looked up,
+        // never outside the target
         r.jira.lock().unwrap().refuse_lookup = true;
         let (code, out, err) = sgw_agent(
             &cli,
@@ -4368,9 +4369,10 @@ async fn a_parent_outside_the_target_is_counted_and_a_refused_lookup_counts_all(
         .await;
         assert_eq!(code, 0, "{err}");
         assert!(
-            out.contains("\nparent: an issue outside the target\n")
-                && out.contains("- 2 sub-tasks outside the target\n")
-                && out.contains("- 3 links to issues outside the target\n")
+            out.contains("\nparent: an issue not looked up (more than one call looks up)\n")
+                && out.contains("- 2 sub-tasks not looked up (more than one call looks up): issue search --jql 'parent = OPS-1'\n")
+                && out.contains("- 3 links to issues not looked up (more than one call looks up): issue search --jql 'issue in linkedIssues(OPS-1)'\n")
+                && !out.contains("outside the target")
                 && !out.contains("OPS-4")
                 && !out.contains("OPS-3 ["),
             "{out}"
@@ -6300,17 +6302,60 @@ async fn custom_field_issues_past_a_batch_are_looked_up() {
             assert_eq!(keys.len(), 2, "{page:?}");
             assert!(keys[1] > 10 && keys[1] <= 50, "{page:?}: {keys:?}");
         }
-        // more than one call's 20 requests (Jira giving 2 a page): refused with what to do,
-        // none said to be outside
+        // more than one call's 20 requests (Jira giving 2 a page): the rest not looked up,
+        // said so; none said to be outside (OPS-3's Epic Link is another project's: outside)
         r.jira.lock().unwrap().lookup_page = Some(2);
         let (code, out, err) =
             sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
-        assert_ne!(code, 0, "{out}");
+        assert_eq!(code, 0, "{err}");
+        let mut unread = 0;
+        for n in 300..360 {
+            let line = out
+                .lines()
+                .find(|l| l.starts_with(&format!("OPS-{n} ")))
+                .unwrap_or_else(|| panic!("OPS-{n}: {out}"));
+            if line.contains("Epic Link: an issue not looked up (more than one call looks up) |") {
+                unread += 1;
+            } else {
+                assert!(
+                    line.contains(&format!("Epic Link: OPS-{} |", n + 100)),
+                    "{line}"
+                );
+            }
+        }
+        assert!(unread > 0, "{out}");
+        r.jira.lock().unwrap().lookup_page = None;
+
+        // #827 review: a key Jira does not have among them (a deleted epic) refuses the query;
+        // asked again without it, the others are shown, in list and show
+        {
+            let mut j = r.jira.lock().unwrap();
+            j.issues.get_mut("OPS-300").unwrap()["fields"]["customfield_10014"] = json!("OPS-999");
+        }
+        let before = keyed(&r).len();
+        let (code, out, err) =
+            sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-cf"]).await;
+        assert_eq!(code, 0, "{err}");
+        for n in 301..360 {
+            assert!(
+                out.contains(&format!("Epic Link: OPS-{} |", n + 100)),
+                "{n}: {out}"
+            );
+        }
+        assert!(!out.contains("not looked up"), "{out}");
+        // the first batch refused, then asked without OPS-999; the second batch
+        assert_eq!(keyed(&r).len() - before, 3, "{:?}", &keyed(&r)[before..]);
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira", "issue", "show", "--target", "ops-cf", "--key", "OPS-300",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
         assert!(
-            err.contains(
-                "more than one call looks up (20 requests); list fewer at a time (--limit)"
-            ),
-            "{err}"
+            out.contains("Epic Link: an issue outside the target"),
+            "{out}"
         );
     }
 }

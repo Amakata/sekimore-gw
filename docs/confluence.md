@@ -249,7 +249,7 @@ shows its title and id; any other (outside or excluded, in another space, a blog
 or whose lookup failed) shows its link text and `(page outside the target)`, with nothing of its
 title, id or address. A file of such a page is `(a file of a page outside the target)`. The
 lookups stop after 30 seconds or 200 pages, or when Confluence asks to slow down (429): a page not looked up
-then shows `(page not looked up)`, with nothing of it either. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
+then shows `(page not looked up)`, with nothing of it either; `--format raw` has every link as the page writes it. In plain text the same: a page inside shows its title. `raw` is the storage as it is.
 
 Macros described by an allowlist of their parameters, in Markdown and text:
 

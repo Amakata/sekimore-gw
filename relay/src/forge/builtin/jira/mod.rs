@@ -800,8 +800,9 @@ impl<'a> Api<'a> {
             let mut out: Vec<Value> = Vec::new();
             let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
             let mut start = 0;
-            // #827: every page, to the last; a page that brings nothing ends it too
-            loop {
+            // #827: every page, to the last; a page that brings nothing ends it too; a safety on
+            // the pages, said as such
+            for _ in 0..PRIORITY_PAGES {
                 let (status, v) = self
                     .send(
                         Method::GET,
@@ -828,6 +829,12 @@ impl<'a> Api<'a> {
                     return Ok(out);
                 }
                 start += got;
+            }
+            if !out.is_empty() {
+                return Err(err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("Jira's priorities did not end within {PRIORITY_PAGES} pages; report it to a human"),
+                ));
             }
         }
         let v = self
@@ -1172,6 +1179,9 @@ fn custom_json(custom: &[(fields::Field, fields::Shown)], instead: &Instead<'_>)
                 if sh.outside > 0 {
                     v["outside_target"] = json!(sh.outside);
                 }
+                if sh.unread > 0 {
+                    v["not_looked_up"] = json!(sh.unread);
+                }
                 v
             })
             .collect(),
@@ -1180,12 +1190,43 @@ fn custom_json(custom: &[(fields::Field, fields::Shown)], instead: &Instead<'_>)
 
 /// #720: the target's custom fields of `issue`, shown; an issue key a value names is shown only
 /// when it is among `inside`.
+/// #827: the issue keys the custom fields name, looked up: those in the target, and those not
+/// looked up within one call's requests
+#[derive(Debug, Default)]
+struct Looked {
+    inside: Vec<String>,
+    unread: Vec<String>,
+}
+
+/// #827: the keys a 400 of Jira's says it does not have (as remembered: "An issue with key
+/// 'OPS-9' does not exist for field 'issuekey'.")
+fn missing_keys(v: &Value) -> Vec<String> {
+    v["errorMessages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|m| m.contains("does not exist"))
+        .filter_map(|m| m.split('\'').nth(1))
+        .filter(|k| valid_issue_key(k))
+        .map(String::from)
+        .collect()
+}
+
 fn custom_of(
     issue: &Value,
     read: &[fields::Field],
-    inside: &[String],
+    looked: &Looked,
 ) -> Vec<(fields::Field, fields::Shown)> {
-    let is_in = |k: &str| inside.iter().any(|x| x == k);
+    let is_in = |k: &str| {
+        if looked.inside.iter().any(|x| x == k) {
+            Some(true)
+        } else if looked.unread.iter().any(|x| x == k) {
+            None
+        } else {
+            Some(false)
+        }
+    };
     read.iter()
         .map(|f| {
             let v = &issue["fields"][f.id.as_str()];
@@ -1253,8 +1294,19 @@ async fn search_every_page(
             page.into_iter()
                 .filter(|i| ids.insert(s(i, &["id"]).to_string())),
         );
-        if out.len() == before || out.iter().filter(|i| asked(i)).count() >= most {
+        if out.iter().filter(|i| asked(i)).count() >= most {
             return Ok((out, None, true));
+        }
+        // a page that brings nothing new: the end when it says so, else a Jira that does not
+        // move on, and what it did not give is not looked up
+        if out.len() == before {
+            let last = if api.cloud {
+                v["isLast"].as_bool() == Some(true)
+                    || v["nextPageToken"].as_str().is_none_or(str::is_empty)
+            } else {
+                start.saturating_add(got) >= v["total"].as_i64().unwrap_or(0)
+            };
+            return Ok((out, None, last));
         }
         if api.cloud {
             match v["nextPageToken"].as_str().filter(|t| !t.is_empty()) {
@@ -1613,6 +1665,8 @@ const LOOKUP_BATCH: usize = 50;
 /// #827: the most requests one call's lookups make (searches, and issues read alone), a safety
 /// on its time: what is past them is said to be not looked up, never outside the target
 const LOOKUP_REQUESTS: usize = 20;
+/// #827: the most pages of Cloud's priorities read, a safety; past it the call fails, saying so
+const PRIORITY_PAGES: usize = 500;
 
 /// #714: what `issue show` prints its bodies as.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2185,16 +2239,17 @@ impl Jira {
     /// #720: of `keys`, those of issues in the target, by key: a search under the target's
     /// condition, each answer held to its rule here too. A key of another project is not looked
     /// up. #827: every key of the target's project is, [`LOOKUP_BATCH`] to a query, each query
-    /// read to its last page, within [`LOOKUP_REQUESTS`]: more is refused, with what to do,
-    /// rather than any of them said to be outside. A search Jira refuses finds none of its
-    /// batch: those issues are counted as outside, the audit has why.
+    /// read to its last page, within [`LOOKUP_REQUESTS`]: what is past them is not looked up
+    /// (said so, never outside). A search Jira refuses for keys it does not have is asked again
+    /// without them; one refused otherwise finds none of its batch, counted as outside, the audit
+    /// has why.
     async fn inside_keys(
         &self,
         api: &Api<'_>,
         t: &Target,
         types: Option<&Types>,
         keys: &[String],
-    ) -> Result<Vec<String>, WireError> {
+    ) -> Result<Looked, WireError> {
         let mut ours: Vec<&String> = Vec::new();
         for k in keys {
             if valid_issue_key(k)
@@ -2204,101 +2259,107 @@ impl Jira {
                 ours.push(k);
             }
         }
-        let mut out = Vec::new();
+        let mut out = Looked::default();
         let mut left = LOOKUP_REQUESTS;
         for batch in ours.chunks(LOOKUP_BATCH) {
-            let (found, whole) = self
-                .inside_keys_batch(api, t, types, batch, &mut left)
+            self.inside_keys_batch(api, t, types, batch, &mut left, &mut out)
                 .await?;
-            if !whole {
-                return Err(err(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!(
-                        "the custom fields name {} issues, more than one call looks up ({LOOKUP_REQUESTS} requests); list fewer at a time (--limit)",
-                        ours.len()
-                    ),
-                ));
-            }
-            out.extend(found);
         }
         Ok(out)
     }
 
-    /// [`Self::inside_keys`] of one batch.
+    /// [`Self::inside_keys`] of one batch, into `out`.
     async fn inside_keys_batch(
         &self,
         api: &Api<'_>,
         t: &Target,
         types: Option<&Types>,
-        ours: &[&String],
+        batch: &[&String],
         left: &mut usize,
-    ) -> Result<(Vec<String>, bool), WireError> {
+        out: &mut Looked,
+    ) -> Result<(), WireError> {
         let constraint = match types {
             Some(ty) => jql::constraint_by(&t.project, &t.read, &|xs| ty.ids(xs).join(", ")),
             None => jql::constraint(&t.project, &t.read),
         };
-        let list: Vec<&str> = ours.iter().map(|k| k.as_str()).collect();
-        let Ok(jql) = jql::wrap_with(
-            &constraint,
-            "",
-            &[format!("issuekey in ({})", list.join(", "))],
-            false,
-        ) else {
-            return Ok((Vec::new(), true));
-        };
-        let fields: Vec<&str> = BASE_FIELDS.to_vec();
-        let body = json!({"jql": jql, "maxResults": ours.len(), "fields": fields});
-        let (issues, refused, whole) = search_every_page(
-            api,
-            body,
-            |i| ours.iter().any(|k| *k == s(i, &["key"])),
-            left,
-        )
-        .await?;
         let rule = t.rule(READ);
-        let mut found: Vec<String> = issues
-            .iter()
-            .filter(|i| ours.iter().any(|k| *k == s(i, &["key"])))
-            .filter(|i| scope_of(i, types).is_some_and(|sc| rule.admits(&sc).is_ok()))
-            .map(|i| s(i, &["key"]).to_string())
-            .collect();
-        let Some((status, v)) = refused else {
-            return Ok((found, whole));
-        };
-        if status == 401 || status == 429 {
-            return Err(upstream_error(
-                status,
-                &v,
-                "the issues the custom fields name",
+        let admitted = |i: &Value| scope_of(i, types).is_some_and(|sc| rule.admits(&sc).is_ok());
+        let mut ours: Vec<&String> = batch.to_vec();
+        loop {
+            if ours.is_empty() {
+                return Ok(());
+            }
+            let list: Vec<&str> = ours.iter().map(|k| k.as_str()).collect();
+            let Ok(jql) = jql::wrap_with(
+                &constraint,
+                "",
+                &[format!("issuekey in ({})", list.join(", "))],
+                false,
+            ) else {
+                return Ok(());
+            };
+            let fields: Vec<&str> = BASE_FIELDS.to_vec();
+            let body = json!({"jql": jql, "maxResults": ours.len(), "fields": fields});
+            let (issues, refused, whole) = search_every_page(
+                api,
+                body,
+                |i| ours.iter().any(|k| *k == s(i, &["key"])),
+                left,
+            )
+            .await?;
+            let given = |k: &str| issues.iter().any(|i| s(i, &["key"]) == k);
+            out.inside.extend(
+                issues
+                    .iter()
+                    .filter(|i| ours.iter().any(|k| *k == s(i, &["key"])))
+                    .filter(|i| admitted(i))
+                    .map(|i| s(i, &["key"]).to_string()),
+            );
+            let Some((status, v)) = refused else {
+                if !whole {
+                    out.unread
+                        .extend(ours.iter().filter(|k| !given(k)).map(|k| (*k).clone()));
+                }
+                return Ok(());
+            };
+            if status == 401 || status == 429 {
+                return Err(upstream_error(
+                    status,
+                    &v,
+                    "the issues the custom fields name",
+                ));
+            }
+            api.call.upstream.note(&format!(
+                "the issues the custom fields name: {status}{}",
+                jira_messages(&v)
             ));
-        }
-        api.call.upstream.note(&format!(
-            "the issues the custom fields name: {status}{}",
-            jira_messages(&v)
-        ));
-        if status != 400 {
-            return Ok((found, true));
-        }
-        // a key Jira does not have (a deleted epic) refuses the whole query (as remembered);
-        // each is then read alone and held to the target, so the others are still shown
-        for k in ours {
-            if found.iter().any(|f| f == *k) {
+            if status != 400 {
+                return Ok(());
+            }
+            // a key Jira does not have (a deleted epic) refuses the whole query (as remembered:
+            // "An issue with key 'OPS-9' does not exist for field 'issuekey'."): asked again
+            // without the keys it names, which are not there; when it names none of them, each
+            // is read alone, within the requests
+            let missing = missing_keys(&v);
+            let before = ours.len();
+            ours.retain(|k| !given(k) && !missing.iter().any(|m| m == *k));
+            if ours.len() < before {
                 continue;
             }
-            if *left == 0 {
-                return Ok((found, false));
-            }
-            *left -= 1;
-            if let Some(i) = api.issue_if_shown(k, &[]).await? {
-                let now = s(&i, &["key"]);
-                if now == k.as_str()
-                    && scope_of(&i, types).is_some_and(|sc| rule.admits(&sc).is_ok())
-                {
-                    found.push((*k).clone());
+            for k in ours {
+                if *left == 0 {
+                    out.unread.push(k.clone());
+                    continue;
+                }
+                *left -= 1;
+                if let Some(i) = api.issue_if_shown(k, &[]).await? {
+                    if s(&i, &["key"]) == k.as_str() && admitted(&i) {
+                        out.inside.push(k.clone());
+                    }
                 }
             }
+            return Ok(());
         }
-        Ok((found, true))
     }
 
     async fn show(&self, call: &Call<'_>) -> Result<Outcome, WireError> {
@@ -2921,18 +2982,18 @@ impl Jira {
         };
         let (issues, refused, whole) =
             search_every_page(api, body, |i| ids.iter().any(|x| x == s(i, &["id"])), left).await?;
-        if let Some((status, v)) = refused {
-            if status == 401 || status == 429 {
-                return Err(upstream_error(status, &v, "the related issues"));
+        if let Some((status, v)) = &refused {
+            if *status == 401 || *status == 429 {
+                return Err(upstream_error(*status, v, "the related issues"));
             }
-            // counted, not named: the audit has why
-            api.call.upstream.note(&format!(
-                "the related issues: {status}{}",
-                jira_messages(&v)
-            ));
+            // not named: the audit has why
+            api.call
+                .upstream
+                .note(&format!("the related issues: {status}{}", jira_messages(v)));
         }
-        // what the requests ran out before: not looked up (what Jira gave is, in or out)
-        let unread: Vec<String> = if whole {
+        // what the requests ran out before, or a refused search did not give: not looked up
+        // (what Jira gave is, in or out)
+        let unread: Vec<String> = if whole && refused.is_none() {
             Vec::new()
         } else {
             ids.iter()

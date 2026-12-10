@@ -444,7 +444,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 | `read_fields`、カスタムフィールドの `--set`（名前でも id でも、#720） | `GET /rest/api/3/field`（`id`、`name`、`untranslatedName`、`schema`: `type`、`items`、`custom`） | `GET /rest/api/2/field` |
 | カスタムフィールドが指す課題（#720） | `POST /rest/api/3/search/jql`（`<ターゲット> AND issuekey in (…)`） | `POST /rest/api/2/search` |
 | 表示 | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
-| 表示: ターゲット内の関連課題（1 回の検索に 50 件、全ページ。1 回の呼び出しで 20 リクエストまで。残りは「not looked up」とし、それを出す検索を示す） | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
+| 表示: ターゲット内の関連課題（1 回の検索に 50 件、全ページ。20 リクエストまで。残りは「not looked up」とし、それを出す検索を示す。カスタムフィールドが指す課題にも別に 20 リクエストまで使うので、`issue show` の調べは合わせて 40 まで。それを超えたキーは「an issue not looked up」） | `POST /rest/api/3/search/jql`（`<ターゲット> AND id in (…)`） | `POST /rest/api/2/search` |
 | コメント | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | `/2` で同じ |
 | 添付の一覧（#685） | 課題の `attachment` フィールド（`GET /rest/api/3/issue/{key}?fields=…,attachment`） | `/2` で同じ |
 | 添付の中身（#685） | `GET /rest/api/3/attachment/content/{id}?redirect=false` | `GET /secure/attachment/{id}/{name}` |

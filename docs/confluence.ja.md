@@ -191,7 +191,7 @@ Attachments: 4
 
 Markdown ではリンク先も示す: リンクは `[text](page: <タイトル>, id <id>)`、`[text](attachment: <ファイル>)`、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。
 
-**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順にすべて調べる（#827）。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。調べるのは 30 秒または 200 ページまで、または Confluence が速度を落とすよう求める（429）まで。そこで調べなかったページは `(page not looked up)` とし、これも何も出さない。テキスト形式も同じ。`raw` はストレージ形式そのまま。
+**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順にすべて調べる（#827）。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。調べるのは 30 秒または 200 ページまで、または Confluence が速度を落とすよう求める（429）まで。そこで調べなかったページは `(page not looked up)` とし、これも何も出さない。すべてのリンクを書かれたとおりに見るには `--format raw`。テキスト形式も同じ。`raw` はストレージ形式そのまま。
 
 パラメータの許可リストで示すマクロ（Markdown とテキスト）: `jira`（`[jira: <key>]`、`[jira: jql=<query>]`）、`status`（`[status: <title> (<colour>)]`）、`children`・`subpage_list`（`[child pages: page children --target <t> --under <id>]`）、`pagetree`（`[page tree: page tree --target <t> [--under <id>]]`）、`recently-updated`（`[recently updated pages: page list --target <t> --sort updated]`）、`view-file`・`image`（`[view-file: <file>]`。ほかのページのものは対象の中のときだけ）、`drawio`（`[drawio: <diagram>]`）、Mermaid（ソースがあれば `mermaid` ブロック、無ければファイル名）。それ以外は `[name]` と、パラメータが指すページを上のとおり（`[include: page outside the target]`）。
 

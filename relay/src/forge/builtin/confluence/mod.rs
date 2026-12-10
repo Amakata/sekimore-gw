@@ -1318,6 +1318,10 @@ impl Confluence {
         id: &str,
         pick: &Pick,
     ) -> Result<Option<Listed>, WireError> {
+        // #827: an id is read as it is, held to this page
+        if let Pick::Id(att) = pick {
+            return api.attachment(id, att).await;
+        }
         let mut cursor: Option<String> = None;
         let mut all: Vec<Listed> = Vec::new();
         let mut asked: Vec<String> = Vec::new();
@@ -1326,7 +1330,7 @@ impl Confluence {
                 return Err(fail(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     format!(
-                        "page {id} has more attachments than one call looks through ({} pages of {ATT_LIMIT_MAX}); find its id with page attachments (--cursor) and get it by --id",
+                        "page {id} has more attachments than one call looks through by name ({} pages of {ATT_LIMIT_MAX}); find its id with page attachments (--cursor) and get it by --id",
                         ATT_PAGES
                     ),
                 ));
@@ -1637,7 +1641,7 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. Without `--json` the text follows one line: `<id>  <title>  (v<version>, <size> characters, complete)`, or for a part `(v<version>, part: characters <from> to <to> of <size>)`, `complete` on the last; `--json` has every field (`parent`, `labels`, `space`, `attachments`, …). `--outline` gives the page's headings with their offsets, 500 at a time: `--outline --offset <n>` lists those from offset n, and the message gives the offset the next ones start at; it takes no `--max`. Markdown shows a link as `[text](page: <title>, id <id>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, child-page and page-tree macros as the command that lists them; a page outside the target as `(page outside the target)`, never its title, and one the call had no time to look up as `(page not looked up)`; Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. Without `--json` the text follows one line: `<id>  <title>  (v<version>, <size> characters, complete)`, or for a part `(v<version>, part: characters <from> to <to> of <size>)`, `complete` on the last; `--json` has every field (`parent`, `labels`, `space`, `attachments`, …). `--outline` gives the page's headings with their offsets, 500 at a time: `--outline --offset <n>` lists those from offset n, and the message gives the offset the next ones start at; it takes no `--max`. Markdown shows a link as `[text](page: <title>, id <id>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, child-page and page-tree macros as the command that lists them; a page outside the target as `(page outside the target)`, never its title, and one past what one call looks up (200 pages, 30 s) as `(page not looked up)` (`--format raw` has every link as written); Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
              - `sgw-agent {name} page attachments --target <t> --page <id> [--limit <n>] [--cursor <c>]` lists a page's attachments, a line each: id | media type | size | updated <when> by <who> | file name (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed after one line naming it (id, name, size, media type), as it is; anything else is saved under ~/sekimore-files (by its name made safe: `[`, `]` and other characters unsafe in a file name become `_`; or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
