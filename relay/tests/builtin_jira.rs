@@ -1433,6 +1433,27 @@ async fn writes_inside_the_target_reach_jira_in_the_deployment_s_form() {
 }
 
 /// Each permission is granted on its own: a target that allows one runs that one only.
+/// #743: with `plugin: jira`, a misspelt target setting loads (a setting the gateway does not
+/// know is the plugin's), and the plugin's target schema refuses it when it connects: nothing
+/// is sent, and the agent and `sgw check` are told where.
+#[tokio::test]
+async fn a_misspelt_target_setting_is_refused_by_the_plugin_s_schema() {
+    let r = start_with(
+        true,
+        None,
+        "        typo: { project: OPS, read_exlude_labels: [secret], allow: [read] }\n",
+    )
+    .await;
+    let (code, resp) = call(&r, "/x/jira/issue/show", json!({"key": "OPS-1"}), "ops").await;
+    assert_eq!(code, 503, "{:?}", resp.raw);
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("relay.project.permissions.jira.typo: /read_exlude_labels: \"read_exlude_labels\" is not a setting here"),
+        "{e}"
+    );
+    assert!(seen(&r).is_empty());
+}
+
 #[tokio::test]
 async fn each_permission_is_its_own() {
     let r = start(true).await;
@@ -1532,7 +1553,11 @@ async fn a_jira_configuration_is_checked_when_it_is_loaded() {
             "not an https-relay domain",
         ),
     ] {
-        let text = config(sock, true).replace(from, to);
+        // builtin: checks every target setting when it loads; plugin: leaves one it does not
+        // know to the plugin (tests/plugin_schema.rs)
+        let text = config(sock, true)
+            .replace("plugin: jira", "builtin: jira")
+            .replace(from, to);
         assert_ne!(text, config(sock, true), "{from}");
         let e = sekimore_relay::config::parse(Path::new("t.yml"), &text)
             .unwrap()

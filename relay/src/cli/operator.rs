@@ -1958,7 +1958,47 @@ async fn builtin_lines(
             ],
         ),
     };
-    vec![line, redact]
+    let mut out = vec![line, redact];
+    // #743: the rules a plugin makes for its targets: the operator's view of what it decided
+    // (only of a sidecar that answered: one that did not is said above, and not waited for again)
+    let rules = if bad {
+        Vec::new()
+    } else {
+        sidecar.plugin_rules(&r.project).await.unwrap_or_default()
+    };
+    for (target, permission, rule) in rules {
+        out.push(match rule {
+            Ok(rule) => tf(
+                "op.check.rule",
+                &[
+                    ("name", name),
+                    ("target", &target),
+                    ("permission", &permission),
+                    ("rule", &rule.summary()),
+                ],
+            ),
+            Err(e) => {
+                CHECK_BAD.store(true, Ordering::Relaxed);
+                tf(
+                    "op.check.rule_bad",
+                    &[
+                        ("name", name),
+                        ("target", &target),
+                        ("permission", &permission),
+                        ("state", &bad_word(&t("op.check.word.error"))),
+                        // the plugin's text: nothing that drives the terminal
+                        (
+                            "error",
+                            &e.chars()
+                                .filter(|c| !crate::forge::command::is_unsafe_char(*c))
+                                .collect::<String>(),
+                        ),
+                    ],
+                )
+            }
+        });
+    }
+    out
 }
 
 /// `check`'s line for a built-in sidecar, from its `/verify`, and whether it is red (`check`

@@ -80,11 +80,10 @@ fn silent_echo(sock: &Path) {
             tokio::spawn(async move {
                 let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
                     let body = if req.method() == hyper::Method::GET {
-                        serde_json::to_string(&builtin::describe(
-                            builtin::kind("echo").unwrap(),
-                            "echo",
-                        ))
-                        .unwrap()
+                        // #743: its rules the gateway's (a kind before POST /rule)
+                        let mut d = builtin::describe(builtin::kind("echo").unwrap(), "echo");
+                        d.features.retain(|f| f != "rule");
+                        serde_json::to_string(&d).unwrap()
                     } else {
                         r#"{"calls": []}"#.to_string()
                     };

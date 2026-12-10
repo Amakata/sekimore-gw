@@ -696,7 +696,7 @@ async fn a_target_is_read_only_from_a_sidecar_that_lists_the_feature() {
     assert!(sent[0].get("target").is_none(), "{}", sent[0]);
     let (path, headers) = r.seen.lock().unwrap()[0].clone();
     assert_eq!(path, "/describe");
-    assert_eq!(headers["sekimore-features"], "targets");
+    assert_eq!(headers["sekimore-features"], "targets,rule");
 
     // a call that names a target for a command without one is refused, and nothing is sent
     let mut req = add(json!("hi"));

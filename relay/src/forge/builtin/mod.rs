@@ -1116,7 +1116,11 @@ fn described(b: &dyn Builtin, name: &str) -> Describe {
         version: env!("CARGO_PKG_VERSION").into(),
         // built with the gateway: it speaks the newest protocol the gateway does
         protocol: PROTOCOLS.last().copied(),
-        features: vec![FEATURE.to_string()],
+        // #743: it makes its targets' rules (`POST /rule`)
+        features: vec![
+            FEATURE.to_string(),
+            crate::forge::target::RULE_FEATURE.to_string(),
+        ],
         resources: b.resources().iter().map(|s| s.to_string()).collect(),
         config_schema: Some(config_schema(b)),
         target_schema: b.target_schema(),
@@ -1150,6 +1154,8 @@ enum Endpoint {
     Verify,
     /// #717
     Resolve,
+    /// #743
+    Rule,
 }
 
 impl Server {
@@ -1199,7 +1205,7 @@ impl Server {
         // `/verify` is about the sidecar, not a command: it names none and no target
         let wants_target = if at == Endpoint::Verify {
             false
-        } else if at == Endpoint::Resolve {
+        } else if at == Endpoint::Resolve || at == Endpoint::Rule {
             // #717: about a target, not a command
             true
         } else {
@@ -1285,6 +1291,24 @@ impl Server {
                     ..CommandReply::default()
                 },
             },
+            // #743: the kind's rule for the target and the permission, made here for the gateway
+            Endpoint::Rule => match call.target().and_then(|t| {
+                self.kind
+                    .scope_rule(&t.settings, call.permission)
+                    .map_err(|e| WireError {
+                        status: StatusCode::BAD_REQUEST.as_u16(),
+                        message: format!("relay.project.permissions.{}.{}: {e}", self.name, t.name),
+                    })
+            }) {
+                Ok(r) => CommandReply {
+                    rule: serde_json::to_value(crate::forge::target::WireRule::from_rule(&r)).ok(),
+                    ..CommandReply::default()
+                },
+                Err(e) => CommandReply {
+                    error: Some(e),
+                    ..CommandReply::default()
+                },
+            },
             Endpoint::Resolve => match self.kind.resolve(&call).await {
                 Ok(r) => CommandReply {
                     data: serde_json::to_value(r).ok(),
@@ -1335,6 +1359,7 @@ impl Server {
             (Method::POST, "/locate") => Endpoint::Locate,
             (Method::POST, "/verify") => Endpoint::Verify,
             (Method::POST, "/resolve") => Endpoint::Resolve,
+            (Method::POST, "/rule") => Endpoint::Rule,
             _ => return plain(StatusCode::NOT_FOUND, "not found\n"),
         };
         let body = match Limited::new(req.into_body(), REQUEST_CAP).collect().await {

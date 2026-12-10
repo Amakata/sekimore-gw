@@ -358,6 +358,8 @@
   "op.check.sidecar_bad": "  sidecar {name}:  {state} — {error}",
   "op.check.redact_on": "  redact {name}:  secrets — {rules}",
   "op.check.redact_off": "  redact {name}:  off",
+  "op.check.rule": "  rule {name} {target} {permission}:  {rule} (the plugin's)",
+  "op.check.rule_bad": "  rule {name} {target} {permission}:  {state} — {error}",
   "op.redact_test.summary": "redact-test: mode {mode}; masked {n} ({rules}); the text above is what the agent would read with redact on",
   "op.check.signing": "signing key:",
   "op.check.signing_on": "{fingerprint} (namespace {namespace}, socket {socket}, uid {uid})",

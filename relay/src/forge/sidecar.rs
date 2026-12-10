@@ -61,7 +61,7 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// which one it speaks; one outside this list is not connected.
 pub const PROTOCOLS: &[u32] = &[1];
 /// #594: the optional features this gateway offers a sidecar. #595: `targets`.
-pub const FEATURES: &[&str] = &[super::target::FEATURE];
+pub const FEATURES: &[&str] = &[super::target::FEATURE, super::target::RULE_FEATURE];
 /// #594: the header every request to a sidecar carries: [`PROTOCOLS`], comma-separated.
 pub const PROTOCOL_HEADER: &str = "sekimore-protocol";
 /// #594: the header every request to a sidecar carries: [`FEATURES`], comma-separated.

@@ -358,6 +358,8 @@
   "op.check.sidecar_bad": "  サイドカー {name}: {state} — {error}",
   "op.check.redact_on": "  マスク {name}: secrets — {rules}",
   "op.check.redact_off": "  マスク {name}: off",
+  "op.check.rule": "  規則 {name} {target} {permission}: {rule}（プラグインが作ったもの）",
+  "op.check.rule_bad": "  規則 {name} {target} {permission}: {state} — {error}",
   "op.redact_test.summary": "redact-test: モード {mode}、マスク {n} 件（{rules}）。上の出力は、マスクを有効にしたときにエージェントが読む内容です",
   "op.check.signing": "署名鍵:",
   "op.check.signing_on": "{fingerprint} (namespace {namespace}, socket {socket}, uid {uid})",
