@@ -989,7 +989,7 @@ async fn call_pages(
 ) -> anyhow::Result<i32> {
     req.after = pages.after.unwrap_or_default();
     let mut joined: Vec<Value> = Vec::new();
-    let mut first = true;
+    let mut printed = false;
     loop {
         let resp = client.call(path, req).await?;
         if !resp.ok {
@@ -1013,8 +1013,9 @@ async fn call_pages(
             if let Some(n) = &next {
                 eprintln!("{NAME}: {}", paging::more_line_paged(n));
             }
-        } else if first || raw.is_some_and(|a| !a.is_empty()) {
-            // After the first page, an empty one adds nothing (not even "no … issues")
+        } else if !pages.all || raw.is_some_and(|a| !a.is_empty()) || (next.is_none() && !printed) {
+            // Under --all an empty page adds nothing, unless nothing came before it and it is
+            // the last: then its "no … issues" is the answer
             if let Some(m) = &resp.message {
                 let m = match (&next, pages.all) {
                     (Some(n), true) => without_more_line(m, n),
@@ -1022,10 +1023,10 @@ async fn call_pages(
                 };
                 if !m.is_empty() {
                     println!("{m}");
+                    printed = true;
                 }
             }
         }
-        first = false;
         match next {
             Some(n) if pages.all => {
                 if n == req.after {

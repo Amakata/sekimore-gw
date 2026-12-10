@@ -5,7 +5,10 @@
 //! counted by its id: run `7_000_000 + k` has k jobs.
 //!
 //! - `Paged/m<n>`: its issue listing mixes pull requests in, every third item, as GitHub's does.
+//! - `Paged/p<n>`: its issue listing is all pull requests.
 //! - `Paged/f<n>`: the last check run failed.
+//! - `Paged/s<n>`: its commit statuses come without a `Link` header, so only the count
+//!   (`total_count`) says there are more than the first page.
 //!
 //! Page-numbered listings are [`super::rest_page`]'s: `per_page` (default 30, at most 100), a
 //! `Link` header with `next`/`last`/`prev`/`first`, none when one page holds them all.
@@ -74,7 +77,7 @@ pub fn serve(method: &str, raw: &str) -> Option<(StatusCode, Value, Option<Strin
     match (method, tail) {
         ("GET", "issues") => ok(page(
             (1..=n)
-                .map(|i| issue(i, kind == 'm' && i % 3 == 0))
+                .map(|i| issue(i, kind == 'p' || (kind == 'm' && i % 3 == 0)))
                 .collect(),
         )),
         ("GET", "releases") => ok(page(
@@ -176,7 +179,7 @@ pub fn serve(method: &str, raw: &str) -> Option<(StatusCode, Value, Option<Strin
             ok((
                 json!({"state": "success", "sha": "feedface", "total_count": total,
                     "statuses": items}),
-                link,
+                link.filter(|_| kind != 's'),
             ))
         }
         ("GET", "actions/runs") => wrapped(

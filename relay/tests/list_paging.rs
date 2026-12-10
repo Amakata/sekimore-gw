@@ -11,6 +11,8 @@
 
 mod common;
 
+use std::net::SocketAddr;
+
 use common::paging_fixture::JOBS_RUN;
 use common::*;
 use sekimore_relay::config::BootstrapMode;
@@ -73,6 +75,69 @@ fn issue_numbers(out: &str) -> Vec<u64> {
 }
 
 const MORE: &str = "(more on GitHub: --after ";
+
+/// A gateway from before #827: every answer is a first page, without `page` or the window's
+/// `offset`, whatever was asked.
+async fn older_gateway() -> SocketAddr {
+    use http_body_util::Full;
+    use hyper::service::service_fn;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+                    let body = serde_json::json!({"ok": true,
+                        "message": "#1 [open] item 1 (alice, 0 comments)",
+                        "raw": [{"number": 1, "title": "item 1", "updated_at": "2026-12-01T00:00:00Z"}],
+                        "window": {"end": "oldest", "count": 30, "more": false}});
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                        bytes::Bytes::from(body.to_string()),
+                    )))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn an_older_gateway_is_refused_rather_than_shown_as_the_page_asked_for() {
+    let (_f, cli) = start(&["Paged/n45"], &["issue:read"], false).await;
+    let old = older_gateway().await;
+    std::fs::write(
+        &cli.env_file,
+        format!(
+            "SEKIMORE_ENDPOINT=http://{old}\nSEKIMORE_TOKEN=t\nSEKIMORE_TOKEN_EXPIRES=2999-01-01T00:00:00Z\n"
+        ),
+    )
+    .unwrap();
+    for args in [
+        &["issue", "list", "--after", "2.0.20"][..],
+        &["issue", "list", "--all"][..],
+        &["security", "alerts", "--all"][..],
+    ] {
+        let (code, out, err) = run(&cli, "Paged/n45", args).await;
+        assert_eq!(code, 1, "{args:?}: {out}");
+        assert!(err.contains("needs sekimore-gw 0.3.2-beta.13"), "{err}");
+        assert!(out.is_empty(), "{out}");
+    }
+    let (code, _, err) = run(
+        &cli,
+        "Paged/n45",
+        &["issue", "comments", "--number", "1", "--offset", "10"],
+    )
+    .await;
+    assert_eq!(code, 1);
+    assert!(err.contains("doesn't support --offset"), "{err}");
+    // and without them, the first page is what it is
+    let (code, out, _) = run(&cli, "Paged/n45", &["issue", "list"]).await;
+    assert_eq!(code, 0);
+    assert_eq!(out, "#1 [open] item 1 (alice, 0 comments)\n");
+}
 
 // ---- issue list ----
 
@@ -208,6 +273,45 @@ async fn a_cursor_the_relay_did_not_write_is_refused_before_github() {
     }
 }
 
+/// #827: a page the budget ended before it found an issue says only where to go on, and `--all`
+/// goes on to the end, where "no open issues" is the answer.
+#[tokio::test]
+async fn issue_list_of_only_pull_requests_goes_on_past_the_budget() {
+    for forge in forges() {
+        let (f, cli) = start(&["Paged/p700"], &["issue:read"], forge).await;
+        let (code, out, err) = run(&cli, "Paged/p700", &["issue", "list"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "(more on GitHub: --after 31.0.20 for the next page, or --all for every page)\n"
+        );
+        assert_eq!(gets(&f.recorder, "/issues").len(), 30);
+        let (code, out, _) = run(&cli, "Paged/p700", &["issue", "list", "--all"]).await;
+        assert_eq!(code, 0);
+        assert_eq!(out, "no open issues\n");
+    }
+}
+
+/// A cursor naming a larger page than the listing reads is refused: it would undo what keeps
+/// one answer under the response cap.
+#[tokio::test]
+async fn a_cursor_with_a_larger_page_is_refused() {
+    for forge in forges() {
+        let (f, cli) = start(&["Paged/n45"], &["issue:read", "pr:read"], forge).await;
+        let (code, _, err) = run(&cli, "Paged/n45", &["issue", "list", "--after", "2.0.31"]).await;
+        assert_eq!(code, 1);
+        assert!(err.contains("--after takes the cursor"), "{err}");
+        let (code, _, _) = run(
+            &cli,
+            "Paged/n45",
+            &["pr", "files", "--number", "5", "--after", "1.0.100"],
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert!(recorded(&f.recorder).is_empty());
+    }
+}
+
 // ---- search ----
 
 #[tokio::test]
@@ -247,6 +351,24 @@ async fn search_pages_and_says_where_githubs_own_ceiling_is() {
             "{out}"
         );
         assert!(gets(&f.recorder, "/search/issues")[1].ends_with("&per_page=20&page=50"));
+
+        // A page size that does not divide 1000 would ask past it, which GitHub refuses: 30 is
+        // read 25 at a time, and the page that ends on the 1000th is the last
+        let (code, out, _) = run(
+            &cli,
+            "Paged/n1500",
+            &["search", "is:open", "--limit", "30", "--after", "40.0.25"],
+        )
+        .await;
+        assert_eq!(code, 0);
+        assert_eq!(out.lines().filter(|l| l.starts_with("Paged/")).count(), 25);
+        assert!(out.contains("Paged/n1500#1000 "), "{out}");
+        assert!(!out.contains(MORE), "{out}");
+        let sent = gets(&f.recorder, "/search/issues");
+        assert!(
+            sent.last().unwrap().ends_with("&per_page=25&page=40"),
+            "{sent:?}"
+        );
     }
 }
 
@@ -425,6 +547,21 @@ async fn security_alerts_follow_dependabots_cursor() {
         assert_eq!(code, 1);
         assert!(err.contains("--after takes the cursor"), "{err}");
         assert_eq!(gets(&f.recorder, "/dependabot/alerts").len(), 2);
+
+        // --json: stdout the array, the way on stderr; --all: every page, one array
+        let (_, out, err) = run(&cli, "Paged/n150", &["security", "alerts", "--json"]).await;
+        let v: serde_json::Value = serde_json::from_str(&out).expect("stdout is the array");
+        assert_eq!(v.as_array().map(Vec::len), Some(100));
+        assert!(err.contains("--after after=cursor%3A100"), "{err}");
+        let (code, out, _) = run(
+            &cli,
+            "Paged/n150",
+            &["security", "alerts", "--all", "--json"],
+        )
+        .await;
+        assert_eq!(code, 0);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("one array");
+        assert_eq!(v.as_array().map(Vec::len), Some(150));
     }
 }
 
@@ -474,6 +611,21 @@ async fn pr_status_sees_a_failing_check_past_the_first_page() {
         let (_f, cli) = start(&["Paged/n0"], &["pr:read"], forge).await;
         let (_, out, _) = run(&cli, "Paged/n0", &["pr", "status", "--number", "5"]).await;
         assert_eq!(out, "PR #5 [open] checks: none (0 total)\n");
+    }
+}
+
+/// A listing that counts itself and holds more than its pages said: no status, rather than one
+/// read from the first page.
+#[tokio::test]
+async fn pr_status_refuses_when_the_count_says_more_than_the_pages_held() {
+    for forge in forges() {
+        let (_f, cli) = start(&["Paged/s150"], &["pr:read"], forge).await;
+        let (code, _, err) = run(&cli, "Paged/s150", &["pr", "status", "--number", "5"]).await;
+        assert_eq!(code, 1);
+        assert!(
+            err.contains("the commit statuses of this pull request: GitHub counts 150 but its pages held 100"),
+            "{err}"
+        );
     }
 }
 
@@ -589,6 +741,32 @@ async fn pr_diff_finds_a_file_past_three_hundred() {
 }
 
 // ---- comments: the middle of a long discussion ----
+
+#[tokio::test]
+async fn pr_comments_offset_reads_the_line_comments_past_the_window() {
+    for forge in forges() {
+        let (f, cli) = start(&["LibOrg/awesome-lib"], &["pr:read"], forge).await;
+        // #6250 holds 250 line comments
+        let (code, out, err) = run(
+            &cli,
+            "LibOrg/awesome-lib",
+            &[
+                "pr", "comments", "--number", "6250", "--limit", "100", "--offset", "200",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("line comment 201\n"), "{out}");
+        assert!(out.contains("line comment 250"), "{out}");
+        assert!(!out.contains("line comment 200\n"), "{out}");
+        assert!(!out.contains("more on GitHub"), "{out}");
+        let sent = gets(&f.recorder, "/pulls/6250/comments");
+        assert_eq!(
+            sent,
+            ["/repos/LibOrg/awesome-lib/pulls/6250/comments?per_page=100&page=3"]
+        );
+    }
+}
 
 #[tokio::test]
 async fn comments_offset_reaches_the_middle_and_the_last_page() {
