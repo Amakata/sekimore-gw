@@ -3698,7 +3698,8 @@ impl GitHub {
                         .get("repository_url")
                         .and_then(Value::as_str)
                         .map(repo_of_url)
-                        .unwrap_or_else(|| auth.repo().to_string()),
+                        // without one it is in no repository of the project: not shown
+                        .unwrap_or_default(),
                     number: u64_at(it, "number"),
                     title: str_at(it, "title"),
                     state: str_at(it, "state"),
@@ -3726,16 +3727,21 @@ impl GitHub {
             } => (method.clone(), path.clone()),
             _ => return e,
         };
-        let exists = self
+        let Ok(iss) = self
             .rest::<Value>(
                 "GET",
                 &format!("/repos/{}/issues/{number}", auth.repo()),
                 None,
             )
             .await
-            .is_ok();
-        if !exists {
+        else {
             return e;
+        };
+        if iss.get("pull_request").is_some() {
+            return GhError::Refused(format!(
+                "{}#{number} is a pull request; only an issue has sub-issues",
+                auth.repo()
+            ));
         }
         GhError::Refused(format!(
             "{method} {path}: HTTP 404 while #{number} exists: this server does not support \

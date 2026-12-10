@@ -433,15 +433,7 @@ async fn a_server_without_sub_issues_says_so() {
 async fn githubs_own_refusal_and_what_was_done_before_it_are_shown() {
     for forge in forges() {
         let (f, cli) = start(ALL, forge).await;
-        let (code, _, err) = run(
-            &cli,
-            &["issue", "sub", "add", "--number", "970", "--sub", "901"],
-        )
-        .await;
-        assert_eq!(code, 1);
-        assert!(err.contains("Sub issue may only have one parent"), "{err}");
-
-        f.recorder.lock().unwrap().clear();
+        // #970 already has a parent: GitHub's words, and the one after it is not tried
         let (code, _, err) = run(
             &cli,
             &[
@@ -451,15 +443,75 @@ async fn githubs_own_refusal_and_what_was_done_before_it_are_shown() {
                 "--number",
                 "900",
                 "--sub",
-                "901,999,902",
+                "901,970,902",
             ],
         )
         .await;
         assert_eq!(code, 1);
-        assert!(err.contains("added #901 as a sub-issue of #900"), "{err}");
-        assert!(err.contains("#999: "), "{err}");
-        // the one after the failure is not tried
-        assert_eq!(writes(&f.recorder).len(), 1);
+        assert!(err.contains("Sub issue may only have one parent"), "{err}");
+        assert!(
+            err.contains("added #901 as a sub-issue of #900\n#970: "),
+            "{err}"
+        );
+        assert_eq!(writes(&f.recorder).len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_child_that_is_missing_or_a_pull_request_stops_the_command_before_any_link() {
+    for forge in forges() {
+        let (f, cli) = start(ALL, forge).await;
+        for (bad, why) in [("999", "404"), ("950", "only an issue can be a sub-issue")] {
+            for verb in ["add", "remove"] {
+                let list = format!("901,{bad},902");
+                let (code, _, err) = run(
+                    &cli,
+                    &["issue", "sub", verb, "--number", "900", "--sub", &list],
+                )
+                .await;
+                assert_eq!(code, 1);
+                assert!(
+                    err.contains(&format!("#{bad}: ")) && err.contains(why),
+                    "{err}"
+                );
+                assert!(!err.contains("added") && !err.contains("removed"), "{err}");
+            }
+        }
+        assert!(writes(&f.recorder).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn listing_a_pull_request_says_it_is_one() {
+    for forge in forges() {
+        let (_f, cli) = start(&["issue:read"], forge).await;
+        let (code, _, err) = run(&cli, &["issue", "sub", "list", "--number", "950"]).await;
+        assert_eq!(code, 1);
+        assert!(err.contains("is a pull request"), "{err}");
+        assert!(!err.contains("does not support"), "{err}");
+    }
+}
+
+/// A repository whose `issue:read` the project withholds is outside, for what a parent shows.
+#[tokio::test]
+async fn a_repository_without_issue_read_is_not_shown_from_a_parent() {
+    for forge in forges() {
+        let mut p = project(&["issue:read"]);
+        p.repos[1].deny = vec!["issue:read".into()];
+        let f = start_api_on(p, BootstrapMode::Auto, true, vec![], None, forge).await;
+        let cli = agent_cli(&f).await;
+        let (code, out, err) = run(&cli, &["issue", "sub", "list", "--number", "903"]).await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "#920 [open] sub 920\n2 more in repositories outside this project, not shown\n"
+        );
+        let (_, out, _) = run(&cli, &["issue", "view", "--number", "910"]).await;
+        assert!(
+            out.contains("\nparent: an issue in a repository outside this project\n"),
+            "{out}"
+        );
+        assert!(!out.contains("other-lib"), "{out}");
     }
 }
 

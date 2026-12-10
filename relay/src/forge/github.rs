@@ -1107,33 +1107,23 @@ fn update_grant<'g>(grants: &'g [Grant], repo: &str) -> Result<&'g Grant, ApiErr
         .ok_or_else(|| ApiError::forbidden(format!("no issue:update proof for {repo}")))
 }
 
-/// #826: the child's id (read under its own repository's proof), then the link or the unlink
-/// on the parent. A pull request is refused: only an issue can be a sub-issue.
-async fn sub_link_one(
-    gh: &GitHub,
-    parent: &Grant,
-    number: u64,
-    child: &Grant,
-    child_number: u64,
-    add: bool,
-) -> Result<(), ApiError> {
-    let (id, is_pr) = gh.sub_issue_target(child, child_number).await?;
+/// #826: a child's id, read under its own repository's proof. A pull request is refused: only
+/// an issue can be a sub-issue.
+async fn sub_issue_id(gh: &GitHub, child: &Grant, number: u64) -> Result<u64, ApiError> {
+    let (id, is_pr) = gh.sub_issue_target(child, number).await?;
     if is_pr {
         return Err(ApiError::bad_request(format!(
-            "{}#{child_number} is a pull request; only an issue can be a sub-issue",
+            "{}#{number} is a pull request; only an issue can be a sub-issue",
             child.repo()
         )));
     }
-    if add {
-        gh.add_sub_issue(parent, number, id).await?;
-    } else {
-        gh.remove_sub_issue(parent, number, id).await?;
-    }
-    Ok(())
+    Ok(id)
 }
 
-/// #826: `issue sub add` / `issue sub remove`, one child at a time in the order named. One that
-/// fails stops the rest, and the answer says which were done before it.
+/// #826: `issue sub add` / `issue sub remove`. Every child is looked up first, so a number that
+/// is missing or a pull request stops the command before anything changes; then they are
+/// linked or unlinked in the order named. One GitHub refuses stops the rest, and the answer
+/// says which were done before it.
 async fn issue_sub_link(
     gh: &GitHub,
     grants: &[Grant],
@@ -1142,12 +1132,26 @@ async fn issue_sub_link(
 ) -> Result<ApiResponse, ApiError> {
     let parent = &grants[0];
     parent.ensure(Resource::Issue, Action::Update)?;
-    let mut done: Vec<String> = Vec::new();
+    let mut children = Vec::new();
     for s in &req.sub_issues {
         let (repo, n) = split_issue(s)?;
         let child = update_grant(grants, repo)?;
         let name = issue_name(parent.repo(), child.repo(), n);
-        if let Err(mut e) = sub_link_one(gh, parent, req.number, child, n, add).await {
+        let id = sub_issue_id(gh, child, n).await.map_err(|mut e| {
+            e.message = format!("{name}: {}", e.message);
+            e
+        })?;
+        children.push((name, id));
+    }
+    let mut done: Vec<String> = Vec::new();
+    for (name, id) in children {
+        let step = if add {
+            gh.add_sub_issue(parent, req.number, id).await
+        } else {
+            gh.remove_sub_issue(parent, req.number, id).await
+        };
+        if let Err(e) = step {
+            let mut e = ApiError::from(e);
             e.message = if done.is_empty() {
                 format!("{name}: {}", e.message)
             } else {

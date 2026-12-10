@@ -1311,20 +1311,27 @@ async fn issue_comment(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse
     forward(r, "/issue/comment", &auth, req).await
 }
 
-/// #826: the project's repositories on the same upstream as `auth`'s: the ones a sub-issue or
-/// a parent may be named from. One elsewhere is not shown.
+/// #826: the project's repositories on the same upstream as `auth`'s whose issues it may read:
+/// the ones a sub-issue or a parent is named from. One anywhere else is not shown, so reading
+/// a parent never reads into a repository whose `issue:read` is withheld.
 fn repos_beside(ctx: &ApiContext, auth: &Authorized<'_>) -> Vec<String> {
     let host = ctx.project.host_of(auth.policy());
     ctx.project
         .repos
         .iter()
         .filter(|r| ctx.project.host_of(r).eq_ignore_ascii_case(host))
+        .filter(|r| {
+            ctx.project
+                .authorize(&r.full_name, Resource::Issue, Action::Read)
+                .is_ok()
+        })
         .map(|r| r.full_name.clone())
         .collect()
 }
 
-/// #826: an issue as the agent names it beside a parent or a child: `N`, `#N`, `Org/Repo#N` or
-/// `host/Org/Repo#N`. A bare number is in `default_repo`.
+/// #826: an issue as the agent names it beside a parent or a child: `N`, `Org/Repo#N` or
+/// `host/Org/Repo#N` (and `#N`, which a shell takes for a comment unless quoted). A bare number
+/// is in `default_repo`.
 fn issue_ref<'a>(s: &'a str, default_repo: &'a str) -> Result<(&'a str, u64), ApiError> {
     let s = s.trim();
     let (repo, n) = match s.rsplit_once('#') {
@@ -1334,7 +1341,7 @@ fn issue_ref<'a>(s: &'a str, default_repo: &'a str) -> Result<(&'a str, u64), Ap
     };
     let n = n.parse::<u64>().ok().filter(|n| *n != 0).ok_or_else(|| {
         ApiError::bad_request(format!(
-            "{s:?} does not name an issue; write N, #N or Org/Repo#N"
+            "{s:?} does not name an issue; write N or Org/Repo#N"
         ))
     })?;
     Ok((repo, n))

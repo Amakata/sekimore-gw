@@ -100,7 +100,7 @@ pub async fn mock_github() -> (Url, Recorder) {
                             (StatusCode::UNAUTHORIZED, BAD_CREDENTIALS.to_string())
                         } else if wants_sha && path.contains("/commits/") {
                             (StatusCode::OK, RESOLVED_SHA.to_string())
-                        } else if let Some((status, json, l)) = sub_issues(&method, &path) {
+                        } else if let Some((status, json, l)) = sub_issues(&method, &path, &body) {
                             link = l;
                             (status, json.to_string())
                         } else if let Some((json, l)) = paged_listing(&method, &path) {
@@ -508,9 +508,14 @@ fn fixture_issue(repo: &str, number: u64, state: &str) -> serde_json::Value {
 /// #826: the sub-issue endpoints, ahead of everything else for the fixture numbers:
 /// `GET /issues/N` (with `id`), `GET …/sub_issues` a page at a time with its `Link` header,
 /// `POST …/sub_issues` and `DELETE …/sub_issue`. #950 is a pull request; #960's sub-issues
-/// answer 404 as a server without them does while #960 itself is there; #970 refuses a link
-/// as GitHub refuses one for a child that already has a parent; #999 does not exist.
-fn sub_issues(method: &str, path: &str) -> Option<(StatusCode, serde_json::Value, Option<String>)> {
+/// answer 404 as a server without them does while #960 itself is there (a pull request's, #950,
+/// answer 404 too); a link to child #970 is refused as GitHub refuses one for a child that
+/// already has a parent; #999 does not exist.
+fn sub_issues(
+    method: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Option<(StatusCode, serde_json::Value, Option<String>)> {
     let decoded = percent_decode(path);
     let p = decoded.split('?').next().unwrap_or(&decoded);
     let rest = p.strip_prefix("/api/v3/repos/")?;
@@ -560,7 +565,9 @@ fn sub_issues(method: &str, path: &str) -> Option<(StatusCode, serde_json::Value
             }
             Some((StatusCode::OK, iss, None))
         }
-        (_, Some("sub_issues") | Some("sub_issue")) if number == 960 => not_found(),
+        (_, Some("sub_issues") | Some("sub_issue")) if number == 960 || number == 950 => {
+            not_found()
+        }
         ("GET", Some("sub_issues")) => {
             let all: Vec<serde_json::Value> = match fixture_sub_issue_count(number) {
                 Some(n) => (1..=n as u64)
@@ -580,15 +587,21 @@ fn sub_issues(method: &str, path: &str) -> Option<(StatusCode, serde_json::Value
             let (json, link) = rest_page(&decoded, all, true);
             Some((StatusCode::OK, json, link))
         }
-        ("POST", Some("sub_issues")) if number == 970 => Some((
-            StatusCode::UNPROCESSABLE_ENTITY,
-            serde_json::json!({"message": "Validation Failed",
+        ("POST", Some("sub_issues"))
+            if body["sub_issue_id"]
+                .as_u64()
+                .is_some_and(|id| id % 1_000_000 == 970) =>
+        {
+            Some((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                serde_json::json!({"message": "Validation Failed",
                 "errors": [{"resource": "Issue", "code": "custom", "field": "sub_issue_id",
                             "message": "Sub issue may only have one parent"}],
                 "documentation_url": "https://docs.github.com/rest/issues/sub-issues#add-sub-issue",
                 "status": "422"}),
-            None,
-        )),
+                None,
+            ))
+        }
         ("POST", Some("sub_issues")) => Some((
             StatusCode::CREATED,
             fixture_issue(&repo, number, "open"),
