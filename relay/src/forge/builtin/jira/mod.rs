@@ -1210,18 +1210,21 @@ fn custom_keys(issues: &[&Value], read: &[fields::Field]) -> Vec<String> {
 }
 
 /// #827: every issue a lookup's search finds, page after page: the same `body` each time, with
-/// Cloud's `nextPageToken` or Data Center's `startAt`. Ends on the last page, or on a page that
-/// brings no issue not seen before (a Jira that does not move on). A refused page ends it: what
-/// the pages before it found, and the refusal (its status and Jira's answer).
+/// Cloud's `nextPageToken` or Data Center's `startAt`. Ends on the last page, on a page that
+/// brings no issue not seen before (a Jira that does not move on), or once it has found every
+/// issue the query names (`maxResults` of them, a batch, each `asked`). A refused page ends it:
+/// what the pages before it found, and the refusal (its status and Jira's answer).
 async fn search_every_page(
     api: &Api<'_>,
     body: Value,
+    asked: impl Fn(&Value) -> bool,
 ) -> Result<(Vec<Value>, Option<(u16, Value)>), WireError> {
     let path = if api.cloud { "/search/jql" } else { "/search" };
     let mut out: Vec<Value> = Vec::new();
     let mut ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut token: Option<String> = None;
     let mut start: i64 = 0;
+    let most = body["maxResults"].as_u64().unwrap_or(0) as usize;
     loop {
         let mut b = body.clone();
         if api.cloud {
@@ -1242,7 +1245,7 @@ async fn search_every_page(
             page.into_iter()
                 .filter(|i| ids.insert(s(i, &["id"]).to_string())),
         );
-        if out.len() == before {
+        if out.len() == before || out.iter().filter(|i| asked(i)).count() >= most {
             return Ok((out, None));
         }
         if api.cloud {
@@ -2215,7 +2218,8 @@ impl Jira {
         };
         let fields: Vec<&str> = BASE_FIELDS.to_vec();
         let body = json!({"jql": jql, "maxResults": ours.len(), "fields": fields});
-        let (issues, refused) = search_every_page(api, body).await?;
+        let (issues, refused) =
+            search_every_page(api, body, |i| ours.iter().any(|k| *k == s(i, &["key"]))).await?;
         let rule = t.rule(READ);
         let mut found: Vec<String> = issues
             .iter()
@@ -2834,7 +2838,8 @@ impl Jira {
         } else {
             json!({"jql": jql, "maxResults": max, "fields": fields})
         };
-        let (issues, refused) = search_every_page(api, body).await?;
+        let (issues, refused) =
+            search_every_page(api, body, |i| ids.iter().any(|x| x == s(i, &["id"]))).await?;
         if let Some((status, v)) = refused {
             if status == 401 || status == 429 {
                 return Err(upstream_error(status, &v, "the related issues"));
