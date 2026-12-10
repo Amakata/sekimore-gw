@@ -154,9 +154,8 @@ impl RowCursor {
 /// The rows of a log list, newest first: `SELECT <columns> FROM <table> [WHERE <filter>]`.
 ///
 /// Without `before`, the query is the Python handler's and the answer the bare list. With it
-/// (#827), the answer is a page, `{"entries": [...], "next": "<cursor>" | null}`: one row more
-/// than `limit` is read to know whether a next page exists, and a negative `limit` (SQLite's "no
-/// limit") is the rest of the table in one page.
+/// (#827), the answer is a page, `{"entries": [...], "next": "<cursor>" | null}` of
+/// [`page_size`] rows; one row more is read to know whether a next page exists.
 fn log_list(
     db: &Db,
     table: &str,
@@ -166,8 +165,8 @@ fn log_list(
     before: Before<RowCursor>,
     entry: impl Fn(&Row) -> Py<Json>,
 ) -> Py<Json> {
-    let limit = limit_param(limit)?;
     if before == Before::Absent {
+        let limit = limit_param(limit)?;
         let filter = filter.map_or(String::new(), |f| format!("WHERE {f} "));
         let rows = db.rows(
             &format!("SELECT {columns} FROM {table} {filter}ORDER BY timestamp DESC LIMIT ?"),
@@ -191,17 +190,14 @@ fn log_list(
     let sql = format!(
         "SELECT rowid, {columns} FROM {table} {filter}ORDER BY timestamp DESC, rowid DESC LIMIT ?1"
     );
-    let fetch = if limit < 0 {
-        -1
-    } else {
-        limit.saturating_add(1)
-    };
+    let limit = page_size(limit);
+    let fetch = limit + 1;
     let mut rows = match before.at() {
         Some(c) => db.rows(&sql, &[&fetch, &c.ts, &c.rowid])?,
         None => db.rows(&sql, &[&fetch])?,
     };
-    let more = limit >= 0 && rows.len() as i64 > limit;
-    rows.truncate(if more { limit as usize } else { rows.len() });
+    let more = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
     let next = if more {
         rows.last().and_then(RowCursor::of).map(|c| c.text())
     } else {
@@ -405,6 +401,11 @@ pub fn proxy_logs(
     )
 }
 
+/// The rows of a page (#827): 1 to 1000. Each request stays bounded; `next` reaches the rest.
+fn page_size(limit: i128) -> i64 {
+    limit.clamp(1, 1000) as i64
+}
+
 /// An `offset` of `/api/blocked-ips` (#827): a count of addresses.
 pub fn offset_cursor(s: &str) -> Option<i64> {
     s.parse().ok().filter(|n: &i64| *n >= 0)
@@ -422,21 +423,17 @@ pub fn blocked_ips(view: &UiView, limit: i128, offset: Before<i64>) -> Py<Json> 
          WHERE dst_ip IS NOT NULL AND dst_ip != 'blocked' AND dst_ip != 'unknown' AND dst_ip != '' \
          GROUP BY dst_ip";
     let db = Db::open(&view.db_path)?;
-    let limit = limit_param(limit)?;
     let (rows, next) = if offset == Before::Absent {
+        let limit = limit_param(limit)?;
         let sql = format!("{SELECT} ORDER BY block_count DESC LIMIT ?");
         (db.rows(&sql, &[&limit])?, None)
     } else {
         let from = offset.at().unwrap_or(0);
         let sql = format!("{SELECT} ORDER BY block_count DESC, dst_ip LIMIT ? OFFSET ?");
-        let fetch = if limit < 0 {
-            -1
-        } else {
-            limit.saturating_add(1)
-        };
-        let mut rows = db.rows(&sql, &[&fetch, &from])?;
-        let more = limit >= 0 && rows.len() as i64 > limit;
-        rows.truncate(if more { limit as usize } else { rows.len() });
+        let limit = page_size(limit);
+        let mut rows = db.rows(&sql, &[&(limit + 1), &from])?;
+        let more = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
         (rows, more.then(|| from.saturating_add(limit).to_string()))
     };
     let entries = rows

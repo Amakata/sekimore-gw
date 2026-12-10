@@ -692,6 +692,8 @@
         let logLimit = LOG_WINDOW;
         // The cursor after the last page loaded; null starts from the oldest entry shown
         let liveNext = null;
+        // The shown entries a page started from a bare timestamp may repeat, until the next reset
+        let liveSeen = null;
         let loadingOlderLogs = false;
 
         // WebSocket connection (0.2.3: the server sends snapshot / logs(array). A single entry arrives immediately, many arrive batched)
@@ -768,6 +770,7 @@
                 }
                 // what was dropped is older than what is shown: "Load older" starts there again
                 liveNext = null;
+                liveSeen = null;
                 document.getElementById('logs-older').style.display = '';
             }
         }
@@ -775,6 +778,7 @@
         function resetOlderLogs() {
             logLimit = LOG_WINDOW;
             liveNext = null;
+            liveSeen = null;
             document.getElementById('logs-older').style.display = '';
         }
 
@@ -787,25 +791,25 @@
                 const shown = Array.from(logsDiv.children).filter(el => el._entry);
                 const oldest = shown.length ? shown[shown.length - 1]._entry : null;
                 let before = liveNext || '';
-                let seen = null;
                 if (!liveNext && oldest && typeof oldest.timestamp === 'number') {
-                    // The page starts at the oldest entry's timestamp and includes the entries
-                    // at that very time: leave out the ones already shown
+                    // The page starts at the bottom entry's timestamp and includes every entry
+                    // at or before it. Live batches are not strictly ordered, so leave out every
+                    // shown entry at or before that time, on this page and the ones after it
                     before = String(oldest.timestamp);
-                    seen = new Map();
-                    shown.filter(el => el._entry.timestamp === oldest.timestamp).forEach(el => {
+                    liveSeen = new Map();
+                    shown.filter(el => el._entry.timestamp <= oldest.timestamp).forEach(el => {
                         const key = JSON.stringify(el._entry);
-                        seen.set(key, (seen.get(key) || 0) + 1);
+                        liveSeen.set(key, (liveSeen.get(key) || 0) + 1);
                     });
                 }
                 const response = await fetch(`/api/live-logs?limit=${LOG_PAGE}&before=${encodeURIComponent(before)}`);
                 const page = await response.json();
                 let entries = Array.isArray(page.entries) ? page.entries : [];
-                if (seen) {
+                if (liveSeen) {
                     entries = entries.filter(e => {
                         const key = JSON.stringify(e);
-                        const n = seen.get(key) || 0;
-                        if (n > 0) { seen.set(key, n - 1); return false; }
+                        const n = liveSeen.get(key) || 0;
+                        if (n > 0) { liveSeen.set(key, n - 1); return false; }
                         return true;
                     });
                 }

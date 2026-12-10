@@ -334,7 +334,7 @@ fn the_dashboard_departs_only_by_its_page() {
     use sha2::{Digest, Sha256};
     const RECORDED: &str = "2594164411186680f070e391b62d7aad0d3a4ccee5f4c3d0aef2ac21081e68a3";
     const DASHBOARD_SHA256: &str =
-        "d17271165739a4f8b6fef98b956aaa8d69288e278345a8fd2bb3cfc58a87b04e";
+        "18df18426c02b44c41a11b0efa494d9b30ac392d176d6c7562d636fd5ee366ed";
     let now = hex::encode(Sha256::digest(include_str!(
         "../../src/webui/dashboard.html"
     )));

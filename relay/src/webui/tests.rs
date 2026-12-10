@@ -2377,3 +2377,69 @@ fn the_live_log_pages_back_across_its_three_tables() {
         assert_eq!(s, 422, "before={bad}");
     }
 }
+
+#[test]
+fn a_page_is_one_to_a_thousand_rows_whatever_limit_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = log_db(dir.path(), 30);
+    for (path, param) in [
+        ("/api/logs", "before"),
+        ("/api/firewall-blocks", "before"),
+        ("/api/proxy-logs", "before"),
+        ("/api/blocked-ips", "offset"),
+        ("/api/live-logs", "before"),
+    ] {
+        // 0 is one row, not a false end; a negative limit is not the whole table at once
+        for limit in ["0", "-1", "-99999999999999999999"] {
+            let (s, body) = get_json(&v, path, &format!("limit={limit}&{param}="));
+            assert_eq!(s, 200, "{path} limit={limit}");
+            assert_eq!(
+                body["entries"].as_array().unwrap().len(),
+                1,
+                "{path} limit={limit}"
+            );
+            assert!(body["next"].is_string(), "{path} limit={limit}");
+        }
+        let pages = every_page(&v, path, "limit=0", param);
+        assert!(pages.iter().all(|p| p.len() == 1), "{path}");
+        assert_eq!(
+            pages.len(),
+            if path == "/api/live-logs" { 90 } else { 30 },
+            "{path}"
+        );
+        let (_, body) = get_json(&v, path, &format!("limit=99999999999999999999&{param}="));
+        assert!(body["entries"].as_array().unwrap().len() <= 1000, "{path}");
+    }
+}
+
+/// The page asks for its lists a page at a time and offers the rest (#827).
+#[test]
+fn the_dashboard_pages_its_lists() {
+    let page = DASHBOARD;
+    for needle in [
+        "/api/relay/audit?kind=${kind}&limit=${AUDIT_PAGE - entries.length}&before=${encodeURIComponent(next)}",
+        "/api/live-logs?limit=${LOG_PAGE}&before=${encodeURIComponent(before)}",
+        "/api/blocked-ips?limit=100&offset=${encodeURIComponent(offset)}",
+        "data-action=\"loadOlderLogs\"",
+        "data-action=\"loadOlderAccess\"",
+        "data-action=\"loadOlderBlocks\"",
+        "data-action=\"loadMoreBlockedIPs\"",
+    ] {
+        assert!(page.contains(needle), "{needle}");
+    }
+    // no list is fetched with a fixed size and nothing after it
+    assert!(!page.contains("fetch('/api/relay/audit?kind=allowed&limit=100')"));
+    assert!(!page.contains("fetch('/api/blocked-ips')"));
+    assert!(!page.contains("maxLogs"));
+    // every control named in ACTIONS
+    let actions = &page[page.find("const ACTIONS = {").unwrap()..];
+    let actions = &actions[..actions.find('}').unwrap()];
+    for a in [
+        "loadOlderLogs",
+        "loadOlderAccess",
+        "loadOlderBlocks",
+        "loadMoreBlockedIPs",
+    ] {
+        assert!(actions.contains(a), "{a}");
+    }
+}
