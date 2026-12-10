@@ -296,6 +296,57 @@ impl WireRule {
 }
 
 impl ScopeRule {
+    /// #743, operator decision 2026-12-10: whether this rule (a plugin's) admits nothing `own`
+    /// (the gateway's for the same target) does not: the same root, read the same way; no subtree
+    /// where `own` has none; every exclusion of `own` kept; and each narrowing of `own` (trees,
+    /// labels, kinds it has to be in) kept or narrowed further. A rule that admits nothing
+    /// (closed) is within any. What is not within says the first way it is wider.
+    pub fn within(&self, own: &ScopeRule) -> Result<(), String> {
+        if self.closed.is_some() {
+            return Ok(());
+        }
+        if self.root != own.root || self.root_first != own.root_first {
+            return Err(format!(
+                "its root is {:?}, and the target's is {:?}",
+                self.root, own.root
+            ));
+        }
+        if self.subtree && !own.subtree {
+            return Err(format!(
+                "it takes what is under {}, and the target does not",
+                own.root
+            ));
+        }
+        for (what, mine, theirs) in [
+            ("exclude", &self.exclude, &own.exclude),
+            ("labels_exclude", &self.labels_exclude, &own.labels_exclude),
+            ("kinds_exclude", &self.kinds_exclude, &own.kinds_exclude),
+        ] {
+            if let Some(x) = theirs.iter().find(|x| !mine.contains(x)) {
+                return Err(format!("it leaves out the target's {what} {x}"));
+            }
+        }
+        for (what, mine, theirs) in [
+            ("only_under", &self.only_under, &own.only_under),
+            ("labels_only", &self.labels_only, &own.labels_only),
+            ("kinds_only", &self.kinds_only, &own.kinds_only),
+        ] {
+            if theirs.is_empty() {
+                continue;
+            }
+            if mine.is_empty() {
+                return Err(format!(
+                    "it drops the target's {what} {}",
+                    theirs.join(", ")
+                ));
+            }
+            if let Some(x) = mine.iter().find(|x| !theirs.contains(x)) {
+                return Err(format!("its {what} adds {x}"));
+            }
+        }
+        Ok(())
+    }
+
     /// #743: the rule in a line, for the operator (`sgw check`): what a plugin made is read
     /// there.
     pub fn summary(&self) -> String {
@@ -375,6 +426,85 @@ pub fn known_keys(settings: &Map<String, Value>, known: &[&str]) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #743, operator decision 2026-12-10: a plugin's rule may only be as wide as the gateway's.
+    #[test]
+    fn a_plugin_s_rule_is_within_the_gateway_s_or_says_how_it_is_wider() {
+        let own = ScopeRule {
+            root: "ops".into(),
+            subtree: true,
+            exclude: vec!["ops-secret".into()],
+            labels_only: vec!["public".into(), "team".into()],
+            ..ScopeRule::default()
+        };
+        // equal, and narrower in every way
+        own.within(&own).unwrap();
+        ScopeRule {
+            subtree: false,
+            exclude: vec!["ops-secret".into(), "ops-old".into()],
+            labels_only: vec!["public".into()],
+            kinds_exclude: vec!["Epic".into()],
+            only_under: vec!["ops-api".into()],
+            ..own.clone()
+        }
+        .within(&own)
+        .unwrap();
+        ScopeRule {
+            root: "anything".into(),
+            closed: Some("x".into()),
+            ..ScopeRule::default()
+        }
+        .within(&own)
+        .unwrap();
+        for (wider, says) in [
+            (
+                ScopeRule {
+                    root: "platform".into(),
+                    ..own.clone()
+                },
+                "its root is \"platform\"",
+            ),
+            (
+                ScopeRule {
+                    root_first: true,
+                    ..own.clone()
+                },
+                "its root is",
+            ),
+            (
+                ScopeRule {
+                    exclude: vec![],
+                    ..own.clone()
+                },
+                "leaves out the target's exclude ops-secret",
+            ),
+            (
+                ScopeRule {
+                    labels_only: vec![],
+                    ..own.clone()
+                },
+                "drops the target's labels_only public, team",
+            ),
+            (
+                ScopeRule {
+                    labels_only: vec!["public".into(), "secret".into()],
+                    ..own.clone()
+                },
+                "its labels_only adds secret",
+            ),
+        ] {
+            let e = wider.within(&own).unwrap_err();
+            assert!(e.contains(says), "{says}: {e}");
+        }
+        let narrow = ScopeRule {
+            subtree: false,
+            ..own.clone()
+        };
+        assert!(own
+            .within(&narrow)
+            .unwrap_err()
+            .contains("takes what is under ops"));
+    }
 
     fn at(path: &[&str]) -> ItemScope {
         ItemScope {

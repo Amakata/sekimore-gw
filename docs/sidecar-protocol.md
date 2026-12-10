@@ -477,7 +477,7 @@ exclusion wins.** The gateway applies it, at locate and on every reply item.
 |---|---|
 | The target is the project's, and allows the permission; no deny | the gateway |
 | The settings the sidecar acts on are the target's | the gateway (it sends them) |
-| The rule a target's settings make | **the plugin** with the feature `rule` (`POST /rule`); the gateway checks its shape and shows it in `sgw check`. Otherwise the gateway's code for the kind |
+| The rule a target's settings make | **the plugin** with the feature `rule` (`POST /rule`); the gateway checks its shape, refuses it when it is wider than the gateway's own for a kind it knows, and shows it in `sgw check`. Otherwise the gateway's code for the kind |
 | An item's place against the target (root, subtree, exclusions, labels, kind) | the gateway, from `scope` |
 | An item's `scope` itself: which project or page tree it is in, at the time of the call | **the built-in sidecar**, from the service (its upstream calls are audited) |
 | A search or a listing asks the service within the target (no subprojects unless granted) | **the built-in sidecar**; the gateway still drops what comes back outside |
@@ -495,6 +495,18 @@ The optional feature `rule` (#743, operator decision 1 A): the plugin turns a ta
 the rule the gateway enforces, so a plugin can add a target setting without an update of the
 gateway. A `plugin:` instance of a kind this gateway has only; the gateway decides, as before,
 whether the target grants the command, and holds every item to the rule.
+
+**No wider than the gateway's own** (operator decision, 2026-12-10). For a kind the gateway
+knows (jira, confluence, redmine), the gateway also makes its own rule for the target, from the
+settings it knows, and refuses a plugin's rule that would admit anything its own does not (502,
+audited `rule_wider`; nothing is located or sent; `sgw check` fails on it). A plugin's rule
+passes when it has the same root, read the same way (`root_first`); takes what is under the root
+only where the gateway's does (`subtree`); keeps every exclusion of the gateway's (`exclude`,
+`labels_exclude`, `kinds_exclude`, more may be added); and keeps each narrowing the gateway's has
+(`only_under`, `labels_only`, `kinds_only`: present, and a subset). Narrower or equal passes; a
+closed rule always does. A new target setting can therefore narrow a target without a gateway
+update, never widen it. A kind the gateway does not have (phase 3) has no own rule, and its
+plugin decides (decision 1 A).
 
 The request is `/command`'s, for no command: `permission` (the name the target grants the command
 by), `target: {name, settings}` (resolved, #717), `service`; `credentials` is `{}`. The reply:
@@ -522,8 +534,9 @@ by), `target: {name, settings}` (resolved, #717), `service`; `credentials` is `{
 - It is asked before each command on a target (the rule follows the settings as resolved then).
   What the gateway's code for the kind closes (a name that did not resolve) stays closed whatever
   the plugin's rule says, and settings that code cannot make a rule of refuse the command (502,
-  `rule_refused`). Each command's rule is audited (`plugin_rule`: the rule, whether it differs from
-  the gateway's own, and the gateway's own when it does). A `builtin:` instance is held to the gateway's code even when its sidecar
+  `rule_refused`); a rule wider than the gateway's own refuses it (502, `rule_wider`, above). Each
+  command's rule is audited (`plugin_rule`: the rule, whether it differs from the gateway's own,
+  and the gateway's own when it does). A `builtin:` instance is held to the gateway's code even when its sidecar
   lists `rule`.
 - `sgw check` prints each target's rule per permission it grants, marked as the plugin's
   (`rule jira ops read:  OPS only; not labels secret (the plugin's)`), and fails on one it could

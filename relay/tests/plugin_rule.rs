@@ -189,62 +189,130 @@ fn sent(r: &Run, to: &str) -> Vec<Value> {
         .collect()
 }
 
-/// The target names space B; the plugin's rule says A. The gateway enforces the plugin's rule:
-/// an item in A is shown, one in B refused before anything is done — the gateway's own code for
-/// echo would have done the opposite.
+fn audit_lines(r: &Run, event: &str) -> Vec<String> {
+    std::fs::read_to_string(&r.f.audit_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(&format!("\"{event}\"")))
+        .map(String::from)
+        .collect()
+}
+
+/// The target is space B and what is under it. The plugin's rule is narrower: it also leaves
+/// out B/secret. The gateway enforces the plugin's rule: B/x is shown, B/secret/x refused before
+/// anything is done — the gateway's own code would have shown it.
 #[tokio::test]
-async fn the_gateway_enforces_the_rule_the_plugin_makes() {
+async fn a_narrower_rule_the_plugin_makes_is_enforced() {
     let r = start(
-        "space: b",
+        "space: b, subtree: true",
         Plugin {
-            rule: Some(json!({"rule": {"root": "a", "subtree": true}, "calls": []})),
+            rule: Some(
+                json!({"rule": {"root": "b", "subtree": true, "exclude": ["secret"]}, "calls": []}),
+            ),
             target_schema: None,
         },
     )
     .await;
-    let (code, resp) = show(&r, "a/x").await;
-    assert_eq!(code, 200, "{:?}", resp.error);
-    assert_eq!(resp.raw.unwrap()["items"][0]["path"], "a/x");
     let (code, resp) = show(&r, "b/x").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert_eq!(resp.raw.unwrap()["items"][0]["path"], "b/x");
+    let (code, resp) = show(&r, "b/secret/x").await;
     assert_eq!(code, 403, "{:?}", resp.raw);
-    assert_eq!(sent(&r, "/command").len(), 1, "b/x reached /command");
+    assert_eq!(sent(&r, "/command").len(), 1, "b/secret/x reached /command");
     // what the gateway asked: the target's settings and the permission, no credential
     let asked = sent(&r, "/rule");
-    assert!(!asked.is_empty());
     assert_eq!(
         asked[0]["target"],
-        json!({"name": "t", "settings": {"space": "b"}})
+        json!({"name": "t", "settings": {"space": "b", "subtree": true}})
     );
     assert_eq!(asked[0]["permission"], "read");
     assert_eq!(asked[0]["credentials"], json!({}));
     // each command's rule is audited, with the gateway's own beside it where it differs
-    let audit = std::fs::read_to_string(&r.f.audit_path).unwrap_or_default();
-    let line = audit
-        .lines()
-        .find(|l| l.contains("\"plugin_rule\""))
-        .unwrap_or_else(|| panic!("{audit}"));
+    let lines = audit_lines(&r, "plugin_rule");
+    assert_eq!(lines.len(), 2, "one a command");
     for field in [
-        "\"rule\":\"a and below\"",
+        "\"rule\":\"b and below; not secret\"",
         "\"differs\":\"yes\"",
-        "\"own\":\"b only\"",
+        "\"own\":\"b and below\"",
         "\"target\":\"t\"",
     ] {
-        assert!(line.contains(field), "{field}: {line}");
+        assert!(lines[0].contains(field), "{field}: {}", lines[0]);
     }
-    assert_eq!(
-        audit
-            .lines()
-            .filter(|l| l.contains("\"plugin_rule\""))
-            .count(),
-        2,
-        "one a command"
-    );
     // `sgw check` shows the rule the plugin made
     let rules = r.sidecar.plugin_rules(&r.project).await.unwrap();
     assert_eq!(rules.len(), 1);
     let (t, p, rule) = &rules[0];
     assert_eq!((t.as_str(), p.as_str()), ("t", "read"));
-    assert_eq!(rule.as_ref().unwrap().summary(), "a and below");
+    assert_eq!(rule.as_ref().unwrap().summary(), "b and below; not secret");
+}
+
+/// The plugin's rule is the gateway's own: it passes, audited as not differing.
+#[tokio::test]
+async fn a_rule_equal_to_the_gateway_s_passes() {
+    let r = start(
+        "space: b, subtree: true",
+        Plugin {
+            rule: Some(json!({"rule": {"root": "b", "subtree": true}})),
+            target_schema: None,
+        },
+    )
+    .await;
+    let (code, resp) = show(&r, "b/x/y").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let lines = audit_lines(&r, "plugin_rule");
+    assert!(lines[0].contains("\"differs\":\"no\""), "{}", lines[0]);
+    assert!(!lines[0].contains("\"own\""), "{}", lines[0]);
+}
+
+/// Operator decision (2026-12-10): for a kind the gateway knows, a plugin's rule wider than the
+/// gateway's own for the target is refused (502, `rule_wider`), nothing located or sent, and
+/// `sgw check` fails on it. Here: another root, what is under the root where the target takes
+/// none, and an exclusion of the target dropped.
+#[tokio::test]
+async fn a_rule_wider_than_the_gateway_s_is_refused() {
+    for (target, rule, says) in [
+        (
+            "space: b",
+            json!({"root": "a", "subtree": true}),
+            "its root is \"a\", and the target's is \"b\"",
+        ),
+        (
+            "space: b",
+            json!({"root": "b", "subtree": true}),
+            "it takes what is under b, and the target does not",
+        ),
+        (
+            "space: b, subtree: true, exclude: [secret]",
+            json!({"root": "b", "subtree": true}),
+            "it leaves out the target's exclude secret",
+        ),
+    ] {
+        let r = start(
+            target,
+            Plugin {
+                rule: Some(json!({ "rule": rule })),
+                target_schema: None,
+            },
+        )
+        .await;
+        for path in ["a/x", "b", "b/x"] {
+            let (code, resp) = show(&r, path).await;
+            assert_eq!(code, 502, "{target} {rule} {path}: {:?}", resp.raw);
+            let e = resp.error.unwrap();
+            assert!(e.contains("is wider than the gateway's own"), "{e}");
+            assert!(e.contains("(rule_wider)"), "{e}");
+            assert!(e.contains(says), "{target} {rule}: {e}");
+        }
+        assert!(sent(&r, "/locate").is_empty() && sent(&r, "/command").is_empty());
+        let wider = audit_lines(&r, "rule_wider");
+        assert_eq!(wider.len(), 3, "{wider:?}");
+        assert!(audit_lines(&r, "plugin_rule").is_empty());
+        let rules = r.sidecar.plugin_rules(&r.project).await.unwrap();
+        assert!(
+            rules[0].2.as_ref().unwrap_err().contains("rule_wider"),
+            "{rules:?}"
+        );
+    }
 }
 
 /// A rule the plugin closes refuses the command (403), as a target the gateway closes does.
@@ -400,9 +468,9 @@ async fn builtin_is_held_to_the_gateway_s_own_rule() {
 #[tokio::test]
 async fn a_new_target_setting_needs_a_plugin_that_makes_its_rules() {
     let schema = json!({"type": "object", "additionalProperties": false, "required": ["space"],
-        "properties": {"space": {"type": "string"}, "only": {"type": "string"}}});
+        "properties": {"space": {"type": "string"}, "subtree": {"type": "boolean"}, "only": {"type": "string"}}});
     let r = start(
-        "space: b, only: c",
+        "space: b, subtree: true, only: c",
         Plugin {
             rule: Some(json!({"rule": {"root": "b", "subtree": true, "only_under": ["c"]}})),
             target_schema: Some(schema.clone()),
@@ -416,7 +484,7 @@ async fn a_new_target_setting_needs_a_plugin_that_makes_its_rules() {
     assert_eq!(sent(&r, "/rule")[0]["target"]["settings"]["only"], "c");
 
     let r = start(
-        "space: b, only: c",
+        "space: b, subtree: true, only: c",
         Plugin {
             rule: None,
             target_schema: Some(schema),
@@ -713,8 +781,14 @@ async fn settings_the_kind_s_code_refuses_refuse_the_command() {
     );
     assert!(audit.contains("\"rule_refused\""), "{audit}");
     assert!(!seen.iter().any(|(p, _)| p == "/locate" || p == "/command"));
-    // a tree that resolved: the plugin's rule is applied, and audited
-    let (code, said, _, audit) = confluence_show(json!(77)).await;
-    assert_ne!(code, 502, "{said}");
-    assert!(audit.contains("\"plugin_rule\""), "{audit}");
+    // a tree that resolved: the plugin's rule opens the whole space, dropping the excluded tree
+    // the gateway's own rule keeps out, so it is wider (operator decision 2026-12-10)
+    let (code, said, seen, audit) = confluence_show(json!(77)).await;
+    assert_eq!(code, 502, "{said}");
+    assert!(
+        said.contains("it leaves out the target's exclude 77") && said.contains("(rule_wider)"),
+        "{said}"
+    );
+    assert!(audit.contains("\"rule_wider\""), "{audit}");
+    assert!(!seen.iter().any(|(p, _)| p == "/locate" || p == "/command"));
 }
