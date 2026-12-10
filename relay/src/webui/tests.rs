@@ -1940,3 +1940,440 @@ fn config_approval_is_read_only() {
     assert!(!section.contains("method"), "a fetch that is not a GET");
     assert!(section.contains("<code>sgw restart</code>"));
 }
+
+// ---- #827: the lists page through to the end ----------------------------------------------------
+
+/// 2026-01-02T00:00:00Z: the audit lines below are within the 24 hours before it.
+const NOW_827: f64 = 1_767_312_000.0;
+
+/// `GET path?query` through the router: its status and its JSON.
+fn get_json(v: &UiView, path: &str, query: &str) -> (u16, serde_json::Value) {
+    let r = dispatch(
+        v,
+        "GET",
+        &Req::new(path, Some(query), None, None, None),
+        NOW_827,
+        "x",
+    );
+    let body = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
+    (r.status, body)
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'.' | b'-' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Every page of `path`, following `next` from `<param>=` (empty) to the end.
+fn every_page(v: &UiView, path: &str, query: &str, param: &str) -> Vec<Vec<serde_json::Value>> {
+    let mut pages = vec![];
+    let mut cursor = String::new();
+    loop {
+        let q = format!("{query}&{param}={}", urlencode(&cursor));
+        let (status, body) = get_json(v, path, &q);
+        assert_eq!(status, 200, "{path}?{q}: {body}");
+        pages.push(body["entries"].as_array().unwrap().clone());
+        match &body["next"] {
+            serde_json::Value::Null => return pages,
+            serde_json::Value::String(n) => {
+                assert_ne!(*n, cursor, "{path}: next does not move");
+                cursor = n.clone();
+            }
+            other => panic!("next is {other}"),
+        }
+        assert!(pages.len() < 10_000, "{path}: no end");
+    }
+}
+
+/// An audit line `event` at second `s` of 2026-01-01 (of 2025-12-31 when `old`) with the
+/// fraction `f`, its repository `o/r<s>-<f>`, padded with `pad` bytes.
+fn audit_line(event: &str, s: u32, f: u32, old: bool, pad: usize) -> String {
+    let day = if old { "2025-12-31" } else { "2026-01-01" };
+    format!(
+        "{{\"event\":\"{event}\",\"ts\":\"{day}T{:02}:{:02}:{:02}.{f:06}Z\",\"repo\":\"o/r{s}-{f}\",\"pad\":\"{}\"}}\n",
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        "x".repeat(pad)
+    )
+}
+
+/// A gateway with the relay on and the audit log `text` (no file when None).
+fn audit_view(dir: &Path, text: Option<&str>) -> UiView {
+    let state = dir.join("relay");
+    std::fs::create_dir_all(&state).unwrap();
+    let log = state.join("audit.jsonl");
+    match text {
+        Some(t) => std::fs::write(&log, t).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(&log);
+        }
+    }
+    let config = dir.join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "domain_handlers:\n  github.com: {{handler: git-relay}}\nrelay:\n  state_dir: {}\n",
+            state.display()
+        ),
+    )
+    .unwrap();
+    let mut v = view();
+    v.config_path = config;
+    v
+}
+
+fn repos(entries: &[serde_json::Value]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|e| e["repo"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn empty_page() -> serde_json::Value {
+    serde_json::json!({"entries": [], "next": null})
+}
+
+#[test]
+fn the_audit_pages_with_before_to_the_start_of_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    // no log: one empty page
+    let v = audit_view(dir.path(), None);
+    assert_eq!(
+        get_json(&v, "/api/relay/audit", "before="),
+        (200, empty_page())
+    );
+
+    // exactly one page: no next
+    let text: String = (0..100)
+        .map(|i| audit_line("relay_ok", i, 0, false, 0))
+        .collect();
+    let v = audit_view(dir.path(), Some(&text));
+    let pages = every_page(&v, "/api/relay/audit", "limit=100", "before");
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [100]);
+
+    // more: every entry once, newest first; the last page is short and has no next
+    let text: String = (0..250)
+        .map(|i| audit_line("relay_ok", i, 0, false, 0))
+        .collect();
+    let v = audit_view(dir.path(), Some(&text));
+    let pages = every_page(&v, "/api/relay/audit", "limit=100", "before");
+    assert_eq!(
+        pages.iter().map(Vec::len).collect::<Vec<_>>(),
+        [100, 100, 50]
+    );
+    let all: Vec<String> = pages.iter().flat_map(|p| repos(p)).collect();
+    let expected: Vec<String> = (0..250).rev().map(|i| format!("o/r{i}-0")).collect();
+    assert_eq!(all, expected);
+
+    // without before: the bare list of the newest, as it always was
+    let (s, body) = get_json(&v, "/api/relay/audit", "limit=3");
+    assert_eq!(s, 200);
+    assert_eq!(
+        repos(body.as_array().unwrap()),
+        ["o/r249-0", "o/r248-0", "o/r247-0"]
+    );
+    // a page holds at most 1000
+    let (_, body) = get_json(&v, "/api/relay/audit", "limit=5000&before=");
+    assert_eq!(body["entries"].as_array().unwrap().len(), 250);
+    assert_eq!(body["next"], serde_json::Value::Null);
+}
+
+#[test]
+fn a_filtered_audit_page_is_full_and_pages_past_the_read_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    // every other line a denial: a page of 100 denials has 100, not the denials among the
+    // newest 100 lines
+    let text: String = (0..400)
+        .map(|i| {
+            let event = if i % 2 == 0 {
+                "relay_ok"
+            } else {
+                "repo_denied"
+            };
+            audit_line(event, i, 0, false, 0)
+        })
+        .collect();
+    let v = audit_view(dir.path(), Some(&text));
+    let (_, body) = get_json(&v, "/api/relay/audit", "kind=blocked&limit=100&before=");
+    let page = body["entries"].as_array().unwrap();
+    assert_eq!(page.len(), 100);
+    assert!(page.iter().all(|e| e["action"] == "BLOCKED"));
+    assert!(body["next"].is_string());
+    let pages = every_page(&v, "/api/relay/audit", "kind=blocked&limit=100", "before");
+    assert_eq!(
+        pages.iter().map(Vec::len).collect::<Vec<_>>(),
+        [100, 100, 0]
+    );
+
+    // denials with more than a request's read budget of other lines between them: each request
+    // reads a bounded part of the log, and the pages go on until every one is found
+    let pad = 1000;
+    let filler = (relay_view::AUDIT_SCAN_BYTES as usize) * 3 / 2 / pad;
+    let mut text = audit_line("repo_denied", 1, 0, false, 0);
+    text.push_str(&audit_line("repo_denied", 2, 0, false, 0));
+    for i in 0..filler {
+        text.push_str(&audit_line("relay_ok", 10, i as u32, false, pad));
+    }
+    text.push_str(&audit_line("repo_denied", 20, 0, false, 0));
+    let v = audit_view(dir.path(), Some(&text));
+    let pages = every_page(&v, "/api/relay/audit", "kind=blocked&limit=100", "before");
+    assert!(pages.len() >= 2, "{}", pages.len());
+    let all: Vec<String> = pages.iter().flat_map(|p| repos(p)).collect();
+    assert_eq!(all, ["o/r20-0", "o/r2-0", "o/r1-0"]);
+}
+
+#[test]
+fn the_24_hour_counts_read_back_to_the_cutoff_however_long_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    // entries older than 24 hours, then 6000 within them: over 5000 lines and over 4 MiB
+    let mut text: String = (0..50)
+        .map(|i| audit_line("relay_ok", i, 0, true, 0))
+        .collect();
+    for i in 0..6000u32 {
+        let event = if i % 3 == 0 {
+            "repo_denied"
+        } else {
+            "relay_ok"
+        };
+        text.push_str(&audit_line(event, 10 + i, 0, false, 800));
+    }
+    assert!(text.len() > 4 * 1024 * 1024);
+    let v = audit_view(dir.path(), Some(&text));
+    let (s, body) = get_json(&v, "/api/relay/stats", "");
+    assert_eq!(s, 200);
+    assert_eq!(
+        (body["allowed"].as_i64(), body["blocked"].as_i64()),
+        (Some(4000), Some(2000))
+    );
+}
+
+#[test]
+fn an_audit_cursor_from_elsewhere_is_refused_or_read_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let text: String = (0..10)
+        .map(|i| audit_line("relay_ok", i, 0, false, 0))
+        .collect();
+    let v = audit_view(dir.path(), Some(&text));
+    for bad in [
+        "-1",
+        "abc",
+        "1e3",
+        "%2B5",
+        "%205",
+        "99999999999999999999999",
+    ] {
+        let (s, _) = get_json(&v, "/api/relay/audit", &format!("before={bad}"));
+        assert_eq!(s, 422, "before={bad}");
+    }
+    // past the end: the newest page
+    let (s, body) = get_json(&v, "/api/relay/audit", "before=999999");
+    assert_eq!((s, body["entries"].as_array().unwrap().len()), (200, 10));
+    // inside a line: the piece of it is not an entry, the lines before it are
+    let mid = text.len() - 5;
+    let (s, body) = get_json(&v, "/api/relay/audit", &format!("before={mid}"));
+    assert_eq!(s, 200);
+    assert_eq!(repos(body["entries"].as_array().unwrap())[0], "o/r8-0");
+    // a line longer than the reader holds is passed over, and the pages still end
+    let mut text = audit_line("relay_ok", 1, 0, false, 0);
+    text.push_str(&audit_line("relay_ok", 2, 0, false, 5 * 1024 * 1024));
+    text.push_str(&audit_line("relay_ok", 3, 0, false, 0));
+    let v = audit_view(dir.path(), Some(&text));
+    let pages = every_page(&v, "/api/relay/audit", "limit=100", "before");
+    let all: Vec<String> = pages.iter().flat_map(|p| repos(p)).collect();
+    assert_eq!(all, ["o/r3-0", "o/r1-0"]);
+}
+
+/// A log database with `n` rows in each of the DNS, firewall and proxy tables (a third of the
+/// proxy rows blocked), ten rows of a table to a timestamp, and an ignored DNS row beside each.
+fn log_db(dir: &Path, n: usize) -> UiView {
+    use crate::gateway::logdb;
+    let db = dir.join("security_gateway.db");
+    let _ = std::fs::remove_file(&db);
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    logdb::init_dns(&conn).unwrap();
+    logdb::init_firewall(&conn).unwrap();
+    logdb::init_proxy(&mut conn).unwrap();
+    let tx = conn.transaction().unwrap();
+    for i in 0..n {
+        let ts = 1_767_300_000.5 + (i / 10) as f64;
+        tx.execute(
+            "INSERT INTO dns_queries (timestamp, client_ip, query_domain, response_ips, status) \
+             VALUES (?1, ?2, 'a.example', '[]', 'allowed')",
+            rusqlite::params![ts, format!("dns{i}")],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO dns_queries (timestamp, client_ip, query_domain, response_ips, status) \
+             VALUES (?1, 'ignored', 'n.example', '[]', 'ignored')",
+            rusqlite::params![ts],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO firewall_blocks (timestamp, src_ip, dst_ip, dst_port, protocol) \
+             VALUES (?1, ?2, ?3, 443, 'TCP')",
+            rusqlite::params![ts, format!("fw{i}"), format!("10.0.0.{i}")],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO proxy_logs \
+             (timestamp, client_ip, method, url, status_code, squid_result, action) \
+             VALUES (?1, ?2, 'GET', 'http://p.example/', 200, 'TCP_MISS', ?3)",
+            rusqlite::params![
+                ts,
+                format!("px{i}"),
+                if i % 3 == 0 { "blocked" } else { "allowed" }
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let mut v = view();
+    v.db_path = db;
+    v
+}
+
+fn src_ips(pages: &[Vec<serde_json::Value>]) -> Vec<String> {
+    pages
+        .iter()
+        .flatten()
+        .map(|e| e["src_ip"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn newest_first(pages: &[Vec<serde_json::Value>]) -> bool {
+    let ts: Vec<f64> = pages
+        .iter()
+        .flatten()
+        .map(|e| e["timestamp"].as_f64().unwrap())
+        .collect();
+    ts.windows(2).all(|w| w[0] >= w[1])
+}
+
+#[test]
+fn the_log_lists_page_with_before_through_rows_that_share_a_timestamp() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [
+        "/api/logs",
+        "/api/firewall-blocks",
+        "/api/proxy-logs",
+        "/api/proxy-blocks",
+    ];
+    let v = log_db(dir.path(), 0);
+    for path in paths {
+        assert_eq!(get_json(&v, path, "before="), (200, empty_page()), "{path}");
+    }
+    let v = log_db(dir.path(), 40);
+    let pages = every_page(&v, "/api/logs", "limit=40", "before");
+    assert_eq!(pages.len(), 1, "exactly one page has no next");
+
+    let v = log_db(dir.path(), 250);
+    for (path, prefix, n) in [
+        ("/api/logs", "dns", 250),
+        ("/api/firewall-blocks", "fw", 250),
+        ("/api/proxy-logs", "px", 250),
+        ("/api/proxy-blocks", "px", 84),
+    ] {
+        // pages of 15 end in the middle of a timestamp's ten rows
+        let pages = every_page(&v, path, "limit=15", "before");
+        let got = src_ips(&pages);
+        let mut unique = got.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!((got.len(), unique.len()), (n, n), "{path}");
+        assert!(got.iter().all(|s| s.starts_with(prefix)), "{path}");
+        assert!(
+            pages[..pages.len() - 1].iter().all(|p| p.len() == 15),
+            "{path}"
+        );
+        assert!(newest_first(&pages), "{path}");
+    }
+    // without before: the bare list, as it always was
+    let (_, body) = get_json(&v, "/api/logs", "limit=3");
+    assert_eq!(body.as_array().unwrap().len(), 3);
+    for bad in ["x", "1.5", "1,", ",2", "nan,1", "inf,1", "1,2,3"] {
+        for path in paths {
+            let (s, _) = get_json(&v, path, &format!("before={}", urlencode(bad)));
+            assert_eq!(s, 422, "{path}?before={bad}");
+        }
+    }
+}
+
+#[test]
+fn blocked_ips_page_with_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = log_db(dir.path(), 0);
+    assert_eq!(
+        get_json(&v, "/api/blocked-ips", "offset="),
+        (200, empty_page())
+    );
+    let v = log_db(dir.path(), 250);
+    let pages = every_page(&v, "/api/blocked-ips", "limit=100", "offset");
+    assert_eq!(
+        pages.iter().map(Vec::len).collect::<Vec<_>>(),
+        [100, 100, 50]
+    );
+    let mut ips: Vec<&str> = pages
+        .iter()
+        .flatten()
+        .map(|e| e["ip_address"].as_str().unwrap())
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    assert_eq!(ips.len(), 250);
+    for bad in ["-1", "x"] {
+        let (s, _) = get_json(&v, "/api/blocked-ips", &format!("offset={bad}"));
+        assert_eq!(s, 422, "offset={bad}");
+    }
+    // without offset: the bare list of the first 100, as it always was
+    let (_, body) = get_json(&v, "/api/blocked-ips", "");
+    assert_eq!(body.as_array().unwrap().len(), 100);
+}
+
+#[test]
+fn the_live_log_pages_back_across_its_three_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let v = log_db(dir.path(), 0);
+    assert_eq!(
+        get_json(&v, "/api/live-logs", "before="),
+        (200, empty_page())
+    );
+
+    let v = log_db(dir.path(), 95);
+    let pages = every_page(&v, "/api/live-logs", "limit=7", "before");
+    // every DNS row but the ignored ones, every firewall and proxy row, once, newest first
+    let got = src_ips(&pages);
+    let mut unique = got.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!((got.len(), unique.len()), (95 * 3, 95 * 3));
+    assert!(newest_first(&pages));
+    // an entry is the one /ws sends for its row
+    let snap: serde_json::Value =
+        serde_json::from_str(&stream::snapshot(&v.db_path, 1).unwrap()).unwrap();
+    assert!(pages.iter().flatten().any(|e| *e == snap["entries"][0]));
+
+    // a bare timestamp (of the oldest entry the page shows) includes the entries at that time:
+    // the newest second has five rows in each table
+    let oldest_shown = pages[0][6]["timestamp"].as_f64().unwrap();
+    let (_, body) = get_json(
+        &v,
+        "/api/live-logs",
+        &format!("limit=1000&before={oldest_shown}"),
+    );
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 95 * 3);
+    let at = entries
+        .iter()
+        .filter(|e| e["timestamp"].as_f64() == Some(oldest_shown))
+        .count();
+    assert_eq!(at, 15);
+    for bad in ["x", "1,1", "1,3,1", "1,0,1,1", "nan"] {
+        let (s, _) = get_json(&v, "/api/live-logs", &format!("before={}", urlencode(bad)));
+        assert_eq!(s, 422, "before={bad}");
+    }
+}

@@ -207,6 +207,25 @@ impl Resp {
         }
     }
 
+    /// A `before` cursor that is not one the endpoint handed out (#827), in the shape of
+    /// [`Resp::not_an_int`], without echoing what the client sent.
+    pub fn not_a_cursor(param: &str) -> Resp {
+        Resp {
+            status: 422,
+            ..Resp::json(&obj([(
+                "detail",
+                Json::Arr(vec![obj([
+                    ("type", Json::str("value_error")),
+                    ("loc", Json::strs(&["query", param])),
+                    (
+                        "msg",
+                        Json::str("Input should be the next of a previous page, or empty"),
+                    ),
+                ])]),
+            )]))
+        }
+    }
+
     /// What Starlette answered when a handler raised.
     pub fn internal_error() -> Resp {
         Resp {
@@ -253,6 +272,52 @@ pub fn int_param(req: &Req, name: &str, default: i128) -> Result<i128, Resp> {
         Some(raw) => lax::int(&PyValue::Str(raw.to_string()), &[], &mut lax::Errors::new())
             .ok_or_else(|| Resp::not_an_int(name, raw)),
     }
+}
+
+/// The `before` of a list endpoint (#827), or the `offset` of `/api/blocked-ips`: where its page
+/// starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Before<C> {
+    /// No parameter: the endpoint answers its bare list, as before #827
+    Absent,
+    /// `before=`: the newest page, answered as `{"entries": [...], "next": ...}`
+    Newest,
+    /// `before=<the next of the page before>`
+    At(C),
+}
+
+impl<C: Copy> Before<C> {
+    /// The cursor, if the page is not the newest.
+    pub fn at(self) -> Option<C> {
+        match self {
+            Before::At(c) => Some(c),
+            _ => None,
+        }
+    }
+}
+
+/// `name` as a cursor `parse` reads, or 422 for one it cannot.
+pub fn before_param<C>(
+    req: &Req,
+    name: &str,
+    parse: impl Fn(&str) -> Option<C>,
+) -> Result<Before<C>, Resp> {
+    match req.param(name) {
+        None => Ok(Before::Absent),
+        Some("") => Ok(Before::Newest),
+        Some(raw) => parse(raw)
+            .map(Before::At)
+            .ok_or_else(|| Resp::not_a_cursor(name)),
+    }
+}
+
+/// A page of a list endpoint asked for with `before` (#827): its entries and the `before` of the
+/// next page, null when there is none.
+pub fn paged(entries: Vec<Json>, next: Option<String>) -> Json {
+    obj([
+        ("entries", Json::Arr(entries)),
+        ("next", Json::opt_str(next)),
+    ])
 }
 
 #[cfg(test)]

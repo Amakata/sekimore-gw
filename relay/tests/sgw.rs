@@ -1355,6 +1355,54 @@ fn recreate_waits_on_the_relay_and_on_python_only_in_an_older_gateway() {
     assert_eq!(log.matches("sekimore-relay ready").count(), 1, "{log}");
 }
 
+/// #827: `sgw gw audit` starts with the last 50 lines, the last `--tail N`, or the whole log with
+/// `--all`, and follows it; `--tail` and `--all` together are refused.
+#[test]
+fn audit_starts_with_the_tail_asked_for_or_the_whole_log() {
+    for (args, expected) in [
+        (
+            &["gw", "audit"][..],
+            "tail -n 50 -f /data/relay/audit.jsonl\n",
+        ),
+        (
+            &["gw", "audit", "--tail", "7"][..],
+            "tail -n 7 -f /data/relay/audit.jsonl\n",
+        ),
+        (
+            &["gw", "audit", "--all"][..],
+            "tail -n +1 -f /data/relay/audit.jsonl\n",
+        ),
+    ] {
+        let f = fixture();
+        let out = sgw(&f, args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = log(&f);
+        let exec: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("exec") && l.contains(" tail "))
+            .collect();
+        assert_eq!(exec.len(), 1, "{args:?}: {log}");
+        assert!(
+            format!("{}\n", exec[0]).ends_with(&format!("cid123 {expected}")),
+            "{args:?}: {log}"
+        );
+    }
+    let f = fixture();
+    let out = sgw(&f, &["gw", "audit", "--tail", "7", "--all"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(!log(&f).contains(" tail "), "{}", log(&f));
+    for bad in ["-1", "x"] {
+        let out = sgw(&f, &["gw", "audit", "--tail", bad]).output().unwrap();
+        assert!(!out.status.success(), "--tail {bad}");
+    }
+}
+
 /// 0.3.0-alpha.5: `maint` runs in the relay where the gateway has it, through Python where it
 /// does not; which one is asked without running the command.
 #[test]

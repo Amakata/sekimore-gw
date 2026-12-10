@@ -444,6 +444,9 @@
                     Connecting to WebSocket...
                 </div>
             </div>
+            <div class="controls" style="margin-top: 10px;">
+                <button id="logs-older" data-i18n="btn.load_older" data-action="loadOlderLogs">Load older</button>
+            </div>
         </div>
 
         <!-- Allowed Domains tab -->
@@ -495,6 +498,9 @@
             </div>
             <div class="domain-list" id="blocked-ips-list">
                 <div data-i18n="loading" class="empty-state">Loading...</div>
+            </div>
+            <div class="controls" style="margin-top: 10px;">
+                <button id="blocked-ips-more" data-i18n="btn.load_more" data-action="loadMoreBlockedIPs" style="display: none;">Show more</button>
             </div>
         </div>
         <!-- Config tab -->
@@ -588,14 +594,20 @@
                 <div data-i18n="loading" class="empty-state">Loading...</div>
             </div>
 
-            <h3 data-i18n="relay.access_title" style="color: #e6edf3; margin: 25px 0 15px;">Access History (allowed operations, latest 100)</h3>
+            <h3 data-i18n="relay.access_title" style="color: #e6edf3; margin: 25px 0 15px;">Access History (allowed operations, newest first)</h3>
             <div class="logs-container" id="relay-access" style="max-height: 400px;">
                 <div data-i18n="loading" class="empty-state">Loading...</div>
             </div>
+            <div class="controls" style="margin-top: 10px;">
+                <button id="relay-access-older" data-i18n="btn.load_older" data-action="loadOlderAccess" style="display: none;">Load older</button>
+            </div>
 
-            <h3 data-i18n="relay.block_title" style="color: #e6edf3; margin: 25px 0 15px;">Block History (denied operations, latest 100)</h3>
+            <h3 data-i18n="relay.block_title" style="color: #e6edf3; margin: 25px 0 15px;">Block History (denied operations, newest first)</h3>
             <div class="logs-container" id="relay-blocks" style="max-height: 400px;">
                 <div data-i18n="loading" class="empty-state">Loading...</div>
+            </div>
+            <div class="controls" style="margin-top: 10px;">
+                <button id="relay-blocks-older" data-i18n="btn.load_older" data-action="loadOlderBlocks" style="display: none;">Load older</button>
             </div>
 
             <h3 data-i18n="relay.state_files_title" style="color: #e6edf3; margin: 25px 0 15px;">State Files (/data/relay, presence only)</h3>
@@ -671,7 +683,16 @@
         }
 
         let ws = null;
-        const maxLogs = 100;
+        // The live view keeps the newest LOG_WINDOW entries. "Load older" pages back through
+        // /api/live-logs (#827), and the view then keeps what was loaded, up to LOG_KEEP_MAX in
+        // memory; anything dropped can be loaded again
+        const LOG_WINDOW = 100;
+        const LOG_KEEP_MAX = 5000;
+        const LOG_PAGE = 50;
+        let logLimit = LOG_WINDOW;
+        // The cursor after the last page loaded; null starts from the oldest entry shown
+        let liveNext = null;
+        let loadingOlderLogs = false;
 
         // WebSocket connection (0.2.3: the server sends snapshot / logs(array). A single entry arrives immediately, many arrive batched)
         let staleWhileHidden = false;
@@ -727,9 +748,10 @@
         // Render the logs. entries is in ascending time order. replace means replace everything (snapshot), otherwise prepend
         function renderLogs(entries, replace) {
             const logsDiv = document.getElementById('logs');
-            if (replace || (logsDiv.children.length === 1 && logsDiv.children[0].textContent.includes('Connecting'))) {
+            if (replace || (logsDiv.children.length === 1 && !logsDiv.children[0]._entry)) {
                 logsDiv.innerHTML = '';
             }
+            if (replace) resetOlderLogs();
             if (!entries.length) {
                 if (replace) logsDiv.innerHTML = `<div class="empty-state">${tr('logs.empty')}</div>`;
                 return;
@@ -740,14 +762,69 @@
                 fragment.appendChild(buildLogEntry(entries[i]));
             }
             logsDiv.insertBefore(fragment, logsDiv.firstChild);
-            while (logsDiv.children.length > maxLogs) {
-                logsDiv.removeChild(logsDiv.lastChild);
+            if (logsDiv.children.length > logLimit) {
+                while (logsDiv.children.length > logLimit) {
+                    logsDiv.removeChild(logsDiv.lastChild);
+                }
+                // what was dropped is older than what is shown: "Load older" starts there again
+                liveNext = null;
+                document.getElementById('logs-older').style.display = '';
+            }
+        }
+
+        function resetOlderLogs() {
+            logLimit = LOG_WINDOW;
+            liveNext = null;
+            document.getElementById('logs-older').style.display = '';
+        }
+
+        // One page of entries older than the oldest one shown (#827)
+        async function loadOlderLogs() {
+            if (loadingOlderLogs) return;
+            loadingOlderLogs = true;
+            const logsDiv = document.getElementById('logs');
+            try {
+                const shown = Array.from(logsDiv.children).filter(el => el._entry);
+                const oldest = shown.length ? shown[shown.length - 1]._entry : null;
+                let before = liveNext || '';
+                let seen = null;
+                if (!liveNext && oldest && typeof oldest.timestamp === 'number') {
+                    // The page starts at the oldest entry's timestamp and includes the entries
+                    // at that very time: leave out the ones already shown
+                    before = String(oldest.timestamp);
+                    seen = new Map();
+                    shown.filter(el => el._entry.timestamp === oldest.timestamp).forEach(el => {
+                        const key = JSON.stringify(el._entry);
+                        seen.set(key, (seen.get(key) || 0) + 1);
+                    });
+                }
+                const response = await fetch(`/api/live-logs?limit=${LOG_PAGE}&before=${encodeURIComponent(before)}`);
+                const page = await response.json();
+                let entries = Array.isArray(page.entries) ? page.entries : [];
+                if (seen) {
+                    entries = entries.filter(e => {
+                        const key = JSON.stringify(e);
+                        const n = seen.get(key) || 0;
+                        if (n > 0) { seen.set(key, n - 1); return false; }
+                        return true;
+                    });
+                }
+                if (!shown.length && entries.length) logsDiv.innerHTML = '';
+                entries.forEach(e => logsDiv.appendChild(buildLogEntry(e)));
+                logLimit = Math.min(Math.max(logLimit, logsDiv.children.length), LOG_KEEP_MAX);
+                liveNext = page.next || null;
+                document.getElementById('logs-older').style.display = page.next ? '' : 'none';
+            } catch (error) {
+                console.error('Failed to load older logs:', error);
+            } finally {
+                loadingOlderLogs = false;
             }
         }
 
         // Build the element for a single log entry
         function buildLogEntry(log) {
             const entry = document.createElement('div');
+            entry._entry = log;  // where "Load older" starts (a property, never markup)
             let logClass = 'log-blocked';
             if (log.action === 'ALLOWED') logClass = 'log-allowed';
             else if (log.action === 'IGNORED') logClass = 'log-ignored';
@@ -829,6 +906,7 @@
         // Clear the logs
         function clearLogs() {
             document.getElementById('logs').innerHTML = '';
+            resetOlderLogs();
         }
 
         // Switch tabs (the tab's button, which names its tab in data-tab)
@@ -1062,19 +1140,28 @@
         }
 
         // Load the list of blocked IP addresses
-        async function loadBlockedIPs() {
+        // A page of 100 addresses at a time; "Show more" goes on from blockedIpsNext (#827)
+        let blockedIpsNext = null;
+        function loadBlockedIPs() { return blockedIPsPage(false); }
+        function loadMoreBlockedIPs() { return blockedIPsPage(true); }
+        async function blockedIPsPage(more) {
             try {
-                const response = await fetch('/api/blocked-ips');
-                const blockedIps = await response.json();
+                const offset = more && blockedIpsNext ? blockedIpsNext : '';
+                const response = await fetch(`/api/blocked-ips?limit=100&offset=${encodeURIComponent(offset)}`);
+                const page = await response.json();
+                const blockedIps = Array.isArray(page.entries) ? page.entries : [];
+                blockedIpsNext = page.next || null;
+                document.getElementById('blocked-ips-more').style.display = blockedIpsNext ? '' : 'none';
 
                 const listDiv = document.getElementById('blocked-ips-list');
 
                 if (blockedIps.length === 0) {
-                    listDiv.innerHTML = `<div class="empty-state">${tr('ips.empty')}</div>`;
+                    if (!more) listDiv.innerHTML = `<div class="empty-state">${tr('ips.empty')}</div>`;
                     return;
                 }
 
-                listDiv.innerHTML = blockedIps.map(ipInfo => {
+                const rows = document.createElement('div');
+                rows.innerHTML = blockedIps.map(ipInfo => {
                     const lastBlocked = new Date(ipInfo.last_blocked * 1000).toLocaleString('ja-JP');
 
                     // Port information
@@ -1108,6 +1195,8 @@
                         </div>
                     `;
                 }).join('');
+                if (!more) listDiv.innerHTML = '';
+                listDiv.append(...rows.children);
             } catch (error) {
                 console.error('Failed to load blocked IPs:', error);
                 document.getElementById('blocked-ips-list').innerHTML =
@@ -1245,14 +1334,16 @@
         function relayTime(ts) {
             return ts ? new Date(ts * 1000).toLocaleString('ja-JP') : '-';
         }
-        function renderRelayLog(containerId, entries, emptyText) {
+        // A history list: replaced, or (append) with older entries added at its end
+        function renderRelayLog(containerId, entries, emptyText, append) {
             const el = document.getElementById(containerId);
             if (!entries.length) {
-                el.innerHTML = `<div class="empty-state">${escapeLog(emptyText)}</div>`;
+                if (!append) el.innerHTML = `<div class="empty-state">${escapeLog(emptyText)}</div>`;
                 return;
             }
             const compColor = { GIT: '#58a6ff', API: '#d29922', SSH: '#c9d1d9', HTTPS: '#a371f7', BOOTSTRAP: '#3fb950', SYSTEM: '#8b949e', RELAY: '#8b949e' };
-            el.innerHTML = entries.map(e => {
+            const rows = document.createElement('div');
+            rows.innerHTML = entries.map(e => {
                 const logClass = e.action === 'ALLOWED' ? 'log-allowed' : (e.action === 'BLOCKED' ? 'log-blocked' : 'log-ignored');
                 const actionClass = e.action === 'ALLOWED' ? 'action-allowed' : (e.action === 'BLOCKED' ? 'action-blocked' : 'action-ignored');
                 const emoji = e.action === 'ALLOWED' ? '✅' : (e.action === 'BLOCKED' ? '❌' : 'ℹ️');
@@ -1273,23 +1364,55 @@
                         ${e.detail && e.detail !== e.reason ? `<span style="color: #8b949e; margin-left: 8px; font-size: 11px;">${escapeLog(e.detail)}</span>` : ''}
                     </div>`;
             }).join('');
+            if (!append) el.innerHTML = '';
+            el.append(...rows.children);
         }
+
+        // The history lists page back through the audit log with before= (#827). The relay reads
+        // a bounded part of the log per request, so a page of a rare kind can take several
+        const AUDIT_PAGE = 100;
+        const auditNext = { allowed: null, blocked: null };
+        async function auditPage(kind, before) {
+            let entries = [];
+            let next = before;
+            do {
+                const response = await fetch(`/api/relay/audit?kind=${kind}&limit=${AUDIT_PAGE - entries.length}&before=${encodeURIComponent(next)}`);
+                const page = await response.json();
+                entries = entries.concat(Array.isArray(page.entries) ? page.entries : []);
+                next = page.next || null;
+            } while (next && entries.length < AUDIT_PAGE);
+            auditNext[kind] = next;
+            document.getElementById(kind === 'allowed' ? 'relay-access-older' : 'relay-blocks-older').style.display = next ? '' : 'none';
+            return entries;
+        }
+        const auditLoading = { allowed: false, blocked: false };
+        async function loadOlderAudit(kind, containerId) {
+            if (!auditNext[kind] || auditLoading[kind]) return;
+            auditLoading[kind] = true;
+            try {
+                renderRelayLog(containerId, await auditPage(kind, auditNext[kind]), '', true);
+            } catch (error) {
+                console.error('Failed to load older relay entries:', error);
+            } finally {
+                auditLoading[kind] = false;
+            }
+        }
+        function loadOlderAccess() { return loadOlderAudit('allowed', 'relay-access'); }
+        function loadOlderBlocks() { return loadOlderAudit('blocked', 'relay-blocks'); }
 
         async function loadRelay() {
             const ids = ['relay-config-list', 'relay-permissions', 'relay-repos', 'relay-tokens', 'relay-state-files'];
             try {
-                const [cfgRes, statsRes, tokRes, accRes, blkRes] = await Promise.all([
+                const [cfgRes, statsRes, tokRes, access, blocks] = await Promise.all([
                     fetch('/api/relay/config'),
                     fetch('/api/relay/stats'),
                     fetch('/api/relay/tokens'),
-                    fetch('/api/relay/audit?kind=allowed&limit=100'),
-                    fetch('/api/relay/audit?kind=blocked&limit=100'),
+                    auditPage('allowed', ''),
+                    auditPage('blocked', ''),
                 ]);
                 const cfg = await cfgRes.json();
                 const stats = await statsRes.json();
                 const tokens = await tokRes.json();
-                const access = await accRes.json();
-                const blocks = await blkRes.json();
 
                 document.getElementById('relay-disabled-note').style.display = cfg.enabled ? 'none' : 'inline';
                 document.getElementById('relay-stat-allowed').textContent = cfg.enabled ? stats.allowed : '-';
@@ -1556,7 +1679,7 @@
 
         // The page's controls, bound here rather than in on* attributes, so the policy can refuse
         // every inline handler
-        const ACTIONS = { clearLogs, refreshStats, loadBlockedDomains, loadUniqueDomains, loadIgnoredDomains, loadBlockedIPs, loadConfig, loadRelay, loadApprovals, loadConfigApproval };
+        const ACTIONS = { clearLogs, refreshStats, loadOlderLogs, loadBlockedDomains, loadUniqueDomains, loadIgnoredDomains, loadBlockedIPs, loadMoreBlockedIPs, loadConfig, loadRelay, loadOlderAccess, loadOlderBlocks, loadApprovals, loadConfigApproval };
         document.getElementById('lang-select').addEventListener('change', e => setLang(e.target.value));
         document.querySelectorAll('.tab[data-tab]').forEach(b => b.addEventListener('click', () => switchTab(b)));
         document.querySelectorAll('[data-action]').forEach(b => b.addEventListener('click', () => ACTIONS[b.dataset.action]()));
