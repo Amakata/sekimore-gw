@@ -1322,6 +1322,7 @@ impl Confluence {
             else {
                 return Ok(None);
             };
+            let empty = found.list.is_empty();
             all.extend(found.list);
             // an id is one attachment, done when seen; a name reads every page first, so an
             // exact name on a later page wins over its `.drawio` spelling on this one
@@ -1329,7 +1330,7 @@ impl Confluence {
                 return Ok(Some(a.clone()));
             }
             match found.next {
-                Some(n) if !asked.contains(&n) => {
+                Some(n) if !empty && !asked.contains(&n) => {
                     asked.push(n.clone());
                     cursor = Some(n);
                 }
@@ -1625,7 +1626,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page attachments --target <t> --page <id> [--limit <n>] [--cursor <c>]` lists a page's attachments, a line each: id | media type | size | updated <when> by <who> | file name (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed after one line naming it (id, name, size, media type), as it is; anything else is saved under ~/sekimore-files (by its name made safe: `[`, `]` and other characters unsafe in a file name become `_`; or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
-             - `sgw-agent {name} page children --target <t> [--under <id>] [--cursor <c>]` lists a page's direct children (without `--under`, the space's top pages, where the target names no trees), each with how many children it has, by title; as many as one call reads, and the message gives `--cursor` for the rest (target, read)\n\
+             - `sgw-agent {name} page children --target <t> [--under <id>] [--cursor <c>]` lists a page's direct children (without `--under`, the space's top pages, where the target names no trees), each with how many children it has, each call's part by title; as many as one call reads, and the message gives `--cursor` for the rest (target, read)\n\
              - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth`, `children` and `path`, the titles from the top of the tree joined by `/` (a `/` in a title as `\\/`); with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under`, or to list a page's children with `page children`, which lists any number a call at a time (target, read)\n\
              - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` after a Japanese, Chinese or Korean word matches nothing: search for the word or a phrase (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\

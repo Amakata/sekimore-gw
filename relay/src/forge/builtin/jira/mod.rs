@@ -820,7 +820,7 @@ impl<'a> Api<'a> {
                 // a Jira that answers the same page again does not move on
                 let new: Vec<Value> = page
                     .into_iter()
-                    .filter(|x| ids.insert(x["id"].to_string()))
+                    .filter(|x| x["id"].is_null() || ids.insert(x["id"].to_string()))
                     .collect();
                 let stuck = new.is_empty();
                 out.extend(new);

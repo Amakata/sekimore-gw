@@ -397,7 +397,7 @@ pub async fn listing(
         cut: false,
         top_cut: false,
     };
-    // under a page in a tree the target excludes nothing is in it: answered as under a page
+    // under a page in a tree the target excludes (or of another space) nothing is in it: answered as under a page
     // that is not there, before any of it is read (else a cursor would tell the two apart)
     if let Of::Page(u) = of {
         r.take();
@@ -407,7 +407,9 @@ pub async fn listing(
             .await?
             .and_then(|p| p.scope())
             .is_some_and(|sc| {
-                !sc.path_unread && sc.path.iter().skip(1).any(|x| rule.exclude.contains(x))
+                // or in another space, whose pages are none of the target's
+                sc.path.first() != Some(&rule.root)
+                    || (!sc.path_unread && sc.path.iter().skip(1).any(|x| rule.exclude.contains(x)))
             });
         if excluded {
             return Ok(Listing {
@@ -423,10 +425,9 @@ pub async fn listing(
     let mut moved = false;
     let next = loop {
         // this page's read, one to place a page of it, and the counts
-        if moved && r.left < 2 + count(pages.len() + 1) {
+        if (moved && r.left < 2 + count(pages.len() + 1)) || !r.take() {
             break Some((cursor, skip));
         }
-        r.take();
         let found = match of {
             Of::Page(id) if dc => r.api.dc_children(id, cursor.as_deref()).await?,
             Of::Page(id) => {

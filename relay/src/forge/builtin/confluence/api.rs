@@ -400,12 +400,14 @@ impl<'a> Api<'a> {
         let mut out: Vec<String> = Vec::new();
         let mut from = id.to_string();
         loop {
-            let a = self
-                .get_ok(
-                    &format!("/wiki/api/v2/pages/{from}/ancestors?limit={ANCESTORS_PAGE}"),
-                    "the pages above it",
-                )
-                .await?;
+            let path = format!("/wiki/api/v2/pages/{from}/ancestors?limit={ANCESTORS_PAGE}");
+            let (status, a) = self.send(Method::GET, &path, None).await?;
+            match status {
+                200..=299 => {}
+                // read on from what is not a page (a folder, say): left without a place
+                404 if from != id => return Ok(None),
+                s => return Err(refused(s, "the pages above it")),
+            }
             if !a["_links"]["next"].is_null() {
                 return Ok(None);
             }
@@ -445,6 +447,10 @@ impl<'a> Api<'a> {
             let Some(xs) = v["results"].as_array() else {
                 return Ok(None);
             };
+            // a page of none that still links on does not move on
+            if xs.is_empty() && !v["_links"]["next"].is_null() {
+                return Ok(None);
+            }
             for x in xs {
                 let Some(n) = x["name"].as_str() else {
                     return Ok(None);
