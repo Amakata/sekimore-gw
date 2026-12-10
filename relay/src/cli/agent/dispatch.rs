@@ -70,6 +70,66 @@ fn board_filter(b: BoardFlags) -> anyhow::Result<board::BoardFilter> {
     Ok(f)
 }
 
+/// #827: a whole board. The gateway answers `--all` a chunk at a time and hands back the cursor
+/// where it stopped; this asks again from there until GitHub has no more, and folds the chunks
+/// into one answer of the same shape. Each chunk is one request of the gateway, so none of them
+/// reads without end, and a board of any size is read. `req.after` is where to start (`--all
+/// --after`). A gateway's refusal comes back as `Err`.
+async fn read_board(
+    client: &AgentClient,
+    path: &str,
+    req: &mut ApiRequest,
+) -> anyhow::Result<Result<ApiResponse, String>> {
+    req.all = true;
+    let mut whole = client.call(path, req).await?;
+    loop {
+        if !whole.ok {
+            return Ok(Err(whole.error.unwrap_or_default()));
+        }
+        let items = whole
+            .raw
+            .as_ref()
+            .and_then(|r| r.pointer("/data/node/items"));
+        let next = items
+            .and_then(|i| i.get("pageInfo"))
+            .filter(|p| p.get("hasNextPage").and_then(Value::as_bool) == Some(true))
+            .and_then(|p| p.get("endCursor").and_then(Value::as_str))
+            .map(str::to_string);
+        let Some(next) = next else {
+            return Ok(Ok(whole));
+        };
+        if next == req.after {
+            return Ok(Err(
+                "the gateway handed back the cursor it was given; stopped".into(),
+            ));
+        }
+        req.after = next;
+        let chunk = client.call(path, req).await?;
+        if !chunk.ok {
+            return Ok(Err(chunk.error.unwrap_or_default()));
+        }
+        let chunk_items = chunk
+            .raw
+            .as_ref()
+            .and_then(|r| r.pointer("/data/node/items"))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(items) = whole
+            .raw
+            .as_mut()
+            .and_then(|r| r.pointer_mut("/data/node/items"))
+        {
+            if let (Some(nodes), Some(more)) = (
+                items.get_mut("nodes").and_then(Value::as_array_mut),
+                chunk_items.get("nodes").and_then(Value::as_array),
+            ) {
+                nodes.extend(more.iter().cloned());
+            }
+            items["pageInfo"] = chunk_items.get("pageInfo").cloned().unwrap_or_default();
+        }
+    }
+}
+
 /// #652: `project list` narrowed, ordered or as JSON. A line is what 0.3.1 printed for the item,
 /// with its tail appended; `--json` is the items by name.
 fn print_board(
@@ -426,6 +486,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     review_requested,
                     draft,
                     no_draft,
+                    pages,
                 } => {
                     req.state = state;
                     req.base = base.unwrap_or_default();
@@ -437,7 +498,7 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                         (_, true) => Some(false),
                         _ => None,
                     };
-                    return call_list(&client, leaf, &mut req, json, true, Pages::default()).await;
+                    return call_list(&client, leaf, &mut req, json, true, *pages).await;
                 }
                 PrCmd::Milestone { set } => {
                     apply_milestone(&mut req, set);
@@ -738,20 +799,34 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                     req.all = all;
                     let f = board_filter(*filters)?;
                     let sorted = sort.is_some();
+                    // Narrowing or ordering a page would say something false about the board,
+                    // so either reads all of it
+                    let whole = !f.is_empty() || sorted;
+                    if all || whole {
+                        let resp = match read_board(&client, leaf, &mut req).await? {
+                            Ok(r) => r,
+                            Err(e) => {
+                                eprintln!("{NAME}: denied: {e}");
+                                return Ok(1);
+                            }
+                        };
+                        if f.is_empty() && !sorted && !json {
+                            print_project_items(&resp);
+                        } else {
+                            print_board(&resp, &f, sorted, json, false)?;
+                        }
+                        return Ok(0);
+                    }
                     if f.is_empty() && !sorted && !json {
                         // What 0.3.1 did, with the tail #652 appends to a line
                         leaf
                     } else {
-                        // Narrowing or ordering a page would say something false about the
-                        // board, so either reads all of it
-                        let whole = !f.is_empty() || sorted;
-                        req.all |= whole;
                         let resp = client.call(leaf, &req).await?;
                         if !resp.ok {
                             eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
                             return Ok(1);
                         }
-                        print_board(&resp, &f, sorted, json, !whole)?;
+                        print_board(&resp, &f, sorted, json, true)?;
                         return Ok(0);
                     }
                 }
@@ -763,13 +838,14 @@ pub async fn run(repo: Option<&str>, cmd: AgentCmd) -> anyhow::Result<i32> {
                 } => {
                     req.board = board;
                     req.project_id = project_id.unwrap_or_default();
-                    req.all = true;
                     let f = board_filter(*filters)?;
-                    let resp = client.call(leaf, &req).await?;
-                    if !resp.ok {
-                        eprintln!("{NAME}: denied: {}", resp.error.unwrap_or_default());
-                        return Ok(1);
-                    }
+                    let resp = match read_board(&client, leaf, &mut req).await? {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("{NAME}: denied: {e}");
+                            return Ok(1);
+                        }
+                    };
                     let raw = resp.raw.unwrap_or_default();
                     if board::predates_652(&raw) {
                         eprintln!("{NAME}: {OLDER_BOARD}");

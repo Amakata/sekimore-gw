@@ -1269,10 +1269,15 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 .unwrap_or(0);
             let to = (from + first.min(2)).min(all.len());
             let nodes = all.get(from..to).unwrap_or_default().to_vec();
+            // #827: each pull request's own cursor, the one to go on after it
+            let edges: Vec<serde_json::Value> = (from + 1..=to)
+                .map(|k| serde_json::json!({"cursor": format!("PRC_{k}")}))
+                .collect();
             return (
                 StatusCode::OK,
                 serde_json::json!({"data": {"repository": {"pullRequests": {
                     "pageInfo": {"hasNextPage": to < all.len(), "endCursor": format!("PRC_{to}")},
+                    "edges": edges,
                     "nodes": nodes}}}}),
             );
         }
@@ -1293,6 +1298,36 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
         // comment the REST mock serves at /pulls/7/comments (2451) and is already settled, so the
         // renderer's "(resolved)" marker has something to mark. PRRT_two holds a comment id that
         // is in no REST page, which is the case where the join finds nothing.
+        // #827: `pr resolve` asks the thread itself which pull request it is on. PRRT_elsewhere
+        // is on a #7 of another repository; an id that is no thread answers as GitHub does
+        if query.contains("node(id:$thread)") {
+            let thread = body
+                .pointer("/variables/thread")
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            let at = |n: u64, repo: &str| {
+                serde_json::json!({"data": {"node": {"__typename": "PullRequestReviewThread",
+                    "pullRequest": {"number": n, "repository": {"nameWithOwner": repo}}}}})
+            };
+            let answer = match thread {
+                "PRRT_one" | "PRRT_two" => at(7, "LibOrg/awesome-lib"),
+                "PRRT_page2" => at(409, "LibOrg/awesome-lib"),
+                "PRRT_far_down" => at(408, "LibOrg/awesome-lib"),
+                "PRRT_long" => at(410, "LibOrg/awesome-lib"),
+                "PRRT_newest" => at(411, "LibOrg/awesome-lib"),
+                "PRRT_elsewhere" => at(7, "Elsewhere/awesome-lib"),
+                "PRRT_next_door" => at(8, "LibOrg/awesome-lib"),
+                "IC_a_comment" => {
+                    serde_json::json!({"data": {"node": {"__typename": "IssueComment"}}})
+                }
+                other => {
+                    serde_json::json!({"data": {"node": null}, "errors": [{"type": "NOT_FOUND",
+                    "path": ["node"],
+                    "message": format!("Could not resolve to a node with the global id of '{other}'")}]})
+                }
+            };
+            return (StatusCode::OK, answer);
+        }
         if query.contains("reviewThreads(") {
             let number = body
                 .pointer("/variables/number")

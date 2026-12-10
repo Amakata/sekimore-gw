@@ -1690,7 +1690,10 @@ async fn project_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse,
         .cloned()
         .unwrap_or_default();
     let mut page = raw.pointer("/data/node/items/pageInfo").cloned();
-    while nodes.len() < PROJECT_ALL_MAX {
+    // #827: and within the clock of one request. The agent CLI asks again from the cursor this
+    // hands back, so a board of any size is read, a chunk per request
+    let budget = crate::github::paging::Budget::new(u32::MAX, crate::github::paging::WALK_TIME);
+    while nodes.len() < PROJECT_ALL_MAX && budget.take() {
         let next = page
             .as_ref()
             .filter(|p| p.get("hasNextPage").and_then(Value::as_bool) == Some(true))
@@ -1725,7 +1728,9 @@ async fn project_list(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse,
 
 /// GitHub's page size for a board's items.
 const PROJECT_PAGE: u32 = 100;
-/// How many items `project list --all` reads before it stops and hands back the cursor.
+/// How many items one `project list --all` request reads before it hands back the cursor. #827:
+/// a chunk, not a count of the board: the agent CLI asks again from that cursor until the board
+/// is read.
 const PROJECT_ALL_MAX: usize = 1000;
 
 /// 0.2.7: the board's fields and their option ids, which `project update-item` needs.

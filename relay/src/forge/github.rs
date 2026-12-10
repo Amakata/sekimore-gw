@@ -875,7 +875,12 @@ async fn pr_diff(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
 async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let state = state_or_open(&req.state);
     let f = list_filter(gh, g, req).await?;
-    let (prs, capped) = gh
+    let after = req.after.trim();
+    // #827: a GraphQL cursor, which goes to GitHub only as a variable; anything else is not one
+    if after.len() > 512 || !after.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(bad(paging::BAD_CURSOR));
+    }
+    let page = gh
         .list_pull_requests(
             g,
             state,
@@ -886,46 +891,54 @@ async fn pr_list(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiResponse
             },
             &f,
             limit_or(req.first, 20),
+            (!after.is_empty()).then_some(after),
         )
         .await?;
+    let prs = page.items;
     let shows_updated = shows_updated(req);
-    let mut msg = if prs.is_empty() {
-        format!("no {state} pull requests")
-    } else {
-        prs.iter()
-            .map(|p| {
-                format!(
-                    "#{} [{}{}] {} ({}, {} ← {}{}{}{}{}{})",
-                    p.number,
-                    p.state,
-                    if p.draft { ", draft" } else { "" },
-                    p.title,
-                    p.author,
-                    p.base,
-                    p.head,
-                    assignees_part(&p.assignees),
-                    milestone_part(&p.milestone),
-                    list_part("review requested", &p.requested_reviewers),
-                    match p.review_decision.as_deref() {
-                        Some("approved") => ", approved",
-                        Some("changes_requested") => ", changes requested",
-                        _ => "",
-                    },
-                    updated_part(shows_updated, &p.updated_at),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    if capped {
+    let lines: Vec<String> = prs
+        .iter()
+        .map(|p| {
+            format!(
+                "#{} [{}{}] {} ({}, {} ← {}{}{}{}{}{})",
+                p.number,
+                p.state,
+                if p.draft { ", draft" } else { "" },
+                p.title,
+                p.author,
+                p.base,
+                p.head,
+                assignees_part(&p.assignees),
+                milestone_part(&p.milestone),
+                list_part("review requested", &p.requested_reviewers),
+                match p.review_decision.as_deref() {
+                    Some("approved") => ", approved",
+                    Some("changes_requested") => ", changes requested",
+                    _ => "",
+                },
+                updated_part(shows_updated, &p.updated_at),
+            )
+        })
+        .collect();
+    let (mut msg, list_page) = page_of(lines, format!("no {state} pull requests"), page.next);
+    // #827: `--since` alone lists in creation order, which a cursor cannot go on in; the rest is
+    // reached with `--sort updated`, newest-updated first, page by page
+    if page.gather_more > 0 {
         msg.push_str(&format!(
-            "\n(read {} pull requests and stopped; narrow with --state, --base or --since)",
-            crate::github::PR_SCAN_CAP
+            "\n({} more updated since then; --sort updated lists them all, page by page)",
+            page.gather_more
+        ));
+    }
+    if let Some(n) = page.gather_cut {
+        msg.push_str(&format!(
+            "\n(read {n} pull requests in this request without reaching the date, so this is not \
+             all of them; --sort updated lists them all, page by page)"
         ));
     }
     Ok(ApiResponse {
         message: Some(msg),
         raw: serde_json::to_value(&prs).ok(),
+        page: Some(list_page),
         ..ApiResponse::ok()
     })
 }
@@ -1651,10 +1664,11 @@ async fn project_fields(
     req: &ApiRequest,
     r: &Resolved,
 ) -> Result<ApiResponse, ApiError> {
-    let first = if req.first == 0 || req.first > 100 {
+    // #827: a page size, now that every page is read; GitHub's most is 100
+    let first = if req.first == 0 {
         50
     } else {
-        req.first
+        req.first.min(100)
     };
     let raw = gh.list_project_fields(g, &r.board_id, first).await?;
     Ok(ApiResponse {
