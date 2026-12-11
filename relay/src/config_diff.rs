@@ -60,7 +60,15 @@ pub fn sha256(text: &str) -> String {
 pub fn validate(text: &str) -> Result<(), Refused> {
     crate::settings::parse(text, &|_| None)
         .map_err(|e| Refused(format!("the gateway's core refuses it: {e}")))?;
+    // #851: `parse` alone is not what the relay does at start: it resolves too, and a request
+    // that parses but does not resolve would be approved and then leave the relay serving only
+    // the Web UI. A configuration with no git-relay domain starts no relay, so there is nothing
+    // to resolve (`needs_relay`, as `sekimore-relay needs-relay` and `serve` decide it)
     crate::config::parse(Path::new("config.yml"), text)
+        .and_then(|loaded| match loaded.needs_relay()? {
+            true => loaded.resolve().map(|_| ()),
+            false => Ok(()),
+        })
         .map_err(|e| Refused(format!("the relay refuses it: {e}")))?;
     Ok(())
 }
@@ -484,5 +492,28 @@ mod tests {
         assert!(validate("allow_domains: [a.example.com]\n").is_ok());
         assert!(validate("allow_domains: 3\n").is_err());
         assert!(validate("relay:\n  no_such_key: 1\n").is_err());
+    }
+
+    /// #851: a request that parses but does not resolve (a misspelt project-wide sidecar action)
+    /// is refused at the approval, with the relay's own error, not approved and then refused at
+    /// start.
+    #[test]
+    fn a_text_that_parses_but_does_not_resolve_is_refused() {
+        let text = |deny: &str| {
+            format!(
+                "allow_domains: [github.com, jira.example.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\n  jira.example.com: {{ handler: https-relay }}\nrelay:\n  sidecars:\n    jira: {{ builtin: jira, host: jira.example.com, deployment: cloud, credentials: {{ api_token: \"{{jira/token}}\", email: \"{{jira/email}}\" }}, socket: /run/sekimore-sidecars/jira.sock, resources: [jira] }}\n  project:\n    name: p\n    permissions:\n      allow: [pr:read]\n      deny: [{deny}]\n"
+            )
+        };
+        assert!(crate::config::parse(Path::new("config.yml"), &text("jira:raed")).is_ok());
+        let e = validate(&text("jira:raed")).unwrap_err().0;
+        assert!(
+            e.starts_with("the relay refuses it: ")
+                && e.contains(
+                    "relay.project.permissions.deny: \"jira:raed\" is not a permission of jira"
+                ),
+            "{e}"
+        );
+        // the core's own refusal may come first; the text it is refused for is the relay's here
+        validate(&text("jira:read")).unwrap();
     }
 }

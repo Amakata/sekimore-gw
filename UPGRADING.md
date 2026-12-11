@@ -1641,3 +1641,7 @@ Also from this version:
 
 - Sub-issue commands need `issue:update` on the parent's repository and on the child's
 - Lists in the relay, the Web UI and `sgw audit` have no count caps; `sgw audit --tail N` shows the last N, `--all` everything
+
+## Unreleased: an unknown action in a project-wide sidecar key is refused
+
+Before you upgrade, run `sgw check`. A key in `relay.project.permissions` `allow` or `deny` that names a sidecar's resource with an action its kind does not have (`jira:raed`, `jira:attachments`) is now refused when the configuration loads, with the list of valid actions. Until now it was accepted and denied nothing. `sgw restart` refuses such a request before it is approved. Correct the spelling in `config.yml`.

@@ -12,6 +12,12 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## Unreleased
+
+### Fix
+
+- A project-wide sidecar key (`jira:raed`) must name an action its kind has: an unknown one is refused when the configuration loads, and at the approval of a request, rather than denying nothing; run `sgw check` before upgrading (#851)
+
 ## 0.3.2-beta.13 (2026-12-11)
 
 A prerelease of the 0.3 line. Lists in the relay, the Web UI and `sgw audit` page to the end instead of stopping at a count, `sekimore issue sub` manages sub-issues, and Jira and Confluence have no item caps. See UPGRADING (0.3.2-beta.13). The built-in sidecars are experimental.

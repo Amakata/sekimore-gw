@@ -138,7 +138,7 @@ async fn start_full(
         project.set_extensions(
             &v(allow),
             &v(deny),
-            [("echo".to_string(), "echo".to_string())].into(),
+            sekimore_relay::config::command_resources(&r.relay),
         );
     }
     let s = r.relay.sidecars["echo"].clone();

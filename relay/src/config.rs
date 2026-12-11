@@ -4770,6 +4770,21 @@ relay:
             )
         };
         let jira = "    jira: { builtin: jira, host: jira.example.com, deployment: cloud, credentials: { api_token: \"{jira/token}\", email: \"{jira/email}\" }, socket: /run/sekimore-sidecars/jira.sock, resources: [jira] }\n";
+        let confluence = "    confluence: { builtin: confluence, host: jira.example.com, deployment: cloud, credentials: { api_token: \"{c/token}\", email: \"{c/email}\" }, socket: /run/sekimore-sidecars/confluence.sock, resources: [confluence] }\n";
+        let redmine = "    redmine: { builtin: redmine, host: jira.example.com, credentials: { api_key: \"{r/key}\" }, socket: /run/sekimore-sidecars/redmine.sock, resources: [redmine] }\n";
+        // the actions the kinds really have: an attachment, a status change
+        resolved(&text(jira, "", "jira:attachment")).unwrap();
+        resolved(&text(confluence, "", "confluence:attachment")).unwrap();
+        resolved(&text(redmine, "", "redmine:status")).unwrap();
+        // a transition is a setting of a target, not an action
+        let e = resolved(&text(redmine, "", "redmine:transition"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("\"redmine:transition\" is not a permission of redmine (the redmine kind); its actions are ")
+                && e.contains("status"),
+            "{e}"
+        );
         let plugin = "    echo-old: { plugin: echo }\n";
         let own = "    notes: { socket: /run/sekimore-sidecars/notes.sock, resources: [notes] }\n";
         // a misspelt or unknown action is refused, with the valid names, in either list
