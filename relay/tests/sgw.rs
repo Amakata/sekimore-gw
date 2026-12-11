@@ -7039,9 +7039,8 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
     let (code, stdout, _) = migrate(&f, &dir, &["update", "--migrate"], &[]);
     assert_eq!(code, Some(0));
     assert!(
-        stdout.contains(
-            "⚠ services.sekimore-gw.ports: changed by you as sgw did since — nothing to move"
-        ),
+        stdout
+            .contains("⚠ services.sekimore-gw.ports: changed by you as sgw did since — NOT moved"),
         "{stdout}"
     );
     assert!(!stdout.contains("stays an edit"), "{stdout}");
@@ -10107,9 +10106,8 @@ fn migrate_takes_a_change_sgw_made_too_as_this_version_s() {
     let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     assert!(
-        stdout.contains(
-            "⚠ services.sekimore-gw.ports: changed by you as sgw did since — nothing to move"
-        ),
+        stdout
+            .contains("⚠ services.sekimore-gw.ports: changed by you as sgw did since — NOT moved"),
         "{stdout}"
     );
     let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);

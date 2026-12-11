@@ -887,7 +887,7 @@
   "sgw.migrate.k_dropped": "sgw's own variable, which this version's sgw file no longer has — NOT moved: it goes with sgw's file (it is sgw's, not the project's)",
   "sgw.migrate.k_dropped_changed": "sgw's own variable, which this version's sgw file no longer has — NOT moved: it goes with sgw's file, and the value the project gave it is dropped with it",
   "sgw.migrate.k_absent": "not in the project's file — NOT moved: sgw.toml does not say which template this file came from, so it may be one sgw added since; it comes with sgw's file",
-  "sgw.migrate.k_same": "changed by you as sgw did since — nothing to move: this version's sgw file has it",
+  "sgw.migrate.k_same": "changed by you as sgw did since — NOT moved: this version's sgw file has the same change",
   "sgw.migrate.local_keyed_form": "{file}: {key} is written there with a tag (such as !override) or in a form not read variable by variable, so the moved variables would replace it. Write it as a list of KEY=value or a map, or move the variables into it by hand",
   "sgw.migrate.files_hdr": "The files it writes (sgw update --migrate --show prints them in full):",
   "sgw.migrate.sum_keys": "{file}: {lines} lines — {keys}",

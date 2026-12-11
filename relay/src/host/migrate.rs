@@ -649,9 +649,23 @@ pub struct Plan {
     /// against (the template it was given, or this version's), at this version's pins:
     /// `--apply` compares the project's files with these under the new compose.local.yml
     pub baselines: Vec<(&'static str, String)>,
-    /// #840: the variables of a compose file moved out of that are listed and not moved
-    /// (`Kind::Removed`, `Kind::Dropped`), as `differences` names them: the differences meant
-    pub expected: Vec<String>,
+    /// #840: what of a compose file moved out of is listed and not moved (`Kind::expected`), as
+    /// `differences` names it: the differences meant. Each with whether it is a map, which
+    /// covers what Compose reports beneath it (a variable is a leaf: a label `a` does not
+    /// cover a label `a.b`)
+    pub expected: Vec<(String, bool)>,
+}
+
+impl Plan {
+    /// `d`, a path `differences` gave, is one of the differences meant.
+    pub fn meant(&self, d: &str) -> bool {
+        self.expected.iter().any(|(e, map)| {
+            d == e
+                || (*map
+                    && d.strip_prefix(e.as_str())
+                        .is_some_and(|r| r.starts_with('.')))
+        })
+    }
 }
 
 /// The first lines of a compose.local.yml `--migrate` wrote from a comment-only one.
@@ -830,12 +844,13 @@ pub fn plan(
                     plan.settled.push(path);
                     plan.baselines
                         .push((path, old.unwrap_or_else(|| tpl.to_string())));
-                    plan.expected.extend(
-                        notes
-                            .iter()
-                            .filter(|n| n.kind.expected())
-                            .map(|n| n.path.clone()),
-                    );
+                    plan.expected
+                        .extend(notes.iter().filter(|n| n.kind.expected()).map(|n| {
+                            let map = [&base, &new, &c]
+                                .iter()
+                                .any(|v| at_keys(v, &n.keys).is_some_and(Value::is_mapping));
+                            (n.path.clone(), map)
+                        }));
                 }
                 plan.moves.push((path, local::COMPOSE_LOCAL, notes));
             }
@@ -1440,12 +1455,8 @@ pub fn run(
             }
             Ok(diffs) => {
                 // #840: the variables listed as not moved are the differences meant
-                let (meant, other): (Vec<String>, Vec<String>) = diffs.into_iter().partition(|d| {
-                    // a path listed covers what Compose reports beneath it, never above
-                    plan.expected
-                        .iter()
-                        .any(|e| d == e || d.starts_with(&format!("{e}.")))
-                });
+                let (meant, other): (Vec<String>, Vec<String>) =
+                    diffs.into_iter().partition(|d| plan.meant(d));
                 if !other.is_empty() {
                     eprintln!("{}", t("sgw.migrate.differs"));
                     for d in &other {
@@ -2183,6 +2194,19 @@ mod tests {
                 "services.dev.networks.n"
             ]
         );
+        // what is listed covers what is beneath a map, and only that
+        let plan = Plan {
+            expected: vec![
+                ("services.dev.labels.a".into(), false),
+                ("services.dev.healthcheck".into(), true),
+            ],
+            ..Plan::default()
+        };
+        assert!(plan.meant("services.dev.labels.a"));
+        assert!(!plan.meant("services.dev.labels.a.b"));
+        assert!(plan.meant("services.dev.healthcheck.test"));
+        assert!(!plan.meant("services.dev.healthcheck2"));
+        assert!(!plan.meant("services.dev"));
         let other = after.replace("\"A\":\"1\"", "\"A\":\"2\"");
         assert_eq!(
             differences(
