@@ -50,6 +50,10 @@ fn free_port() -> u16 {
 /// A running `serve`, killed on drop.
 struct Gateway {
     child: Child,
+    /// Its stderr as it comes, read by a thread of its own: a test can wait for a line while
+    /// `serve` runs, rather than read the log only once it is stopped
+    log: std::sync::Arc<std::sync::Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
     dir: tempfile::TempDir,
     ui: SocketAddr,
     ssh: u16,
@@ -73,11 +77,16 @@ impl Gateway {
     fn stop_and_log(mut self) -> String {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let mut s = String::new();
-        if let Some(mut e) = self.child.stderr.take() {
-            let _ = e.read_to_string(&mut s);
+        // the pipe closed with the process: the reader has read it all
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
         }
-        s
+        self.log_so_far()
+    }
+
+    /// What it logged so far, while it runs.
+    fn log_so_far(&self) -> String {
+        self.log.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn alive(&mut self) -> bool {
@@ -113,9 +122,25 @@ fn start(config: &str, env: &[(&str, String)]) -> Gateway {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn().unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let mut stderr = child.stderr.take().unwrap();
+    let into = log.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
     let mut gw = Gateway {
         child,
+        log,
+        reader: Some(reader),
         dir,
         ui: SocketAddr::from(([127, 0, 0, 1], web)),
         ssh,
@@ -262,8 +287,13 @@ fn a_relay_that_fails_to_start_leaves_the_ui_running() {
     let config = format!("{RELAY_CONFIG}{RELAY_KEYS}").replace("{api}", &api_port.to_string());
     let mut gw = start(&config, &[]);
     wait_for("the relay to give up", || {
-        // its SSH listener goes with its runtime
-        gw.state().join("audit.jsonl").exists() && closed(gw.ssh)
+        // its SSH listener goes with its runtime. Closed is also what it is before the relay
+        // listens, so the line it logs when it gives up is waited for too: on a busy machine the
+        // relay had not started yet when the port was first found closed
+        gw.log_so_far()
+            .contains("the relay stopped: serving the Web UI only")
+            && gw.state().join("audit.jsonl").exists()
+            && closed(gw.ssh)
     });
     std::thread::sleep(Duration::from_millis(500));
     assert!(gw.alive(), "serve exited with the relay");
@@ -473,10 +503,11 @@ fn no_answer_carries_a_secret() {
 fn with_a_relay_both_run_and_the_api_serves_no_ui_route() {
     let mut gw = start(&format!("{RELAY_CONFIG}{RELAY_KEYS}"), &[]);
     let api = SocketAddr::from(([127, 0, 0, 1], gw.api));
-    wait_for("the API", || {
+    // the control socket is started after the API answers; on a busy machine, well after
+    wait_for("the API and the control socket", || {
         matches!(request(api, "GET", "/healthz"), Ok((200, _)))
+            && gw.state().join("control.sock").exists()
     });
-    assert!(gw.state().join("control.sock").exists());
     assert!(!closed(gw.ssh) && !closed(gw.https));
     for route in sekimore_relay::webui::ROUTES
         .iter()
