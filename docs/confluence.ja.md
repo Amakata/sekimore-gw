@@ -2,7 +2,7 @@
 
 *[English](confluence.md)*
 
-> **0.3.x では試験的な機能**（Issue #596）。`relay.sidecars.<name>` に `plugin: confluence`（古い書き方は `builtin: confluence`）と書かない限り動かない。
+> **0.3.x では試験的な機能**（Issue #596）。`relay.sidecars.<name>` に `plugin: confluence` と書かない限り動かない。古い書き方の `builtin: confluence` と、`docker-compose.relay.yml` や `compose.local.yml` に手で書いた Confluence のサービスは、0.3.x では動くが**非推奨で 0.4.0 で廃止**（`sgw plugin install confluence` を使う）。`sgw check` と `sgw verify` が警告し、代わりに書くものを示す。
 
 ゲートウェイのイメージに組み込まれたコマンドサイドカー（[プロトコル](sidecar-protocol.md#built-in-sidecars)）。
 AI はプロジェクトが指定したスペースで、Confluence のページを読み、コメントを書き、ページを作成・更新する。

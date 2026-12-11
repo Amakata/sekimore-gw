@@ -4,7 +4,10 @@
 
 [組み込みのコマンドサイドカー](sidecar-protocol.md#built-in-sidecars)（#595）。エージェントは
 `config.yml` が名指す Redmine プロジェクトの中でだけ、チケットと Wiki ページを読み書きする。
-**0.3.x では試験的。** 設定しなければ動かない。
+**0.3.x では試験的。** `relay.sidecars.<name>` に `plugin: redmine` を書かない限り動かない。
+古い書き方の `builtin: redmine` と、`docker-compose.relay.yml` や `compose.local.yml` に手で書いた
+Redmine のサービスは、0.3.x では動くが**非推奨で 0.4.0 で廃止**（`sgw plugin install redmine` を
+使う）。`sgw check` と `sgw verify` が警告し、代わりに書くものを示す。
 
 ## 試す
 

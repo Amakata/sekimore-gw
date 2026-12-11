@@ -58,6 +58,13 @@ pub const ITEMS: &[Item] = &[
         run: builtin_sidecars,
     },
     Item {
+        name: "plugins",
+        title: "project: the built-in sidecars run as plugins, written plugin: (sgw plugin list)",
+        edges: &[],
+        applies: always,
+        run: plugins,
+    },
+    Item {
         name: "versions",
         title: "sgw, gateway, sidecars and dev's base: on the versions the project pins",
         edges: &[],
@@ -1148,6 +1155,20 @@ fn builtin_sidecars(ctx: &mut Ctx) -> anyhow::Result<()> {
                 "{line} — fix the key (sgw var set <key> --secret) or relay.sidecars.{name}.host, then sgw check"
             ));
         }
+    }
+    Ok(())
+}
+
+/// #743 / #835: what `sgw check` says of the project's plugins, from the host's files: a
+/// built-in run by hand or by nothing, a socket off the plugin's, and `builtin:` (deprecated,
+/// removed in 0.4.0). Each a WARN: the sidecars run as they did.
+fn plugins(ctx: &mut Ctx) -> anyhow::Result<()> {
+    let said = super::plugins::warnings(&ctx.project.root);
+    if said.is_empty() {
+        ctx.ok("nothing to change");
+    }
+    for w in said {
+        ctx.warn(&w);
     }
     Ok(())
 }

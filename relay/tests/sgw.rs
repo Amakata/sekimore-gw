@@ -12351,8 +12351,17 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     )
     .unwrap();
     let (_, stdout, _) = plugin(&f, &["list"]);
-    assert_eq!(stdout.lines().count(), 2, "{stdout}");
     assert!(stdout.lines().nth(1).unwrap().ends_with("  ok"), "{stdout}");
+    // #835: all that is left to say is that builtin: is deprecated
+    assert!(
+        stdout
+            .lines()
+            .nth(2)
+            .unwrap()
+            .starts_with("relay.sidecars.jira: builtin: jira is deprecated"),
+        "{stdout}"
+    );
+    assert_eq!(stdout.lines().count(), 5, "{stdout}");
 
     // again: the same, said so
     let (code, stdout, _) = plugin(&f, &["install", "jira@gateway"]);
@@ -12547,7 +12556,7 @@ fn a_built_in_written_by_hand_is_told_its_install_command() {
     )
     .unwrap();
     let jira = "relay.sidecars.jira is the built-in jira, and no plugin runs it (docker-compose.relay.yml is sgw's now): run sgw plugin install jira, then change its socket in config.yml to /run/sekimore-plugins/jira/plugin.sock";
-    let tracker = ".devcontainer/compose.local.yml runs sekimore-tracker, the built-in redmine, by hand: run sgw plugin install redmine --as tracker, delete sekimore-tracker from .devcontainer/compose.local.yml, then change relay.sidecars.tracker.socket in config.yml to /run/sekimore-plugins/tracker/plugin.sock";
+    let tracker = ".devcontainer/compose.local.yml runs sekimore-tracker, the built-in redmine, by hand, which is deprecated (removed in 0.4.0): run sgw plugin install redmine --as tracker, delete sekimore-tracker from .devcontainer/compose.local.yml, then change relay.sidecars.tracker.socket in config.yml to /run/sekimore-plugins/tracker/plugin.sock";
     // a name install would refuse (another kind's) is told to be renamed, never a command
     // that would fail
     let rename = "relay.sidecars.confluence (the built-in redmine) has a name sgw plugin install does not take: rename it";
@@ -12573,6 +12582,129 @@ fn a_built_in_written_by_hand_is_told_its_install_command() {
     ] {
         assert!(stdout.contains(line), "{line}\n---\n{stdout}");
     }
+}
+
+/// #835: `builtin:` is deprecated (removed in 0.4.0). `sgw check` and `verify` warn with the
+/// exact lines that replace it, `plugin:` is not warned about, and neither fails the command.
+#[test]
+fn builtin_is_deprecated_with_its_replacement_and_plugin_is_not() {
+    let f = fixture();
+    init_here(&f);
+    assert_eq!(plugin(&f, &["install", "jira"]).0, Some(0));
+    assert_eq!(
+        plugin(&f, &["install", "redmine", "--as", "tracker"]).0,
+        Some(0)
+    );
+    let config = f.project.join(".devcontainer/config/config.yml");
+    std::fs::write(
+        &config,
+        "relay:\n  sidecars:\n    jira:\n      builtin: jira\n      socket: /run/sekimore-plugins/jira/plugin.sock\n      resources: [jira]\n    tracker:\n      builtin: redmine\n      socket: /run/sekimore-plugins/tracker/plugin.sock\n      resources: [redmine]\n",
+    )
+    .unwrap();
+    let jira = "relay.sidecars.jira: builtin: jira is deprecated (removed in 0.4.0). In config.yml, write plugin: jira in its place and delete its socket and resources lines (the plugin's own are /run/sekimore-plugins/jira/plugin.sock and [jira]):\n    jira:\n      plugin: jira\n";
+    let tracker = "relay.sidecars.tracker: builtin: redmine is deprecated (removed in 0.4.0). In config.yml, write plugin: redmine in its place, delete its socket and resources lines (the plugin's own are /run/sekimore-plugins/tracker/plugin.sock and [tracker]), and rename the permissions redmine:… to tracker:…:\n    tracker:\n      plugin: redmine\n";
+    let out = sgw(&f, &["check"]).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains(jira), "{stderr}");
+    assert!(stderr.contains(tracker), "{stderr}");
+    // verify: a WARN of its own item, the same lines
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let (stdout, _) = text(&out);
+    let title =
+        "== project: the built-in sidecars run as plugins, written plugin: (sgw plugin list)";
+    let block: String = stdout
+        .lines()
+        .skip_while(|l| *l != title)
+        .take_while(|l| !l.is_empty())
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(block.contains(&format!("WARN: {jira}")), "{stdout}");
+    assert!(block.contains(&format!("WARN: {tracker}")), "{stdout}");
+    assert!(!block.contains("FAIL"), "{stdout}");
+
+    // config.yml is dev's to write: a name the gateway does not take reaches no terminal
+    std::fs::write(
+        &config,
+        "relay:\n  sidecars:\n    \"x\\e[2J\":\n      builtin: jira\n    jira:\n      builtin: jira\n",
+    )
+    .unwrap();
+    let out = sgw(&f, &["check"]).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(!stderr.contains("relay.sidecars.x"), "{stderr}");
+    assert!(
+        stderr.contains("relay.sidecars.jira: builtin: jira is deprecated"),
+        "{stderr}"
+    );
+
+    // a gateway from before plugin: reads builtin: alone, so it is not called deprecated there
+    let compose = f.project.join(".devcontainer/docker-compose.yml");
+    let pinned = std::fs::read_to_string(&compose).unwrap();
+    let old = pinned.replace(
+        &format!("sekimore-gw:{}", env!("CARGO_PKG_VERSION")),
+        "sekimore-gw:0.3.2-beta.11",
+    );
+    assert_ne!(old, pinned);
+    std::fs::write(&compose, old).unwrap();
+    let out = sgw(&f, &["check"]).output().unwrap();
+    let (_, stderr) = text(&out);
+    assert!(!stderr.contains("is deprecated"), "{stderr}");
+    std::fs::write(&compose, pinned).unwrap();
+
+    // written plugin:, nothing is said, and the item passes
+    std::fs::write(
+        &config,
+        "relay:\n  sidecars:\n    jira:\n      plugin: jira\n    tracker:\n      plugin: redmine\n",
+    )
+    .unwrap();
+    let out = sgw(&f, &["check"]).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(!stderr.contains("deprecated"), "{stderr}");
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.lines().any(|l| l
+            == "OK   project: the built-in sidecars run as plugins, written plugin: (sgw plugin list)"),
+        "{stdout}"
+    );
+}
+
+/// #835: a built-in's service written by hand, in compose.local.yml or in sgw's relay file as
+/// the docs before #743 had it, is deprecated: `check` and `verify` warn and name the
+/// `sgw plugin install` that replaces it.
+#[test]
+fn a_built_in_run_by_hand_is_deprecated_in_check_and_verify() {
+    let f = fixture();
+    init_here(&f);
+    std::fs::write(
+        f.project.join(".devcontainer/config/config.yml"),
+        "relay:\n  sidecars:\n    jira:\n      builtin: jira\n      socket: /run/sekimore-sidecars/jira.sock\n",
+    )
+    .unwrap();
+    let relay = f.project.join(".devcontainer/docker-compose.relay.yml");
+    let text_ = std::fs::read_to_string(&relay).unwrap();
+    std::fs::write(
+        &relay,
+        text_.replacen(
+            "services:\n",
+            "services:\n  sekimore-jira:\n    image: ghcr.io/amakata/sekimore-gw:0.3.2\n    entrypoint: [sekimore-relay, sidecar, jira, --socket=/run/sekimore-sidecars/jira.sock, --via=sekimore-gw]\n",
+            1,
+        ),
+    )
+    .unwrap();
+    let said = ".devcontainer/docker-compose.relay.yml runs sekimore-jira, the built-in jira, by hand, which is deprecated (removed in 0.4.0): run sgw plugin install jira, delete sekimore-jira from .devcontainer/docker-compose.relay.yml, then change relay.sidecars.jira.socket in config.yml to /run/sekimore-plugins/jira/plugin.sock";
+    let out = sgw(&f, &["check"]).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(stderr.contains(said), "{stderr}");
+    let out = sgw(&f, &["verify"]).output().unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.lines().any(|l| l == format!("WARN: {said}")),
+        "{stdout}"
+    );
 }
 
 /// #743 with #741: the plugins file as sgw wrote it here is part of sgw's own files, so its

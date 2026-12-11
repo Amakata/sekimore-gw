@@ -4,7 +4,11 @@
 
 A [built-in command sidecar](sidecar-protocol.md#built-in-sidecars) (#595): the agent reads and
 writes Redmine issues and wiki pages, only in the Redmine projects `config.yml` names.
-**Experimental in 0.3.x.** Off unless configured.
+**Experimental in 0.3.x.** Off unless `relay.sidecars.<name>` has `plugin: redmine`.
+`builtin: redmine`, its older spelling, and a Redmine service written by hand into
+`docker-compose.relay.yml` or `compose.local.yml` still work in 0.3.x but are **deprecated and
+removed in 0.4.0** (use `sgw plugin install redmine`); `sgw check` and `sgw verify` warn and print
+what to write instead.
 
 ## Try it
 

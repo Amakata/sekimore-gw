@@ -673,6 +673,21 @@ resource: as any `plugin:` instance not named after its kind it is not connected
 `sgw plugin install` prints `builtin:` (socket and resources written out) for a project pinned to a
 gateway from before `plugin:`, and refuses a second instance of a kind there.
 
+**Deprecated, removed in 0.4.0** (#835; the built-ins leave the gateway's image then): `builtin:`,
+and a built-in's service written by hand into `docker-compose.relay.yml` or `compose.local.yml`
+(`sekimore-relay sidecar <kind>`). Both work unchanged in 0.3.x. `sgw check`, `sgw verify`,
+`sgw recreate` and `sgw plugin list` warn about each: a hand-written service with the
+`sgw plugin install` that replaces it, and `builtin:`, where the project's gateway reads
+`plugin:`, with the lines to write in its place:
+
+```yaml
+    jira:
+      plugin: jira        # in place of builtin: jira; socket and resources lines deleted
+```
+
+An instance not named after its kind is also told to rename its permissions (`redmine:read`
+becomes `tracker:read`), since with `plugin:` it serves the resource named after it.
+
 ```sh
 sgw plugin install jira --as jira-legacy
 ```
