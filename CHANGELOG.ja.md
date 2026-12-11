@@ -11,6 +11,28 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.13（2026-12-11）
+
+0.3 系列のプレリリース。関所・Web UI・`sgw audit` の一覧は、件数で止まらず最後まで読む。`sekimore issue sub` でサブ issue を扱える。Jira と Confluence の件数の上限をなくした。UPGRADING（0.3.2-beta.13）を読む。組み込みサイドカーは実験的。
+
+### Security
+
+- `p521` を更新した（RUSTSEC-2026-0662） (#830)
+- サブ issue は、親のリポジトリと子のリポジトリの両方で `issue:update` を要し、件数の上限はない (#828)
+
+### Fix
+
+- Jira と Confluence: 1 回のリクエストの予算を超えた項目は「未確認」と示し、「対象の外」とは示さない (#831)
+
+### Enhancement
+
+- `sekimore issue sub add`、`issue sub remove`、`issue sub list`、`issue create --parent`。`issue view` は親と、サブ issue の進み具合を示す (#828)
+- Web UI と `sgw audit` の一覧は最後まで読む。「Load older」、24 時間の件数は段階的に増え、途中の件数は「≥N」と示す。`sgw audit --tail N` と `--all` (#829)
+- GitHub の一覧は最後まで読む。1 ページと `--after`、または `--all`。コメントは `--offset` (#832)
+- 関所自身の GitHub の読み取りは、1 リクエストの予算の中で最後まで読み、一部だけを返さず、失敗して止まる (#832)
+- PR の一覧、レビューのスレッド、ボードは最後まで読む。ボードは CLI が全部読む (#833)
+- Jira と Confluence の件数の上限をなくした。`attachment get --id` は 1 件を直接読む (#831)
+
 ## 0.3.2-beta.12（2026-12-10）
 
 0.3 系列のプレリリース。ホストの記録が署名つきの回数を持ち、macOS のログインキーチェーンに写しを置く。`sgw init` と最初の起動は、確かめずにプロジェクト名を渡さない。1 つのプラグインを複数のインスタンスで動かせる。プラグインは設定のスキーマを公開し、対象のルールを作る。UPGRADING（0.3.2-beta.12）を読む。組み込みサイドカーは実験的。
