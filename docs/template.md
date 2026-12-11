@@ -486,22 +486,27 @@ sgw update --apply    # move to it
 Once, for a project whose files of sgw's were edited before #741. It compares each compose file
 with the template the project was given (the release `sgw.toml` records, when the sha recorded
 for the file is that release's; sgw carries the 0.3 releases' compose files), the tags and the
-Debian aside, and shows what goes where, and each project file as it would be. Nothing is
+Debian aside, and shows what goes where, and a line for each project file it writes. Nothing is
 written without `--apply`.
 
 ```bash
-sgw update --migrate            # what moves, and the files as they would be
+sgw update --migrate            # what moves, and a line for each file
+sgw update --migrate --show     # the same, and the files in full
 sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild Container, commit
 ```
 
 - compose: what you added or changed goes to `compose.local.yml`; a list you changed otherwise
   than by adding is replaced whole there (`!override`), a key you removed is removed again
-  (`!reset`). ⚠ marks the gateway, networking and privileges. What sgw changed since your
+  (`!reset`). A service's `environment` and `labels` go variable by variable, never as
+  `!override` (the relay file adds to dev's): a variable you added or changed is written, one
+  you removed is listed and not moved (it comes back with sgw's file; `compose.local.yml` cannot
+  remove one entry of sgw's list), and one of sgw's own (`SEKIMORE_*`) that this version's file
+  no longer has goes with sgw's file. ⚠ marks the gateway, networking and privileges. What sgw changed since your
   template is not yours and is not moved. A key you and sgw both changed is listed, and that file
   is not moved: move it by hand. Without a record that matches, nothing of the file is moved
 - `--apply` first runs `docker compose config` on your files and on the template you were given
   under the new `compose.local.yml`, and writes nothing unless the settings are the same (the
-  Dockerfile dev is built from aside, when it moves). It then writes your files, and sgw's files
+  Dockerfile dev is built from aside, when it moves, and the variables listed as not moved). It then writes your files, and sgw's files
   it moved out of as this version has them at the project's tags (after checking they load): a
   Rebuild before the next `sgw update --apply` builds what was compared
 - devcontainer.json: additions and changes go to `devcontainer.local.json`; a removal, or a

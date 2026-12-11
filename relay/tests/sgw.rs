@@ -6662,17 +6662,53 @@ fn migrate_shows_what_moves_and_writes_nothing() {
         stderr.contains("sgw update --migrate shows what it would move"),
         "{stderr}"
     );
-    let (code, stdout, stderr) = migrate(&f, &dir, &["update", "--migrate"], &[]);
-    assert_eq!(code, Some(0), "{stdout}{stderr}");
-    for want in [
+    let plan_lines = [
         "  .devcontainer/docker-compose.yml → .devcontainer/compose.local.yml",
-        "      services.dev.environment: added — moved",
+        "      services.dev.environment.NEW: added — moved",
         "      ⚠ services.sekimore-gw.ports: changed — moved whole (!override)",
         "      ⚠ services.dev.dns: removed — removed again (!reset)",
         "  .devcontainer/Dockerfile → .devcontainer/Dockerfile.local",
         "  .devcontainer/devcontainer.json → .devcontainer/devcontainer.local.json",
         "      name: changed — moved",
         "  .devcontainer/scripts/post-create.sh → .devcontainer/scripts/post-create.local.sh",
+        "Nothing was written.",
+    ];
+    // #839: by default the plan and a line for each file, not the files
+    let (code, stdout, stderr) = migrate(&f, &dir, &["update", "--migrate"], &[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for want in plan_lines {
+        assert!(stdout.contains(want), "missing {want:?} in {stdout}");
+    }
+    // Dockerfile.local: the Dockerfile, its first comment two lines, and ARG SGW_BASE
+    let dockerfile_lines = std::fs::read_to_string(dc.join("Dockerfile"))
+        .unwrap()
+        .lines()
+        .count()
+        + 2;
+    for want in [
+        "The files it writes (sgw update --migrate --show prints them in full):",
+        "  .devcontainer/compose.local.yml: ",
+        " lines — services.dev.build, services.dev.environment, services.dev.dns, services.sekimore-gw.ports\n",
+        &format!("  .devcontainer/Dockerfile.local: {dockerfile_lines} lines, from .devcontainer/Dockerfile\n"),
+        "  .devcontainer/devcontainer.local.json: ",
+        " lines — name, customizations.vscode.extensions\n",
+        "  .devcontainer/scripts/post-create.local.sh: 5 lines, from .devcontainer/scripts/post-create.sh\n",
+    ] {
+        assert!(stdout.contains(want), "missing {want:?} in {stdout}");
+    }
+    for body in [
+        "--- ",
+        "!reset null",
+        "ARG SGW_BASE",
+        "make setup",
+        "#!/bin/sh",
+    ] {
+        assert!(!stdout.contains(body), "{body:?} in {stdout}");
+    }
+    // --show: the files in full
+    let (code, stdout, stderr) = migrate(&f, &dir, &["update", "--migrate", "--show"], &[]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for want in plan_lines.into_iter().chain([
         "--- .devcontainer/compose.local.yml",
         "    dns: !reset null",
         "      dockerfile: Dockerfile.local",
@@ -6681,10 +6717,11 @@ fn migrate_shows_what_moves_and_writes_nothing() {
         "ARG SGW_BASE\nFROM ${SGW_BASE}\n",
         "--- .devcontainer/scripts/post-create.local.sh\n#!/bin/sh\n",
         "set -e\nmake setup\n",
-        "Nothing was written.",
-    ] {
+        "    - NEW=1\n",
+    ]) {
         assert!(stdout.contains(want), "missing {want:?} in {stdout}");
     }
+    assert!(!stdout.contains("The files it writes"), "{stdout}");
     // the removal of SGW_BASE, which the project never had, is not one
     assert!(!stdout.contains("args: !reset"), "{stdout}");
     assert!(!stdout.contains("services.dev.build.args"), "{stdout}");
@@ -6945,7 +6982,7 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
     let (code, stdout, stderr) = migrate(&f, &dir, &["update", "--migrate"], &[]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     for want in [
-        "      services.dev.environment: added — moved",
+        "      services.dev.environment.NEW: added — moved",
         "      ⚠ services.dev.dns: removed — removed again (!reset)",
     ] {
         assert!(stdout.contains(want), "missing {want:?} in {stdout}");
@@ -7069,7 +7106,7 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
     );
     // an addition too: it could be a key sgw has since removed
     assert!(
-        stdout.contains("      services.dev.environment: NOT moved: sgw.toml does not say"),
+        stdout.contains("      services.dev.environment.NEW: NOT moved: sgw.toml does not say"),
         "{stdout}"
     );
     assert!(!stdout.contains("!reset"), "{stdout}");
@@ -7259,6 +7296,75 @@ fn migrate_on_a_project_from_before_the_pin() {
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     let (_, stdout, _) = migrate(&f, &dir, &["update", "--offline"], &[]);
     assert!(stdout.contains("Everything is up to date."), "{stdout}");
+}
+
+/// #840: dev's environment changed in docker-compose.yml (a variable added, one changed, one
+/// removed) moves variable by variable, never as `environment: !override`, which would drop
+/// the relay file's SEKIMORE_* variables. The removal is listed and comes back; the real
+/// Compose agrees with the rest, and the stack keeps every SEKIMORE_* variable.
+#[test]
+fn migrate_moves_dev_s_environment_by_variable_and_keeps_the_relay_file_s() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    edit_compose(
+        &f,
+        "      - NODE_OPTIONS=--max-old-space-size=4096\n",
+        "      - NODE_OPTIONS=--max-old-space-size=8192\n      - NEW=1\n",
+    );
+    edit_compose(&f, "      - PNPM_STORE_DIR=/pnpm-store\n", "");
+    let dc = f.project.join(".devcontainer");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for want in [
+        "      services.dev.environment.NODE_OPTIONS: changed — moved",
+        "      services.dev.environment.NEW: added — moved",
+        "      services.dev.environment.PNPM_STORE_DIR: removed — NOT moved: the local file can only add; it comes back with sgw's file",
+        "  .devcontainer/compose.local.yml: ",
+    ] {
+        assert!(stdout.contains(want), "missing {want:?} in {stdout}");
+    }
+    assert!(!stdout.contains("stays an edit"), "{stdout}");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "docker compose config: the settings are the same with the moved files, but for \
+             services.dev.environment.PNPM_STORE_DIR, listed above as NOT moved"
+        ),
+        "{stdout}"
+    );
+    let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
+    assert!(!local.contains("!override"), "{local}");
+    assert!(
+        local.contains("    - NODE_OPTIONS=--max-old-space-size=8192\n    - NEW=1\n"),
+        "{local}"
+    );
+    // the stack as Compose reads it now: the project's variables, sgw's back, the relay file's
+    let out = Command::new(&docker)
+        .args(["compose", "--project-directory"])
+        .arg(&dc)
+        .args(["-p", "sgw-migrate-env"])
+        .args(["-f", "docker-compose.yml", "-f", "docker-compose.relay.yml"])
+        .args(["-f", "compose.local.yml", "config", "--format", "json"])
+        .current_dir(&dc)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let env = &v["services"]["dev"]["environment"];
+    assert_eq!(env["NEW"], "1", "{env}");
+    assert_eq!(env["NODE_OPTIONS"], "--max-old-space-size=8192", "{env}");
+    assert_eq!(env["PNPM_STORE_DIR"], "/pnpm-store", "{env}");
+    for k in [
+        "SEKIMORE_BOOTSTRAP",
+        "SEKIMORE_ALLOW_AGENT_FORWARD",
+        "SEKIMORE_ALLOW_CREDENTIAL_HELPER",
+        "SEKIMORE_PROJECT",
+        "SEKIMORE_SIGNING_KEY_COMMENT",
+    ] {
+        assert!(env.get(k).is_some(), "{k}: {env}");
+    }
 }
 
 // ---- #741: compose settings that weaken isolation -------------------------------------------
