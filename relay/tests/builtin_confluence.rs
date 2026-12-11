@@ -6270,3 +6270,101 @@ async fn page_children_goes_on_with_a_cursor_to_the_last() {
         }
     }
 }
+
+/// #844: at sgw-agent's terminal, `--next` continues a list as `--cursor` does (as Jira's lists
+/// continue), and `--id` names the page as `--page` does (`page show`, `page attachments`) and as
+/// `--under` does (`page children`): the same output, exit 0. The message still says
+/// `--cursor`; `--help` names the aliases.
+#[tokio::test]
+async fn next_and_id_are_aliases_at_the_terminal() {
+    for dep in BOTH {
+        let r = start(dep).await;
+        let cli = agent_cli(&r.f).await;
+        let run = |args: Vec<String>| {
+            let cli = &cli;
+            async move {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let (code, out, err) = sgw_agent(cli, &args).await;
+                assert_eq!(code, 0, "{dep:?} {args:?}: {err}");
+                out
+            }
+        };
+        let words = |ws: &[&str]| ws.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let list = words(&[
+            "confluence",
+            "page",
+            "list",
+            "--target",
+            "hb",
+            "--limit",
+            "2",
+        ]);
+        let first = run(list.clone()).await;
+        let cursor = first
+            .lines()
+            .last()
+            .and_then(|l| l.strip_prefix("There is more: add --cursor "))
+            .unwrap_or_else(|| panic!("{dep:?} {first}"))
+            .to_string();
+        let by_cursor = run([list.clone(), words(&["--cursor", &cursor])].concat()).await;
+        let by_next = run([list.clone(), words(&["--next", &cursor])].concat()).await;
+        // the same page; each cursor is sealed anew, so the last lines differ but in it
+        let page = |out: &str| {
+            out.lines()
+                .filter(|l| !l.starts_with("There is more: add --cursor "))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page(&by_next), page(&by_cursor), "{dep:?}");
+        assert!(!page(&by_next).is_empty(), "{dep:?}");
+        assert_ne!(page(&by_next), page(&first), "{dep:?}");
+
+        for (cmd, flag, page) in [
+            ("show", "--page", "10"),
+            ("attachments", "--page", "10"),
+            ("children", "--under", "40"),
+        ] {
+            let given = run(words(&[
+                "confluence",
+                "page",
+                cmd,
+                "--target",
+                "hb",
+                flag,
+                page,
+            ]))
+            .await;
+            let by_id = run(words(&[
+                "confluence",
+                "page",
+                cmd,
+                "--target",
+                "hb",
+                "--id",
+                page,
+            ]))
+            .await;
+            assert_eq!(by_id, given, "{dep:?} {cmd}");
+            assert!(!given.is_empty(), "{dep:?} {cmd}");
+        }
+
+        // the writes too: `page comment` and `page update` take `--id` for the page
+        for (cmd, target, rest) in [
+            ("comment", "hb", ["--text", "x"]),
+            ("update", "mine", ["--body", "<p>b</p>"]),
+        ] {
+            let page = if cmd == "comment" { "41" } else { "42" };
+            let mut args = words(&["confluence", "page", cmd, "--target", target, "--id", page]);
+            args.extend(rest.iter().map(|w| w.to_string()));
+            let by_id = run(args).await;
+            assert!(!by_id.is_empty(), "{dep:?} {cmd}");
+            let help = run(words(&["confluence", "page", cmd, "--help"])).await;
+            assert!(help.contains("--id"), "{dep:?} {cmd}: {help}");
+        }
+
+        let help = run(words(&["confluence", "page", "list", "--help"])).await;
+        assert!(help.contains("--next"), "{help}");
+        let help = run(words(&["confluence", "page", "show", "--help"])).await;
+        assert!(help.contains("--id"), "{help}");
+    }
+}

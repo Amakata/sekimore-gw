@@ -3798,6 +3798,58 @@ fn searches(r: &Run) -> usize {
         .count()
 }
 
+/// #844: `sgw-agent whoami` gives a sidecar with targets a line under `sidecar targets`: each
+/// target with what it allows; no `sidecar permissions` line where the project grants none of
+/// its own.
+#[tokio::test]
+async fn whoami_lists_each_target_with_what_it_allows() {
+    let r = start(false).await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(&cli, &["whoami"]).await;
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = out.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("sidecar targets (sgw-agent <sidecar> <command> --target <t>; `sgw-agent <sidecar> targets` lists the commands):"))
+        .unwrap_or_else(|| panic!("{out}"));
+    let jira = lines[at + 1];
+    assert!(jira.starts_with("  jira  "), "{out}");
+    let targets: Vec<&str> = jira["  jira  ".len()..].split("; ").collect();
+    for want in [
+        "ops: comment create read transition update",
+        "ops-read: read",
+        "ops-case: comment read",
+    ] {
+        assert!(targets.contains(&want), "{want}: {out}");
+    }
+    assert_eq!(targets.len(), 7, "{out}");
+    assert!(!out.contains("sidecar permissions"), "{out}");
+}
+
+/// #844: a target that allows nothing shows `(none)`, whether its allow is empty or its own deny
+/// takes the one thing it allowed; a target's own deny takes a permission off that target alone.
+#[tokio::test]
+async fn whoami_shows_none_for_a_target_that_allows_nothing() {
+    let extra = "        ops-void: { project: OPS, allow: [read], deny: [read] }\n        ops-empty: { project: OPS, allow: [] }\n        ops-some: { project: OPS, allow: [read, comment], deny: [comment] }\n";
+    let r = start_with(false, None, extra).await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(&cli, &["whoami"]).await;
+    assert_eq!(code, 0, "{err}");
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("  jira  "))
+        .unwrap_or_else(|| panic!("{out}"));
+    let targets: Vec<&str> = line["  jira  ".len()..].split("; ").collect();
+    for want in [
+        "ops-void: (none)",
+        "ops-empty: (none)",
+        "ops-some: read",
+        "ops-read: read",
+    ] {
+        assert!(targets.contains(&want), "{want}: {out}");
+    }
+}
+
 /// `meta` prints what the target reads, one value a line, at sgw-agent's terminal: not the
 /// excluded type (Bug), nor the status only Bug has (レビュー); the untranslated name in brackets
 /// where Jira gives one, on Cloud and Data Center. A target narrowed to some types and labels

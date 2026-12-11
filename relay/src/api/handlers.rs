@@ -13,6 +13,7 @@ use super::types::{ApiRequest, ApiResponse, BootstrapRequest, BootstrapResponse,
 use super::{read_body, ApiContext, ApiError};
 use crate::audit::Actor;
 use crate::config::{BootstrapMode, OnExists};
+use crate::forge::command::plain;
 use crate::forge::{unexpected, Answer, Handle, Query, Resolved};
 use crate::paths;
 use crate::policy::SigningMode;
@@ -733,6 +734,42 @@ async fn whoami(
         format!(
             "\nsidecar permissions (sgw-agent <sidecar> …): {}",
             commands.join(" ")
+        )
+    };
+    // #844: a sidecar with targets is granted per target: a line per sidecar, each target with
+    // what it allows (`sgw-agent <sidecar> targets` has the commands)
+    let mut by_sidecar: Vec<(&str, Vec<String>)> = Vec::new();
+    for t in &ctx.project.targets {
+        let allowed: Vec<&str> = t
+            .allow
+            .iter()
+            .filter(|p| ctx.project.target_grants(t, p))
+            .map(String::as_str)
+            .collect();
+        let entry = format!(
+            "{}: {}",
+            plain(&t.name),
+            if allowed.is_empty() {
+                "(none)".to_string()
+            } else {
+                allowed.join(" ")
+            }
+        );
+        match by_sidecar.iter_mut().find(|(s, _)| *s == t.service) {
+            Some((_, list)) => list.push(entry),
+            None => by_sidecar.push((&t.service, vec![entry])),
+        }
+    }
+    let commands = if by_sidecar.is_empty() {
+        commands
+    } else {
+        format!(
+            "{commands}\nsidecar targets (sgw-agent <sidecar> <command> --target <t>; `sgw-agent <sidecar> targets` lists the commands):\n  {}",
+            by_sidecar
+                .iter()
+                .map(|(s, ts)| format!("{s}  {}", ts.join("; ")))
+                .collect::<Vec<_>>()
+                .join("\n  ")
         )
     };
     let msg = format!(

@@ -108,7 +108,7 @@ Each acts on one target (`--target <name>`), and is granted by the target's `all
 | Command | Permission |
 |---|---|
 | `meta [--kind tracker\|status\|priority\|version\|category] [--project <id>]` (#716) | `read` |
-| `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` | `read` |
+| `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` — `--next n` is the same as `--offset n` (#844), as Jira's lists continue | `read` |
 | `issue search --query <text> [same options]` | `read` |
 | `issue show --id <n>` (with its notes) | `read` |
 | `wiki list [--project <id>]` | `read` |

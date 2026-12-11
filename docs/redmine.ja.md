@@ -103,7 +103,7 @@ Redmine のサービスは、0.3.x では動くが**非推奨で 0.4.0 で廃止
 | コマンド | 権限 |
 |---|---|
 | `meta [--kind tracker\|status\|priority\|version\|category] [--project <id>]`（#716） | `read` |
-| `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` | `read` |
+| `issue list [--project <id>] [--status open\|closed\|all] [--mine] [--limit n] [--offset n]` — `--next n` は `--offset n` と同じ（#844。Jira の一覧の続け方にそろえた） | `read` |
 | `issue search --query <text> [同じオプション]` | `read` |
 | `issue show --id <n>`（注記つき） | `read` |
 | `wiki list [--project <id>]` | `read` |

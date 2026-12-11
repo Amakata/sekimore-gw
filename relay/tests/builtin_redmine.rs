@@ -1985,6 +1985,10 @@ async fn the_agent_sees_pages_writes_and_refusals_on_its_terminal() {
             && lines[1].starts_with("#10 New | Normal | user 7 (7) | updated "),
         "{out}"
     );
+    // #844: --next is the same as --offset, as Jira's lists continue
+    let (code, by_next, err) = sgw_agent(&cli, &[&list[..], &["--next", "2"]].concat()).await;
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(by_next, out);
     // and as JSON with --json
     let (code, out, err) =
         sgw_agent(&cli, &[&list[..], &["--offset", "2", "--json"]].concat()).await;

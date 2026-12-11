@@ -60,12 +60,14 @@ pub fn get_args() -> Vec<ArgSpec> {
             help: "The attachment's file name, as the list shows it".into(),
             kind: ArgKind::String,
             required: false,
+            aliases: Vec::new(),
         },
         ArgSpec {
             name: "id".into(),
             help: "The attachment's id, as the list shows it".into(),
             kind: ArgKind::String,
             required: false,
+            aliases: Vec::new(),
         },
     ]
 }

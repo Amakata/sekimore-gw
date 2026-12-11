@@ -125,6 +125,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 - `--sort` なしは従来どおり、一覧はタイトル順、検索は関連度順
 - 1 ページを 1 行で表示する: `id | space | updated <when> by <name> (<id>) | title`。`--json` で全フィールド（`updated`、`updated_by`・`author`（`{id, name}`）、`space`、`parent`、`labels`、`line`）を出す
 - 対象の絞り込みは常にクエリに入る。これらはさらに絞るだけ
+- `--next` は `--cursor` と同じ（#844。Jira の一覧の続け方にそろえた）。メッセージは `--cursor` のまま。`--id` はページを指すところで `--page` と同じ（`page show`、`page attachments`、`page comment`、`page update`。`attachment get` の `--id` は添付ファイルの id なので別）。`page children` では `--under` と同じ。
 - `--cursor` で続きを読むときは同じオプションを付ける。読んでいる間に変わったページは順番が動くことがある
 
 ## 対象
