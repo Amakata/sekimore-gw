@@ -11,7 +11,9 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
-## Unreleased
+## 0.3.2-beta.14（2026-12-11）
+
+0.3 系列のプレリリース。プロジェクト全体のサイドカーのキーが、その種類に無い操作を指していると、設定の読み込みで断る。UPGRADING（0.3.2-beta.14）を読む。
 
 ### Fix
 
