@@ -77,8 +77,8 @@ fn the_guide_is_available_in_both_languages() {
         "refs/heads/<branch>",
         "refs/pr/",
         "sgw-agent whoami",
-        "sgw-agent pr create",
-        "sgw-agent ci log",
+        "sgw-agent github pr create",
+        "sgw-agent github ci log",
     ] {
         assert!(AGENT_GUIDE_EN.contains(needle), "en guide misses {needle}");
         assert!(AGENT_GUIDE_JA.contains(needle), "ja guide misses {needle}");
@@ -100,7 +100,7 @@ fn denial_messages_stay_english() {
 }
 
 /// The guide annotates every command with the permission key it needs, because an agent that sees
-/// `sekimore pr update` will otherwise assume a `pr:update` key exists and ask a human for it.
+/// `sgw-agent github pr update` will otherwise assume a `pr:update` key exists and ask a human for it.
 /// A key written there that the policy does not define is worse than no annotation at all.
 #[test]
 fn every_permission_named_in_the_guide_exists() {

@@ -1851,7 +1851,7 @@ impl GitHub {
         }
         let Some((file_index, f)) = target else {
             return Err(GhError::Refused(format!(
-                "#{number} does not touch {}; sekimore pr files --number {number} lists what it does",
+                "#{number} does not touch {}; sgw-agent github pr files --number {number} lists what it does",
                 path.unwrap_or_default()
             )));
         };

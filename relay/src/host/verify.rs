@@ -2075,11 +2075,11 @@ pub fn probe_from_permissions(who: &str) -> Option<Vec<&'static str>> {
         .unwrap_or("");
     let has = |p: &str| perms.split_whitespace().any(|x| x == p);
     if has("pr:read") {
-        Some(vec!["pr", "list", "--limit", "1"])
+        Some(vec!["github", "pr", "list", "--limit", "1"])
     } else if has("issue:read") {
-        Some(vec!["issue", "list", "--limit", "1"])
+        Some(vec!["github", "issue", "list", "--limit", "1"])
     } else if has("repo:read") {
-        Some(vec!["repo", "vocabulary"])
+        Some(vec!["github", "repo", "vocabulary"])
     } else {
         None
     }
@@ -2133,7 +2133,13 @@ const API_ERROR_SHOWN: usize = 300;
 /// stderr is read, folded onto one line: the last line of it was `})`, the tail of a JSON body.
 pub fn api_verdict(stderr: &str) -> ApiVerdict {
     use crate::github::TOKEN_REJECTED;
-    let folded = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    // #834: an sgw-agent that ran a top-level form says so first; that line is not the error
+    let folded = stderr
+        .lines()
+        .filter(|l| !crate::cli::agent::standalone::is_deprecation_notice(l))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
     let rejected = folded.contains(TOKEN_REJECTED) || folded.contains("HTTP 401 (");
     let mut what = folded.as_str();
     // `sgw-agent: denied: …`, the CLI's own name whatever it was called as
@@ -3174,14 +3180,14 @@ mod tests {
         let who = "project=x\npermissions (every repo): ci:read pr:read issue:read\n";
         assert_eq!(
             probe_from_permissions(who).unwrap(),
-            vec!["pr", "list", "--limit", "1"]
+            vec!["github", "pr", "list", "--limit", "1"]
         );
         let who = "permissions: issue:read repo:read\n";
-        assert_eq!(probe_from_permissions(who).unwrap()[0], "issue");
+        assert_eq!(probe_from_permissions(who).unwrap()[1], "issue");
         let who = "permissions: repo:read\n";
         assert_eq!(
             probe_from_permissions(who).unwrap(),
-            vec!["repo", "vocabulary"]
+            vec!["github", "repo", "vocabulary"]
         );
         assert!(probe_from_permissions("permissions: pr:create\n").is_none());
         // the boundary: pr:read must be the whole word
@@ -3334,6 +3340,24 @@ mod https_verdict_tests {
                 "sekimore: denied: GET /repos/o/r/pulls: HTTP 403 (Resource not accessible)"
             ),
             ApiVerdict::Refused(_)
+        ));
+    }
+
+    /// #834: the deprecation notice of a top-level form is not taken for the error.
+    #[test]
+    fn the_deprecation_notice_is_not_the_api_error() {
+        let notice = crate::cli::agent::standalone::deprecation_notice("pr");
+        assert_eq!(
+            api_verdict(&format!(
+                "{notice}\nsgw-agent: denied: the secret store is locked; ask a human to run: sgw unlock\n"
+            )),
+            ApiVerdict::Refused(
+                "the secret store is locked; ask a human to run: sgw unlock".into()
+            )
+        );
+        assert!(matches!(
+            api_verdict(&format!("{notice}\n")),
+            ApiVerdict::Unreached(_)
         ));
     }
 

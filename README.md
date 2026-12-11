@@ -105,7 +105,7 @@ You need:
 10. Try it, in the dev container's terminal:
     ```bash
     sgw-agent whoami            # the permissions: pr:create … and no pr:merge
-    sgw-agent pr merge --number 1
+    sgw-agent github pr merge --number 1
     # sgw-agent: denied: pr:merge is not allowed by policy
     ```
 

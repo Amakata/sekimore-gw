@@ -321,7 +321,7 @@ pub fn plan_push(
             if !policy.bases.is_empty() {
                 return Err(Denied::RefNotAllowed {
                     name: u.name.to_string(),
-                    reason: "refs/pr/* opens against the default branch, which this repository's `bases` restricts; push to refs/for/<base>, or to refs/heads/<branch> and open the PR with `sekimore pr create --base`",
+                    reason: "refs/pr/* opens against the default branch, which this repository's `bases` restricts; push to refs/for/<base>, or to refs/heads/<branch> and open the PR with `sgw-agent github pr create --base`",
                 });
             }
             if !policy.allows_push(branch) {

@@ -237,6 +237,7 @@ async fn pr_comments_last_prints_the_newest() {
     let number = PAGED_PRS.start() + 150;
     let n = number.to_string();
     let args = [
+        "github",
         "pr",
         "comments",
         "--repo",
@@ -339,6 +340,7 @@ async fn last_against_a_gateway_that_predates_it_is_refused() {
     let addr = gateway_before_778().await;
     let a = agent(addr, &format!("SEKIMORE_TOKEN=skm_{}\n", "1".repeat(64)));
     let args = [
+        "github",
         "pr",
         "comments",
         "--repo",

@@ -1488,7 +1488,7 @@ async fn issue_update(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse,
     let (auth, r) = numbered_scope(ctx, req, Resource::Issue, Action::Update)?;
     if names_a_pull_request(r, &auth, req.number).await? {
         return Err(ApiError::bad_request(format!(
-            "#{} is a pull request; use sekimore pr update",
+            "#{} is a pull request; use sgw-agent github pr update",
             req.number
         )));
     }

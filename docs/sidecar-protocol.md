@@ -826,8 +826,8 @@ the status above. `sgw-agent` prints `message`, or `data` when there is no messa
 `sgw-agent whoami` lists the granted permissions on a line of their own:
 `sidecar permissions (sgw-agent <sidecar> …): notes:read notes:write`.
 
-The GitHub commands keep their short form (`sgw-agent pr …`); `sgw-agent github <command>` is the
-long form.
+The GitHub commands are `sgw-agent github <command>`. Their top-level form (`sgw-agent pr …`) is
+deprecated: it prints a notice on stderr and is removed in 0.4.0.
 
 ## What the gateway guarantees
 

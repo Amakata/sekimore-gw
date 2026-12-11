@@ -47,7 +47,7 @@ fn forges() -> [Forge; 2] {
 }
 
 async fn run(cli: &AgentCli, args: &[&str]) -> (i32, String, String) {
-    let mut all = vec!["--repo", AWESOME];
+    let mut all = vec!["--repo", AWESOME, "github"];
     all.extend_from_slice(args);
     sgw_agent(cli, &all).await
 }
@@ -400,6 +400,7 @@ async fn a_server_without_sub_issues_says_so() {
             &[
                 "--repo",
                 "ghe.example.com/Corp/tool",
+                "github",
                 "issue",
                 "sub",
                 "list",
@@ -420,6 +421,7 @@ async fn a_server_without_sub_issues_says_so() {
             &[
                 "--repo",
                 "ghe.example.com/Corp/tool",
+                "github",
                 "issue",
                 "create",
                 "--title",
@@ -439,6 +441,7 @@ async fn a_server_without_sub_issues_says_so() {
                 &[
                     "--repo",
                     "ghe.example.com/Corp/tool",
+                    "github",
                     "issue",
                     "sub",
                     verb,
@@ -562,6 +565,7 @@ async fn adding_a_child_already_under_this_parent_changes_nothing() {
             &[
                 "--repo",
                 OTHER,
+                "github",
                 "issue",
                 "sub",
                 "add",
@@ -767,7 +771,7 @@ async fn a_gateway_that_predates_sub_issues_is_named_and_nothing_is_opened() {
             .env("SEKIMORE_AGENT_ENV_FILE", &env_file)
             .env("SEKIMORE_RELAYS_FILE", dir.path().join("relays.json"))
             .env("SEKIMORE_LANG", "en")
-            .args(["--repo", AWESOME])
+            .args(["--repo", AWESOME, "github"])
             .args(args);
         let out = tokio::task::spawn_blocking(move || c.output().unwrap())
             .await

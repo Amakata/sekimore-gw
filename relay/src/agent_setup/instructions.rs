@@ -88,7 +88,7 @@ pub fn agents_block(signing_required: bool) -> String {
     let mut s = String::from(
         "## sekimore-relay (git and GitHub go through the relay)\n\n\
          In this environment git push, pull requests, CI checks and the GitHub API all go through sekimore-relay. Run `sgw-agent guide` before you start working.\n\
-         In short: push to `HEAD:refs/heads/sekimore/<topic>` (then `sgw-agent pr create`) or to `HEAD:refs/for/<base>`. Direct pushes to main, tags, deletions and HTTPS git are refused.\n\
+         In short: push to `HEAD:refs/heads/sekimore/<topic>` (then `sgw-agent github pr create`) or to `HEAD:refs/for/<base>`. Direct pushes to main, tags, deletions and HTTPS git are refused.\n\
          Check your permissions and repositories with `sgw-agent whoami`. Denials are printed on stderr as `sgw-agent: …`. The operator's credentials are not in this environment; do not try to work around the relay.\n",
     );
     if signing_required {

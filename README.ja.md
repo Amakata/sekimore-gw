@@ -100,7 +100,7 @@ dev コンテナから外に出る道はゲートウェイだけです。
 10. 試す。dev コンテナのターミナルで:
     ```bash
     sgw-agent whoami            # 権限: pr:create … があり pr:merge が無い
-    sgw-agent pr merge --number 1
+    sgw-agent github pr merge --number 1
     # sgw-agent: denied: pr:merge is not allowed by policy
     ```
 

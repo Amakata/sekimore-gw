@@ -35,7 +35,7 @@ of the same tag) and, later, the `sgw` binaries. One version number, `relay/Carg
    their sha256 files and `install.sh` attached
 6. Publish the Release with the changelog's bullets as its notes:
    ```
-   sekimore release edit --repo Amakata/sekimore-gw --tag vX.Y.Z --notes="- …" --draft false
+   sekimore github release edit --repo Amakata/sekimore-gw --tag vX.Y.Z --notes="- …" --draft false
    ```
    (`release create` would collide with the draft the workflow made)
 
@@ -93,7 +93,7 @@ install command `sgw update` prints names its version). The workflows decide it 
 
 What is left to a person, publishing a 0.2.x after 0.3.0: the usual steps, then a look that the
 `Latest Release` run went green and that `releases/latest` still names the 0.3 release. If the run
-did not start, start it: `sekimore ci dispatch --repo Amakata/sekimore-gw --workflow
+did not start, start it: `sekimore github ci dispatch --repo Amakata/sekimore-gw --workflow
 release-latest.yml --ref main`. Until it finishes (under a minute), `releases/latest/download/`
 serves the 0.2.x just published.
 

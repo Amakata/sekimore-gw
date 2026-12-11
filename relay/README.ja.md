@@ -20,8 +20,8 @@ sekimore-gw のイメージに同梱されており、`config.yml` に `handler:
                                  ・refs/for/<base> と refs/pr/<branch> をブランチと PR にする
                                                     使う資格情報: 運用者の ssh-agent
 
-  sekimore pr create     ─HTTP→  :8420  REST API          ─API→   GitHub
-  sekimore ci log                ・プロジェクトトークン skm_ を検証する
+  sekimore github pr     ─HTTP→  :8420  REST API          ─API→   GitHub
+  sekimore github ci             ・プロジェクトトークン skm_ を検証する
                                  ・このリソース × アクションは許可されているか
                                                     使う資格情報: device flow のトークン
 
@@ -201,22 +201,26 @@ git push origin HEAD:refs/for/main              # sekimore/main-<sha7> に push 
 git push origin HEAD:refs/heads/sekimore/x      # `push` が許すブランチ（既定は sekimore/*）への直接 push
 
 sekimore whoami                                 # 自分の権限と repo
-sekimore pr create --head sekimore/x --base main --title T --body="…"
-sekimore pr status --number 12                  # PR の CI チェック（--json で機械可読）
-sekimore pr merge --number 12 --method squash --delete-branch   # base は bases、head は push に対して検査
-sekimore pr update --number 12 --title T         # --base は bases に対して再検査される
-sekimore pr reopen --number 12                   # issue reopen も同じ。閉じるのと同じ権限が要る
-sekimore ci runs --ref v0.2.0                   # タグ / ブランチ / SHA に紐づく workflow run
-sekimore ci jobs --number 12                    # PR の全 run のジョブ一覧（失敗と job_id が分かる）
-sekimore ci log --number 12                     # 失敗ジョブのログを末尾から。--before / --window で前へ
-sekimore issue create --title T --labels bug    # ラベルを付けるには issue:label も要る
-sekimore release create --tag v0.2.6            # タグを push した後に実行する。本文は GitHub が書く
-sekimore release view --tag v0.2.6              # タグに対応する Release
-sekimore release list --limit 10                # Release の一覧（新しい順）
-sekimore release edit --tag v0.2.6 --draft false # draft を公開する（release:publish が要る）
-sekimore issue unlabel --number 5 --labels bug   # issue unassign も同じ形
-sekimore ci rerun --run-id 123 [--all]           # ci cancel --run-id 123 もある。どちらも ci:rerun が要る
+sekimore github pr create --head sekimore/x --base main --title T --body="…"
+sekimore github pr status --number 12           # PR の CI チェック（--json で機械可読）
+sekimore github pr merge --number 12 --method squash --delete-branch   # base は bases、head は push に対して検査
+sekimore github pr update --number 12 --title T  # --base は bases に対して再検査される
+sekimore github pr reopen --number 12            # issue reopen も同じ。閉じるのと同じ権限が要る
+sekimore github ci runs --ref v0.2.0            # タグ / ブランチ / SHA に紐づく workflow run
+sekimore github ci jobs --number 12             # PR の全 run のジョブ一覧（失敗と job_id が分かる）
+sekimore github ci log --number 12              # 失敗ジョブのログを末尾から。--before / --window で前へ
+sekimore github issue create --title T --labels bug    # ラベルを付けるには issue:label も要る
+sekimore github release create --tag v0.2.6     # タグを push した後に実行する。本文は GitHub が書く
+sekimore github release view --tag v0.2.6       # タグに対応する Release
+sekimore github release list --limit 10         # Release の一覧（新しい順）
+sekimore github release edit --tag v0.2.6 --draft false # draft を公開する（release:publish が要る）
+sekimore github issue unlabel --number 5 --labels bug   # issue unassign も同じ形
+sekimore github ci rerun --run-id 123 [--all]    # ci cancel --run-id 123 もある。どちらも ci:rerun が要る
 ```
+
+GitHub のコマンドは `github` の下にあります（`sekimore github pr …`）。**非推奨:** 第 1 階層の同じコマンド
+（`sekimore pr …`、`issue`、`ci`、`release`、`project`、`search`、`repo`、`security`、`milestone`）は
+0.3.x では同じ出力と終了コードで動き、stderr に注意を 1 行出します。0.4.0 で削除されます。権限名（`pr:read` など）は変わりません。
 
 AI エージェント向けの使い方は `sgw-agent guide` で表示できます。ガイドは CLI に埋め込まれており、正本は `relay/share/agent-guide.en.md` と `agent-guide.ja.md` です。
 `sgw-agent setup` が同じ内容を Claude Code の skill（`~/.claude/skills/sgw-agent/SKILL.md`）と Codex CLI の `~/.codex/AGENTS.md`（マーカー付きブロック）に配置するので、
@@ -336,8 +340,8 @@ relay:
 
 `refs/pr/` では base を指定できません。base を安全に埋め込む方法が無いためです。git が区切り文字として受け付ける文字は
 どれもブランチ名の中でも使え、git がブランチ名で禁止している文字（`:` `^` `~`）は refspec でも拒否されます。
-別の base に対して pull request を作るには、pull request を作らずに push してから `sgw-agent pr create --head <branch> --base <base>` を実行するか、
-後から `sgw-agent pr update --base <base>` で base を変更します。
+別の base に対して pull request を作るには、pull request を作らずに push してから `sgw-agent github pr create --head <branch> --base <base>` を実行するか、
+後から `sgw-agent github pr update --base <base>` で base を変更します。
 
 **`refs/pr/` を使うには、`bases` が未設定である必要があります。** `refs/pr/` の push は既定ブランチに対して pull request を作りますが、
 関所が既定ブランチを知るのは API からで、それは push の後です。`bases` を列挙しているリポジトリでは、ブランチが上流に届いた後でしか
@@ -405,10 +409,10 @@ device flow トークンは既に `repo` スコープを持っているので、
 
 ```bash
 git push origin v0.2.6                                   # タグが先に上流に存在している必要がある
-sekimore release create --tag v0.2.6                     # 本文はマージ済み PR から GitHub が書く
-sekimore release create --tag v0.2.6 --notes-file NOTES.md --draft
-sekimore release view --tag v0.2.6
-sekimore release list --limit 10
+sekimore github release create --tag v0.2.6              # 本文はマージ済み PR から GitHub が書く
+sekimore github release create --tag v0.2.6 --notes-file NOTES.md --draft
+sekimore github release view --tag v0.2.6
+sekimore github release list --limit 10
 ```
 
 - タグが上流に既に存在している必要があるので、このコマンドはタグを push した後に実行します。タグが無いと GitHub は 422 を返します。
@@ -418,7 +422,7 @@ sekimore release list --limit 10
   その後ろに追記されます。
 - `--title` の既定値はタグ名なので、Release に必ずタイトルが付きます。`--prerelease` を付けると prerelease になります。
 - `--draft` は未公開の状態で Release を作り、公開を人間に委ねます。既定では公開済みの状態で作られます。
-- `sgw-agent release edit --tag v0.2.6 --draft false` はその draft を公開します。これには `release:publish` が必要です。
+- `sgw-agent github release edit --tag v0.2.6 --draft false` はその draft を公開します。これには `release:publish` が必要です。
   draft のまま編集する（`--title`、`--notes`、`--prerelease`）だけなら `release:create` で足ります。
 
 ### 持ち出し対策: 443 の送信上限と `https-relay`
