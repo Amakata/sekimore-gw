@@ -2164,6 +2164,25 @@ pub fn relays_for(
 /// #345: the checklist issue #60 carries.
 pub const TASK_BODY: &str = "## Deploy\n\n- [ ] build\n- [x] push image\n- Staging\n  - [ ] smoke test\n- Production\n  - [ ] smoke test\n";
 
+/// A socket bound to a loopback port and not listening. A connection to the port is refused, as
+/// to a free one, and no other process can take the port while the socket is held. A port bound
+/// with port 0 and let go could be, by another test binary running at the same time: its
+/// listener, or its outgoing connection. The same as the crate's `netutil::test_port`.
+pub fn refusing_port() -> (socket2::Socket, SocketAddr) {
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let addr = sock.local_addr().unwrap().as_socket().unwrap();
+    (sock, addr)
+}
+
+/// The socket of [`refusing_port`] listening from now on, as a server that comes up late.
+pub fn listen_late(sock: socket2::Socket) -> TcpListener {
+    sock.listen(128).unwrap();
+    sock.set_nonblocking(true).unwrap();
+    TcpListener::from_std(sock.into()).unwrap()
+}
+
 /// `sgw-agent <sidecar> …` as the agent runs it: the process, its stdout, stderr and exit code,
 /// against the gateway's API, with the relays file `sgw-agent setup` would save.
 pub struct AgentCli {

@@ -55,12 +55,18 @@ run_one() {
   flock "$dir/print.lock" sh -c 'echo "$1"; cat "$2"' _ \
     "==== $(basename "$exe") (exit $rc, $((SECONDS - start)) s)" "$log"
   [ "$rc" -eq 0 ] || echo "$exe" >>"$dir/failed"
+  echo "$exe" >>"$dir/ran"
 }
 export -f run_one
 
+# its own status says nothing the files do not; what counts is that every binary ran (below)
 xargs -a "$out/order" -P "$jobs" -I{} bash -c 'run_one "$1" "$2"' _ {} "$out" || true
+if [ "$(sort "$out/ran" 2>/dev/null)" != "$(sort "$out/order")" ]; then
+  echo "test-parallel: not every test binary ran" >&2
+  exit 2
+fi
 
-cargo test "$@" --doc
+cargo test "$@" --doc || echo "the doctests" >>"$out/failed"
 
 if [ -s "$out/failed" ]; then
   echo "test-parallel: failed:" >&2

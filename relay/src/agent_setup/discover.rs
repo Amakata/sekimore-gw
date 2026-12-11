@@ -307,19 +307,12 @@ mod tests {
     #[tokio::test]
     async fn the_scan_keeps_looking_until_the_gateway_appears() {
         let lo = Ipv4Addr::LOCALHOST;
-        // a port bound and not listened on yet: it refuses connections as a free port does, and
-        // no other process can take it meanwhile (a port let go and bound again later could be,
-        // with the test binaries run side by side)
-        let sock =
-            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        sock.bind(&std::net::SocketAddr::from((lo, 0)).into())
-            .unwrap();
-        let port = sock.local_addr().unwrap().as_socket().unwrap().port();
+        // a port nobody listens on yet
+        let (sock, addr) = crate::netutil::test_port::refusing();
+        let port = addr.port();
         let opener = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(900)).await;
-            sock.listen(128).unwrap();
-            sock.set_nonblocking(true).unwrap();
-            tokio::net::TcpListener::from_std(sock.into()).unwrap()
+            crate::netutil::test_port::listen(sock)
         });
         let found = scan(&[lo], port, Duration::from_secs(10)).await;
         assert_eq!(found, Some(lo));
@@ -330,9 +323,8 @@ mod tests {
     #[tokio::test]
     async fn the_scan_gives_up_when_the_wait_is_used_up() {
         let lo = Ipv4Addr::LOCALHOST;
-        let probe = std::net::TcpListener::bind((lo, 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        let (_held, addr) = crate::netutil::test_port::refusing();
+        let port = addr.port();
         let started = std::time::Instant::now();
         let found = scan(&[lo], port, Duration::from_millis(800)).await;
         assert_eq!(found, None);
