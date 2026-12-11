@@ -177,8 +177,16 @@ pub fn logs(docker: &Docker, tail: u32) -> anyhow::Result<i32> {
 
 /// #731: `docker restart` the gateway, then each sidecar, naming every container; then the
 /// unlock step when the gateway was restarted. 1 when a sidecar is not running afterwards (named
-/// on stderr), after the rest is done.
-pub fn restart(docker: &Docker, project: &str, no_tty: bool, sides: Sides) -> anyhow::Result<i32> {
+/// on stderr), after the rest is done. #842: `config_changed` (a configuration approved for this
+/// start) runs dev's setup again after the gateway, as `recreate` does: dev's `sgw-agent` keeps
+/// the sidecars its last setup saw until then.
+pub fn restart(
+    docker: &Docker,
+    project: &str,
+    no_tty: bool,
+    sides: Sides,
+    config_changed: bool,
+) -> anyhow::Result<i32> {
     if sides.gateway {
         let cid = docker.find_container(GATEWAY)?;
         let rc = docker.run(&["restart".into(), cid.clone()])?;
@@ -199,11 +207,32 @@ pub fn restart(docker: &Docker, project: &str, no_tty: bool, sides: Sides) -> an
             Err(e) => return Err(e),
         }
     }
+    if sides.gateway && config_changed {
+        // the setup reads the sidecars off the relay: one still starting would change nothing
+        docker.wait_gateway_ready();
+        dev_setup(
+            docker,
+            "sgw.restart.dev_setup",
+            "sgw.restart.dev_setup_failed",
+        );
+    }
     if sides.gateway {
         // #362: a restarted gateway comes back with its store locked, and nothing said so
         unlock_if_locked(docker, project, no_tty);
     }
     Ok(rc)
+}
+
+/// dev's setup again (`SETUP_IN_DEV`), under the heading `heading`, when dev is up; a setup that
+/// does not finish is said (`failed`, with `sgw refresh`).
+fn dev_setup(docker: &Docker, heading: &str, failed: &str) {
+    if docker.find_container(DEV).is_ok() {
+        println!("{}", t(heading));
+        match dev_sh(docker, SETUP_IN_DEV) {
+            Ok(0) => {}
+            _ => eprintln!("{}", t(failed)),
+        }
+    }
 }
 
 /// #731: the exit status once the sidecars are done: 1, with one line naming them, when any is
@@ -310,13 +339,12 @@ pub fn recreate(
     // its default route; Docker may hand the new container another one. The setup points dev
     // at whatever answers on port 53 now. Before the unlock, because it needs no store, and a
     // failed unlock returns before anything after it.
-    if docker.find_container(DEV).is_ok() {
-        println!("{}", t("sgw.recreate.dev_setup"));
-        match dev_sh(docker, SETUP_IN_DEV) {
-            Ok(0) => {}
-            _ => eprintln!("{}", t("sgw.recreate.dev_setup_failed")),
-        }
-    }
+    // `docker.recreate` has waited for the new gateway to answer
+    dev_setup(
+        docker,
+        "sgw.recreate.dev_setup",
+        "sgw.recreate.dev_setup_failed",
+    );
     if no_unlock || std::env::var_os("SGW_NO_AUTO_UNLOCK").is_some() {
         println!("{}", t("sgw.recreate.left_locked"));
     } else {

@@ -65,10 +65,11 @@ Data Center; the agent's commands are the same for both.
    sgw plugin install confluence
    ```
 
-   It prints what `config.yml` still needs (nothing once step 1 is done). Do not write the service
-   into `docker-compose.relay.yml` (sgw's, rewritten by `sgw update`) or `compose.local.yml`. Set
-   up by hand before `sgw plugin`: `sgw plugin list` names the command to run and the `socket:` to
-   change.
+   It says what it installed, that it is not running yet, and the steps left (no `config.yml`
+   lines once step 1 is done), ending with `sgw plugin list`, which says whether it runs and
+   whether dev has picked it up. Do not write the service into `docker-compose.relay.yml` (sgw's,
+   rewritten by `sgw update`) or `compose.local.yml`. Set up by hand before `sgw plugin`:
+   `sgw plugin list` names the command to run and the `socket:` to change.
 
 4. Apply it, and check the credential.
 

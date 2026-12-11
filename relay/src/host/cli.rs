@@ -475,7 +475,12 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 sides.gateway = true;
             }
             let rc = ops::recreate(&docker, &proj.name(), no_unlock, no_tty, sides)?;
-            Ok(rc.max(gate.after(&hash, "sgw recreate")))
+            let rc = rc.max(gate.after(&hash, "sgw recreate"));
+            // #841: a removed plugin's socket volume, once no container mounts it
+            if sides.sidecars {
+                super::plugins::offer_to_delete_left_volumes(&docker, &proj.root, no_tty);
+            }
+            Ok(rc)
         }
         Restart {
             gateway,
@@ -502,7 +507,14 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 println!("{}", crate::i18n::t("sgw.config.gateway_too"));
                 sides.gateway = true;
             }
-            let rc = ops::restart(&docker, &proj.name(), no_tty, sides)?;
+            // #842: a new configuration can change the sidecars dev's sgw-agent saved at setup
+            let rc = ops::restart(
+                &docker,
+                &proj.name(),
+                no_tty,
+                sides,
+                gate.config_changed.get(),
+            )?;
             Ok(rc.max(gate.after(&hash, "sgw restart")))
         }
         Logs { tail } => ops::logs(&docker, tail),
@@ -554,9 +566,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Web => ops::web(&docker),
         Ps => docker.ps(),
         VolumesAdopt { approve } => volumes_adopt(&docker, &proj.root, approve.as_deref(), no_tty),
-        // #743: the project's files and this host's record; no container is needed
+        // #743: the project's files and this host's record; no container is needed (`list` asks
+        // docker what runs, #841, and says so when it cannot say)
         PluginInstall { spec, as_ } => super::plugins::install(&proj.root, &spec, as_.as_deref()),
-        PluginList => super::plugins::list(&proj.root),
+        PluginList => super::plugins::list(&proj.root, &docker),
         PluginRemove { instance } => super::plugins::remove(&proj.root, &instance),
         RecordReset { .. } => unreachable!("run before the project is found"),
         Port {
