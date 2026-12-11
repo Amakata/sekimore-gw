@@ -12,11 +12,14 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
-## Unreleased
+## 0.3.2-beta.15 (2026-12-11)
+
+A prerelease of the 0.3 line. `relay.signing_key` takes a per-person fingerprint, and `sgw-agent whoami` shows the signing state. Nothing to change when you upgrade.
 
 ### Enhancement
 
-- `relay.signing_key.fingerprint` takes a per-person value, `"{signing_key}"` filled in from `sgw var set signing_key`, so a shared config.yml signs with each person's key; the value is checked as a fingerprint each time it is read, and while it is unset or malformed the signing socket offers no key. `sgw check`, `sgw-agent whoami` and `sgw-agent setup` say which value to set. `sgw var set` checks the value (a whole `ssh-keygen -l` line gives its fingerprint), and `sgw login` asks for it and goes on without it (#859)
+- `relay.signing_key.fingerprint` takes a per-person value, `"{signing_key}"`, set with `sgw var set signing_key`; unset or malformed, it makes the signing socket offer no key, and `sgw check` and `sgw-agent whoami` say which value to set (#859)
+- `sgw var set` checks a signing key value (a whole `ssh-keygen -l` line gives its fingerprint), and `sgw login` asks for it and goes on without it (#859)
 - `sgw-agent whoami` shows the signing key's state whenever `relay.signing_key` is set (`signing: optional — SHA256:… ok`), and `signing: off` when it is not (#858)
 
 ## 0.3.2-beta.14 (2026-12-11)
