@@ -23,6 +23,10 @@
 //! registered as an auth key. The operator's other keys sit in the same host agent and stay
 //! invisible here, by fingerprint.
 //!
+//! #859: the fingerprint may be a per-person value (`"{signing_key}"`), read from the secret store
+//! for each request and checked to be exactly a fingerprint. Without a usable one — unset, locked,
+//! malformed — the socket lists no key and refuses every request; nothing reaches the host agent.
+//!
 //! The protocol is implemented rather than depended on: it is a u32 length, a type byte and a few
 //! length-prefixed strings, and `agent_check.rs` already speaks the identities half of it.
 

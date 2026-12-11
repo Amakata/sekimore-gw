@@ -3773,6 +3773,44 @@ relay:
             .is_err());
     }
 
+    /// #859: the fingerprint may be one `{name}`, a per-person value; it is then a reference
+    /// like any other, and nothing that only contains a `{name}` is accepted.
+    #[test]
+    fn a_signing_key_fingerprint_may_be_one_per_person_value() {
+        let with = |fp: &str| {
+            format!(
+                "domain_handlers:\n  github.com: {{ handler: git-relay }}\nrelay:\n  signing_key:\n    fingerprint: \"{fp}\"\n  project:\n    name: x\n    repos: [{{ name: Org/App, mode: read-write }}]\n"
+            )
+        };
+        for (fp, key) in [
+            ("{signing_key}", "signing_key"),
+            (" {people/alice.signing} ", "people/alice.signing"),
+        ] {
+            let r = p(&with(fp)).unwrap().resolve().unwrap();
+            let sk = r.relay.signing_key.as_ref().unwrap();
+            assert_eq!(sk.fingerprint_var().as_deref(), Some(key), "{fp}");
+            assert_eq!(r.var_refs(), vec![key.to_string()], "{fp}");
+        }
+        // a literal stays a literal and refers to nothing
+        let r = p(&with("SHA256:jKUukqk9WD+ycgT05yemhOEOxL4M5i+0l4Ibm7ZMqnw"))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(r.relay.signing_key.unwrap().fingerprint_var().is_none());
+        for bad in [
+            "SHA256:{signing_key}",
+            "{signing_key}{other}",
+            "{signing_key} SHA256:jKUukqk9WD+ycgT05yemhOEOxL4M5i+0l4Ibm7ZMqnw",
+            "{bad key}",
+            "{../signing_key}",
+            "{}",
+            "{signing_key",
+        ] {
+            let e = p(&with(bad)).unwrap().resolve().unwrap_err().to_string();
+            assert!(e.contains("one {name} and nothing else"), "{bad}: {e}");
+        }
+    }
+
     /// #59: `signing` defaults to optional and folds project → upstream → repo, like `delete`.
     #[test]
     fn signing_is_optional_by_default_and_folds_through_every_layer() {

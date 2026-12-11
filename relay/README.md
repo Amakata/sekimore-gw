@@ -163,8 +163,19 @@ to that file, and writes `SSH_AUTH_SOCK` to `/etc/sekimore-agent/env`.
 # config.yml
 relay:
   signing_key:
-    fingerprint: "SHA256:…"    # ssh-keygen -lf <key>.pub; use a key other than the operator's own signing key
+    fingerprint: "{signing_key}"   # each person's key, from the secret store; use a key other than the operator's own signing key
 ```
+
+```sh
+sgw var set signing_key    # each person: the SHA256:… that ssh-keygen -lf <key>.pub prints
+```
+
+config.yml is shared, and the key is each person's, so the fingerprint is a per-person value
+(#859, [Per-person values](#per-person-values-334)). The value is checked as a fingerprint each
+time it is read: `SHA256:` and 43 characters of base64, nothing else. While it is unset, locked or
+not a fingerprint, the socket lists no key and signs nothing, and `sgw check`, `sgw-agent whoami`
+and `sgw-agent setup` say which value to set. A literal `fingerprint: "SHA256:…"` still works, for
+a config.yml that one person uses.
 
 ```yaml
 # docker-compose.yml: mount the socket's volume in both services
@@ -177,7 +188,9 @@ services:
 
 `sekimore-relay check` prints the fingerprint and whether the host agent actually holds that key.
 If the agent does not hold it, `sgw-agent setup` sets `commit.gpgsign false` and reports this. It
-does not substitute a key that nobody has registered.
+does not substitute a key that nobody has registered. `sgw-agent whoami` shows the same in dev
+(#858): `signing: optional — SHA256:… ok` (or `required`), `… is NOT in the gateway's agent`, and
+`signing: off` without `relay.signing_key`.
 
 ### `signing: required` makes one upstream API query
 
@@ -284,7 +297,7 @@ Each key is a fully qualified domain name and must match exactly. Configuring `g
 | `ssh_config` | none | A file passed to the upstream ssh with `-F` (for advanced use) |
 | `upstream` / `upstream_ssh_port` / `api_base` / `graphql_base` / `oauth_client_id` | | Settings for the default upstream. Setting these on the handler is the newer style. |
 | `limits` | | Session counts and timeouts |
-| `signing_key` | none | 0.2.29 (#59): the key that the dev container signs commits with, offered through a filtered agent socket. Its keys are `source` (`agent`), `fingerprint` (`SHA256:…`), `namespace` (`git`), `timeout` (`15s`), `socket` (`/run/sekimore/signing-agent.sock`), and `socket_uid` (unset: follows the dev user's uid, starting at 1000). If it is not set, commits from dev are not signed (see [Signing key](#signing-key-0229-59)). |
+| `signing_key` | none | 0.2.29 (#59): the key that the dev container signs commits with, offered through a filtered agent socket. Its keys are `source` (`agent`), `fingerprint` (`SHA256:…`, or a per-person `{name}`), `namespace` (`git`), `timeout` (`15s`), `socket` (`/run/sekimore/signing-agent.sock`), and `socket_uid` (unset: follows the dev user's uid, starting at 1000). If it is not set, commits from dev are not signed (see [Signing key](#signing-key-0229-59)). |
 | `project` | required | The project (see below) |
 
 ### `relay.project`
@@ -500,6 +513,7 @@ sgw var set --secret corp/token   # write-only: it can be replaced, not read bac
 - A value placed in an ssh option may hold only `[A-Za-z0-9._@:,/-]`, and the option is checked again once it is filled in.
 - `sgw login` asks for every value the config refers to that is missing. With the store locked or a value missing, the upstream is not connected, and the error says which command to run.
 - `sgw check` shows `{bastion}: set` / `missing` / `locked`, never the value.
+- `relay.signing_key.fingerprint` may be one `{name}` (`"{signing_key}"`), checked as a fingerprint once it is read (#859).
 - A value set with `--secret`, and the proxy password always, is refused by `sgw var get`. It stays a secret when replaced, until `sgw var delete`. This keeps it off the operator's terminal; the gateway still reads it to use it, so it does not hide it from whoever controls the host.
 - The upstream proxy credential is two such values, `proxy_user` / `proxy_password` (`sgw proxy-credential set` fills both). `proxy.upstream_proxy_username: "{corp/user}"` names other keys. A credential stored before 0.2.62 moves into them once the store is unlocked.
 

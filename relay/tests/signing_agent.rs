@@ -504,3 +504,102 @@ async fn the_socket_is_owner_only_and_replaces_a_stale_one() {
         0o755
     );
 }
+
+/// #859: `fingerprint: "{signing_key}"` in config.yml, the value from the secret store. The
+/// socket answers for the key the value names and for no other, follows the value when it
+/// changes, and with no value or a malformed one lists nothing and signs nothing — a bad value
+/// never widens what the socket exposes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_per_person_fingerprint_exposes_the_one_key_it_names_and_nothing_when_it_is_not_one() {
+    use sekimore_relay::git::agent_proxy::fingerprint;
+    use sekimore_relay::vars::{State, Vars};
+    require_tools!();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = start_agent(dir.path());
+    let a = dir.path().join("a_ed25519");
+    let b = dir.path().join("b_ed25519");
+    keygen(&a, "one person's signing key");
+    keygen(&b, "another person's signing key");
+    ssh_add(&agent, &a);
+    ssh_add(&agent, &b);
+    let a_fp = fingerprint_of(&dir.path().join("a_ed25519.pub"));
+    let b_fp = fingerprint_of(&dir.path().join("b_ed25519.pub"));
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+
+    // The configuration as the operator writes it, loaded and resolved as `serve` loads it
+    let yml = format!(
+        "domain_handlers:\n  github.com: {{ handler: git-relay }}\nrelay:\n  signing_key:\n    fingerprint: \"{{signing_key}}\"\n    socket: {}\n    socket_uid: {}\n  project:\n    name: x\n    repos: [{{ name: Org/App, mode: read-write }}]\n",
+        dir.path().join("signing-agent.sock").display(),
+        own_uid(dir.path())
+    );
+    let r = sekimore_relay::config::parse(&dir.path().join("config.yml"), &yml)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert_eq!(r.var_refs(), vec!["signing_key"]);
+    let vars = Vars::new();
+    let set = |v: State| {
+        vars.replace_all(std::collections::HashMap::from([(
+            "signing_key".to_string(),
+            v,
+        )]));
+    };
+    let proxy = Arc::new(
+        SigningAgent::new(
+            r.relay.signing_key.as_ref().unwrap(),
+            agent.sock.clone(),
+            Arc::new(Audit::disabled()),
+        )
+        .with_vars(vars.clone()),
+    );
+    let listener = proxy.bind().unwrap();
+    let sock = proxy.socket().to_path_buf();
+    tokio::spawn(proxy.clone().run(listener));
+    let all = identity_blobs(&raw_request(&agent.sock, &[11]));
+    let blob_of = |fp: &str| all.iter().find(|b| fingerprint(b) == fp).unwrap().clone();
+    let (a_blob, b_blob) = (blob_of(&a_fp), blob_of(&b_fp));
+    let listed = || {
+        identity_blobs(&raw_request(&sock, &[11]))
+            .iter()
+            .map(|b| fingerprint(b))
+            .collect::<Vec<_>>()
+    };
+    let signs = |blob: &[u8]| raw_request(&sock, &sign_request(blob, &sshsig_data("git")))[0] == 14;
+
+    // ---- the value names A, with the newline a paste leaves: A alone ----
+    set(State::Set(format!("{a_fp}\n")));
+    assert_eq!(listed(), vec![a_fp.clone()]);
+    assert!(signs(&a_blob));
+    assert!(
+        !signs(&b_blob),
+        "the other key in the same agent stays out of reach"
+    );
+
+    // ---- the value changes to B: the socket follows ----
+    set(State::Set(b_fp.clone()));
+    assert_eq!(listed(), vec![b_fp.clone()]);
+    assert!(signs(&b_blob));
+    assert!(!signs(&a_blob));
+
+    // ---- no usable value: nothing listed, nothing signed ----
+    let truncated = a_fp[..a_fp.len() - 4].to_string();
+    let unusable = [
+        State::Missing,
+        State::Locked,
+        State::Unavailable("the store did not answer".into()),
+        State::Set(String::new()),
+        State::Set("SHA256:".into()),
+        State::Set(truncated),
+        State::Set(format!("{a_fp} {b_fp}")),
+        State::Set(format!("{a_fp}\n{b_fp}")),
+        State::Set("{other}".into()),
+        State::Set("*".into()),
+    ];
+    for v in unusable {
+        set(v.clone());
+        assert_eq!(listed(), Vec::<String>::new(), "{v:?}");
+        assert!(!signs(&a_blob), "{v:?}");
+        assert!(!signs(&b_blob), "{v:?}");
+    }
+}

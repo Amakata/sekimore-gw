@@ -157,8 +157,18 @@ dev コンテナ側に sekimore 専用のコマンドは不要で、通常の `g
 # config.yml
 relay:
   signing_key:
-    fingerprint: "SHA256:…"    # ssh-keygen -lf <key>.pub。運用者自身の署名鍵とは別の鍵にする
+    fingerprint: "{signing_key}"   # 各自の鍵。秘密ストアから読む。運用者自身の署名鍵とは別の鍵にする
 ```
+
+```sh
+sgw var set signing_key    # 各自: ssh-keygen -lf <key>.pub が出す SHA256:…
+```
+
+config.yml は共有し、鍵は人ごとに違うので、fingerprint は人ごとの値にします（#859、「人ごとの値（#334）」）。
+値は読むたびに fingerprint か確かめます（`SHA256:` と base64 の 43 文字だけ）。値が無い・ストアが鍵の掛かった状態・
+fingerprint でないあいだは、socket は鍵を 1 本も出さず、何にも署名しません。`sgw check`、`sgw-agent whoami`、
+`sgw-agent setup` は、どの値を入れればよいかを表示します。1 人で使う config.yml なら、`fingerprint: "SHA256:…"` と
+直接書いても動きます。
 
 ```yaml
 # docker-compose.yml: socket の volume を両方のサービスにマウントする
@@ -171,6 +181,8 @@ services:
 
 `sekimore-relay check` は、fingerprint と、その鍵がホストの agent に実際にあるかを表示します。鍵が無いときは、
 `sgw-agent setup` が `commit.gpgsign false` を設定し、その旨を表示します。誰も登録していない鍵で代用することはしません。
+dev では `sgw-agent whoami` が同じことを表示します（#858）: `signing: optional — SHA256:… ok`（または `required`）、
+`… is NOT in the gateway's agent`、`relay.signing_key` が無ければ `signing: off`。
 
 ### `signing: required` は上流 API に 1 回問い合わせる
 
@@ -267,7 +279,7 @@ AI エージェント向けの使い方は `sgw-agent guide` で表示できま�
 | `ssh_config` | 無し | 上流の ssh に `-F` で渡すファイル（上級者向け） |
 | `upstream` / `upstream_ssh_port` / `api_base` / `graphql_base` / `oauth_client_id` | | 既定の上流の設定。handler 側に書くのが新しい書き方です。 |
 | `limits` | | セッション数とタイムアウト |
-| `signing_key` | 無し | 0.2.29（#59）: dev コンテナがコミット署名に使う鍵。絞り込んだ agent socket 経由で提供します。キーは `source`（`agent`）、`fingerprint`（`SHA256:…`）、`namespace`（`git`）、`timeout`（`15s`）、`socket`（`/run/sekimore/signing-agent.sock`）、`socket_uid`（未設定なら dev のユーザーの uid に合わせる。最初は 1000）です。設定しなければ、dev のコミットは署名されません（「署名鍵」を参照）。 |
+| `signing_key` | 無し | 0.2.29（#59）: dev コンテナがコミット署名に使う鍵。絞り込んだ agent socket 経由で提供します。キーは `source`（`agent`）、`fingerprint`（`SHA256:…`、または人ごとの値 `{name}`）、`namespace`（`git`）、`timeout`（`15s`）、`socket`（`/run/sekimore/signing-agent.sock`）、`socket_uid`（未設定なら dev のユーザーの uid に合わせる。最初は 1000）です。設定しなければ、dev のコミットは署名されません（「署名鍵」を参照）。 |
 | `project` | 必須 | プロジェクト（後述） |
 
 ### `relay.project`
@@ -479,6 +491,7 @@ sgw var set --secret corp/token   # 書き込み専用。置き換えはでき�
 - ssh のオプションに入る値は `[A-Za-z0-9._@:,/-]` だけ。値を埋めた後のオプションにも、通常の検査をかけ直します。
 - `sgw login` は、config が参照しているのに値が無いキーをまとめて聞きます。ストアが施錠中か値が無い間は、その上流に繋がず、実行すべきコマンドをエラーで示します。
 - `sgw check` は `{bastion}: set` / `missing` / `locked` を表示し、値は出しません。
+- `relay.signing_key.fingerprint` には `{name}` を 1 つだけ書けます（`"{signing_key}"`）。読んだ値は fingerprint か確かめます（#859）。
 - `--secret` で入れた値と proxy のパスワードは、`sgw var get` で読み戻せません。置き換えても秘密のままで、`sgw var delete` で消すまで続きます。操作者の端末に値を出さないための仕組みで、gateway は使うために値を読むので、ホストを握った人からは隠せません。
 - 上流 proxy の資格情報も、この値 2 つ（`proxy_user` / `proxy_password`）です。`sgw proxy-credential set` で両方を入れます。`proxy.upstream_proxy_username: "{corp/user}"` と書けば別のキーを使います。0.2.62 より前に入れた資格情報は、ストアの解錠時にこの 2 つへ移ります。
 
