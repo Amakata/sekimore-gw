@@ -227,20 +227,24 @@ fn issue_key(v: &Value) -> Option<String> {
 }
 
 /// A value, shown: the text a line has, the value `--json` has, and how many issues it names
-/// outside the target (not named).
+/// outside the target (not named), and (#827) how many it names that were not looked up (not
+/// named either).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown {
     pub text: String,
     pub value: Value,
     pub outside: usize,
+    pub unread: usize,
 }
 
-/// `v` of a field of `kind`, shown. `inside`: whether an issue key is one in the target.
-pub fn show(kind: &Kind, v: &Value, inside: &dyn Fn(&str) -> bool) -> Shown {
+/// `v` of a field of `kind`, shown. `inside`: whether an issue key is one in the target;
+/// #827 `None`: it was not looked up.
+pub fn show(kind: &Kind, v: &Value, inside: &dyn Fn(&str) -> Option<bool>) -> Shown {
     let plain = |text: String, value: Value| Shown {
         text,
         value,
         outside: 0,
+        unread: 0,
     };
     if v.is_null() {
         return plain(String::new(), Value::Null);
@@ -253,33 +257,41 @@ pub fn show(kind: &Kind, v: &Value, inside: &dyn Fn(&str) -> bool) -> Shown {
             };
             let shown: Vec<Shown> = xs.iter().map(|x| show(k, x, inside)).collect();
             let outside: usize = shown.iter().map(|s| s.outside).sum();
+            let unread: usize = shown.iter().map(|s| s.unread).sum();
+            let named = |s: &Shown| s.outside == 0 && s.unread == 0;
             let mut texts: Vec<String> = shown
                 .iter()
-                .filter(|s| s.outside == 0)
+                .filter(|s| named(s))
                 .map(|s| s.text.clone())
                 .collect();
             if outside > 0 {
                 texts.push(outside_text(outside));
             }
+            if unread > 0 {
+                texts.push(unread_text(unread));
+            }
             Shown {
                 text: texts.join(", "),
-                value: Value::Array(
-                    shown
-                        .into_iter()
-                        .filter(|s| s.outside == 0)
-                        .map(|s| s.value)
-                        .collect(),
-                ),
+                value: Value::Array(shown.into_iter().filter(named).map(|s| s.value).collect()),
                 outside,
+                unread,
             }
         }
         Kind::Issue => match issue_key(v) {
-            Some(k) if inside(&k) => plain(k.clone(), json!(k)),
+            Some(k) if inside(&k) == Some(true) => plain(k.clone(), json!(k)),
+            // #827: past what one call looks up: said so, not named
+            Some(k) if inside(&k).is_none() => Shown {
+                text: unread_text(1),
+                value: Value::Null,
+                outside: 0,
+                unread: 1,
+            },
             // a key outside the target, or something that is no key: never shown
             _ => Shown {
                 text: outside_text(1),
                 value: Value::Null,
                 outside: 1,
+                unread: 0,
             },
         },
         Kind::Sprint => match sprint(v) {
@@ -339,6 +351,7 @@ fn named_or_not(v: &Value) -> Shown {
         value: json!(t),
         text: t,
         outside: 0,
+        unread: 0,
     };
     match v {
         Value::String(s) => plain(s.clone()),
@@ -353,6 +366,7 @@ fn named_or_not(v: &Value) -> Shown {
                 text: NOT_SHOWN.into(),
                 value: Value::Null,
                 outside: 0,
+                unread: 0,
             }
         }
         Value::Array(xs) => {
@@ -365,9 +379,19 @@ fn named_or_not(v: &Value) -> Shown {
                     .join(", "),
                 value: Value::Array(shown.into_iter().map(|s| s.value).collect()),
                 outside: 0,
+                unread: 0,
             }
         }
         Value::Null => plain(String::new()),
+    }
+}
+
+/// #827
+pub fn unread_text(n: usize) -> String {
+    if n == 1 {
+        "an issue not looked up (more than one call looks up)".into()
+    } else {
+        format!("{n} issues not looked up (more than one call looks up)")
     }
 }
 
@@ -693,7 +717,7 @@ mod tests {
 
     #[test]
     fn values_are_shown_by_type() {
-        let inside = |k: &str| k == "OPS-3";
+        let inside = |k: &str| Some(k == "OPS-3");
         let k = |kind: Kind, v: Value| show(&kind, &v, &inside);
         assert_eq!(k(Kind::Number, json!(5.0)).text, "5.0");
         assert_eq!(

@@ -348,7 +348,7 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   credential, bound to the target and the options): Jira's token can carry the query, the target's
   narrowing in it. It holds the first page's query, which the next page is asked with. A token the
   sidecar did not give for this target and these options is refused. Data Center's is the next `startAt`,
-  0 to 1000000.
+  0 to 2147483647 (Jira's own bound).
 - A query Jira refuses (400) is answered with a fixed text: Jira's can say that an issue outside
   the target exists. Jira's own words are in the gateway's audit (`api_call`, `detail`).
 
@@ -509,7 +509,7 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | `read_fields`; `--set` of a custom field, by name or id (#720) | `GET /rest/api/3/field` (`id`, `name`, `untranslatedName`, `schema`: `type`, `items`, `custom`) | `GET /rest/api/2/field` |
 | The issues custom fields name (#720) | `POST /rest/api/3/search/jql` (`<target> AND issuekey in (…)`) | `POST /rest/api/2/search` |
 | Show | `GET /rest/api/3/issue/{key}?fields=…` | `GET /rest/api/2/issue/{key}?fields=…` |
-| Show: the related issues in the target | `POST /rest/api/3/search/jql` (`<target> AND id in (…)`) | `POST /rest/api/2/search` |
+| Show: the related issues in the target (50 ids a search, every page, up to 20 requests; the rest are "not looked up", with the search that lists them. The issues custom fields name take up to 20 more, so `issue show` makes at most 40 lookups; a key past them is "an issue not looked up") | `POST /rest/api/3/search/jql` (`<target> AND id in (…)`) | `POST /rest/api/2/search` |
 | Comments | `GET /rest/api/3/issue/{id}/comment?startAt&maxResults` | the same on `/2` |
 | Attachments, listed (#685) | the issue's `attachment` field (`GET /rest/api/3/issue/{key}?fields=…,attachment`) | the same on `/2` |
 | An attachment's bytes (#685) | `GET /rest/api/3/attachment/content/{id}?redirect=false` | `GET /secure/attachment/{id}/{name}` |

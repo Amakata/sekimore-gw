@@ -75,11 +75,14 @@ pub const UPDATE: &str = "update";
 /// #685: fetching an attachment's content; listing them is `read`
 pub const ATTACHMENT: &str = super::attachment::PERMISSION;
 
-/// #685: how many attachments a listing reads at a time, by default and at most, and how many
-/// pages of them `attachment get` looks through for the one asked for
+/// #685: how many attachments a listing reads at a time, by default and at most (`attachment
+/// get` looks through every page of them, #827)
 const ATT_LIMIT: i64 = 50;
 const ATT_LIMIT_MAX: i64 = 100;
-const ATT_PAGES: usize = 20;
+/// #827: the most pages of attachments `attachment get` reads for one, a safety on its time; a
+/// page with more is refused with how to get it (by its id, from `page attachments`), never as
+/// one it does not have
+const ATT_PAGES: usize = 100;
 
 /// A listing's or a search's page size, by default and at most
 const LIMIT: i64 = 25;
@@ -467,8 +470,8 @@ const SHOW_MAX_MAX: i64 = 200_000;
 /// #727: what a reply to the gateway keeps free beside the page's whole text
 const REPLY_MARGIN: usize = 1024 * 1024;
 
-/// #699: the characters of each heading an outline shows (the gateway lists at most
-/// [`crate::forge::slice::OUTLINE_MAX`])
+/// #699: the characters of each heading an outline shows (the gateway lists
+/// [`crate::forge::slice::OUTLINE_MAX`] at a time)
 const HEADING_MAX: usize = crate::forge::slice::HEADING_MAX;
 
 /// #714: what `page show` shows a page as
@@ -911,22 +914,19 @@ impl Confluence {
     async fn tree(&self, call: &Call<'_>, children: bool) -> Result<Outcome, WireError> {
         let s = Self::read_settings(call)?;
         let under = match call.arg_str("under").map(str::trim) {
-            None if children => return Err(bad("--under is required")),
             None => None,
             Some(u) if valid_id(u) => Some(u.to_string()),
             Some(u) => return Err(bad(format!("--under {u:?} is not a page id"))),
         };
-        let depth = if children {
-            1
-        } else {
-            match call.args.get("depth").and_then(Value::as_i64) {
-                None => tree::DEPTH,
-                Some(n) if (1..=tree::DEPTH_MAX).contains(&n) => n,
-                Some(_) => return Err(bad(format!("--depth: 1 to {}", tree::DEPTH_MAX))),
-            }
+        if children {
+            return self.children(call, &s, under).await;
+        }
+        let depth = match call.args.get("depth").and_then(Value::as_i64) {
+            None => tree::DEPTH,
+            Some(n) if (1..=tree::DEPTH_MAX).contains(&n) => n,
+            Some(_) => return Err(bad(format!("--depth: 1 to {}", tree::DEPTH_MAX))),
         };
         let start = match under {
-            Some(u) if children => tree::Start::Below(u),
             Some(u) => tree::Start::Pages(vec![u]),
             None if !s.read.trees.is_empty() => tree::Start::Pages(tree_ids(&s.read.trees)),
             None => tree::Start::Top,
@@ -949,31 +949,94 @@ impl Confluence {
             .map(|n| {
                 above.truncate(n.depth);
                 above.push(titles::escape(&n.page.title));
-                let data = if children {
-                    // #709: a line a child, as a listing prints
-                    let line = match n.children {
-                        Some(0) => format!("{} {}", n.page.id, n.page.title),
-                        Some(1) => format!("{} {} (1 child)", n.page.id, n.page.title),
-                        Some(c) => format!("{} {} ({c} children)", n.page.id, n.page.title),
-                        None => format!("{} {} (children not read)", n.page.id, n.page.title),
-                    };
-                    json!({
-                        "id": n.page.id,
-                        "title": n.page.title,
-                        "children": n.children,
-                        "has_children": n.children.map(|c| c > 0),
-                        "line": line.replace(|c: char| c.is_control(), " "),
-                    })
-                } else {
-                    let mut d = tree::data(n);
-                    d["path"] = json!(above.join("/"));
-                    d
-                };
-                item(&n.page, data)
+                let mut d = tree::data(n);
+                d["path"] = json!(above.join("/"));
+                item(&n.page, d)
             })
             .collect();
         Ok(Outcome {
             message: tree::cut_message(&t),
+            items,
+            data: None,
+        })
+    }
+
+    /// #670: `page children`: a page's children in the target (#827: without `--under`, the
+    /// space's top pages, where the target names no trees), each with how many it has; as many
+    /// as one call reads, and a `--cursor` to go on from.
+    async fn children(
+        &self,
+        call: &Call<'_>,
+        s: &Settings,
+        under: Option<String>,
+    ) -> Result<Outcome, WireError> {
+        let of = match under {
+            Some(u) => tree::Of::Page(u),
+            None if s.read.trees.is_empty() => tree::Of::Top,
+            None => {
+                return Err(bad(
+                    "--under is required: this target is its trees, which page tree shows",
+                ))
+            }
+        };
+        let api = Api::new(call)?;
+        // a cursor is for this target's listing of this page only (#679)
+        let key = format!(
+            "{}\nchildren\n{}",
+            call.target()?.name,
+            match &of {
+                tree::Of::Page(u) => u.as_str(),
+                tree::Of::Top => "",
+            }
+        );
+        let from = match call.arg_str("cursor").filter(|c| !c.is_empty()) {
+            None => (None, 0),
+            Some(c) => {
+                let (w, _) = cursor::take(&key, c).map_err(bad)?;
+                tree::pos_of(api.deployment, &w).ok_or_else(|| {
+                    bad("--cursor: not one this list gave for these arguments; list again without it")
+                })?
+            }
+        };
+        let l = tree::listing(&api, &s.read_rule(), &s.space, s.cql(), &of, from).await?;
+        let items = l
+            .nodes
+            .iter()
+            .map(|n| {
+                // #709: a line a child, as a listing prints
+                let line = match n.children {
+                    Some(0) => format!("{} {}", n.page.id, n.page.title),
+                    Some(1) => format!("{} {} (1 child)", n.page.id, n.page.title),
+                    Some(c) => format!("{} {} ({c} children)", n.page.id, n.page.title),
+                    None => format!("{} {} (children not read)", n.page.id, n.page.title),
+                };
+                let data = json!({
+                    "id": n.page.id,
+                    "title": n.page.title,
+                    "children": n.children,
+                    "has_children": n.children.map(|c| c > 0),
+                    "line": line.replace(|c: char| c.is_control(), " "),
+                });
+                item(&n.page, data)
+            })
+            .collect();
+        let mut notes = Vec::new();
+        if l.cut && !l.nodes.is_empty() {
+            notes.push(format!(
+                "Some counts were not read within one call's reads ({}): page children --under <id> lists that page's",
+                l.reads
+            ));
+        }
+        if let Some(p) = l.next {
+            notes.push(
+                match cursor::give(&key, tree::pos_word(api.deployment, &p), "") {
+                    Some(c) => format!("There is more: add --cursor {c}"),
+                    None => "There is more, and its cursor could not be kept".into(),
+                },
+            );
+        }
+        Ok(Outcome {
+            message: (!notes.is_empty()).then(|| notes.join("\n")),
             items,
             data: None,
         })
@@ -1019,10 +1082,9 @@ impl Confluence {
                 )))
             }
         };
-        if flag("outline") && (call.args.contains_key("offset") || call.args.contains_key("max")) {
-            return Err(bad(
-                "--outline lists every heading: without --offset or --max",
-            ));
+        // #827: --offset with --outline is where its headings start
+        if flag("outline") && call.args.contains_key("max") {
+            return Err(bad("--outline lists headings: without --max"));
         }
         // the storage form, for an update; an include in it is a title, not the other page
         let (key, content, heads) = if format == Format::Raw {
@@ -1077,11 +1139,11 @@ impl Confluence {
             Some(_) => return Err(bad(format!("--max: 1 to {SHOW_MAX_MAX} characters"))),
         };
         data[key] = json!(content);
-        // #727: the outline's first headings only; the gateway is told how many there are
+        // #727: the outline's headings; #827: all of them, which the gateway lists a number at a
+        // time from --offset
         let listed: Vec<Value> = if flag("outline") {
             heads
                 .iter()
-                .take(crate::forge::slice::OUTLINE_MAX)
                 .map(|(o, e, h)| json!({"offset": o, "end": e, "heading": h}))
                 .collect()
         } else {
@@ -1131,10 +1193,11 @@ impl Confluence {
         })
     }
 
-    /// #714: what `page show` knows of the pages page `id`'s body names: the first
-    /// [`links::LOOKUP_MAX`] of them, in its order, each looked up and held to the read rule.
-    /// One not found, outside, in another space, or whose lookup failed is not named; nothing of
-    /// a lookup's answer is passed on.
+    /// #714: what `page show` knows of the pages page `id`'s body names: each, in its order,
+    /// looked up and held to the read rule. One not found, outside, in another space, or whose
+    /// lookup failed is not named; nothing of a lookup's answer is passed on. #827: every one,
+    /// for as long as [`links::LOOKUP_TIME`] and up to [`links::LOOKUP_PAGES`]; the rest, and those from one the service's rate
+    /// turned away (429), are said to be not looked up, never outside.
     async fn link_ctx(
         &self,
         call: &Call<'_>,
@@ -1151,19 +1214,45 @@ impl Confluence {
             ..links::Ctx::default()
         };
         let rule = s.read_rule();
-        for r in links::refs(raw, &ctx).into_iter().take(links::LOOKUP_MAX) {
+        let until = std::time::Instant::now() + links::LOOKUP_TIME;
+        let mut stopped = false;
+        let mut looked = 0usize;
+        // a lookup the service's rate turned away: this one and the rest are not looked up
+        let limited = |e: &WireError| e.status == StatusCode::TOO_MANY_REQUESTS.as_u16();
+        for r in links::refs(raw, &ctx) {
+            if stopped || looked >= links::LOOKUP_PAGES || std::time::Instant::now() >= until {
+                stopped = true;
+                ctx.unread.insert(r);
+                continue;
+            }
+            looked += 1;
             let found = match &r {
                 links::Ref::Title { space, title } if *space == s.space => {
-                    api.page_by_title(space, title).await.ok().flatten()
+                    match api.page_by_title(space, title).await {
+                        Ok(f) => f,
+                        Err(e) if limited(&e) => {
+                            stopped = true;
+                            ctx.unread.insert(r);
+                            continue;
+                        }
+                        Err(_) => None,
+                    }
                 }
                 links::Ref::Title { .. } => None,
                 links::Ref::Id(x) => Some(x.clone()),
             };
             let Some(pid) = found else { continue };
-            if let Ok(Some(p)) = api.page(&pid, false).await {
-                if p.id == pid && p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()) {
-                    ctx.inside.insert(r, (p.id.clone(), p.title.clone()));
+            match api.page_once(&pid).await {
+                Ok(Some(p)) => {
+                    if p.id == pid && p.scope().is_some_and(|sc| rule.admits(&sc).is_ok()) {
+                        ctx.inside.insert(r, (p.id.clone(), p.title.clone()));
+                    }
                 }
+                Err(e) if limited(&e) => {
+                    stopped = true;
+                    ctx.unread.insert(r);
+                }
+                _ => {}
             }
         }
         Ok(ctx)
@@ -1221,23 +1310,38 @@ impl Confluence {
         })
     }
 
-    /// #685: the attachment `pick` names among page `id`'s own, looked for through at most
-    /// [`ATT_PAGES`] pages of them.
+    /// #685: the attachment `pick` names among page `id`'s own, looked for through every page
+    /// of them (#827); a cursor given again ends it.
     async fn find_attachment(
         &self,
         api: &Api<'_>,
         id: &str,
         pick: &Pick,
     ) -> Result<Option<Listed>, WireError> {
+        // #827: an id is read as it is, held to this page
+        if let Pick::Id(att) = pick {
+            return api.attachment(id, att).await;
+        }
         let mut cursor: Option<String> = None;
         let mut all: Vec<Listed> = Vec::new();
-        for _ in 0..ATT_PAGES {
+        let mut asked: Vec<String> = Vec::new();
+        loop {
+            if asked.len() >= ATT_PAGES {
+                return Err(fail(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!(
+                        "page {id} has more attachments than one call looks through by name ({} pages of {ATT_LIMIT_MAX}); find its id with page attachments (--cursor) and get it by --id",
+                        ATT_PAGES
+                    ),
+                ));
+            }
             let Some(found) = api
                 .attachments(id, ATT_LIMIT_MAX as u64, cursor.as_deref())
                 .await?
             else {
                 return Ok(None);
             };
+            let empty = found.list.is_empty();
             all.extend(found.list);
             // an id is one attachment, done when seen; a name reads every page first, so an
             // exact name on a later page wins over its `.drawio` spelling on this one
@@ -1245,8 +1349,11 @@ impl Confluence {
                 return Ok(Some(a.clone()));
             }
             match found.next {
-                Some(n) => cursor = Some(n),
-                None => break,
+                Some(n) if !empty && !asked.contains(&n) => {
+                    asked.push(n.clone());
+                    cursor = Some(n);
+                }
+                _ => break,
             }
         }
         Ok(att::find(&all, pick).cloned())
@@ -1534,12 +1641,12 @@ impl Builtin for Confluence {
         format!(
             "## {name}\n\n\
              Confluence pages, in the spaces this project's targets name. The commands are the same on Confluence Cloud and Data Center.\n\n\
-             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. Without `--json` the text follows one line: `<id>  <title>  (v<version>, <size> characters, complete)`, or for a part `(v<version>, part: characters <from> to <to> of <size>)`, `complete` on the last; `--json` has every field (`parent`, `labels`, `space`, `attachments`, …). `--outline` gives the page's headings with their offsets, and takes no `--offset` or `--max`. Markdown shows a link as `[text](page: <title>, id <id>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, child-page and page-tree macros as the command that lists them; a page outside the target as `(page outside the target)`, never its title; Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
+             - `sgw-agent {name} page show --target <t> --page <id> [--format markdown|text|raw] [--offset <n>] [--max <n>] [--outline]` shows a page as Markdown (the default: headings, lists, emphasis, tables, fenced code with its language, panels as quotes, Mermaid as a `mermaid` block), plain text, or raw: its storage format, to edit (`--storage` is the same), 30000 characters at a time, offsets in the format shown: its `size` and the message say where the next part starts (`--offset`), and a part carries `part: true` and `complete: false` while more remains (the last part, and the whole page, `complete: true`); compare `version` across parts, and start over if it changed. Without `--json` the text follows one line: `<id>  <title>  (v<version>, <size> characters, complete)`, or for a part `(v<version>, part: characters <from> to <to> of <size>)`, `complete` on the last; `--json` has every field (`parent`, `labels`, `space`, `attachments`, …). `--outline` gives the page's headings with their offsets, 500 at a time: `--outline --offset <n>` lists those from offset n, and the message gives the offset the next ones start at; it takes no `--max`. Markdown shows a link as `[text](page: <title>, id <id>)`, `[text](attachment: <file>)` or `[text](<address>)`, an image as `![name](attachment: <file>)`, a draw.io diagram as `[drawio: <name>]`, child-page and page-tree macros as the command that lists them; a page outside the target as `(page outside the target)`, never its title, and one past what one call looks up (200 pages, 30 s) as `(page not looked up)` (`--format raw` has every link as written); Markdown and text end with `Attachments: <count>`, the first 20 a line each (`referenced`: the text uses it) (target, read)\n\
              - `sgw-agent {name} page attachments --target <t> --page <id> [--limit <n>] [--cursor <c>]` lists a page's attachments, a line each: id | media type | size | updated <when> by <who> | file name (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --page <id> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed after one line naming it (id, name, size, media type), as it is; anything else is saved under ~/sekimore-files (by its name made safe: `[`, `]` and other characters unsafe in a file name become `_`; or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded, and `--name` takes the name a `[drawio: <name>]` shows (target, attachment)\n\
              - `sgw-agent {name} page list --target <t> [--under <id>] [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` lists the target's pages (target, read)\n\
-             - `sgw-agent {name} page children --target <t> --under <id>` lists a page's direct children, each with how many children it has (target, read)\n\
-             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth`, `children` and `path`, the titles from the top of the tree joined by `/` (a `/` in a title as `\\/`); with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under` (target, read)\n\
+             - `sgw-agent {name} page children --target <t> [--under <id>] [--cursor <c>]` lists a page's direct children (without `--under`, the space's top pages, where the target names no trees), each with how many children it has, each call's part by title; as many as one call reads, and the message gives `--cursor` for the rest (target, read)\n\
+             - `sgw-agent {name} page tree --target <t> [--under <id>] [--depth <n>]` prints the target's pages as an indented tree, `id title` a line (`--json`: the items, each with its `line`, `depth`, `children` and `path`, the titles from the top of the tree joined by `/` (a `/` in a title as `\\/`); with `--json` the next-page cursor and any note are in the `message` field); a deeper branch is folded as `… (N children)`; a tree larger than one call reads (50 reads on Cloud, 150 on Data Center, which reads a page's children a page at a time) is cut short, and the message says which branch to show with `--under`, or to list a page's children with `page children`, which lists any number a call at a time (target, read)\n\
              - `sgw-agent {name} page search --target <t> --text <words> [--label <label>] [<recent>] [--limit <n>] [--cursor <c>]` searches the target's pages: words, `\"a phrase\"`, `word*`; other query syntax counts as spaces, and a quote without its pair is refused. A `*` after a Japanese, Chinese or Korean word matches nothing: search for the word or a phrase (target, read)\n\
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
@@ -1672,12 +1779,20 @@ impl Builtin for Confluence {
                 "page children",
                 "List a page's direct children",
                 READ,
-                vec![arg(
-                    "under",
-                    "The page whose children to list",
-                    ArgKind::String,
-                    true,
-                )],
+                vec![
+                    arg(
+                        "under",
+                        "The page whose children to list; without, the space's top pages",
+                        ArgKind::String,
+                        false,
+                    ),
+                    arg(
+                        "cursor",
+                        "Where the previous list stopped",
+                        ArgKind::String,
+                        false,
+                    ),
+                ],
                 false,
             ),
             target(

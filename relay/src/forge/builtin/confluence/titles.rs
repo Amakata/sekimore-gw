@@ -97,9 +97,10 @@ async fn one(
             .into_iter()
             .filter(|id| valid_id(id))
             .collect();
-        if ids.len() >= TITLE_IDS {
+        // #827: a safety on the reads back, said as such; name the page by its id
+        if ids.len() > TITLE_IDS {
             return Ok(Err(format!(
-                "{TITLE_IDS} or more pages in {space} are titled {part:?}"
+                "more than {TITLE_IDS} pages in {space} are titled {part:?}, more than are read back to tell them apart; name it by its page id"
             )));
         }
         // what the service matched is read back: the title exactly, the space, the parent

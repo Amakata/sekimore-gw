@@ -92,10 +92,10 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 
 | コマンド | 権限 |
 |---|---|
-| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`、500 まで）とその開始位置だけ。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す）。`--json` なしでは本文の前に 1 行、`<id>  <タイトル>  (v<版>, <size> characters, complete)`、一部分なら `(v<版>, part: characters <開始> to <終わり> of <size>)`、最後の部分には `complete` を付ける（#745）。`--json` ならすべての項目（`parent`、`labels`、`space`、`attachments` など） | `read` |
+| `page show --page <id> [--format markdown\|text\|raw] [--offset <n>] [--max <n>] [--outline]` — ページを Markdown（既定）、プレーンテキスト、ストレージ形式そのもの（raw）で表示（[形式](#形式)）。位置は表示した形式の文字数で数える。一度に 30000 文字まで（`--max` で 200000 まで）。返事に全体の `size`、メッセージに次の部分の `--offset` を示す。`--outline` は見出し（`h1`〜`h6`）とその開始位置だけ。一度に 500 個。`--outline --offset <n>` で位置 n からの見出しを出し、メッセージに次の見出しの開始位置を示す。一部分の返事は `part: true` を持つ（それだけで送り返す本文にはならない）。`complete` は続きがある間は `false`、ページ全体と最後の部分では `true`。部分どうしの `version` を比べる。`raw` も同じく分ける（すべての部分をつないでから `--body` で送り返す）。`--json` なしでは本文の前に 1 行、`<id>  <タイトル>  (v<版>, <size> characters, complete)`、一部分なら `(v<版>, part: characters <開始> to <終わり> of <size>)`、最後の部分には `complete` を付ける（#745）。`--json` ならすべての項目（`parent`、`labels`、`space`、`attachments` など） | `read` |
 | `page list [--under <id>] [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` | `read` |
 | `page search --text <words> [--label <l>] [<recent>] [--limit <n>] [--cursor <c>]` — 語、`"フレーズ"`、`語*` で探す。それ以外の検索構文は空白として扱い、対になっていない引用符は断る。日本語・中国語・韓国語の語の直後の `*` は何にも一致しない（Confluence の検索はその文字列を 1 文字ずつに分ける）。全角の `＊` はワイルドカードではない。語そのものかフレーズで探す。結果が空ならそう伝える | `read` |
-| `page children --under <id>` — 直下の子ページ。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`） | `read` |
+| `page children [--under <id>] [--cursor <c>]` — 直下の子ページ（`--under` なしならスペースの最上位のページ。対象が trees を指定していないとき）。それぞれの子の数つきで 1 行ずつ（`id タイトル (N children)`）。1 回の呼び出しで読めるだけ出し、残りはメッセージの `--cursor` で続ける | `read` |
 | `page tree [--under <id>] [--depth <n>]` — 字下げしたツリー。既定 3 階層（最大 6）。それより深い枝は `… (N children)` と畳む。`--under` なしはスペースの最上位から（対象にツリーがあればそこから）。`sgw-agent` はツリーを表示する。`--json` で項目（`id`、`title`、`depth`、`children`、`line`、`path`: ツリーの上からのタイトルを `/` でつないだもの。対象の `trees` にそのまま書ける）を JSON で出す。`--json` では次ページのカーソルと注記は `message` フィールドに入る | `read` |
 | `page show --page <id> --format raw` — 編集用のストレージ形式（`--storage` も同じ） | `read` |
 | `page attachments --page <id> [--limit <n>] [--cursor <c>]` — ページの添付ファイルを 1 行ずつ: `id \| メディアタイプ \| 大きさ \| updated <日時> by <人> \| ファイル名`。一度に 50（最大 100） | `read` |
@@ -147,7 +147,7 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
   - 数値はページ id（ページの URL にある数字）: `123456`
   - 文字列はタイトルのパス: `Onboarding`、`Guides/Onboarding`。最初の部分はスペース内のページ、次の部分はその前のページの子。引用符で囲んだ数字もタイトル: `"2026"`
   - `/` は常に区切り。`/` を含むタイトルは `\/`、`\` は `\\` と書く: YAML の二重引用符なら `"Plans/Q1\\/Q2"`（一重引用符なら `'Plans/Q1\/Q2'`）
-  - タイトルは書いたとおりに（大文字・小文字も、空白も）一致させる。`/` の前後に空白を入れない。同じ場所に同じタイトルのページが 2 つあれば解決しない
+  - タイトルは書いたとおりに（大文字・小文字も、空白も）一致させる。`/` の前後に空白を入れない。同じ場所に同じタイトルのページが 2 つあれば解決しない。スペースの 250 を超えるページが同じタイトルのときも解決しない（それぞれ読み直すため）。そのページは id で書く
   - `sgw-agent confluence page tree --json` は各ページの `path` をエスケープ済みで出す。そのまま写せる
 - タイトルは、ゲートウェイの起動時（解決するまでその対象は閉じる）、その後は 10 分ごと（解決しないものがある間は 1 分ごと）の呼び出しのとき、それと `sgw check` のたびにページ id に解決する。`sgw check` はタイトル → id を表示し、解決しないものがあれば失敗する。規則は id で判断する
 - 除外と書き込み先（`write.trees`、それが無ければ `read.trees`）が解決した id は、起動時と `sgw check` からゲートウェイの `/data`（`resolved-names.json`）に残す。この記録を読めない・書けないときは対象を閉じ、`sgw check` が理由を示す（ファイルを退避すると記録をやり直す）。後で別のページを指すようになったら（名前の変更、移動、別のページが同じタイトルになった）:
@@ -191,7 +191,7 @@ Attachments: 4
 
 Markdown ではリンク先も示す: リンクは `[text](page: <タイトル>, id <id>)`、`[text](attachment: <ファイル>)`、`[text](<アドレス>)`。画像は `![name](attachment: <ファイル>)` か `![image](<アドレス>)`。
 
-**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順に最初の 20 個を調べる。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、21 個目以降、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。テキスト形式も同じ。`raw` はストレージ形式そのまま。
+**ページの名前は対象の中のものだけ示す**（#714）。本文が指すページ（`ri:page`、このサイトのアドレス `…/pages/<id>/…`・`pageId=<id>`・`/display/<space>/<title>`、マクロのパラメータ）は、本文の順にすべて調べる（#827）。対象の中のものはタイトルと id を示す。それ以外（対象の外、除外、別のスペース、ブログ投稿、存在しない、調べられなかった）はリンクの文字と `(page outside the target)` だけで、タイトル・id・アドレスは出さない。そのページのファイルは `(a file of a page outside the target)`。調べるのは 30 秒または 200 ページまで、または Confluence が速度を落とすよう求める（429）まで。そこで調べなかったページは `(page not looked up)` とし、これも何も出さない。すべてのリンクを書かれたとおりに見るには `--format raw`。テキスト形式も同じ。`raw` はストレージ形式そのまま。
 
 パラメータの許可リストで示すマクロ（Markdown とテキスト）: `jira`（`[jira: <key>]`、`[jira: jql=<query>]`）、`status`（`[status: <title> (<colour>)]`）、`children`・`subpage_list`（`[child pages: page children --target <t> --under <id>]`）、`pagetree`（`[page tree: page tree --target <t> [--under <id>]]`）、`recently-updated`（`[recently updated pages: page list --target <t> --sort updated]`）、`view-file`・`image`（`[view-file: <file>]`。ほかのページのものは対象の中のときだけ）、`drawio`（`[drawio: <diagram>]`）、Mermaid（ソースがあれば `mermaid` ブロック、無ければファイル名）。それ以外は `[name]` と、パラメータが指すページを上のとおり（`[include: page outside the target]`）。
 
@@ -262,4 +262,4 @@ Data Center は `host` のルートにあるものとして呼ぶ（`https://<ho
 
 `page children` と `page tree` は対象の中のページだけを表示し、数える。対象の外のページの下はたどらない
 （親にないラベルで対象に入るページは `page list` で見る）。1 回の呼び出しで読むのは Cloud で 50 回、Data Center で 150 回まで。Data Center は子を 1 ページずつ読むので、広いツリーは早く止まる。
-それより大きいツリーは止まった所に `… (not read)` を出し、`--under` で見る枝を示す。
+それより大きいツリーは止まった所に `… (not read)` を出し、`--under` で見る枝を示す。`page children` は途中で切らない（#827）。読めるだけ出して残りの `--cursor` を示すので、子がいくつあっても数回の呼び出しですべて出せる。`--under` なしではスペースの最上位のページを同じように出す。

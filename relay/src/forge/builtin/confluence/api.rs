@@ -35,8 +35,14 @@ pub enum Deployment {
     DataCenter,
 }
 
-/// The most pages of labels a Cloud page is read with; a page with more is left without a place.
-const LABEL_PAGES: usize = 5;
+/// #827: the ancestors one Cloud call gives at most; a page deeper is read on from the topmost
+const ANCESTORS_PAGE: usize = 250;
+/// #827: safeties on one page's reads: the calls for its ancestors and the pages of its labels.
+/// Past them it is left without a place (left out, fail closed)
+const ANCESTOR_CALLS: usize = 40;
+const LABEL_PAGES: usize = 40;
+/// #827: the most pages one title lookup lists (each is read back), a safety on its time
+pub const TITLE_IDS: usize = 250;
 
 /// [`ItemScope::kind`] of a page the credential's account created
 pub const OWN: &str = "own";
@@ -175,8 +181,8 @@ fn id_of(v: &Value) -> Option<String> {
     }
 }
 
-/// #717: the most pages one title lookup reads; that many is refused as too many to tell apart
-pub const TITLE_IDS: usize = 25;
+/// #717: the pages one title lookup asks for a page; #827: every page of them is read
+const TITLE_PAGE: usize = 25;
 
 /// `+`-free percent-encoding of a query value.
 pub fn enc(s: &str) -> String {
@@ -386,38 +392,84 @@ impl<'a> Api<'a> {
                 .await?;
             page.space = s["key"].as_str().map(String::from);
         }
-        let a = self
-            .get_ok(
-                &format!("/wiki/api/v2/pages/{id}/ancestors?limit=250"),
-                "the pages above it",
-            )
+        page.ancestors = self
+            .cloud_ancestors(id, id_of(&v["parentId"]).as_deref())
             .await?;
-        // #679: as many as asked for may be cut short without a next link
-        let full = a["results"].as_array().is_some_and(|xs| xs.len() >= 250);
-        if a["_links"]["next"].is_null() && !full {
-            page.ancestors = a["results"]
-                .as_array()
-                .map(|xs| {
-                    xs.iter()
-                        .map(|x| id_of(&x["id"]))
-                        .collect::<Option<Vec<_>>>()
-                })
-                .unwrap_or(None);
-        }
         page.labels = self.cloud_labels(id).await?;
         Ok(Some(page))
     }
 
-    /// A Cloud page's labels, every page of them; `None` when there are more than
-    /// [`LABEL_PAGES`] pages.
+    /// A Cloud page's ancestors, the topmost first. One call gives at most [`ANCESTORS_PAGE`]
+    /// and no link to the rest (#679: as many as asked for may be cut short): #827 a full answer
+    /// is read on from its topmost page, whose ancestors go before it, to the space's top.
+    /// `None` (left without a place) when an answer is not one this can read: a next link, an
+    /// entry without an id, a page seen twice.
+    ///
+    /// The first answer's nearest ancestor has to be the page's own `parentId` (when it has one),
+    /// else the answer is not this page's place.
+    async fn cloud_ancestors(
+        &self,
+        id: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<Vec<String>>, WireError> {
+        let mut out: Vec<String> = Vec::new();
+        let mut from = id.to_string();
+        for _ in 0..ANCESTOR_CALLS {
+            let path = format!("/wiki/api/v2/pages/{from}/ancestors?limit={ANCESTORS_PAGE}");
+            let (status, a) = self.send(Method::GET, &path, None).await?;
+            match status {
+                200..=299 => {}
+                // read on from what is not a page (a folder, say): left without a place
+                404 if from != id => return Ok(None),
+                s => return Err(refused(s, "the pages above it")),
+            }
+            if !a["_links"]["next"].is_null() {
+                return Ok(None);
+            }
+            let Some(above) = a["results"].as_array().and_then(|xs| {
+                xs.iter()
+                    .map(|x| id_of(&x["id"]))
+                    .collect::<Option<Vec<_>>>()
+            }) else {
+                return Ok(None);
+            };
+            if above.iter().any(|x| *x == id || out.contains(x)) {
+                return Ok(None);
+            }
+            if from == id && parent.is_some() && above.last().map(String::as_str) != parent {
+                return Ok(None);
+            }
+            let full = above.len() >= ANCESTORS_PAGE;
+            let top = above.first().cloned();
+            out.splice(0..0, above);
+            match top {
+                Some(t) if full => from = t,
+                _ => return Ok(Some(out)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// A Cloud page's labels, every page of them (#827: to the last); `None` when an answer is
+    /// not one this can read.
     async fn cloud_labels(&self, id: &str) -> Result<Option<Vec<String>>, WireError> {
         let mut path = format!("/wiki/api/v2/pages/{id}/labels?limit=250");
         let mut out = Vec::new();
-        for _ in 0..LABEL_PAGES {
+        let mut asked: Vec<String> = Vec::new();
+        loop {
+            // a service that gives the same next link again does not move on
+            if asked.contains(&path) || asked.len() >= LABEL_PAGES {
+                return Ok(None);
+            }
+            asked.push(path.clone());
             let v = self.get_ok(&path, "its labels").await?;
             let Some(xs) = v["results"].as_array() else {
                 return Ok(None);
             };
+            // a page of none that still links on does not move on
+            if xs.is_empty() && !v["_links"]["next"].is_null() {
+                return Ok(None);
+            }
             for x in xs {
                 let Some(n) = x["name"].as_str() else {
                     return Ok(None);
@@ -431,7 +483,6 @@ impl<'a> Api<'a> {
                 Some(_) => return Ok(None),
             }
         }
-        Ok(None)
     }
 
     /// A CQL query, one page of `limit` results from `cursor`, each page with where it is.
@@ -646,33 +697,56 @@ impl<'a> Api<'a> {
             .and_then(|x| id_of(&x["id"])))
     }
 
-    /// #717: the ids of the current pages titled `title` in the space `key`, at most
-    /// [`TITLE_IDS`]: the service may match a title more loosely than it is written, and Cloud
-    /// lets a space have a title at more than one place. The caller reads each back.
+    /// #717: the ids of the current pages titled `title` in the space `key`: the service may
+    /// match a title more loosely than it is written, and Cloud lets a space have a title at
+    /// more than one place. The caller reads each back. #827: every page of them, to the last
+    /// (Cloud by its cursor, Data Center by `start`); a page that brings no id not seen before
+    /// ends it.
     pub async fn page_ids_by_title(
         &self,
         key: &str,
         title: &str,
     ) -> Result<Vec<String>, WireError> {
-        let path = match self.deployment {
+        let first = match self.deployment {
             Deployment::Cloud => format!(
-                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit={TITLE_IDS}",
+                "/wiki/api/v2/pages?space-id={}&title={}&status=current&limit={TITLE_PAGE}",
                 self.cloud_space_id(key).await?,
                 enc(title)
             ),
             Deployment::DataCenter => format!(
-                "/rest/api/content?type=page&spaceKey={}&title={}&limit={TITLE_IDS}",
+                "/rest/api/content?type=page&spaceKey={}&title={}&limit={TITLE_PAGE}",
                 enc(key),
                 enc(title)
             ),
         };
-        let v = self.get_ok(&path, "a page by its title").await?;
-        Ok(v["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|x| id_of(&x["id"]))
-            .collect())
+        let mut out: Vec<String> = Vec::new();
+        let mut path = first.clone();
+        loop {
+            let v = self.get_ok(&path, "a page by its title").await?;
+            let before = out.len();
+            for id in v["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| id_of(&x["id"]))
+            {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            // more than are read back: the caller refuses the title, saying so
+            if out.len() == before || out.len() > TITLE_IDS {
+                return Ok(out);
+            }
+            let Some(next) = next_cursor(&v, self.deployment) else {
+                return Ok(out);
+            };
+            let key = match self.deployment {
+                Deployment::Cloud => "cursor",
+                Deployment::DataCenter => "start",
+            };
+            path = format!("{first}&{key}={}", enc(&next));
+        }
     }
 
     /// #739: [`Api::page_ids_by_title`], read once in this call.
@@ -908,6 +982,31 @@ impl Api<'_> {
             Deployment::DataCenter => next_start(&v),
         };
         Ok(Some(Attachments { list, next }))
+    }
+
+    /// #827: page `page`'s attachment `att`, read by its id: `None` when there is none, or it
+    /// is not said to be that page's (its page is required here, not only checked when given).
+    pub async fn attachment(&self, page: &str, att: &str) -> Result<Option<Listed>, WireError> {
+        let path = match self.deployment {
+            Deployment::Cloud => format!("/wiki/api/v2/attachments/{}", enc(att)),
+            Deployment::DataCenter => {
+                format!("/rest/api/content/{}?expand=version,container", enc(att))
+            }
+        };
+        let (status, v) = self.send(Method::GET, &path, None).await?;
+        match status {
+            200..=299 => {}
+            400 | 404 => return Ok(None),
+            s => return Err(refused(s, &format!("an attachment of page {page}"))),
+        }
+        let (of, listed) = match self.deployment {
+            Deployment::Cloud => (
+                v["pageId"].as_str().map(String::from),
+                cloud_attachment(&v, page),
+            ),
+            Deployment::DataCenter => (id_of(&v["container"]["id"]), v1_attachment(&v, page)),
+        };
+        Ok(listed.filter(|a| of.as_deref() == Some(page) && a.id == att))
     }
 
     /// #685: the bytes of page `page`'s attachment `name`, up to `max`. The path is made from the

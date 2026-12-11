@@ -1,8 +1,10 @@
 //! #714: where a page's links point, as `page show` says it in Markdown and text — and what it
 //! does not say. A page is named (its title and id) only when it was looked up and is inside the
-//! target; any other — outside it, not there, in another space, a blog post, not looked up (over
-//! the cap, or the lookup failed) — is "a page outside the target", with nothing of its title, id
-//! or address. Fail closed: what is not known to be inside is outside.
+//! target; any other — outside it, not there, in another space, a blog post, its lookup failed —
+//! is "a page outside the target", with nothing of its title, id or address. Fail closed: what is
+//! not known to be inside is outside. #827: every page is looked up, but one that a call has no
+//! time left for (or that the service's rate turned away) is "a page not looked up", nothing of
+//! it said either; never "outside".
 //!
 //! Also the macros `page show` describes by an allowlist of their parameters, for both formats:
 //! [`macro_label`].
@@ -11,9 +13,13 @@ use std::collections::HashMap;
 
 use super::storage::{one_line, tokens, Token};
 
-/// The most pages a `page show` looks up, in the order the body names them: the rest are said
-/// to be outside the target. A count, not a time: every part of a page is converted alike.
-pub const LOOKUP_MAX: usize = 20;
+/// #827: how long a `page show` looks the pages up, in the order the body names them; the rest
+/// are said to be not looked up. A safety on the call's time (the gateway gives up at 120 s),
+/// not a count.
+pub const LOOKUP_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+/// #827: and how many pages one `page show` looks up at most, a safety on its requests (each
+/// lookup is one or two): the rest are said to be not looked up
+pub const LOOKUP_PAGES: usize = 200;
 
 /// What a page reference names.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -37,22 +43,28 @@ pub struct Ctx {
     pub host: Option<String>,
     /// The pages looked up and found inside the target: id and title
     pub inside: HashMap<Ref, (String, String)>,
+    /// #827: the pages not looked up: no time was left, or the service's rate turned it away
+    pub unread: std::collections::HashSet<Ref>,
 }
 
 /// How a reference reads.
 pub enum Named<'a> {
     /// Inside the target: its id and title
     Inside(&'a str, &'a str),
-    Outside,
+    /// Not named, and the words said for it: [`OUTSIDE`] or [`UNREAD`]
+    Unnamed(&'static str),
 }
 
 pub const OUTSIDE: &str = "page outside the target";
+/// #827
+pub const UNREAD: &str = "page not looked up";
 
 impl Ctx {
     pub fn named(&self, r: Option<&Ref>) -> Named<'_> {
         match r.and_then(|r| self.inside.get(r)) {
             Some((id, title)) => Named::Inside(id, title),
-            None => Named::Outside,
+            None if r.is_some_and(|r| self.unread.contains(r)) => Named::Unnamed(UNREAD),
+            None => Named::Unnamed(OUTSIDE),
         }
     }
 
@@ -188,12 +200,12 @@ pub fn macro_label(name: &str, params: &[Param], ctx: &Ctx) -> Option<String> {
     let text = |k: &str| p(k).map(|x| value(&x.text)).filter(|v| !v.is_empty());
     let t = &ctx.target;
     // a page a parameter names: under its id when inside the target
-    let under = |k: &str| -> Result<Option<String>, ()> {
+    let under = |k: &str| -> Result<Option<String>, &'static str> {
         match p(k).and_then(|x| x.page.clone()) {
             None => Ok(None),
             Some(r) => match ctx.named(r.as_ref()) {
                 Named::Inside(id, _) => Ok(Some(id.to_string())),
-                Named::Outside => Err(()),
+                Named::Unnamed(w) => Err(w),
             },
         }
     };
@@ -214,13 +226,13 @@ pub fn macro_label(name: &str, params: &[Param], ctx: &Ctx) -> Option<String> {
                 "[child pages: page children --target {t} --under {}]",
                 ctx.page
             ),
-            Err(()) => format!("[child pages of a {OUTSIDE}]"),
+            Err(w) => format!("[child pages of a {w}]"),
         },
         "pagetree" => {
             let root = text("root").unwrap_or_default();
             match under("root") {
                 Ok(Some(id)) => format!("[page tree: page tree --target {t} --under {id}]"),
-                Err(()) => format!("[page tree of a {OUTSIDE}]"),
+                Err(w) => format!("[page tree of a {w}]"),
                 Ok(None) if root == "@self" => {
                     format!("[page tree: page tree --target {t} --under {}]", ctx.page)
                 }
@@ -238,7 +250,7 @@ pub fn macro_label(name: &str, params: &[Param], ctx: &Ctx) -> Option<String> {
                     Named::Inside(id, title) => {
                         format!("[{name}: {f} on page: {}, id {id}]", value(title))
                     }
-                    Named::Outside => format!("[{name}: a file of a {OUTSIDE}]"),
+                    Named::Unnamed(w) => format!("[{name}: a file of a {w}]"),
                 },
                 (None, _) => format!("[{name}]"),
             }

@@ -270,7 +270,7 @@ pub fn text_and_headings(src: &str) -> (String, Vec<usize>) {
 /// #714: the plain text, a page another names said as [`super::links`] says it: its title only
 /// when it is inside the target; a macro of [`super::links::macro_label`]'s described by it.
 pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
-    use super::links::{macro_label, reads_param, Named, Param, Ref, OUTSIDE};
+    use super::links::{macro_label, reads_param, Named, Param, Ref};
     let toks = match tokens(src) {
         Ok(t) => t,
         Err(_) => {
@@ -330,8 +330,8 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
             (Some(r), file) => match ctx.named(r.as_ref()) {
                 Named::Inside(_, title) if !file => title.to_string(),
                 Named::Inside(..) => l.shown.clone(),
-                Named::Outside if file => format!("(a file of a {OUTSIDE})"),
-                Named::Outside => format!("({OUTSIDE})"),
+                Named::Unnamed(w) if file => format!("(a file of a {w})"),
+                Named::Unnamed(w) => format!("({w})"),
             },
         }
     };
@@ -482,7 +482,7 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                                         .iter()
                                         .map(|r| match ctx.named(r.as_ref()) {
                                             Named::Inside(_, title) => title.to_string(),
-                                            Named::Outside => OUTSIDE.to_string(),
+                                            Named::Unnamed(w) => w.to_string(),
                                         })
                                         .collect();
                                     format!("[{}: {}]", m.name, named.join(", "))
@@ -508,12 +508,13 @@ pub fn text_with(src: &str, ctx: &super::links::Ctx) -> (String, Vec<usize>) {
                         if let Some(l) = links.pop() {
                             if !l.body {
                                 out.push_str(&line(&l));
-                            } else if matches!(&l.page, Some(r) if matches!(ctx.named(r.as_ref()), Named::Outside))
+                            } else if let Some(Named::Unnamed(w)) =
+                                l.page.as_ref().map(|r| ctx.named(r.as_ref()))
                             {
-                                out.push_str(if l.file {
-                                    " (a file of a page outside the target)"
+                                out.push_str(&if l.file {
+                                    format!(" (a file of a {w})")
                                 } else {
-                                    " (page outside the target)"
+                                    format!(" ({w})")
                                 });
                             }
                         }

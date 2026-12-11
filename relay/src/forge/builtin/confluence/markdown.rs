@@ -25,7 +25,7 @@
 
 use crate::forge::command::is_unsafe_char;
 
-use super::links::{macro_label, reads_param, Ctx, Named, Param, Ref, OUTSIDE};
+use super::links::{macro_label, reads_param, Ctx, Named, Param, Ref};
 use super::storage::{address, heading, one_line, tokens, Token};
 
 /// Marks a heading's line while it is built; never in what is returned (the page's own control
@@ -277,7 +277,7 @@ impl Md<'_> {
         let ctx = self.ctx();
         let page = |r: &Option<Ref>, what: &str| match ctx.named(r.as_ref()) {
             Named::Inside(id, title) => Ok(format!("{what}page: {}, id {id}", esc_link(title))),
-            Named::Outside => Err(()),
+            Named::Unnamed(w) => Err(w),
         };
         let text_or = |fallback: &str| {
             if own {
@@ -300,11 +300,11 @@ impl Md<'_> {
                 Ok(t) => {
                     let title = match ctx.named(r.as_ref()) {
                         Named::Inside(_, title) => esc_link(title),
-                        Named::Outside => String::new(),
+                        Named::Unnamed(_) => String::new(),
                     };
                     format!("[{}]({t})", text_or(&title))
                 }
-                Err(()) => outside(OUTSIDE),
+                Err(w) => outside(w),
             },
             To::File(f, None) => {
                 format!("[{}](attachment: {})", text_or(&esc_link(f)), esc_link(f))
@@ -315,7 +315,7 @@ impl Md<'_> {
                     text_or(&esc_link(f)),
                     esc_link(f)
                 ),
-                Err(()) => outside(&format!("a file of a {OUTSIDE}")),
+                Err(w) => outside(&format!("a file of a {w}")),
             },
             To::Url(u) => match ctx.same_site(u) {
                 Some(r) => self.link(text, own, &To::Page(r)),
@@ -873,7 +873,7 @@ fn render_macro(
             .iter()
             .map(|r| match ctx.named(r.as_ref()) {
                 Named::Inside(id, title) => format!("page: {}, id {id}", esc_link(title)),
-                Named::Outside => OUTSIDE.to_string(),
+                Named::Unnamed(w) => w.to_string(),
             })
             .collect();
         if named.is_empty() {
