@@ -7,6 +7,7 @@
 use std::process::Command;
 
 use sekimore_tools::repo_root;
+use serde_yaml_ng::Value;
 
 fn read(p: &str) -> String {
     std::fs::read_to_string(repo_root().join(p)).unwrap()
@@ -178,38 +179,53 @@ fn the_dependency_layer_is_built_from_the_unversioned_manifests() {
 /// platform and SOURCE_DATE_EPOCH: the writer must build as the tag does, or the tag never hits.
 #[test]
 fn the_cache_is_written_the_way_the_release_reads_it() {
-    let publish = read(".github/workflows/docker-publish.yml");
-    let writer = read(".github/workflows/release-cache.yml");
-    for (platform, runner) in [
-        ("linux/amd64", "ubuntu-26.04"),
-        ("linux/arm64", "ubuntu-26.04-arm"),
-    ] {
-        let pair = format!("platform: {platform}\n            runner: {runner}\n");
-        assert!(
-            publish.contains(&pair),
-            "docker-publish.yml builds {platform} on {runner}"
-        );
-        assert!(
-            writer.contains(&pair),
-            "release-cache.yml builds {platform} on {runner}"
-        );
-    }
+    // the one job of each workflow that builds the gateway's relay-deps
+    let job = |file: &str, name: &str| -> (String, Value) {
+        let text = read(file);
+        let yaml: Value = serde_yaml_ng::from_str(&text).unwrap();
+        let job = yaml["jobs"][name].clone();
+        assert!(job.is_mapping(), "{file} has no job {name}");
+        (serde_yaml_ng::to_string(&job).unwrap(), job)
+    };
+    let (publish, publish_job) = job(".github/workflows/docker-publish.yml", "build");
+    let (writer, writer_job) = job(".github/workflows/release-cache.yml", "relay-deps");
+    let matrix = |j: &Value| -> Vec<(String, String, String)> {
+        j["strategy"]["matrix"]["include"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                let s = |k: &str| e[k].as_str().unwrap().to_string();
+                (s("platform"), s("runner"), s("arch"))
+            })
+            .collect()
+    };
+    assert_eq!(matrix(&writer_job), matrix(&publish_job));
+    assert_eq!(matrix(&publish_job).len(), 2);
     let epoch = "SOURCE_DATE_EPOCH=1577836800";
-    assert!(publish.contains(epoch) && writer.contains(epoch));
+    assert!(publish.contains(epoch), "the tag's build: {publish}");
+    assert!(writer.contains(epoch), "the writer: {writer}");
+    let writer = read(".github/workflows/release-cache.yml");
     assert!(writer.contains("CACHE: ghcr.io/amakata/sekimore-gw-cache\n"));
     assert!(writer.contains("ref=\"${CACHE}:relay-deps-${BRANCH}-${ARCH}\""));
     assert!(writer.contains("target: relay-deps\n"));
+    let build_step = publish_job["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"].as_str() == Some("build"))
+        .expect("the build step");
+    let cache_from = build_step["with"]["cache-from"].as_str().unwrap();
     for branch in ["main", "next"] {
         let read_by_tag = format!(
             "type=registry,ref=ghcr.io/amakata/sekimore-gw-cache:relay-deps-{branch}-${{{{ matrix.arch }}}}\n"
         );
         assert!(
-            publish.contains(&read_by_tag),
-            "the tag reads {branch}'s cache"
+            cache_from.contains(&read_by_tag),
+            "the tag reads {branch}'s cache: {cache_from}"
         );
     }
     // the release build reads it and never writes it
-    assert!(!publish
-        .lines()
-        .any(|l| l.trim_start().starts_with("cache-to:")));
+    assert!(build_step["with"].get("cache-to").is_none());
+    assert!(!publish.contains("cache-to:"));
 }

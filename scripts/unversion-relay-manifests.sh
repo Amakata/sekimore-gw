@@ -15,8 +15,8 @@ dir=${1:?usage: unversion-relay-manifests.sh <dir>}
 unversion() {
   awk -v mode="$2" '
     /^\[/ { table = $0 }
-    mode == "toml" && table == "[package]" && /^version = / && !done { print "version = \"0.0.0\""; done = 1; next }
-    mode == "lock" && after_name && /^version = / { print "version = \"0.0.0\""; done = 1; after_name = 0; next }
+    mode == "toml" && table == "[package]" && /^version = / && !done { print "version = \"0.0.0\""; done++; next }
+    mode == "lock" && after_name && /^version = / { print "version = \"0.0.0\""; done++; after_name = 0; next }
     { after_name = (mode == "lock" && $0 == "name = \"sekimore-relay\"") }
     { print }
     END { if (done != 1) exit 3 }

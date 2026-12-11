@@ -24,10 +24,12 @@ on:
       - "relay/Cargo.toml"
       - "relay/Cargo.lock"
       - "relay/rust-toolchain.toml"
+      - "scripts/unversion-relay-manifests.sh"
       - ".github/workflows/release-cache.yml"
   pull_request:
     paths:
       - "Dockerfile"
+      - "scripts/unversion-relay-manifests.sh"
       - ".github/workflows/release-cache.yml"
   workflow_dispatch:
 
@@ -58,6 +60,7 @@ jobs:
             runner: ubuntu-26.04-arm
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write

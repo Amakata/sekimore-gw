@@ -91,11 +91,12 @@ jobs:
           # cache release-cache.yml writes after each push to main / next; 121s of v0.3.2-beta.13's
           # 423s amd64 build was compiling them. Both lines' caches are named: the one this tag's
           # Cargo.lock matches is taken, and with none (a missing cache, a new dependency) the
-          # build compiles them as before. A missing or unreadable cache is a warning, never a
-          # failure. Only read, never written, here: on 0.2.20 `cache-to: mode=max` spent 3m38s
-          # exporting, more than it could save (#97). What it holds was compiled from the same
-          # Cargo.lock by a run on main / next, after review; the relay, sgw-agent and its
-          # signature are built here from the tag's sources either way.
+          # build compiles them as before. A cache that is missing or cannot be read is a warning;
+          # a layer that matched and then fails to download fails the job (re-run it, RELEASING.md).
+          # Only read, never written, here: on 0.2.20 `cache-to: mode=max` spent 3m38s exporting,
+          # more than it could save (#97). What it holds was compiled from the same Cargo.lock by
+          # a run on a push to main / next; the relay, sgw-agent and its signature are built here
+          # from the tag's sources either way.
           cache-from: |
             type=registry,ref=ghcr.io/amakata/sekimore-gw-cache:relay-deps-next-${{ matrix.arch }}
             type=registry,ref=ghcr.io/amakata/sekimore-gw-cache:relay-deps-main-${{ matrix.arch }}

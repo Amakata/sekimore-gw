@@ -139,6 +139,10 @@ the dependencies, as it did before.
   (`sekimore github ci rerun --repo Amakata/sekimore-gw --run-id <id>`). A dispatch works only
   once the workflow is on `main`, the default branch.
 - Whether a tag took it: in the `build` job's log, `[relay-deps 7/7]` is `CACHED`.
+- A `build` that fails while importing the cache (a layer that does not download): re-run the
+  failed jobs (`sekimore github ci rerun --repo Amakata/sekimore-gw --run-id <id>`). If it fails
+  again, delete the `relay-deps-<branch>-<arch>` tag of `sekimore-gw-cache` on GHCR and re-run:
+  with no cache the build compiles as before.
 
 ## The sgw-agent signature (#751)
 
