@@ -6,22 +6,35 @@
 # smaller pieces, and the ones that cannot wait a week are opened as Dependabot *security*
 # updates the moment the advisory lands, on their own schedule, not this one.
 #
-# No `target-branch`, deliberately. Version updates then go to the default branch, `main`, which
-# is what CI runs on (`pull_request: branches: [master, main]`). Naming a branch here would also
-# switch security updates off for that ecosystem, and those are the half worth keeping.
+# `target-branch: "next"` on every ecosystem. The 0.3 line lives on `next`, 0.3.2 stable is
+# released from it, and `main` (0.2.x) gets no more releases, so a bump against `main` is wasted
+# (nine such pull requests had to be triaged by hand). Dependabot reads this file from the default
+# branch, `main`, and reads the manifests (`directory`) from `next`: the directories below are
+# next's. The trade-off: an ecosystem with a `target-branch` gets no Dependabot *security* update
+# pull requests (GitHub opens those only against the default branch). Dependabot alerts still
+# show on the Security tab, and `sgw-agent github security alerts` lists them.
+#
+# The `uv` (Python) and `/tests` compose entries of main are dropped: neither exists on next.
 #
 # What Dependabot does NOT maintain in this repository, so that nobody goes looking:
 #
 #   - the Debian packages (`apt-get install iptables=1.8.11-2 …`) in Dockerfile and
 #     Dockerfile.agent, and the `ARG DEBIAN_SNAPSHOT=…` archive they resolve against. There is no
-#     reader for either. They move by hand, and `tests/unit/test_supply_chain_pins.py` fails once
+#     reader for either. They move by hand, and `tools/tests/supply_chain_pins.rs` fails once
 #     the snapshot is more than 90 days old — that test is the whole of the guard.
 #   - the `# syntax=docker/dockerfile:1.7@sha256:…` frontend directive. The Docker parser matches
 #     `FROM` lines and Kubernetes-shaped YAML, and nothing else.
 #   - the Rust toolchain. Dependabot does have a `rust-toolchain` ecosystem, and it is left out
 #     on purpose rather than for want of one: `1.89.0` is written in relay/rust-toolchain.toml,
-#     as `rust-version` in relay/Cargo.toml, as `rust = "1.89.0"` in mise.toml, and as the ref of
-#     dtolnay/rust-toolchain below. It would move one of the four and desync the other three.
+#     as `rust-version` in relay/Cargo.toml (and tools/Cargo.toml), as `rust = "1.89.0"` in
+#     mise.toml, and as the ref of dtolnay/rust-toolchain below. It would move one of the four
+#     and desync the other three.
+#   - Go modules. The sidecar template (examples/sidecar-template) requires none, so there is no
+#     `gomod` entry: it would have nothing to read. Its Go version is in four places too — go.mod,
+#     the golang image of its Dockerfile, `go = …` in mise.toml, and setup-go's `go-version` in
+#     relay.yml. The `docker` entry below bumps the Dockerfile alone, and
+#     the_go_version_agrees_across_the_files (relay/tests/command_sidecar.rs) fails that pull
+#     request until the other three are moved with it.
 
 version: 2
 
@@ -32,6 +45,7 @@ updates:
   # seven pull requests for what is one decision.
   - package-ecosystem: "github-actions"
     directory: "/"
+    target-branch: "next"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -49,11 +63,16 @@ updates:
       # above: the toolchain moves in four files at once, by hand.
       - dependency-name: "dtolnay/rust-toolchain"
 
-  # ---- Rust (relay/Cargo.toml, relay/Cargo.lock) ----
+  # ---- Rust (relay/ and tools/: each a Cargo.toml with its own Cargo.lock) ----
   # Minor and patch in one pull request. A major is left on its own, because that is the one
-  # whose diff has to be read rather than whose CI result has to be looked at.
+  # whose diff has to be read rather than whose CI result has to be looked at. tools/ is the
+  # repository's own tools and checks (#506); it ships in nothing, and its few crates are the
+  # relay's too.
   - package-ecosystem: "cargo"
-    directory: "/relay"
+    directories:
+      - "/relay"
+      - "/tools"
+    target-branch: "next"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -72,38 +91,17 @@ updates:
         patterns: ["*"]
         update-types: ["minor", "patch"]
 
-  # ---- Python (pyproject.toml, uv.lock) ----
-  # `uv` is its own ecosystem; `pip` covers pip / pip-compile / pipenv / Poetry and does not read
-  # uv.lock. Runtime and dev tooling are separated so that a ruff bump failing `ci:py-lint` is not
-  # in the same pull request as a pydantic bump failing the tests.
-  - package-ecosystem: "uv"
-    directory: "/"
-    schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "04:00"
-      timezone: "Asia/Tokyo"
-    commit-message:
-      prefix: "chore"
-    groups:
-      python:
-        dependency-type: "production"
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-      python-dev:
-        dependency-type: "development"
-        patterns: ["*"]
-        update-types: ["minor", "patch"]
-
-  # ---- Docker (the `FROM` digests in Dockerfile and Dockerfile.agent) ----
+  # ---- Docker (the `FROM` digests in Dockerfile, Dockerfile.agent, base/ and the sidecar template) ----
   # No `update-types` filter: a base image bump is usually the digest moving under an unchanged
-  # tag (`python:3.13-slim@sha256:…`), which has no semver shape to filter on. Both files are at
+  # tag (`debian:trixie-slim@sha256:…`), which has no semver shape to filter on. Both files are at
   # the repository root and the fetcher matches any name containing `dockerfile`, so one entry
   # covers Dockerfile.agent too.
   - package-ecosystem: "docker"
     directories:
       - "/"
       - "/base"
+      - "/examples/sidecar-template"
+    target-branch: "next"
     schedule:
       interval: "weekly"
       day: "monday"
@@ -116,15 +114,15 @@ updates:
         patterns: ["*"]
 
   # ---- Docker Compose ----
-  # tests/docker-compose.test.yml pins python:3.11-slim by digest, and the `docker` ecosystem does
-  # not read compose files. `/` is listed as well: docker-compose.yml builds both its services and
-  # so has nothing to bump today, but an `image:` added to it later is covered from the start
-  # rather than whenever someone remembers the file exists — the same reason
-  # test_supply_chain_pins.py already lists it.
+  # The `docker` ecosystem does not read compose files. docker-compose.yml builds both its services
+  # and so has nothing to bump today (the compose file of the Python tests, which pinned an image,
+  # went with them in #571), but an `image:` added to it later is covered from the start rather
+  # than whenever someone remembers the file exists — the same reason
+  # tools/tests/supply_chain_pins.rs lists it.
   - package-ecosystem: "docker-compose"
     directories:
       - "/"
-      - "/tests"
+    target-branch: "next"
     schedule:
       interval: "weekly"
       day: "monday"

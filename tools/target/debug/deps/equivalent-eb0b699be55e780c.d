@@ -1,0 +1,5 @@
+/tmp/claude-1000/-workspace/9110a5a6-c86d-4bb5-9f0c-25b1056c3930/scratchpad/dep/gw/tools/target/debug/deps/equivalent-eb0b699be55e780c.d: /home/vscode/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/equivalent-1.0.3/src/lib.rs
+
+/tmp/claude-1000/-workspace/9110a5a6-c86d-4bb5-9f0c-25b1056c3930/scratchpad/dep/gw/tools/target/debug/deps/libequivalent-eb0b699be55e780c.rmeta: /home/vscode/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/equivalent-1.0.3/src/lib.rs
+
+/home/vscode/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/equivalent-1.0.3/src/lib.rs:
