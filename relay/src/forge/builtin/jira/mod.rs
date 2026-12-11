@@ -750,6 +750,13 @@ impl<'a> Api<'a> {
                 .as_array()
                 .cloned()
                 .unwrap_or_default(),
+            // #843: for `--jql` only; Jira's resolutions, `[{id, name}]` (as remembered)
+            "resolution" => self
+                .ok(Method::GET, "/resolution", None, "the resolutions")
+                .await?
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
             _ => self.priorities().await?,
         };
         Ok((list, Vec::new()))
@@ -791,6 +798,17 @@ impl<'a> Api<'a> {
             })
             .cloned()
             .unwrap_or(given))
+    }
+
+    /// #843: whether the sidecar's account reads Jira in English (`locale` of `/myself`, as
+    /// remembered: `en_US`), where the names Jira shows are the untranslated ones. Not known (no
+    /// locale, or Jira does not answer): not English, and a name goes as its id, which is the same
+    /// entry either way.
+    async fn english(&self) -> Result<bool, WireError> {
+        let (status, v) = self.send(Method::GET, "/myself", None).await?;
+        let locale = s(&v, &["locale"]).to_ascii_lowercase();
+        Ok((200..300).contains(&status)
+            && (locale == "en" || locale.starts_with("en_") || locale.starts_with("en-")))
     }
 
     /// #678 Q8: the priorities. Cloud pages them (`/priority/search`); a site without it, and Data
@@ -898,6 +916,53 @@ fn ids_named(list: &[Value], name: &str) -> Vec<String> {
         Some(id) if list.iter().any(|x| s(x, &["id"]) == id) => vec![id],
         _ => Vec::new(),
     }
+}
+
+/// #843: the ids of the entries (statuses, priorities, issue types, resolutions) whose name as
+/// Jira shows it is `value`, without case, for `--jql`: Data Center's JQL matches such a value by
+/// its untranslated name or its id only. None when `value` is an untranslated name, or reads as
+/// a number (an id, sent as written), or no entry has it as its name. An entry Jira gives no
+/// untranslated name beside (Data Center's statuses and priorities) is taken as translated
+/// unless the account's language is `english`.
+fn translated_ids(list: &[Value], value: &str, english: bool) -> Option<Vec<String>> {
+    let want = fold(value.trim());
+    if want.is_empty()
+        || id_like(value)
+        || list
+            .iter()
+            .any(|x| fold(s(x, &["untranslatedName"])) == want)
+    {
+        return None;
+    }
+    let mut ids: Vec<String> = list
+        .iter()
+        .filter(|x| fold(s(x, &["name"])) == want)
+        // in English, a name with no untranslated one beside is the untranslated one
+        .filter(|x| !(english && s(x, &["untranslatedName"]).is_empty()))
+        .map(|x| s(x, &["id"]).to_string())
+        .filter(|id| valid_id(id))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// #843: the line that says which of `--jql`'s values went as ids; none when none did.
+fn by_id_note(by_id: &[jql::ById]) -> Option<String> {
+    if by_id.is_empty() {
+        return None;
+    }
+    let each: Vec<String> = by_id
+        .iter()
+        .map(|b| {
+            // as data: quoted, a control character escaped
+            format!("{} {:?} as {}", b.field, b.given, b.ids.join(", "))
+        })
+        .collect();
+    Some(format!(
+        "--jql: sent by id, as Jira matches a translated name only so: {}",
+        each.join("; ")
+    ))
 }
 
 /// #716: whether a filter's value reads as a number (`10002`, `+10002`, `-5`, `10002.0`): Jira
@@ -1413,9 +1478,13 @@ fn zone(call: &Call<'_>) -> Result<since::Zone, WireError> {
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))
 }
 
-/// A listing's message: the zone its dates were read in, when not UTC; then where to go on,
-/// last, as `more: --next <token>` (#676, the same words as Redmine's).
-fn listing_message(call: &Call<'_>, next: Option<String>) -> Result<Option<String>, WireError> {
+/// A listing's message: the zone its dates were read in, when not UTC; `note` (#843); then
+/// where to go on, last, as `more: --next <token>` (#676, the same words as Redmine's).
+fn listing_message(
+    call: &Call<'_>,
+    note: Option<String>,
+    next: Option<String>,
+) -> Result<Option<String>, WireError> {
     let mut lines: Vec<String> = Vec::new();
     let z = zone(call)?;
     let reads_a_date = ["since", "created-since", "due"]
@@ -1424,6 +1493,7 @@ fn listing_message(call: &Call<'_>, next: Option<String>) -> Result<Option<Strin
     if !z.is_utc() && reads_a_date {
         lines.push(format!("dates read in {}", z.name()));
     }
+    lines.extend(note);
     if let Some(n) = next {
         lines.push(format!("more: --next {n}"));
     }
@@ -1930,10 +2000,45 @@ impl Jira {
             )
             .await?;
         let known = Some((read.as_slice(), all.as_slice()));
+        // #843: a quoted status, priority, issue type or resolution named as Jira shows it
+        // translated goes as its id, as `--status` does: Data Center's JQL matches only the
+        // untranslated name. The values of a kind are read only when the query names one by a
+        // name, and only those the target reads (as `meta` lists them)
+        let mut lists: Vec<(&str, Vec<Value>)> = Vec::new();
+        let named = if cloud_next.is_none() {
+            jql::named_values(agent_jql).map_err(refused)?
+        } else {
+            Vec::new()
+        };
+        for (kind, v) in &named {
+            if !id_like(v) && !lists.iter().any(|(k, _)| k == kind) {
+                lists.push((kind, api.values(&t, types.as_ref(), kind).await?));
+            }
+        }
+        let list_of = |kind: &str| {
+            lists
+                .iter()
+                .find(|(k, _)| *k == kind)
+                .map_or(&[][..], |(_, l)| l.as_slice())
+        };
+        // a name Jira gives no untranslated name beside (Data Center's statuses, priorities and
+        // resolutions) is a translated one only where the account's language is not English
+        let english = if named.iter().any(|(k, v)| {
+            translated_ids(list_of(k), v, false) != translated_ids(list_of(k), v, true)
+        }) {
+            api.english().await?
+        } else {
+            false
+        };
+        let by_name = |kind: &'static str, v: &str| translated_ids(list_of(kind), v, english);
         // #792: a custom field the target reads is sent as `cf[N]`, whatever name the agent
         // gave it: a name can be another field's too
-        let agent_jql = jql::check_fields(agent_jql, &|r, given| agent_field(&t, known, r, given))
-            .map_err(refused)?;
+        let (agent_jql, by_id) = jql::check_query(
+            agent_jql,
+            &|r, given| agent_field(&t, known, r, given),
+            &by_name,
+        )
+        .map_err(refused)?;
         // a token's query was checked when it was made, against the target as it was then: the
         // agent's parts of it, sealed with it, are checked again against the target as it is
         // (the sidecar's own conditions are not the agent's to choose)
@@ -2094,8 +2199,9 @@ impl Jira {
             })
             .collect();
         Ok(Outcome {
-            // the zone and a token only: the message is not held to the target
-            message: listing_message(call, more)?,
+            // the zone, the values sent by id (#843) and a token only: the message is not held
+            // to the target
+            message: listing_message(call, by_id_note(&by_id), more)?,
             items,
             data: None,
         })
@@ -3501,7 +3607,7 @@ impl Builtin for Jira {
              - `sgw-agent {name} issue attachments --target <t> --key <KEY-1> [--limit <n>] [--next <n>]` lists an issue's attachments, a line each: id | media type | size | updated <when> by <who> | file name; `more: --next <n>` when there are more (target, read)\n\
              - `sgw-agent {name} attachment get --target <t> --key <KEY-1> (--name <file> | --id <id>) [--out <path>] [--force]` gets one: text is printed after one line naming it (id, name, size, media type), as it is; anything else is saved under ~/sekimore-files (by its name made safe: `[`, `]` and other characters unsafe in a file name become `_`; or `--out <path>` inside it); a draw.io diagram comes as its XML, expanded; where two attachments share a name, give `--id` (target, attachment)\n\
              - `sgw-agent {name} issue list --target <t> [<recent>] [<filters>] [--limit <n>] [--next <token>]` lists the target's issues, most recently updated first (target, read)\n\
-             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project, and may name system fields and the custom fields the target reads (by name or `cf[N]`), not `text` (target, read)\n\
+             - `sgw-agent {name} issue search --target <t> --jql <jql> [<recent>] [<filters>] [--limit <n>] [--next <token>]` searches the target with JQL; the query is run inside the target's project, and may name system fields and the custom fields the target reads (by name or `cf[N]`), not `text`; a status, priority, issue type or resolution quoted by the name Jira shows translated is sent as its id, as a line before `more:` says (target, read)\n\
              - `sgw-agent {name} issue comment --target <t> --key <KEY-1> --body <text>` adds a comment (target, comment)\n\
              - `sgw-agent {name} issue transitions --target <t> --key <KEY-1>` lists the transitions the issue can take now that the target allows (target, transition)\n\
              - `sgw-agent {name} issue transition --target <t> --key <KEY-1> --to <name>` moves the issue through its workflow (target, transition)\n\

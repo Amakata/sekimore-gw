@@ -215,6 +215,17 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   JQL として読めない検索（`AND`、`OR`、`NOT` と括弧でつないだ条件、各々 `<フィールド> <演算子>
   <値>`、`IN`、`IS`、`WAS`、`CHANGED`。`&&`、`||`、`!` も。語の間は ASCII の空白だけ）。Cloud の
   `--next` では、エージェントが選んだフィールド（`--jql`、`--field`。トークンに封じてある）を、いまのターゲットに照らしてもう一度確かめる。この確かめより前のトークンは拒否する。
+- `issue search --jql` で、状態・優先度・課題タイプ・解決状況をアカウントの言語で Jira が出す名前で
+  引用して書いたもの（`status = "<翻訳された名前>"`）は、その id で送る（#843）。`--status` などの
+  絞り込みがすでにそうしているのと同じ。Data Center の JQL は翻訳前の名前か id しか合わない（翻訳された
+  名前は「フィールド 'status' に存在しない値」になる）。対象は `=`、`!=`、`IN`、`NOT IN`、`WAS`、
+  `WAS IN`、`CHANGED FROM` / `TO`。同じ名前のものが複数あるとき（2 つのワークフローの同名の状態）は
+  すべての id で送る（`=` は `in (…)` に）。調べるのはターゲットが読む値だけなので、隠した課題タイプ
+  にしかない状態は書いたまま送る。書いたまま送るもの: 翻訳前の名前、id、引用していない語、
+  バックスラッシュを含む値、ほかの演算子とフィールド。id で送ったものは `more:` の前の 1 行で示す。
+  値を読むのは検索が値を引用しているときだけ。翻訳前の名前が並んでいないもの（Data Center の状態・
+  優先度・解決状況）は、アカウントの `locale` が英語でなければ翻訳された名前とみなす（記憶による。
+  `WAS`、`CHANGED` での id とあわせて実機で確かめる）。
 - `issue update --set` と `issue create --set` は、カスタムフィールドを id のほか Jira が出す名前でも
   受ける（`--set "Story Points=5"`）。そのフィールドは `fields` に id で挙がっていること。`fields` が
   許さない名前は、Jira にそのフィールドがあってもなくても同じ文で拒否する。2 つのフィールドが持つ
@@ -438,6 +449,8 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
 | ターゲットのプロジェクトと種別（`sgw check`、種別を挙げたターゲットの呼び出し、`--type`） | `GET /rest/api/3/project/{key}`（`issueTypes`: `id`、`name`、`untranslatedName`） | `GET /rest/api/2/project/{key}` |
 | `--status` | `GET /rest/api/3/project/{key}/statuses`（種別ごとの `statuses`: `id`、`name`、`untranslatedName`） | `/2` で同じ |
 | `--priority` | `GET /rest/api/3/priority`（`id`、`name`） | `/2` で同じ |
+| `--jql` で引用した解決状況（#843） | `GET /rest/api/3/resolution`（`id`、`name`） | `/2` で同じ |
+| `--jql` の、翻訳前の名前が並んでいない名前（#843） | `GET /rest/api/3/myself`（`locale`） | `/2` で同じ |
 | `--version` | `GET /rest/api/3/project/{key}/versions`（`id`、`name`） | `/2` で同じ |
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components`（`id`、`name`） | `/2` で同じ |
 | リッチテキストのカスタムフィールド（`customfield_…` の `update`） | `GET /rest/api/3/field`（`schema.custom` が `…:textarea` なら ADF で送る） | 使わない |
