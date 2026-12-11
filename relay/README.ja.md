@@ -170,6 +170,13 @@ fingerprint でないあいだは、socket は鍵を 1 本も出さず、何に�
 `sgw-agent setup` は、どの値を入れればよいかを表示します。1 人で使う config.yml なら、`fingerprint: "SHA256:…"` と
 直接書いても動きます。
 
+- `sgw var set signing_key` は fingerprint でない値を断ります。`ssh-keygen -l` / `ssh-add -l` の 1 行をそのまま渡すと、
+  その中の fingerprint を取り出し、取り出したことを表示します。`sgw login` も値を尋ね、空で答えると飛ばします
+  （dev のコミットは署名されません）。
+- 値は秘密ストアにあるので、ゲートウェイを再起動したあとは `sgw unlock` するまで署名されません。
+- 値を変えたら Rebuild Container します。dev の `user.signingkey` が指す公開鍵は `sgw-agent setup` が書くもので、
+  次に動くまでは古い鍵のままです。
+
 ```yaml
 # docker-compose.yml: socket の volume を両方のサービスにマウントする
 services:

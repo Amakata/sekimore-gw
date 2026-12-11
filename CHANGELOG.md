@@ -16,7 +16,7 @@ are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
 ### Enhancement
 
-- `relay.signing_key.fingerprint` takes a per-person value, `"{signing_key}"` filled in from `sgw var set signing_key`, so a shared config.yml signs with each person's key; the value is checked as a fingerprint each time it is read, and while it is unset or malformed the signing socket offers no key. `sgw check`, `sgw-agent whoami` and `sgw-agent setup` say which value to set (#859)
+- `relay.signing_key.fingerprint` takes a per-person value, `"{signing_key}"` filled in from `sgw var set signing_key`, so a shared config.yml signs with each person's key; the value is checked as a fingerprint each time it is read, and while it is unset or malformed the signing socket offers no key. `sgw check`, `sgw-agent whoami` and `sgw-agent setup` say which value to set. `sgw var set` checks the value (a whole `ssh-keygen -l` line gives its fingerprint), and `sgw login` asks for it and goes on without it (#859)
 - `sgw-agent whoami` shows the signing key's state whenever `relay.signing_key` is set (`signing: optional — SHA256:… ok`), and `signing: off` when it is not (#858)
 
 ## 0.3.2-beta.14 (2026-12-11)

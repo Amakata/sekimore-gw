@@ -1784,16 +1784,35 @@ pub fn check_fingerprint(fp: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// #859: the fingerprint in what a person pasted: the value itself, or the one `SHA256:` token of
+/// a whole `ssh-keygen -l` / `ssh-add -l` line (`256 SHA256:… comment (ED25519)`), with whether it
+/// was taken out of such a line. `None` when there is none, or more than one.
+pub fn fingerprint_in(text: &str) -> Option<(String, bool)> {
+    let text = text.trim();
+    if check_fingerprint(text).is_ok() {
+        return Some((text.to_string(), false));
+    }
+    let mut found = text
+        .split_whitespace()
+        .filter(|w| check_fingerprint(w).is_ok());
+    let fp = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some((fp.to_string(), true))
+}
+
+/// #859: the key `fingerprint` is when it is one `{name}` and nothing else.
+pub fn fingerprint_var(fingerprint: &str) -> Option<String> {
+    let key = fingerprint.trim().strip_prefix('{')?.strip_suffix('}')?;
+    crate::vars::valid_key(key).then(|| key.to_string())
+}
+
 impl SigningKeyConfig {
     /// #859: the per-person value the fingerprint is, when it is written as one `{name}` and
     /// nothing else. config.yml is shared; the key is each person's.
     pub fn fingerprint_var(&self) -> Option<String> {
-        let key = self
-            .fingerprint
-            .trim()
-            .strip_prefix('{')?
-            .strip_suffix('}')?;
-        crate::vars::valid_key(key).then(|| key.to_string())
+        fingerprint_var(&self.fingerprint)
     }
 
     /// Everything that can be decided without talking to the agent.

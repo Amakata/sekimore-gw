@@ -177,6 +177,13 @@ not a fingerprint, the socket lists no key and signs nothing, and `sgw check`, `
 and `sgw-agent setup` say which value to set. A literal `fingerprint: "SHA256:…"` still works, for
 a config.yml that one person uses.
 
+- `sgw var set signing_key` refuses a value that is not a fingerprint, and takes the fingerprint
+  out of a whole `ssh-keygen -l` / `ssh-add -l` line, saying so. `sgw login` asks for it, and an
+  empty answer skips it: commits from dev are then not signed.
+- The value lives in the secret store, so after a gateway restart nothing signs until `sgw unlock`.
+- After changing the value, Rebuild Container: `sgw-agent setup` writes the public key dev's
+  `user.signingkey` points at, and until it runs again that is the old key's.
+
 ```yaml
 # docker-compose.yml: mount the socket's volume in both services
 services:

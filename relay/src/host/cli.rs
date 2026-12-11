@@ -556,7 +556,11 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         // #756: the host's key the gateway offers, the only one dev signs with
         SigningKey => ops::dev(
             &docker,
-            &["sh".into(), "-c".into(), ops::SIGNING_KEY_IN_DEV.into()],
+            &[
+                "sh".into(),
+                "-c".into(),
+                ops::signing_key_in_dev(&ops::signing_fix(&proj)),
+            ],
             true,
         ),
         Refresh => ops::refresh(&docker),
