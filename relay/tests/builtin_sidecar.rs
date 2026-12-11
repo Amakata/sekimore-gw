@@ -607,8 +607,8 @@ async fn a_file_over_the_sidecar_s_cap_is_refused() {
 
 /// #739: `check` asks the upstream's token and each built-in's `/verify` at once and says them
 /// in the order it always did; how long each took goes to stderr when asked (`--timing`),
-/// never stdout (`sgw verify` reads it). Here the store and the sidecar each take two
-/// seconds to fail: one after the other that was four.
+/// never stdout (`sgw verify` reads it). Here the store and the sidecar each take four
+/// seconds to fail: one after the other that was eight.
 #[test]
 fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     use std::os::unix::net::UnixListener;

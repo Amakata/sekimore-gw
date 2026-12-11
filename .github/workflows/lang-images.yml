@@ -44,7 +44,11 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@b4f984c1e7daae8e175614de3e73a8411a20333c # 1.89.0
+      # A pull request's plan only picks what its test job builds. Dispatched and daily, lang-plan
+      # decides what is published, so it is built from source with no cache: nothing a cache
+      # holds steers a publish.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name == 'pull_request'
         with:
           workspaces: tools
       - name: Build lang-plan

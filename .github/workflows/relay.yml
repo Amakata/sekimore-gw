@@ -82,7 +82,8 @@ jobs:
   test:
     runs-on: ubuntu-26.04
     # A cold cache rebuilds the dependencies (about 4 min). A test binary that hangs is stopped by
-    # test-parallel.sh's TEST_TIMEOUT (20 min), and the job ends with its output.
+    # test-parallel.sh's TEST_TIMEOUT (10 min, below), and the job ends with its output: the
+    # side-by-side phase, gateway_start alone and the doctests each end within it.
     timeout-minutes: 45
     defaults:
       run:
@@ -116,6 +117,7 @@ jobs:
         run: scripts/test-parallel.sh --features test-hooks,host --locked
         env:
           SEKIMORE_E2E_REQUIRED: "1"
+          TEST_TIMEOUT: 10m
       # #329: the API suite again, every call through a github sidecar on a Unix socket
       - name: test the API over the sidecar socket
         run: cargo test --features test-hooks,host --locked --test api_server --test sidecar

@@ -209,10 +209,14 @@ fn control(sock: &Path, line: &str) -> serde_json::Value {
     serde_json::from_str(out.lines().next().unwrap_or("{}")).unwrap()
 }
 
-fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+fn wait_for(gw: &Gateway, what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; serve logged:\n{}",
+            gw.log_so_far()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -286,7 +290,7 @@ fn a_relay_that_fails_to_start_leaves_the_ui_running() {
     let api_port = api.local_addr().unwrap().port();
     let config = format!("{RELAY_CONFIG}{RELAY_KEYS}").replace("{api}", &api_port.to_string());
     let mut gw = start(&config, &[]);
-    wait_for("the relay to give up", || {
+    wait_for(&gw, "the relay to give up", || {
         // its SSH listener goes with its runtime. Closed is also what it is before the relay
         // listens, so the line it logs when it gives up is waited for too: on a busy machine the
         // relay had not started yet when the port was first found closed
@@ -431,7 +435,7 @@ fn no_answer_carries_a_secret() {
     .unwrap();
     // the store: initialised, unlocked, and holding every kind of secret
     let sock = gw.state().join("control.sock");
-    wait_for("the control socket", || sock.exists());
+    wait_for(&gw, "the control socket", || sock.exists());
     let r = control(
         &sock,
         r#"{"op":"init","passphrase":"correct horse battery"}"#,
@@ -472,7 +476,7 @@ fn no_answer_carries_a_secret() {
         .to_string();
     let hash = hex::encode(Sha256::digest(token.as_bytes()));
     // the credential state reaches the UI from the store (the per-person value)
-    wait_for("the store's credential to show", || {
+    wait_for(&gw, "the store's credential to show", || {
         get(gw.ui, "/api/config")
             .1
             .contains("\"upstream_auth\":\"set\"")
@@ -504,7 +508,7 @@ fn with_a_relay_both_run_and_the_api_serves_no_ui_route() {
     let mut gw = start(&format!("{RELAY_CONFIG}{RELAY_KEYS}"), &[]);
     let api = SocketAddr::from(([127, 0, 0, 1], gw.api));
     // the control socket is started after the API answers; on a busy machine, well after
-    wait_for("the API and the control socket", || {
+    wait_for(&gw, "the API and the control socket", || {
         matches!(request(api, "GET", "/healthz"), Ok((200, _)))
             && gw.state().join("control.sock").exists()
     });

@@ -12,8 +12,8 @@
 #
 # The arguments are cargo's (the build), not libtest's, and select no targets: the doctests are
 # run with the same ones (`--doc` takes no `--test`). TEST_JOBS: binaries at once (default: the
-# CPUs). TEST_TIMEOUT: the longest one binary may run (default 20m), so that a test that hangs
-# still ends with its output. Each binary's output is printed whole when it ends; the failed ones
+# CPUs). TEST_TIMEOUT: the longest one binary, or the doctests, may run (default 20m), so that a
+# test that hangs still ends with its output. Each binary's output is printed whole when it ends; the failed ones
 # are named again at the end, and the exit status is 1 when any failed. Linux (GNU coreutils,
 # util-linux's flock, jq): CI and the dev container.
 set -euo pipefail
@@ -28,6 +28,23 @@ done
 cd "$(dirname "$0")/.."
 
 jobs="${TEST_JOBS:-$(nproc)}"
+limit="${TEST_TIMEOUT:-20m}"
+# the limit in seconds, to tell the limit's KILL from another one (timeout's forms: 90, 90s, 20m,
+# 1h, 1d)
+n="${limit%[smhd]}"
+case "$n" in
+  '' | *[!0-9]*)
+    echo "test-parallel: TEST_TIMEOUT $limit is not a whole number of s, m, h or d" >&2
+    exit 2
+    ;;
+esac
+case "$limit" in
+  *m) limit_s=$((n * 60)) ;;
+  *h) limit_s=$((n * 3600)) ;;
+  *d) limit_s=$((n * 86400)) ;;
+  *) limit_s=$n ;;
+esac
+export limit limit_s
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 
@@ -64,22 +81,26 @@ fi
 echo "test-parallel: $(wc -l <"$out/order") binaries, $jobs at once; then $(wc -l <"$out/alone") alone"
 
 run_one() {
-  local exe="$1" dir="$2" log rc=0 start
+  local exe="$1" dir="$2" log rc=0 start took
   log="$dir/$(basename "$exe").log"
   start=$SECONDS
   echo "---- $(basename "$exe") started"
   # --foreground: the binary stays in this process group, so that a Ctrl-C reaches it and what it
   # started; on a timeout only the binary itself is stopped. stdin closed: several binaries at once
   # cannot share the terminal
-  timeout --foreground --kill-after=30s "${TEST_TIMEOUT:-20m}" "$exe" >"$log" 2>&1 </dev/null ||
-    rc=$?
-  case "$rc" in
-    124 | 137) echo "test-parallel: stopped after ${TEST_TIMEOUT:-20m}" >>"$log" ;;
-  esac
+  timeout --foreground --kill-after=30s "$limit" "$exe" >"$log" 2>&1 </dev/null || rc=$?
+  took=$((SECONDS - start))
+  # 124: the limit's TERM ended it. 137 is a KILL: the limit's own (30 s after its TERM) only once
+  # the limit has passed; another one, the kernel's out-of-memory killer say, is not a timeout
+  if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ "$took" -ge "$limit_s" ]; }; then
+    echo "test-parallel: stopped after $limit" >>"$log"
+  elif [ "$rc" -gt 128 ]; then
+    echo "test-parallel: ended by signal $((rc - 128)) after $took s (9 is KILL: out of memory?)" >>"$log"
+  fi
   # whole, not interleaved with another binary's
   flock "$dir/print.lock" sh -c 'echo "$1"; cat "$2"' _ \
-    "==== $(basename "$exe") (exit $rc, $((SECONDS - start)) s)" "$log"
-  [ "$rc" -eq 0 ] || echo "$exe" >>"$dir/failed"
+    "==== $(basename "$exe") (exit $rc, $took s)" "$log"
+  [ "$rc" -eq 0 ] || basename "$exe" >>"$dir/failed"
   echo "$exe" >>"$dir/ran"
 }
 export -f run_one
@@ -89,15 +110,22 @@ xargs -a "$out/order" -P "$jobs" -I{} bash -c 'run_one "$1" "$2"' _ {} "$out" ||
 while read -r exe; do
   run_one "$exe" "$out" </dev/null
 done <"$out/alone"
-if [ "$(sort "$out/ran" 2>/dev/null)" != "$(cat "$out/all")" ]; then
-  echo "test-parallel: not every test binary ran" >&2
+touch "$out/ran" "$out/failed"
+if [ "$(sort "$out/ran")" != "$(cat "$out/all")" ]; then
+  echo "test-parallel: not every test binary ran; never started:" >&2
+  comm -13 <(sort "$out/ran") "$out/all" | xargs -rn1 basename | sed 's|^|  |' >&2
+  if [ -s "$out/failed" ]; then
+    echo "test-parallel: failed before that (each under its \"==== <name> (exit N\" above):" >&2
+    sed 's|^|  |' "$out/failed" >&2
+  fi
   exit 2
 fi
 
-cargo test "$@" --doc || echo "the doctests" >>"$out/failed"
+timeout --foreground --kill-after=30s "$limit" cargo test "$@" --doc ||
+  echo "the doctests" >>"$out/failed"
 
 if [ -s "$out/failed" ]; then
-  echo "test-parallel: failed:" >&2
+  echo "test-parallel: failed (each under its \"==== <name> (exit N\" above):" >&2
   sed 's|^|  |' "$out/failed" >&2
   exit 1
 fi
