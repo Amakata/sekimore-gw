@@ -5,13 +5,14 @@
 #
 # Each binary still runs whole, in a process of its own, with libtest's own threads: what one
 # binary's tests share (a static, a port set, a fixture built once) is shared as it was. The
-# doctests run after the binaries, as `cargo test` runs them.
+# binaries whose tests time processes by the wall clock run after the others, one at a time, and
+# the doctests last, as `cargo test` runs them.
 #
 #   scripts/test-parallel.sh --features test-hooks,host --locked
 #
 # The arguments are cargo's (the build), not libtest's, and select no targets: the doctests are
-# run with the same ones (`--doc` takes no `--test`). TEST_JOBS: binaries at once (default: twice
-# the CPUs). TEST_TIMEOUT: the longest one binary may run (default 20m), so that a test that hangs
+# run with the same ones (`--doc` takes no `--test`). TEST_JOBS: binaries at once (default: the
+# CPUs). TEST_TIMEOUT: the longest one binary may run (default 20m), so that a test that hangs
 # still ends with its output. Each binary's output is printed whole when it ends; the failed ones
 # are named again at the end, and the exit status is 1 when any failed. Linux (GNU coreutils,
 # util-linux's flock, jq): CI and the dev container.
@@ -26,15 +27,18 @@ done
 
 cd "$(dirname "$0")/.."
 
-jobs="${TEST_JOBS:-$(($(nproc) * 2))}"
+jobs="${TEST_JOBS:-$(nproc)}"
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 
 cargo test "$@" --no-run --message-format=json-render-diagnostics >"$out/build.json"
 
 # the slowest first, so that they do not start last and run on alone; the rest in build order
-slow=(builtin_jira builtin_confluence sgw equivalence sekimore_relay agent_setup gateway_start
-  webui api_server builtin_redmine list_paging)
+slow=(sgw equivalence builtin_jira builtin_confluence sekimore_relay agent_setup webui api_server
+  builtin_redmine list_paging)
+# alone, after the others: start-gateway.sh's restart loop is timed in seconds (a SIGTERM obeyed
+# within 3 s, three starts in 7 s), which a runner busy with the other binaries did not keep to
+alone=(gateway_start)
 jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
   | .executable' "$out/build.json" | sort -u >"$out/all"
 if [ ! -s "$out/all" ]; then
@@ -45,16 +49,19 @@ fi
   for name in "${slow[@]}"; do
     grep -E "/${name}-[0-9a-f]+$" "$out/all" || true
   done
-  grep -vE "/($(IFS='|'; echo "${slow[*]}"))-[0-9a-f]+$" "$out/all" || true
+  grep -vE "/($(IFS='|'; echo "${slow[*]}" "${alone[*]}" | tr ' ' '|'))-[0-9a-f]+$" "$out/all" || true
 } >"$out/order"
+for name in "${alone[@]}"; do
+  grep -E "/${name}-[0-9a-f]+$" "$out/all" || true
+done >"$out/alone"
 
-# the order still holds every binary, once
-if [ "$(sort "$out/order")" != "$(cat "$out/all")" ]; then
+# the two lists still hold every binary, once
+if [ "$(sort "$out/order" "$out/alone")" != "$(cat "$out/all")" ]; then
   echo "test-parallel: the run order lost or repeated a binary" >&2
-  diff <(sort "$out/order") "$out/all" >&2 || true
+  diff <(sort "$out/order" "$out/alone") "$out/all" >&2 || true
   exit 2
 fi
-echo "test-parallel: $(wc -l <"$out/order") binaries, $jobs at once"
+echo "test-parallel: $(wc -l <"$out/order") binaries, $jobs at once; then $(wc -l <"$out/alone") alone"
 
 run_one() {
   local exe="$1" dir="$2" log rc=0 start
@@ -73,7 +80,10 @@ export -f run_one
 
 # its own status says nothing the files do not; what counts is that every binary ran (below)
 xargs -a "$out/order" -P "$jobs" -I{} bash -c 'run_one "$1" "$2"' _ {} "$out" || true
-if [ "$(sort "$out/ran" 2>/dev/null)" != "$(sort "$out/order")" ]; then
+while read -r exe; do
+  run_one "$exe" "$out" </dev/null
+done <"$out/alone"
+if [ "$(sort "$out/ran" 2>/dev/null)" != "$(cat "$out/all")" ]; then
   echo "test-parallel: not every test binary ran" >&2
   exit 2
 fi
