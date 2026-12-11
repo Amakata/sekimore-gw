@@ -36,6 +36,13 @@ l=$*; printf '%s\n' "${{l//$'\n'/\\n}}" >> "{log}"
 printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
 # #741: docker is never run from the project (a `provider:` would run ./compose from there)
 [ "$PWD" = / ] || printf 'CWD=%s\n' "$PWD" >> "{log}"
+# #842: the gateway's restart failing (FAKE_FAIL_GW_RESTART), dev's setup failing (FAKE_FAIL_SETUP)
+[ -n "${{FAKE_FAIL_GW_RESTART:-}}" ] && [ "$*" = "restart cid123" ] && exit 1
+[ -n "${{FAKE_FAIL_SETUP:-}}" ] && [ "$1" = exec ] && case "$*" in *"sgw-agent setup"*) exit 1 ;; esac
+# #841: docker not answering the list of every container (FAKE_PS_ALL_FAILS), or which mount a
+# volume (FAKE_MOUNTS_UNANSWERED)
+[ -n "${{FAKE_PS_ALL_FAILS:-}}" ] && [ "$1 $2 $3" = "ps -a --format" ] && {{ echo "Cannot connect to the Docker daemon" >&2; exit 1; }}
+[ -n "${{FAKE_MOUNTS_UNANSWERED:-}}" ] && [ "$1 $2 $3" = "ps -a -q" ] && {{ echo "Cannot connect to the Docker daemon" >&2; exit 1; }}
 # #780: the compose read by a real Compose (FAKE_REAL_DOCKER, the real docker): `config` needs
 # no daemon, and the files are the project's and sgw's as written
 [ -n "${{FAKE_REAL_DOCKER:-}}" ] && [ "$1" = compose ] && case "$*" in *" config --format json"*)
@@ -117,8 +124,10 @@ case "$1 $2 $3 $4" in "ps -a -q --filter")
   case " ${{FAKE_VOLUME_MOUNTED:-}} " in *" ${{5#volume=}} "*) echo mnt1 ;; esac
   exit 0 ;; esac
 case "$1 $2" in "volume rm") exit 0 ;; esac
-# #841: the relays dev's sgw-agent setup saved (FAKE_DEV_RELAYS; none saved when unset)
+# #841: the relays dev's sgw-agent setup saved (FAKE_DEV_RELAYS; none saved when unset), or a
+# file without end (FAKE_DEV_RELAYS_ENDLESS)
 case "$*" in *" cat /etc/sekimore-agent/relays.json")
+  [ -n "${{FAKE_DEV_RELAYS_ENDLESS:-}}" ] && exec yes '{{"relays":[]}}'
   [ -n "${{FAKE_DEV_RELAYS:-}}" ] || exit 1; printf '%s' "$FAKE_DEV_RELAYS"; exit 0 ;; esac
 # #841: a plugin's container, running (FAKE_PLUGINS_RUNNING names its services), in the list of
 # every container
@@ -11785,6 +11794,8 @@ fn restart_with_a_new_configuration_runs_dev_s_setup_again() {
     let sha = approve_config_arg(&text(&out).1);
     fresh_log(&f);
     let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+        // dev's setup is a `docker exec -i`: the fake reads stdin until it closes
+        .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     let (stdout, stderr) = text(&out);
@@ -11806,6 +11817,56 @@ fn restart_with_a_new_configuration_runs_dev_s_setup_again() {
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert!(!stdout.contains("== dev:"), "{stdout}");
     assert!(!setup(&log(&f)), "{}", log(&f));
+}
+
+/// #842: `restart` on a new configuration waits for the gateway to answer before dev's setup
+/// (the setup reads the sidecars off the relay); a setup that fails says so in restart's words;
+/// a gateway whose restart fails gets no setup at all.
+#[test]
+fn restart_with_a_new_configuration_waits_and_says_a_failed_setup() {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+        // dev's setup is a `docker exec -i`: the fake reads stdin until it closes
+        .stdin(std::process::Stdio::null())
+        .env("FAKE_FAIL_SETUP", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(
+        stderr.contains(
+            "the setup in dev did not finish; dev's sgw-agent may still list the old sidecars: sgw refresh"
+        ),
+        "{stdout}{stderr}"
+    );
+    assert!(!stderr.contains("old gateway"), "{stderr}");
+    let l = log(&f);
+    let restarted = l.find("restart cid123").unwrap_or_else(|| panic!("{l}"));
+    let ready = l[restarted..]
+        .find("sekimore-relay ready")
+        .unwrap_or_else(|| panic!("{l}"));
+    let setup = l[restarted..]
+        .find("sgw-agent setup")
+        .unwrap_or_else(|| panic!("{l}"));
+    assert!(ready < setup, "{l}");
+
+    // the gateway's restart fails: nothing of dev's
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+        // dev's setup is a `docker exec -i`: the fake reads stdin until it closes
+        .stdin(std::process::Stdio::null())
+        .env("FAKE_FAIL_GW_RESTART", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_ne!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains("== dev:"), "{stdout}");
+    assert!(!log(&f).contains("sgw-agent setup"), "{}", log(&f));
 }
 
 /// #841: `sgw recreate` after `sgw plugin remove`: the removed plugin's socket volume, once no
@@ -11857,6 +11918,80 @@ fn recreate_offers_a_removed_plugin_s_socket_volume() {
         .output()
         .unwrap();
     assert!(!text(&out).0.contains("removed plugin"), "{}", text(&out).0);
+}
+
+/// #841: what `sgw recreate` offers of the socket volumes when it cannot tell which plugins the
+/// project has, or docker does not say: nothing. A plugin this host installed, taken out of
+/// sgw.toml by hand, still has its volume: not offered.
+#[test]
+fn recreate_offers_no_socket_volume_it_cannot_tell_is_left() {
+    let f = fixture();
+    init_here(&f);
+    assert_eq!(plugin(&f, &["install", "jira"]).0, Some(0));
+    assert_eq!(
+        plugin(&f, &["install", "confluence", "--as", "wiki"]).0,
+        Some(0)
+    );
+    let out = sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    let rec = std::fs::read_to_string(record_file_of(&f, &f.project)).unwrap();
+    let id = rec
+        .split("\"devcontainer_id\": \"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap_or_else(|| panic!("{rec}"))
+        .to_string();
+    let old = format!("sekimore-plugin-old.{id}");
+    let list = format!("sekimore-plugin-jira.{id} sekimore-plugin-wiki.{id} {old}");
+    let offered = |env: &[(&str, &str)]| {
+        let mut c = sgw(&f, &["recreate", "--no-unlock"]);
+        c.env("FAKE_VOLUME_LIST", &list);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        let out = c.output().unwrap();
+        let (stdout, stderr) = text(&out);
+        stdout
+            .lines()
+            .chain(stderr.lines())
+            .filter(|l| l.contains("the socket volume of a removed plugin"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let only_old = [format!(
+        "{old}, the socket volume of a removed plugin, is left: docker volume rm {old}"
+    )];
+    assert_eq!(offered(&[]), only_old);
+    // wiki taken out of sgw.toml by hand: this host's record still has it
+    let toml_path = f.project.join("sgw.toml");
+    let toml = std::fs::read_to_string(&toml_path).unwrap();
+    assert!(toml.contains("\"wiki\" = "), "{toml}");
+    let without_wiki: String = toml
+        .lines()
+        .filter(|l| !l.starts_with("\"wiki\" = "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&toml_path, &without_wiki).unwrap();
+    assert_eq!(offered(&[]), only_old);
+    std::fs::write(&toml_path, &toml).unwrap();
+    // docker does not list the volumes, or does not say which containers mount one
+    assert_eq!(
+        offered(&[("FAKE_VOLUMES_UNANSWERED", "1")]),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        offered(&[("FAKE_MOUNTS_UNANSWERED", "1")]),
+        Vec::<String>::new()
+    );
+    // an sgw.toml without its pin names no plugin, so every volume would look left: none is
+    let unpinned: String = toml
+        .lines()
+        .filter(|l| !l.starts_with("version"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(unpinned, toml);
+    std::fs::write(&toml_path, &unpinned).unwrap();
+    assert_eq!(offered(&[]), Vec::<String>::new());
 }
 
 /// A gateway image from before #793 reads config.yml itself: sgw says so and goes on.
@@ -12398,7 +12533,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
         assert!(stdout.contains(line), "{line}\n---\n{stdout}");
     }
     assert!(
-        stdout.ends_with("  4. check that it runs and that dev has picked it up; when sgw plugin list says dev has not (dev's sgw-agent says the sidecar is not available), refresh dev:\n       sgw plugin list\n       sgw refresh\n"),
+        stdout.ends_with("  4. check that it runs and that dev has picked it up; when sgw plugin list says dev has not, refresh dev:\n       sgw plugin list\n       sgw refresh\n"),
         "{stdout}"
     );
     let toml = project_file(&f, "sgw.toml");
@@ -12489,13 +12624,56 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
         )
     };
     let running = ("FAKE_PLUGINS_RUNNING", "sekimore-jira");
-    // running, dev's sgw-agent saved it as not available (its setup ran before the plugin did)
+    // running, dev's sgw-agent lists it as not available: a refresh is not what helps, and why
+    // is dev's to say, in dev (the reason it saved is never printed here)
+    let unavailable = r#"{"relays":[{"name":"jira","kind":"command","available":false,"reason":"\u001b[31mREASON-FROM-DEV"}]}"#;
+    let r = row(&[running, ("FAKE_DEV_RELAYS", unavailable)]);
+    assert!(
+        r.ends_with(
+            "  running; dev's sgw-agent lists it as not available: sgw-agent --show-unavailable in dev says why"
+        ),
+        "{r}"
+    );
+    assert!(!r.contains("REASON-FROM-DEV"), "{r}");
     assert!(row(&[running, ("FAKE_DEV_RELAYS", &relays(false))])
-        .ends_with("  running; dev has not picked it up: sgw refresh"),);
-    // dev saved no relays at all: the same
+        .ends_with("  running; dev's sgw-agent lists it as not available: sgw-agent --show-unavailable in dev says why"));
+    // dev's list does not name it (its setup ran before the plugin did): a refresh
     assert!(row(&[running, ("FAKE_DEV_RELAYS", r#"{"relays":[]}"#)])
         .ends_with("  running; dev has not picked it up: sgw refresh"));
     assert!(row(&[running, ("FAKE_DEV_RELAYS", &relays(true))]).ends_with("  running"));
+    // dev's list unread (not there), past the limit, or without end: running, nothing about dev
+    assert!(
+        row(&[running]).ends_with("  running"),
+        "{}",
+        row(&[running])
+    );
+    let started = std::time::Instant::now();
+    let r = row(&[
+        running,
+        ("FAKE_HANG", "relays.json"),
+        ("SGW_TEST_EXEC_LIMIT_MS", "500"),
+    ]);
+    assert!(r.ends_with("  running"), "{r}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+    // without end: stopped at the cap, well before the 5 seconds the read is given
+    let started = std::time::Instant::now();
+    let r = row(&[running, ("FAKE_DEV_RELAYS_ENDLESS", "1")]);
+    assert!(r.ends_with("  running"), "{r}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    // docker does not answer: not said to be not running
+    let r = row(&[running, ("FAKE_PS_ALL_FAILS", "1")]);
+    assert!(
+        r.ends_with("  installed; whether it runs: docker did not say"),
+        "{r}"
+    );
     // another plugin's container running is not this one's
     assert!(row(&[
         ("FAKE_PLUGINS_RUNNING", "sekimore-jira-legacy"),
@@ -12628,7 +12806,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     assert_eq!(
         stdout,
         "Removed plugin wiki (confluence@gateway) from sgw.toml [plugins] and .devcontainer/docker-compose.plugins.yml.\n\
-         It runs until sgw recreate takes sekimore-wiki away.\n\
+         If it runs, it runs until sgw recreate takes sekimore-wiki away.\n\
          Next:\n  \
          1. stop it: sgw recreate takes its service away, runs dev's setup again, and offers to delete its socket volume:\n       \
          sgw recreate\n"

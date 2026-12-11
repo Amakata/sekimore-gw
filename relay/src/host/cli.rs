@@ -565,7 +565,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Ps => docker.ps(),
         VolumesAdopt { approve } => volumes_adopt(&docker, &proj.root, approve.as_deref(), no_tty),
         // #743: the project's files and this host's record; no container is needed (`list` asks
-        // docker what runs, #841, and does without when it cannot say)
+        // docker what runs, #841, and says so when it cannot say)
         PluginInstall { spec, as_ } => super::plugins::install(&proj.root, &spec, as_.as_deref()),
         PluginList => super::plugins::list(&proj.root, &docker),
         PluginRemove { instance } => super::plugins::remove(&proj.root, &instance),

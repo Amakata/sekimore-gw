@@ -941,6 +941,41 @@ impl Docker {
         self.capture_within(&args, None, limit, what, || {})
     }
 
+    /// #841: [`Docker::exec_capture_within`] that reads at most `cap` bytes of the command's
+    /// output: one that writes more is killed and the answer is an error. For a file of a
+    /// container sgw does not trust (dev's), which may be a FIFO, `/dev/zero` or huge.
+    pub fn exec_capture_capped(
+        &self,
+        cid: &str,
+        argv: &[String],
+        limit: std::time::Duration,
+        cap: u64,
+        what: &str,
+    ) -> anyhow::Result<(i32, Vec<u8>)> {
+        let mut args: Vec<String> = vec!["exec".into(), "-i".into(), cid.into()];
+        let secs = limit.as_secs() + 5;
+        args.extend([
+            "/bin/sh".into(),
+            "-c".into(),
+            IN_CONTAINER_LIMIT.into(),
+            secs.to_string(),
+        ]);
+        args.extend(argv.iter().cloned());
+        let (code, out, _) = self.capture_bytes(&args, None, Some(cap), limit, what, || {})?;
+        if out.len() as u64 > cap {
+            bail!("{what} is larger than {cap} bytes");
+        }
+        Ok((code, out))
+    }
+
+    /// #842: waits, as `recreate` does, until the gateway that runs now answers; nothing when
+    /// there is none.
+    pub fn wait_gateway_ready(&self) {
+        if let Ok(cid) = self.find_container(GATEWAY) {
+            self.wait_ready(&cid);
+        }
+    }
+
     /// #760: `docker run` with `run_args` (everything after `run`), given at most `limit` like
     /// [`Docker::exec_capture_within`]. `input` goes down its stdin, which is then closed. The
     /// container must be named `name`: past the limit it is stopped (SIGTERM lets the probe's

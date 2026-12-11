@@ -52,7 +52,7 @@
    sgw plugin install jira
    ```
 
-   `config.yml` にまだ要るものを表示する（手順 1 が済んでいれば何もない）。サービスを `docker-compose.relay.yml`（sgw のもの。`sgw update` が書き直す）や `compose.local.yml` に手で書かない。`sgw plugin` より前に手で書いたものは、`sgw plugin list` が実行するコマンドと変える `socket:` を示す。
+   入れたもの、まだ動いていないこと、残りの手順を表示する（手順 1 が済んでいれば `config.yml` の行は出ない）。最後の手順の `sgw plugin list` が、動いているかと dev が取り込んだかを示す。サービスを `docker-compose.relay.yml`（sgw のもの。`sgw update` が書き直す）や `compose.local.yml` に手で書かない。`sgw plugin` より前に手で書いたものは、`sgw plugin list` が実行するコマンドと変える `socket:` を示す。
 
 4. 作り直して確かめる:
 

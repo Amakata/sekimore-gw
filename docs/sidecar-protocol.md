@@ -638,8 +638,10 @@ sgw plugin remove redmine
 ```
 
 - `sgw plugin list` gives each instance's state: installed with `config.yml` not updated,
-  installed and not running (`sgw recreate` starts it), running, or running and not yet picked up
-  by dev (`sgw refresh`).
+  installed and not running (`sgw recreate` starts it), running, running and not yet picked up
+  by dev (`sgw refresh`), or running and listed by dev as not available
+  (`sgw-agent --show-unavailable` in dev says why). When docker does not answer, it says so
+  instead of whether the plugin runs.
 - dev's `sgw-agent` knows the sidecars its last setup saw. `sgw recreate` runs that setup again,
   and so does `sgw restart` when it starts the gateway on a new configuration (#842); otherwise
   `sgw refresh`.

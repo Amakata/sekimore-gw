@@ -208,7 +208,13 @@ pub fn restart(
         }
     }
     if sides.gateway && config_changed {
-        dev_setup(docker, "sgw.restart.dev_setup");
+        // the setup reads the sidecars off the relay: one still starting would change nothing
+        docker.wait_gateway_ready();
+        dev_setup(
+            docker,
+            "sgw.restart.dev_setup",
+            "sgw.restart.dev_setup_failed",
+        );
     }
     if sides.gateway {
         // #362: a restarted gateway comes back with its store locked, and nothing said so
@@ -218,13 +224,13 @@ pub fn restart(
 }
 
 /// dev's setup again (`SETUP_IN_DEV`), under the heading `heading`, when dev is up; a setup that
-/// does not finish is said, with `sgw refresh`.
-fn dev_setup(docker: &Docker, heading: &str) {
+/// does not finish is said (`failed`, with `sgw refresh`).
+fn dev_setup(docker: &Docker, heading: &str, failed: &str) {
     if docker.find_container(DEV).is_ok() {
         println!("{}", t(heading));
         match dev_sh(docker, SETUP_IN_DEV) {
             Ok(0) => {}
-            _ => eprintln!("{}", t("sgw.recreate.dev_setup_failed")),
+            _ => eprintln!("{}", t(failed)),
         }
     }
 }
@@ -333,7 +339,12 @@ pub fn recreate(
     // its default route; Docker may hand the new container another one. The setup points dev
     // at whatever answers on port 53 now. Before the unlock, because it needs no store, and a
     // failed unlock returns before anything after it.
-    dev_setup(docker, "sgw.recreate.dev_setup");
+    // `docker.recreate` has waited for the new gateway to answer
+    dev_setup(
+        docker,
+        "sgw.recreate.dev_setup",
+        "sgw.recreate.dev_setup_failed",
+    );
     if no_unlock || std::env::var_os("SGW_NO_AUTO_UNLOCK").is_some() {
         println!("{}", t("sgw.recreate.left_locked"));
     } else {
