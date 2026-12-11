@@ -1,11 +1,29 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
+# ---- the relay's manifests, without the relay's own version ----
+# Every release changes the version in Cargo.toml and Cargo.lock, and those two files are the key
+# of the layer that compiles the dependencies below: so every release compiled them again (121s
+# of v0.3.2-beta.13's 423s amd64 build). Here they are copied with that one version set to 0.0.0,
+# so the layer's key changes only when a dependency does, and a release can take it from the
+# build cache (docker-publish.yml, release-cache.yml). The real files replace these before the
+# relay itself is built, so the binary still says its version.
+FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS relay-manifests
+COPY relay/Cargo.toml relay/Cargo.lock /m/
+RUN set -eu \
+    && sed -i '0,/^version = /s/^version = .*/version = "0.0.0"/' /m/Cargo.toml \
+    && sed -i '/^name = "sekimore-relay"$/{n;s/^version = .*/version = "0.0.0"/}' /m/Cargo.lock \
+    && test "$(grep -c '^version = "0.0.0"$' /m/Cargo.toml)" -eq 1 \
+    && test "$(grep -c '^version = "0.0.0"$' /m/Cargo.lock)" -eq 1
+
 # ---- sekimore-relay (Rust) ----
 # Build natively on the runner's CPU (BUILDPLATFORM) and cross-compile a static musl binary for
 # TARGETARCH with cargo-zigbuild, because building arm64 under QEMU takes over 40 minutes.
 # Being static musl, it does not depend on the glibc generation and works as-is when COPY --from'd
 # into the devcontainer base image.
-FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:0.24.1@sha256:3abe26afb5537ea225c223c6790c1bf056271ef51ea52d2c4e343c569c8f129a AS relay-builder
+#
+# Two stages: relay-deps (the toolchain and the compiled dependencies, what the build cache holds)
+# and relay-builder (the relay itself, never cached across releases).
+FROM --platform=$BUILDPLATFORM ghcr.io/rust-cross/cargo-zigbuild:0.24.1@sha256:3abe26afb5537ea225c223c6790c1bf056271ef51ea52d2c4e343c569c8f129a AS relay-deps
 ARG TARGETARCH
 WORKDIR /build
 # Install the toolchain version from rust-toolchain.toml first (a layer source changes do not invalidate)
@@ -18,14 +36,19 @@ RUN case "$TARGETARCH" in \
       arm64) echo aarch64-unknown-linux-musl > /tmp/t ;; \
       *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
     esac
-# Layer that compiles only the dependencies (just Cargo.toml/lock, with a dummy src); src changes do not invalidate it
-COPY relay/Cargo.toml relay/Cargo.lock ./
+# Layer that compiles only the dependencies (just Cargo.toml/lock, with a dummy src); src changes
+# do not invalidate it, nor does a version bump (relay-manifests above)
+COPY --from=relay-manifests /m/Cargo.toml /m/Cargo.lock ./
 # (every [[bin]] needs a source file for the manifest to load, or this layer builds nothing)
 RUN mkdir -p src/bin && echo "fn main() {}" > src/main.rs \
     && echo "fn main() {}" > src/bin/sgw.rs && echo "fn main() {}" > src/bin/sgw_agent.rs \
     && cargo zigbuild --release --locked --target "$(cat /tmp/t)" || true \
     && rm -rf src
-# Copy the real sources and do the real build (dependencies are cached above); drop the dummy artifacts so the binary is definitely rebuilt
+
+FROM relay-deps AS relay-builder
+# The real manifests (the version the binary reports), the real sources, and the real build
+# (dependencies are compiled above); drop the dummy artifacts so the binary is definitely rebuilt
+COPY relay/Cargo.toml relay/Cargo.lock ./
 COPY relay/src ./src
 # The sekimore guide (usage notes for AI agents) and the CLI locale dictionaries are embedded
 # in the binary via include_str!, so both have to be here before the build

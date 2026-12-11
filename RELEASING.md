@@ -125,6 +125,21 @@ curl -fsSL https://github.com/Amakata/sekimore-gw/releases/latest/download/insta
 A push to `main` or `next`, or a pull request, publishes no release tag: the preview image
 (`preview.yml`); the base is built but not pushed (`base.yml`), its files tested (`base-tests.yml`).
 
+## The build cache of the relay's dependencies
+
+The gateway build takes the relay's compiled dependencies (the Dockerfile's `relay-deps` stage)
+from `ghcr.io/amakata/sekimore-gw-cache:relay-deps-<branch>-<arch>`, which `release-cache.yml`
+writes on a push to `main` or `next` that changes the Dockerfile, `relay/Cargo.toml`,
+`relay/Cargo.lock` or the toolchain. The stage's key leaves out the relay's own version, so a
+release pull request does not change it. A tag only reads the cache; without it the build compiles
+the dependencies, as it did before.
+
+- Before a tag whose dependencies changed, see that the push's `Release build cache` run is green
+  (`sekimore github ci runs --repo Amakata/sekimore-gw --ref next`); re-run it if it failed
+  (`sekimore github ci rerun --repo Amakata/sekimore-gw --run-id <id>`). A dispatch works only
+  once the workflow is on `main`, the default branch.
+- Whether a tag took it: in the `build` job's log, `[relay-deps 7/7]` is `CACHED`.
+
 ## The sgw-agent signature (#751)
 
 The gateway serves its `sgw-agent` to dev, and dev installs it only with a release signature

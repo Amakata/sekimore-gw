@@ -1,0 +1,114 @@
+name: Release build cache
+
+# The relay's compiled dependencies, for the release build to take instead of compiling them
+# (docker-publish.yml's `build`: 121s of v0.3.2-beta.13's 423s amd64 build was the dependencies).
+#
+# The Dockerfile's `relay-deps` stage holds the Rust toolchain and the dependencies compiled
+# against Cargo.lock, with the relay's own version taken out (`relay-manifests`), so its key
+# changes only when a dependency, the toolchain or the builder image does. This workflow builds
+# that stage on each architecture's native runner and writes it to a registry cache on GHCR; a
+# tag's build reads it. A GitHub Actions cache would not do: a tag cannot read a cache made on
+# `next`, only on the default branch.
+#
+# Written after review only: on a push to main or next, or by hand. A pull request builds the
+# stage and reads the cache, and writes nothing. One cache per branch (0.2 on main, 0.3 on
+# next), so the two lines do not overwrite each other's.
+#
+# Nothing here is on the release's critical path: a tag whose cache is missing or stale builds
+# the dependencies itself, as every release did before.
+on:
+  push:
+    branches: [main, next]
+    paths:
+      - "Dockerfile"
+      - "relay/Cargo.toml"
+      - "relay/Cargo.lock"
+      - "relay/rust-toolchain.toml"
+      - ".github/workflows/release-cache.yml"
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".github/workflows/release-cache.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: release-cache-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CACHE: ghcr.io/amakata/sekimore-gw-cache
+
+jobs:
+  relay-deps:
+    # A pull request from a fork cannot log in to GHCR to read the cache; it has nothing to prove
+    # here that the image builds of base.yml do not
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the same runners and platforms as docker-publish.yml's `build`: the stage builds on
+          # BUILDPLATFORM for TARGETARCH, and both are in the cache key
+          - platform: linux/amd64
+            runner: ubuntu-26.04
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-26.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The branch this cache belongs to: the pushed branch, or the pull request's base. Written
+      # only on main and next, and never from a pull request; anything else reads next's
+      - name: Cache reference
+        env:
+          BRANCH: ${{ github.base_ref || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -eu
+          write=
+          case "$BRANCH" in
+            main|next) [ "$EVENT" = pull_request ] || write=1 ;;
+            *) BRANCH=next ;;
+          esac
+          ref="${CACHE}:relay-deps-${BRANCH}-${ARCH}"
+          echo "CACHE_REF=$ref" >> "$GITHUB_ENV"
+          if [ -n "$write" ]; then
+            echo "CACHE_TO=type=registry,ref=$ref,mode=max" >> "$GITHUB_ENV"
+            echo "writes $ref"
+          else
+            echo "reads $ref, writes nothing"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The same value docker-publish.yml builds with, so the two agree on every key
+      - name: Normalise the layer timestamps
+        run: echo "SOURCE_DATE_EPOCH=1577836800" >> "$GITHUB_ENV"
+
+      # Only the stage, kept in the build cache and exported to the registry; no image is pushed
+      - name: Build relay-deps (${{ matrix.arch }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: relay-deps
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          push: false
+          cache-from: type=registry,ref=${{ env.CACHE_REF }}
+          cache-to: ${{ env.CACHE_TO }}

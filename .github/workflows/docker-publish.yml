@@ -87,12 +87,18 @@ jobs:
             SGW_AGENT_SIGNATURE=required
           secret-envs: |
             sgw_agent_signing_key=SGW_AGENT_SIGNING_KEY
-          # No build cache, deliberately. Measured on 0.2.20's amd64 build: the image built in
-          # 4m00s and `cache-to: mode=max` then spent **3m38s** writing layers — for a cache that
-          # #97 showed was never read, since this workflow only runs on tags and a GitHub Actions
-          # cache is scoped by ref. Even reachable, exporting cost more than the 2m16s of build it
-          # could save. The timestamp normalisation above is what keeps the digests stable, which
-          # is the part that actually mattered; the build itself is cheap enough to just do.
+          # Read the compiled dependencies (the Dockerfile's `relay-deps` stage) from the registry
+          # cache release-cache.yml writes after each push to main / next; 121s of v0.3.2-beta.13's
+          # 423s amd64 build was compiling them. Both lines' caches are named: the one this tag's
+          # Cargo.lock matches is taken, and with none (a missing cache, a new dependency) the
+          # build compiles them as before. A missing or unreadable cache is a warning, never a
+          # failure. Only read, never written, here: on 0.2.20 `cache-to: mode=max` spent 3m38s
+          # exporting, more than it could save (#97). What it holds was compiled from the same
+          # Cargo.lock by a run on main / next, after review; the relay, sgw-agent and its
+          # signature are built here from the tag's sources either way.
+          cache-from: |
+            type=registry,ref=ghcr.io/amakata/sekimore-gw-cache:relay-deps-next-${{ matrix.arch }}
+            type=registry,ref=ghcr.io/amakata/sekimore-gw-cache:relay-deps-main-${{ matrix.arch }}
         env:
           SGW_AGENT_SIGNING_KEY: ${{ secrets.SGW_AGENT_SIGNING_KEY }}
 
