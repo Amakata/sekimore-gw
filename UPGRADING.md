@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.12 -->
+<!-- reviewed-up-to: 0.3.2-beta.13 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -73,6 +73,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.9 | [0.3.2-beta.10](#032-beta10-sgw-reserves-the-project-name-and-volumes-can-be-adopted-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a project renamed in the past: `sgw volumes adopt`** |
 | 0.3.2-beta.10 | [0.3.2-beta.11](#032-beta11-sgw-runs-the-plugins-from-its-own-compose-file-prerelease), **everyone: reinstall `sgw`, update, Rebuild, narrow Docker Desktop File sharing; a project that runs Jira / Confluence / Redmine by a hand-written service: `sgw plugin install`** |
 | 0.3.2-beta.11 | [0.3.2-beta.12](#032-beta12-the-host-record-carries-a-count-and-plugins-carry-their-own-rules-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a first start refused for an unrecorded name: `sgw init --reuse-volumes`** |
+| 0.3.2-beta.12 | [0.3.2-beta.13](#032-beta13-lists-page-to-the-end-and-sub-issues-prerelease), **everyone: reinstall `sgw`, update, Rebuild; new CLI flags need the beta.13 gateway** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1622,3 +1623,21 @@ Also from this version:
 - `sgw init` fails closed when the Keychain cannot be read
 - The first start refuses to record `DEVCONTAINER_ID` when another project holds the name, when named volumes exist that this directory did not reserve, when the gateway mounts another project's data volume, or when docker does not answer
 - `sgw plugin install jira --as jira-legacy` runs a second instance of one kind; plugin sockets are under `/run/sekimore-plugins/<name>/`
+
+## 0.3.2-beta.13 lists page to the end, and sub-issues (prerelease)
+
+**Everyone.** Do these in order on the host:
+
+1. Reinstall `sgw` with the pinned install script:
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.13/install.sh | sh -s -- --version 0.3.2-beta.13
+   ```
+2. `sgw update --apply --to 0.3.2-beta.13`
+3. Rebuild Container
+
+**New CLI flags need the beta.13 gateway:** `--after`, `--all`, `--offset`, `issue sub` and `issue create --parent` are refused with a message by an older gateway. Update and Rebuild before using them.
+
+Also from this version:
+
+- Sub-issue commands need `issue:update` on the parent's repository and on the child's
+- Lists in the relay, the Web UI and `sgw audit` have no count caps; `sgw audit --tail N` shows the last N, `--all` everything

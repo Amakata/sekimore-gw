@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.12 -->
+<!-- reviewed-up-to: 0.3.2-beta.13 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -72,6 +72,7 @@
 | 0.3.2-beta.9 | 下の 0.3.2-beta.10。**全員: `sgw` を入れ直し、update して Rebuild する。過去に名前を変えたプロジェクト: `sgw volumes adopt`** |
 | 0.3.2-beta.10 | 下の 0.3.2-beta.11。**全員: `sgw` を入れ直し、update して Rebuild し、Docker Desktop の File sharing を絞る。Jira / Confluence / Redmine を手書きのサービスで動かしているプロジェクト: `sgw plugin install`** |
 | 0.3.2-beta.11 | 下の 0.3.2-beta.12。**全員: `sgw` を入れ直し、update して Rebuild する。名前の記録がなく最初の起動を断られたとき: `sgw init --reuse-volumes`** |
+| 0.3.2-beta.12 | 下の 0.3.2-beta.13。**全員: `sgw` を入れ直し、update して Rebuild する。新しい CLI のフラグは beta.13 のゲートウェイが要る** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1490,3 +1491,21 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 - `sgw init` は、キーチェーンを読めないとき失敗して止まる
 - 最初の起動は、別のプロジェクトがその名前を持つとき、このディレクトリが予約していない名前つきボリュームがあるとき、ゲートウェイが別のプロジェクトのデータボリュームをマウントしているとき、docker が応答しないとき、`DEVCONTAINER_ID` の記録を断る
 - `sgw plugin install jira --as jira-legacy` で同じ種類の 2 つ目のインスタンスを動かせる。プラグインのソケットは `/run/sekimore-plugins/<name>/` の下に置く
+
+## 0.3.2-beta.13 一覧が最後まで読め、サブ issue を扱える（プレリリース）
+
+**全員。** ホストで次の順に行う。
+
+1. 版を固定した install.sh で `sgw` を入れ直す:
+   ```
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.13/install.sh | sh -s -- --version 0.3.2-beta.13
+   ```
+2. `sgw update --apply --to 0.3.2-beta.13`
+3. Rebuild Container
+
+**新しい CLI のフラグは beta.13 のゲートウェイが要る:** `--after`、`--all`、`--offset`、`issue sub`、`issue create --parent` は、古いゲートウェイが理由を示して断る。使う前に update して Rebuild する。
+
+この版からほかに:
+
+- サブ issue のコマンドは、親のリポジトリと子のリポジトリの両方で `issue:update` を要する
+- 関所・Web UI・`sgw audit` の一覧に件数の上限はない。`sgw audit --tail N` は最後の N 件、`--all` は全部

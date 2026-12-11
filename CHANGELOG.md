@@ -12,6 +12,28 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.13 (2026-12-11)
+
+A prerelease of the 0.3 line. Lists in the relay, the Web UI and `sgw audit` page to the end instead of stopping at a count, `sekimore issue sub` manages sub-issues, and Jira and Confluence have no item caps. See UPGRADING (0.3.2-beta.13). The built-in sidecars are experimental.
+
+### Security
+
+- Updated `p521` for RUSTSEC-2026-0662 (#830)
+- Sub-issues need `issue:update`, on the parent's repository and on the child's, and have no count limits (#828)
+
+### Fix
+
+- Jira and Confluence: items past a request's budget are shown as "not looked up", never as "outside the target" (#831)
+
+### Enhancement
+
+- `sekimore issue sub add`, `issue sub remove`, `issue sub list` and `issue create --parent`; `issue view` shows the parent and the progress of its sub-issues (#828)
+- The Web UI and `sgw audit` lists page to the end: "Load older", the 24-hour counts grow incrementally and show a partial count as "≥N", and `sgw audit --tail N` or `--all` (#829)
+- GitHub lists page to the end: one page and `--after`, or `--all`; `--offset` for comments (#832)
+- The relay's own reads of GitHub go to the end within a per-request budget and fail loudly instead of returning part of a list (#832)
+- Pull request lists, review threads and boards page to the end; the CLI reads boards fully (#833)
+- Jira and Confluence have no item-count caps; `attachment get --id` reads one attachment directly (#831)
+
 ## 0.3.2-beta.12 (2026-12-10)
 
 A prerelease of the 0.3 line. The host's records carry a signed count that the macOS login Keychain mirrors, `sgw init` and the first start no longer give out a project name unchecked, a project can run several instances of one plugin, and plugins publish the schema of their settings and make their targets' rules. See UPGRADING (0.3.2-beta.12). The built-in sidecars are experimental.
