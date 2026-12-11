@@ -18,32 +18,42 @@ use sha2::{Digest, Sha256};
 
 const SENTINEL: &str = "SENTINEL-7f3a9c";
 
-/// A port for a `serve` to listen on that no other call in this process has handed out.
+/// A port for a `serve` to listen on that no other call in this process has handed out, and that
+/// no other process is handed meanwhile.
 ///
-/// The port is chosen by binding port 0, and let go before `serve` binds it. Without the record,
-/// the system can hand the same number out again meanwhile: to the same `start` (its SSH and Web
-/// UI ports alike) or to another test's. Two `serve`s then share a port, and a test waits on a
-/// port another listener holds: `a_relay_that_fails_to_start_leaves_the_ui_running` waits for
-/// its SSH port to close, which never happens while another `serve` listens there.
+/// The port is checked free by binding it, and let go before `serve` binds it. A port the system
+/// chose (port 0) could be handed out again in that gap: to the same `start` (its SSH and Web UI
+/// ports alike), to another test's, or to another test binary running at the same time
+/// (`scripts/test-parallel.sh`). Two listeners then share a port, and a test waits on a port
+/// another listener holds: `a_relay_that_fails_to_start_leaves_the_ui_running` waits for its SSH
+/// port to close, which never happens while another `serve` listens there. So the ports come from
+/// below the system's ephemeral range (32768 and up on Linux, 49152 and up on macOS), which it
+/// never hands out for port 0 or an outgoing connection, each once, from a start that differs by
+/// process.
 fn free_port() -> u16 {
-    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut given = GIVEN.lock().unwrap_or_else(|p| p.into_inner());
-    // a port given before is kept bound while looking, so the system does not offer it again
-    let mut held = Vec::new();
-    loop {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        if given.insert(port) {
-            return port;
+    const LOW: u16 = 20_000;
+    const HIGH: u16 = 32_000;
+    static NEXT: std::sync::Mutex<Option<u16>> = std::sync::Mutex::new(None);
+    let mut next = NEXT.lock().unwrap_or_else(|p| p.into_inner());
+    let mut port = next.unwrap_or(LOW + (std::process::id() % 100) as u16 * 100);
+    for _ in LOW..HIGH {
+        let candidate = port;
+        port = if port + 1 >= HIGH { LOW } else { port + 1 };
+        if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            *next = Some(port);
+            return candidate;
         }
-        held.push(l);
     }
+    panic!("no free port from {LOW} to {HIGH}");
 }
 
 /// A running `serve`, killed on drop.
 struct Gateway {
     child: Child,
+    /// Its stderr as it comes, read by a thread of its own: a test can wait for a line while
+    /// `serve` runs, rather than read the log only once it is stopped
+    log: std::sync::Arc<std::sync::Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
     dir: tempfile::TempDir,
     ui: SocketAddr,
     ssh: u16,
@@ -67,11 +77,16 @@ impl Gateway {
     fn stop_and_log(mut self) -> String {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let mut s = String::new();
-        if let Some(mut e) = self.child.stderr.take() {
-            let _ = e.read_to_string(&mut s);
+        // the pipe closed with the process: the reader has read it all
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
         }
-        s
+        self.log_so_far()
+    }
+
+    /// What it logged so far, while it runs.
+    fn log_so_far(&self) -> String {
+        self.log.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     fn alive(&mut self) -> bool {
@@ -107,9 +122,25 @@ fn start(config: &str, env: &[(&str, String)]) -> Gateway {
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let child = cmd.spawn().unwrap();
+    let mut child = cmd.spawn().unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let mut stderr = child.stderr.take().unwrap();
+    let into = log.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            into.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    });
     let mut gw = Gateway {
         child,
+        log,
+        reader: Some(reader),
         dir,
         ui: SocketAddr::from(([127, 0, 0, 1], web)),
         ssh,
@@ -178,10 +209,14 @@ fn control(sock: &Path, line: &str) -> serde_json::Value {
     serde_json::from_str(out.lines().next().unwrap_or("{}")).unwrap()
 }
 
-fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+fn wait_for(gw: &Gateway, what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}; serve logged:\n{}",
+            gw.log_so_far()
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -255,9 +290,14 @@ fn a_relay_that_fails_to_start_leaves_the_ui_running() {
     let api_port = api.local_addr().unwrap().port();
     let config = format!("{RELAY_CONFIG}{RELAY_KEYS}").replace("{api}", &api_port.to_string());
     let mut gw = start(&config, &[]);
-    wait_for("the relay to give up", || {
-        // its SSH listener goes with its runtime
-        gw.state().join("audit.jsonl").exists() && closed(gw.ssh)
+    wait_for(&gw, "the relay to give up", || {
+        // its SSH listener goes with its runtime. Closed is also what it is before the relay
+        // listens, so the line it logs when it gives up is waited for too: on a busy machine the
+        // relay had not started yet when the port was first found closed
+        gw.log_so_far()
+            .contains("the relay stopped: serving the Web UI only")
+            && gw.state().join("audit.jsonl").exists()
+            && closed(gw.ssh)
     });
     std::thread::sleep(Duration::from_millis(500));
     assert!(gw.alive(), "serve exited with the relay");
@@ -395,7 +435,7 @@ fn no_answer_carries_a_secret() {
     .unwrap();
     // the store: initialised, unlocked, and holding every kind of secret
     let sock = gw.state().join("control.sock");
-    wait_for("the control socket", || sock.exists());
+    wait_for(&gw, "the control socket", || sock.exists());
     let r = control(
         &sock,
         r#"{"op":"init","passphrase":"correct horse battery"}"#,
@@ -436,7 +476,7 @@ fn no_answer_carries_a_secret() {
         .to_string();
     let hash = hex::encode(Sha256::digest(token.as_bytes()));
     // the credential state reaches the UI from the store (the per-person value)
-    wait_for("the store's credential to show", || {
+    wait_for(&gw, "the store's credential to show", || {
         get(gw.ui, "/api/config")
             .1
             .contains("\"upstream_auth\":\"set\"")
@@ -467,10 +507,11 @@ fn no_answer_carries_a_secret() {
 fn with_a_relay_both_run_and_the_api_serves_no_ui_route() {
     let mut gw = start(&format!("{RELAY_CONFIG}{RELAY_KEYS}"), &[]);
     let api = SocketAddr::from(([127, 0, 0, 1], gw.api));
-    wait_for("the API", || {
+    // the control socket is started after the API answers; on a busy machine, well after
+    wait_for(&gw, "the API and the control socket", || {
         matches!(request(api, "GET", "/healthz"), Ok((200, _)))
+            && gw.state().join("control.sock").exists()
     });
-    assert!(gw.state().join("control.sock").exists());
     assert!(!closed(gw.ssh) && !closed(gw.https));
     for route in sekimore_relay::webui::ROUTES
         .iter()

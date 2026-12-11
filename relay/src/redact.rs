@@ -1483,6 +1483,33 @@ mod tests {
         std::time::Duration::from_secs(if cfg!(debug_assertions) { 30 } else { 3 })
     }
 
+    /// The CPU time this thread has used, for [`time_bound`]: masking runs on the calling
+    /// thread, and its CPU time is the work it did whatever else the machine runs. Wall time was
+    /// not: with the test binaries side by side on a 4-CPU runner, linear masking took more than
+    /// the bound.
+    struct CpuClock(std::time::Duration);
+
+    impl CpuClock {
+        fn now() -> Self {
+            Self(Self::used())
+        }
+
+        fn elapsed(&self) -> std::time::Duration {
+            Self::used().saturating_sub(self.0)
+        }
+
+        fn used() -> std::time::Duration {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: `ts` is a valid timespec for the call to write into
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+            assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+            std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+        }
+    }
+
     fn on() -> Redactor {
         Redactor::always(None, None).unwrap()
     }
@@ -1770,7 +1797,7 @@ mod tests {
     fn many_pairs_on_one_line_take_linear_time() {
         for (unit, n) in [("?token=abcd1234 ", 20_000), ("password=abcd1234&", 55_000)] {
             let text = unit.repeat(n);
-            let started = std::time::Instant::now();
+            let started = CpuClock::now();
             let (out, c) = masked(&text);
             let took = started.elapsed();
             assert!(took < time_bound(), "{unit}: {took:?}");
@@ -1778,13 +1805,13 @@ mod tests {
             assert_eq!(c.total(), n, "{unit}: {c:?}");
         }
         let text = "p:".repeat(600_000);
-        let started = std::time::Instant::now();
+        let started = CpuClock::now();
         let (out, c) = masked(&text);
         assert!(started.elapsed() < time_bound());
         assert_eq!((out.len(), c.total()), (text.len(), 0));
         // every separator a secret's, each value read to the window's end
         let text = format!("password:{}", "password:".repeat(120_000));
-        let started = std::time::Instant::now();
+        let started = CpuClock::now();
         masked(&text);
         assert!(started.elapsed() < time_bound());
         // a text that takes more than the work it is given is shown as nothing, not unchecked
@@ -1914,7 +1941,7 @@ mod tests {
             "{}<p><strong>Password</strong>: Hunter22x</p>",
             unit.repeat(20_000)
         );
-        let started = std::time::Instant::now();
+        let started = CpuClock::now();
         let (out, c) = masked(&text);
         assert!(!out.contains("Hunter22x"));
         assert_eq!(c.total(), 1, "{c:?}");
@@ -2144,14 +2171,14 @@ mod tests {
         text.push_str("[\"unterminated\n");
         text.push_str(&"[".repeat(5000));
         text.push_str("\npassword: Hunter22x\n");
-        let started = std::time::Instant::now();
+        let started = CpuClock::now();
         let (out, c) = masked(&text);
         assert!(started.elapsed() < time_bound());
         assert!(!c.0.contains_key("unchecked"), "{c:?}");
         assert!(!out.contains("Hunter22x") && out.contains("[see the page](page: 19999)"));
         // a document of many short strings is read as one text, not string by string
         let many = format!("[{}]", vec!["\"a\""; 1_000_000].join(","));
-        let started = std::time::Instant::now();
+        let started = CpuClock::now();
         let (out, c) = masked(&many);
         assert!(started.elapsed() < time_bound());
         assert_eq!((out.len(), c.total()), (many.len(), 0));

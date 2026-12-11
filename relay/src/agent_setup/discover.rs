@@ -307,13 +307,12 @@ mod tests {
     #[tokio::test]
     async fn the_scan_keeps_looking_until_the_gateway_appears() {
         let lo = Ipv4Addr::LOCALHOST;
-        // an ephemeral port nobody listens on yet
-        let probe = std::net::TcpListener::bind((lo, 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        // a port nobody listens on yet
+        let (sock, addr) = crate::netutil::test_port::refusing();
+        let port = addr.port();
         let opener = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(900)).await;
-            tokio::net::TcpListener::bind((lo, port)).await.unwrap()
+            crate::netutil::test_port::listen(sock)
         });
         let found = scan(&[lo], port, Duration::from_secs(10)).await;
         assert_eq!(found, Some(lo));
@@ -324,9 +323,8 @@ mod tests {
     #[tokio::test]
     async fn the_scan_gives_up_when_the_wait_is_used_up() {
         let lo = Ipv4Addr::LOCALHOST;
-        let probe = std::net::TcpListener::bind((lo, 0)).unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
+        let (_held, addr) = crate::netutil::test_port::refusing();
+        let port = addr.port();
         let started = std::time::Instant::now();
         let found = scan(&[lo], port, Duration::from_millis(800)).await;
         assert_eq!(found, None);

@@ -37,7 +37,8 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
+  # fmt and clippy, apart from the tests: in the test job they held it 37 s before it started
+  lint:
     runs-on: ubuntu-26.04
     defaults:
       run:
@@ -50,35 +51,78 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: relay
-      # #499: the sidecar template is Go; the relay's tests build it and run it through the gateway.
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --all-targets --features test-hooks,host -- -D warnings
+      - name: forbidden dependencies
+        run: |
+          ! cargo tree -i aws-lc-rs 2>/dev/null
+          ! cargo tree -i openssl-sys 2>/dev/null
+
+  # #499: the sidecar template's own checks, apart from the tests: they held the test job 36 s
+  sidecar-template:
+    runs-on: ubuntu-26.04
+    defaults:
+      run:
+        working-directory: examples/sidecar-template
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # The version agrees with go.mod, its Dockerfile and mise.toml (the_go_version_agrees_…)
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.4"
           cache: false # no go.sum to key it on: the template has no modules
       - name: the sidecar template (gofmt, vet, test)
-        working-directory: examples/sidecar-template
         run: |
           test -z "$(gofmt -l .)" || { gofmt -l .; echo "::error::gofmt: not formatted"; exit 1; }
           go vet ./...
           go test -race ./...
-      - name: fmt
-        run: cargo fmt --check
-      - name: clippy
-        run: cargo clippy --all-targets --features test-hooks,host -- -D warnings
+
+  test:
+    runs-on: ubuntu-26.04
+    # A cold cache rebuilds the dependencies (about 4 min). A test binary that hangs is stopped by
+    # test-parallel.sh's TEST_TIMEOUT (10 min, below), and the job ends with its output: the
+    # side-by-side phase, gateway_start alone and the doctests each end within it.
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@b4f984c1e7daae8e175614de3e73a8411a20333c # 1.89.0
+      # The toolchain's rust-lld, as Rust 1.90 links on x86_64 Linux by default: the 38 test
+      # binaries link in less time than with the system's ld. Before the cache, whose key
+      # carries RUSTFLAGS. This job only; nothing it builds is published.
+      - name: link with rust-lld
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          gcc_ld="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld"
+          test -x "$gcc_ld/ld.lld"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-B$gcc_ld" >>"$GITHUB_ENV"
+      # The cache is this job's own (its key carries the job's name) and holds test builds only.
+      # Nothing published is built with a cache: docker-publish.yml and the Release use none.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: relay
+      # #499: the relay's tests build the sidecar template and run it through the gateway.
+      # The version agrees with go.mod, its Dockerfile and mise.toml (the_go_version_agrees_…)
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.4"
+          cache: false # no go.sum to key it on: the template has no modules
+      # The test binaries side by side, each whole in its own process, then the doctests.
+      # `cargo test` ran them one after another: 365 s, on a runner that sat mostly idle.
       - name: test (e2e requires git + ssh, and go for the sidecar template)
-        run: cargo test --features test-hooks,host --locked
+        run: scripts/test-parallel.sh --features test-hooks,host --locked
         env:
           SEKIMORE_E2E_REQUIRED: "1"
+          TEST_TIMEOUT: 10m
       # #329: the API suite again, every call through a github sidecar on a Unix socket
       - name: test the API over the sidecar socket
         run: cargo test --features test-hooks,host --locked --test api_server --test sidecar
         env:
           SEKIMORE_TEST_FORGE: socket
-      - name: forbidden dependencies
-        run: |
-          ! cargo tree -i aws-lc-rs 2>/dev/null
-          ! cargo tree -i openssl-sys 2>/dev/null
 
   audit:
     runs-on: ubuntu-26.04

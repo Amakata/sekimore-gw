@@ -12997,12 +12997,17 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
         "{:?}",
         started.elapsed()
     );
-    // without end: stopped at the cap, well before the 5 seconds the read is given
+    // without end: stopped at the cap, well before the time the read is given (a minute here,
+    // so that the bound leaves room for a busy machine)
     let started = std::time::Instant::now();
-    let r = row(&[running, ("FAKE_DEV_RELAYS_ENDLESS", "1")]);
+    let r = row(&[
+        running,
+        ("FAKE_DEV_RELAYS_ENDLESS", "1"),
+        ("SGW_TEST_EXEC_LIMIT_MS", "60000"),
+    ]);
     assert!(r.ends_with("  running"), "{r}");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(4),
+        started.elapsed() < std::time::Duration::from_secs(20),
         "{:?}",
         started.elapsed()
     );

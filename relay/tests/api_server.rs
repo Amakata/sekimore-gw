@@ -5497,10 +5497,7 @@ async fn the_token_check_tells_accepted_rejected_and_unreachable_apart() {
     );
     assert_eq!(ask(api, REVOKED_TOKEN).await, TokenAcceptance::Rejected);
     // Nothing listens there: no answer, so no verdict
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    let (_held, closed) = refusing_port();
     let unreachable = url::Url::parse(&format!("http://{closed}/api/v3")).unwrap();
     match ask(unreachable, "gho_test").await {
         TokenAcceptance::NotChecked(why) => {

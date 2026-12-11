@@ -697,6 +697,33 @@ kFYVvWgCcsXxFDWDaax+i7jP17clU5al6qBE8UwuXVhcY4Pwei4PqULd
     }
 }
 
+/// A loopback TCP port for tests where nothing listens, or something listens only later.
+/// Shared with the other test modules; tests/common has the same for the integration tests.
+#[cfg(test)]
+pub mod test_port {
+    use std::net::SocketAddr;
+
+    /// A socket bound to a loopback port and not listening. A connection to the port is refused,
+    /// as to a free one, and no other process can take the port while the socket is held. A port
+    /// bound with port 0 and let go could be, by another test binary running at the same time:
+    /// its listener, or its outgoing connection.
+    pub fn refusing() -> (socket2::Socket, SocketAddr) {
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        sock.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let addr = sock.local_addr().unwrap().as_socket().unwrap();
+        (sock, addr)
+    }
+
+    /// The socket of [`refusing`] listening from now on, as a server that comes up late.
+    pub fn listen(sock: socket2::Socket) -> tokio::net::TcpListener {
+        sock.listen(128).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        tokio::net::TcpListener::from_std(sock.into()).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,10 +928,10 @@ mod tests {
         assert_eq!(refused.status, "403");
 
         // Nothing listening at all: an error, not a status.
-        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = dead.local_addr().unwrap().to_string();
-        drop(dead);
-        assert!(probe_via_squid_at(&addr, "api.github.com").await.is_err());
+        let (_held, dead) = super::test_port::refusing();
+        assert!(probe_via_squid_at(&dead.to_string(), "api.github.com")
+            .await
+            .is_err());
     }
 
     /// #205: the WARN is about the key exchange, which only a TLS 1.2 suite name spells out.
@@ -1097,10 +1124,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_listener_that_closes_is_reported_as_an_error() {
-        // A port nothing listens on: bind one, learn the number, drop it.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
+        // A port nothing listens on
+        let (_held, addr) = super::test_port::refusing();
+        let port = addr.port();
         let err = probe_proxy_with("127.0.0.1", port, None)
             .await
             .unwrap_err()
@@ -1279,13 +1305,10 @@ mod store_hold_tests {
     #[tokio::test]
     async fn the_squid_probe_waits_for_a_squid_that_is_still_starting() {
         // a port nothing listens on yet
-        let addr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        let (sock, addr) = super::test_port::refusing();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            let listener = super::test_port::listen(sock);
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 1024];
             let _ = s.read(&mut buf).await.unwrap();
@@ -1307,10 +1330,7 @@ mod store_hold_tests {
     /// Without a wait, the refusal is reported at once, as before.
     #[tokio::test]
     async fn a_refused_squid_is_reported_once_the_wait_is_over() {
-        let addr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        let (_held, addr) = super::test_port::refusing();
         let started = std::time::Instant::now();
         let err = probe_via_squid_waiting(
             &addr.to_string(),

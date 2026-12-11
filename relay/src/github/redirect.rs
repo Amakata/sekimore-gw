@@ -421,10 +421,8 @@ mod tests {
     #[tokio::test]
     async fn a_transport_failure_names_the_host_and_never_the_query() {
         // A port nothing listens on: the connection is refused
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+        let (_held, addr) = crate::netutil::test_port::refusing();
+        let port = addr.port();
         let dir = tempfile::tempdir().unwrap();
         let audit_path = dir.path().join("audit.jsonl");
         let f = Fetcher::for_tests(

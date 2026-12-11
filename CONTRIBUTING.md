@@ -61,8 +61,12 @@ mise run fmt       # apply rustfmt to relay/ and tools/
 cd relay
 cargo fmt --check
 cargo clippy --all-targets --features test-hooks,host -- -D warnings
-SEKIMORE_E2E_REQUIRED=1 cargo test --features test-hooks,host --locked
+SEKIMORE_E2E_REQUIRED=1 scripts/test-parallel.sh --features test-hooks,host --locked
 ```
+
+`scripts/test-parallel.sh` builds as `cargo test` does and runs the test binaries side by side,
+each in its own process, then the doctests. `cargo test` runs the same tests one binary at a time.
+The script is for Linux and the dev container (GNU coreutils, flock, jq); on a Mac, use `cargo test`.
 
 ### 4. Commit changes
 

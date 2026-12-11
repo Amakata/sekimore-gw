@@ -1034,10 +1034,8 @@ mod tests {
         assert_eq!(perl(&["reach", "127.0.0.1", &port]).unwrap(), "blocked\n");
         assert_eq!(perl(&["http", "127.0.0.1", &port, "/"]).unwrap(), "");
         // nothing listening
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port().to_string()
-        };
+        let (_held, addr) = crate::netutil::test_port::refusing();
+        let port = addr.port().to_string();
         assert_eq!(perl(&["reach", "127.0.0.1", &port]).unwrap(), "blocked\n");
         assert_eq!(perl(&["tcp", "127.0.0.1", &port]).unwrap(), "blocked\n");
         let port = serve(b"");
