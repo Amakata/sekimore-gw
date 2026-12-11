@@ -1688,6 +1688,61 @@ fn is_command_key(key: &str, resources: &BTreeMap<String, String>) -> bool {
         .is_some_and(|(r, _)| resources.contains_key(r.trim()))
 }
 
+/// #851: a project-wide key of a sidecar that has a kind (a built-in or a plugin) is held to what
+/// that kind can be asked for, as a target's own `allow` / `deny` is (#595): `jira:raed` has the
+/// right shape and matches no permission, so it would deny nothing. The action is a name a
+/// target may grant, or the action of a command that needs no target (`echo:ping`). A sidecar of
+/// one's own declares its words itself, so its keys are checked for shape only.
+fn check_kind_actions(
+    relay: &RelayConfig,
+    owners: &BTreeMap<String, String>,
+    keys: &[String],
+    at: &str,
+) -> Result<(), ConfigError> {
+    for key in keys {
+        let Some((resource, action)) = key.split_once(':') else {
+            continue;
+        };
+        let (resource, action) = (resource.trim(), action.trim());
+        let Some(service) = owners.get(resource) else {
+            continue;
+        };
+        let Some(kind) = relay
+            .sidecars
+            .get(service)
+            .and_then(SidecarConfig::kind_name)
+            .and_then(crate::forge::builtin::kind)
+        else {
+            continue;
+        };
+        let names = crate::forge::builtin::target_permissions(kind);
+        let commands: Vec<String> = kind
+            .commands()
+            .into_iter()
+            .filter(|c| !c.target)
+            .map(|c| {
+                let p = c.permission;
+                p.split_once(':').map(|(_, a)| a.to_string()).unwrap_or(p)
+            })
+            .collect();
+        let known = names.iter().any(|n| n == action)
+            || commands.iter().any(|n| n == action)
+            || names.iter().any(|n| n == &format!("{resource}:{action}"));
+        if !known {
+            let mut valid = names;
+            valid.extend(commands);
+            valid.sort();
+            valid.dedup();
+            return Err(ConfigError::Invalid(format!(
+                "{at}: {key:?} is not a permission of {service} (the {} kind); its actions are {}",
+                kind.kind(),
+                valid.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// #366: a command sidecar's permission, checked for shape: one of its resources and an action
 /// written as a CLI word would be.
 fn check_command_key(key: &str) -> Result<String, String> {
@@ -2443,11 +2498,12 @@ impl Loaded {
         };
         let (allow, ext_allow) = split(pc.permissions.spec.allow())?;
         let (deny, ext_deny) = split(pc.permissions.spec.deny())?;
+        check_kind_actions(&relay, &ext, &ext_allow, "relay.project.permissions.allow")?;
+        check_kind_actions(&relay, &ext, &ext_deny, "relay.project.permissions.deny")?;
         let mut project = Project::try_new_rules(pc.name.clone(), repos, &allow, &deny)
             .map_err(ConfigError::Invalid)?;
-        project.set_extensions(&ext_allow, &ext_deny);
         // #849: a project-wide deny reaches the targets of the sidecar whose resource it names
-        project.set_command_resources(ext);
+        project.set_extensions(&ext_allow, &ext_deny, ext);
         // #412: a key 0.3.1 ignored is still ignored; said, since a misspelt service is one
         for k in ignored_permission_keys(&relay) {
             let mut known = vec![GITHUB_SERVICE];
@@ -4700,6 +4756,54 @@ relay:
             ["tracker", "archive"]
         );
         assert!(r.project.targets_allowing("confluence", "read").is_empty());
+    }
+
+    /// #851: a project-wide key of a sidecar with a kind is checked against what the kind can be
+    /// asked for, in deny and in allow: a misspelt `jira:raed` would otherwise deny nothing. A
+    /// kind's target permissions and a no-target command's action are valid; a sidecar of one's
+    /// own (no kind) declares its own words and is not checked.
+    #[test]
+    fn a_project_wide_key_of_a_kinded_sidecar_names_a_real_action() {
+        let text = |sidecars: &str, allow: &str, deny: &str| {
+            format!(
+                "{HANDLERS}  jira.example.com: {{ handler: https-relay }}\nrelay:\n  sidecars:\n{sidecars}  project:\n    name: docs\n    permissions:\n      allow: [pr:read{allow}]\n      deny: [{deny}]\n"
+            )
+        };
+        let jira = "    jira: { builtin: jira, host: jira.example.com, deployment: cloud, credentials: { api_token: \"{jira/token}\", email: \"{jira/email}\" }, socket: /run/sekimore-sidecars/jira.sock, resources: [jira] }\n";
+        let plugin = "    echo-old: { plugin: echo }\n";
+        let own = "    notes: { socket: /run/sekimore-sidecars/notes.sock, resources: [notes] }\n";
+        // a misspelt or unknown action is refused, with the valid names, in either list
+        for (sidecars, key, kind) in [
+            (jira, "jira:raed", "jira"),
+            (jira, "jira:attachments", "jira"),
+            (plugin, "echo-old:raed", "echo"),
+        ] {
+            for list in ["deny", "allow"] {
+                let y = if list == "allow" {
+                    text(sidecars, &format!(", {key}"), "")
+                } else {
+                    text(sidecars, "", key)
+                };
+                let e = resolved(&y).unwrap_err().to_string();
+                assert!(
+                    e.contains(&format!(
+                        "relay.project.permissions.{list}: \"{key}\" is not a permission of"
+                    )) && e.contains(&format!("(the {kind} kind); its actions are ")),
+                    "{list} {key}: {e}"
+                );
+            }
+        }
+        let e = resolved(&text(jira, "", "jira:raed"))
+            .unwrap_err()
+            .to_string();
+        let (_, actions) = e.split_once("its actions are ").expect(&e);
+        assert!(actions.split(", ").any(|a| a == "read"), "{e}");
+        assert!(!actions.contains("raed"), "{e}");
+        // the real ones load: a target permission, and a command that needs no target
+        resolved(&text(jira, "", "jira:read, jira:comment")).unwrap();
+        resolved(&text(plugin, "", "echo-old:read, echo-old:ping")).unwrap();
+        // a sidecar of one's own has no kind to check against
+        resolved(&text(own, "", "notes:anything")).unwrap();
     }
 
     /// #595 / #596: a sidecar's targets are written in the same shape: a Redmine project, a

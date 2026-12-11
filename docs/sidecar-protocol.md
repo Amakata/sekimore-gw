@@ -423,9 +423,17 @@ nothing else names one.
 A project-wide `deny` reaches every target of the sidecar whose resource it names (#849). A
 target's `resource:action` is denied by that key; a word (`read`) by `<resource>:read` for any
 resource the sidecar serves: `jira:read` for a built-in Jira, `jira-legacy:read` for that plugin
-instance alone, `ticket:read` or `wiki:read` for a sidecar serving `[ticket, wiki]`. What it
-denies is gone from `whoami`, from the targets a command lists, and from the call, which is
-refused (403) naming the deny.
+instance alone. In 0.3.x a built-in or a plugin instance serves one resource, so that is the
+only form a config can take; the rule for a sidecar serving several (`[ticket, wiki]`, where
+`ticket:read` or `wiki:read` denies the word `read`) is for the third-party targets to come.
+What it denies is gone from `whoami`, from the targets a command lists, and from the call, which
+is refused (403) naming the deny.
+
+For a sidecar with a kind (a built-in or a plugin), the gateway checks each project-wide `allow`
+and `deny` key's action when it loads the configuration: it must be a name the kind's targets
+may be granted, or the action of a command that needs no target. A misspelt `jira:raed` is
+refused with the list of valid names, as a target's own `allow` / `deny` is, rather than
+denying nothing.
 
 ### What crosses
 

@@ -135,7 +135,11 @@ async fn start_full(
     let mut project = r.project.clone();
     if !allow.is_empty() || !deny.is_empty() {
         let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        project.set_extensions(&v(allow), &v(deny));
+        project.set_extensions(
+            &v(allow),
+            &v(deny),
+            [("echo".to_string(), "echo".to_string())].into(),
+        );
     }
     let s = r.relay.sidecars["echo"].clone();
     let for_sidecar = project.clone();
