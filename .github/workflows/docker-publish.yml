@@ -451,7 +451,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # The draft Release with every asset, once both images are out. `sekimore github release edit --draft
+  # The draft Release with every asset, once both images are out. `sekimore release edit --draft
   # false` publishes it with the notes (RELEASING.md). A re-run of this job replaces the assets.
   release:
     needs: [merge, base-merge, sgw]
