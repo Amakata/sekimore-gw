@@ -259,6 +259,8 @@ database_path: "/data/security_gateway.db"
 #     #     tracker: { project: ops, allow: [read, comment] }   # names. 0.3.2+ grants a built-in's commands
 #     #                                                         #   (plugin: redmine, docs/redmine.md); a sidecar
 #     #                                                         #   of your own: grants nothing
+#     #   deny: [redmine:comment]   # beside allow: a sidecar's <resource>:<permission> here takes it off
+#     #                             #   every target of that sidecar (#849)
 #                             # 0.2.34+ pr:comment_update / pr:comment_delete (and the issue: pair) correct or
 #                             # withdraw a comment the agent posted. Both off by default, and separate from
 #                             # pr:comment: saying something is not the authority to rewrite or erase it.

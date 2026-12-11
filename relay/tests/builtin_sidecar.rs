@@ -668,6 +668,52 @@ fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     }
 }
 
+/// #849: the operator's `config` shows, on each target, what the project-wide deny takes off it
+/// and with which key: `echo-old:read` on `echo-old`'s target, nothing on `echo`'s.
+#[test]
+fn config_shows_what_the_project_wide_deny_takes_off_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let config = dir.path().join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {s}\n  plugin_socket_root: {d}\n  sidecars:\n    echo:\n      plugin: echo\n    echo-old:\n      plugin: echo\n  project:\n    name: x\n    repos:\n      - {{ name: ExampleOrg/app, mode: read-write }}\n    permissions:\n      allow: [pr:read]\n      deny: [echo-old:read]\n      echo:\n        docs: {{ space: docs, allow: [read, write] }}\n      echo-old:\n        old: {{ space: old, allow: [read, write], deny: [write] }}\n",
+            s = state.display(),
+            d = dir.path().display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+        .env("SEKIMORE_CONFIG_PATH", &config)
+        .env("SEKIMORE_LANG", "en")
+        .args(["config"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = |t: &str| {
+        stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{t} ")))
+            .unwrap_or_else(|| panic!("{t}: {stdout}"))
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(line("echo.docs"), "allow=read write");
+    assert_eq!(
+        line("echo-old.old"),
+        "allow=read write deny=write project-deny=read(echo-old:read)"
+    );
+}
+
 /// #743: the operator's commands take `plugin:` as they take `builtin:`: `check` verifies each
 /// instance of a kind (two `echo`, one with its own resource), and `redact-test` names one.
 #[test]

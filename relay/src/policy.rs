@@ -1583,7 +1583,8 @@ impl Project {
     }
 
     /// #412: whether a command sidecar's target allows `permission` — named, listed in its allow,
-    /// and not in its deny.
+    /// and not in its deny. The target's own say only: what a call is decided on is
+    /// [`Self::target_grants`], which also takes the project-wide deny (#849).
     pub fn target_allows(&self, service: &str, name: &str, permission: &str) -> bool {
         self.targets.iter().any(|t| {
             t.service == service
