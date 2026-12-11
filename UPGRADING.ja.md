@@ -1509,3 +1509,7 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 
 - サブ issue のコマンドは、親のリポジトリと子のリポジトリの両方で `issue:update` を要する
 - 関所・Web UI・`sgw audit` の一覧に件数の上限はない。`sgw audit --tail N` は最後の N 件、`--all` は全部
+
+## 未リリース: プロジェクト全体のサイドカーのキーに、無い操作を書くと断る
+
+更新する前に `sgw check` を実行する。`relay.project.permissions` の `allow` / `deny` に、サイドカーの resource と、その種類に無い操作を組にしたキー（`jira:raed`、`jira:attachments`）を書くと、設定を読み込むときに断り、有効な操作の一覧を示す。これまでは受け付けて、何も拒否しなかった。`sgw restart` は、そうした要求を承認の前に断る。`config.yml` の綴りを直す。

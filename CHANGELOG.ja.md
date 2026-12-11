@@ -11,6 +11,12 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## Unreleased
+
+### Fix
+
+- プロジェクト全体のサイドカーのキー（`jira:raed`）は、その種類にある操作でなければならない。無い操作は、何も拒否せずに通るのではなく、設定の読み込みと要求の承認で断る。更新する前に `sgw check` を実行する (#851)
+
 ## 0.3.2-beta.13（2026-12-11）
 
 0.3 系列のプレリリース。関所・Web UI・`sgw audit` の一覧は、件数で止まらず最後まで読む。`sekimore issue sub` でサブ issue を扱える。Jira と Confluence の件数の上限をなくした。UPGRADING（0.3.2-beta.13）を読む。組み込みサイドカーは実験的。

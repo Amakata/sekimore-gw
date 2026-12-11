@@ -1555,15 +1555,17 @@ impl Project {
     }
 
     /// #366: the command sidecars' permissions from `relay.project.permissions`, already checked
-    /// for shape by the config.
-    pub fn set_extensions(&mut self, allow: &[String], deny: &[String]) {
+    /// for shape by the config. With them, each command sidecar's resources and the sidecar that
+    /// serves it (`config::command_resources`, #849): a deny names a resource, and without the
+    /// owners it would reach no target, so the two are set in one call (#851).
+    pub fn set_extensions(
+        &mut self,
+        allow: &[String],
+        deny: &[String],
+        owners: BTreeMap<String, String>,
+    ) {
         self.ext_allow = allow.iter().cloned().collect();
         self.ext_deny = deny.iter().cloned().collect();
-    }
-
-    /// #849: the command sidecars' resources, each with the sidecar that serves it
-    /// (`config::command_resources`).
-    pub fn set_command_resources(&mut self, owners: BTreeMap<String, String>) {
         self.ext_owner = owners;
     }
 
@@ -1709,8 +1711,11 @@ mod tests {
             deny: set(&["update"]),
             settings: serde_json::Map::new(),
         }];
-        p.set_extensions(&[], &["notes:comment".to_string()]);
-        p.set_command_resources(BTreeMap::from([("notes".to_string(), "notes".to_string())]));
+        p.set_extensions(
+            &[],
+            &["notes:comment".to_string()],
+            BTreeMap::from([("notes".to_string(), "notes".to_string())]),
+        );
         let t = p.targets[0].clone();
         for (permission, granted) in [
             ("read", true),

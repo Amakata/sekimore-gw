@@ -134,7 +134,11 @@ async fn start(sock: PathBuf, grants: &[&str], credential: State) -> ApiFixture 
     vars.replace_all(HashMap::from([(KEY.to_string(), credential)]));
     let mut project = project_case_a(&["pr:create"]);
     let grants: Vec<String> = grants.iter().map(|g| g.to_string()).collect();
-    project.set_extensions(&grants, &[]);
+    project.set_extensions(
+        &grants,
+        &[],
+        [("notes".to_string(), "notes".to_string())].into(),
+    );
     start_api_with_commands(
         project,
         BootstrapMode::Auto,
