@@ -2446,6 +2446,8 @@ impl Loaded {
         let mut project = Project::try_new_rules(pc.name.clone(), repos, &allow, &deny)
             .map_err(ConfigError::Invalid)?;
         project.set_extensions(&ext_allow, &ext_deny);
+        // #849: a project-wide deny reaches the targets of the sidecar whose resource it names
+        project.set_command_resources(ext);
         // #412: a key 0.3.1 ignored is still ignored; said, since a misspelt service is one
         for k in ignored_permission_keys(&relay) {
             let mut known = vec![GITHUB_SERVICE];
@@ -4611,6 +4613,93 @@ relay:
                 "security:read"
             ]
         );
+    }
+
+    /// #849: a project-wide deny of a third-party sidecar's key reaches every target of that
+    /// sidecar: `wiki:write` takes the target's `wiki:write`, and `ticket:read` the target's word
+    /// `read` (a word is denied by any resource the sidecar serves). Another sidecar's targets,
+    /// and the target's other permissions, are untouched.
+    #[test]
+    fn a_project_wide_deny_reaches_every_target_of_a_third_party_sidecar() {
+        let text = |deny: &str| {
+            format!(
+                r#"{HANDLERS}
+relay:
+  sidecars:
+    redmine:
+      socket: /run/sekimore-sidecars/redmine.sock
+      resources: [ticket, wiki]
+    confluence:
+      socket: /run/sekimore-sidecars/confluence.sock
+      resources: [page]
+  project:
+    name: docs
+    permissions:
+      allow: [pr:read]
+      deny: [{deny}]
+      redmine:
+        tracker: {{ project: ops-tracker, allow: [read, comment, wiki:write] }}
+        archive: {{ project: old-tracker, allow: [read] }}
+      confluence:
+        handbook: {{ space: HB, allow: [read, comment] }}
+"#
+            )
+        };
+        let r = resolved(&text("ticket:read, wiki:write")).unwrap();
+        let p = &r.project;
+        let target = |service: &str, name: &str| {
+            p.targets
+                .iter()
+                .find(|t| t.service == service && t.name == name)
+                .unwrap()
+                .clone()
+        };
+        let (tracker, archive, handbook) = (
+            target("redmine", "tracker"),
+            target("redmine", "archive"),
+            target("confluence", "handbook"),
+        );
+        for (t, permission, granted) in [
+            (&tracker, "read", false),
+            (&tracker, "wiki:write", false),
+            (&tracker, "comment", true),
+            (&archive, "read", false),
+            (&handbook, "read", true),
+            (&handbook, "comment", true),
+        ] {
+            let at = format!("{}.{} {permission}", t.service, t.name);
+            assert_eq!(p.target_grants(t, permission), granted, "{at}");
+            assert_eq!(
+                p.authorize_target_command(&t.service, &t.name, permission)
+                    .is_ok(),
+                granted,
+                "{at}"
+            );
+        }
+        assert!(p.targets_allowing("redmine", "read").is_empty());
+        assert_eq!(p.targets_allowing("confluence", "read"), ["handbook"]);
+        let e = p
+            .authorize_target_command("redmine", "tracker", "read")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("by the project-wide deny ticket:read (relay.project.permissions.deny)"),
+            "{e}"
+        );
+        // either resource of the sidecar denies its word
+        let r = resolved(&text("wiki:read")).unwrap();
+        assert!(r.project.targets_allowing("redmine", "read").is_empty());
+        assert_eq!(
+            r.project.targets_allowing("confluence", "read"),
+            ["handbook"]
+        );
+        // another sidecar's key does not reach it
+        let r = resolved(&text("page:read")).unwrap();
+        assert_eq!(
+            r.project.targets_allowing("redmine", "read"),
+            ["tracker", "archive"]
+        );
+        assert!(r.project.targets_allowing("confluence", "read").is_empty());
     }
 
     /// #595 / #596: a sidecar's targets are written in the same shape: a Redmine project, a

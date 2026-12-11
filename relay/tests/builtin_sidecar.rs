@@ -436,16 +436,18 @@ async fn a_built_in_s_configuration_is_checked_when_it_is_loaded() {
     assert!(e.contains("a forge relay is built in already"), "{e}");
 }
 
-/// A project-wide deny of a name wins over every target that allows it.
+/// A project-wide deny of a name wins over every target that allows it. #849: written as config
+/// takes it, `<resource>:<name>` (`echo:read`), and the refusal names it.
 #[tokio::test]
 async fn a_project_wide_deny_wins_over_a_target() {
-    let r = start_with(TARGETS, &[], &["read"], false).await;
+    let r = start_with(TARGETS, &[], &["echo:read"], false).await;
     let (code, resp) = call(&r, "/x/echo/item/list", json!({"path": ["ops"]}), "ops").await;
     assert_eq!(code, 403, "{:?}", resp.raw);
-    assert!(resp
-        .error
-        .unwrap()
-        .contains("no target of this project grants it"));
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("read is denied on every echo target by the project-wide deny echo:read"),
+        "{e}"
+    );
     // and the command is listed as granted nowhere
     let (_, resp) = post(
         r.f.addr,

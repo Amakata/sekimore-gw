@@ -857,6 +857,11 @@ async fn start_at(cloud: bool, under: Option<(&str, &str)>) -> Run {
 
 /// #678: [`start_at`], with more targets ([`config_with`])
 async fn start_with(cloud: bool, under: Option<(&str, &str)>, extra: &str) -> Run {
+    start_denying(cloud, under, extra, "").await
+}
+
+/// #849: [`start_with`], with the project-wide `deny` (the keys, comma-separated) beside its allow
+async fn start_denying(cloud: bool, under: Option<(&str, &str)>, extra: &str, deny: &str) -> Run {
     let jira = mock_jira();
     jira.lock().unwrap().prefix = under.map(|(_, p)| p.to_string()).unwrap_or_default();
     let addr = serve_mock(jira.clone(), cloud).await;
@@ -873,13 +878,18 @@ async fn start_with(cloud: bool, under: Option<(&str, &str)>, extra: &str) -> Ru
         .plain_http(),
     );
     tokio::spawn(builtin::run(listener, server));
-    let r = sekimore_relay::config::parse(
-        Path::new("t.yml"),
-        &config_with(&sock, cloud, under.map(|(c, _)| c), extra),
-    )
-    .unwrap()
-    .resolve()
-    .unwrap();
+    let mut text = config_with(&sock, cloud, under.map(|(c, _)| c), extra);
+    if !deny.is_empty() {
+        text = text.replace(
+            "      allow: [pr:create]\n",
+            &format!("      allow: [pr:create]\n      deny: [{deny}]\n"),
+        );
+        assert!(text.contains("      deny: ["), "{text}");
+    }
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
+        .unwrap()
+        .resolve()
+        .unwrap();
     let vars = Vars::new();
     vars.replace_all(HashMap::from([
         (
@@ -3848,6 +3858,60 @@ async fn whoami_shows_none_for_a_target_that_allows_nothing() {
     ] {
         assert!(targets.contains(&want), "{want}: {out}");
     }
+}
+
+/// #849: a project-wide `jira:read` takes `read` off every Jira target, at sgw-agent's terminal:
+/// `whoami` no longer lists it, `jira targets` and the command list offer no reading command, and
+/// the call is refused (403) with the deny named, before Jira is asked. The targets' other
+/// permissions are untouched.
+#[tokio::test]
+async fn a_project_wide_deny_takes_the_permission_off_every_target() {
+    let r = start_denying(false, None, "", "jira:read").await;
+    let cli = cli_for(&r).await;
+    let (code, out, err) = sgw_agent(&cli, &["whoami"]).await;
+    assert_eq!(code, 0, "{err}");
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("  jira  "))
+        .unwrap_or_else(|| panic!("{out}"));
+    let targets: Vec<&str> = line["  jira  ".len()..].split("; ").collect();
+    for want in [
+        "ops: comment create transition update",
+        "ops-read: (none)",
+        "ops-case: comment",
+        "ops-comment: comment",
+    ] {
+        assert!(targets.contains(&want), "{want}: {out}");
+    }
+
+    let (code, out, err) = sgw_agent(&cli, &["jira", "targets"]).await;
+    assert_eq!(code, 0, "{err}");
+    let ops = out
+        .lines()
+        .find(|l| l.starts_with("ops  "))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(ops.contains("issue comment"), "{out}");
+    assert!(!ops.contains("issue show"), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("ops-read ")), "{out}");
+
+    let (code, resp) = call(
+        &r,
+        "/x/jira/issue/show",
+        json!({"format": "text", "key": "OPS-1"}),
+        "ops",
+    )
+    .await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert_eq!(
+        resp.error.unwrap(),
+        "read is denied on every jira target by the project-wide deny jira:read (relay.project.permissions.deny), so not on \"ops\" either"
+    );
+    let (code, _, err) = sgw_agent(&cli, &["jira", "issue", "list", "--target", "ops-read"]).await;
+    // the agent's command list is built from what the gateway grants: no target reads, so no
+    // reading command is offered
+    assert_ne!(code, 0);
+    assert!(err.contains("unrecognized subcommand 'list'"), "{err}");
+    assert!(seen(&r).is_empty(), "{:?}", seen(&r));
 }
 
 /// `meta` prints what the target reads, one value a line, at sgw-agent's terminal: not the
@@ -7706,6 +7770,11 @@ struct Two {
 }
 
 async fn start_two(legacy_server: impl FnOnce(&Path, SocketAddr)) -> Two {
+    start_two_denying(legacy_server, "").await
+}
+
+/// #849: [`start_two`], with the project-wide `deny` (the keys, comma-separated)
+async fn start_two_denying(legacy_server: impl FnOnce(&Path, SocketAddr), deny: &str) -> Two {
     let (cloud, dc) = (mock_jira(), mock_jira());
     let (a, b) = (
         serve_mock(cloud.clone(), true).await,
@@ -7752,6 +7821,7 @@ relay:
       - {{ name: LibOrg/awesome-lib, mode: read-write }}
     permissions:
       allow: [pr:create]
+      deny: [{deny}]
       jira:
         ops: {{ project: OPS, allow: [read] }}
       jira-legacy:
@@ -7903,6 +7973,81 @@ async fn two_instances_of_the_plugin_each_reach_their_own_jira_with_their_own_gr
             .count()
     };
     assert_eq!((writes(&t.cloud), writes(&t.dc)), (0, 1));
+}
+
+/// #849: a project-wide deny names an instance by its resource, its name: `jira-legacy:comment`
+/// takes `comment` off the `jira-legacy` targets and nothing else, and `jira:read` takes `read`
+/// off the `jira` targets and leaves `jira-legacy`'s. At `whoami` and at the call.
+#[tokio::test]
+async fn a_project_wide_deny_on_one_instance_leaves_the_other_alone() {
+    let legacy = |sock: &Path, addr: SocketAddr| {
+        let listener = sekimore_relay::forge::sidecar::bind(sock).unwrap();
+        let server = Server::new(
+            "jira-legacy",
+            builtin::kind("jira").unwrap(),
+            Some(addr.to_string()),
+        );
+        tokio::spawn(builtin::run(listener, Arc::new(server.plain_http())));
+    };
+    let show = json!({"format": "text", "key": "OPS-1"});
+    let comment = json!({"key": "OPS-1", "body": "b"});
+    async fn whoami(t: &Two) -> String {
+        let cli = agent_cli(&t.f).await;
+        let (code, out, err) = sgw_agent(&cli, &["whoami"]).await;
+        assert_eq!(code, 0, "{err}");
+        out
+    }
+
+    let t = start_two_denying(legacy, "jira-legacy:comment").await;
+    let out = whoami(&t).await;
+    assert!(out.lines().any(|l| l == "  jira  ops: read"), "{out}");
+    assert!(
+        out.lines().any(|l| l == "  jira-legacy  old-ops: read"),
+        "{out}"
+    );
+    let (code, resp) = call_two(&t, "/x/jira-legacy/issue/comment", comment, "old-ops").await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert!(
+        resp.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("by the project-wide deny jira-legacy:comment"),
+        "{:?}",
+        resp.error
+    );
+    let (code, resp) = call_two(&t, "/x/jira-legacy/issue/show", show.clone(), "old-ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    let (code, resp) = call_two(&t, "/x/jira/issue/show", show.clone(), "ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
+    assert!(t
+        .dc
+        .lock()
+        .unwrap()
+        .seen
+        .iter()
+        .all(|s| !(s.method == "POST" && s.path.contains("/comment"))));
+
+    let t = start_two_denying(legacy, "jira:read").await;
+    let out = whoami(&t).await;
+    assert!(out.lines().any(|l| l == "  jira  ops: (none)"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l == "  jira-legacy  old-ops: comment read"),
+        "{out}"
+    );
+    let (code, resp) = call_two(&t, "/x/jira/issue/show", show.clone(), "ops").await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert!(
+        resp.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("by the project-wide deny jira:read"),
+        "{:?}",
+        resp.error
+    );
+    assert!(t.cloud.lock().unwrap().seen.is_empty());
+    let (code, resp) = call_two(&t, "/x/jira-legacy/issue/show", show, "old-ops").await;
+    assert_eq!(code, 200, "{:?}", resp.error);
 }
 
 /// #743: a Jira sidecar from before plugin instances describes the kind's resource whatever it
