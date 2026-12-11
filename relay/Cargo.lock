@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "sekimore-relay"
-version = "0.3.2-beta.12"
+version = "0.3.2-beta.13"
 dependencies = [
  "aes-gcm",
  "anyhow",
