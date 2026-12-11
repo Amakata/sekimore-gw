@@ -68,8 +68,14 @@ run_one() {
   log="$dir/$(basename "$exe").log"
   start=$SECONDS
   echo "---- $(basename "$exe") started"
-  timeout --kill-after=30s "${TEST_TIMEOUT:-20m}" "$exe" >"$log" 2>&1 || rc=$?
-  [ "$rc" -ne 124 ] || echo "test-parallel: stopped after ${TEST_TIMEOUT:-20m}" >>"$log"
+  # --foreground: the binary stays in this process group, so that a Ctrl-C reaches it and what it
+  # started; on a timeout only the binary itself is stopped. stdin closed: several binaries at once
+  # cannot share the terminal
+  timeout --foreground --kill-after=30s "${TEST_TIMEOUT:-20m}" "$exe" >"$log" 2>&1 </dev/null ||
+    rc=$?
+  case "$rc" in
+    124 | 137) echo "test-parallel: stopped after ${TEST_TIMEOUT:-20m}" >>"$log" ;;
+  esac
   # whole, not interleaved with another binary's
   flock "$dir/print.lock" sh -c 'echo "$1"; cat "$2"' _ \
     "==== $(basename "$exe") (exit $rc, $((SECONDS - start)) s)" "$log"

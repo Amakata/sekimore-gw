@@ -81,9 +81,9 @@ jobs:
 
   test:
     runs-on: ubuntu-26.04
-    # a cold cache rebuilds the dependencies (about 4 min); a hung test is stopped by the
-    # runner's own timeout (TEST_TIMEOUT) well before this
-    timeout-minutes: 40
+    # A cold cache rebuilds the dependencies (about 4 min). A test binary that hangs is stopped by
+    # test-parallel.sh's TEST_TIMEOUT (20 min), and the job ends with its output.
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: relay
@@ -101,7 +101,7 @@ jobs:
           echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-B$gcc_ld" >>"$GITHUB_ENV"
       # The cache is this job's own (its key carries the job's name) and holds test builds only.
       # Nothing published is built with a cache: docker-publish.yml and the Release use none.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: relay
       # #499: the relay's tests build the sidecar template and run it through the gateway.
