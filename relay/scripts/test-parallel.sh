@@ -9,10 +9,20 @@
 #
 #   scripts/test-parallel.sh --features test-hooks,host --locked
 #
-# The arguments are cargo's (the build), not libtest's. TEST_JOBS: binaries at once (default:
-# twice the CPUs). Each binary's output is printed whole when it ends; the failed ones are named
-# again at the end, and the exit status is 1 when any failed.
+# The arguments are cargo's (the build), not libtest's, and select no targets: the doctests are
+# run with the same ones (`--doc` takes no `--test`). TEST_JOBS: binaries at once (default: twice
+# the CPUs). TEST_TIMEOUT: the longest one binary may run (default 20m), so that a test that hangs
+# still ends with its output. Each binary's output is printed whole when it ends; the failed ones
+# are named again at the end, and the exit status is 1 when any failed. Linux (GNU coreutils,
+# util-linux's flock, jq): CI and the dev container.
 set -euo pipefail
+
+for tool in jq flock nproc timeout; do
+  command -v "$tool" >/dev/null || {
+    echo "test-parallel: needs $tool" >&2
+    exit 2
+  }
+done
 
 cd "$(dirname "$0")/.."
 
@@ -26,7 +36,7 @@ cargo test "$@" --no-run --message-format=json-render-diagnostics >"$out/build.j
 slow=(builtin_jira builtin_confluence sgw equivalence sekimore_relay agent_setup gateway_start
   webui api_server builtin_redmine list_paging)
 jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
-  | .executable' "$out/build.json" >"$out/all"
+  | .executable' "$out/build.json" | sort -u >"$out/all"
 if [ ! -s "$out/all" ]; then
   echo "test-parallel: the build named no test binary" >&2
   exit 2
@@ -39,9 +49,9 @@ fi
 } >"$out/order"
 
 # the order still holds every binary, once
-if [ "$(sort "$out/order")" != "$(sort -u "$out/all")" ]; then
+if [ "$(sort "$out/order")" != "$(cat "$out/all")" ]; then
   echo "test-parallel: the run order lost or repeated a binary" >&2
-  diff <(sort "$out/order") <(sort -u "$out/all") >&2 || true
+  diff <(sort "$out/order") "$out/all" >&2 || true
   exit 2
 fi
 echo "test-parallel: $(wc -l <"$out/order") binaries, $jobs at once"
@@ -50,7 +60,9 @@ run_one() {
   local exe="$1" dir="$2" log rc=0 start
   log="$dir/$(basename "$exe").log"
   start=$SECONDS
-  "$exe" >"$log" 2>&1 || rc=$?
+  echo "---- $(basename "$exe") started"
+  timeout --kill-after=30s "${TEST_TIMEOUT:-20m}" "$exe" >"$log" 2>&1 || rc=$?
+  [ "$rc" -ne 124 ] || echo "test-parallel: stopped after ${TEST_TIMEOUT:-20m}" >>"$log"
   # whole, not interleaved with another binary's
   flock "$dir/print.lock" sh -c 'echo "$1"; cat "$2"' _ \
     "==== $(basename "$exe") (exit $rc, $((SECONDS - start)) s)" "$log"

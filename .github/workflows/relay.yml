@@ -81,6 +81,9 @@ jobs:
 
   test:
     runs-on: ubuntu-26.04
+    # a cold cache rebuilds the dependencies (about 4 min); a hung test is stopped by the
+    # runner's own timeout (TEST_TIMEOUT) well before this
+    timeout-minutes: 40
     defaults:
       run:
         working-directory: relay
