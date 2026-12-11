@@ -29,7 +29,15 @@ async fn a_pr_list_whose_clock_the_milestone_lookup_spent_says_so() {
         // m150 is on the second page of milestones: 600 ms, past the 500 ms clock
         let (code, out, err) = sgw_agent(
             &cli,
-            &["--repo", "Slow/n150", "pr", "list", "--milestone", "m150"],
+            &[
+                "--repo",
+                "Slow/n150",
+                "github",
+                "pr",
+                "list",
+                "--milestone",
+                "m150",
+            ],
         )
         .await;
         assert_eq!(code, 1, "{out}");

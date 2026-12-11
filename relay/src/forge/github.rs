@@ -827,7 +827,7 @@ async fn pr_files(gh: &GitHub, g: &Grant, req: &ApiRequest) -> Result<ApiRespons
         msg = format!("PR #{} touches no files", req.number);
     } else {
         msg.push_str(&format!(
-            "\n{}{} files, +{add} -{del}. sekimore pr diff --number {} --path <path>",
+            "\n{}{} files, +{add} -{del}. sgw-agent github pr diff --number {} --path <path>",
             files.len(),
             // Say so rather than let a file the relay never listed look like one that is not there
             if next.is_some() { "+" } else { "" },
@@ -994,7 +994,7 @@ pub const SINCE_FORM: &str = "since must be YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ";
 
 fn no_such_milestone(title: &str, g: &Grant) -> ApiError {
     ApiError::bad_request(format!(
-        "{} has no milestone titled {title:?}; sekimore milestone list --state all shows them",
+        "{} has no milestone titled {title:?}; sgw-agent github milestone list --state all shows them",
         g.repo()
     ))
 }
@@ -1099,7 +1099,7 @@ async fn issue_view(
     }
     msg.push_str(&format!("\n{} comments\n{}", iss.comments, iss.html_url));
     if iss.is_pull_request {
-        msg.push_str("\nthis is a pull request, not an issue: sekimore pr view --number ");
+        msg.push_str("\nthis is a pull request, not an issue: sgw-agent github pr view --number ");
         msg.push_str(&iss.number.to_string());
     }
     if !iss.body.is_empty() {

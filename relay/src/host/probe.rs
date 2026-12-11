@@ -916,10 +916,14 @@ mod tests {
     /// is gone before it runs.
     #[test]
     fn the_agent_probe_runs_sgw_agent_with_a_key_and_env_file_of_its_own() {
-        let (out, dir) = in_shell(AGENT, &["pr", "list", "--limit", "1"], "skm_tok\nPRIVATE\n");
+        let (out, dir) = in_shell(
+            AGENT,
+            &["github", "pr", "list", "--limit", "1"],
+            "skm_tok\nPRIVATE\n",
+        );
         let d = dir.path().display();
         assert!(
-            out.starts_with("sgw-agent pr list --limit 1\nstdin: \n"),
+            out.starts_with("sgw-agent github pr list --limit 1\nstdin: \n"),
             "{out}"
         );
         assert!(out.contains("SEKIMORE_TOKEN=skm_tok\n"), "{out}");

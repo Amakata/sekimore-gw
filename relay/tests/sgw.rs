@@ -4915,7 +4915,7 @@ fn verify_runs_what_an_item_needs_before_it() {
     let runs: Vec<&str> = log.lines().filter(|l| l.starts_with("run ")).collect();
     for (asked, tail) in [
         ("s_client -quiet", " sh 172.18.0.2 443 api.github.com"),
-        ("exec sgw-agent", " sh pr list --limit 1"),
+        ("exec sgw-agent", " sh github pr list --limit 1"),
         (" icmp \"$2\" sh ", " 172.18.0.1"),
     ] {
         assert!(

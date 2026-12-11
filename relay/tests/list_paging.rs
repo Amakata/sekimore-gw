@@ -53,7 +53,7 @@ fn forges() -> [bool; 2] {
 }
 
 async fn run(cli: &AgentCli, repo: &str, args: &[&str]) -> (i32, String, String) {
-    let mut all = vec!["--repo", repo];
+    let mut all = vec!["--repo", repo, "github"];
     all.extend_from_slice(args);
     sgw_agent(cli, &all).await
 }

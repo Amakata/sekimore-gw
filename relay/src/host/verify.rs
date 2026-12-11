@@ -2075,11 +2075,11 @@ pub fn probe_from_permissions(who: &str) -> Option<Vec<&'static str>> {
         .unwrap_or("");
     let has = |p: &str| perms.split_whitespace().any(|x| x == p);
     if has("pr:read") {
-        Some(vec!["pr", "list", "--limit", "1"])
+        Some(vec!["github", "pr", "list", "--limit", "1"])
     } else if has("issue:read") {
-        Some(vec!["issue", "list", "--limit", "1"])
+        Some(vec!["github", "issue", "list", "--limit", "1"])
     } else if has("repo:read") {
-        Some(vec!["repo", "vocabulary"])
+        Some(vec!["github", "repo", "vocabulary"])
     } else {
         None
     }
@@ -3174,14 +3174,14 @@ mod tests {
         let who = "project=x\npermissions (every repo): ci:read pr:read issue:read\n";
         assert_eq!(
             probe_from_permissions(who).unwrap(),
-            vec!["pr", "list", "--limit", "1"]
+            vec!["github", "pr", "list", "--limit", "1"]
         );
         let who = "permissions: issue:read repo:read\n";
-        assert_eq!(probe_from_permissions(who).unwrap()[0], "issue");
+        assert_eq!(probe_from_permissions(who).unwrap()[1], "issue");
         let who = "permissions: repo:read\n";
         assert_eq!(
             probe_from_permissions(who).unwrap(),
-            vec!["repo", "vocabulary"]
+            vec!["github", "repo", "vocabulary"]
         );
         assert!(probe_from_permissions("permissions: pr:create\n").is_none());
         // the boundary: pr:read must be the whole word

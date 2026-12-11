@@ -20,8 +20,8 @@ Without that setting, the gateway behaves exactly as it does without the relay.
                                  · refs/for/<base> and refs/pr/<branch> become a branch and a PR
                                                     uses: the operator's ssh-agent
 
-  sekimore pr create     ─HTTP→  :8420  REST API          ─API→   GitHub
-  sekimore ci log                · validates the skm_ project token
+  sekimore github pr     ─HTTP→  :8420  REST API          ─API→   GitHub
+  sekimore github ci             · validates the skm_ project token
                                  · is this resource × action allowed?
                                                     uses: the device flow token
 
@@ -217,22 +217,27 @@ git push origin HEAD:refs/for/main              # pushes to sekimore/main-<sha7>
 git push origin HEAD:refs/heads/sekimore/x      # a direct push to a branch that `push` allows (default sekimore/*)
 
 sekimore whoami                                 # your permissions and repos
-sekimore pr create --head sekimore/x --base main --title T --body="…"
-sekimore pr status --number 12                  # the PR's CI checks (--json for machine-readable output)
-sekimore pr merge --number 12 --method squash --delete-branch   # base checked against bases, head against push
-sekimore pr update --number 12 --title T         # --base is checked again against bases
-sekimore pr reopen --number 12                   # issue reopen works the same way; it needs the same permission as closing
-sekimore ci runs --ref v0.2.0                   # workflow runs for a tag / branch / SHA
-sekimore ci jobs --number 12                    # every job across the PR's runs (shows failures and job_id)
-sekimore ci log --number 12                     # a failed job's log, from the end; --before / --window to page back
-sekimore issue create --title T --labels bug    # labels also require issue:label
-sekimore release create --tag v0.2.6            # run after the tag is pushed; GitHub writes the notes
-sekimore release view --tag v0.2.6              # the release for one tag
-sekimore release list --limit 10                # the most recent releases, newest first
-sekimore release edit --tag v0.2.6 --draft false # publishes a draft (requires release:publish)
-sekimore issue unlabel --number 5 --labels bug   # issue unassign takes the same form
-sekimore ci rerun --run-id 123 [--all]           # also: ci cancel --run-id 123; both require ci:rerun
+sekimore github pr create --head sekimore/x --base main --title T --body="…"
+sekimore github pr status --number 12           # the PR's CI checks (--json for machine-readable output)
+sekimore github pr merge --number 12 --method squash --delete-branch   # base checked against bases, head against push
+sekimore github pr update --number 12 --title T  # --base is checked again against bases
+sekimore github pr reopen --number 12            # issue reopen works the same way; it needs the same permission as closing
+sekimore github ci runs --ref v0.2.0            # workflow runs for a tag / branch / SHA
+sekimore github ci jobs --number 12             # every job across the PR's runs (shows failures and job_id)
+sekimore github ci log --number 12              # a failed job's log, from the end; --before / --window to page back
+sekimore github issue create --title T --labels bug    # labels also require issue:label
+sekimore github release create --tag v0.2.6     # run after the tag is pushed; GitHub writes the notes
+sekimore github release view --tag v0.2.6       # the release for one tag
+sekimore github release list --limit 10         # the most recent releases, newest first
+sekimore github release edit --tag v0.2.6 --draft false # publishes a draft (requires release:publish)
+sekimore github issue unlabel --number 5 --labels bug   # issue unassign takes the same form
+sekimore github ci rerun --run-id 123 [--all]    # also: ci cancel --run-id 123; both require ci:rerun
 ```
+
+The GitHub commands are under `github` (`sekimore github pr …`). **Deprecated:** the same commands at the
+top level (`sekimore pr …`, `issue`, `ci`, `release`, `project`, `search`, `repo`, `security`, `milestone`)
+still work in 0.3.x with the same output and exit code, and print one notice on stderr. They are removed in 0.4.0.
+Permission names (`pr:read`, …) do not change.
 
 `sgw-agent guide` prints the usage guide for AI agents. The guide is embedded in the CLI, and its sources are `relay/share/agent-guide.en.md` and `agent-guide.ja.md`.
 `sgw-agent setup` installs the same text as a Claude Code skill (`~/.claude/skills/sgw-agent/SKILL.md`) and as a marked block in Codex CLI's `~/.codex/AGENTS.md`,
@@ -354,8 +359,8 @@ or any other pattern.
 `refs/pr/` cannot specify a base, because there is no safe way to encode one. Every character that
 git accepts as a separator is also valid inside a branch name, and the characters that git forbids
 in a branch name (`:` `^` `~`) are also rejected in a refspec. To open a pull request against a
-different base, push without opening one and then run `sgw-agent pr create --head <branch> --base <base>`,
-or change the base afterwards with `sgw-agent pr update --base <base>`.
+different base, push without opening one and then run `sgw-agent github pr create --head <branch> --base <base>`,
+or change the base afterwards with `sgw-agent github pr update --base <base>`.
 
 **`refs/pr/` requires `bases` to be unset.** A `refs/pr/` push opens the pull request against the
 default branch, and the relay learns the default branch from the API only after the push. In a
@@ -425,10 +430,10 @@ in projects that use releases. The device flow token already has the `repo` scop
 
 ```bash
 git push origin v0.2.6                                   # the tag must exist upstream first
-sekimore release create --tag v0.2.6                     # GitHub writes the notes from the merged PRs
-sekimore release create --tag v0.2.6 --notes-file NOTES.md --draft
-sekimore release view --tag v0.2.6
-sekimore release list --limit 10
+sekimore github release create --tag v0.2.6              # GitHub writes the notes from the merged PRs
+sekimore github release create --tag v0.2.6 --notes-file NOTES.md --draft
+sekimore github release view --tag v0.2.6
+sekimore github release list --limit 10
 ```
 
 - The tag must already exist upstream, so run this command after pushing the tag. GitHub returns 422 when the tag does not exist.
@@ -438,7 +443,7 @@ sekimore release list --limit 10
   its generated notes after that text.
 - `--title` defaults to the tag name, so a release always has a title. `--prerelease` marks the release as a prerelease.
 - `--draft` creates the release unpublished and leaves publishing to a human. By default, the release is published.
-- `sgw-agent release edit --tag v0.2.6 --draft false` publishes that draft and requires `release:publish`.
+- `sgw-agent github release edit --tag v0.2.6 --draft false` publishes that draft and requires `release:publish`.
   Editing a release that remains a draft (`--title`, `--notes`, `--prerelease`) requires only `release:create`.
 
 ### Exfiltration controls: the 443 upload cap and `https-relay`

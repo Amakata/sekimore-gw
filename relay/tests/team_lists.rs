@@ -933,8 +933,19 @@ async fn a_pr_list_past_the_cap_is_an_error_naming_it_and_exits_1() {
     let f = start_api(project_with_ghe(&["pr:read"]), BootstrapMode::Auto, true).await;
     let cli = agent_cli(&f).await;
     for repo in ["LibOrg/awesome-lib", "ghe.example.com/Org/Repo"] {
-        let (code, out, err) =
-            sgw_agent(&cli, &["pr", "list", "--repo", repo, "--base", "oversized"]).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "github",
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--base",
+                "oversized",
+            ],
+        )
+        .await;
         assert_eq!(code, 1, "{repo}: {err}");
         assert!(out.is_empty(), "{repo}: {out}");
         assert!(
@@ -1037,7 +1048,7 @@ async fn a_panic_in_sgw_agent_is_a_line_and_exit_1() {
         .env("SEKIMORE_RELAYS_FILE", &cli.relays)
         .env_remove("RUST_BACKTRACE")
         .env("SEKIMORE_TEST_AGENT_PANIC", "1")
-        .args(["pr", "list", "--repo", "LibOrg/awesome-lib"]);
+        .args(["github", "pr", "list", "--repo", "LibOrg/awesome-lib"]);
     let out = tokio::task::spawn_blocking(move || c.output().unwrap())
         .await
         .unwrap();

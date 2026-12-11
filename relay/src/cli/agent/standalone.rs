@@ -31,6 +31,10 @@ pub struct AgentCli {
     pub show_unavailable: bool,
     #[command(subcommand)]
     pub cmd: Top,
+    /// #834: the GitHub command typed at the top level (`pr`, not `github pr`), which is
+    /// deprecated. Set by `parse_with`, never by clap.
+    #[arg(skip)]
+    pub top_level_github: Option<String>,
 }
 
 /// `setup` is sgw-agent's own; everything else is the relay's agent command set.
@@ -294,7 +298,12 @@ pub fn parse_with(
         }
         return AgentCli::try_parse_from(short).map(Parsed::Cli);
     }
-    AgentCli::from_arg_matches(&matches).map(Parsed::Cli)
+    let mut cli = AgentCli::from_arg_matches(&matches)?;
+    cli.top_level_github = matches
+        .subcommand_name()
+        .filter(|w| !NOT_GITHUB.contains(w))
+        .map(str::to_string);
+    Ok(Parsed::Cli(cli))
 }
 
 /// #330: the forge relay's first word. Its commands are the CLI's own GitHub ones, so `github`
@@ -302,19 +311,51 @@ pub fn parse_with(
 /// command tree that contains itself.
 const GITHUB: &str = "github";
 
-/// The CLI's own GitHub commands — every first word but the ones that are not about GitHub.
+/// The CLI's own first words that are not about GitHub.
+const NOT_GITHUB: &[&str] = &["setup", "whoami", "guide"];
+
+/// Where the deprecated top-level GitHub commands sit in `--help`: after the sidecars, which
+/// take the order they were added in.
+const DEPRECATED_ORDER: usize = 1000;
+
+/// The CLI's own GitHub commands under `github`. #834: the same words at the top level stay, as
+/// deprecated aliases: listed after everything else and marked so in `--help`.
 fn with_github(cli: clap::Command) -> clap::Command {
     let own: Vec<clap::Command> = cli
         .get_subcommands()
-        .filter(|c| !matches!(c.get_name(), "setup" | "guide" | "whoami"))
+        .filter(|c| !NOT_GITHUB.contains(&c.get_name()))
         .cloned()
         .collect();
-    cli.subcommand(
+    // the commands that stay first, in their order, then `github`
+    let mut cli = NOT_GITHUB.iter().enumerate().fold(cli, |cli, (i, w)| {
+        cli.mut_subcommand(*w, |c| c.display_order(i))
+    });
+    cli = cli.subcommand(
         clap::Command::new(GITHUB)
             .about(t("agent.github"))
+            .display_order(NOT_GITHUB.len())
             .subcommand_required(true)
             .arg_required_else_help(true)
-            .subcommands(own),
+            .subcommands(own.iter().cloned()),
+    );
+    for (i, c) in own.iter().enumerate() {
+        let about = c.get_about().map(|a| a.to_string()).unwrap_or_default();
+        let marked = crate::i18n::tf(
+            "agent.github.deprecated",
+            &[("word", c.get_name()), ("about", &about)],
+        );
+        cli = cli.mut_subcommand(c.get_name(), |c| {
+            c.about(marked).display_order(DEPRECATED_ORDER + i)
+        });
+    }
+    cli
+}
+
+/// #834: the line a top-level GitHub command prints on stderr, once, before it runs. stdout is
+/// left as it was, so a script that reads it does not break.
+pub fn deprecation_notice(word: &str) -> String {
+    format!(
+        "{NAME}: \"{word} …\" at the top level is deprecated and goes away in 0.4.0; use \"{NAME} {GITHUB} {word} …\" (the same command)"
     )
 }
 
@@ -388,7 +429,13 @@ pub fn main() -> i32 {
     // (`sidecars::run`: one request to the relay, then its answer printed). `setup` runs git and
     // ssh tools and keeps the default Rust gives it; see `crate::cli::sigpipe`.
     let (verbose, quiet_on_broken_pipe) = match parse(&argv) {
-        Ok(Parsed::Cli(c)) => (c.verbose, matches!(c.cmd, Top::Agent(_))),
+        Ok(Parsed::Cli(c)) => {
+            // here rather than in run_once, which a refreshed token runs a second time
+            if let Some(word) = &c.top_level_github {
+                eprintln!("{}", deprecation_notice(word));
+            }
+            (c.verbose, matches!(c.cmd, Top::Agent(_)))
+        }
         Ok(Parsed::Sidecar { verbose, .. }) => (verbose, true),
         Err(e) => e.exit(),
     };
@@ -540,14 +587,25 @@ mod tests {
         )
         .unwrap();
         let argv = |s: &str| -> Vec<String> { s.split(' ').map(String::from).collect() };
-        let long = match parse_with(&argv("sgw-agent github pr view --number 3"), &list).unwrap() {
-            Parsed::Cli(c) => format!("{:?}", c.cmd),
-            Parsed::Sidecar { .. } => panic!("github is not a sidecar"),
+        let cli = |s: &str| match parse_with(&argv(s), &list).unwrap() {
+            Parsed::Cli(c) => c,
+            Parsed::Sidecar { .. } => panic!("{s} is not a sidecar"),
         };
+        let long = cli("sgw-agent github pr view --number 3");
+        let short = cli("sgw-agent pr view --number 3");
+        assert_eq!(format!("{:?}", long.cmd), format!("{:?}", short.cmd));
+        let shown = format!("{:?}", long.cmd);
         assert!(
-            long.contains("Pr") && long.contains("View") && long.contains("3"),
-            "{long}"
+            shown.contains("Pr") && shown.contains("View") && shown.contains("3"),
+            "{shown}"
         );
+        // #834: only the top-level form is deprecated
+        assert_eq!(long.top_level_github, None);
+        assert_eq!(short.top_level_github.as_deref(), Some("pr"));
+        let flags_first = cli("sgw-agent --repo Org/Repo -v search is:open");
+        assert_eq!(flags_first.top_level_github.as_deref(), Some("search"));
+        assert_eq!(cli("sgw-agent whoami").top_level_github, None);
+        assert_eq!(cli("sgw-agent guide").top_level_github, None);
         match parse_with(&argv("sgw-agent notes note list"), &list).unwrap() {
             Parsed::Sidecar { call, .. } => {
                 assert_eq!(call.sidecar, "notes");

@@ -78,11 +78,11 @@ pub fn print_pr_diff(resp: &ApiResponse) {
         .unwrap_or(false)
     {
         eprintln!(
-            "-- more of {path}. next: sekimore pr diff --number {number} --path {path} --before {}",
+            "-- more of {path}. next: sgw-agent github pr diff --number {number} --path {path} --before {}",
             u("end")
         );
     } else if let Some(next) = raw.get("next_path").and_then(|v| v.as_str()) {
-        eprintln!("-- next file: sekimore pr diff --number {number} --path {next}");
+        eprintln!("-- next file: sgw-agent github pr diff --number {number} --path {next}");
     }
 }
 
@@ -114,7 +114,7 @@ pub fn print_ci_log(resp: &ApiResponse) {
         .unwrap_or(false)
     {
         eprintln!(
-            "-- more above. next: sekimore ci log --job-id {job_id} --before {start} --window <n>"
+            "-- more above. next: sgw-agent github ci log --job-id {job_id} --before {start} --window <n>"
         );
     }
 }

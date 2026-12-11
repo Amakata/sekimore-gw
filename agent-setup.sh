@@ -140,7 +140,7 @@ SIGNING_EOF
         echo "## sekimore-relay (git and GitHub go through the relay)"
         echo
         echo "In this environment git push, pull requests, CI checks and the GitHub API all go through sekimore-relay. Run \`sgw-agent guide\` before you start working."
-        echo "In short: push to \`HEAD:refs/heads/sekimore/<topic>\` (then \`sgw-agent pr create\`) or to \`HEAD:refs/for/<base>\`. Direct pushes to main, tags, deletions and HTTPS git are refused."
+        echo "In short: push to \`HEAD:refs/heads/sekimore/<topic>\` (then \`sgw-agent github pr create\`) or to \`HEAD:refs/for/<base>\`. Direct pushes to main, tags, deletions and HTTPS git are refused."
         echo "Check your permissions and repositories with \`sgw-agent whoami\`. Denials are printed on stderr as \`sgw-agent: …\`. The operator's credentials are not in this environment; do not try to work around the relay."
         if [ -n "$signing_note" ]; then
           echo "Every commit you push has to be signed, with the operator's key through the gateway. Where \`git config commit.gpgsign\` is true, plain \`git commit\` signs and a refused push is fixed with \`git commit -S --amend --no-edit\`; where it is false, report it to the operator and stop. Never create a key or change the signing settings."
