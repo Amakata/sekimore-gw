@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.13 -->
+<!-- reviewed-up-to: 0.3.2-beta.14 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -74,6 +74,7 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.10 | [0.3.2-beta.11](#032-beta11-sgw-runs-the-plugins-from-its-own-compose-file-prerelease), **everyone: reinstall `sgw`, update, Rebuild, narrow Docker Desktop File sharing; a project that runs Jira / Confluence / Redmine by a hand-written service: `sgw plugin install`** |
 | 0.3.2-beta.11 | [0.3.2-beta.12](#032-beta12-the-host-record-carries-a-count-and-plugins-carry-their-own-rules-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a first start refused for an unrecorded name: `sgw init --reuse-volumes`** |
 | 0.3.2-beta.12 | [0.3.2-beta.13](#032-beta13-lists-page-to-the-end-and-sub-issues-prerelease), **everyone: reinstall `sgw`, update, Rebuild; new CLI flags need the beta.13 gateway** |
+| 0.3.2-beta.13 | [0.3.2-beta.14](#032-beta14-an-unknown-action-in-a-project-wide-sidecar-key-is-refused-prerelease), **only if `relay.project.permissions` names a sidecar action that does not exist: run `sgw check` first** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1642,6 +1643,6 @@ Also from this version:
 - Sub-issue commands need `issue:update` on the parent's repository and on the child's
 - Lists in the relay, the Web UI and `sgw audit` have no count caps; `sgw audit --tail N` shows the last N, `--all` everything
 
-## Unreleased: an unknown action in a project-wide sidecar key is refused
+## 0.3.2-beta.14 an unknown action in a project-wide sidecar key is refused (prerelease)
 
 Before you upgrade, run `sgw check`. A key in `relay.project.permissions` `allow` or `deny` that names a sidecar's resource with an action its kind does not have (`jira:raed`, `jira:attachments`) is now refused when the configuration loads, with the list of valid actions. Until now it was accepted and denied nothing. `sgw restart` refuses such a request before it is approved. Correct the spelling in `config.yml`.

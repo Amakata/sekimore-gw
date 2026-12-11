@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.13 -->
+<!-- reviewed-up-to: 0.3.2-beta.14 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -73,6 +73,7 @@
 | 0.3.2-beta.10 | 下の 0.3.2-beta.11。**全員: `sgw` を入れ直し、update して Rebuild し、Docker Desktop の File sharing を絞る。Jira / Confluence / Redmine を手書きのサービスで動かしているプロジェクト: `sgw plugin install`** |
 | 0.3.2-beta.11 | 下の 0.3.2-beta.12。**全員: `sgw` を入れ直し、update して Rebuild する。名前の記録がなく最初の起動を断られたとき: `sgw init --reuse-volumes`** |
 | 0.3.2-beta.12 | 下の 0.3.2-beta.13。**全員: `sgw` を入れ直し、update して Rebuild する。新しい CLI のフラグは beta.13 のゲートウェイが要る** |
+| 0.3.2-beta.13 | 下の 0.3.2-beta.14。**`relay.project.permissions` に無いサイドカーの操作を書いているときだけ: 先に `sgw check` を実行する** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1510,6 +1511,6 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 - サブ issue のコマンドは、親のリポジトリと子のリポジトリの両方で `issue:update` を要する
 - 関所・Web UI・`sgw audit` の一覧に件数の上限はない。`sgw audit --tail N` は最後の N 件、`--all` は全部
 
-## 未リリース: プロジェクト全体のサイドカーのキーに、無い操作を書くと断る
+## 0.3.2-beta.14 プロジェクト全体のサイドカーのキーに、無い操作を書くと断る（プレリリース）
 
 更新する前に `sgw check` を実行する。`relay.project.permissions` の `allow` / `deny` に、サイドカーの resource と、その種類に無い操作を組にしたキー（`jira:raed`、`jira:attachments`）を書くと、設定を読み込むときに断り、有効な操作の一覧を示す。これまでは受け付けて、何も拒否しなかった。`sgw restart` は、そうした要求を承認の前に断る。`config.yml` の綴りを直す。

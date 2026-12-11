@@ -12,7 +12,9 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
-## Unreleased
+## 0.3.2-beta.14 (2026-12-11)
+
+A prerelease of the 0.3 line. A project-wide sidecar key that names an action its kind does not have is refused when the configuration loads. See UPGRADING (0.3.2-beta.14).
 
 ### Fix
 
