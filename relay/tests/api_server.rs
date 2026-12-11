@@ -2872,8 +2872,9 @@ async fn issue_view_says_when_it_is_really_a_pull_request() {
     assert_eq!(raw["is_pull_request"], true, "#8 is a pull request");
     let msg = resp.message.unwrap_or_default();
     assert!(msg.contains("pull request"), "{msg}");
+    // #834: the github form
     assert!(
-        msg.contains("pr view"),
+        msg.contains("this is a pull request, not an issue: sgw-agent github pr view --number 8"),
         "it should point at the right command: {msg}"
     );
 }

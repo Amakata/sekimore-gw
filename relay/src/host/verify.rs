@@ -2133,7 +2133,13 @@ const API_ERROR_SHOWN: usize = 300;
 /// stderr is read, folded onto one line: the last line of it was `})`, the tail of a JSON body.
 pub fn api_verdict(stderr: &str) -> ApiVerdict {
     use crate::github::TOKEN_REJECTED;
-    let folded = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    // #834: an sgw-agent that ran a top-level form says so first; that line is not the error
+    let folded = stderr
+        .lines()
+        .filter(|l| !crate::cli::agent::standalone::is_deprecation_notice(l))
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
     let rejected = folded.contains(TOKEN_REJECTED) || folded.contains("HTTP 401 (");
     let mut what = folded.as_str();
     // `sgw-agent: denied: …`, the CLI's own name whatever it was called as
@@ -3334,6 +3340,24 @@ mod https_verdict_tests {
                 "sekimore: denied: GET /repos/o/r/pulls: HTTP 403 (Resource not accessible)"
             ),
             ApiVerdict::Refused(_)
+        ));
+    }
+
+    /// #834: the deprecation notice of a top-level form is not taken for the error.
+    #[test]
+    fn the_deprecation_notice_is_not_the_api_error() {
+        let notice = crate::cli::agent::standalone::deprecation_notice("pr");
+        assert_eq!(
+            api_verdict(&format!(
+                "{notice}\nsgw-agent: denied: the secret store is locked; ask a human to run: sgw unlock\n"
+            )),
+            ApiVerdict::Refused(
+                "the secret store is locked; ask a human to run: sgw unlock".into()
+            )
+        );
+        assert!(matches!(
+            api_verdict(&format!("{notice}\n")),
+            ApiVerdict::Unreached(_)
         ));
     }
 

@@ -685,7 +685,13 @@ async fn pr_files_pages_past_three_hundred() {
 
         let (_f, cli) = start(&["Paged/n30"], &["pr:read"], forge).await;
         let (_, out, _) = run(&cli, "Paged/n30", &["pr", "files", "--number", "5"]).await;
-        assert!(out.contains("\n30 files, +30 -30."), "{out}");
+        // #834: the hint names the github form
+        assert!(
+            out.contains(
+                "\n30 files, +30 -30. sgw-agent github pr diff --number 5 --path <path>\n"
+            ),
+            "{out}"
+        );
         assert!(!out.contains(MORE), "{out}");
 
         let (f, cli) = start(&["Paged/n301"], &["pr:read"], forge).await;

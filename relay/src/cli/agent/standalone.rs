@@ -355,8 +355,15 @@ fn with_github(cli: clap::Command) -> clap::Command {
 /// left as it was, so a script that reads it does not break.
 pub fn deprecation_notice(word: &str) -> String {
     format!(
-        "{NAME}: \"{word} …\" at the top level is deprecated and goes away in 0.4.0; use \"{NAME} {GITHUB} {word} …\" (the same command)"
+        "{NAME}: \"{word} …\"{DEPRECATED} 0.4.0; use \"{NAME} {GITHUB} {word} …\" (the same command)"
     )
+}
+
+const DEPRECATED: &str = " at the top level is deprecated and goes away in";
+
+/// Whether a line on stderr is [`deprecation_notice`]'s, for a reader that wants only the error.
+pub fn is_deprecation_notice(line: &str) -> bool {
+    line.starts_with(&format!("{NAME}: \"")) && line.contains(DEPRECATED)
 }
 
 async fn run_once(argv: &[String]) -> i32 {
@@ -643,6 +650,33 @@ mod tests {
         assert!(matches!(
             parse_with(&argv("sgw-agent milestone list"), &none).unwrap(),
             Parsed::Cli(_)
+        ));
+    }
+
+    /// #834: every first word is either one of the CLI's own non-GitHub commands or reachable
+    /// under `github`, so a command added later cannot be left without its long form.
+    #[test]
+    fn every_first_word_is_its_own_or_under_github() {
+        use clap::CommandFactory;
+        let cli = with_github(AgentCli::command());
+        let github = cli.find_subcommand(GITHUB).expect("github");
+        for c in cli.get_subcommands() {
+            let w = c.get_name();
+            if w == GITHUB || w == "help" {
+                continue;
+            }
+            assert!(
+                NOT_GITHUB.contains(&w) || github.find_subcommand(w).is_some(),
+                "{w} is neither in NOT_GITHUB nor under github"
+            );
+        }
+        for w in NOT_GITHUB {
+            assert!(cli.find_subcommand(w).is_some(), "{w}");
+            assert!(github.find_subcommand(w).is_none(), "{w} is not GitHub's");
+        }
+        assert!(is_deprecation_notice(&deprecation_notice("pr")));
+        assert!(!is_deprecation_notice(
+            "sgw-agent: denied: pr:read is not granted"
         ));
     }
 
