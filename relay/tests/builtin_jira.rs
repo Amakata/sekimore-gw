@@ -823,6 +823,8 @@ relay:
       attachment_max: {ATT_MAX}
       {path}
       deployment: {deployment}
+      # #718: the mock answers as fast as it is asked; a command is several calls
+      rate: {{ per_second: 1000, burst: 1000 }}
       credentials: {creds}
   project:
     name: case-jira
