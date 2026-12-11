@@ -1603,11 +1603,14 @@ pub async fn check(path: &Path, timing: bool) -> anyhow::Result<i32> {
     // Whether the configured signing key is actually in that agent. The fingerprint alone says
     // nothing: the observation in #59 was a key that nobody noticed had gone
     if let Some(sk) = &r.relay.signing_key {
+        use crate::git::agent_proxy::KeyState;
         let audit = Arc::new(crate::audit::Audit::disabled());
+        // #859: a `{name}` fingerprint is read from the store, as the gateway reads it
         let agent =
-            crate::git::agent_proxy::SigningAgent::new(sk, sock.clone().unwrap_or_default(), audit);
-        match agent.identity().await {
-            Some(id) => println!(
+            crate::git::agent_proxy::SigningAgent::new(sk, sock.clone().unwrap_or_default(), audit)
+                .with_vars(vars.clone());
+        match agent.state().await {
+            KeyState::Ready(id) => println!(
                 "{}",
                 tf(
                     "op.check.signing_key_ok",
@@ -1620,13 +1623,23 @@ pub async fn check(path: &Path, timing: bool) -> anyhow::Result<i32> {
                     ]
                 )
             ),
-            None => println!(
+            KeyState::NotInAgent(fp) => println!(
                 "{}",
                 tf(
                     "op.check.signing_key_missing",
                     &[
                         ("state", &bad_word(&t("op.check.word.signing_key_missing"))),
-                        ("fingerprint", &sk.fingerprint),
+                        ("fingerprint", &fp),
+                    ]
+                )
+            ),
+            KeyState::Unresolved(e) => println!(
+                "{}",
+                tf(
+                    "op.check.signing_key_unset",
+                    &[
+                        ("state", &bad_word(&t("op.check.word.signing_key_unset"))),
+                        ("error", &e.to_string()),
                     ]
                 )
             ),

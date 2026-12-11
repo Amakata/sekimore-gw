@@ -39,6 +39,7 @@ use tokio::net::{UnixListener, UnixStream};
 use crate::audit::{Actor, Audit};
 use crate::config::SigningKeyConfig;
 use crate::paths;
+use crate::vars::{VarError, Vars};
 
 // Message numbers from PROTOCOL.agent.
 const SSH_AGENT_FAILURE: u8 = 5;
@@ -198,9 +199,34 @@ pub struct SigningIdentity {
     pub public_key: String,
 }
 
+/// Where the key the socket answers for comes from.
+#[derive(Debug, Clone)]
+enum KeyRef {
+    /// Written in config.yml
+    Literal(String),
+    /// #859: `{name}`, a per-person value, read from the secret store as it changes
+    Var(String),
+}
+
+/// What the gateway can say about its signing key right now (whoami, `/bootstrap`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyState {
+    /// The key is in the host agent, and the socket offers it
+    Ready(SigningIdentity),
+    /// The fingerprint is known and the host agent does not hold that key
+    NotInAgent(String),
+    /// #859: `{name}` has no usable value — unset, locked, or not a fingerprint. The socket
+    /// offers nothing until it has one
+    Unresolved(VarError),
+}
+
 /// The filtered agent: a unix socket, a filter, and the host agent behind it.
 pub struct SigningAgent {
-    filter: Filter,
+    /// The one key; the filter is built from it for each request, so a per-person value that
+    /// changes is followed and one that is unset or malformed matches nothing
+    key: KeyRef,
+    namespace: String,
+    vars: Vars,
     socket: PathBuf,
     /// #339: the uid the socket belongs to now. It starts at the configured one (or the one last
     /// reported) and follows what the dev container reports, unless `socket_uid` is set
@@ -225,10 +251,12 @@ const MISSING_KEY_AUDIT_EVERY: Duration = Duration::from_secs(60);
 impl SigningAgent {
     pub fn new(cfg: &SigningKeyConfig, upstream: PathBuf, audit: Arc<Audit>) -> Self {
         SigningAgent {
-            filter: Filter {
-                fingerprint: cfg.fingerprint.trim().to_string(),
-                namespace: cfg.namespace.clone(),
+            key: match cfg.fingerprint_var() {
+                Some(k) => KeyRef::Var(k),
+                None => KeyRef::Literal(cfg.fingerprint.trim().to_string()),
             },
+            namespace: cfg.namespace.clone(),
+            vars: Vars::new(),
             socket: cfg.socket.clone(),
             socket_uid: std::sync::atomic::AtomicU32::new(cfg.socket_uid()),
             follows_dev_uid: cfg.follows_dev_uid(),
@@ -240,8 +268,40 @@ impl SigningAgent {
         }
     }
 
+    /// #859: the per-person values a `{name}` fingerprint is read from; `serve` keeps them current.
+    pub fn with_vars(mut self, vars: Vars) -> Self {
+        self.vars = vars;
+        self
+    }
+
     pub fn socket(&self) -> &Path {
         &self.socket
+    }
+
+    /// The key as config.yml names it — a fingerprint, or `{name}` — for logs and the audit.
+    /// Never a value read from the store.
+    pub fn configured(&self) -> String {
+        match &self.key {
+            KeyRef::Literal(fp) => fp.clone(),
+            KeyRef::Var(k) => format!("{{{k}}}"),
+        }
+    }
+
+    /// The fingerprint the socket answers for now. A `{name}` is read from the store each time
+    /// and checked as a fingerprint; unset, locked or malformed, there is none.
+    pub fn key(&self) -> Result<String, VarError> {
+        match &self.key {
+            KeyRef::Literal(fp) => Ok(fp.clone()),
+            KeyRef::Var(k) => self.vars.fingerprint(k),
+        }
+    }
+
+    /// The boundary for one request: the key as it is now and the namespace.
+    fn filter(&self) -> Result<Filter, VarError> {
+        Ok(Filter {
+            fingerprint: self.key()?,
+            namespace: self.namespace.clone(),
+        })
     }
 
     /// #339: keep the uid the dev container reports in `file`, and start from the one kept there.
@@ -294,10 +354,6 @@ impl SigningAgent {
         Ok(true)
     }
 
-    pub fn fingerprint(&self) -> &str {
-        &self.filter.fingerprint
-    }
-
     /// Bind the socket, 0600 and owned by `socket_uid`.
     ///
     /// 0600 rather than 0666: the volume this sits on is shared, and only the dev container's user
@@ -342,8 +398,8 @@ impl SigningAgent {
         log::info!(
             "signing agent listening on {} (key {}, namespace {}, uid {})",
             self.socket.display(),
-            self.filter.fingerprint,
-            self.filter.namespace,
+            self.configured(),
+            self.namespace,
             self.socket_uid()
         );
         loop {
@@ -363,13 +419,31 @@ impl SigningAgent {
     /// key after the gateway is already up, and a cache would then keep reporting its absence
     /// until the next restart.
     pub async fn identity(&self) -> Option<SigningIdentity> {
-        let (blob, comment) = self.upstream_identity().await.ok()??;
-        Some(SigningIdentity {
-            socket: self.socket.clone(),
-            fingerprint: self.filter.fingerprint.clone(),
-            namespace: self.filter.namespace.clone(),
-            public_key: public_key_line(&blob, &comment)?,
-        })
+        match self.state().await {
+            KeyState::Ready(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// The key's state: in the host agent, not there, or (#859) no usable fingerprint to look
+    /// for. Asked afresh each time, as `identity` is.
+    pub async fn state(&self) -> KeyState {
+        let fp = match self.key() {
+            Ok(fp) => fp,
+            Err(e) => return KeyState::Unresolved(e),
+        };
+        let Some((blob, comment)) = self.upstream_identity(&fp).await.ok().flatten() else {
+            return KeyState::NotInAgent(fp);
+        };
+        match public_key_line(&blob, &comment) {
+            Some(public_key) => KeyState::Ready(SigningIdentity {
+                socket: self.socket.clone(),
+                fingerprint: fp,
+                namespace: self.namespace.clone(),
+                public_key,
+            }),
+            None => KeyState::NotInAgent(fp),
+        }
     }
 
     async fn handle(&self, mut stream: UnixStream) -> io::Result<()> {
@@ -379,8 +453,18 @@ impl SigningAgent {
             let Some(msg) = read_message(&mut stream).await? else {
                 return Ok(());
             };
-            let reply = match self.filter.judge(&msg) {
-                Verdict::Identities => self.answer_identities().await,
+            // #859: the key is read for each request. Without one — a `{name}` unset, locked or
+            // not a fingerprint — nothing is listed and nothing is signed
+            let filter = match self.filter() {
+                Ok(f) => f,
+                Err(e) => {
+                    let reply = self.without_a_key(&msg, &e);
+                    write_message(&mut stream, &reply).await?;
+                    continue;
+                }
+            };
+            let reply = match filter.judge(&msg) {
+                Verdict::Identities => self.answer_identities(&filter.fingerprint).await,
                 Verdict::Sign { namespace } => {
                     let reply = self.forward(&msg).await;
                     // Success and refusal are both recorded: the audit is how anyone finds out
@@ -392,7 +476,7 @@ impl SigningAgent {
                             Actor::Agent,
                             "the host agent refused the signature",
                             &[
-                                ("fingerprint", &self.filter.fingerprint),
+                                ("fingerprint", &filter.fingerprint),
                                 ("namespace", &namespace),
                             ],
                         );
@@ -402,7 +486,7 @@ impl SigningAgent {
                             "signing_agent_signed",
                             Actor::Agent,
                             &[
-                                ("fingerprint", &self.filter.fingerprint),
+                                ("fingerprint", &filter.fingerprint),
                                 ("namespace", &namespace),
                             ],
                         );
@@ -415,7 +499,7 @@ impl SigningAgent {
                         "signing_agent_refused",
                         Actor::Agent,
                         &why,
-                        &[("fingerprint", &self.filter.fingerprint)],
+                        &[("fingerprint", &filter.fingerprint)],
                     );
                     vec![SSH_AGENT_FAILURE]
                 }
@@ -424,9 +508,38 @@ impl SigningAgent {
         }
     }
 
+    /// #859: the answer while there is no key to answer for. A well-formed request-identities
+    /// gets an empty list, as when the host agent lacks the key, so `ssh-add -l` and git say "no
+    /// identities" rather than a broken socket; everything else is refused. Nothing reaches the
+    /// host agent.
+    fn without_a_key(&self, msg: &[u8], e: &VarError) -> Vec<u8> {
+        let why = format!("no signing key to answer for: {e}");
+        let listing = msg == [SSH_AGENTC_REQUEST_IDENTITIES];
+        // A listing is asked on every container start; one line a minute says it. A refused
+        // signature is always worth one
+        if !listing || self.missing_key_audit_due() {
+            self.audit.deny_edge(
+                paths::DEV_SIGNING,
+                "signing_agent_refused",
+                Actor::Agent,
+                &why,
+                &[("fingerprint", &self.configured())],
+            );
+        } else {
+            log::debug!("signing agent: {why}");
+        }
+        if listing {
+            let mut out = vec![SSH_AGENT_IDENTITIES_ANSWER];
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out
+        } else {
+            vec![SSH_AGENT_FAILURE]
+        }
+    }
+
     /// The identities answer dev sees: the configured key if the host agent has it, else none.
-    async fn answer_identities(&self) -> Vec<u8> {
-        match self.upstream_identity().await {
+    async fn answer_identities(&self, fp: &str) -> Vec<u8> {
+        match self.upstream_identity(fp).await {
             Ok(Some((blob, comment))) => {
                 let mut out = vec![SSH_AGENT_IDENTITIES_ANSWER];
                 out.extend_from_slice(&1u32.to_be_bytes());
@@ -445,7 +558,7 @@ impl SigningAgent {
                         "signing_agent_refused",
                         Actor::Agent,
                         why,
-                        &[("fingerprint", &self.filter.fingerprint)],
+                        &[("fingerprint", fp)],
                     );
                 } else {
                     log::debug!("signing agent: {why}");
@@ -477,8 +590,8 @@ impl SigningAgent {
         }
     }
 
-    /// `(key blob, comment)` of the configured fingerprint in the host agent.
-    async fn upstream_identity(&self) -> io::Result<Option<(Vec<u8>, String)>> {
+    /// `(key blob, comment)` of the key with fingerprint `fp` in the host agent.
+    async fn upstream_identity(&self, fp: &str) -> io::Result<Option<(Vec<u8>, String)>> {
         let answer = self.ask_upstream(&[SSH_AGENTC_REQUEST_IDENTITIES]).await?;
         let mut r = Reader::new(&answer);
         if r.u8() != Some(SSH_AGENT_IDENTITIES_ANSWER) {
@@ -493,7 +606,7 @@ impl SigningAgent {
             let (Some(blob), Some(comment)) = (r.string(), r.string()) else {
                 return Err(io::Error::other("a truncated identities answer"));
             };
-            if fingerprint(blob) == self.filter.fingerprint {
+            if fingerprint(blob) == fp {
                 return Ok(Some((
                     blob.to_vec(),
                     String::from_utf8_lossy(comment).into_owned(),

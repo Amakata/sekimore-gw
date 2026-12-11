@@ -873,7 +873,9 @@ pub struct SigningKeyConfig {
     #[serde(default = "d_signing_source")]
     pub source: SigningKeySource,
     /// `SHA256:…` as `ssh-keygen -lf` prints it. Matched against base64(sha256(key blob)) with the
-    /// blob kept opaque, so `sk-*` and certificate-bearing keys work without a special case
+    /// blob kept opaque, so `sk-*` and certificate-bearing keys work without a special case.
+    /// #859: or `{name}`, a per-person value from the secret store (`sgw var set name`), checked
+    /// as a fingerprint each time it is read
     pub fingerprint: String,
     /// The SSHSIG namespace the filter admits. git signs commits and tags under `git`; `file` and
     /// `email` are the other namespaces `ssh-keygen -Y sign` can be asked for, and neither belongs
@@ -1757,7 +1759,43 @@ fn check_command_key(key: &str) -> Result<String, String> {
     }
     Ok(format!("{r}:{a}"))
 }
+/// #59: whether `fp` is a key fingerprint as `ssh-keygen -lf` prints it: `SHA256:` and the 43
+/// characters of unpadded base64 a sha256 digest is, and nothing else. The reason when it is
+/// not, worded to follow the value.
+pub fn check_fingerprint(fp: &str) -> Result<(), String> {
+    let Some(b64) = fp.strip_prefix("SHA256:") else {
+        return Err(
+            "must be the SHA256 form `ssh-keygen -lf <key>.pub` prints, e.g. SHA256:BPnhv9Y0VNYlhPNIiXwzhO9SAdWH9wgtxfOUtvGJko"
+                .to_string(),
+        );
+    };
+    // 32 bytes of sha256 in unpadded base64 is exactly 43 characters; anything else is a
+    // truncated paste, and a prefix match would then accept a key nobody chose
+    if b64.len() != 43
+        || !b64
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    {
+        return Err(
+            "is not 43 characters of base64 after SHA256: (that is what a sha256 digest is); copy the whole line from `ssh-keygen -lf <key>.pub`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 impl SigningKeyConfig {
+    /// #859: the per-person value the fingerprint is, when it is written as one `{name}` and
+    /// nothing else. config.yml is shared; the key is each person's.
+    pub fn fingerprint_var(&self) -> Option<String> {
+        let key = self
+            .fingerprint
+            .trim()
+            .strip_prefix('{')?
+            .strip_suffix('}')?;
+        crate::vars::valid_key(key).then(|| key.to_string())
+    }
+
     /// Everything that can be decided without talking to the agent.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let bad = |m: String| ConfigError::Invalid(format!("relay.signing_key: {m}"));
@@ -1768,21 +1806,14 @@ impl SigningKeyConfig {
             ));
         }
         let fp = self.fingerprint.trim();
-        let Some(b64) = fp.strip_prefix("SHA256:") else {
-            return Err(bad(format!(
-                "fingerprint {fp:?} must be the SHA256 form `ssh-keygen -lf <key>.pub` prints, e.g. SHA256:BPnhv9Y0VNYlhPNIiXwzhO9SAdWH9wgtxfOUtvGJko"
-            )));
-        };
-        // 32 bytes of sha256 in unpadded base64 is exactly 43 characters; anything else is a
-        // truncated paste, and a prefix match would then accept a key nobody chose
-        if b64.len() != 43
-            || !b64
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
-        {
-            return Err(bad(format!(
-                "fingerprint {fp:?} is not 43 characters of base64 after SHA256: (that is what a sha256 digest is); copy the whole line from `ssh-keygen -lf <key>.pub`"
-            )));
+        // #859: a `{name}` is checked as a fingerprint each time its value is read
+        if self.fingerprint_var().is_none() {
+            if fp.contains(['{', '}']) {
+                return Err(bad(format!(
+                    "fingerprint {fp:?} must be a fingerprint, or one {{name}} and nothing else: \"{{signing_key}}\", filled in from sgw var set signing_key"
+                )));
+            }
+            check_fingerprint(fp).map_err(|e| bad(format!("fingerprint {fp:?} {e}")))?;
         }
         if self.namespace.is_empty() || self.namespace.bytes().any(|c| !(0x21..=0x7e).contains(&c))
         {
@@ -2938,8 +2969,8 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// #334: the per-person values the config refers to (`{name}` in ssh_options and the proxy
-    /// credential), each once.
+    /// #334: the per-person values the config refers to (`{name}` in ssh_options, the proxy
+    /// credential, the signing key's fingerprint and the command sidecars' credentials), each once.
     pub fn var_refs(&self) -> Vec<String> {
         let mut out = crate::vars::refs(self.upstreams.iter().flat_map(|u| u.ssh_options.iter()));
         // and the proxy credential's, when `upstream_proxy_username` / `_password` name one
@@ -2950,6 +2981,17 @@ impl Resolved {
                         out.push(k);
                     }
                 }
+            }
+        }
+        // #859: and the signing key's fingerprint, when it is one
+        if let Some(k) = self
+            .relay
+            .signing_key
+            .as_ref()
+            .and_then(SigningKeyConfig::fingerprint_var)
+        {
+            if !out.contains(&k) {
+                out.push(k);
             }
         }
         // #366: and every command sidecar's credentials

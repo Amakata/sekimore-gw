@@ -132,6 +132,8 @@ pub enum VarError {
     Unfit(String),
     /// The option the substitution produced fails the ordinary ssh option check
     Invalid(String, String),
+    /// #859: the value is not a key fingerprint (`SHA256:` and 43 characters of base64)
+    NotFingerprint(String),
 }
 
 impl fmt::Display for VarError {
@@ -155,6 +157,11 @@ impl fmt::Display for VarError {
             VarError::Invalid(k, why) => write!(
                 f,
                 "with the value of {{{k}}} filled in, the ssh option {why}; fix it with sgw var set {k}"
+            ),
+            // Not the value: it came from the store, and a mis-paste may be anything
+            VarError::NotFingerprint(k) => write!(
+                f,
+                "the value of {{{k}}} is not a key fingerprint: it must be the SHA256:… that `ssh-keygen -lf <key>.pub` prints, and nothing else; fix it on the host running docker: sgw var set {k}"
             ),
         }
     }
@@ -230,6 +237,25 @@ impl Vars {
                 .map_err(|e| VarError::Invalid(k.clone(), e))?;
         }
         Ok(filled)
+    }
+}
+
+impl Vars {
+    /// #859: the key fingerprint `key` holds, checked as one. Whitespace around it (a pasted
+    /// line's newline) is dropped; anything else that is not exactly a fingerprint is an error, so
+    /// a bad value matches no key rather than some other one.
+    pub fn fingerprint(&self, key: &str) -> Result<String, VarError> {
+        match self.state(key) {
+            State::Set(v) => {
+                let v = v.trim();
+                crate::config::check_fingerprint(v)
+                    .map(|()| v.to_string())
+                    .map_err(|_| VarError::NotFingerprint(key.to_string()))
+            }
+            State::Missing => Err(VarError::Missing(key.to_string())),
+            State::Locked => Err(VarError::Locked(key.to_string())),
+            State::Unavailable(why) => Err(VarError::Unavailable(key.to_string(), why)),
+        }
     }
 }
 
