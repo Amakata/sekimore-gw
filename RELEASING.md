@@ -23,21 +23,39 @@ of the same tag) and, later, the `sgw` binaries. One version number, `relay/Carg
    `relay/src/host/history.rs`: the approvals' baseline and `sgw update --migrate` read a project
    that release wrote by it. `history.rs`'s tests fail until every 0.3 release in the changelog
    but the new one is there
-4. Open the release pull request. Its CI builds what the tag will build: `base.yml` builds the gateway
-   image of that commit and the base image against it, on each Debian (bookworm, trixie), and runs
-   `base/tests/test_image.sh` on each, and
-   `preview.yml` builds the arm64 gateway image — so a COPY that names a path that moved fails
-   here, not after the tag. No local image build is needed; to look at one anyway:
-   `docker build -t sekimore-gw:X.Y.Z-local .`
-5. Merge it, tag the merge commit (signed) and push the tag.
-   `docker-publish.yml` builds the gateway image, then the base image on both Debians, then the `sgw` binaries
-   (macOS arm64, Linux x86_64 / arm64), and creates a **draft** Release with the binaries,
-   their sha256 files and `install.sh` attached
-6. Publish the Release with the changelog's bullets as its notes:
+4. Run the checks that read what a release pull request changes, then open it:
+   ```
+   (cd tools && cargo test --locked)                       # pins, changelog, UPGRADING, release tags
+   (cd relay && cargo test --locked --features host --lib host::)   # history: RELEASES, compose files
+   ```
+5. A prerelease (`vX.Y.Z-pre`) whose pull request changes only what steps 1–3 name (versions,
+   pins, changelogs, UPGRADING, history): merge it once those pass, without waiting for its CI.
+   A release (it moves `X.Y`, `X`, `latest`), or a pull request with anything else in it: wait for
+   its CI, as for any pull request. Tag the merge commit (signed) and push the tag.
+   - The push of the merge commit runs the whole CI (`relay.yml`, `base.yml`, `preview.yml`,
+     `tools.yml`, `base-tests.yml`) on the very commit the tag names, beside the tag's build.
+     `base.yml` builds the gateway and the base on both Debians and runs `base/tests/test_image.sh`.
+   - `docker-publish.yml` builds the gateway image, then the base image on both Debians, then the `sgw` binaries
+     (macOS arm64, Linux x86_64 / arm64), and creates a **draft** Release with the binaries,
+     their sha256 files and `install.sh` attached
+6. Wait until every run on the tag's commit is green: the tag's and the merge commit's.
+   ```
+   sekimore github ci runs --repo Amakata/sekimore-gw --ref vX.Y.Z
+   ```
+   Then publish the Release with the changelog's bullets as its notes:
    ```
    sekimore github release edit --repo Amakata/sekimore-gw --tag vX.Y.Z --notes="- …" --draft false
    ```
-   (`release create` would collide with the draft the workflow made)
+   (`release create` would collide with the draft the workflow made). A red run: fix it and release
+   the next version; the draft stays a draft, but the images of this version are already on GHCR.
+
+Why a prerelease's pull request does not wait for its CI: it took about 10 minutes (Release
+0.3.2-beta.13, PR #836: the relay's tests), in series before the tag's 12. The same CI runs on the
+merge commit in parallel with the tag, and the Release is published only after both. What moves
+earlier is the image: the tag pushes `X.Y.Z-pre` to GHCR before the merge commit's CI has finished,
+so a failure there leaves that tag published without a Release (no floating tag moves for a
+prerelease). Before, the same was true of anything only the tag's build found. A release waits,
+because there the same failure would move `latest`.
 
 ## Two lines: 0.2 on `main`, 0.3 on `next`
 
