@@ -209,6 +209,8 @@ macro_rules! passthrough {
                 owned: bool,
                 #[arg(long, conflicts_with_all = ["notes", "owned", "to", "force"], help = t("sgw.cmd.update.migrate"))]
                 migrate: bool,
+                #[arg(long, requires = "migrate", help = t("sgw.cmd.update.show"))]
+                show: bool,
                 #[arg(long, help = t("sgw.cmd.update.yes"))]
                 yes: bool,
                 #[arg(long, help = t("sgw.cmd.update.force"))]
@@ -580,6 +582,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             notes,
             owned,
             migrate,
+            show,
             yes,
             force,
             accept_local,
@@ -592,7 +595,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             use super::update::{Mode, Options, To};
             // #741: the project's edits to sgw's files, into its own files
             if migrate {
-                return super::migrate::run(&docker, &proj, apply);
+                return super::migrate::run(&docker, &proj, apply, show);
             }
             let since = since.map(|s| s.strip_prefix('v').unwrap_or(&s).to_string());
             if let Some(s) = since

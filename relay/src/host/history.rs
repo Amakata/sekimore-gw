@@ -64,6 +64,16 @@ pub fn compose_template(version: &str, path: &str) -> Option<&'static str> {
     }
 }
 
+/// The compose file at `path` as each release shipped it, and as this version has it: what
+/// `--migrate` reads to tell sgw's own keys (#840).
+pub fn shipped(path: &str) -> impl Iterator<Item = &'static str> + '_ {
+    std::iter::once(super::templates::template_of(path)).chain(
+        RELEASES
+            .iter()
+            .filter_map(move |(v, ..)| compose_template(v, path)),
+    )
+}
+
 /// The compose file at `path` as the template the project was given had it: the release
 /// sgw.toml's `template` names (this version's template when it is this version), when the sha
 /// recorded for the file is that release's, as written or with the pins moved (as
