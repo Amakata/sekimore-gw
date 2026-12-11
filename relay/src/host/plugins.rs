@@ -254,6 +254,33 @@ pub fn configured_builtins(config_yml: &str) -> Vec<Configured> {
         .collect()
 }
 
+/// #835: the sidecars `relay.sidecars` writes with `builtin: <kind>` (the spelling `plugin:`
+/// replaces; gone in 0.4.0), as `(name, kind)`. One with both keys is the gateway's to refuse.
+pub fn builtin_spelled(config_yml: &str) -> Vec<(String, String)> {
+    let Ok(v) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(config_yml) else {
+        return Vec::new();
+    };
+    v.get("relay")
+        .and_then(|r| r.get("sidecars"))
+        .and_then(|s| s.as_mapping())
+        .into_iter()
+        .flatten()
+        .filter(|(_, v)| v.get("plugin").is_none())
+        .filter_map(|(k, v)| {
+            Some((
+                k.as_str()?.to_string(),
+                v.get("builtin")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// #835: the lines under `relay.sidecars` that replace a `builtin: <kind>` sidecar `name`
+/// (socket and resources left to the plugin's defaults), as `install` prints them.
+pub fn plugin_lines(kind: &str, name: &str) -> String {
+    format!("    {name}:\n      plugin: {kind}")
+}
+
 /// The services of a compose file that run a built-in by hand (`sekimore-relay sidecar <kind>`),
 /// as `(service, kind)`: what docs before #743 had people write, and what `sgw update --migrate`
 /// moved into compose.local.yml.
@@ -311,26 +338,33 @@ fn install_cmd(kind: &str, name: &str) -> String {
 
 /// What the project's files say about its plugins that the operator should act on: a built-in
 /// sidecar in config.yml no plugin runs (a service written by hand before #743, which `sgw
-/// update` took out of sgw's files), one compose.local.yml runs by hand, and a configured
-/// socket that is not where the installed plugin listens. Said by `sgw recreate`, `check`,
-/// `verify` and `plugin list`.
+/// update` took out of sgw's files), one compose.local.yml or the relay file runs by hand, a
+/// configured socket that is not where the installed plugin listens, and `builtin:` where
+/// `plugin:` replaces it (#835: a service by hand and `builtin:` are deprecated). Said by
+/// `sgw recreate`, `check`, `verify` and `plugin list`.
 pub fn warnings(root: &Path) -> Vec<String> {
     let toml = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
         .map(|t| SgwToml::parse(&t))
         .unwrap_or_default();
     let config = std::fs::read_to_string(root.join(CONFIG_YML)).unwrap_or_default();
-    let local = std::fs::read_to_string(root.join(super::local::COMPOSE_LOCAL)).unwrap_or_default();
-    // the names come from files dev can write, and go to the operator's terminal: only those
-    // the gateway takes as a sidecar's (`sekimore-<word>`), and the socket escaped
-    let by_hand: Vec<(String, String)> = hand_written(&local)
-        .into_iter()
-        .filter(|(s, _)| {
-            s.strip_prefix("sekimore-")
-                .is_some_and(crate::config::valid_word)
-        })
-        .collect();
+    // #835: compose.local.yml, and sgw's relay file, where a project from before #743 may
+    // still run one (the docs had people write the built-ins there). The names come from files
+    // dev can write, and go to the operator's terminal: only those the gateway takes as a
+    // sidecar's (`sekimore-<word>`), and the socket escaped
+    let mut by_hand: Vec<(&str, String, String)> = Vec::new();
+    for file in [super::local::COMPOSE_LOCAL, RELAY_FILE] {
+        let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+        for (service, kind) in hand_written(&text) {
+            let usable = service
+                .strip_prefix("sekimore-")
+                .is_some_and(crate::config::valid_word);
+            if usable && !by_hand.iter().any(|(_, s, _)| *s == service) {
+                by_hand.push((file, service, kind));
+            }
+        }
+    }
     let mut out = Vec::new();
-    for (service, kind) in &by_hand {
+    for (file, service, kind) in &by_hand {
         let name = service.strip_prefix("sekimore-").unwrap_or(service);
         if !installable_as(kind, name) {
             out.push(tf("sgw.plugin.w_rename", &[("name", name), ("kind", kind)]));
@@ -339,7 +373,7 @@ pub fn warnings(root: &Path) -> Vec<String> {
         out.push(tf(
             "sgw.plugin.w_by_hand",
             &[
-                ("file", super::local::COMPOSE_LOCAL),
+                ("file", file),
                 ("service", service),
                 ("kind", kind),
                 ("cmd", &install_cmd(kind, name)),
@@ -356,7 +390,7 @@ pub fn warnings(root: &Path) -> Vec<String> {
             None => {
                 if by_hand
                     .iter()
-                    .any(|(s, _)| *s == super::docker::sidecar_service(&c.name))
+                    .any(|(_, s, _)| *s == super::docker::sidecar_service(&c.name))
                 {
                     continue;
                 }
@@ -391,8 +425,35 @@ pub fn warnings(root: &Path) -> Vec<String> {
             }
         }
     }
+    // #835: `builtin:` is deprecated, gone in 0.4.0. Said only where the gateway the project
+    // runs reads `plugin:` (`install` tells an older one `builtin:`). A name `install` does not
+    // take is not given the lines: they would not load until it is renamed, as said above
+    if reads_plugin_key(&gateway_pin(root, &toml)) {
+        for (name, kind) in builtin_spelled(&config) {
+            if !kinds().contains(&kind.as_str()) || !installable_as(&kind, &name) {
+                continue;
+            }
+            let key = if name == kind {
+                "sgw.plugin.w_builtin"
+            } else {
+                "sgw.plugin.w_builtin_renamed"
+            };
+            out.push(tf(
+                key,
+                &[
+                    ("name", &name),
+                    ("kind", &kind),
+                    ("socket", &socket_of(&name)),
+                    ("lines", &plugin_lines(&kind, &name)),
+                ],
+            ));
+        }
+    }
     out
 }
+
+/// sgw's relay file, under the project's root
+const RELAY_FILE: &str = ".devcontainer/docker-compose.relay.yml";
 
 /// The plugins sgw writes the file from in `update` (#743): sgw.toml's, and those installed on
 /// this host that it no longer lists. An sgw from before #740 drops `[plugins]` when it rewrites

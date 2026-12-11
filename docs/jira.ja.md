@@ -1,6 +1,6 @@
 # Jira サイドカー
 
-組み込みのコマンドサイドカー（#651）。エージェントは `config.yml` が名指しする Jira プロジェクトの課題を、関所を通して読み書きする。Jira Cloud と Jira Data Center に対応。**0.3.x では試験的な機能。** `relay.sidecars.<name>` に `plugin: jira` を書かない限り動かない（古い書き方の `builtin: jira` も読む）。
+組み込みのコマンドサイドカー（#651）。エージェントは `config.yml` が名指しする Jira プロジェクトの課題を、関所を通して読み書きする。Jira Cloud と Jira Data Center に対応。**0.3.x では試験的な機能。** `relay.sidecars.<name>` に `plugin: jira` を書かない限り動かない。古い書き方の `builtin: jira` も 0.3.x では読むが、**非推奨で 0.4.0 で廃止**。`docker-compose.relay.yml` や `compose.local.yml` に手で書いた Jira のサービスも同じ（`sgw plugin install jira` を使う）。`sgw check` と `sgw verify` はどちらも警告し、代わりに書くものを示す。
 
 プロトコルと関所が確かめること: [sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars)（英語）
 

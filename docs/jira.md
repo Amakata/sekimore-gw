@@ -2,8 +2,10 @@
 
 A built-in command sidecar (#651): the agent reads and writes Jira issues in the Jira projects
 `config.yml` names, through the gateway. Jira Cloud and Jira Data Center. **Experimental in 0.3.x.**
-Off unless `relay.sidecars.<name>` has `plugin: jira` (`builtin: jira`, its older spelling, still
-works).
+Off unless `relay.sidecars.<name>` has `plugin: jira`. `builtin: jira`, its older spelling, still
+works in 0.3.x but is **deprecated and removed in 0.4.0**; so is a Jira service written by hand
+into `docker-compose.relay.yml` or `compose.local.yml` (use `sgw plugin install jira`). `sgw check`
+and `sgw verify` warn about both and print what to write instead.
 
 The protocol and what the gateway checks: [sidecar-protocol.md](sidecar-protocol.md#built-in-sidecars).
 
