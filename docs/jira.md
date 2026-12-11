@@ -245,6 +245,20 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   `!` too; only ASCII spaces between words). On a Cloud `--next` page, the fields the agent
   chose (`--jql`, `--field`), sealed in the token, are checked again against the target as it
   is now; a token from before this check is refused.
+- `issue search --jql`: a status, priority, issue type or resolution quoted by the name Jira
+  shows in the account's language (`status = "<translated name>"`) is sent as its id (#843), as
+  `--status` and the other filters already are: Data Center's JQL matches only the untranslated
+  name or the id (a translated name is "not a value of the field 'status'"). This holds for `=`,
+  `!=`, `IN`, `NOT IN`, `WAS`, `WAS IN` and `CHANGED FROM` / `TO`; a name of several entries (two
+  workflows' statuses of one name) goes as all their ids (`=` as `in (…)`). Only the values the
+  target reads are looked up, so a status only a hidden issue type has goes as written. Left as
+  written: an untranslated name, an id, a bare word, a value with a backslash, other operators
+  and fields. A line before `more:` says what went by id. The values are read only when the query
+  quotes one; a name Jira gives no untranslated name beside (Data Center's statuses, priorities,
+  resolutions) is taken as translated unless the account's `locale` is English (as remembered;
+  to check on a real instance, with ids in `WAS` and `CHANGED`). Where Jira does not list a kind
+  (a 403 for `/resolution`), its values go as written; where `/myself` does not answer, the
+  account is taken as not English. A query that grows past 32 KiB when written so is refused.
 - `issue update --set` and `issue create --set` take a custom field by the name Jira shows as well
   as by its id (`--set "Story Points=5"`); the field must be in `fields`, by id. A name for a field
   `fields` does not allow is refused in the same words whether Jira has one or not; a name two
@@ -505,6 +519,8 @@ With `path` set (Data Center only; `path: /jira`), every call below goes under i
 | A target's project and issue types (`sgw check`; a call whose target names types; `--type`) | `GET /rest/api/3/project/{key}` (`issueTypes`: `id`, `name`, `untranslatedName`) | `GET /rest/api/2/project/{key}` |
 | `--status` | `GET /rest/api/3/project/{key}/statuses` (per issue type: `statuses`: `id`, `name`, `untranslatedName`) | the same on `/2` |
 | `--priority` | `GET /rest/api/3/priority` (`id`, `name`) | the same on `/2` |
+| A resolution quoted in `--jql` (#843) | `GET /rest/api/3/resolution` (`id`, `name`) | the same on `/2` |
+| A name in `--jql` with no untranslated name beside (#843) | `GET /rest/api/3/myself` (`locale`) | the same on `/2` |
 | `--version` | `GET /rest/api/3/project/{key}/versions` (`id`, `name`) | the same on `/2` |
 | `meta --kind component` | `GET /rest/api/3/project/{key}/components` (`id`, `name`) | the same on `/2` |
 | Rich-text custom fields (`update` of a `customfield_…`) | `GET /rest/api/3/field` (`schema.custom` `…:textarea`: sent in ADF) | not used |

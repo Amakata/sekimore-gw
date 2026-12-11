@@ -112,32 +112,65 @@ struct Jira {
     download_redirect: Option<String>,
     /// #685 review: issue keys Jira answers 403 for, as for an issue the account may not see
     forbidden: Vec<String>,
+    /// #843 review: `/resolution` and `/myself` answer 403
+    resolution_fails: bool,
+    myself_fails: bool,
 }
 
 /// #694 review: a quoted name in JQL as Jira takes it (as remembered): its untranslated name; any
-/// other is the query's 400
+/// other is the query's 400. #843: as seen on a Data Center instance with a Japanese display
+/// ("値 '…' はフィールド 'status' に存在しません。"), in every clause on these fields: `=`, `!=`,
+/// `in`, `not in`, `was`, `changed to` — each quoted value up to the next `AND`, `OR` or `)`
 fn quoted_names_known(jql: &str) -> Result<(), String> {
-    let known: [(&str, &[&str]); 4] = [
+    let known: [(&str, &[&str]); 6] = [
         ("status", &["open", "in progress", "done", "review"]),
         ("priority", &["high", "medium", "low"]),
         ("fixVersion", &["1.0", "リリース2"]),
         ("issuetype", &["task", "bug", "epic", "story"]),
+        ("type", &["task", "bug", "epic", "story"]),
+        ("resolution", &["fixed", "won't do"]),
     ];
     for (field, names) in known {
-        let pat = format!("{field} = \"");
         let mut rest = jql;
-        while let Some(at) = rest.find(&pat) {
-            rest = &rest[at + pat.len()..];
-            let end = rest.find('"').unwrap_or(rest.len());
-            let v = rest[..end].to_lowercase();
-            if !names.contains(&v.as_str()) {
-                return Err(format!(
-                    "The value '{v}' does not exist for the field '{field}'."
-                ));
+        while let Some(at) = rest.find(field) {
+            let before = jql.len() - rest.len() + at;
+            rest = &rest[at + field.len()..];
+            let word = jql[..before]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_')
+                && rest.starts_with(' ');
+            if !word {
+                continue;
+            }
+            let clause = [" AND ", " OR ", " ORDER BY ", "||", "&&", ")"]
+                .iter()
+                .filter_map(|w| rest.find(w))
+                .min()
+                .map_or(rest, |end| &rest[..end]);
+            for v in clause.split('"').skip(1).step_by(2) {
+                let v = v.to_lowercase();
+                if !names.contains(&v.as_str()) {
+                    return Err(format!(
+                        "The value '{v}' does not exist for the field '{field}'."
+                    ));
+                }
             }
         }
     }
     Ok(())
+}
+
+/// #843: Jira's resolutions (id, shown name), as the mock's language names them; no
+/// untranslated name (as remembered)
+fn resolutions(localized: bool) -> Vec<Value> {
+    [
+        ("10000", "修正済み", "Fixed"),
+        ("10001", "対応しない", "Won't Do"),
+    ]
+    .iter()
+    .map(|(id, ja, en)| json!({"id": id, "name": if localized { *ja } else { *en }}))
+    .collect()
 }
 
 /// #694: the statuses (id, shown name, untranslated name), as the mock's language names them
@@ -403,6 +436,13 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             )
         }
         ("GET", ["priority"]) => (200, Value::Array(priority_list(j))),
+        ("GET", ["resolution"]) if j.resolution_fails => {
+            (403, json!({"errorMessages": ["Forbidden"], "errors": {}}))
+        }
+        ("GET", ["myself"]) if j.myself_fails => {
+            (403, json!({"errorMessages": ["Forbidden"], "errors": {}}))
+        }
+        ("GET", ["resolution"]) => (200, Value::Array(resolutions(j.localized))),
         ("GET", ["field"]) if j.field_list_fails => (
             500,
             json!({"errorMessages": ["Internal server error"], "errors": {}}),
@@ -416,10 +456,14 @@ fn answer(j: &mut Jira, method: &Method, path: &str, body: &Value, cloud: bool) 
             list.extend(j.field_list.iter().cloned());
             (200, Value::Array(list))
         }
-        ("GET", ["myself"]) if cloud => (200, json!({"displayName": "Bot", "accountId": "a1"})),
+        // #843: the account's language as `locale` (as remembered)
+        ("GET", ["myself"]) if cloud => (
+            200,
+            json!({"displayName": "Bot", "accountId": "a1", "locale": if j.localized { "ja_JP" } else { "en_US" }}),
+        ),
         ("GET", ["myself"]) => (
             200,
-            json!({"displayName": "Bot", "name": "bot", "key": "JIRAUSER1"}),
+            json!({"displayName": "Bot", "name": "bot", "key": "JIRAUSER1", "locale": if j.localized { "ja_JP" } else { "en_US" }}),
         ),
         // #720: the lookup of the issues custom fields name, by key: those asked for, whatever
         // else the query says (the sidecar holds each to the target itself); before the pages,
@@ -3926,6 +3970,203 @@ async fn filters_take_ids_and_refuse_those_the_target_does_not_read() {
             "{err}"
         );
         assert_eq!(searches(&r), before);
+    }
+}
+
+/// #843: on a Japanese display, `issue search --jql` with a status, priority, issue type or
+/// resolution quoted by its translated name sends its id (Data Center's JQL refuses the name),
+/// in `=`, `!=`, `in`, `not in`, `was`, `changed to`, and says so on a line before `more:`; an
+/// untranslated name, an id, a bare word and another field's value go as written, and so does
+/// a name only a type the target does not read has (no id of it is told). A query that names
+/// no value by a name reads no values.
+#[tokio::test]
+async fn a_translated_name_in_jql_is_sent_by_id() {
+    for cloud in [true, false] {
+        let r = localized(cloud).await;
+        let cli = cli_for(&r).await;
+        let search = |jql: &'static str| {
+            let cli = &cli;
+            async move {
+                sgw_agent(
+                    cli,
+                    &[
+                        "jira", "issue", "search", "--target", "ops-meta", "--jql", jql,
+                    ],
+                )
+                .await
+            }
+        };
+        let (code, out, err) = search(
+            r#"status = "オープン" AND priority in ("高", "Low") AND status was not "進行中" AND status changed to "完了" AND resolution != "修正済み" AND type not in ("タスク") AND summary ~ "オープン""#,
+        )
+        .await;
+        assert_eq!(code, 0, "cloud {cloud}: {err}");
+        assert!(
+            last_jql(&r).contains(r#" AND (status = 1 AND priority in (2, "Low") AND status was not 3 AND status changed to 10001 AND resolution != 10000 AND type not in (10001) AND summary ~ "オープン") ORDER BY "#),
+            "cloud {cloud}: {}",
+            last_jql(&r)
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        let n = lines.len();
+        assert_eq!(
+            lines[n - 2],
+            r#"--jql: sent by id (Jira matches these names only by id): status "オープン" as 1; priority "高" as 2; status "進行中" as 3; status "完了" as 10001; resolution "修正済み" as 10000; issuetype "タスク" as 10001"#,
+            "cloud {cloud}: {out}"
+        );
+        assert!(lines[n - 1].starts_with("more: --next "), "{out}");
+
+        // as written: an untranslated name, an id, a bare word; no line about it
+        let (code, out, err) =
+            search(r#"status in ("Open", 3) AND priority = "high" AND status != Done"#).await;
+        assert_eq!(code, 0, "cloud {cloud}: {err}");
+        assert!(
+            last_jql(&r).contains(
+                r#" AND (status in ("Open", 3) AND priority = "high" AND status != Done) ORDER BY "#
+            ),
+            "{}",
+            last_jql(&r)
+        );
+        assert!(!out.contains("--jql: sent by id"), "{out}");
+
+        // レビュー is only Bug's, which ops-meta does not read: sent as written, and Jira's
+        // refusal is the answer; its id (5) is not told
+        let (code, out, err) = search(r#"status = "レビュー""#).await;
+        assert_ne!(code, 0, "cloud {cloud}: {out}");
+        assert!(err.contains("Jira refused the query (400)"), "{err}");
+        assert!(
+            last_jql(&r).contains(r#" AND (status = "レビュー") ORDER BY "#),
+            "{}",
+            last_jql(&r)
+        );
+        assert!(!format!("{out}{err}").contains('5'), "{out}{err}");
+
+        // a query that names no value by a name reads no values
+        let values_read = |r: &Run| {
+            seen(r)
+                .iter()
+                .filter(|s| {
+                    s.path.contains("/statuses")
+                        || s.path.contains("/priority")
+                        || s.path.contains("/resolution")
+                })
+                .count()
+        };
+        let before = values_read(&r);
+        let (code, _, err) = search("status = 1 AND summary ~ \"完了\" ORDER BY priority").await;
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(values_read(&r), before);
+    }
+
+    // an account that reads Jira in English: Data Center's statuses and the priorities, which
+    // have no untranslated name beside, are named by it already, and go as written
+    for cloud in [true, false] {
+        let r = start_with(cloud, None, ID_TARGETS).await;
+        let cli = cli_for(&r).await;
+        let (code, out, err) = sgw_agent(
+            &cli,
+            &[
+                "jira",
+                "issue",
+                "search",
+                "--target",
+                "ops-meta",
+                "--jql",
+                r#"status = "Open" AND priority in ("Low") AND resolution = "Fixed""#,
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "cloud {cloud}: {err}");
+        assert!(
+            last_jql(&r).contains(
+                r#" AND (status = "Open" AND priority in ("Low") AND resolution = "Fixed") ORDER BY "#
+            ),
+            "cloud {cloud}: {}",
+            last_jql(&r)
+        );
+        assert!(!out.contains("--jql: sent by id"), "{out}");
+    }
+}
+
+/// #843 review: on a Japanese display, values written without spaces are sent apart from the words
+/// beside them, and a value named twice is told once; where Jira does not list a kind
+/// (`/resolution` 403) its values go as written, and where it does not say the account's language
+/// (`/myself` 403) a name goes by id; the search is not failed for either. `/myself` is asked once a
+/// search, with `--updated-by me` too.
+#[tokio::test]
+async fn jql_by_id_is_spaced_best_effort_and_asks_myself_once() {
+    for cloud in [true, false] {
+        let r = localized(cloud).await;
+        let cli = cli_for(&r).await;
+        let search = |args: &'static [&'static str]| {
+            let cli = &cli;
+            async move {
+                let mut all = vec!["jira", "issue", "search", "--target", "ops-meta"];
+                all.extend_from_slice(args);
+                sgw_agent(cli, &all).await
+            }
+        };
+        let (code, out, err) = search(&[
+            "--jql",
+            r#"status="オープン"AND priority!="高" OR status in"オープン""#,
+        ])
+        .await;
+        assert_eq!(code, 0, "cloud {cloud}: {err}");
+        assert!(
+            last_jql(&r).contains(r#" AND (status= 1 AND priority!= 2 OR status in 1) ORDER BY "#),
+            "cloud {cloud}: {}",
+            last_jql(&r)
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[lines.len() - 2],
+            r#"--jql: sent by id (Jira matches these names only by id): status "オープン" as 1; priority "高" as 2"#,
+            "cloud {cloud}: {out}"
+        );
+
+        // `/myself` once, for the language and for `--updated-by me`
+        let myself = |r: &Run| {
+            seen(r)
+                .iter()
+                .filter(|s| s.path.ends_with("/myself"))
+                .count()
+        };
+        let before = myself(&r);
+        let (code, _, err) = search(&["--jql", r#"priority = "高""#, "--updated-by", "me"]).await;
+        assert_eq!(code, 0, "cloud {cloud}: {err}");
+        assert_eq!(myself(&r), before + 1, "cloud {cloud}");
+        assert!(
+            last_jql(&r).contains(r#"(priority = 2)"#),
+            "cloud {cloud}: {}",
+            last_jql(&r)
+        );
+
+        // Jira does not list the resolutions, nor say the account's language: not failed
+        {
+            let mut j = r.jira.lock().unwrap();
+            j.resolution_fails = true;
+            j.myself_fails = true;
+        }
+        let (code, out, err) = search(&[
+            "--jql",
+            r#"resolution = "Fixed" AND priority = "高" AND status = "オープン""#,
+        ])
+        .await;
+        assert_eq!(code, 0, "cloud {cloud}: {err}");
+        assert!(
+            last_jql(&r).contains(
+                r#" AND (resolution = "Fixed" AND priority = 2 AND status = 1) ORDER BY "#
+            ),
+            "cloud {cloud}: {}",
+            last_jql(&r)
+        );
+        assert!(!out.contains("resolution \""), "{out}");
+        // `--updated-by me` still needs it, and says why
+        let (code, _, err) = search(&["--jql", r#"priority = "高""#, "--updated-by", "me"]).await;
+        assert_ne!(code, 0, "cloud {cloud}");
+        assert!(
+            err.contains("the sidecar's account"),
+            "cloud {cloud}: {err}"
+        );
     }
 }
 

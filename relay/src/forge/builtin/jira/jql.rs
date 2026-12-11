@@ -430,8 +430,67 @@ pub type Classify<'a> = dyn Fn(&FieldRef, &str) -> Result<Option<String>, String
 /// `classify`, and written again with the replacements it gives. Refused when it is not JQL as
 /// this reads it: a field could hide in what is not read.
 pub fn check_fields(agent: &str, classify: &Classify<'_>) -> Result<String, String> {
+    Ok(check_query(agent, classify, &|_, _| None)?.0)
+}
+
+/// #843: the fields whose values a query may name by a name Jira translates, each as its kind
+/// in the sidecar's lookups (`issue list --status` and the like).
+fn value_kind(r: &FieldRef) -> Option<&'static str> {
+    let FieldRef::Name(n) = r else {
+        return None;
+    };
+    match n.to_ascii_lowercase().as_str() {
+        "status" => Some("status"),
+        "priority" => Some("priority"),
+        "issuetype" | "type" => Some("type"),
+        "resolution" => Some("resolution"),
+        _ => None,
+    }
+}
+
+/// #843: the ids a quoted value of a field of a kind stands for, when it is a name Jira shows
+/// translated, which its JQL does not match on Data Center; `None` leaves the value as written.
+pub type Values<'a> = dyn Fn(&'static str, &str) -> Option<Vec<String>> + 'a;
+
+/// #843: a quoted value [`check_query`] wrote as the ids it stands for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ById {
+    /// `status`, `priority`, `issuetype` or `resolution`
+    pub field: &'static str,
+    /// The value as the agent wrote it, without its quotes
+    pub given: String,
+    pub ids: Vec<String>,
+}
+
+/// #843: the quoted values the agent's query gives a status, a priority, an issue type or a
+/// resolution (`=`, `!=`, `IN`, `NOT IN`, `WAS`, `CHANGED FROM` / `TO`), each with its kind:
+/// what [`check_query`] may write as ids, read without a lookup.
+pub fn named_values(agent: &str) -> Result<Vec<(&'static str, String)>, String> {
+    let found = std::cell::RefCell::new(Vec::new());
+    check_query(agent, &|_, _| Ok(None), &|kind, v| {
+        let mut found = found.borrow_mut();
+        if !found
+            .iter()
+            .any(|(k, x): &(&str, String)| *k == kind && x == v)
+        {
+            found.push((kind, v.to_string()));
+        }
+        None
+    })?;
+    Ok(found.into_inner())
+}
+
+/// [`check_fields`], and (#843) each quoted value [`named_values`] finds written as the ids
+/// `values` gives for it: `status = "<translated>"` as `status = 10001`; where it gives more
+/// than one, `=` as `in (…)`, `!=` as `not in (…)`, `WAS` as `WAS IN (…)` (a `CHANGED FROM` /
+/// `TO` is then left as written). Returns what was written so.
+pub fn check_query(
+    agent: &str,
+    classify: &Classify<'_>,
+    values: &Values<'_>,
+) -> Result<(String, Vec<ById>), String> {
     let (cond, order) = split(agent)?;
-    let mut p = Parser::new(&cond, classify)?;
+    let mut p = Parser::new(&cond, classify, values)?;
     if !p.done() {
         p.or()?;
         if !p.done() {
@@ -439,8 +498,9 @@ pub fn check_fields(agent: &str, classify: &Classify<'_>) -> Result<String, Stri
         }
     }
     let mut out = p.rewritten();
+    let by_id = std::mem::take(&mut p.by_id);
     if let Some(order) = order {
-        let mut p = Parser::new(&order, classify)?;
+        let mut p = Parser::new(&order, classify, values)?;
         p.order()?;
         if !out.is_empty() {
             out.push(' ');
@@ -448,7 +508,28 @@ pub fn check_fields(agent: &str, classify: &Classify<'_>) -> Result<String, Stri
         out.push_str("ORDER BY ");
         out.push_str(&p.rewritten());
     }
-    Ok(out)
+    // #843 review: a name of many entries grows the query; what is sent is bounded too
+    if !by_id.is_empty() && out.len() > MAX_SENT {
+        return Err(format!(
+            "the query with its translated names written as ids is longer than {MAX_SENT} bytes; quote fewer of them, or write their ids"
+        ));
+    }
+    Ok((out, by_id))
+}
+
+/// #843: where a value of a clause stands, which decides how more than one id is written.
+#[derive(Debug, Clone, Copy)]
+enum Slot {
+    /// After `=` or `!=`, the operator's token: more ids make it `in` / `not in`
+    Compare { op: usize, negated: bool },
+    /// An element of a list in parentheses
+    InList,
+    /// After `IN`, `NOT IN` or `WAS [NOT] IN`, not in parentheses
+    AfterIn,
+    /// After `WAS [NOT]`
+    Was,
+    /// After `CHANGED … FROM` / `TO`: one value only
+    Single,
 }
 
 struct Parser<'a> {
@@ -456,10 +537,15 @@ struct Parser<'a> {
     toks: Vec<Spanned>,
     at: usize,
     classify: &'a Classify<'a>,
-    /// (start, end, replacement), in order
-    edits: Vec<(usize, usize, String)>,
+    /// #843
+    values: &'a Values<'a>,
+    /// (start, end, replacement, padded): a padded replacement (#843, a value written as ids)
+    /// is kept apart from the words beside it by a space
+    edits: Vec<(usize, usize, String, bool)>,
     /// The parentheses open where the parser is
     depth: usize,
+    /// #843: the values written as ids
+    by_id: Vec<ById>,
 }
 
 /// How deep parentheses may nest in the agent's query: a query a person writes does not reach
@@ -469,15 +555,25 @@ const MAX_DEPTH: usize = 32;
 /// The longest query the agent may give, in bytes.
 pub const MAX_LEN: usize = 8 * 1024;
 
+/// #843 review: how long the agent's query may grow when its translated names are written as
+/// ids
+const MAX_SENT: usize = 4 * MAX_LEN;
+
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, classify: &'a Classify<'a>) -> Result<Parser<'a>, String> {
+    fn new(
+        text: &'a str,
+        classify: &'a Classify<'a>,
+        values: &'a Values<'a>,
+    ) -> Result<Parser<'a>, String> {
         Ok(Parser {
             text,
             toks: tokens(text)?,
             at: 0,
             classify,
+            values,
             edits: Vec::new(),
             depth: 0,
+            by_id: Vec::new(),
         })
     }
 
@@ -573,58 +669,76 @@ impl<'a> Parser<'a> {
     /// `field op operand`, and the history forms: `WAS [NOT] [IN] operand [predicates]`,
     /// `CHANGED [predicates]`.
     fn clause(&mut self) -> Result<(), String> {
-        self.field()?;
+        // #843: the kind of value the clause's field takes, where a translated name may be
+        // written as its id
+        let kind = value_kind(&self.field()?);
         const CMP: &[&str] = &["=", "!=", "~", "!~", ">", ">=", "<", "<="];
         if let Some(Tok::Punct(p)) = self.peek_at(0) {
             if CMP.contains(p) {
+                let slot = matches!(*p, "=" | "!=").then_some(Slot::Compare {
+                    op: self.at,
+                    negated: *p == "!=",
+                });
                 self.at += 1;
-                return self.operand();
+                return self.operand(kind.zip(slot));
             }
             return Err(self.unexpected());
         }
         if self.eat_kw("in") {
-            return self.operand();
+            return self.operand(kind.map(|k| (k, Slot::AfterIn)));
         }
         if self.eat_kw("not") {
             if !self.eat_kw("in") {
                 return Err(self.unexpected());
             }
-            return self.operand();
+            return self.operand(kind.map(|k| (k, Slot::AfterIn)));
         }
         if self.eat_kw("is") {
             self.eat_kw("not");
-            return self.value();
+            return self.value(None);
         }
         if self.eat_kw("was") {
             self.eat_kw("not");
-            self.eat_kw("in");
-            self.operand()?;
-            return self.predicates();
+            let slot = if self.eat_kw("in") {
+                Slot::AfterIn
+            } else {
+                Slot::Was
+            };
+            self.operand(kind.map(|k| (k, slot)))?;
+            return self.predicates(None);
         }
         if self.eat_kw("changed") {
-            return self.predicates();
+            return self.predicates(kind);
         }
         Err(self.unexpected())
     }
 
-    fn predicates(&mut self) -> Result<(), String> {
+    /// The history predicates; `FROM` and `TO` take values of the clause's field (`kind`).
+    fn predicates(&mut self, kind: Option<&'static str>) -> Result<(), String> {
         while ["after", "before", "on", "by", "during", "from", "to"]
             .iter()
             .any(|k| self.is_kw(0, k))
         {
+            let names_value = self.is_kw(0, "from") || self.is_kw(0, "to");
             self.at += 1;
-            self.operand()?;
+            self.operand(kind.filter(|_| names_value).map(|k| (k, Slot::Single)))?;
         }
         Ok(())
     }
 
-    /// A value, a function, or a list of them in parentheses.
-    fn operand(&mut self) -> Result<(), String> {
+    /// A value, a function, or a list of them in parentheses; `named`: the kind of value it is
+    /// and where it stands, when one may be written as ids (#843).
+    fn operand(&mut self, named: Option<(&'static str, Slot)>) -> Result<(), String> {
         if self.eat_punct("(") {
             self.deeper()?;
-            self.operand()?;
+            // #843 review: `CHANGED TO ("X")` takes one value still
+            let named = named.map(|(k, slot)| match slot {
+                Slot::Single => (k, Slot::Single),
+                _ => (k, Slot::InList),
+            });
+            self.operand(named)?;
             while self.eat_punct(",") {
-                self.operand()?;
+                self.operand(named)?;
             }
             self.depth -= 1;
             return self.expect_punct(")");
@@ -639,27 +753,64 @@ impl<'a> Parser<'a> {
             if self.eat_punct(")") {
                 return Ok(());
             }
-            self.value()?;
+            self.value(None)?;
             while self.eat_punct(",") {
-                self.value()?;
+                self.value(None)?;
             }
             return self.expect_punct(")");
         }
-        self.value()
+        self.value(named)
     }
 
-    fn value(&mut self) -> Result<(), String> {
-        match self.peek_at(0) {
-            Some(Tok::Word(_)) | Some(Tok::Str { .. }) => {
-                self.at += 1;
-                Ok(())
+    fn value(&mut self, named: Option<(&'static str, Slot)>) -> Result<(), String> {
+        let Some(t) = self.toks.get(self.at).cloned() else {
+            return Err(self.unexpected());
+        };
+        match &t.tok {
+            Tok::Word(_) => {}
+            // #843: a quoted value only; one with an escape is not compared (Jira decodes it)
+            Tok::Str { text, backslash } => {
+                if let (Some((kind, slot)), false) = (named, *backslash) {
+                    self.by_ids(kind, slot, text, &t);
+                }
             }
-            _ => Err(self.unexpected()),
+            Tok::Punct(_) => return Err(self.unexpected()),
         }
+        self.at += 1;
+        Ok(())
     }
 
-    /// A field: a bare word, a quoted name, or `cf[N]`; held to `classify`.
-    fn field(&mut self) -> Result<(), String> {
+    /// #843: the value `t` written as the ids `values` gives for it, if any, as `slot` takes
+    /// them.
+    fn by_ids(&mut self, kind: &'static str, slot: Slot, text: &str, t: &Spanned) {
+        let Some(ids) = (self.values)(kind, text).filter(|ids| !ids.is_empty()) else {
+            return;
+        };
+        let joined = ids.join(", ");
+        let instead = match slot {
+            _ if ids.len() == 1 => joined,
+            Slot::Compare { op, negated } => {
+                let op = &self.toks[op];
+                let word = if negated { "not in" } else { "in" };
+                self.edits.push((op.start, op.end, word.to_string(), true));
+                format!("({joined})")
+            }
+            Slot::InList => joined,
+            Slot::AfterIn => format!("({joined})"),
+            Slot::Was => format!("in ({joined})"),
+            Slot::Single => return,
+        };
+        self.edits.push((t.start, t.end, instead, true));
+        self.by_id.push(ById {
+            field: if kind == "type" { "issuetype" } else { kind },
+            given: text.to_string(),
+            ids,
+        });
+    }
+
+    /// A field: a bare word, a quoted name, or `cf[N]`; held to `classify`. What it was read
+    /// as.
+    fn field(&mut self) -> Result<FieldRef, String> {
         let Some(first) = self.toks.get(self.at).cloned() else {
             return Err(self.unexpected());
         };
@@ -694,9 +845,9 @@ impl<'a> Parser<'a> {
         // what is not read as a field is refused as a name no field has
         let r = r.unwrap_or_else(|| FieldRef::Name(given.to_string()));
         if let Some(instead) = (self.classify)(&r, given)? {
-            self.edits.push((first.start, end, instead));
+            self.edits.push((first.start, end, instead, false));
         }
-        Ok(())
+        Ok(r)
     }
 
     /// `field [ASC|DESC]`, separated by commas.
@@ -714,11 +865,21 @@ impl<'a> Parser<'a> {
     }
 
     fn rewritten(&self) -> String {
+        let mut edits = self.edits.clone();
+        edits.sort_by_key(|(s, _, _, _)| *s);
         let mut out = String::new();
         let mut from = 0;
-        for (s, e, r) in &self.edits {
+        // #843 review: `status="X"` is not to become `statusin (…)`, nor `"X"AND` `1AND`
+        let apart = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | ',');
+        for (s, e, r, padded) in &edits {
             out.push_str(&self.text[from..*s]);
+            if *padded && out.chars().next_back().is_some_and(apart) {
+                out.push(' ');
+            }
             out.push_str(r);
+            if *padded && self.text[*e..].chars().next().is_some_and(apart) {
+                out.push(' ');
+            }
             from = *e;
         }
         out.push_str(&self.text[from..]);
@@ -939,6 +1100,172 @@ mod tests {
         assert!(check_fields(&list, &classify).is_err());
         let nots = format!("{}status = Open", "NOT ".repeat(100_000));
         assert!(check_fields(&nots, &classify).is_ok());
+        // #843: the values' reading is bounded alike
+        assert!(named_values(&nest(33)).is_err());
+        assert!(named_values(&list).is_err());
+    }
+
+    /// #843: a lookup as the sidecar's on a Japanese display: オープン is 1, 進行中 is 3 and 4 (two
+    /// issue types' workflows), 高 is 2; anything else is not a translated name.
+    fn ja(kind: &'static str, v: &str) -> Option<Vec<String>> {
+        let ids: &[&str] = match (kind, v) {
+            ("status", "オープン") => &["1"],
+            ("status", "進行中") => &["3", "4"],
+            ("priority", "高") => &["2"],
+            ("type", "タスク") => &["10001"],
+            ("resolution", "修正済み") => &["10000"],
+            _ => return None,
+        };
+        Some(ids.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn a_translated_value_is_sent_by_id() {
+        for (given, sent) in [
+            (r#"status = "オープン""#, "status = 1"),
+            (r#"status != 'オープン'"#, "status != 1"),
+            (
+                r#"STATUS in ("オープン", "Done", 3)"#,
+                r#"STATUS in (1, "Done", 3)"#,
+            ),
+            (r#"status not in ("進行中")"#, "status not in (3, 4)"),
+            // more than one id: as a list
+            (r#"status = "進行中""#, "status in (3, 4)"),
+            (r#"status != "進行中""#, "status not in (3, 4)"),
+            (r#"status was "進行中""#, "status was in (3, 4)"),
+            (r#"status was not "進行中""#, "status was not in (3, 4)"),
+            (r#"status was in "進行中""#, "status was in (3, 4)"),
+            (r#"status was in ("オープン")"#, "status was in (1)"),
+            (
+                r#"status was not "オープン" before "2026-12-01" by "オープン""#,
+                r#"status was not 1 before "2026-12-01" by "オープン""#,
+            ),
+            // CHANGED FROM / TO take one value: more than one id leaves it as written
+            (
+                r#"status changed from "オープン" to "進行中" by "オープン""#,
+                r#"status changed from 1 to "進行中" by "オープン""#,
+            ),
+            (
+                r#"'priority' = "高" AND type = "タスク" OR issuetype in ('タスク') AND resolution = "修正済み""#,
+                "priority = 2 AND type = 10001 OR issuetype in (10001) AND resolution = 10000",
+            ),
+            (
+                r#"(status = "オープン") ORDER BY status"#,
+                "(status = 1) ORDER BY status",
+            ),
+            // #843 review: written without spaces, the ids are kept apart from the words beside
+            (r#"status="進行中""#, "status in (3, 4)"),
+            (r#"status!="進行中""#, "status not in (3, 4)"),
+            (r#"status in"オープン""#, "status in 1"),
+            (
+                r#"status="オープン"AND priority=High"#,
+                "status= 1 AND priority=High",
+            ),
+            (r#"status was"進行中""#, "status was in (3, 4)"),
+            (r#"status in("オープン","進行中")"#, "status in(1,3, 4)"),
+            // #843 review: in parentheses too, CHANGED FROM / TO take one id only
+            (r#"status changed to ("オープン")"#, "status changed to (1)"),
+            (
+                r#"status changed to ("進行中")"#,
+                r#"status changed to ("進行中")"#,
+            ),
+            (
+                r#"status changed from("進行中")to"オープン""#,
+                r#"status changed from("進行中")to 1"#,
+            ),
+            // left as written: a bare word, a name that is not a translated one, an id, an
+            // escape, another field, another operator, a function's argument
+            ("status = オープン", "status = オープン"),
+            (r#"status = "Open""#, r#"status = "Open""#),
+            ("status = 1", "status = 1"),
+            (r#"status = "オープ\ン""#, r#"status = "オープ\ン""#),
+            (r#"summary ~ "オープン""#, r#"summary ~ "オープン""#),
+            (
+                r#"statusCategory = "オープン""#,
+                r#"statusCategory = "オープン""#,
+            ),
+            (r#"priority > "高""#, r#"priority > "高""#),
+            (r#"status ~ "オープン""#, r#"status ~ "オープン""#),
+            (
+                r#"assignee in membersOf("オープン")"#,
+                r#"assignee in membersOf("オープン")"#,
+            ),
+            (
+                r#"status in (now("オープン"))"#,
+                r#"status in (now("オープン"))"#,
+            ),
+            ("status is EMPTY", "status is EMPTY"),
+        ] {
+            let (out, _) = check_query(given, &classify, &ja).unwrap();
+            assert_eq!(out, sent, "{given}");
+        }
+        let (_, by_id) = check_query(
+            r#"type = "タスク" AND status = "進行中" AND status = "Open""#,
+            &classify,
+            &ja,
+        )
+        .unwrap();
+        assert_eq!(
+            by_id,
+            [
+                ById {
+                    field: "issuetype",
+                    given: "タスク".into(),
+                    ids: vec!["10001".into()],
+                },
+                ById {
+                    field: "status",
+                    given: "進行中".into(),
+                    ids: vec!["3".into(), "4".into()],
+                },
+            ]
+        );
+        // a field the check refuses is refused, whatever its values
+        assert!(check_query(r#"cf[10306] = "オープン""#, &classify, &ja).is_err());
+    }
+
+    /// #843 review: a name of many entries grows the query; past four times the agent's limit it
+    /// is refused, saying why.
+    #[test]
+    fn the_query_written_with_ids_is_bounded() {
+        let many = |_: &'static str, _: &str| -> Option<Vec<String>> {
+            Some((0..3000).map(|n| (10000 + n).to_string()).collect())
+        };
+        let one = r#"status = "x""#;
+        let (sent, _) = check_query(one, &classify, &many).unwrap();
+        assert!(
+            sent.len() > MAX_LEN && sent.len() <= MAX_SENT,
+            "{}",
+            sent.len()
+        );
+        let two = r#"status = "x" OR status = "y""#;
+        let e = check_query(two, &classify, &many).unwrap_err();
+        assert!(e.contains(&format!("longer than {MAX_SENT} bytes")), "{e}");
+        assert!(e.contains("write their ids"), "{e}");
+        // as the agent wrote it, the same query is not refused
+        assert!(check_fields(two, &classify).is_ok());
+    }
+
+    /// #843: the values that may go by id, each once, read without a lookup.
+    #[test]
+    fn the_named_values_are_found_without_a_lookup() {
+        assert_eq!(
+            named_values(
+                r#"status in ("オープン", 'Done') AND priority = "高" AND status != "オープン" AND summary ~ "x" AND status changed to "完了" after "-1d" ORDER BY priority"#
+            )
+            .unwrap(),
+            [
+                ("status", "オープン".to_string()),
+                ("status", "Done".into()),
+                ("priority", "高".into()),
+                ("status", "完了".into()),
+            ]
+        );
+        assert!(named_values("status = Open AND summary ~ \"x\"")
+            .unwrap()
+            .is_empty());
+        // read as the check reads it: refused alike
+        assert!(named_values("status = \"a").is_err());
     }
 
     #[test]
