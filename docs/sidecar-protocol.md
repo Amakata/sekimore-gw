@@ -633,9 +633,18 @@ It runs as its own compose service, a plugin (#743) that sgw writes into
 
 ```sh
 sgw plugin install redmine                 # the instance redmine; --as <name> for another name
-sgw plugin list                            # each instance, its version, and what it still needs
+sgw plugin list                            # each instance, its version, and its state
 sgw plugin remove redmine
 ```
+
+- `sgw plugin list` gives each instance's state: installed with `config.yml` not updated,
+  installed and not running (`sgw recreate` starts it), running, or running and not yet picked up
+  by dev (`sgw refresh`).
+- dev's `sgw-agent` knows the sidecars its last setup saw. `sgw recreate` runs that setup again,
+  and so does `sgw restart` when it starts the gateway on a new configuration (#842); otherwise
+  `sgw refresh`.
+- `remove` leaves the instance's socket volume until no container mounts it: the next
+  `sgw recreate` offers to delete it, or prints the `docker volume rm` that does.
 
 - The version of a built-in is the gateway's (`redmine = "redmine@gateway"`): its image is the
   gateway's, at the project's pin, and `sgw update --apply` moves it with the gateway.

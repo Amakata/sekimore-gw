@@ -703,12 +703,21 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
     let edited = write_all(root, toml, plugins, |r| {
         r.insert(instance.to_string(), want.clone());
     })?;
+    // #841: what was installed, then its state, then the steps
     println!(
         "{}",
         tf(
             "sgw.plugin.installed",
             &[("name", instance), ("spec", &want), ("gw", &gw)]
         )
+    );
+    println!(
+        "{}",
+        t(if again {
+            "sgw.plugin.state_again"
+        } else {
+            "sgw.plugin.state_new"
+        })
     );
     if edited {
         println!("{}", tf("sgw.plugin.replaced_edit", &[("file", FILE)]));
@@ -732,9 +741,6 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
             ]
         )
     );
-    if again {
-        println!("{}", t("sgw.plugin.already"));
-    }
     // compose.local.yml still running it by hand: Compose would merge the two
     let local = std::fs::read_to_string(root.join(super::local::COMPOSE_LOCAL)).unwrap_or_default();
     let service = super::docker::sidecar_service(instance);
@@ -756,6 +762,7 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
     {
         Some(c) if c.socket == socket_of(instance) => {}
         Some(c) => {
+            // #841: the entry's lines to paste, not only a sentence
             println!(
                 "  {step}. {}",
                 tf(
@@ -768,6 +775,9 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
                     ]
                 )
             );
+            for l in switch_lines(plugin, instance, plugin_key) {
+                println!("       {l}");
+            }
             step += 1;
         }
         None => {
@@ -791,7 +801,31 @@ pub fn install(root: &Path, spec: &str, as_: Option<&str>) -> anyhow::Result<i32
     }
     println!("  {step}. {}", t("sgw.plugin.next_recreate"));
     println!("       sgw recreate");
+    // #842: the last step is dev's: its sgw-agent reaches the plugin once its setup ran again
+    step += 1;
+    println!("  {step}. {}", t("sgw.plugin.next_refresh"));
+    println!("       sgw plugin list");
+    println!("       sgw refresh");
     Ok(0)
+}
+
+/// #841: the lines of `relay.sidecars.<name>` that make it the installed plugin, as they are
+/// pasted over the entry's `builtin:` / `plugin:`, `socket:` and `resources:` lines.
+fn switch_lines(kind: &str, name: &str, plugin_key: bool) -> Vec<String> {
+    let mut l = vec![
+        "relay:".to_string(),
+        "  sidecars:".to_string(),
+        format!("    {name}:"),
+    ];
+    if plugin_key {
+        l.push(format!("      plugin: {kind}"));
+        l.push(format!("      socket: {}", socket_of(name)));
+    } else if let Some(b) = crate::forge::builtin::kind(kind) {
+        l.push(format!("      builtin: {kind}"));
+        l.push(format!("      socket: {}", socket_of(name)));
+        l.push(format!("      resources: [{}]", b.resources().join(", ")));
+    }
+    l
 }
 
 /// `sgw plugin remove <instance>`.
@@ -801,31 +835,115 @@ pub fn remove(root: &Path, instance: &str) -> anyhow::Result<i32> {
     if !toml.plugins.contains_key(instance) && !recorded.contains_key(instance) {
         bail!(tf("sgw.plugin.not_installed", &[("name", instance)]));
     }
+    let spec = toml
+        .plugins
+        .get(instance)
+        .or_else(|| recorded.get(instance))
+        .cloned()
+        .unwrap_or_default();
     let mut plugins = toml.plugins.clone();
     plugins.remove(instance);
     write_all(root, toml, plugins, |r| {
         r.remove(instance);
     })?;
+    // #841: what was removed, its state, then the steps
     println!(
         "{}",
-        tf("sgw.plugin.removed", &[("name", instance), ("file", FILE)])
+        tf(
+            "sgw.plugin.removed",
+            &[
+                ("name", instance),
+                ("spec", &super::approvals::escape(&spec)),
+                ("file", FILE)
+            ]
+        )
     );
+    println!(
+        "{}",
+        tf(
+            "sgw.plugin.removed_state",
+            &[("service", &super::docker::sidecar_service(instance))]
+        )
+    );
+    println!("{}", t("sgw.plugin.next"));
+    let mut step = 1;
     let config = std::fs::read_to_string(root.join(CONFIG_YML)).unwrap_or_default();
     if configured_builtins(&config)
         .iter()
         .any(|c| c.name == instance)
     {
         println!(
-            "{}",
+            "  {step}. {}",
             tf(
                 "sgw.plugin.removed_config",
                 &[("name", instance), ("file", CONFIG_YML)]
             )
         );
-    } else {
-        println!("{}", t("sgw.plugin.removed_next"));
+        step += 1;
     }
+    println!("  {step}. {}", t("sgw.plugin.removed_recreate"));
+    println!("       sgw recreate");
     Ok(0)
+}
+
+/// #841: the socket volumes of this project's plugins (`sekimore-plugin-<instance>.<id>`) that
+/// no plugin of sgw.toml or of this host's record names any more, and no container mounts: what
+/// `sgw plugin remove` left for `sgw recreate` to offer to delete. Nothing when the project has
+/// no recorded id or docker cannot say.
+pub fn left_volumes(docker: &super::docker::Docker, root: &Path) -> Vec<String> {
+    let Some(id) = super::hostkey::load_record(root).and_then(|r| r.devcontainer_id) else {
+        return Vec::new();
+    };
+    let Some(all) = super::volumes::all(docker) else {
+        return Vec::new();
+    };
+    let toml = std::fs::read_to_string(root.join(super::sgwtoml::NAME))
+        .map(|t| SgwToml::parse(&t))
+        .unwrap_or_default();
+    let recorded = recorded_plugins(root);
+    all.into_iter()
+        .filter(|v| volume_of_id(v, &id))
+        .filter(|v| {
+            let instance = v
+                .strip_prefix(VOLUME_PREFIX)
+                .and_then(|r| r.split_once('.'))
+                .map_or("", |(i, _)| i);
+            !toml.plugins.contains_key(instance) && !recorded.contains_key(instance)
+        })
+        // a container (of any project, running or not) still mounting it: not left
+        .filter(|v| mounted_by_none(docker, v))
+        .collect()
+}
+
+/// No container at all (compose's or not) mounts `volume`; false when docker cannot say.
+fn mounted_by_none(docker: &super::docker::Docker, volume: &str) -> bool {
+    let args: Vec<String> = ["ps", "-a", "-q", "--filter", &format!("volume={volume}")]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    docker
+        .run_capture(&args, None)
+        .is_ok_and(|c| c.code == 0 && c.stdout.trim().is_empty())
+}
+
+/// #841: after `sgw recreate`, each socket volume a removed plugin left: deleted when the
+/// operator says so on this terminal, else the command to delete it.
+pub fn offer_to_delete_left_volumes(docker: &super::docker::Docker, root: &Path, no_tty: bool) {
+    use std::io::IsTerminal;
+    for v in left_volumes(docker, root) {
+        let asks = !no_tty && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        if asks && super::update::ask(&tf("sgw.plugin.volume_ask", &[("volume", &v)])) {
+            let args = vec!["volume".to_string(), "rm".to_string(), v.clone()];
+            match docker.run_capture(&args, None) {
+                Ok(c) if c.code == 0 => {
+                    println!("{}", tf("sgw.plugin.volume_deleted", &[("volume", &v)]))
+                }
+                _ => eprintln!("{}", tf("sgw.plugin.volume_left", &[("volume", &v)])),
+            }
+        } else {
+            println!("{}", tf("sgw.plugin.volume_left", &[("volume", &v)]));
+        }
+    }
 }
 
 /// One row of `sgw plugin list`.
@@ -837,9 +955,53 @@ pub struct Row {
     pub state: String,
 }
 
+/// #841: what runs, as `sgw plugin list` reads it from docker.
+#[derive(Debug, Default)]
+pub struct Live {
+    /// the instances whose service has a running container of this stack
+    pub running: std::collections::BTreeSet<String>,
+    /// the command sidecars dev's `sgw-agent` has as available (the relays its setup saved);
+    /// None when dev is not up or its list cannot be read
+    pub dev: Option<std::collections::BTreeSet<String>>,
+}
+
+/// Where `sgw-agent setup` saves the relays in dev (`cli::agent::sidecars::DEFAULT_RELAYS_FILE`).
+const DEV_RELAYS_FILE: &str = "/etc/sekimore-agent/relays.json";
+
+/// What runs of `names`, and what dev has picked up. None when docker cannot say.
+pub fn live(docker: &super::docker::Docker, names: &[String]) -> Option<Live> {
+    let all = docker.containers().ok()?;
+    let running = names
+        .iter()
+        .filter(|n| {
+            docker
+                .find_in(&all, &super::docker::sidecar_service(n))
+                .is_ok()
+        })
+        .cloned()
+        .collect();
+    let dev = docker
+        .find_in(&all, super::docker::DEV)
+        .ok()
+        .and_then(|cid| {
+            let argv = ["cat".to_string(), DEV_RELAYS_FILE.to_string()];
+            docker.exec_capture(&cid, None, &argv).ok()
+        })
+        .filter(|c| c.code == 0)
+        .and_then(|c| serde_json::from_str::<crate::forge::command::RelayList>(&c.stdout).ok())
+        .map(|l| {
+            l.relays
+                .into_iter()
+                .filter(|r| r.kind == "command" && r.available)
+                .map(|r| r.name)
+                .collect()
+        });
+    Some(Live { running, dev })
+}
+
 /// The rows of `sgw plugin list`: sgw.toml's plugins and this host's, each with what holds it
-/// back, the first that applies.
-pub fn rows(root: &Path) -> anyhow::Result<Vec<Row>> {
+/// back, the first that applies, or whether it runs (`live`).
+pub fn rows(root: &Path, live: Option<&Live>) -> anyhow::Result<Vec<Row>> {
     let toml = read_toml(root)?;
     let gw = gateway_pin(root, &toml);
     let recorded = recorded_plugins(root);
@@ -883,7 +1045,14 @@ pub fn rows(root: &Path) -> anyhow::Result<Vec<Row>> {
                 Some(c) if c.socket != socket_of(name) => {
                     tf("sgw.plugin.s_socket", &[("want", &socket_of(name))])
                 }
-                Some(_) => "ok".to_string(),
+                // #841: configured: whether it runs, and whether dev has picked it up
+                Some(_) => match live {
+                    Some(l) if l.running.contains(name.as_str()) => match &l.dev {
+                        Some(dev) if !dev.contains(name.as_str()) => t("sgw.plugin.s_dev_stale"),
+                        _ => t("sgw.plugin.s_running"),
+                    },
+                    _ => t("sgw.plugin.s_not_running"),
+                },
             }
         };
         out.push(Row {
@@ -898,12 +1067,23 @@ pub fn rows(root: &Path) -> anyhow::Result<Vec<Row>> {
 }
 
 /// `sgw plugin list`.
-pub fn list(root: &Path) -> anyhow::Result<i32> {
+pub fn list(root: &Path, docker: &super::docker::Docker) -> anyhow::Result<i32> {
     // #818: a record that is not to be believed is said, not listed as nothing installed here
     if let super::hostkey::RecordState::Unread(e) = super::hostkey::record_state(root) {
         bail!(e);
     }
-    let rows = rows(root)?;
+    let names: Vec<String> = read_toml(root)?
+        .plugins
+        .into_keys()
+        .chain(recorded_plugins(root).into_keys())
+        .filter(|n| valid_instance(n))
+        .collect();
+    let live = if names.is_empty() {
+        None
+    } else {
+        live(docker, &names)
+    };
+    let rows = rows(root, live.as_ref())?;
     if rows.is_empty() {
         println!(
             "{}",

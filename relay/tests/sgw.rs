@@ -111,6 +111,21 @@ case "$1 $2" in "volume ls")
   [ -n "${{FAKE_VOLUMES_UNANSWERED:-}}" ] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; }}
   for v in ${{FAKE_VOLUME_LIST:-}}; do echo "$v"; done
   exit 0 ;; esac
+# #841: the containers that mount a volume (`ps -a -q --filter volume=V`): one when
+# FAKE_VOLUME_MOUNTED names it; `volume rm` of a volume
+case "$1 $2 $3 $4" in "ps -a -q --filter")
+  case " ${{FAKE_VOLUME_MOUNTED:-}} " in *" ${{5#volume=}} "*) echo mnt1 ;; esac
+  exit 0 ;; esac
+case "$1 $2" in "volume rm") exit 0 ;; esac
+# #841: the relays dev's sgw-agent setup saved (FAKE_DEV_RELAYS; none saved when unset)
+case "$*" in *" cat /etc/sekimore-agent/relays.json")
+  [ -n "${{FAKE_DEV_RELAYS:-}}" ] || exit 1; printf '%s' "$FAKE_DEV_RELAYS"; exit 0 ;; esac
+# #841: a plugin's container, running (FAKE_PLUGINS_RUNNING names its services), in the list of
+# every container
+case "$1 $2 $3" in "ps -a --format")
+  for svc in ${{FAKE_PLUGINS_RUNNING:-}}; do
+    printf 'pl-%s\trunning\t%s\tproj-%s-1\tUp 1 minute\t%s\n' "$svc" "${{FAKE_WD:-{wd}}}" "$svc" "$svc"
+  done ;; esac
 case "$1 $2 $4" in "volume inspect {{{{json .Labels}}}}")
   v="$5"
   # no volume at all unless the containers mount some (FAKE_MOUNTS) or FAKE_VOLUMES_EXIST says so
@@ -11760,6 +11775,90 @@ fn config_changed_restarts_the_gateway_even_with_sidecars_only() {
     assert!(log(&f).contains("restart cid123"), "{}", log(&f));
 }
 
+/// #842: `restart` with a new configuration (a sidecar switched to a plugin, its socket moved)
+/// runs dev's setup again after the gateway, as `recreate` does: dev's sgw-agent keeps the
+/// sidecars its last setup saw until then. A restart on the same configuration does not.
+#[test]
+fn restart_with_a_new_configuration_runs_dev_s_setup_again() {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_A)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("== dev: running dev's setup again for the new configuration"),
+        "{stdout}{stderr}"
+    );
+    let setup = |log: &str| log.lines().any(|l| l.contains("sgw-agent setup"));
+    let after_restart = log(&f);
+    let restarted = after_restart
+        .find("restart cid123")
+        .unwrap_or_else(|| panic!("{after_restart}"));
+    assert!(setup(&after_restart[restarted..]), "{after_restart}");
+    // the same configuration again: nothing of dev's
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart"], CFG_A).output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!stdout.contains("== dev:"), "{stdout}");
+    assert!(!setup(&log(&f)), "{}", log(&f));
+}
+
+/// #841: `sgw recreate` after `sgw plugin remove`: the removed plugin's socket volume, once no
+/// container mounts it, is offered for deletion (without a terminal: the command to run). An
+/// installed plugin's volume, one still mounted, and another project's are not.
+#[test]
+fn recreate_offers_a_removed_plugin_s_socket_volume() {
+    let f = fixture();
+    init_here(&f);
+    assert_eq!(plugin(&f, &["install", "jira"]).0, Some(0));
+    // the first start records the project's id
+    let out = sgw(&f, &["recreate", "--no-unlock"]).output().unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    let rec = std::fs::read_to_string(record_file_of(&f, &f.project)).unwrap();
+    let id = rec
+        .split("\"devcontainer_id\": \"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap_or_else(|| panic!("{rec}"))
+        .to_string();
+    let wiki = format!("sekimore-plugin-wiki.{id}");
+    let mounted = format!("sekimore-plugin-old.{id}");
+    let list = format!(
+        "sekimore-plugin-jira.{id} {wiki} {mounted} sekimore-plugin-wiki.other-{id} gateway-data-{id}"
+    );
+    let out = sgw(&f, &["recreate", "--no-unlock"])
+        .env("FAKE_VOLUME_LIST", &list)
+        .env("FAKE_VOLUME_MOUNTED", &mounted)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stdout}{stderr}");
+    let left: Vec<&str> = stdout
+        .lines()
+        .filter(|l| l.contains("the socket volume of a removed plugin"))
+        .collect();
+    assert_eq!(
+        left,
+        [format!(
+            "{wiki}, the socket volume of a removed plugin, is left: docker volume rm {wiki}"
+        )],
+        "{stdout}"
+    );
+    // nothing deleted without the operator's yes
+    assert!(!log(&f).contains("volume rm"), "{}", log(&f));
+    // --gateway alone does not touch the sidecars' side
+    let out = sgw(&f, &["recreate", "--no-unlock", "--gateway"])
+        .env("FAKE_VOLUME_LIST", &list)
+        .output()
+        .unwrap();
+    assert!(!text(&out).0.contains("removed plugin"), "{}", text(&out).0);
+}
+
 /// A gateway image from before #793 reads config.yml itself: sgw says so and goes on.
 #[test]
 fn config_an_older_gateway_reads_the_file_and_sgw_says_so() {
@@ -12279,18 +12378,29 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
 
     let (code, stdout, stderr) = plugin(&f, &["install", "jira"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
+    // #841: what was installed, its state, then the steps, the last one dev's
+    assert!(
+        stdout.starts_with(&format!(
+            "Installed plugin jira (jira@gateway, from the gateway {v}).\n\
+             Not running yet: it starts after the steps below.\n"
+        )),
+        "{stdout}"
+    );
     for line in [
-        &format!("jira: jira@gateway, built into the gateway {v}\n"),
         "wrote sgw.toml [plugins] jira = \"jira@gateway\", .devcontainer/docker-compose.plugins.yml\n",
-        "next:\n",
+        "Next:\n",
         "  1. add this to .devcontainer/config/config.yml, with the targets and permissions of docs/jira.md",
         "       relay:\n         sidecars:\n           jira:\n             plugin: jira\n             host: jira.example.com",
         "               email: \"{jira/email}\"\n",
         "       sgw var set jira/api_token --secret\n       sgw var set jira/email --secret\n       sgw var set jira/token --secret\n",
-        "       sgw recreate\n",
+        "  3. start it: sgw recreate asks you to approve the new service and the change to config.yml, then runs dev's setup again:\n       sgw recreate\n",
     ] {
         assert!(stdout.contains(line), "{line}\n---\n{stdout}");
     }
+    assert!(
+        stdout.ends_with("  4. check that it runs and that dev has picked it up; when sgw plugin list says dev has not (dev's sgw-agent says the sidecar is not available), refresh dev:\n       sgw plugin list\n       sgw refresh\n"),
+        "{stdout}"
+    );
     let toml = project_file(&f, "sgw.toml");
     assert!(
         toml.contains("[plugins]\n\"jira\" = \"jira@gateway\"\n"),
@@ -12324,8 +12434,9 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     assert!(rows[1].starts_with("jira      jira    "), "{stdout}");
     assert!(rows[1].contains(&format!("{v} (gateway)")), "{stdout}");
     assert!(
-        rows[1]
-            .ends_with("not in config.yml: add relay.sidecars.jira (sgw plugin install prints it)"),
+        rows[1].ends_with(
+            "installed; config.yml not updated: add relay.sidecars.jira (sgw plugin install prints it)"
+        ),
         "{stdout}"
     );
 
@@ -12338,7 +12449,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     .unwrap();
     let (_, stdout, _) = plugin(&f, &["list"]);
     assert!(
-        stdout.contains("config.yml's socket is not where it listens: change it to /run/sekimore-plugins/jira/plugin.sock"),
+        stdout.contains("installed; config.yml not updated: its socket is not where it listens, change it to /run/sekimore-plugins/jira/plugin.sock"),
         "{stdout}"
     );
     assert!(
@@ -12350,8 +12461,47 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
         "relay:\n  sidecars:\n    jira:\n      builtin: jira\n      socket: /run/sekimore-plugins/jira/plugin.sock\n",
     )
     .unwrap();
+    // #841: configured: whether it runs, and whether dev has picked it up
     let (_, stdout, _) = plugin(&f, &["list"]);
-    assert!(stdout.lines().nth(1).unwrap().ends_with("  ok"), "{stdout}");
+    assert!(
+        stdout
+            .lines()
+            .nth(1)
+            .unwrap()
+            .ends_with("  installed, not running: sgw recreate starts it"),
+        "{stdout}"
+    );
+    let row = |env: &[(&str, &str)]| {
+        let mut c = sgw(&f, &["plugin", "list"]);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        text(&c.output().unwrap())
+            .0
+            .lines()
+            .nth(1)
+            .unwrap()
+            .to_string()
+    };
+    let relays = |available: bool| {
+        format!(
+            r#"{{"relays":[{{"name":"github","kind":"forge","available":true}},{{"name":"jira","kind":"command","available":{available}}}]}}"#
+        )
+    };
+    let running = ("FAKE_PLUGINS_RUNNING", "sekimore-jira");
+    // running, dev's sgw-agent saved it as not available (its setup ran before the plugin did)
+    assert!(row(&[running, ("FAKE_DEV_RELAYS", &relays(false))])
+        .ends_with("  running; dev has not picked it up: sgw refresh"),);
+    // dev saved no relays at all: the same
+    assert!(row(&[running, ("FAKE_DEV_RELAYS", r#"{"relays":[]}"#)])
+        .ends_with("  running; dev has not picked it up: sgw refresh"));
+    assert!(row(&[running, ("FAKE_DEV_RELAYS", &relays(true))]).ends_with("  running"));
+    // another plugin's container running is not this one's
+    assert!(row(&[
+        ("FAKE_PLUGINS_RUNNING", "sekimore-jira-legacy"),
+        ("FAKE_DEV_RELAYS", &relays(true))
+    ])
+    .ends_with("  installed, not running: sgw recreate starts it"));
     // #835: all that is left to say is that builtin: is deprecated
     assert!(
         stdout
@@ -12366,7 +12516,11 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     // again: the same, said so
     let (code, stdout, _) = plugin(&f, &["install", "jira@gateway"]);
     assert_eq!(code, Some(0));
-    assert!(stdout.contains("it was installed already"), "{stdout}");
+    assert!(
+        stdout.contains("\nIt was installed already: written again, and recorded on this host. Whether it runs: sgw plugin list.\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Not running yet"), "{stdout}");
     assert!(!stdout.contains("add this to"), "{stdout}");
     assert_eq!(project_file(&f, PLUGINS_FILE), file);
 
@@ -12460,16 +12614,24 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
         .lines()
         .find(|l| l.starts_with("jira-legacy "))
         .unwrap_or_else(|| panic!("{stdout}"));
-    assert!(row.ends_with("  ok"), "{stdout}");
+    assert!(
+        row.ends_with("  installed, not running: sgw recreate starts it"),
+        "{stdout}"
+    );
     let (code, _, _) = plugin(&f, &["remove", "jira-legacy"]);
     assert_eq!(code, Some(0));
     assert_eq!(project_file(&f, PLUGINS_FILE), both);
 
+    // #841: what was removed, its state, then the steps
     let (code, stdout, _) = plugin(&f, &["remove", "wiki"]);
     assert_eq!(code, Some(0));
     assert_eq!(
         stdout,
-        "removed wiki from sgw.toml [plugins] and .devcontainer/docker-compose.plugins.yml\nnext: sgw recreate\n"
+        "Removed plugin wiki (confluence@gateway) from sgw.toml [plugins] and .devcontainer/docker-compose.plugins.yml.\n\
+         It runs until sgw recreate takes sekimore-wiki away.\n\
+         Next:\n  \
+         1. stop it: sgw recreate takes its service away, runs dev's setup again, and offers to delete its socket volume:\n       \
+         sgw recreate\n"
     );
     assert_eq!(project_file(&f, PLUGINS_FILE), file);
     assert!(!project_file(&f, "sgw.toml").contains("wiki"));
@@ -12477,7 +12639,7 @@ fn plugin_install_list_and_remove_write_the_files_and_say_what_comes_next() {
     let (code, stdout, _) = plugin(&f, &["remove", "jira"]);
     assert_eq!(code, Some(0));
     assert!(
-        stdout.contains("relay.sidecars.jira is still in .devcontainer/config/config.yml: delete it, then sgw recreate"),
+        stdout.contains("Next:\n  1. delete relay.sidecars.jira from .devcontainer/config/config.yml (sgw recreate asks you to approve the change)\n  2. stop it: "),
         "{stdout}"
     );
     assert_eq!(project_file(&f, PLUGINS_FILE), PLUGINS_TEMPLATE);
@@ -12578,7 +12740,8 @@ fn a_built_in_written_by_hand_is_told_its_install_command() {
     assert_eq!(code, Some(0));
     for line in [
         "compose.local.yml still runs sekimore-tracker by hand, and Compose merges the two: delete sekimore-tracker from .devcontainer/compose.local.yml",
-        "  1. in .devcontainer/config/config.yml, change relay.sidecars.tracker.socket from /run/sekimore-sidecars/tracker.sock to /run/sekimore-plugins/tracker/plugin.sock\n  2. start it",
+        // #841: the lines to paste over the entry's, not only a sentence
+        "  1. in .devcontainer/config/config.yml, relay.sidecars.tracker has the socket /run/sekimore-sidecars/tracker.sock, and the plugin listens on /run/sekimore-plugins/tracker/plugin.sock: put these lines over its builtin: or plugin:, socket: and resources: lines, and keep the rest (sgw recreate asks you to approve the change):\n       relay:\n         sidecars:\n           tracker:\n             plugin: redmine\n             socket: /run/sekimore-plugins/tracker/plugin.sock\n  2. start it",
     ] {
         assert!(stdout.contains(line), "{line}\n---\n{stdout}");
     }
