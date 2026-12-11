@@ -90,6 +90,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@b4f984c1e7daae8e175614de3e73a8411a20333c # 1.89.0
+      # The toolchain's rust-lld, as Rust 1.90 links on x86_64 Linux by default: the 38 test
+      # binaries link in less time than with the system's ld. Before the cache, whose key
+      # carries RUSTFLAGS. This job only; nothing it builds is published.
+      - name: link with rust-lld
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          gcc_ld="$(rustc --print sysroot)/lib/rustlib/$host/bin/gcc-ld"
+          test -x "$gcc_ld/ld.lld"
+          echo "RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-B$gcc_ld" >>"$GITHUB_ENV"
       # The cache is this job's own (its key carries the job's name) and holds test builds only.
       # Nothing published is built with a cache: docker-publish.yml and the Release use none.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
