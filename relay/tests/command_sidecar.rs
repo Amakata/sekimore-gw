@@ -667,14 +667,19 @@ fn the_go_version_agrees_across_the_files() {
         "FROM golang:",
         &['@', ' '],
     );
-    let ci = find(
-        &read(".github/workflows/relay.yml"),
-        "go-version: \"",
-        &['"'],
-    );
+    // every setup-go of relay.yml: the template's own job and the test job
+    let workflow = read(".github/workflows/relay.yml");
+    let ci: Vec<&str> = workflow
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("go-version: \""))
+        .map(|v| v.split('"').next().unwrap())
+        .collect();
     let go_mod = find(&read("examples/sidecar-template/go.mod"), "go ", &[' ']);
     assert_eq!(docker, mise, "the Dockerfile's golang image and mise.toml");
-    assert_eq!(ci, mise, "relay.yml's setup-go and mise.toml");
+    assert_eq!(ci.len(), 2, "relay.yml's setup-go steps: {ci:?}");
+    for v in ci {
+        assert_eq!(v, mise, "relay.yml's setup-go and mise.toml");
+    }
     let minor: Vec<&str> = mise.split('.').take(2).collect();
     assert_eq!(go_mod, minor.join("."), "go.mod's go line and mise.toml");
 }

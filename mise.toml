@@ -26,9 +26,9 @@ cargo clippy --all-targets --features test-hooks -- -D warnings
 """
 
 [tasks."ci:rust-test"]
-description = "relay test --locked (includes e2e, ~10s)"
+description = "relay test --locked (includes e2e), the test binaries side by side"
 dir = "{{config_root}}/relay"
-run = "cargo test --features test-hooks --locked"
+run = "scripts/test-parallel.sh --features test-hooks,host --locked"
 
 # ---- Go: the sidecar template (relay.yml) ----
 [tasks."ci:go"]
