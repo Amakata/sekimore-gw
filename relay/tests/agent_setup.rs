@@ -1077,17 +1077,19 @@ async fn the_real_sgw_agent_is_installed_and_runs_the_setup() {
 async fn a_web_ui_that_listens_late_is_waited_for() {
     let bin = fake_agent("9.9.9", 0);
     let served: Served = Arc::new(std::sync::Mutex::new(Some((meta_for(&bin, "9.9.9"), bin))));
-    // a port that is free now, listened on three seconds later
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    // a port bound now and listened on three seconds later. Bound and not listening, it refuses
+    // connections as a free port does, and no other process can take it meanwhile (a port let go
+    // and bound again later could be, with the test binaries run side by side)
+    let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let port = sock.local_addr().unwrap().as_socket().unwrap().port();
     let b = bench();
     let late = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
-            .await
-            .unwrap();
+        sock.listen(128).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let l = tokio::net::TcpListener::from_std(sock.into()).unwrap();
         serve_on(l, served).await;
     });
     let (code, out, _) = setup(&b, 1, port).await;

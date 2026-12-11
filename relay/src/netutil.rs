@@ -1273,14 +1273,19 @@ mod store_hold_tests {
     /// again until Squid answers, within the wait.
     #[tokio::test]
     async fn the_squid_probe_waits_for_a_squid_that_is_still_starting() {
-        // a port nothing listens on yet
-        let addr = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap()
-        };
+        // a port bound and not listened on yet: it refuses connections as a free port does, and
+        // no other process can take it meanwhile (a port let go and bound again later could be,
+        // with the test binaries run side by side)
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        sock.bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let addr = sock.local_addr().unwrap().as_socket().unwrap();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+            sock.listen(128).unwrap();
+            sock.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(sock.into()).unwrap();
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 1024];
             let _ = s.read(&mut buf).await.unwrap();

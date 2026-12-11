@@ -14,6 +14,15 @@ use std::process::{Command, ExitStatus, Stdio};
 /// output has to outlast the pipe's buffer for the first form to be sure of meeting the close.
 fn into_a_closing_reader(mut cmd: Command, first_line: bool) -> (ExitStatus, String, String) {
     let (reader, writer) = std::io::pipe().unwrap();
+    // closed before the child starts: closed after, a child quicker than this thread has written
+    // its few lines into the pipe's buffer already and exits 0 (seen with test binaries run side
+    // by side)
+    let reader = if first_line {
+        Some(reader)
+    } else {
+        drop(reader);
+        None
+    };
     cmd.stdout(writer)
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
@@ -21,10 +30,8 @@ fn into_a_closing_reader(mut cmd: Command, first_line: bool) -> (ExitStatus, Str
     // the Command holds the parent's copy of the write end; only the child's may remain
     drop(cmd);
     let mut line = String::new();
-    if first_line {
+    if let Some(reader) = reader {
         BufReader::new(reader).read_line(&mut line).unwrap();
-    } else {
-        drop(reader);
     }
     let mut stderr = String::new();
     child

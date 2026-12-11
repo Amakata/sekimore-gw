@@ -18,27 +18,33 @@ use sha2::{Digest, Sha256};
 
 const SENTINEL: &str = "SENTINEL-7f3a9c";
 
-/// A port for a `serve` to listen on that no other call in this process has handed out.
+/// A port for a `serve` to listen on that no other call in this process has handed out, and that
+/// no other process is handed meanwhile.
 ///
-/// The port is chosen by binding port 0, and let go before `serve` binds it. Without the record,
-/// the system can hand the same number out again meanwhile: to the same `start` (its SSH and Web
-/// UI ports alike) or to another test's. Two `serve`s then share a port, and a test waits on a
-/// port another listener holds: `a_relay_that_fails_to_start_leaves_the_ui_running` waits for
-/// its SSH port to close, which never happens while another `serve` listens there.
+/// The port is checked free by binding it, and let go before `serve` binds it. A port the system
+/// chose (port 0) could be handed out again in that gap: to the same `start` (its SSH and Web UI
+/// ports alike), to another test's, or to another test binary running at the same time
+/// (`scripts/test-parallel.sh`). Two listeners then share a port, and a test waits on a port
+/// another listener holds: `a_relay_that_fails_to_start_leaves_the_ui_running` waits for its SSH
+/// port to close, which never happens while another `serve` listens there. So the ports come from
+/// below the system's ephemeral range (32768 and up on Linux, 49152 and up on macOS), which it
+/// never hands out for port 0 or an outgoing connection, each once, from a start that differs by
+/// process.
 fn free_port() -> u16 {
-    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let mut given = GIVEN.lock().unwrap_or_else(|p| p.into_inner());
-    // a port given before is kept bound while looking, so the system does not offer it again
-    let mut held = Vec::new();
-    loop {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        if given.insert(port) {
-            return port;
+    const LOW: u16 = 20_000;
+    const HIGH: u16 = 32_000;
+    static NEXT: std::sync::Mutex<Option<u16>> = std::sync::Mutex::new(None);
+    let mut next = NEXT.lock().unwrap_or_else(|p| p.into_inner());
+    let mut port = next.unwrap_or(LOW + (std::process::id() % 100) as u16 * 100);
+    for _ in LOW..HIGH {
+        let candidate = port;
+        port = if port + 1 >= HIGH { LOW } else { port + 1 };
+        if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            *next = Some(port);
+            return candidate;
         }
-        held.push(l);
     }
+    panic!("no free port from {LOW} to {HIGH}");
 }
 
 /// A running `serve`, killed on drop.
