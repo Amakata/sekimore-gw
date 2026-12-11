@@ -15,6 +15,7 @@ use crate::audit::Actor;
 use crate::config::{BootstrapMode, OnExists};
 use crate::forge::command::plain;
 use crate::forge::{unexpected, Answer, Handle, Query, Resolved};
+use crate::git::agent_proxy::KeyState;
 use crate::paths;
 use crate::policy::SigningMode;
 use crate::policy::{parse_permission, Action, Authorized, Mode, Resource};
@@ -636,27 +637,7 @@ async fn whoami(
             line
         })
         .collect();
-    // #59: said only when it is required. `optional` asks nothing of the agent, and a line about
-    // a rule that does not apply is a line that gets ignored when it does.
-    let signing = match header_signing {
-        SigningMode::Required => {
-            // "ok" has to mean the key is actually in the host agent. #59 was a signing key
-            // that had silently gone, and a line that says ok without looking would be the same
-            // mistake in a new place.
-            let key = match &ctx.signing {
-                Some(a) => match a.identity().await {
-                    Some(_) => format!("{} ok", a.fingerprint()),
-                    None => format!(
-                        "{} is NOT in the gateway's agent — ask the operator to ssh-add it on the host; commits will not sign",
-                        a.fingerprint()
-                    ),
-                },
-                None => "no signing key is offered by the gateway — ask the operator; commits will not sign".to_string(),
-            };
-            format!("\nsigning: required — {key}")
-        }
-        _ => String::new(),
-    };
+    let signing = signing_line(ctx, header_signing).await;
     // #277: a board with a delta of its own says how its project:* keys differ from the
     // project-wide ones, the way a repo line does. Without it an agent reads the permissions
     // line, tries the board that is allowed less, and learns the answer from a refusal.
@@ -788,6 +769,37 @@ async fn whoami(
         message: Some(msg),
         ..Default::default()
     })
+}
+
+/// whoami's signing line. #858: said whenever a key is configured, so dev can tell whether its
+/// commits sign without reading the env file, and `signing: off` when none is (unless the project
+/// requires signing, which then says every push will be refused for want of one).
+async fn signing_line(ctx: &ApiContext, mode: SigningMode) -> String {
+    // "ok" has to mean the key is actually in the host agent. #59 was a signing key that had
+    // silently gone, and a line that says ok without looking would be the same mistake in a new
+    // place.
+    let key = match &ctx.signing {
+        Some(a) => match a.state().await {
+            KeyState::Ready(id) => format!("{} ok", id.fingerprint),
+            KeyState::NotInAgent(fp) => format!(
+                "{fp} is NOT in the gateway's agent — ask the operator to ssh-add it on the host; commits will not sign"
+            ),
+            // #859: the per-person value; the message names the command, never the value
+            KeyState::Unresolved(e) => format!("{e}; commits will not sign"),
+        },
+        None if ctx.signing_configured || mode == SigningMode::Required => {
+            "no signing key is offered by the gateway — ask the operator; commits will not sign"
+                .to_string()
+        }
+        None => return "\nsigning: off".to_string(),
+    };
+    // `off` is kept for "no key": with one configured, a project that does not require signing
+    // reads `optional`, whatever its repositories say
+    let word = match mode {
+        SigningMode::Required => "required",
+        _ => "optional",
+    };
+    format!("\nsigning: {word} — {key}")
 }
 
 /// #339: the dev container's user, so the signing socket can belong to it.
@@ -1904,6 +1916,7 @@ pub async fn bootstrap(
             ("peer", peer_ip),
         ],
     );
+    let (signing, signing_problem) = signing_block(ctx).await;
     Ok(BootstrapResponse {
         ok: true,
         error: None,
@@ -1921,24 +1934,35 @@ pub async fn bootstrap(
         git_domain: Some(ctx.git_domain.clone()),
         upstream: Some(ctx.upstream.clone()),
         git_domains: ctx.git_domains.clone(),
-        signing: signing_block(ctx).await,
+        signing,
         signing_mode: Some(strictest_signing(&ctx.project).as_str().to_string()),
+        signing_problem,
     })
 }
 
-/// The signing block for `/bootstrap`, or nothing when the gateway has no key to offer.
+/// The signing block for `/bootstrap`, or nothing when the gateway has no key to offer — then,
+/// for a per-person value with no usable value (#859), why.
 ///
 /// Asked of the agent on every request rather than cached: the operator may load the key into the
 /// host agent after the gateway is already up, and `agent-setup.sh` runs on every container start.
-async fn signing_block(ctx: &ApiContext) -> Option<SigningBlock> {
-    let id = ctx.signing.as_ref()?.identity().await?;
-    Some(SigningBlock {
-        socket: id.socket.display().to_string(),
-        fingerprint: id.fingerprint,
-        namespace: id.namespace,
-        public_key: id.public_key,
-        mode: strictest_signing(&ctx.project).as_str().to_string(),
-    })
+async fn signing_block(ctx: &ApiContext) -> (Option<SigningBlock>, Option<String>) {
+    let Some(agent) = ctx.signing.as_ref() else {
+        return (None, None);
+    };
+    match agent.state().await {
+        KeyState::Ready(id) => (
+            Some(SigningBlock {
+                socket: id.socket.display().to_string(),
+                fingerprint: id.fingerprint,
+                namespace: id.namespace,
+                public_key: id.public_key,
+                mode: strictest_signing(&ctx.project).as_str().to_string(),
+            }),
+            None,
+        ),
+        KeyState::NotInAgent(_) => (None, None),
+        KeyState::Unresolved(e) => (None, Some(e.to_string())),
+    }
 }
 
 /// The strictest `signing` any repository in the project asks for.

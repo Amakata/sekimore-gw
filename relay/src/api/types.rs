@@ -317,6 +317,11 @@ pub struct BootstrapResponse {
     /// dev says so
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_mode: Option<String>,
+    /// #859: why a configured key is not offered, when it is a per-person value with no usable
+    /// value (`{signing_key}` unset, locked, or not a fingerprint) — with the command that fixes
+    /// it, so setup does not send the operator to config.yml
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_problem: Option<String>,
 }
 
 /// 0.2.29 (#59): what the dev container needs in order to sign with the operator's key without

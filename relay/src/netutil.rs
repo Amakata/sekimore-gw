@@ -102,6 +102,10 @@ fn proxy_tls_config(ca_file: Option<&Path>) -> anyhow::Result<Arc<rustls::Client
 }
 
 /// Explicit provider: the process has no default one installed, and reqwest brings its own.
+///
+/// rustls 0.23.48 deprecates the ring provider (no post-quantum key exchange). Moving to another
+/// provider is a change of behaviour, so the deprecation is allowed here and in the test helper.
+#[allow(deprecated)]
 fn client_config_with_roots(roots: rustls::RootCertStore) -> anyhow::Result<rustls::ClientConfig> {
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -663,6 +667,7 @@ kFYVvWgCcsXxFDWDaax+i7jP17clU5al6qBE8UwuXVhcY4Pwei4PqULd
 -----END PRIVATE KEY-----
 ";
 
+    #[allow(deprecated)] // see `client_config_with_roots`
     fn provider() -> Arc<rustls::crypto::CryptoProvider> {
         Arc::new(rustls::crypto::ring::default_provider())
     }

@@ -1836,11 +1836,21 @@ fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
     match sig.as_str() {
         "ok" => ctx.ok("user.signingkey is the key the gateway signs with"),
         // #756: no host key in use is "not configured", never OK: dev signs with nothing else
-        "off" => ctx.note("commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container"),
-        s if s.starts_with("nohost ") => ctx.warn(&format!(
-            "commit signing: not configured — git signs with {}, and the gateway offers dev no signing socket. On the host: set relay.signing_key in config.yml and ssh-add that key, or sgw refresh to turn signing off",
-            &s["nohost ".len()..]
-        )),
+        "off" => {
+            let fix = super::ops::signing_fix(ctx.project);
+            ctx.note(&format!("commit signing: not configured — {fix}"))
+        }
+        // #859: with a per-person fingerprint, the value is what is missing, not the config
+        s if s.starts_with("nohost ") => {
+            let fix = match super::ops::signing_var(ctx.project) {
+                Some(k) => format!("sgw var set {k} and ssh-add that key, then Rebuild Container"),
+                None => "set relay.signing_key in config.yml and ssh-add that key".to_string(),
+            };
+            ctx.warn(&format!(
+                "commit signing: not configured — git signs with {}, and the gateway offers dev no signing socket. On the host: {fix}, or sgw refresh to turn signing off",
+                &s["nohost ".len()..]
+            ))
+        }
         "inline" => ctx.fail(
             "user.signingkey is an inline key:: value — the host's, copied in by the Dev Containers extension. Recreate with gateway 0.2.31 or later",
         ),

@@ -56,7 +56,7 @@ dev コンテナから外に出る道はゲートウェイだけです。
    （[理由](docs/template.ja.md#sgw-はホームの外に置く)）。スクリプトはリリースが公開する sha256 を照合する。
    手で入れるなら [Releases](https://github.com/Amakata/sekimore-gw/releases) に同じアーカイブがある:
    ```bash
-   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.14/install.sh | sh -s -- --version 0.3.2-beta.14
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.15/install.sh | sh -s -- --version 0.3.2-beta.15
    ```
    リリースを名指しする。0.3 の安定版が出るまで、`releases/latest/` が配るのは 0.2 のスクリプトで、
    `~/.local/bin` に入れてしまう。`~/.local/bin` に古い `sgw` があれば、入れたあとで消す（スクリプトが示す）。
@@ -142,7 +142,7 @@ dev コンテナから外に出る道はゲートウェイだけです。
 | 踏み台越しに GitHub に届く | `domain_handlers.<host>.ssh_options: [ProxyJump=…]` |
 | 人ごとの値（踏み台のアカウント）を共有の config.yml に書かない | 値に `{name}` を書く（`ProxyJump={bastion}`）。各自が `sgw var set bastion` を実行する |
 | GitHub Enterprise を使う | `domain_handlers` にそのホストを足す（`ssh_port`、`api_base`） |
-| エージェントのコミットを GitHub で Verified にする | `relay.signing_key`（ホストの ssh-agent にある鍵）。GitHub に Signing Key として一度登録する。設定しなければコミットは署名されない |
+| エージェントのコミットを GitHub で Verified にする | `relay.signing_key`（ホストの ssh-agent にある鍵）。GitHub に Signing Key として一度登録する。`fingerprint: "{signing_key}"` と書き、各自が `sgw var set signing_key` を実行する。設定しなければコミットは署名されない |
 | Remote-SSH で繋ぐ Linux VM の上で dev コンテナを動かす | [docs/remote-ssh.ja.md](docs/remote-ssh.ja.md) |
 
 ## 向くとき、向かないとき

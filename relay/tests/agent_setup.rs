@@ -1558,3 +1558,216 @@ async fn a_configured_key_the_host_has_not_added_is_no_signing_key() {
     assert_eq!(git_get(&b.home, "commit.gpgsign"), "true");
     assert!(commit_is_signed(&b));
 }
+
+/// `ssh-keygen -lf` of the host's signing key.
+fn host_fingerprint(host: &HostAgent) -> String {
+    let o = Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(host.key.with_extension("pub"))
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&o.stdout)
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string()
+}
+
+/// #859: the gateway as config.yml sets it up — the project and `relay.signing_key` loaded and
+/// resolved as `serve` loads them, and the signing socket built from them over the per-person
+/// values in `vars`, which the test fills as the store's refresher would.
+async fn gateway_from_config(
+    host: &HostAgent,
+    fingerprint: &str,
+    repo_signing: &str,
+    vars: &sekimore_relay::vars::Vars,
+) -> ApiFixture {
+    let yml = format!(
+        "domain_handlers:\n  github.com: {{ handler: git-relay }}\nrelay:\n  signing_key:\n    fingerprint: \"{fingerprint}\"\n    socket: {}\n    socket_uid: {}\n  project:\n    name: case-a\n    repos:\n      - {{ name: LibOrg/awesome-lib, mode: read-write{repo_signing} }}\n",
+        host.sock.with_file_name("signing-agent.sock").display(),
+        sekimore_relay::agent_setup::files::current_user()
+            .unwrap()
+            .uid,
+    );
+    let r = sekimore_relay::config::parse(Path::new("config.yml"), &yml)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let signing = Arc::new(
+        sekimore_relay::git::agent_proxy::SigningAgent::new(
+            r.relay.signing_key.as_ref().unwrap(),
+            host.sock.clone(),
+            Arc::new(sekimore_relay::audit::Audit::disabled()),
+        )
+        .with_vars(vars.clone()),
+    );
+    let listener = signing.bind().unwrap();
+    tokio::spawn(signing.clone().run(listener));
+    start_api_signing(
+        r.project.clone(),
+        BootstrapMode::Auto,
+        true,
+        vec![board(TEST_BOARD_NUMBER, TEST_BOARD)],
+        None,
+        Forge::BuiltIn,
+        |_| Default::default(),
+        Some(signing),
+    )
+    .await
+}
+
+/// whoami's message, as `sgw-agent whoami` prints it.
+async fn whoami(f: &ApiFixture) -> String {
+    let (code, resp) = post(
+        f.addr,
+        "/whoami",
+        Some(&f.token),
+        &sekimore_relay::api::types::ApiRequest::default(),
+    )
+    .await;
+    assert_eq!(code, 200);
+    resp.message.unwrap()
+}
+
+/// The `signing:` line of a whoami message, or none.
+fn signing_line(msg: &str) -> Option<&str> {
+    msg.lines().find(|l| l.starts_with("signing:"))
+}
+
+fn set_var(vars: &sekimore_relay::vars::Vars, state: sekimore_relay::vars::State) {
+    vars.replace_all(std::collections::HashMap::from([(
+        "signing_key".to_string(),
+        state,
+    )]));
+}
+
+/// #859, #858: `fingerprint: "{signing_key}"`. With a value, whoami says the key is ok on a project
+/// that does not require signing, and dev signs; unset or malformed, whoami and setup say which
+/// value to set and how, never the value, and dev does not sign.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_per_person_signing_key_is_reported_set_unset_or_malformed_at_whoami_and_setup() {
+    use sekimore_relay::vars::State;
+    let Some(host) = host_agent() else { return };
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    let fp = host_fingerprint(&host);
+    let vars = sekimore_relay::vars::Vars::new();
+    let f = gateway_from_config(&host, "{signing_key}", "", &vars).await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(false))).await;
+
+    // ---- set ----
+    set_var(&vars, State::Set(format!("{fp}\n")));
+    let msg = whoami(&f).await;
+    assert_eq!(
+        signing_line(&msg),
+        Some(format!("signing: optional — {fp} ok").as_str()),
+        "{msg}"
+    );
+    let b = bench();
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains("[agent] relay: commits are signed through the gateway's filtered agent"),
+        "{out}"
+    );
+    assert!(commit_is_signed(&b));
+
+    // ---- unset ----
+    set_var(&vars, State::Missing);
+    let unset = "{signing_key} has no value in the secret store; the operator sets it on the host running docker: sgw var set signing_key (or sgw login, which asks for every missing one)";
+    let msg = whoami(&f).await;
+    assert_eq!(
+        signing_line(&msg),
+        Some(format!("signing: optional — {unset}; commits will not sign").as_str()),
+        "{msg}"
+    );
+    let b = bench();
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains(&format!(
+            "[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.\n[agent] relay:   {unset}.\n[agent] relay:   Then Rebuild Container.\n"
+        )),
+        "{out}"
+    );
+    assert!(
+        !out.contains("set relay.signing_key in config.yml"),
+        "{out}"
+    );
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    assert!(!commit_is_signed(&b));
+
+    // ---- malformed: the value is not said back ----
+    let bad = format!("{fp} trailing words");
+    set_var(&vars, State::Set(bad.clone()));
+    let malformed = "the value of {signing_key} is not a key fingerprint: it must be the SHA256:… that `ssh-keygen -lf <key>.pub` prints, and nothing else; fix it on the host running docker: sgw var set signing_key";
+    let msg = whoami(&f).await;
+    assert_eq!(
+        signing_line(&msg),
+        Some(format!("signing: optional — {malformed}; commits will not sign").as_str()),
+        "{msg}"
+    );
+    assert!(!msg.contains("trailing words"), "{msg}");
+    let b = bench();
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains(&format!("[agent] relay:   {malformed}.\n")),
+        "{out}"
+    );
+    assert!(!out.contains("trailing words"), "{out}");
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    assert!(!commit_is_signed(&b));
+}
+
+/// #858: whoami's signing line for a fingerprint written in config.yml: ok or not in the host
+/// agent, on a project that requires signing and on one that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoami_says_the_signing_state_whenever_a_key_is_configured() {
+    let Some(host) = host_agent() else { return };
+    let fp = host_fingerprint(&host);
+    let vars = sekimore_relay::vars::Vars::new();
+    let optional = gateway_from_config(&host, &fp, "", &vars).await;
+    let required = gateway_from_config(&host, &fp, ", signing: required", &vars).await;
+    // `signing: off` is whoami's word for "no key": a repository that says nothing about signing
+    // still has its commits signed with the key, and reads optional
+    let repo_off = gateway_from_config(&host, &fp, ", signing: off", &vars).await;
+    let missing = format!(
+        "{fp} is NOT in the gateway's agent — ask the operator to ssh-add it on the host; commits will not sign"
+    );
+    assert_eq!(
+        signing_line(&whoami(&optional).await),
+        Some(format!("signing: optional — {missing}").as_str())
+    );
+    assert_eq!(
+        signing_line(&whoami(&required).await),
+        Some(format!("signing: required — {missing}").as_str())
+    );
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    assert_eq!(
+        signing_line(&whoami(&optional).await),
+        Some(format!("signing: optional — {fp} ok").as_str())
+    );
+    assert_eq!(
+        signing_line(&whoami(&required).await),
+        Some(format!("signing: required — {fp} ok").as_str())
+    );
+    assert_eq!(
+        signing_line(&whoami(&repo_off).await),
+        Some(format!("signing: optional — {fp} ok").as_str())
+    );
+}
+
+/// #858: without `relay.signing_key`, whoami says `signing: off` — and, on a project that
+/// requires signing, that no key is offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoami_says_signing_off_without_a_key() {
+    let f = start_api(project_case_a(&["pr:create"]), BootstrapMode::Auto, true).await;
+    assert_eq!(signing_line(&whoami(&f).await), Some("signing: off"));
+    let mut project = project_case_a(&["pr:create"]);
+    project.repos[0].signing = sekimore_relay::policy::SigningMode::Required;
+    let f = start_api(project, BootstrapMode::Auto, true).await;
+    assert_eq!(
+        signing_line(&whoami(&f).await),
+        Some("signing: required — no signing key is offered by the gateway — ask the operator; commits will not sign")
+    );
+}

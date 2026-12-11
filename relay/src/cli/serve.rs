@@ -21,7 +21,7 @@ use crate::api::{self, ApiContext, ProjectBoards};
 use crate::audit::Actor;
 use crate::config::{HttpsMode, Resolved, Upstream};
 use crate::git::agent_check::{auth_sock_from_env, preflight_agent};
-use crate::git::agent_proxy::SigningAgent;
+use crate::git::agent_proxy::{KeyState, SigningAgent};
 use crate::git::upstream_ssh::OpenSshUpstream;
 use crate::git::{GitContext, UpstreamGit};
 use crate::github::upstream_token::SecretSource;
@@ -360,11 +360,6 @@ async fn relay(
         log::warn!("authorized_keys is empty; agents must bootstrap (POST /bootstrap) or the operator must `add-key`");
     }
 
-    // #59: the filtered signing agent. Started before the upstream loop so that `/bootstrap` can
-    // report the socket from the first request, and kept out of the loop because the key belongs
-    // to the person, not to an upstream.
-    let signing = start_signing_agent(&r, sock.as_deref(), audit.clone()).await;
-
     // The secret store before the loop: the upstream token lives in it (0.2.18), so each upstream
     // needs somewhere to read it from.
     let (secrets, secret_store) = open_secret_store(&r);
@@ -376,6 +371,11 @@ async fn relay(
     // ssh fills them in when it spawns
     let vars = crate::vars::Vars::new();
     crate::vars::spawn_refresher(vars.clone(), r.var_refs(), secrets.clone());
+
+    // #59: the filtered signing agent. Started before the upstream loop so that `/bootstrap` can
+    // report the socket from the first request, and kept out of the loop because the key belongs
+    // to the person, not to an upstream. #859: its fingerprint may be one of those values
+    let signing = start_signing_agent(&r, sock.as_deref(), audit.clone(), &vars).await;
     // #192: an `https://` proxy (`proxy.upstream_proxy_tls`) is spoken to over TLS, trusting the
     // same roots as the GitHub client (platform, SSL_CERT_FILE, relay.ca_file)
     crate::netutil::init_proxy_tls(r.relay.ca_file.as_deref()).context("proxy TLS roots")?;
@@ -543,6 +543,7 @@ async fn relay(
         git_domains: git_domains(&r),
         project_boards: ProjectBoards::new(r.relay.project.boards.clone()),
         signing: signing.clone(),
+        signing_configured: r.relay.signing_key.is_some(),
         // #366: the command sidecars, each with the credentials it is sent, read from the store
         commands: r
             .relay
@@ -692,17 +693,19 @@ async fn start_signing_agent(
     r: &Resolved,
     host_agent: Option<&Path>,
     audit: Arc<crate::audit::Audit>,
+    vars: &crate::vars::Vars,
 ) -> Option<Arc<SigningAgent>> {
     let cfg = r.relay.signing_key.as_ref()?;
     let Some(host_agent) = host_agent else {
         log::warn!(
             "relay.signing_key is configured but SSH_AUTH_SOCK is not set in the gateway; \
-             no signing socket is offered and the dev container falls back to a key of its own"
+             no signing socket is offered and commits from dev are not signed"
         );
         return None;
     };
     let agent = Arc::new(
         SigningAgent::new(cfg, host_agent.to_path_buf(), audit.clone())
+            .with_vars(vars.clone())
             .remembering(r.relay.state_dir.join("signing-socket-uid")),
     );
     let listener = match agent.bind() {
@@ -716,18 +719,26 @@ async fn start_signing_agent(
             return None;
         }
     };
-    match agent.identity().await {
-        Some(id) => log::info!(
-            "signing key {} is in the host agent ({})",
-            id.fingerprint,
-            id.public_key
+    match cfg.fingerprint_var() {
+        // #859: the store is locked at start-up, so its value is not known yet; the socket
+        // answers for it once it is, and for nothing until then
+        Some(k) => log::info!(
+            "the signing key is the per-person value {{{k}}}; the socket offers it once the \
+             secret store has it (sgw var set {k} on the host)"
         ),
-        None => log::warn!(
-            "the host ssh-agent does not hold {}; commits will not be signed until someone runs \
-             `ssh-add` for it on the host (the socket is served, and answers with no identities \
-             until then)",
-            cfg.fingerprint
-        ),
+        None => match agent.state().await {
+            KeyState::Ready(id) => log::info!(
+                "signing key {} is in the host agent ({})",
+                id.fingerprint,
+                id.public_key
+            ),
+            _ => log::warn!(
+                "the host ssh-agent does not hold {}; commits will not be signed until someone \
+                 runs `ssh-add` for it on the host (the socket is served, and answers with no \
+                 identities until then)",
+                agent.configured()
+            ),
+        },
     }
     audit.log_edge(
         paths::DEV_SIGNING,
@@ -735,7 +746,7 @@ async fn start_signing_agent(
         Actor::System,
         &[
             ("socket", &cfg.socket.display().to_string()),
-            ("fingerprint", &cfg.fingerprint),
+            ("fingerprint", &agent.configured()),
             ("namespace", &cfg.namespace),
         ],
     );

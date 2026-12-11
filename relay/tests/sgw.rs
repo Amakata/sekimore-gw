@@ -8852,6 +8852,37 @@ fn verify_says_commit_signing_is_not_configured_without_a_host_key() {
         "{stdout}"
     );
     assert!(!stdout.contains("OK   dev: git signs"), "{stdout}");
+
+    // #859: with a per-person fingerprint in config.yml, both name the value, not the config
+    std::fs::create_dir_all(f.project.join(".devcontainer/config")).unwrap();
+    std::fs::write(
+        f.project.join(".devcontainer/config/config.yml"),
+        "relay:\n  signing_key:\n    fingerprint: \"{signing_key}\"\n",
+    )
+    .unwrap();
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_GIT_HOME", off.path())
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.lines().any(|l| l.starts_with("note dev: git signs with the key it is meant to")
+            && l.ends_with(": commit signing: not configured — on the host, sgw var set signing_key (the SHA256:… of your signing key) and ssh-add that key, then Rebuild Container")),
+        "{stdout}"
+    );
+    let out = sgw(&f, &["verify"])
+        .env("FAKE_GIT_HOME", on.path())
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(
+        stdout.contains("and the gateway offers dev no signing socket. On the host: sgw var set signing_key and ssh-add that key, then Rebuild Container, or sgw refresh to turn signing off"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("relay.signing_key in config.yml"),
+        "{stdout}"
+    );
 }
 
 /// #756: `sgw signing-key` prints the key dev signs with, or says there is none and fails.
@@ -8880,6 +8911,28 @@ fn signing_key_prints_the_key_in_use_or_says_signing_is_not_configured() {
     assert_eq!(stdout, "");
     assert!(
         stderr.contains("commit signing: not configured — on the host, set relay.signing_key"),
+        "{stderr}"
+    );
+
+    // #859: with a per-person fingerprint in config.yml, the value is what is missing
+    std::fs::create_dir_all(f.project.join(".devcontainer/config")).unwrap();
+    std::fs::write(
+        f.project.join(".devcontainer/config/config.yml"),
+        "relay:\n  signing_key:\n    fingerprint: \"{signing_key}\"\n",
+    )
+    .unwrap();
+    let out = sgw(&f, &["signing-key"])
+        .env("FAKE_GIT_HOME", off.path())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("commit signing: not configured — on the host, sgw var set signing_key (the SHA256:… of your signing key) and ssh-add that key, then Rebuild Container"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("relay.signing_key in config.yml"),
         "{stderr}"
     );
 }

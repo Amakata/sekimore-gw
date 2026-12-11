@@ -58,7 +58,7 @@ You need:
    the release publishes; the [Releases page](https://github.com/Amakata/sekimore-gw/releases)
    has the same archives to install by hand:
    ```bash
-   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.14/install.sh | sh -s -- --version 0.3.2-beta.14
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.15/install.sh | sh -s -- --version 0.3.2-beta.15
    ```
    Name the release: until a stable 0.3 is out, `releases/latest/` serves 0.2's script, which
    installs into `~/.local/bin`. An older `sgw` in `~/.local/bin`: remove it afterwards (the
@@ -147,7 +147,7 @@ Everything else: `sgw --help`.
 | Reach GitHub through a bastion | `domain_handlers.<host>.ssh_options: [ProxyJump=…]` |
 | Keep a per-person value (a bastion account) out of the shared config.yml | Write `{name}` in the value (`ProxyJump={bastion}`); each person runs `sgw var set bastion` |
 | Use GitHub Enterprise | Add its host to `domain_handlers` (`ssh_port`, `api_base`) |
-| Have the agent's commits show as Verified on GitHub | `relay.signing_key` (a key in your host ssh-agent), registered on GitHub once as a Signing Key. Without it, commits are not signed |
+| Have the agent's commits show as Verified on GitHub | `relay.signing_key` (a key in your host ssh-agent), registered on GitHub once as a Signing Key; `fingerprint: "{signing_key}"` and each person runs `sgw var set signing_key`. Without it, commits are not signed |
 | Run the dev container on a Linux VM reached by Remote-SSH | [docs/remote-ssh.md](docs/remote-ssh.md) |
 
 ## Fits, does not fit

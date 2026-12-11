@@ -11,6 +11,16 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.15（2026-12-11）
+
+0.3 系列のプレリリース。`relay.signing_key` に人ごとの鍵のフィンガープリントを書けるようになり、`sgw-agent whoami` が署名の状態を表示する。更新で変えるものはない。
+
+### Enhancement
+
+- `relay.signing_key.fingerprint` に人ごとの値 `"{signing_key}"`（`sgw var set signing_key` で入れる）を書ける。無いか形が違うあいだは署名の socket は鍵を出さず、`sgw check`、`sgw-agent whoami`、`sgw-agent setup` はどの値を入れるかを表示する (#859)
+- `sgw var set` は署名鍵の値を確かめ（`ssh-keygen -l` の 1 行からは fingerprint を取り出す）、`sgw login` は値を尋ね、無くても続ける (#859)
+- `sgw-agent whoami` は、`relay.signing_key` があれば署名鍵の状態を表示する（`signing: optional — SHA256:… ok`）。無ければ `signing: off` (#858)
+
 ## 0.3.2-beta.14（2026-12-11）
 
 0.3 系列のプレリリース。プロジェクト全体のサイドカーのキーが、その種類に無い操作を指していると、設定の読み込みで断る。UPGRADING（0.3.2-beta.14）を読む。

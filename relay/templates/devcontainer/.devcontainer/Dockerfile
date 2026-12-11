@@ -10,7 +10,7 @@
 #     `ARG SGW_BASE` and `FROM ${SGW_BASE}` in place of the FROM line below, keep the
 #     sgw-install-ai lines, and select it in compose.local.yml with
 #       services: { dev: { build: { dockerfile: Dockerfile.local } } }
-FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.14
+FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.2-beta.15
 
 # Claude Code, Codex and the Anthropic skills: not in the base image, downloaded here when you
 # build this image. `sgw-install-ai claude codex skills` picks; remove the lines for none of them

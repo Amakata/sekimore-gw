@@ -1603,11 +1603,14 @@ pub async fn check(path: &Path, timing: bool) -> anyhow::Result<i32> {
     // Whether the configured signing key is actually in that agent. The fingerprint alone says
     // nothing: the observation in #59 was a key that nobody noticed had gone
     if let Some(sk) = &r.relay.signing_key {
+        use crate::git::agent_proxy::KeyState;
         let audit = Arc::new(crate::audit::Audit::disabled());
+        // #859: a `{name}` fingerprint is read from the store, as the gateway reads it
         let agent =
-            crate::git::agent_proxy::SigningAgent::new(sk, sock.clone().unwrap_or_default(), audit);
-        match agent.identity().await {
-            Some(id) => println!(
+            crate::git::agent_proxy::SigningAgent::new(sk, sock.clone().unwrap_or_default(), audit)
+                .with_vars(vars.clone());
+        match agent.state().await {
+            KeyState::Ready(id) => println!(
                 "{}",
                 tf(
                     "op.check.signing_key_ok",
@@ -1620,13 +1623,23 @@ pub async fn check(path: &Path, timing: bool) -> anyhow::Result<i32> {
                     ]
                 )
             ),
-            None => println!(
+            KeyState::NotInAgent(fp) => println!(
                 "{}",
                 tf(
                     "op.check.signing_key_missing",
                     &[
                         ("state", &bad_word(&t("op.check.word.signing_key_missing"))),
-                        ("fingerprint", &sk.fingerprint),
+                        ("fingerprint", &fp),
+                    ]
+                )
+            ),
+            KeyState::Unresolved(e) => println!(
+                "{}",
+                tf(
+                    "op.check.signing_key_unset",
+                    &[
+                        ("state", &bad_word(&t("op.check.word.signing_key_unset"))),
+                        ("error", &e.to_string()),
                     ]
                 )
             ),
@@ -2896,6 +2909,41 @@ async fn var_store(sock: &Path, key: &str, value: &str, secret: bool) -> anyhow:
     Ok(())
 }
 
+/// #859: the key `relay.signing_key.fingerprint` is, when it is written as `{name}`.
+fn signing_var(r: &Resolved) -> Option<String> {
+    r.relay
+        .signing_key
+        .as_ref()
+        .and_then(crate::config::SigningKeyConfig::fingerprint_var)
+}
+
+/// #859: the value for `key` as it is stored. The signing key's has to be a fingerprint — the
+/// gateway would otherwise offer no key, and that shows only when a commit goes unsigned — and a
+/// whole `ssh-keygen -l` / `ssh-add -l` line is taken for the fingerprint in it, which is said.
+/// Any other key's value is stored as it is.
+fn stored_value(
+    r: &Resolved,
+    key: &str,
+    value: &str,
+    note: &mut dyn std::io::Write,
+) -> anyhow::Result<String> {
+    if signing_var(r).as_deref() != Some(key) {
+        return Ok(value.to_string());
+    }
+    match crate::config::fingerprint_in(value) {
+        Some((fp, false)) => Ok(fp),
+        Some((fp, true)) => {
+            let _ = writeln!(note, "took {fp} from the line given for {{{key}}}");
+            Ok(fp)
+        }
+        // Not the value: a paste may hold anything
+        None => bail!(
+            "{{{key}}} is the signing key's fingerprint, and the value is not one: give the \
+             SHA256:… that `ssh-keygen -lf <key>.pub` prints, or that whole line"
+        ),
+    }
+}
+
 /// The keys that are secret whatever was asked: the proxy password, under the key config names.
 fn always_secret(r: &Resolved) -> Vec<String> {
     let (_, password) = match r.proxy.as_ref() {
@@ -2959,6 +3007,19 @@ pub async fn var_set(path: &Path, key: &str, secret: bool) -> anyhow::Result<()>
     }
     let secret = secret || is_secret(&r, key).await?;
     let value = read_var_value(key)?;
+    var_set_value(&r, key, &value, secret, &mut std::io::stderr()).await
+}
+
+/// `var set` once the value is read: checked for where it goes, stored, said.
+async fn var_set_value(
+    r: &Resolved,
+    key: &str,
+    value: &str,
+    secret: bool,
+    note: &mut dyn std::io::Write,
+) -> anyhow::Result<()> {
+    let value = stored_value(r, key, value, note)
+        .map_err(|e| anyhow::anyhow!("{e}; nothing was stored"))?;
     var_store(&r.paths.control_sock, key, &value, secret).await?;
     // Not the value: whoever wants to see one asks for it with `var get`, and a secret one not at all
     if secret {
@@ -3064,37 +3125,97 @@ pub async fn var_list(path: &Path) -> anyhow::Result<()> {
 /// For `login`: ask for every value the config refers to that the store lacks, then read them all.
 /// A locked store is said once rather than per key.
 async fn ask_missing_vars(r: &Resolved) -> anyhow::Result<crate::vars::Vars> {
+    let terminal = store::control::is_terminal(libc::STDIN_FILENO);
+    let mut ask = |prompt: &str| -> anyhow::Result<String> {
+        let s = store::control::prompt(prompt)?;
+        Ok(String::from_utf8_lossy(s.as_bytes()).into_owned())
+    };
+    ask_missing_vars_with(r, terminal, &mut ask, &mut std::io::stderr()).await
+}
+
+/// `ask_missing_vars`, with the terminal, the question and the notes given.
+///
+/// #859: the signing key's value is optional here. A person without a signing key can still log
+/// in — commits from dev are then not signed, which is said — so an empty answer skips it, and a
+/// login without a terminal does not fail on it. An answer that is not a fingerprint is asked
+/// again rather than stored.
+async fn ask_missing_vars_with(
+    r: &Resolved,
+    terminal: bool,
+    ask: &mut dyn FnMut(&str) -> anyhow::Result<String>,
+    note: &mut dyn std::io::Write,
+) -> anyhow::Result<crate::vars::Vars> {
     let refs = r.var_refs();
     let vars = primed_vars(r).await;
-    let missing: Vec<&String> = refs
-        .iter()
-        .filter(|k| vars.state(k) == crate::vars::State::Missing)
-        .collect();
     if refs
         .iter()
         .any(|k| vars.state(k) == crate::vars::State::Locked)
     {
         bail!("config.yml refers to per-person values in the secret store, which is locked: sgw unlock");
     }
-    if missing.is_empty() {
+    let signing = signing_var(r);
+    let (optional, required): (Vec<&String>, Vec<&String>) = refs
+        .iter()
+        .filter(|k| vars.state(k) == crate::vars::State::Missing)
+        .partition(|k| Some(k.as_str()) == signing.as_deref());
+    if optional.is_empty() && required.is_empty() {
         return Ok(vars);
     }
-    if !store::control::is_terminal(libc::STDIN_FILENO) {
-        bail!(
-            "config.yml refers to {} with no value yet; set each with sgw var set <key>",
-            missing
-                .iter()
-                .map(|k| format!("{{{k}}}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    if !terminal {
+        if !required.is_empty() {
+            bail!(
+                "config.yml refers to {} with no value yet; set each with sgw var set <key>",
+                required
+                    .iter()
+                    .map(|k| format!("{{{k}}}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        for k in &optional {
+            writeln!(
+                note,
+                "{{{k}}} has no value: commits from dev are not signed until it has one (sgw var set {k})"
+            )?;
+        }
+        return Ok(vars);
     }
-    eprintln!("config.yml refers to per-person values that are not in the secret store yet:");
-    let always = always_secret(r);
-    for k in missing {
-        let value = read_var_value(k)?;
-        var_store(&r.paths.control_sock, k, &value, always.contains(k)).await?;
-        eprintln!("stored {{{k}}}");
+    if !required.is_empty() {
+        writeln!(
+            note,
+            "config.yml refers to per-person values that are not in the secret store yet:"
+        )?;
+        let always = always_secret(r);
+        for k in required {
+            let value = ask(&format!("Value for {{{k}}} (not echoed)"))?;
+            if value.is_empty() {
+                bail!("the value is empty; nothing was stored");
+            }
+            var_store(&r.paths.control_sock, k, &value, always.contains(k)).await?;
+            writeln!(note, "stored {{{k}}}")?;
+        }
+    }
+    for k in optional {
+        loop {
+            let value = ask(&format!(
+                "Value for {{{k}}}: the SHA256:… of your signing key (ssh-keygen -lf <key>.pub), or empty to skip — commits from dev are then not signed"
+            ))?;
+            if value.trim().is_empty() {
+                writeln!(
+                    note,
+                    "skipped {{{k}}}: commits from dev are not signed until it has a value (sgw var set {k})"
+                )?;
+                break;
+            }
+            match stored_value(r, k, &value, note) {
+                Ok(fp) => {
+                    var_store(&r.paths.control_sock, k, &fp, false).await?;
+                    writeln!(note, "stored {{{k}}}")?;
+                    break;
+                }
+                Err(e) => writeln!(note, "{e}; try again")?,
+            }
+        }
     }
     Ok(primed_vars(r).await)
 }
@@ -3278,12 +3399,17 @@ mod tests {
     }
     /// A config whose state dir is `dir`, and an unlocked store served on its control socket.
     async fn served_config(dir: &Path) -> (PathBuf, Resolved) {
+        served_config_with(dir, "").await
+    }
+
+    /// `served_config`, with `extra` under `relay:`.
+    async fn served_config_with(dir: &Path, extra: &str) -> (PathBuf, Resolved) {
         use crate::store::crypto::{Kdf, KdfParams, Secret};
         let cfg = dir.join("config.yml");
         std::fs::write(
             &cfg,
             format!(
-                "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {}\n  project: {{ name: x }}\n",
+                "domain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {}\n{extra}  project: {{ name: x }}\n",
                 dir.display()
             ),
         )
@@ -3313,6 +3439,161 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         (cfg, r)
+    }
+
+    const FP: &str = "SHA256:jKUukqk9WD+ycgT05yemhOEOxL4M5i+0l4Ibm7ZMqnw";
+    const SIGNING: &str = "  signing_key:\n    fingerprint: \"{signing_key}\"\n";
+
+    /// What the store holds for `key`, read as the gateway reads it.
+    async fn stored(r: &Resolved, key: &str) -> crate::vars::State {
+        crate::vars::read(&[key.to_string()], &secret_source_via_socket(r))
+            .await
+            .remove(key)
+            .unwrap()
+    }
+
+    /// Answers given in turn, as a person at the terminal would; one more question fails.
+    fn answers(list: &[&str]) -> impl FnMut(&str) -> anyhow::Result<String> {
+        let mut left: std::collections::VecDeque<String> =
+            list.iter().map(|s| s.to_string()).collect();
+        move |_| {
+            left.pop_front()
+                .ok_or_else(|| anyhow::anyhow!("asked once too often"))
+        }
+    }
+
+    /// #859: `sgw var set` of the signing key's value: a fingerprint is stored, the fingerprint in
+    /// a whole `ssh-keygen -l` line is taken (and said), anything else is refused without being
+    /// stored or said back. Another key's value is stored as it is.
+    #[tokio::test]
+    async fn var_set_checks_the_signing_keys_value_as_a_fingerprint() {
+        use crate::vars::State;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, r) = served_config_with(dir.path(), SIGNING).await;
+        let mut note = Vec::new();
+        var_set_value(&r, "signing_key", &format!("{FP}\n"), false, &mut note)
+            .await
+            .unwrap();
+        assert_eq!(stored(&r, "signing_key").await, State::Set(FP.into()));
+        assert!(note.is_empty(), "{}", String::from_utf8_lossy(&note));
+
+        var_store(&r.paths.control_sock, "signing_key", "x", false)
+            .await
+            .unwrap();
+        let line = format!("256 {FP} alice@example.com (ED25519)");
+        var_set_value(&r, "signing_key", &line, false, &mut note)
+            .await
+            .unwrap();
+        assert_eq!(stored(&r, "signing_key").await, State::Set(FP.into()));
+        assert_eq!(
+            String::from_utf8_lossy(&note),
+            format!("took {FP} from the line given for {{signing_key}}\n")
+        );
+
+        let other = "SHA256:BPnhv9Y0VNYlhPNIiXwzhO9SAdWH9wgtxfOUtvGJkoA";
+        for bad in [
+            "sha256:jKUukqk9WD+ycgT05yemhOEOxL4M5i+0l4Ibm7ZMqnw",
+            "SHA256:jKUukqk9WD+ycgT05yemhOEOxL4M5i",
+            "MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48",
+            "{other}",
+            &format!("{FP} {other}"),
+        ] {
+            let e = var_set_value(&r, "signing_key", bad, false, &mut Vec::new())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("is the signing key's fingerprint, and the value is not one")
+                    && e.ends_with("nothing was stored")
+                    && !e.contains(bad),
+                "{bad}: {e}"
+            );
+            assert_eq!(
+                stored(&r, "signing_key").await,
+                State::Set(FP.into()),
+                "{bad}"
+            );
+        }
+
+        var_set_value(
+            &r,
+            "bastion",
+            "alice@bastion.example.com",
+            false,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored(&r, "bastion").await,
+            State::Set("alice@bastion.example.com".into())
+        );
+    }
+
+    /// #859: at `sgw login` the signing key's value is optional. Without a terminal its absence is
+    /// said and the login goes on; at one, an empty answer skips it, and an answer that is not a
+    /// fingerprint is asked again, a whole `ssh-keygen -l` line giving its fingerprint.
+    #[tokio::test]
+    async fn login_asks_for_the_signing_key_and_goes_on_without_it() {
+        use crate::vars::State;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, r) = served_config_with(dir.path(), SIGNING).await;
+
+        // ---- no terminal: said, not a failure ----
+        let mut note = Vec::new();
+        let vars = ask_missing_vars_with(&r, false, &mut answers(&[]), &mut note)
+            .await
+            .unwrap();
+        assert_eq!(vars.state("signing_key"), State::Missing);
+        assert_eq!(
+            String::from_utf8_lossy(&note),
+            "{signing_key} has no value: commits from dev are not signed until it has one (sgw var set signing_key)\n"
+        );
+
+        // ---- a terminal, skipped ----
+        let mut note = Vec::new();
+        ask_missing_vars_with(&r, true, &mut answers(&["  "]), &mut note)
+            .await
+            .unwrap();
+        assert_eq!(stored(&r, "signing_key").await, State::Missing);
+        assert!(
+            String::from_utf8_lossy(&note).starts_with("skipped {signing_key}"),
+            "{}",
+            String::from_utf8_lossy(&note)
+        );
+
+        // ---- a terminal: a wrong answer, then a whole line ----
+        let mut note = Vec::new();
+        let vars = ask_missing_vars_with(
+            &r,
+            true,
+            &mut answers(&[
+                "sha256:nope",
+                &format!("256 {FP} alice@example.com (ED25519)"),
+            ]),
+            &mut note,
+        )
+        .await
+        .unwrap();
+        let said = String::from_utf8_lossy(&note);
+        assert!(
+            said.contains("the value is not one: give the SHA256:")
+                && said.contains("; try again\n")
+                && !said.contains("nope"),
+            "{said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "took {FP} from the line given for {{signing_key}}\nstored {{signing_key}}\n"
+            )),
+            "{said}"
+        );
+        assert_eq!(vars.fingerprint("signing_key").unwrap(), FP);
+
+        // ---- with the value there, nothing is asked ----
+        ask_missing_vars_with(&r, true, &mut answers(&[]), &mut Vec::new())
+            .await
+            .unwrap();
     }
 
     /// #334: a value set as a secret cannot be read back, stays a secret when it is replaced

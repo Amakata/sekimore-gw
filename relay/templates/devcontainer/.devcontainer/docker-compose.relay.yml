@@ -34,7 +34,8 @@
 #       - That socket passes nothing but git signatures (SSHSIG, namespace=git), so it cannot be
 #         used to authenticate. The operator's other keys are hidden by fingerprint, even though
 #         they sit in the same agent.
-#       - Without relay.signing_key, this volume goes unused (dev generates a key as before).
+#       - Without relay.signing_key, this volume goes unused and commits from dev are not signed
+#         (dev never generates a key of its own).
 #
 # Assumes the operator's agent is not forwarded into dev (`ssh-add -l` inside dev lists the signing key alone).
 # How to stop the Dev Containers extension's implicit forwarding is in
@@ -75,7 +76,7 @@ services:
       - SEKIMORE_SIGNING_KEY_COMMENT=${SEKIMORE_SIGNING_KEY_COMMENT:-}
 
   sekimore-github:
-    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.14
+    image: ghcr.io/amakata/sekimore-gw:0.3.2-beta.15
     entrypoint:
       - sekimore-relay
       - sidecar
