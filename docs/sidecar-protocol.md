@@ -420,6 +420,13 @@ A change to a target (`allow`, `deny`, its settings) or to any other relay setti
 A grant on one target never reaches another: the gateway sends the target it decided on, and
 nothing else names one.
 
+A project-wide `deny` reaches every target of the sidecar whose resource it names (#849). A
+target's `resource:action` is denied by that key; a word (`read`) by `<resource>:read` for any
+resource the sidecar serves: `jira:read` for a built-in Jira, `jira-legacy:read` for that plugin
+instance alone, `ticket:read` or `wiki:read` for a sidecar serving `[ticket, wiki]`. What it
+denies is gone from `whoami`, from the targets a command lists, and from the call, which is
+refused (403) naming the deny.
+
 ### What crosses
 
 1. `POST /command` carries `target: {"name", "settings"}`: the target's keys but `allow` /

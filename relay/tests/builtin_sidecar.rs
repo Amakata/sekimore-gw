@@ -436,16 +436,18 @@ async fn a_built_in_s_configuration_is_checked_when_it_is_loaded() {
     assert!(e.contains("a forge relay is built in already"), "{e}");
 }
 
-/// A project-wide deny of a name wins over every target that allows it.
+/// A project-wide deny of a name wins over every target that allows it. #849: written as config
+/// takes it, `<resource>:<name>` (`echo:read`), and the refusal names it.
 #[tokio::test]
 async fn a_project_wide_deny_wins_over_a_target() {
-    let r = start_with(TARGETS, &[], &["read"], false).await;
+    let r = start_with(TARGETS, &[], &["echo:read"], false).await;
     let (code, resp) = call(&r, "/x/echo/item/list", json!({"path": ["ops"]}), "ops").await;
     assert_eq!(code, 403, "{:?}", resp.raw);
-    assert!(resp
-        .error
-        .unwrap()
-        .contains("no target of this project grants it"));
+    let e = resp.error.unwrap();
+    assert!(
+        e.contains("read is denied on every echo target by the project-wide deny echo:read"),
+        "{e}"
+    );
     // and the command is listed as granted nowhere
     let (_, resp) = post(
         r.f.addr,
@@ -664,6 +666,52 @@ fn check_asks_the_slow_things_at_once_and_says_them_in_order() {
     ] {
         assert!(stderr.lines().any(|x| x.starts_with(l)), "{l}: {stderr}");
     }
+}
+
+/// #849: the operator's `config` shows, on each target, what the project-wide deny takes off it
+/// and with which key: `echo-old:read` on `echo-old`'s target, nothing on `echo`'s.
+#[test]
+fn config_shows_what_the_project_wide_deny_takes_off_a_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let config = dir.path().join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {s}\n  plugin_socket_root: {d}\n  sidecars:\n    echo:\n      plugin: echo\n    echo-old:\n      plugin: echo\n  project:\n    name: x\n    repos:\n      - {{ name: ExampleOrg/app, mode: read-write }}\n    permissions:\n      allow: [pr:read]\n      deny: [echo-old:read]\n      echo:\n        docs: {{ space: docs, allow: [read, write] }}\n      echo-old:\n        old: {{ space: old, allow: [read, write], deny: [write] }}\n",
+            s = state.display(),
+            d = dir.path().display()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+        .env("SEKIMORE_CONFIG_PATH", &config)
+        .env("SEKIMORE_LANG", "en")
+        .args(["config"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = |t: &str| {
+        stdout
+            .lines()
+            .find(|l| l.trim_start().starts_with(&format!("{t} ")))
+            .unwrap_or_else(|| panic!("{t}: {stdout}"))
+            .split_whitespace()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert_eq!(line("echo.docs"), "allow=read write");
+    assert_eq!(
+        line("echo-old.old"),
+        "allow=read write deny=write project-deny=read(echo-old:read)"
+    );
 }
 
 /// #743: the operator's commands take `plugin:` as they take `builtin:`: `check` verifies each

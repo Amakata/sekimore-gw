@@ -1246,6 +1246,20 @@ pub async fn config(path: &Path) -> anyhow::Result<()> {
             if !st.deny.is_empty() {
                 parts.push(format!("deny={}", list(&st.deny)));
             }
+            // #849: what the project-wide deny takes off this target, with the key that does
+            let wide: Vec<String> = st
+                .allow
+                .iter()
+                .filter(|p| !st.deny.contains(*p))
+                .filter_map(|p| {
+                    r.project
+                        .project_deny(&st.service, p)
+                        .map(|k| format!("{p}({k})"))
+                })
+                .collect();
+            if !wide.is_empty() {
+                parts.push(format!("project-deny={}", wide.join(" ")));
+            }
             println!(
                 "  {:<40} {}",
                 format!("{}.{}", st.service, st.name),

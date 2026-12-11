@@ -125,6 +125,8 @@ Each is granted per target, on its own; none implies another.
 | `create` | `issue create` |
 | `attachment` | `attachment get` (#685) |
 
+To take a permission off every target at once, deny it project-wide as `jira:<permission>` (`deny: [jira:comment]` under `relay.project.permissions`). A plugin instance is named by its own name (`jira-legacy:comment`), and the deny reaches that instance's targets alone. `whoami` leaves it out, and a call is refused (403) naming the deny (#849).
+
 A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 ## Values the filters take (`meta`)

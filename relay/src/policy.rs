@@ -12,7 +12,7 @@
 //!   - Those are only constructed by passing the policy check
 //!   - So **forgetting the check does not compile**
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 // ---- resources x actions ----
@@ -590,6 +590,9 @@ pub struct Project {
     /// Strings, not `(Resource, Action)`: the resources are whatever the sidecars declare
     ext_allow: BTreeSet<String>,
     ext_deny: BTreeSet<String>,
+    /// #849: each command sidecar's resources, keyed by the resource, valued by the sidecar: what
+    /// a project-wide deny (`jira:read`) names, so it reaches that sidecar's targets
+    ext_owner: BTreeMap<String, String>,
     /// #412: the command sidecars' targets. See [`ServiceTarget`]: nothing grants through them yet
     pub targets: Vec<ServiceTarget>,
 }
@@ -641,6 +644,9 @@ pub enum Denied {
         target: String,
         permission: String,
         allowed: Vec<String>,
+        /// #849: the project-wide deny that took it off every target of the sidecar, when that
+        /// is why
+        project_deny: Option<String>,
     },
     /// Anything other than git-upload-pack / git-receive-pack
     UnsupportedCommand {
@@ -740,7 +746,18 @@ impl fmt::Display for Denied {
                 service,
                 target,
                 permission,
+                allowed: _,
+                project_deny: Some(key),
+            } => write!(
+                f,
+                "{permission} is denied on every {service} target by the project-wide deny {key} (relay.project.permissions.deny), so not on {target:?} either"
+            ),
+            Denied::TargetNotPermitted {
+                service,
+                target,
+                permission,
                 allowed,
+                project_deny: None,
             } => {
                 let known = if allowed.is_empty() {
                     "no target of this project grants it".to_string()
@@ -955,6 +972,7 @@ impl Project {
             branch: crate::config::BranchConfig::default(),
             ext_allow: BTreeSet::new(),
             ext_deny: BTreeSet::new(),
+            ext_owner: BTreeMap::new(),
             targets: Vec::new(),
         }
     }
@@ -1543,6 +1561,12 @@ impl Project {
         self.ext_deny = deny.iter().cloned().collect();
     }
 
+    /// #849: the command sidecars' resources, each with the sidecar that serves it
+    /// (`config::command_resources`).
+    pub fn set_command_resources(&mut self, owners: BTreeMap<String, String>) {
+        self.ext_owner = owners;
+    }
+
     /// #366: the only way to an [`CommandAuthorized`]. A command sidecar's permission is the
     /// project's alone — granted, and not denied.
     pub fn authorize_command(&self, permission: &str) -> Result<CommandAuthorized<'_>, Denied> {
@@ -1559,7 +1583,8 @@ impl Project {
     }
 
     /// #412: whether a command sidecar's target allows `permission` — named, listed in its allow,
-    /// and not in its deny.
+    /// and not in its deny. The target's own say only: what a call is decided on is
+    /// [`Self::target_grants`], which also takes the project-wide deny (#849).
     pub fn target_allows(&self, service: &str, name: &str, permission: &str) -> bool {
         self.targets.iter().any(|t| {
             t.service == service
@@ -1575,18 +1600,33 @@ impl Project {
     pub fn target_grants(&self, target: &ServiceTarget, permission: &str) -> bool {
         target.allow.contains(permission)
             && !target.deny.contains(permission)
-            && !self.ext_deny.contains(permission)
+            && self.project_deny(&target.service, permission).is_none()
+    }
+
+    /// #849: the project-wide deny (`relay.project.permissions.deny`) that takes `permission` off
+    /// every target of `service`, if one does. A target's `resource:action` is denied by that key
+    /// itself; a word (`read`) by `<resource>:read` for any resource the sidecar serves — its
+    /// name for a plugin instance (`jira-legacy:read`), the kind's for a built-in (`jira:read`).
+    pub fn project_deny(&self, service: &str, permission: &str) -> Option<&str> {
+        if permission.contains(':') {
+            return self.ext_deny.get(permission).map(String::as_str);
+        }
+        self.ext_deny
+            .iter()
+            .find(|k| {
+                k.split_once(':').is_some_and(|(r, a)| {
+                    a == permission && self.ext_owner.get(r).is_some_and(|s| s == service)
+                })
+            })
+            .map(String::as_str)
     }
 
     /// #595: the logical names of `service`'s targets on which a command needing `permission`
     /// is allowed ([`Self::authorize_target_command`]), in the order written.
     pub fn targets_allowing(&self, service: &str, permission: &str) -> Vec<String> {
-        if self.ext_deny.contains(permission) {
-            return Vec::new();
-        }
         self.targets
             .iter()
-            .filter(|t| t.service == service && self.target_allows(service, &t.name, permission))
+            .filter(|t| t.service == service && self.target_grants(t, permission))
             .map(|t| t.name.clone())
             .collect()
     }
@@ -1621,6 +1661,11 @@ impl Project {
             target: target.to_string(),
             permission: permission.to_string(),
             allowed: self.targets_allowing(service, permission),
+            // said only where it is the reason: the target itself allows the permission
+            project_deny: found
+                .filter(|t| t.allow.contains(permission) && !t.deny.contains(permission))
+                .and_then(|_| self.project_deny(service, permission))
+                .map(str::to_string),
         })
     }
 }
@@ -1664,7 +1709,8 @@ mod tests {
             deny: set(&["update"]),
             settings: serde_json::Map::new(),
         }];
-        p.set_extensions(&[], &["comment".to_string()]);
+        p.set_extensions(&[], &["notes:comment".to_string()]);
+        p.set_command_resources(BTreeMap::from([("notes".to_string(), "notes".to_string())]));
         let t = p.targets[0].clone();
         for (permission, granted) in [
             ("read", true),

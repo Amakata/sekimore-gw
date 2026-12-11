@@ -110,6 +110,8 @@ Data Center; the agent's commands are the same for both.
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` refuses it if the page changed | `update` |
 
+To take a permission off every target at once, deny it project-wide as `confluence:<permission>` (`deny: [confluence:comment]` under `relay.project.permissions`). A plugin instance is named by its own name (`confluence-legacy:comment`), and the deny reaches that instance's targets alone. `whoami` leaves it out, and a call is refused (403) naming the deny (#849).
+
 Each permission is granted on its own, per target (`allow`). A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 ## Recent change and people

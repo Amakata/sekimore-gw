@@ -104,6 +104,8 @@ Confluence Cloud と Data Center の両方に対応し、AI が使うコマン�
 | `page create --title <t> --body <storage> [--parent <id>]` | `create` |
 | `page update --page <id> --body <storage> [--title <t>] [--version <n>]` — `--version` を渡すと、その間に変わったページは拒否する | `update` |
 
+すべての対象から一度に権限を外すときは、プロジェクト全体の deny に `confluence:<権限>` と書く（`relay.project.permissions` の `deny: [confluence:comment]`）。プラグインのインスタンスは自分の名前で書き（`confluence-legacy:comment`）、そのインスタンスの対象にだけ効く。`whoami` には出ず、呼び出しはその deny を示して拒否する（403）（#849）。
+
 権限は対象ごとに 1 つずつ与える（`allow`）。対象の変更（`allow`、`deny`、その設定）とほかのリレーの設定は、ゲートウェイが起動するときに読む。`sgw restart`（または `sgw recreate`）を実行する。`sgw restart --sidecars` では反映されない。
 
 ## 最近の変更と人

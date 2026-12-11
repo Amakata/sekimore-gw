@@ -1408,7 +1408,8 @@ impl CommandSidecar {
         let mut out = Vec::new();
         for t in project.targets.iter().filter(|t| t.service == self.name) {
             let settings = self.settings_of(t, &project.name).await;
-            for p in t.allow.iter().filter(|p| !t.deny.contains(*p)) {
+            // #849: what the target grants, the project-wide deny taken off as a call has it
+            for p in t.allow.iter().filter(|p| project.target_grants(t, p)) {
                 let r = match &settings {
                     Ok(s) => self
                         .held_plugin_rule(&t.name, s, p, &project.name)

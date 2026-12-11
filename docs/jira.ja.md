@@ -111,6 +111,8 @@ relay:
 | `create` | `issue create` |
 | `attachment` | `attachment get`（#685） |
 
+すべての対象から一度に権限を外すときは、プロジェクト全体の deny に `jira:<権限>` と書く（`relay.project.permissions` の `deny: [jira:comment]`）。プラグインのインスタンスは自分の名前で書き（`jira-legacy:comment`）、そのインスタンスの対象にだけ効く。`whoami` には出ず、呼び出しはその deny を示して拒否する（403）（#849）。
+
 対象の変更（`allow`、`deny`、その設定）とほかのリレーの設定は、ゲートウェイが起動するときに読む。`sgw restart`（または `sgw recreate`）を実行する。`sgw restart --sidecars` では反映されない。
 
 ## 絞り込みに使える値（`meta`）

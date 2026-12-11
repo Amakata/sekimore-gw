@@ -128,11 +128,20 @@ struct Run {
 }
 
 async fn start(target: &str, p: Plugin) -> Run {
+    start_denying(target, p, "").await
+}
+
+/// #849: [`start`], with the project-wide `deny` (the keys, comma-separated) beside its allow
+async fn start_denying(target: &str, p: Plugin, deny: &str) -> Run {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("echo/plugin.sock");
     std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
     let seen = serve(&sock, p);
-    let r = sekimore_relay::config::parse(Path::new("t.yml"), &config(&sock, target))
+    let text = config(&sock, target).replace(
+        "      allow: [pr:create]\n",
+        &format!("      allow: [pr:create]\n      deny: [{deny}]\n"),
+    );
+    let r = sekimore_relay::config::parse(Path::new("t.yml"), &text)
         .unwrap()
         .resolve()
         .unwrap();
@@ -244,6 +253,33 @@ async fn a_narrower_rule_the_plugin_makes_is_enforced() {
     let (t, p, rule) = &rules[0];
     assert_eq!((t.as_str(), p.as_str()), ("t", "read"));
     assert_eq!(rule.as_ref().unwrap().summary(), "b and below; not secret");
+}
+
+/// #849: a permission the project-wide deny (`echo:read`) takes off the target has no rule in
+/// `sgw check`, and its call is refused before the plugin is asked for a rule.
+#[tokio::test]
+async fn a_project_wide_deny_leaves_no_rule_to_show() {
+    let r = start_denying(
+        "space: b, subtree: true",
+        Plugin {
+            rule: Some(json!({"rule": {"root": "b", "subtree": true}})),
+            target_schema: None,
+        },
+        "echo:read",
+    )
+    .await;
+    assert_eq!(r.sidecar.plugin_rules(&r.project).await.unwrap(), vec![]);
+    let (code, resp) = show(&r, "b/x").await;
+    assert_eq!(code, 403, "{:?}", resp.raw);
+    assert!(
+        resp.error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("by the project-wide deny echo:read"),
+        "{:?}",
+        resp.error
+    );
+    assert!(sent(&r, "/rule").is_empty() && sent(&r, "/command").is_empty());
 }
 
 /// The plugin's rule is the gateway's own: it passes, audited as not differing.

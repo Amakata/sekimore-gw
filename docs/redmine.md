@@ -92,6 +92,8 @@ what to write instead.
 | `fields` | For `update`: the fields it may set (below). Without it: none |
 | `allow` / `deny` | `read`, `comment`, `status`, `update`, `create`. None implies another |
 
+To take a permission off every target at once, deny it project-wide as `redmine:<permission>` (`deny: [redmine:comment]` under `relay.project.permissions`). A plugin instance is named by its own name (`redmine-legacy:comment`), and the deny reaches that instance's targets alone. `whoami` leaves it out, and a call is refused (403) naming the deny (#849).
+
 A change to a target (`allow`, `deny`, its settings) or to any other relay setting is read by the gateway when it starts: run `sgw restart` (or `sgw recreate`). `sgw restart --sidecars` does not apply it.
 
 Where a project is (its parent chain) is read from Redmine on every call, so a project moved under
