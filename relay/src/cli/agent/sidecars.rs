@@ -212,8 +212,10 @@ fn add(parent: Command, words: &[&str], c: &GrantedCommand) -> Command {
                 );
         }
         for a in &c.spec.args {
+            // #844: an alias names the same argument, sent by its name
             let mut arg = Arg::new(a.name.clone())
                 .long(a.name.clone())
+                .visible_aliases(a.aliases.clone())
                 .help(plain(&a.help));
             arg = match a.kind {
                 ArgKind::String => arg.value_parser(clap::value_parser!(String)),
@@ -1246,6 +1248,7 @@ mod tests {
             help: String::new(),
             kind,
             required,
+            aliases: Vec::new(),
         };
         RelayList {
             relays: vec![
@@ -1506,6 +1509,7 @@ mod tests {
             help: String::new(),
             kind: ArgKind::Bool,
             required: false,
+            aliases: Vec::new(),
         });
         own.relays[1].commands[0].spec.target = true;
         let words: Vec<String> = own.relays[1].commands[0]

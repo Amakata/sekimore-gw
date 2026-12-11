@@ -180,7 +180,7 @@ sekimore github project add-item / update-item --board 2      [project:add_item]
 ## Sidecars (other services through the relay)
 
 - A project may add sidecars: other services with commands of their own, run as `sgw-agent <sidecar> <command> --<arg> …`. `sgw-agent --help` lists the ones you can use, and `sgw-agent <sidecar> --help` their commands. Each sidecar's guide is at the end of this guide.
-- `whoami` lists their permissions on a line of their own (`sidecar permissions`). They are the project's alone: a repository line never changes them.
+- `whoami` lists their permissions on a line of their own (`sidecar permissions`); a sidecar whose commands act on targets (Jira, Confluence, Redmine) has a line under `sidecar targets` instead, each target with what it allows. They are the project's alone: a repository line never changes them.
 - What you cannot use is hidden. `--show-unavailable` lists it too, with why (`[not allowed: needs notes:delete]`, `[not available: …]`).
 - The commands come from what `sgw-agent setup` saved when the container started. When a sidecar is added or changed, ask a human to run `sgw refresh` on the host.
 - Sidecars are experimental in 0.3.0: a sidecar's commands, arguments and permission names may change when the gateway is updated. Read `sgw-agent <sidecar> --help` again after an update rather than relying on what worked before.

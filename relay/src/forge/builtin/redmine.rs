@@ -78,6 +78,7 @@ fn arg(name: &str, help: &str, kind: ArgKind, required: bool) -> ArgSpec {
         help: help.into(),
         kind,
         required,
+        aliases: Vec::new(),
     }
 }
 
@@ -1744,7 +1745,7 @@ impl Builtin for Redmine {
              - `sgw-agent {name} issue create --target <t> --subject <text> [--description <text>] [--tracker <id>] [--priority <id>] [--project <id>]` creates an issue (create)\n\n\
              `--since <when>`: changed at or after it: a date, its midnight in the zone in use (`2026-12-01`), a date-time with its zone (`2026-12-01T09:00+09:00`), or a span back from now (`12h`, `3d`, `2w`). `--sort updated`: newest change first, then the highest id; a change made while paging can move an issue to another page. `<who>` is `me`, `none` (`--assignee` only), or a Redmine user id, as an item's `assignee_id` / `author_id` shows it; `--updated-by` is refused (Redmine's API has no filter for it).\n\n\
              `<filters>`, any of: `--status open|closed|all|<name>` (default open), `--type <tracker>`, `--priority <name>`, `--version <target version>`, `--label <issue category>`, `--parent <issue number>` (its children), `--due overdue` (due before today) or `--due before:<date>` (before that day), `--created-since <when>`, `--tz <zone>` (`Asia/Tokyo`, `+09:00`: the zone dates are read in; default the sidecar's, else UTC; a reply read in another zone says so). Names are Redmine's, as it writes them (another case is taken when it names only one), or the id `meta` prints; a tracker, version or category is the listed project's own. Each item is short: `id`, `subject`, `type`, `status`, `priority`, `assignee` and `assignee_id`, `author` and `author_id`, `due`, `updated`, and `line`, all of it on one line; `issue show` has the rest. Redmine's listing does not say who made the last change.\n\n\
-             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target). An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
+             `--project` is a Redmine project identifier inside the target; without it, the target's own project. A listing gives no total. A page that ends with `more: --offset <n>` has more: ask again with that `--offset` (or `--next`, the same) and the same options. Without it, the listing is complete; a page can be empty and still have more (its issues were outside the target). An issue outside the target is refused (403) or left out; that is the configuration, not a fault to work around.\n"
         )
     }
 
@@ -1779,7 +1780,7 @@ impl Builtin for Redmine {
                     ArgKind::Int,
                     false,
                 ),
-                arg("offset", "Skip this many", ArgKind::Int, false),
+                arg("offset", "Skip this many", ArgKind::Int, false).with_aliases(&["next"]),
             ]);
             a.extend(since::args());
             a.extend([

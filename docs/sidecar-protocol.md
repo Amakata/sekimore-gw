@@ -173,6 +173,7 @@ Who the sidecar is and what it offers.
 | `args[].help` | no | One line |
 | `args[].kind` | no | `string` (default), `int`, `bool`, `list` |
 | `args[].required` | no | Default `false` |
+| `args[].aliases` | no | Other names the command line takes it by (`["next"]`: `--next` for `--cursor`); the wire has `name` only. An older `sgw-agent` takes `name` only |
 
 A missing required field makes the whole describe unreadable, and the sidecar is not connected.
 
@@ -202,6 +203,7 @@ A **word** is lower-case letters, digits, `_` and `-`, starting with a letter.
 | a permission is `<one of its resources>:<word>` | `pr:merge`, `notes` |
 | an argument name is a word, and not `help` | `Text`, `help` |
 | no argument is declared twice | two `text` |
+| an alias is a word, not `help`, `target`, `json`, `out` or `force`, and no other argument's name or alias | `"aliases": ["text"]` beside `text` |
 | a `bool` argument is not `required` | `{"kind": "bool", "required": true}` |
 | `about`, `commands[].about` and `args[].help` are one line of at most 120 characters, with no control character and no `[` or `]` | `"Notes\nhelp  Print this message"`, `"Notes [not available: …]"` |
 | `guide` has no control character but newline and tab | an escape sequence (`\u001b[2J`) |
@@ -839,7 +841,9 @@ Underneath, a command is `POST /x/<sidecar>/<word>/<word>` with the project toke
 The answer is `{"ok": true, "message": …, "raw": <data>}`, or `{"ok": false, "error": …}` with
 the status above. `sgw-agent` prints `message`, or `data` when there is no message, or the error.
 `sgw-agent whoami` lists the granted permissions on a line of their own:
-`sidecar permissions (sgw-agent <sidecar> …): notes:read notes:write`.
+`sidecar permissions (sgw-agent <sidecar> …): notes:read notes:write`. A sidecar with targets
+has a line per sidecar under `sidecar targets (…)`, each target with what it allows (allow less
+deny): `jira  ops: comment read; ops-read: read`.
 
 The GitHub commands are `sgw-agent github <command>`. Their top-level form (`sgw-agent pr …`) is
 deprecated: it prints a notice on stderr and is removed in 0.4.0.

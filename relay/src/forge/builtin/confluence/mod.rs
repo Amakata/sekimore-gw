@@ -579,6 +579,7 @@ fn arg(name: &str, help: &str, kind: ArgKind, required: bool) -> ArgSpec {
         help: help.into(),
         kind,
         required,
+        aliases: Vec::new(),
     }
 }
 
@@ -1651,7 +1652,7 @@ impl Builtin for Confluence {
              - `sgw-agent {name} page comment --target <t> --page <id> --text <text>` adds a comment to a page, as plain text (target, comment)\n\
              - `sgw-agent {name} page create --target <t> --title <title> --body <storage> [--parent <id>]` creates a page (target, create)\n\
              - `sgw-agent {name} page update --target <t> --page <id> --body <storage> [--title <title>] [--version <n>]` replaces a page's body (target, update)\n\n\
-             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. A target that names a page tree that could not be found is closed: every call on it is refused until a human fixes it (`sgw check` on the host says which). When a list or a search has more, its message gives the `--cursor` for the next page; a page of results that were all left out says how many, and the cursor to go on with.\n\n\
+             A page id is the number in the page's URL. Each target is a space, possibly narrowed to some page trees or labels: a page outside it is refused, or left out of a list, without saying why. A target that names a page tree that could not be found is closed: every call on it is refused until a human fixes it (`sgw check` on the host says which). When a list or a search has more, its message gives the `--cursor` for the next page (`--next` is the same); a page of results that were all left out says how many, and the cursor to go on with. `--id` is the same as `--page` (but in `attachment get`, where it is the attachment's) and as `--under` of `page children`.\n\n\
              `<recent>`, any of: `--since <when>` (changed at or after it, to the minute: a date, midnight in `--tz`, `2026-12-01`; a date-time with its zone, `2026-12-01T09:00+09:00`; or a span back from now, `12h`, `3d`, `2w`), `--tz <zone>` (the zone a date is read in: `Asia/Tokyo`, `+09:00`; default: the sidecar's `timezone`, else UTC; the message says `dates read in <zone>` when not UTC), `--sort updated` (newest change first; a list is by title, a search by relevance, without it), `--author <who>` (who created the page). `<who>` is `me` or the `author.id` / `updated_by.id` an item shows (Cloud's account id, Data Center's user name). `--updated-by <who>`: has a change by them (CQL `contributor`: created or edited it, at any time, not only the last change, and not bounded by `--since`). A list or a search prints a line a page: id | space | updated <when> by <name> (<id>) | title; `--json` for every field (`updated`, `updated_by`, `author`, `parent`, `labels`, …).\n\n\
              `--body` is Confluence storage format (XHTML). Get a page's with `page show --format raw`, and pass the version it shows (`v<n>` in its first line, `version` in `--json`) as `--version` so a change made meanwhile is not overwritten. A large page's storage comes in parts: a reply with `part: true` is a part, never a body to send back on its own; join every part, each of the same `version`, up to the one with `complete: true`, and send the whole (nothing can tell a body joined wrongly from one meant so: check it). The target decides which macros, links, images and includes a body may hold; a body with anything else is refused whole, with the reason. A Mermaid diagram, where allowed, is written as `<ac:structured-macro ac:name=\"mermaid\"><ac:plain-text-body><![CDATA[graph TD; A-->B]]></ac:plain-text-body></ac:structured-macro>`.\n"
         )
@@ -1676,11 +1677,11 @@ impl Builtin for Confluence {
                 ),
                 arg("limit", "How many, 1 to 100 (25)", ArgKind::Int, false),
                 arg(
-                    "cursor",
-                    "Where the previous list stopped",
-                    ArgKind::String,
-                    false,
-                ),
+                        "cursor",
+                        "Where the previous list stopped",
+                        ArgKind::String,
+                        false,
+                    ).with_aliases(&["next"]),
             ]
             .into_iter()
             // #673
@@ -1713,7 +1714,7 @@ impl Builtin for Confluence {
                 "List a page's attachments",
                 READ,
                 vec![
-                    page(),
+                    page().with_aliases(&["id"]),
                     arg(
                         "limit",
                         &format!("How many, 1 to {ATT_LIMIT_MAX} ({ATT_LIMIT})"),
@@ -1721,11 +1722,11 @@ impl Builtin for Confluence {
                         false,
                     ),
                     arg(
-                        "cursor",
-                        "Where the previous list stopped",
-                        ArgKind::String,
-                        false,
-                    ),
+                            "cursor",
+                            "Where the previous list stopped",
+                            ArgKind::String,
+                            false,
+                        ).with_aliases(&["next"]),
                 ],
                 true,
             ),
@@ -1744,7 +1745,7 @@ impl Builtin for Confluence {
                 "Show a page as Markdown, text, or its storage format",
                 READ,
                 vec![
-                    page(),
+                    page().with_aliases(&["id"]),
                     // #714
                     arg(
                         "format",
@@ -1781,17 +1782,17 @@ impl Builtin for Confluence {
                 READ,
                 vec![
                     arg(
-                        "under",
-                        "The page whose children to list; without, the space's top pages",
-                        ArgKind::String,
-                        false,
-                    ),
+                            "under",
+                            "The page whose children to list; without, the space's top pages",
+                            ArgKind::String,
+                            false,
+                        ).with_aliases(&["id"]),
                     arg(
-                        "cursor",
-                        "Where the previous list stopped",
-                        ArgKind::String,
-                        false,
-                    ),
+                            "cursor",
+                            "Where the previous list stopped",
+                            ArgKind::String,
+                            false,
+                        ).with_aliases(&["next"]),
                 ],
                 false,
             ),
@@ -1847,7 +1848,7 @@ impl Builtin for Confluence {
                 "Add a comment to a page, as plain text",
                 COMMENT,
                 vec![
-                    page(),
+                    page().with_aliases(&["id"]),
                     arg(
                         "text",
                         "The comment; each line a paragraph",
@@ -1878,7 +1879,7 @@ impl Builtin for Confluence {
                 "Replace a page's body",
                 UPDATE,
                 vec![
-                    page(),
+                    page().with_aliases(&["id"]),
                     arg(
                         "body",
                         "Its new body, storage format",

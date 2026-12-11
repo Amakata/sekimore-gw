@@ -33,12 +33,14 @@ pub fn args() -> Vec<ArgSpec> {
             help: "Changed at or after: 2026-12-01 (midnight in --tz), 2026-12-01T09:00+09:00, or 12h, 3d, 2w back".into(),
             kind: ArgKind::String,
             required: false,
+            aliases: Vec::new(),
         },
         ArgSpec {
             name: "sort".into(),
             help: "updated: newest change first".into(),
             kind: ArgKind::String,
             required: false,
+            aliases: Vec::new(),
         },
     ]
 }
@@ -50,6 +52,7 @@ pub fn who_arg(name: &str, help: &str) -> ArgSpec {
         help: help.into(),
         kind: ArgKind::String,
         required: false,
+        aliases: Vec::new(),
     }
 }
 
@@ -62,6 +65,7 @@ pub fn filter_args() -> Vec<ArgSpec> {
         help: help.into(),
         kind: ArgKind::String,
         required: false,
+        aliases: Vec::new(),
     };
     vec![
         a(

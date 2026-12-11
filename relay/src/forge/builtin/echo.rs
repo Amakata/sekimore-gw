@@ -39,6 +39,7 @@ fn arg(name: &str, help: &str, kind: ArgKind, required: bool) -> ArgSpec {
         help: help.into(),
         kind,
         required,
+        aliases: Vec::new(),
     }
 }
 

@@ -131,6 +131,10 @@ Each permission is granted on its own, per target (`allow`). A change to a targe
 - Without `--sort`, a list is by title and a search by relevance, as before.
 - Each page prints as one line: `id | space | updated <when> by <name> (<id>) | title`. `--json` prints every field: `updated`, `updated_by` and `author` (`{id, name}`), `space`, `parent`, `labels`, `line`.
 - The target's narrowing is always in the query; these only narrow further.
+- `--next` is the same as `--cursor` (#844), as Jira's lists continue; the message still says
+  `--cursor`. `--id` is the same as `--page` where it names the page (`page show`, `page
+  attachments`, `page comment`, `page update`; not `attachment get`, where `--id` is the
+  attachment's), and as `--under` of `page children`.
 - With `--cursor`, give the same options again. A page changed while paging can move in the
   order.
 

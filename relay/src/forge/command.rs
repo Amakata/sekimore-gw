@@ -105,7 +105,7 @@ pub struct CommandSpec {
 pub const FILE_ARGS: &[&str] = &["out", "force"];
 
 /// One argument: `--<name> <value>` on the command line, `"<name>": value` on the wire.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ArgSpec {
     pub name: String,
     #[serde(default)]
@@ -114,7 +114,22 @@ pub struct ArgSpec {
     pub kind: ArgKind,
     #[serde(default)]
     pub required: bool,
+    /// #844: other names the command line takes it by (`--next` for `--cursor`); the wire has
+    /// `name` only
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
+
+impl ArgSpec {
+    /// #844: taken on the command line by `aliases` too.
+    pub fn with_aliases(mut self, aliases: &[&str]) -> ArgSpec {
+        self.aliases = aliases.iter().map(|s| s.to_string()).collect();
+        self
+    }
+}
+
+/// #844: the CLI's own options beside a command's, which no argument's alias may be.
+const CLI_ARGS: &[&str] = &["help", "target", "json", "out", "force"];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -463,6 +478,28 @@ fn check_args_declared(c: &CommandSpec) -> Result<(), String> {
             &arg.help,
         )?;
         names.push(&arg.name);
+    }
+    // #844: an alias is a word that names no other argument, nor another alias, nor one of the
+    // CLI's own options
+    let mut aliases: Vec<&str> = Vec::new();
+    for arg in &c.args {
+        for a in &arg.aliases {
+            if !valid_word(a) || CLI_ARGS.contains(&a.as_str()) {
+                return Err(format!(
+                    "command {:?}: alias {a:?} of argument {:?} must be lower-case letters, digits, _ and -, starting with a letter, and not {}",
+                    c.name,
+                    arg.name,
+                    CLI_ARGS.join(", ")
+                ));
+            }
+            if names.contains(&a.as_str()) || aliases.contains(&a.as_str()) {
+                return Err(format!(
+                    "command {:?}: alias {a:?} of argument {:?} is already an argument's name or alias",
+                    c.name, arg.name
+                ));
+            }
+            aliases.push(a);
+        }
     }
     Ok(())
 }
@@ -1689,18 +1726,21 @@ mod tests {
                     help: String::new(),
                     kind: ArgKind::String,
                     required: true,
+                    aliases: Vec::new(),
                 },
                 ArgSpec {
                     name: "pin".into(),
                     help: String::new(),
                     kind: ArgKind::Bool,
                     required: false,
+                    aliases: Vec::new(),
                 },
                 ArgSpec {
                     name: "tag".into(),
                     help: String::new(),
                     kind: ArgKind::List,
                     required: false,
+                    aliases: Vec::new(),
                 },
             ],
             target: false,
@@ -1753,6 +1793,43 @@ mod tests {
             let e = check_args(&s, &args(bad.clone())).unwrap_err();
             assert!(e.contains(says), "{bad}: {e}");
         }
+    }
+
+    /// #844: an alias is a word that clashes with nothing the command line already has: the
+    /// CLI would not start with two options of one name.
+    #[test]
+    fn an_alias_is_a_word_no_other_option_has() {
+        let declared = vec!["notes".to_string()];
+        let with = |aliases: &[&[&str]]| {
+            let mut s = spec();
+            for (a, al) in s.args.iter_mut().zip(aliases) {
+                a.aliases = al.iter().map(|x| x.to_string()).collect();
+            }
+            check_describe(&describe(vec![s], "x"), "notes", &declared)
+        };
+        assert!(with(&[&["body", "t"], &["sticky"]]).is_ok());
+        for (aliases, says) in [
+            (&[&["pin"][..]][..], "already an argument's name or alias"),
+            (&[&["text"]], "already an argument's name or alias"),
+            (
+                &[&["body"], &["body"]],
+                "already an argument's name or alias",
+            ),
+            (&[&["Body"]], "must be lower-case"),
+            (&[&["help"]], "not help, target, json, out, force"),
+            (&[&["json"]], "not help, target, json, out, force"),
+            (&[&["target"]], "not help, target, json, out, force"),
+        ] {
+            let e = with(aliases).unwrap_err();
+            assert!(e.contains(says), "{aliases:?}: {e}");
+        }
+        // what the wire and an older CLI read: no `aliases` when there are none
+        let v = serde_json::to_value(spec().args[0].clone()).unwrap();
+        assert!(v.get("aliases").is_none(), "{v}");
+        let a: ArgSpec =
+            serde_json::from_value(serde_json::json!({"name": "cursor", "aliases": ["next"]}))
+                .unwrap();
+        assert_eq!(a.aliases, ["next"]);
     }
 
     #[test]
