@@ -12,15 +12,16 @@
 //!   `compose.local.yml`, which Compose merges over sgw's files: a key added or changed is
 //!   written; a list the project only added to gets the additions; any other list is replaced
 //!   whole (`!override`); a key the project removed is removed again (`!reset`). A service's
-//!   `environment` and `labels` are read as maps, variable by variable (#840): Compose merges
-//!   them by key, and the relay file adds to dev's, so they are never `!override`. A variable
-//!   removed is listed, not moved (`!reset` does not remove one entry of sgw's list form), and
-//!   one of sgw's own that this version dropped goes with sgw's file. Changes to the
-//!   gateway, to networking and to privileges are marked. A file with a change listed and not
-//!   moved (but those variables) is not moved at all. `--apply` then checks with `docker
-//!   compose config` that the project's files and the baseline under the new compose.local.yml
-//!   give the same settings, but for those variables, and that what it writes loads, before it
-//!   writes anything.
+//!   `environment`, `labels` and `annotations` are read as maps, variable by variable (#840):
+//!   Compose merges them by key, and the relay file adds to dev's, so they are never
+//!   `!override` or `!reset`. A variable removed (or the whole key) is listed, not moved
+//!   (`!reset` does not remove one entry of sgw's list form), and one of sgw's own that this
+//!   version dropped goes with sgw's file. What the project changed as sgw did since is listed
+//!   as this version's. Changes to the gateway, to networking and to privileges are marked. A
+//!   file with a change listed and not moved (but those) is not moved at all. `--apply` then
+//!   checks with `docker compose config` that the project's files and the baseline under the
+//!   new compose.local.yml give the same settings, but for those listed (`Kind::expected`),
+//!   and that what it writes loads, before it writes anything.
 //! - devcontainer.json: the JSON difference goes to `devcontainer.local.json` (merged in by
 //!   `local::generate`, which adds to lists and has no removal): additions and changes move,
 //!   removals and what the file may not set (`local::allowed_part`) are listed.
@@ -110,6 +111,25 @@ pub enum Kind {
     /// #840: a variable of sgw's own (a release shipped it) that this version's file no longer
     /// has: not moved, it goes with sgw's file
     Dropped,
+    /// #840: the same, but the project had changed its value: that value goes too
+    DroppedChanged,
+    /// #840: without the template the project was given, a variable of sgw's file the project's
+    /// lacks (removed by the project, or added by sgw since): not moved, it comes with sgw's file
+    Absent,
+    /// what the project changed as sgw did since (a key both removed, a port both narrowed):
+    /// this version's file has it, nothing to move
+    Same,
+}
+
+impl Kind {
+    /// A difference `--apply`'s `docker compose config` comparison is meant to find: the
+    /// baseline has it as it was, and sgw's file written has it as this version does.
+    fn expected(self) -> bool {
+        matches!(
+            self,
+            Kind::Removed | Kind::Dropped | Kind::DroppedChanged | Kind::Absent | Kind::Same
+        )
+    }
 }
 
 fn tagged(tag: &str, value: Value) -> Value {
@@ -198,7 +218,7 @@ fn in_keyed(path: &[String]) -> bool {
 /// Each keyed list of each service in `v` as a map (`KEY=value` → `KEY: value`, `KEY` →
 /// `KEY: null`), as Compose reads it. A list with an entry that is not a string stays a list.
 fn keyed_as_maps(v: &mut Value) {
-    for_each_keyed(v, |list| {
+    for_each_keyed(v, |_, list| {
         let Value::Sequence(items) = list else { return };
         let mut m = Mapping::new();
         for item in items.iter() {
@@ -214,9 +234,13 @@ fn keyed_as_maps(v: &mut Value) {
 }
 
 /// Each keyed map of each service in `v` back as a list of `KEY=value`, the form sgw's files
-/// write: Compose merges it over theirs key by key all the same.
-fn keyed_as_lists(v: &mut Value) {
-    for_each_keyed(v, |map| {
+/// write: Compose merges it over theirs key by key all the same. One at a path in `keep` (a map
+/// in the project's own file) stays a map.
+fn keyed_as_lists(v: &mut Value, keep: &[Vec<String>]) {
+    for_each_keyed(v, |path, map| {
+        if keep.iter().any(|k| path_is(k, &path)) {
+            return;
+        }
         let Value::Mapping(m) = map else { return };
         let mut items = Vec::with_capacity(m.len());
         for (k, val) in m.iter() {
@@ -233,20 +257,42 @@ fn keyed_as_lists(v: &mut Value) {
     });
 }
 
-fn for_each_keyed(v: &mut Value, mut f: impl FnMut(&mut Value)) {
+/// `f` on each keyed list of each service in `v`, with its path (`services`, the service, the
+/// key).
+fn for_each_keyed(v: &mut Value, mut f: impl FnMut([&str; 3], &mut Value)) {
     let Some(services) = v.get_mut("services").and_then(Value::as_mapping_mut) else {
         return;
     };
-    for (_, svc) in services.iter_mut() {
+    for (name, svc) in services.iter_mut() {
+        let name = key_str(name);
         let Some(svc) = svc.as_mapping_mut() else {
             continue;
         };
         for key in KEYED {
             if let Some(list) = svc.get_mut(*key) {
-                f(list);
+                f(["services", &name, key], list);
             }
         }
     }
+}
+
+/// Each keyed list of each service in `v`, with its path.
+fn keyed_entries(v: &Value) -> Vec<(Vec<String>, &Value)> {
+    let mut out = Vec::new();
+    let Some(services) = v.get("services").and_then(Value::as_mapping) else {
+        return out;
+    };
+    for (name, svc) in services {
+        for key in KEYED {
+            if let Some(list) = svc.get(*key) {
+                out.push((
+                    vec!["services".into(), key_str(name), key.to_string()],
+                    list,
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The path of each variable of each keyed map in `v` (`services.dev.environment.X`).
@@ -330,6 +376,19 @@ fn compose_diff(
                 path.push(key_str(k));
                 if keyed {
                     note(path, Kind::Removed, notes);
+                } else if in_keyed(path) {
+                    // a whole keyed list removed: `!reset` would drop what sgw's other files add
+                    // to it too (the relay file's SEKIMORE_*), so each variable is listed instead
+                    match bv {
+                        Value::Mapping(vars) => {
+                            for var in vars.keys() {
+                                path.push(key_str(var));
+                                note(path, Kind::Removed, notes);
+                                path.pop();
+                            }
+                        }
+                        _ => note(path, Kind::Removed, notes),
+                    }
                 } else if let Some(r) = reset_but_new_in_741(path, bv, notes) {
                     out.insert(k.clone(), r);
                 }
@@ -646,23 +705,32 @@ fn compose_notes(
     let mut notes = Vec::new();
     let mut d = compose_diff(base, c, &mut Vec::new(), &mut notes);
     // what the project changed as sgw did since (a port it had narrowed already, a key both
-    // removed) is neither the project's nor a conflict: this version has it
+    // removed) is neither the project's nor a conflict: this version has it. Listed, and a
+    // difference the comparison is meant to find (the baseline has it as it was)
     if given {
-        notes.retain(|n| {
-            let same = !n.keys.is_empty() && at_keys(c, &n.keys) == at_keys(new, &n.keys);
-            if same {
+        for n in &mut notes {
+            if !n.keys.is_empty() && at_keys(c, &n.keys) == at_keys(new, &n.keys) {
+                n.kind = Kind::Same;
                 if let Some(d) = d.as_mut() {
                     remove_at(d, &n.keys);
                 }
             }
-            !same
-        });
+        }
     }
     for n in &mut notes {
-        // a variable removed is not moved either way: sgw's file brings it back
-        if n.kind == Kind::Removed {
-            continue;
+        match n.kind {
+            Kind::Same => continue,
+            // a variable removed is not moved either way: sgw's file brings it back; without
+            // the template the project was given, it may be one sgw added since
+            Kind::Removed => {
+                if !given {
+                    n.kind = Kind::Absent;
+                }
+                continue;
+            }
+            _ => {}
         }
+        let changed = n.kind == Kind::Changed;
         if given {
             // sgw changed it too between the project's template and this one
             if at_keys(base, &n.keys) != at_keys(new, &n.keys) {
@@ -680,7 +748,12 @@ fn compose_notes(
             && at_keys(new, &n.keys).is_none()
             && shipped(&n.keys)
         {
-            n.kind = Kind::Dropped;
+            // with the template the project was given, a change of its value is the project's
+            n.kind = if given && changed {
+                Kind::DroppedChanged
+            } else {
+                Kind::Dropped
+            };
             if let Some(d) = d.as_mut() {
                 remove_at(d, &n.keys);
             }
@@ -760,7 +833,7 @@ pub fn plan(
                     plan.expected.extend(
                         notes
                             .iter()
-                            .filter(|n| matches!(n.kind, Kind::Removed | Kind::Dropped))
+                            .filter(|n| n.kind.expected())
                             .map(|n| n.path.clone()),
                     );
                 }
@@ -924,11 +997,30 @@ pub fn plan(
                 ),
             ));
         }
-        // the variables merge with the file's own by key, and are written back as lists
+        // the variables merge with the file's own by key, and are written back as lists, but
+        // where the file has them as a map already
         let mut merged = parsed;
+        let maps: Vec<Vec<String>> = keyed_entries(&merged)
+            .into_iter()
+            .filter(|(_, v)| v.is_mapping())
+            .map(|(p, _)| p)
+            .collect();
         keyed_as_maps(&mut merged);
+        // one the file has tagged (`environment: !override [...]`) or in a form not read as
+        // variables would be replaced by the moved ones, not merged with them
+        for (p, v) in keyed_entries(&merged) {
+            if !v.is_mapping() && !v.is_null() && at_keys(&fragment, &p).is_some() {
+                plan.blocked.push(crate::i18n::tf(
+                    "sgw.migrate.local_keyed_form",
+                    &[
+                        ("file", local::COMPOSE_LOCAL),
+                        ("key", &shown(&p.join("."))),
+                    ],
+                ));
+            }
+        }
         merge_yaml(&mut merged, &fragment);
-        keyed_as_lists(&mut merged);
+        keyed_as_lists(&mut merged, &maps);
         let body = serde_yaml_ng::to_string(&merged)?;
         plan.compose_local = Some(if only_comments {
             format!("{COMPOSE_HEADER}{body}")
@@ -992,8 +1084,21 @@ pub fn differences(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> 
         if a == b {
             return;
         }
-        match (a, b) {
-            (serde_json::Value::Object(x), serde_json::Value::Object(y)) => {
+        let empty = serde_json::Map::new();
+        // a map on one side only (no other file sets the service's `labels`, say): its keys,
+        // as against an empty one, unless it is empty itself
+        let maps = match (a, b) {
+            (serde_json::Value::Object(x), serde_json::Value::Object(y)) => Some((x, y)),
+            (serde_json::Value::Object(x), serde_json::Value::Null) if !x.is_empty() => {
+                Some((x, &empty))
+            }
+            (serde_json::Value::Null, serde_json::Value::Object(y)) if !y.is_empty() => {
+                Some((&empty, y))
+            }
+            _ => None,
+        };
+        match maps {
+            Some((x, y)) => {
                 let mut keys: Vec<&String> = x.keys().chain(y.keys()).collect();
                 keys.sort();
                 keys.dedup();
@@ -1011,7 +1116,7 @@ pub fn differences(a: &serde_json::Value, b: &serde_json::Value) -> Vec<String> 
                     );
                 }
             }
-            _ => out.push(path.to_string()),
+            None => out.push(path.to_string()),
         }
     }
     let mut out = Vec::new();
@@ -1031,6 +1136,9 @@ fn note_line(n: &Note) -> String {
         Kind::Conflict => "sgw.migrate.k_conflict",
         Kind::Unsure => "sgw.migrate.k_unsure",
         Kind::Dropped => "sgw.migrate.k_dropped",
+        Kind::DroppedChanged => "sgw.migrate.k_dropped_changed",
+        Kind::Absent => "sgw.migrate.k_absent",
+        Kind::Same => "sgw.migrate.k_same",
     };
     let mark = if n.marked { "⚠ " } else { "" };
     format!("{mark}{}: {}", shown(&n.path), crate::i18n::t(word))
@@ -1332,8 +1440,12 @@ pub fn run(
             }
             Ok(diffs) => {
                 // #840: the variables listed as not moved are the differences meant
-                let (meant, other): (Vec<String>, Vec<String>) =
-                    diffs.into_iter().partition(|d| plan.expected.contains(d));
+                let (meant, other): (Vec<String>, Vec<String>) = diffs.into_iter().partition(|d| {
+                    // a path listed covers what Compose reports beneath it, never above
+                    plan.expected
+                        .iter()
+                        .any(|e| d == e || d.starts_with(&format!("{e}.")))
+                });
                 if !other.is_empty() {
                     eprintln!("{}", t("sgw.migrate.differs"));
                     for d in &other {
@@ -1443,7 +1555,7 @@ mod tests {
         let d = compose_diff(&b, &c, &mut Vec::new(), &mut notes);
         (
             d.map(|mut d| {
-                keyed_as_lists(&mut d);
+                keyed_as_lists(&mut d, &[]);
                 serde_yaml_ng::to_string(&d).unwrap()
             })
             .unwrap_or_default(),
@@ -1802,7 +1914,8 @@ mod tests {
         assert!(d.is_none(), "{d:?}");
         assert!(notes
             .iter()
-            .any(|n| n.path == "services.dev.environment.SEKIMORE_X" && n.kind == Kind::Dropped));
+            .any(|n| n.path == "services.dev.environment.SEKIMORE_X"
+                && n.kind == Kind::DroppedChanged));
         // without the template the project was given: a variable a release shipped is sgw's,
         // anything else of the project's still unsure
         let cur = format!("{new}      - SEKIMORE_OLD=\n      - MINE=1\n");
@@ -1833,6 +1946,70 @@ mod tests {
             ".devcontainer/docker-compose.relay.yml",
             &keys
         ));
+    }
+
+    /// #840: a whole `environment` removed is each of its variables removed, never a `!reset`
+    /// of the key, which would drop the relay file's too.
+    #[test]
+    fn a_whole_environment_removed_is_its_variables() {
+        let (d, notes) = diff(
+            BASE,
+            &BASE.replace("    environment:\n      - A=1\n      - B=2\n", ""),
+        );
+        assert_eq!(d, "");
+        let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("services.dev.environment.A", Kind::Removed),
+                ("services.dev.environment.B", Kind::Removed)
+            ]
+        );
+        // without the template the project was given: not said to be removed, it may be sgw's
+        let read = |s: &str| {
+            let mut v = yaml(s);
+            keyed_as_maps(&mut v);
+            v
+        };
+        let cur = BASE.replace("      - A=1\n", "");
+        let (_, notes) = compose_notes(&read(BASE), &read(BASE), &read(&cur), false, |_| false);
+        let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
+        assert_eq!(kinds, [("services.dev.environment.A", Kind::Absent)]);
+        assert!(Kind::Absent.expected());
+    }
+
+    /// What the project removed or changed as sgw did since is listed as this version's, and is
+    /// a difference the comparison is meant to find: the baseline still has it.
+    #[test]
+    fn what_both_removed_is_listed_and_expected() {
+        let read = |s: &str| {
+            let mut v = yaml(s);
+            keyed_as_maps(&mut v);
+            v
+        };
+        let new = BASE
+            .replace("      - B=2\n", "")
+            .replace("    dns:\n      - 127.0.0.1\n", "")
+            .replace("command: sleep infinity", "command: sleep 1");
+        let cur = new.replace("      - A=1\n", "      - A=1\n      - C=3\n");
+        let (d, notes) = compose_notes(&read(BASE), &read(&new), &read(&cur), true, |_| false);
+        let d = serde_yaml_ng::to_string(&d.unwrap()).unwrap();
+        assert_eq!(d, "services:\n  dev:\n    environment:\n      C: '3'\n");
+        let mut kinds: Vec<(&str, Kind)> =
+            notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
+        kinds.sort_by_key(|(p, _)| p.to_string());
+        assert_eq!(
+            kinds,
+            [
+                ("services.dev.command", Kind::Same),
+                ("services.dev.dns", Kind::Same),
+                ("services.dev.environment.B", Kind::Same),
+                ("services.dev.environment.C", Kind::Added),
+            ]
+        );
+        assert!(notes
+            .iter()
+            .all(|n| n.kind.expected() == (n.kind == Kind::Same)));
     }
 
     /// What #741 added to sgw's compose is not removed from a project that never had it.
@@ -1991,6 +2168,20 @@ mod tests {
                 &effective(after, false).unwrap()
             ),
             ["services.dev.build.dockerfile"]
+        );
+        // a map one side has and the other has not at all: its keys, as Compose reports them
+        let bare = r#"{"services":{"dev":{}}}"#;
+        let labelled = r#"{"services":{"dev":{"labels":{"a":"1","b":"2"},"networks":{"n":{}}}}}"#;
+        assert_eq!(
+            differences(
+                &effective(bare, true).unwrap(),
+                &effective(labelled, true).unwrap()
+            ),
+            [
+                "services.dev.labels.a",
+                "services.dev.labels.b",
+                "services.dev.networks.n"
+            ]
         );
         let other = after.replace("\"A\":\"1\"", "\"A\":\"2\"");
         assert_eq!(

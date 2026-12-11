@@ -7029,7 +7029,8 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
     let (_, stdout, _) = migrate(&f, &dir, &["update", "--offline"], &[]);
     assert!(!stdout.contains("edited"), "{stdout}");
 
-    // the port narrowed by the project as sgw did since: neither its change nor a conflict
+    // the port narrowed by the project as sgw did since: neither its change nor a conflict,
+    // listed as this version's
     let same = edited.replace(
         "      - \"8080:8080\"\n",
         "      - \"127.0.0.1:8080:8080\"\n",
@@ -7037,7 +7038,12 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
     let dir = project("mig-3way-same", &same, &sha(&old));
     let (code, stdout, _) = migrate(&f, &dir, &["update", "--migrate"], &[]);
     assert_eq!(code, Some(0));
-    assert!(!stdout.contains("sekimore-gw.ports"), "{stdout}");
+    assert!(
+        stdout.contains(
+            "⚠ services.sekimore-gw.ports: changed by you as sgw did since — nothing to move"
+        ),
+        "{stdout}"
+    );
     assert!(!stdout.contains("stays an edit"), "{stdout}");
     assert!(!stdout.contains("ports: !override"), "{stdout}");
 
@@ -7365,6 +7371,151 @@ fn migrate_moves_dev_s_environment_by_variable_and_keeps_the_relay_file_s() {
     ] {
         assert!(env.get(k).is_some(), "{k}: {env}");
     }
+}
+
+/// `docker compose config --format json` of the project's stack as it is now, by the real
+/// Compose: sgw's two files and compose.local.yml.
+fn real_config(docker: &Path, dc: &Path) -> serde_json::Value {
+    let out = Command::new(docker)
+        .args(["compose", "--project-directory"])
+        .arg(dc)
+        .args(["-p", "sgw-migrate-env"])
+        .args(["-f", "docker-compose.yml", "-f", "docker-compose.relay.yml"])
+        .args(["-f", "compose.local.yml", "config", "--format", "json"])
+        .current_dir(dc)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// #840: dev's whole `environment` removed from docker-compose.yml is each of sgw's variables
+/// removed, listed and not moved: never `environment: !reset`, which would drop the relay
+/// file's SEKIMORE_* too and stop `--apply` on them.
+#[test]
+fn migrate_lists_a_whole_environment_removed_by_variable() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    let vars = [
+        "CLAUDE_CONFIG_DIR",
+        "PNPM_HOME",
+        "PNPM_STORE_DIR",
+        "npm_config_store_dir",
+        "NODE_OPTIONS",
+    ];
+    edit_compose(
+        &f,
+        "    environment:\n      - CLAUDE_CONFIG_DIR=/home/vscode/.claude\n      - PNPM_HOME=/pnpm-store\n      - PNPM_STORE_DIR=/pnpm-store\n      - npm_config_store_dir=/pnpm-store\n      - NODE_OPTIONS=--max-old-space-size=4096\n",
+        "",
+    );
+    // and a change that is moved, so that compose.local.yml is written and compared
+    edit_compose(&f, "    dns:\n      - 127.0.0.1\n", "");
+    let dc = f.project.join(".devcontainer");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for v in vars {
+        let want = format!("      services.dev.environment.{v}: removed — NOT moved");
+        assert!(stdout.contains(&want), "missing {want:?} in {stdout}");
+    }
+    assert!(!stdout.contains("services.dev.environment: "), "{stdout}");
+    assert!(!stdout.contains("stays an edit"), "{stdout}");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "docker compose config: the settings are the same with the moved files, but for "
+        ),
+        "{stdout}"
+    );
+    let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
+    assert!(!local.contains("environment"), "{local}");
+    assert!(local.contains("dns: !reset"), "{local}");
+    // sgw's variables come back with its file, and the relay file's are all there
+    let v = real_config(&docker, &dc);
+    let env = &v["services"]["dev"]["environment"];
+    for k in vars.into_iter().chain([
+        "SEKIMORE_BOOTSTRAP",
+        "SEKIMORE_PROJECT",
+        "SEKIMORE_SIGNING_KEY_COMMENT",
+    ]) {
+        assert!(env.get(k).is_some(), "{k}: {env}");
+    }
+}
+
+/// #840: labels go by key like environment, and a compose.local.yml that has them as a map
+/// keeps the map, its own label with the moved one.
+#[test]
+fn migrate_moves_labels_by_key_into_a_map_the_local_file_has() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    edit_compose(
+        &f,
+        "    env_file:\n",
+        "    labels:\n      - com.example.team=web\n    env_file:\n",
+    );
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(
+        dc.join("compose.local.yml"),
+        "services:\n  dev:\n    labels:\n      com.example.owner: me\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("      services.dev.labels: added — moved"),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("docker compose config: the settings are the same with the moved files"),
+        "{stdout}"
+    );
+    let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
+    assert!(
+        local.contains("    labels:\n      com.example.owner: me\n      com.example.team: web\n"),
+        "{local}"
+    );
+    let v = real_config(&docker, &dc);
+    let labels = &v["services"]["dev"]["labels"];
+    assert_eq!(labels["com.example.owner"], "me", "{labels}");
+    assert_eq!(labels["com.example.team"], "web", "{labels}");
+}
+
+/// #840: a compose.local.yml with dev's environment tagged (`!override`) would lose it to the
+/// moved variables: `--apply` stops and writes nothing.
+#[test]
+fn migrate_stops_on_a_tagged_environment_in_the_local_file() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    edit_compose(
+        &f,
+        "      - NODE_OPTIONS=--max-old-space-size=4096\n",
+        "      - NODE_OPTIONS=--max-old-space-size=4096\n      - NEW=1\n",
+    );
+    let dc = f.project.join(".devcontainer");
+    let local = "services:\n  dev:\n    environment: !override\n      - MINE=1\n";
+    std::fs::write(dc.join("compose.local.yml"), local).unwrap();
+    let compose = std::fs::read_to_string(dc.join("docker-compose.yml")).unwrap();
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            ".devcontainer/compose.local.yml: services.dev.environment is written there with a tag"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dc.join("compose.local.yml")).unwrap(),
+        local
+    );
+    assert_eq!(
+        std::fs::read_to_string(dc.join("docker-compose.yml")).unwrap(),
+        compose
+    );
 }
 
 // ---- #741: compose settings that weaken isolation -------------------------------------------
@@ -9939,6 +10090,36 @@ fn a_project_on_0_3_1_no_sgw_recorded_here_is_compared_with_this_version_and_say
     ] {
         assert!(stderr.contains(l), "{l}: {stderr}");
     }
+}
+
+/// What a 0.3.1 project changed as sgw did since (the Web UI narrowed to the loopback) is this
+/// version's: listed, not moved, and the real Compose's comparison is meant to find it.
+#[test]
+fn migrate_takes_a_change_sgw_made_too_as_this_version_s() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(
+        &f,
+        &COMPOSE_031
+            .replace("\"8080:8080\"", "\"127.0.0.1:8080:8080\"")
+            .replace("    dns:\n      - 127.0.0.1\n", ""),
+    );
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "⚠ services.sekimore-gw.ports: changed by you as sgw did since — nothing to move"
+        ),
+        "{stdout}"
+    );
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("but for services.sekimore-gw.ports"),
+        "{stdout}"
+    );
+    let local = std::fs::read_to_string(f.project.join(".devcontainer/compose.local.yml")).unwrap();
+    assert!(!local.contains("8080"), "{local}");
 }
 
 /// #776: `init` names each project after its directory, made into what a volume name may end in,

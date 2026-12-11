@@ -441,14 +441,15 @@ sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Reb
 ```
 
 - compose: 足したもの・変えたものは `compose.local.yml` へ。足す以外の形で変えたリストはそこでまるごと置き換え
-  （`!override`）、消したキーは改めて消す（`!reset`）。サービスの `environment` と `labels` は変数ごとに移し、
-  `!override` にはしない（relay のファイルも dev のものに足している）。足した・変えた変数は書き、消した変数は示すだけで
-  移さない（sgw のファイルとともに戻る。`compose.local.yml` では sgw のリストの 1 項目を消せない）。この版のファイルに
-  もう無い sgw 自身の変数（`SEKIMORE_*`）は sgw のファイルとともに消える。⚠ はゲートウェイ・ネットワーク・権限。受け取った雛形のあとで sgw が
-  変えたものはあなたの変更ではないので移さない。あなたも sgw も変えたキーは示し、そのファイルは移さない（手で移す）。
+  （`!override`）、消したキーは改めて消す（`!reset`）。サービスの `environment`・`labels`・`annotations` は変数ごとに移し、
+  `!override` や `!reset` にはしない（relay のファイルも dev のものに足している）。足した・変えた変数は書き、消した変数
+  （キーごと消したときも）は示すだけで移さない（sgw のファイルとともに戻る。`compose.local.yml` では sgw のリストの 1 項目を
+  消せない）。この版のファイルにもう無い sgw 自身の変数（`SEKIMORE_*`）は sgw のファイルとともに消える。すでにある
+  `compose.local.yml` の変数はそのまま残し、そこにタグ（`!override`）付きで書かれていれば `--apply` は止まる。⚠ はゲートウェイ・ネットワーク・権限。受け取った雛形のあとで sgw が
+  変えたものはあなたの変更ではないので移さない。あなたが sgw と同じに変えたものはこの版のものとして示す。あなたも sgw も変えたキーは示し、そのファイルは移さない（手で移す）。
   記録が合わないときはそのファイルを移さない
 - `--apply` は先にあなたのファイルと、受け取った雛形に新しい `compose.local.yml` を重ねたもので `docker compose config`
-  を実行し、設定が同じでなければ何も書かない（Dockerfile を移すときの dev の Dockerfile と、移さないと示した変数は除く）。そのあとあなたの
+  を実行し、設定が同じでなければ何も書かない（Dockerfile を移すときの dev の Dockerfile と、移さないと示したものは除く）。そのあとあなたの
   ファイルと、移し元の sgw のファイル（この版のものをプロジェクトのタグで。読み込めることを確かめてから）を書く。
   次の `sgw update --apply` の前に Rebuild しても、比べたものが作られる
 - devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と、そのファイルに書けない設定は示すだけで移さない
