@@ -504,3 +504,209 @@ async fn the_socket_is_owner_only_and_replaces_a_stale_one() {
         0o755
     );
 }
+
+/// #859: `fingerprint: "{signing_key}"` in config.yml, the value from the secret store. The
+/// socket answers for the key the value names and for no other, follows the value when it
+/// changes, and with no value or a malformed one lists nothing and signs nothing — a bad value
+/// never widens what the socket exposes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_per_person_fingerprint_exposes_the_one_key_it_names_and_nothing_when_it_is_not_one() {
+    use sekimore_relay::git::agent_proxy::fingerprint;
+    use sekimore_relay::vars::{State, Vars};
+    require_tools!();
+    let dir = tempfile::tempdir().unwrap();
+    let agent = start_agent(dir.path());
+    let a = dir.path().join("a_ed25519");
+    let b = dir.path().join("b_ed25519");
+    keygen(&a, "one person's signing key");
+    keygen(&b, "another person's signing key");
+    ssh_add(&agent, &a);
+    ssh_add(&agent, &b);
+    let a_fp = fingerprint_of(&dir.path().join("a_ed25519.pub"));
+    let b_fp = fingerprint_of(&dir.path().join("b_ed25519.pub"));
+    std::fs::remove_file(&a).unwrap();
+    std::fs::remove_file(&b).unwrap();
+
+    // The configuration as the operator writes it, loaded and resolved as `serve` loads it
+    let yml = format!(
+        "domain_handlers:\n  github.com: {{ handler: git-relay }}\nrelay:\n  signing_key:\n    fingerprint: \"{{signing_key}}\"\n    socket: {}\n    socket_uid: {}\n  project:\n    name: x\n    repos: [{{ name: Org/App, mode: read-write }}]\n",
+        dir.path().join("signing-agent.sock").display(),
+        own_uid(dir.path())
+    );
+    let r = sekimore_relay::config::parse(&dir.path().join("config.yml"), &yml)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert_eq!(r.var_refs(), vec!["signing_key"]);
+    let vars = Vars::new();
+    let set = |v: State| {
+        vars.replace_all(std::collections::HashMap::from([(
+            "signing_key".to_string(),
+            v,
+        )]));
+    };
+    let proxy = Arc::new(
+        SigningAgent::new(
+            r.relay.signing_key.as_ref().unwrap(),
+            agent.sock.clone(),
+            Arc::new(Audit::disabled()),
+        )
+        .with_vars(vars.clone()),
+    );
+    let listener = proxy.bind().unwrap();
+    let sock = proxy.socket().to_path_buf();
+    tokio::spawn(proxy.clone().run(listener));
+    let all = identity_blobs(&raw_request(&agent.sock, &[11]));
+    let blob_of = |fp: &str| all.iter().find(|b| fingerprint(b) == fp).unwrap().clone();
+    let (a_blob, b_blob) = (blob_of(&a_fp), blob_of(&b_fp));
+    let listed = || {
+        identity_blobs(&raw_request(&sock, &[11]))
+            .iter()
+            .map(|b| fingerprint(b))
+            .collect::<Vec<_>>()
+    };
+    let signs = |blob: &[u8]| raw_request(&sock, &sign_request(blob, &sshsig_data("git")))[0] == 14;
+
+    // ---- the value names A, with the newline a paste leaves: A alone ----
+    set(State::Set(format!("{a_fp}\n")));
+    assert_eq!(listed(), vec![a_fp.clone()]);
+    assert!(signs(&a_blob));
+    assert!(
+        !signs(&b_blob),
+        "the other key in the same agent stays out of reach"
+    );
+    // the named key, asked for something that is not a git signature: an SSH authentication
+    // signature covers `string session-id ++ byte 50 ++ …`, never the SSHSIG magic
+    let mut auth = Vec::new();
+    for field in [&[9u8; 32][..], b"\x32git", b"ssh-connection"] {
+        auth.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        auth.extend_from_slice(field);
+    }
+    assert_eq!(
+        raw_request(&sock, &sign_request(&a_blob, &auth)),
+        vec![5u8],
+        "an authentication signature is refused under the per-person form too"
+    );
+
+    // ---- the value changes to B: the socket follows ----
+    set(State::Set(b_fp.clone()));
+    assert_eq!(listed(), vec![b_fp.clone()]);
+    assert!(signs(&b_blob));
+    assert!(!signs(&a_blob));
+
+    // ---- no usable value: nothing listed, nothing signed ----
+    let truncated = a_fp[..a_fp.len() - 4].to_string();
+    let unusable = [
+        State::Missing,
+        State::Locked,
+        State::Unavailable("the store did not answer".into()),
+        State::Set(String::new()),
+        State::Set("SHA256:".into()),
+        State::Set(truncated),
+        State::Set(format!("{a_fp} {b_fp}")),
+        State::Set(format!("{a_fp}\n{b_fp}")),
+        State::Set(a_fp.replacen("SHA256:", "sha256:", 1)),
+        State::Set("MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48".into()),
+        State::Set("{other}".into()),
+        State::Set("*".into()),
+    ];
+    for v in unusable {
+        set(v.clone());
+        assert_eq!(listed(), Vec::<String>::new(), "{v:?}");
+        assert!(!signs(&a_blob), "{v:?}");
+        assert!(!signs(&b_blob), "{v:?}");
+    }
+}
+
+/// #859: without a usable value the socket answers by itself: nothing it is asked reaches the
+/// host agent. The same socket with a value does connect, so the count is the socket's doing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_usable_value_the_host_agent_is_never_connected_to() {
+    use sekimore_relay::vars::{State, Vars};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    // The host agent, standing in: it counts connections and answers an empty identities list
+    let host = dir.path().join("host-agent.sock");
+    let listener = tokio::net::UnixListener::bind(&host).unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = connections.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut len = [0u8; 4];
+                if s.read_exact(&mut len).await.is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+                let _ = s.read_exact(&mut body).await;
+                let _ = s.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).await;
+            });
+        }
+    });
+    let yml = format!(
+        "domain_handlers:\n  github.com: {{ handler: git-relay }}\nrelay:\n  signing_key:\n    fingerprint: \"{{signing_key}}\"\n    socket: {}\n    socket_uid: {}\n  project:\n    name: x\n    repos: [{{ name: Org/App, mode: read-write }}]\n",
+        dir.path().join("signing-agent.sock").display(),
+        own_uid(dir.path())
+    );
+    let r = sekimore_relay::config::parse(&dir.path().join("config.yml"), &yml)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    let vars = Vars::new();
+    let set = |v: State| {
+        vars.replace_all(std::collections::HashMap::from([(
+            "signing_key".to_string(),
+            v,
+        )]));
+    };
+    let proxy = Arc::new(
+        SigningAgent::new(
+            r.relay.signing_key.as_ref().unwrap(),
+            host.clone(),
+            Arc::new(Audit::disabled()),
+        )
+        .with_vars(vars.clone()),
+    );
+    let bound = proxy.bind().unwrap();
+    let sock = proxy.socket().to_path_buf();
+    tokio::spawn(proxy.clone().run(bound));
+    let blob = {
+        let mut b = Vec::new();
+        for field in [b"ssh-ed25519".as_slice(), &[7u8; 32][..]] {
+            b.extend_from_slice(&(field.len() as u32).to_be_bytes());
+            b.extend_from_slice(field);
+        }
+        b
+    };
+    let fp = sekimore_relay::git::agent_proxy::fingerprint(&blob);
+    let ask_everything = || {
+        assert_eq!(raw_request(&sock, &[11]), vec![12, 0, 0, 0, 0]);
+        assert_eq!(
+            raw_request(&sock, &sign_request(&blob, &sshsig_data("git"))),
+            vec![5u8]
+        );
+        assert_eq!(raw_request(&sock, &[17]), vec![5u8]);
+    };
+    for v in [
+        State::Missing,
+        State::Locked,
+        State::Unavailable("the store did not answer".into()),
+        State::Set(String::new()),
+        State::Set(fp.replacen("SHA256:", "sha256:", 1)),
+        State::Set("MD5:16:27:ac:a5:76:28:2d:36:63:1b:56:4d:eb:df:a6:48".into()),
+        State::Set(format!("{fp} {fp}")),
+    ] {
+        set(v.clone());
+        ask_everything();
+        assert_eq!(connections.load(Ordering::SeqCst), 0, "{v:?}");
+    }
+    // with a usable value the same requests do go to the host agent
+    set(State::Set(fp));
+    assert_eq!(raw_request(&sock, &[11]), vec![12, 0, 0, 0, 0]);
+    assert!(connections.load(Ordering::SeqCst) > 0);
+}

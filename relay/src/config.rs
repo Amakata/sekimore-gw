@@ -873,7 +873,9 @@ pub struct SigningKeyConfig {
     #[serde(default = "d_signing_source")]
     pub source: SigningKeySource,
     /// `SHA256:…` as `ssh-keygen -lf` prints it. Matched against base64(sha256(key blob)) with the
-    /// blob kept opaque, so `sk-*` and certificate-bearing keys work without a special case
+    /// blob kept opaque, so `sk-*` and certificate-bearing keys work without a special case.
+    /// #859: or `{name}`, a per-person value from the secret store (`sgw var set name`), checked
+    /// as a fingerprint each time it is read
     pub fingerprint: String,
     /// The SSHSIG namespace the filter admits. git signs commits and tags under `git`; `file` and
     /// `email` are the other namespaces `ssh-keygen -Y sign` can be asked for, and neither belongs
@@ -1757,7 +1759,62 @@ fn check_command_key(key: &str) -> Result<String, String> {
     }
     Ok(format!("{r}:{a}"))
 }
+/// #59: whether `fp` is a key fingerprint as `ssh-keygen -lf` prints it: `SHA256:` and the 43
+/// characters of unpadded base64 a sha256 digest is, and nothing else. The reason when it is
+/// not, worded to follow the value.
+pub fn check_fingerprint(fp: &str) -> Result<(), String> {
+    let Some(b64) = fp.strip_prefix("SHA256:") else {
+        return Err(
+            "must be the SHA256 form `ssh-keygen -lf <key>.pub` prints, e.g. SHA256:BPnhv9Y0VNYlhPNIiXwzhO9SAdWH9wgtxfOUtvGJko"
+                .to_string(),
+        );
+    };
+    // 32 bytes of sha256 in unpadded base64 is exactly 43 characters; anything else is a
+    // truncated paste, and a prefix match would then accept a key nobody chose
+    if b64.len() != 43
+        || !b64
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    {
+        return Err(
+            "is not 43 characters of base64 after SHA256: (that is what a sha256 digest is); copy the whole line from `ssh-keygen -lf <key>.pub`"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// #859: the fingerprint in what a person pasted: the value itself, or the one `SHA256:` token of
+/// a whole `ssh-keygen -l` / `ssh-add -l` line (`256 SHA256:… comment (ED25519)`), with whether it
+/// was taken out of such a line. `None` when there is none, or more than one.
+pub fn fingerprint_in(text: &str) -> Option<(String, bool)> {
+    let text = text.trim();
+    if check_fingerprint(text).is_ok() {
+        return Some((text.to_string(), false));
+    }
+    let mut found = text
+        .split_whitespace()
+        .filter(|w| check_fingerprint(w).is_ok());
+    let fp = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    Some((fp.to_string(), true))
+}
+
+/// #859: the key `fingerprint` is when it is one `{name}` and nothing else.
+pub fn fingerprint_var(fingerprint: &str) -> Option<String> {
+    let key = fingerprint.trim().strip_prefix('{')?.strip_suffix('}')?;
+    crate::vars::valid_key(key).then(|| key.to_string())
+}
+
 impl SigningKeyConfig {
+    /// #859: the per-person value the fingerprint is, when it is written as one `{name}` and
+    /// nothing else. config.yml is shared; the key is each person's.
+    pub fn fingerprint_var(&self) -> Option<String> {
+        fingerprint_var(&self.fingerprint)
+    }
+
     /// Everything that can be decided without talking to the agent.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let bad = |m: String| ConfigError::Invalid(format!("relay.signing_key: {m}"));
@@ -1768,21 +1825,14 @@ impl SigningKeyConfig {
             ));
         }
         let fp = self.fingerprint.trim();
-        let Some(b64) = fp.strip_prefix("SHA256:") else {
-            return Err(bad(format!(
-                "fingerprint {fp:?} must be the SHA256 form `ssh-keygen -lf <key>.pub` prints, e.g. SHA256:BPnhv9Y0VNYlhPNIiXwzhO9SAdWH9wgtxfOUtvGJko"
-            )));
-        };
-        // 32 bytes of sha256 in unpadded base64 is exactly 43 characters; anything else is a
-        // truncated paste, and a prefix match would then accept a key nobody chose
-        if b64.len() != 43
-            || !b64
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
-        {
-            return Err(bad(format!(
-                "fingerprint {fp:?} is not 43 characters of base64 after SHA256: (that is what a sha256 digest is); copy the whole line from `ssh-keygen -lf <key>.pub`"
-            )));
+        // #859: a `{name}` is checked as a fingerprint each time its value is read
+        if self.fingerprint_var().is_none() {
+            if fp.contains(['{', '}']) {
+                return Err(bad(format!(
+                    "fingerprint {fp:?} must be a fingerprint, or one {{name}} and nothing else: \"{{signing_key}}\", filled in from sgw var set signing_key"
+                )));
+            }
+            check_fingerprint(fp).map_err(|e| bad(format!("fingerprint {fp:?} {e}")))?;
         }
         if self.namespace.is_empty() || self.namespace.bytes().any(|c| !(0x21..=0x7e).contains(&c))
         {
@@ -2938,8 +2988,8 @@ pub struct Resolved {
 }
 
 impl Resolved {
-    /// #334: the per-person values the config refers to (`{name}` in ssh_options and the proxy
-    /// credential), each once.
+    /// #334: the per-person values the config refers to (`{name}` in ssh_options, the proxy
+    /// credential, the signing key's fingerprint and the command sidecars' credentials), each once.
     pub fn var_refs(&self) -> Vec<String> {
         let mut out = crate::vars::refs(self.upstreams.iter().flat_map(|u| u.ssh_options.iter()));
         // and the proxy credential's, when `upstream_proxy_username` / `_password` name one
@@ -2950,6 +3000,17 @@ impl Resolved {
                         out.push(k);
                     }
                 }
+            }
+        }
+        // #859: and the signing key's fingerprint, when it is one
+        if let Some(k) = self
+            .relay
+            .signing_key
+            .as_ref()
+            .and_then(SigningKeyConfig::fingerprint_var)
+        {
+            if !out.contains(&k) {
+                out.push(k);
             }
         }
         // #366: and every command sidecar's credentials
@@ -3729,6 +3790,44 @@ relay:
             .unwrap()
             .needs_relay()
             .is_err());
+    }
+
+    /// #859: the fingerprint may be one `{name}`, a per-person value; it is then a reference
+    /// like any other, and nothing that only contains a `{name}` is accepted.
+    #[test]
+    fn a_signing_key_fingerprint_may_be_one_per_person_value() {
+        let with = |fp: &str| {
+            format!(
+                "domain_handlers:\n  github.com: {{ handler: git-relay }}\nrelay:\n  signing_key:\n    fingerprint: \"{fp}\"\n  project:\n    name: x\n    repos: [{{ name: Org/App, mode: read-write }}]\n"
+            )
+        };
+        for (fp, key) in [
+            ("{signing_key}", "signing_key"),
+            (" {people/alice.signing} ", "people/alice.signing"),
+        ] {
+            let r = p(&with(fp)).unwrap().resolve().unwrap();
+            let sk = r.relay.signing_key.as_ref().unwrap();
+            assert_eq!(sk.fingerprint_var().as_deref(), Some(key), "{fp}");
+            assert_eq!(r.var_refs(), vec![key.to_string()], "{fp}");
+        }
+        // a literal stays a literal and refers to nothing
+        let r = p(&with("SHA256:jKUukqk9WD+ycgT05yemhOEOxL4M5i+0l4Ibm7ZMqnw"))
+            .unwrap()
+            .resolve()
+            .unwrap();
+        assert!(r.relay.signing_key.unwrap().fingerprint_var().is_none());
+        for bad in [
+            "SHA256:{signing_key}",
+            "{signing_key}{other}",
+            "{signing_key} SHA256:jKUukqk9WD+ycgT05yemhOEOxL4M5i+0l4Ibm7ZMqnw",
+            "{bad key}",
+            "{../signing_key}",
+            "{}",
+            "{signing_key",
+        ] {
+            let e = p(&with(bad)).unwrap().resolve().unwrap_err().to_string();
+            assert!(e.contains("one {name} and nothing else"), "{bad}: {e}");
+        }
     }
 
     /// #59: `signing` defaults to optional and folds project → upstream → repo, like `delete`.

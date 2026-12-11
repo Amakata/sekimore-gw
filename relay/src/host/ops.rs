@@ -133,11 +133,41 @@ pub fn maint_argv(rust: bool, name: &str, args: &[String]) -> Vec<String> {
 }
 
 /// `sgw signing-key`: the public key dev's commits are signed with — the host's, through the
-/// gateway — or a line on stderr and exit 1 when none is in use (#756).
-pub const SIGNING_KEY_IN_DEV: &str = r#"k=$(git config --get user.signingkey 2>/dev/null)
+/// gateway — or a line on stderr and exit 1 when none is in use (#756). `fix` is what to do on the
+/// host ([`signing_fix`]).
+pub fn signing_key_in_dev(fix: &str) -> String {
+    // `fix` is sgw's own text and a key name, neither of which holds a quote
+    format!(
+        r#"k=$(git config --get user.signingkey 2>/dev/null)
 if [ "$(git config --get commit.gpgsign 2>/dev/null)" = true ] && [ -n "$k" ] && [ -f "$k" ]; then cat "$k"; exit 0; fi
-echo "commit signing: not configured — on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container" >&2
-exit 1"#;
+echo 'commit signing: not configured — {}' >&2
+exit 1"#,
+        fix.replace('\'', "")
+    )
+}
+
+/// #859: the per-person value config.yml names as the signing key's fingerprint
+/// (`relay.signing_key.fingerprint: "{signing_key}"`), if it does.
+///
+/// Only that one entry is read: a config.yml the gateway would refuse for another reason still
+/// says what the signing key is.
+pub fn signing_var(project: &super::project::Project) -> Option<String> {
+    let text = super::config_gate::read_request(project).ok()?;
+    let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).ok()?;
+    let fp = v.get("relay")?.get("signing_key")?.get("fingerprint")?;
+    crate::config::fingerprint_var(fp.as_str()?)
+}
+
+/// What to do on the host when dev signs with nothing. #859: with a per-person fingerprint the key
+/// is configured already, and this person's value is what is missing.
+pub fn signing_fix(project: &super::project::Project) -> String {
+    match signing_var(project) {
+        Some(k) => format!(
+            "on the host, sgw var set {k} (the SHA256:… of your signing key) and ssh-add that key, then Rebuild Container"
+        ),
+        None => "on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container".to_string(),
+    }
+}
 
 /// A command in the dev container as the vscode user; empty is a zsh.
 pub fn dev(docker: &Docker, argv: &[String], no_tty: bool) -> anyhow::Result<i32> {

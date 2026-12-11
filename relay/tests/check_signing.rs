@@ -87,3 +87,38 @@ fn config_says_signing_is_not_configured_without_a_key() {
     );
     assert_eq!(out.matches("not configured").count(), 1, "{out}");
 }
+
+/// #859: a per-person fingerprint (`"{signing_key}"`) with no value to read: `check` says the key
+/// has no usable value and why, names the value, and offers nothing in its place.
+#[test]
+fn check_says_a_per_person_signing_key_has_no_usable_value() {
+    let t = tempfile::tempdir().unwrap();
+    let config = t.path().join("config.yml");
+    std::fs::write(
+        &config,
+        format!(
+            "allow_domains: [github.com]\ndomain_handlers:\n  github.com: {{ handler: github }}\nrelay:\n  state_dir: {}\n  signing_key:\n    fingerprint: \"{{signing_key}}\"\n  project:\n    name: x\n    repos:\n      - {{ name: Org/app, mode: read-write }}\n",
+            t.path().join("state").display()
+        ),
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sekimore-relay"))
+        .env("SEKIMORE_CONFIG_PATH", &config)
+        .env("SEKIMORE_LANG", "en")
+        .env("NO_COLOR", "1")
+        .env_remove("SSH_AUTH_SOCK")
+        .arg("check")
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("  signing key:"))
+        .unwrap_or_else(|| panic!("no signing key line: {out}"));
+    assert!(
+        line.starts_with("  signing key:     NO USABLE VALUE — {signing_key} ")
+            && line.ends_with("; commits will not be signed"),
+        "{line}"
+    );
+    assert!(!out.contains("not configured"), "{out}");
+}

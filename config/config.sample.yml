@@ -221,7 +221,9 @@ database_path: "/data/security_gateway.db"
 #   # agent and stay invisible. Needs the socket's volume in both services (docker-compose.relay.yml).
 #   signing_key:
 #     source: agent               # agent (the host ssh-agent). `store` is reserved and not implemented yet
-#     fingerprint: "SHA256:…"     # `ssh-keygen -lf <key>.pub` prints it. Use a key that is NOT the operator's own
+#     fingerprint: "{signing_key}"   # each person's key: sgw var set signing_key, and enter the SHA256:…
+#                                 # `ssh-keygen -lf <key>.pub` prints. A literal "SHA256:…" works for a
+#                                 # config.yml one person uses. Use a key that is NOT the operator's own
 #                                 # signing key, so AI commits stay distinguishable in the history
 #     namespace: git              # the SSHSIG namespace the socket admits. `file` / `email` are refused
 #     timeout: 15s                # one round trip to the host agent; generous because a hardware key may want a touch

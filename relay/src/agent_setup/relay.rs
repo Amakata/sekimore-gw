@@ -506,6 +506,8 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
     let mut sig_sock = get("SEKIMORE_SIGNING_SOCK");
     let mut sig_fp = get("SEKIMORE_SIGNING_KEY");
     let mut sig_mode = get("SEKIMORE_SIGNING_MODE");
+    // #859: why the gateway offers no key, when it knows (a per-person value with no value)
+    let mut sig_problem: Option<String> = None;
     match &token {
         Some(t) if token_valid(&endpoint, t).await => {
             println!("[agent] relay: existing project token is still valid, keeping it");
@@ -558,6 +560,7 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
                             .map(|b| b.mode.clone())
                             .or_else(|| r.signing_mode.clone())
                             .filter(|v| !v.is_empty());
+                        sig_problem = r.signing_problem.clone().filter(|v| !v.is_empty());
                     }
                     other => {
                         let why = other
@@ -619,7 +622,14 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
             // #756: commits are signed with the operator's key on the host or not at all; this
             // container never makes a key of its own
             println!("[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.");
-            println!("[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container.");
+            match &sig_problem {
+                // #859: the key is configured as a per-person value that has none yet
+                Some(why) => {
+                    println!("[agent] relay:   {why}.");
+                    println!("[agent] relay:   Then Rebuild Container.");
+                }
+                None => println!("[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container."),
+            }
             Signing::None
         }
     };

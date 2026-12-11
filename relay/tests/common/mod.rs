@@ -2025,6 +2025,7 @@ pub async fn start_api_signing(
             Some(d) => sekimore_relay::api::ProjectBoards::new(d),
             None => sekimore_relay::api::ProjectBoards::already_resolved(project_boards),
         },
+        signing_configured: signing.is_some(),
         signing,
         commands: commands(audit_for_commands),
     });
