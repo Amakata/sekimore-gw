@@ -238,9 +238,7 @@ impl Vars {
         }
         Ok(filled)
     }
-}
 
-impl Vars {
     /// #859: the key fingerprint `key` holds, checked as one. Whitespace around it (a pasted
     /// line's newline) is dropped; anything else that is not exactly a fingerprint is an error, so
     /// a bad value matches no key rather than some other one.

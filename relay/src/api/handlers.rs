@@ -793,7 +793,13 @@ async fn signing_line(ctx: &ApiContext, mode: SigningMode) -> String {
         }
         None => return "\nsigning: off".to_string(),
     };
-    format!("\nsigning: {} — {key}", mode.as_str())
+    // `off` is kept for "no key": with one configured, a project that does not require signing
+    // reads `optional`, whatever its repositories say
+    let word = match mode {
+        SigningMode::Required => "required",
+        _ => "optional",
+    };
+    format!("\nsigning: {word} — {key}")
 }
 
 /// #339: the dev container's user, so the signing socket can belong to it.

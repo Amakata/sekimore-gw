@@ -1733,6 +1733,9 @@ async fn whoami_says_the_signing_state_whenever_a_key_is_configured() {
     let vars = sekimore_relay::vars::Vars::new();
     let optional = gateway_from_config(&host, &fp, "", &vars).await;
     let required = gateway_from_config(&host, &fp, ", signing: required", &vars).await;
+    // `signing: off` is whoami's word for "no key": a repository that says nothing about signing
+    // still has its commits signed with the key, and reads optional
+    let repo_off = gateway_from_config(&host, &fp, ", signing: off", &vars).await;
     let missing = format!(
         "{fp} is NOT in the gateway's agent — ask the operator to ssh-add it on the host; commits will not sign"
     );
@@ -1752,6 +1755,10 @@ async fn whoami_says_the_signing_state_whenever_a_key_is_configured() {
     assert_eq!(
         signing_line(&whoami(&required).await),
         Some(format!("signing: required — {fp} ok").as_str())
+    );
+    assert_eq!(
+        signing_line(&whoami(&repo_off).await),
+        Some(format!("signing: optional — {fp} ok").as_str())
     );
 }
 
