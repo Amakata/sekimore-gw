@@ -84,6 +84,17 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# `cargo test` only; `cargo build` and the release build are as they were. Line tables keep a
+# backtrace's file and line, and the 38 test binaries link in half the time without the rest of
+# the debug info (82 s to 54 s for the crate on 4 CPUs).
+[profile.test]
+debug = "line-tables-only"
+
+# The dependencies optimized a little: every client the tests build reads and parses the
+# platform's CA certificates, and unoptimized that took most of the CPU the tests used.
+[profile.test.package."*"]
+opt-level = 1
+
 [[bin]]
 name = "sgw"
 path = "src/bin/sgw.rs"
