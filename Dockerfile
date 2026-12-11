@@ -9,11 +9,8 @@
 # relay itself is built, so the binary still says its version.
 FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS relay-manifests
 COPY relay/Cargo.toml relay/Cargo.lock /m/
-RUN set -eu \
-    && sed -i '0,/^version = /s/^version = .*/version = "0.0.0"/' /m/Cargo.toml \
-    && sed -i '/^name = "sekimore-relay"$/{n;s/^version = .*/version = "0.0.0"/}' /m/Cargo.lock \
-    && test "$(grep -c '^version = "0.0.0"$' /m/Cargo.toml)" -eq 1 \
-    && test "$(grep -c '^version = "0.0.0"$' /m/Cargo.lock)" -eq 1
+COPY scripts/unversion-relay-manifests.sh /usr/local/bin/unversion-relay-manifests
+RUN sh /usr/local/bin/unversion-relay-manifests /m
 
 # ---- sekimore-relay (Rust) ----
 # Build natively on the runner's CPU (BUILDPLATFORM) and cross-compile a static musl binary for
