@@ -13,6 +13,7 @@ use super::types::{ApiRequest, ApiResponse, BootstrapRequest, BootstrapResponse,
 use super::{read_body, ApiContext, ApiError};
 use crate::audit::Actor;
 use crate::config::{BootstrapMode, OnExists};
+use crate::forge::command::plain;
 use crate::forge::{unexpected, Answer, Handle, Query, Resolved};
 use crate::paths;
 use crate::policy::SigningMode;
@@ -739,10 +740,15 @@ async fn whoami(
     // what it allows (`sgw-agent <sidecar> targets` has the commands)
     let mut by_sidecar: Vec<(&str, Vec<String>)> = Vec::new();
     for t in &ctx.project.targets {
-        let allowed: Vec<&str> = t.allow.difference(&t.deny).map(String::as_str).collect();
+        let allowed: Vec<&str> = t
+            .allow
+            .iter()
+            .filter(|p| ctx.project.target_grants(t, p))
+            .map(String::as_str)
+            .collect();
         let entry = format!(
             "{}: {}",
-            t.name,
+            plain(&t.name),
             if allowed.is_empty() {
                 "(none)".to_string()
             } else {

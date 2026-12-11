@@ -6348,6 +6348,20 @@ async fn next_and_id_are_aliases_at_the_terminal() {
             assert!(!given.is_empty(), "{dep:?} {cmd}");
         }
 
+        // the writes too: `page comment` and `page update` take `--id` for the page
+        for (cmd, target, rest) in [
+            ("comment", "hb", ["--text", "x"]),
+            ("update", "mine", ["--body", "<p>b</p>"]),
+        ] {
+            let page = if cmd == "comment" { "41" } else { "42" };
+            let mut args = words(&["confluence", "page", cmd, "--target", target, "--id", page]);
+            args.extend(rest.iter().map(|w| w.to_string()));
+            let by_id = run(args).await;
+            assert!(!by_id.is_empty(), "{dep:?} {cmd}");
+            let help = run(words(&["confluence", "page", cmd, "--help"])).await;
+            assert!(help.contains("--id"), "{dep:?} {cmd}: {help}");
+        }
+
         let help = run(words(&["confluence", "page", "list", "--help"])).await;
         assert!(help.contains("--next"), "{help}");
         let help = run(words(&["confluence", "page", "show", "--help"])).await;

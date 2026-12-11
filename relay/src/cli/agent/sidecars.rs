@@ -19,7 +19,7 @@ use super::print::print_response;
 use crate::api::types::ApiRequest;
 use crate::config::{AGENT_COMMANDS, AGENT_COMMANDS_SINCE_SIDECARS};
 use crate::forge::command::{
-    is_unsafe_char, ArgKind, GrantedCommand, RelayInfo, RelayList, FILE_ARGS,
+    is_unsafe_char, plain, ArgKind, GrantedCommand, RelayInfo, RelayList, FILE_ARGS,
 };
 use crate::forge::target::{TARGETS_WORD, TARGET_ARG};
 
@@ -135,15 +135,6 @@ fn describe_groups(cmd: Command) -> Command {
             describe_groups(group.about(about))
         })
     })
-}
-
-/// A sidecar's text as the terminal will show it. The gateway refuses a describe with a control
-/// character in it; this keeps a relays file written by an older gateway from carrying one into
-/// the agent's terminal all the same.
-fn plain(s: &str) -> String {
-    s.chars()
-        .map(|c| if is_unsafe_char(c) { ' ' } else { c })
-        .collect()
 }
 
 /// `words` under `parent`, the last one the command itself.
@@ -1453,6 +1444,47 @@ mod tests {
         );
         assert_eq!(shadowed(&l, false), ["milestone"]);
         assert!(shadow_warning("milestone").contains("sekimore github milestone"));
+    }
+
+    /// #844: `--next` is the argument `cursor`: matched, it is sent under that name; the two
+    /// together are refused, as one option given twice is.
+    #[test]
+    fn an_alias_is_sent_under_the_arguments_own_name() {
+        let mut l = list();
+        l.relays[1].commands.push(GrantedCommand {
+            spec: CommandSpec {
+                name: "page list".into(),
+                about: "List pages".into(),
+                permission: "read".into(),
+                args: vec![ArgSpec {
+                    name: "cursor".into(),
+                    help: String::new(),
+                    kind: ArgKind::String,
+                    required: false,
+                    aliases: vec!["next".into()],
+                }],
+                target: true,
+                locate: false,
+                file: false,
+            },
+            granted: true,
+            targets: vec!["ops".into()],
+        });
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["sgw-agent", "notes", "page", "list", "--target", "ops"];
+            argv.extend(extra);
+            graft(Command::new("sgw-agent"), &l, false).try_get_matches_from(argv)
+        };
+        for flag in ["--next", "--cursor"] {
+            let m = parse(&[flag, "X"]).unwrap();
+            let call = matched(&m, &l).unwrap();
+            assert_eq!(
+                serde_json::Value::Object(call.args.clone()),
+                serde_json::json!({"cursor": "X"}),
+                "{flag}"
+            );
+        }
+        assert!(parse(&["--cursor", "a", "--next", "b"]).is_err());
     }
 
     #[test]

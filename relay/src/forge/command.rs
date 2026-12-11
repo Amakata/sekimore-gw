@@ -52,6 +52,13 @@ pub fn is_unsafe_char(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// A sidecar's text as the terminal will show it: an unsafe character becomes a space.
+pub fn plain(s: &str) -> String {
+    s.chars()
+        .map(|c| if is_unsafe_char(c) { ' ' } else { c })
+        .collect()
+}
+
 /// #480: one line of a sidecar's text for `--help`. The text is the sidecar's, shown among the
 /// gateway's own lines, so it is held to what cannot pass for them: one line, no control
 /// characters, and no brackets — `[not available: …]` and `[not allowed: …]` are the CLI's.
@@ -128,8 +135,24 @@ impl ArgSpec {
     }
 }
 
-/// #844: the CLI's own options beside a command's, which no argument's alias may be.
-const CLI_ARGS: &[&str] = &["help", "target", "json", "out", "force"];
+/// #844: the options the CLI has of its own beside a command's.
+const CLI_OWN_ARGS: &[&str] = &["help", "target", "json", "out", "force"];
+
+/// #844: the long options no argument's name or alias may be: the CLI's own and `sgw-agent`'s
+/// global ones (`--repo`, `--verbose`, `--show-unavailable`), read from the CLI itself so a new
+/// global flag cannot be missed. Clap panics on such a clash in a debug build only; a release
+/// build would take the wrong one.
+pub fn reserved_options() -> Vec<String> {
+    use clap::CommandFactory;
+    let mut out: Vec<String> = CLI_OWN_ARGS.iter().map(|s| s.to_string()).collect();
+    for a in crate::cli::agent::standalone::AgentCli::command().get_arguments() {
+        if a.is_global_set() {
+            out.extend(a.get_long().map(String::from));
+            out.extend(a.get_all_aliases().into_iter().flatten().map(String::from));
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -453,12 +476,22 @@ fn check_plain(d: &Describe, name: &str, declared: &[String]) -> Result<(), Stri
 
 /// A command's declared arguments: words, not `help`, each once, no required flag, one-line help.
 fn check_args_declared(c: &CommandSpec) -> Result<(), String> {
+    let reserved = reserved_options();
+    let globals: Vec<String> = reserved
+        .iter()
+        .filter(|r| !CLI_OWN_ARGS.contains(&r.as_str()))
+        .cloned()
+        .collect();
     let mut names: Vec<&str> = Vec::new();
     for arg in &c.args {
-        if !valid_word(&arg.name) || arg.name == "help" {
+        // #844: `json`, `target`, `out` and `force` stay open to a name (a sidecar's own `--json`
+        // wins); the global options of `sgw-agent` do not
+        if !valid_word(&arg.name) || arg.name == "help" || globals.contains(&arg.name) {
             return Err(format!(
-                "command {:?}: argument {:?} must be lower-case letters, digits, _ and -, starting with a letter, and not help",
-                c.name, arg.name
+                "command {:?}: argument {:?} must be lower-case letters, digits, _ and -, starting with a letter, and not help or one of sgw-agent's own options ({})",
+                c.name,
+                arg.name,
+                globals.join(", ")
             ));
         }
         if names.contains(&arg.name.as_str()) {
@@ -484,12 +517,12 @@ fn check_args_declared(c: &CommandSpec) -> Result<(), String> {
     let mut aliases: Vec<&str> = Vec::new();
     for arg in &c.args {
         for a in &arg.aliases {
-            if !valid_word(a) || CLI_ARGS.contains(&a.as_str()) {
+            if !valid_word(a) || reserved.contains(a) {
                 return Err(format!(
                     "command {:?}: alias {a:?} of argument {:?} must be lower-case letters, digits, _ and -, starting with a letter, and not {}",
                     c.name,
                     arg.name,
-                    CLI_ARGS.join(", ")
+                    reserved.join(", ")
                 ));
             }
             if names.contains(&a.as_str()) || aliases.contains(&a.as_str()) {
@@ -1819,9 +1852,35 @@ mod tests {
             (&[&["help"]], "not help, target, json, out, force"),
             (&[&["json"]], "not help, target, json, out, force"),
             (&[&["target"]], "not help, target, json, out, force"),
+            // sgw-agent's global options, and the file options
+            (&[&["repo"]], "repo"),
+            (&[&["verbose"]], "verbose"),
+            (&[&["show-unavailable"]], "show-unavailable"),
+            (&[&["out"]], "out"),
+            (&[&["force"]], "force"),
         ] {
             let e = with(aliases).unwrap_err();
             assert!(e.contains(says), "{aliases:?}: {e}");
+        }
+        // a global option is no argument's name either
+        for name in ["repo", "verbose", "show-unavailable"] {
+            let mut s = spec();
+            s.args[0].name = name.into();
+            let e = check_describe(&describe(vec![s], "x"), "notes", &declared).unwrap_err();
+            assert!(e.contains(name), "{name}: {e}");
+        }
+        let reserved = reserved_options();
+        for r in [
+            "help",
+            "target",
+            "json",
+            "out",
+            "force",
+            "repo",
+            "verbose",
+            "show-unavailable",
+        ] {
+            assert!(reserved.iter().any(|x| x == r), "{r}: {reserved:?}");
         }
         // what the wire and an older CLI read: no `aliases` when there are none
         let v = serde_json::to_value(spec().args[0].clone()).unwrap();

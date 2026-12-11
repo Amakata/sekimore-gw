@@ -1569,6 +1569,15 @@ impl Project {
         })
     }
 
+    /// #844: whether `target` grants `permission`: its allow has it, and neither its own deny nor
+    /// the project-wide deny does. What [`Self::authorize_target_command`] decides on, and what
+    /// `whoami` shows.
+    pub fn target_grants(&self, target: &ServiceTarget, permission: &str) -> bool {
+        target.allow.contains(permission)
+            && !target.deny.contains(permission)
+            && !self.ext_deny.contains(permission)
+    }
+
     /// #595: the logical names of `service`'s targets on which a command needing `permission`
     /// is allowed ([`Self::authorize_target_command`]), in the order written.
     pub fn targets_allowing(&self, service: &str, permission: &str) -> Vec<String> {
@@ -1598,7 +1607,7 @@ impl Project {
             .find(|t| t.service == service && t.name == target);
         if let Some(t) = found {
             if let Some(p) = t.allow.get(permission) {
-                if !t.deny.contains(permission) && !self.ext_deny.contains(permission) {
+                if self.target_grants(t, permission) {
                     return Ok(CommandAuthorized {
                         permission: p,
                         project: &self.name,
@@ -1640,6 +1649,37 @@ mod tests {
             .grant("pr:create")
             .grant("issue:create")
             .grant("project:read")
+    }
+
+    /// #844: what `whoami` shows of a target and what authorisation grants are one rule: the
+    /// target's allow, less its own deny and the project-wide deny.
+    #[test]
+    fn a_target_grants_what_its_allow_has_less_every_deny() {
+        let set = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect::<BTreeSet<_>>();
+        let mut p = case_a();
+        p.targets = vec![ServiceTarget {
+            service: "notes".into(),
+            name: "ops".into(),
+            allow: set(&["read", "comment", "update"]),
+            deny: set(&["update"]),
+            settings: serde_json::Map::new(),
+        }];
+        p.set_extensions(&[], &["comment".to_string()]);
+        let t = p.targets[0].clone();
+        for (permission, granted) in [
+            ("read", true),
+            ("comment", false),
+            ("update", false),
+            ("create", false),
+        ] {
+            assert_eq!(p.target_grants(&t, permission), granted, "{permission}");
+            assert_eq!(
+                p.authorize_target_command("notes", "ops", permission)
+                    .is_ok(),
+                granted,
+                "{permission}"
+            );
+        }
     }
 
     #[test]

@@ -201,9 +201,9 @@ A **word** is lower-case letters, digits, `_` and `-`, starting with a letter.
 | a command name is 1–3 words | `Note Add`, `a b c d` |
 | no command name is the start of another (a group cannot be a command) | `note` and `note add` |
 | a permission is `<one of its resources>:<word>` | `pr:merge`, `notes` |
-| an argument name is a word, and not `help` | `Text`, `help` |
+| an argument name is a word, and not `help` or one of sgw-agent's global options (`repo`, `verbose`, `show-unavailable`) | `Text`, `help`, `repo` |
 | no argument is declared twice | two `text` |
-| an alias is a word, not `help`, `target`, `json`, `out` or `force`, and no other argument's name or alias | `"aliases": ["text"]` beside `text` |
+| an alias is a word, not `help`, `target`, `json`, `out`, `force` or one of sgw-agent's global options (`repo`, `verbose`, `show-unavailable`), and no other argument's name or alias | `"aliases": ["text"]` beside `text` |
 | a `bool` argument is not `required` | `{"kind": "bool", "required": true}` |
 | `about`, `commands[].about` and `args[].help` are one line of at most 120 characters, with no control character and no `[` or `]` | `"Notes\nhelp  Print this message"`, `"Notes [not available: …]"` |
 | `guide` has no control character but newline and tab | an escape sequence (`\u001b[2J`) |
