@@ -508,6 +508,12 @@ pub fn check_query(
         out.push_str("ORDER BY ");
         out.push_str(&p.rewritten());
     }
+    // #843 review: a name of many entries grows the query; what is sent is bounded too
+    if !by_id.is_empty() && out.len() > MAX_SENT {
+        return Err(format!(
+            "the query with its translated names written as ids is longer than {MAX_SENT} bytes; quote fewer of them, or write their ids"
+        ));
+    }
     Ok((out, by_id))
 }
 
@@ -533,8 +539,9 @@ struct Parser<'a> {
     classify: &'a Classify<'a>,
     /// #843
     values: &'a Values<'a>,
-    /// (start, end, replacement)
-    edits: Vec<(usize, usize, String)>,
+    /// (start, end, replacement, padded): a padded replacement (#843, a value written as ids)
+    /// is kept apart from the words beside it by a space
+    edits: Vec<(usize, usize, String, bool)>,
     /// The parentheses open where the parser is
     depth: usize,
     /// #843: the values written as ids
@@ -547,6 +554,10 @@ const MAX_DEPTH: usize = 32;
 
 /// The longest query the agent may give, in bytes.
 pub const MAX_LEN: usize = 8 * 1024;
+
+/// #843 review: how long the agent's query may grow when its translated names are written as
+/// ids
+const MAX_SENT: usize = 4 * MAX_LEN;
 
 impl<'a> Parser<'a> {
     fn new(
@@ -720,7 +731,11 @@ impl<'a> Parser<'a> {
     fn operand(&mut self, named: Option<(&'static str, Slot)>) -> Result<(), String> {
         if self.eat_punct("(") {
             self.deeper()?;
-            let named = named.map(|(k, _)| (k, Slot::InList));
+            // #843 review: `CHANGED TO ("X")` takes one value still
+            let named = named.map(|(k, slot)| match slot {
+                Slot::Single => (k, Slot::Single),
+                _ => (k, Slot::InList),
+            });
             self.operand(named)?;
             while self.eat_punct(",") {
                 self.operand(named)?;
@@ -777,7 +792,7 @@ impl<'a> Parser<'a> {
             Slot::Compare { op, negated } => {
                 let op = &self.toks[op];
                 let word = if negated { "not in" } else { "in" };
-                self.edits.push((op.start, op.end, word.to_string()));
+                self.edits.push((op.start, op.end, word.to_string(), true));
                 format!("({joined})")
             }
             Slot::InList => joined,
@@ -785,7 +800,7 @@ impl<'a> Parser<'a> {
             Slot::Was => format!("in ({joined})"),
             Slot::Single => return,
         };
-        self.edits.push((t.start, t.end, instead));
+        self.edits.push((t.start, t.end, instead, true));
         self.by_id.push(ById {
             field: if kind == "type" { "issuetype" } else { kind },
             given: text.to_string(),
@@ -830,7 +845,7 @@ impl<'a> Parser<'a> {
         // what is not read as a field is refused as a name no field has
         let r = r.unwrap_or_else(|| FieldRef::Name(given.to_string()));
         if let Some(instead) = (self.classify)(&r, given)? {
-            self.edits.push((first.start, end, instead));
+            self.edits.push((first.start, end, instead, false));
         }
         Ok(r)
     }
@@ -851,12 +866,20 @@ impl<'a> Parser<'a> {
 
     fn rewritten(&self) -> String {
         let mut edits = self.edits.clone();
-        edits.sort_by_key(|(s, _, _)| *s);
+        edits.sort_by_key(|(s, _, _, _)| *s);
         let mut out = String::new();
         let mut from = 0;
-        for (s, e, r) in &edits {
+        // #843 review: `status="X"` is not to become `statusin (…)`, nor `"X"AND` `1AND`
+        let apart = |c: char| !c.is_whitespace() && !matches!(c, '(' | ')' | ',');
+        for (s, e, r, padded) in &edits {
             out.push_str(&self.text[from..*s]);
+            if *padded && out.chars().next_back().is_some_and(apart) {
+                out.push(' ');
+            }
             out.push_str(r);
+            if *padded && self.text[*e..].chars().next().is_some_and(apart) {
+                out.push(' ');
+            }
             from = *e;
         }
         out.push_str(&self.text[from..]);
@@ -1130,6 +1153,26 @@ mod tests {
                 r#"(status = "オープン") ORDER BY status"#,
                 "(status = 1) ORDER BY status",
             ),
+            // #843 review: written without spaces, the ids are kept apart from the words beside
+            (r#"status="進行中""#, "status in (3, 4)"),
+            (r#"status!="進行中""#, "status not in (3, 4)"),
+            (r#"status in"オープン""#, "status in 1"),
+            (
+                r#"status="オープン"AND priority=High"#,
+                "status= 1 AND priority=High",
+            ),
+            (r#"status was"進行中""#, "status was in (3, 4)"),
+            (r#"status in("オープン","進行中")"#, "status in(1,3, 4)"),
+            // #843 review: in parentheses too, CHANGED FROM / TO take one id only
+            (r#"status changed to ("オープン")"#, "status changed to (1)"),
+            (
+                r#"status changed to ("進行中")"#,
+                r#"status changed to ("進行中")"#,
+            ),
+            (
+                r#"status changed from("進行中")to"オープン""#,
+                r#"status changed from("進行中")to 1"#,
+            ),
             // left as written: a bare word, a name that is not a translated one, an id, an
             // escape, another field, another operator, a function's argument
             ("status = オープン", "status = オープン"),
@@ -1179,6 +1222,28 @@ mod tests {
         );
         // a field the check refuses is refused, whatever its values
         assert!(check_query(r#"cf[10306] = "オープン""#, &classify, &ja).is_err());
+    }
+
+    /// #843 review: a name of many entries grows the query; past four times the agent's limit it
+    /// is refused, saying why.
+    #[test]
+    fn the_query_written_with_ids_is_bounded() {
+        let many = |_: &'static str, _: &str| -> Option<Vec<String>> {
+            Some((0..3000).map(|n| (10000 + n).to_string()).collect())
+        };
+        let one = r#"status = "x""#;
+        let (sent, _) = check_query(one, &classify, &many).unwrap();
+        assert!(
+            sent.len() > MAX_LEN && sent.len() <= MAX_SENT,
+            "{}",
+            sent.len()
+        );
+        let two = r#"status = "x" OR status = "y""#;
+        let e = check_query(two, &classify, &many).unwrap_err();
+        assert!(e.contains(&format!("longer than {MAX_SENT} bytes")), "{e}");
+        assert!(e.contains("write their ids"), "{e}");
+        // as the agent wrote it, the same query is not refused
+        assert!(check_fields(two, &classify).is_ok());
     }
 
     /// #843: the values that may go by id, each once, read without a lookup.

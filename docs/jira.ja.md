@@ -225,7 +225,9 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   バックスラッシュを含む値、ほかの演算子とフィールド。id で送ったものは `more:` の前の 1 行で示す。
   値を読むのは検索が値を引用しているときだけ。翻訳前の名前が並んでいないもの（Data Center の状態・
   優先度・解決状況）は、アカウントの `locale` が英語でなければ翻訳された名前とみなす（記憶による。
-  `WAS`、`CHANGED` での id とあわせて実機で確かめる）。
+  `WAS`、`CHANGED` での id とあわせて実機で確かめる）。Jira がその種類の値を出さないとき（`/resolution`
+  の 403）は書いたまま送り、`/myself` が答えないときは英語でないとみなす。id で書いて 32 KiB を超える
+  検索は拒否する。
 - `issue update --set` と `issue create --set` は、カスタムフィールドを id のほか Jira が出す名前でも
   受ける（`--set "Story Points=5"`）。そのフィールドは `fields` に id で挙がっていること。`fields` が
   許さない名前は、Jira にそのフィールドがあってもなくても同じ文で拒否する。2 つのフィールドが持つ

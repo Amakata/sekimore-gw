@@ -800,17 +800,6 @@ impl<'a> Api<'a> {
             .unwrap_or(given))
     }
 
-    /// #843: whether the sidecar's account reads Jira in English (`locale` of `/myself`, as
-    /// remembered: `en_US`), where the names Jira shows are the untranslated ones. Not known (no
-    /// locale, or Jira does not answer): not English, and a name goes as its id, which is the same
-    /// entry either way.
-    async fn english(&self) -> Result<bool, WireError> {
-        let (status, v) = self.send(Method::GET, "/myself", None).await?;
-        let locale = s(&v, &["locale"]).to_ascii_lowercase();
-        Ok((200..300).contains(&status)
-            && (locale == "en" || locale.starts_with("en_") || locale.starts_with("en-")))
-    }
-
     /// #678 Q8: the priorities. Cloud pages them (`/priority/search`); a site without it, and Data
     /// Center, list them at once (`/priority`).
     async fn priorities(&self) -> Result<Vec<Value>, WireError> {
@@ -947,22 +936,36 @@ fn translated_ids(list: &[Value], value: &str, english: bool) -> Option<Vec<Stri
     (!ids.is_empty()).then_some(ids)
 }
 
-/// #843: the line that says which of `--jql`'s values went as ids; none when none did.
+/// #843: whether the sidecar's account reads Jira in English, by `/myself`'s answer (`locale`,
+/// as remembered: `en_US`), where the names Jira shows are the untranslated ones. Not known (no
+/// locale, or Jira did not answer): not English, and a name goes as its id, which is the same
+/// entry either way.
+fn reads_english(myself: Option<&Result<(u16, Value), WireError>>) -> bool {
+    let Some(Ok((status, v))) = myself else {
+        return false;
+    };
+    let locale = s(v, &["locale"]).to_ascii_lowercase();
+    (200..300).contains(status)
+        && (locale == "en" || locale.starts_with("en_") || locale.starts_with("en-"))
+}
+
+/// #843: the line that says which of `--jql`'s values went as ids, each once; none when none
+/// did.
 fn by_id_note(by_id: &[jql::ById]) -> Option<String> {
-    if by_id.is_empty() {
-        return None;
+    let mut each: Vec<String> = Vec::new();
+    for b in by_id {
+        // as data: quoted, a control character escaped
+        let one = format!("{} {:?} as {}", b.field, b.given, b.ids.join(", "));
+        if !each.contains(&one) {
+            each.push(one);
+        }
     }
-    let each: Vec<String> = by_id
-        .iter()
-        .map(|b| {
-            // as data: quoted, a control character escaped
-            format!("{} {:?} as {}", b.field, b.given, b.ids.join(", "))
-        })
-        .collect();
-    Some(format!(
-        "--jql: sent by id, as Jira matches a translated name only so: {}",
-        each.join("; ")
-    ))
+    (!each.is_empty()).then(|| {
+        format!(
+            "--jql: sent by id (Jira matches these names only by id): {}",
+            each.join("; ")
+        )
+    })
 }
 
 /// #716: whether a filter's value reads as a number (`10002`, `+10002`, `-5`, `10002.0`): Jira
@@ -2012,7 +2015,13 @@ impl Jira {
         };
         for (kind, v) in &named {
             if !id_like(v) && !lists.iter().any(|(k, _)| k == kind) {
-                lists.push((kind, api.values(&t, types.as_ref(), kind).await?));
+                // #843 review: as best it can: a kind Jira does not list (a 403 or a 404 for
+                // `/resolution`) has its values sent as written, as before
+                let list = api
+                    .values(&t, types.as_ref(), kind)
+                    .await
+                    .unwrap_or_default();
+                lists.push((kind, list));
             }
         }
         let list_of = |kind: &str| {
@@ -2022,14 +2031,22 @@ impl Jira {
                 .map_or(&[][..], |(_, l)| l.as_slice())
         };
         // a name Jira gives no untranslated name beside (Data Center's statuses, priorities and
-        // resolutions) is a translated one only where the account's language is not English
-        let english = if named.iter().any(|(k, v)| {
+        // resolutions) is a translated one only where the account's language is not English.
+        // `/myself` is asked once a search, for this and for `--updated-by me`
+        let asks_language = named.iter().any(|(k, v)| {
             translated_ids(list_of(k), v, false) != translated_ids(list_of(k), v, true)
-        }) {
-            api.english().await?
+        });
+        let asks_me = cloud_next.is_none()
+            && people
+                .updated_by
+                .as_ref()
+                .is_some_and(|w| !matches!(w, Who::Id(_)));
+        let myself = if asks_language || asks_me {
+            Some(api.send(Method::GET, "/myself", None).await)
         } else {
-            false
+            None
         };
+        let english = asks_language && reads_english(myself.as_ref());
         let by_name = |kind: &'static str, v: &str| translated_ids(list_of(kind), v, english);
         // #792: a custom field the target reads is sent as `cf[N]`, whatever name the agent
         // gave it: a name can be another field's too
@@ -2063,9 +2080,17 @@ impl Jira {
             let id = match w {
                 Who::Id(id) => id.clone(),
                 _ => {
-                    let v = api
-                        .ok(Method::GET, "/myself", None, "the sidecar's account")
-                        .await?;
+                    let v = match myself {
+                        Some(Ok((status, v))) if (200..300).contains(&status) => v,
+                        Some(Ok((status, v))) => {
+                            return Err(upstream_error(status, &v, "the sidecar's account"))
+                        }
+                        Some(Err(e)) => return Err(e),
+                        None => {
+                            api.ok(Method::GET, "/myself", None, "the sidecar's account")
+                                .await?
+                        }
+                    };
                     let id = user_id(&v);
                     if id.is_empty() {
                         return Err(err(

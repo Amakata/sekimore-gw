@@ -256,7 +256,9 @@ ops: { project: OPS, read_fields: [customfield_10106, Epic Link, Sprint, チー�
   and fields. A line before `more:` says what went by id. The values are read only when the query
   quotes one; a name Jira gives no untranslated name beside (Data Center's statuses, priorities,
   resolutions) is taken as translated unless the account's `locale` is English (as remembered;
-  to check on a real instance, with ids in `WAS` and `CHANGED`).
+  to check on a real instance, with ids in `WAS` and `CHANGED`). Where Jira does not list a kind
+  (a 403 for `/resolution`), its values go as written; where `/myself` does not answer, the
+  account is taken as not English. A query that grows past 32 KiB when written so is refused.
 - `issue update --set` and `issue create --set` take a custom field by the name Jira shows as well
   as by its id (`--set "Story Points=5"`); the field must be in `fields`, by id. A name for a field
   `fields` does not allow is refused in the same words whether Jira has one or not; a name two
