@@ -158,6 +158,14 @@ pub const DELIBERATE: &[Deliberate] = &[
         ],
     },
     Deliberate {
+        path: "relay/templates/devcontainer/.devcontainer/docker-compose.relay.yml",
+        why: "#756, #858: dev on 0.3 never generates a signing key; without relay.signing_key its \
+              commits are not signed, and the comment says so",
+        lines: &[
+            "#       - Without relay.signing_key, this volume goes unused (dev generates a key as before).",
+        ],
+    },
+    Deliberate {
         path: "relay/templates/devcontainer/.devcontainer/devcontainer.json",
         why: "#741: the project's own compose settings, compose.local.yml, are listed after \
               sgw's two files",
