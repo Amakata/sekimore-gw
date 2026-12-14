@@ -10877,7 +10877,7 @@ fn migrate_moves_volumes_by_target_and_keeps_the_relay_file_s() {
         )
         .replace(
             "      - pnpm-store:/pnpm-store\n",
-            "      - ../.pnpm:/pnpm-store\n",
+            "      - type: bind\n        source: ../.pnpm\n        target: /pnpm-store\n",
         )
         .replace("      - docker-store:/var/lib/docker\n", "");
     assert_ne!(compose, COMPOSE_031);
@@ -10910,7 +10910,9 @@ fn migrate_moves_volumes_by_target_and_keeps_the_relay_file_s() {
         "{local}"
     );
     assert!(
-        local.contains("    volumes:\n    - ../.pnpm:/pnpm-store\n"),
+        local.contains(
+            "    volumes:\n    - type: bind\n      source: ../.pnpm\n      target: /pnpm-store\n"
+        ),
         "{local}"
     );
     assert!(!local.contains("docker-store"), "{local}");
@@ -10947,6 +10949,10 @@ fn migrate_take_mine_of_the_port_moves_a_project_with_its_own_gateway_mount() {
             .replace(
                 "      - gateway-data:/data\n",
                 "      - gateway-data:/data\n      - ./extra:/extra:ro\n",
+            )
+            .replace(
+                "      - ./config/squid:/etc/squid/templates:ro\n",
+                "      - ./squid-mine:/etc/squid/templates:ro\n",
             ),
     );
     let dc = f.project.join(".devcontainer");
@@ -10969,6 +10975,7 @@ fn migrate_take_mine_of_the_port_moves_a_project_with_its_own_gateway_mount() {
     for want in [
         "      ⚠ services.sekimore-gw.ports: changed by you and by sgw since — NOT moved",
         "      ⚠ services.sekimore-gw.volumes./extra: added — moved\n",
+        "      ⚠ services.sekimore-gw.volumes./etc/squid/templates: changed — moved\n",
         // #878 (a): the --take-mine line is the compose file's; devcontainer.json's change is
         // moved by hand, and --force would overwrite the Dockerfile that waits
         "      .devcontainer/devcontainer.json stays an edit of sgw's file: move what is NOT moved by hand. Not sgw update --apply --force yet: it would also overwrite what waits (below)\n",
@@ -10977,8 +10984,12 @@ fn migrate_take_mine_of_the_port_moves_a_project_with_its_own_gateway_mount() {
         assert!(stdout.contains(want), "missing {want:?} in {stdout}");
     }
     assert!(
-        stdout.find("To keep yours: sgw update --migrate --take-mine services.sekimore-gw.ports")
-            < stdout.find(".devcontainer/docker-compose.yml stays an edit"),
+        stdout
+            .find("To keep yours: sgw update --migrate --take-mine services.sekimore-gw.ports")
+            .unwrap()
+            < stdout
+                .find(".devcontainer/docker-compose.yml stays an edit")
+                .unwrap(),
         "{stdout}"
     );
     let take = [
@@ -11002,6 +11013,10 @@ fn migrate_take_mine_of_the_port_moves_a_project_with_its_own_gateway_mount() {
     );
     assert!(!local.contains("volumes: !override"), "{local}");
     assert!(local.contains("    - ./extra:/extra:ro\n"), "{local}");
+    assert!(
+        local.contains("    - ./squid-mine:/etc/squid/templates:ro\n"),
+        "{local}"
+    );
     let v = real_config(&docker, &dc);
     let gw = mounts(&v, "sekimore-gw");
     for (svc, target) in RELAY_MOUNTS {
@@ -11013,6 +11028,11 @@ fn migrate_take_mine_of_the_port_moves_a_project_with_its_own_gateway_mount() {
         assert!(list.iter().any(|(t, _)| t == target), "{svc} {target}: {v}");
     }
     assert!(gw.iter().any(|(t, _)| t == "/extra"), "{gw:?}");
+    assert!(
+        gw.iter()
+            .any(|(t, s)| t == "/etc/squid/templates" && s.ends_with("/squid-mine")),
+        "{gw:?}"
+    );
     assert_eq!(
         v["services"]["sekimore-gw"]["ports"],
         serde_json::json!([{"mode":"ingress","target":8080,"published":"8090","protocol":"tcp"}])

@@ -442,10 +442,12 @@ fn keyed_paths(v: &Value) -> Vec<Vec<String>> {
 }
 
 /// A key of a keyed list (`services.dev.environment.X`) that a release of sgw shipped in its
-/// file `path`: sgw's own variable, not the project's (#840).
+/// file `path`: sgw's own variable, not the project's (#840). Not a mount (#878): one the
+/// project changed at a target sgw has since dropped is the project's mount there, and stays a
+/// conflict to take or leave.
 fn shipped_by_sgw(path: &str, keys: &[String]) -> bool {
-    keys.len() == 4
-        && in_keyed(&keys[..3])
+    keyed_entry(keys)
+        && keys[2] != VOLUMES
         && super::history::shipped(path).any(|text| {
             serde_yaml_ng::from_str::<Value>(text).is_ok_and(|mut v| {
                 keyed_as_maps(&mut v);
@@ -3031,6 +3033,109 @@ mod tests {
             serde_yaml_ng::to_string(&one).unwrap(),
             "services:\n  dev:\n    volumes:\n    - type: bind\n      source: ..\n      target: /workspace\n"
         );
+    }
+
+    /// #878: a mount sgw has dropped since the project's template: left as it was, it goes with
+    /// sgw's file; changed by the project, it is a conflict to take (never sgw's own, as a
+    /// variable a release shipped is); a conflict on a mount taken is a plain entry.
+    #[test]
+    fn a_mount_sgw_dropped_or_changed_since_is_a_conflict_to_take() {
+        let read = |s: &str| {
+            let mut v = yaml(s);
+            keyed_as_maps(&mut v);
+            v
+        };
+        let base =
+            "services:\n  dev:\n    volumes:\n      - old:/old\n      - ..:/workspace:cached\n";
+        let new = "services:\n  dev:\n    volumes:\n      - ..:/workspace\n";
+        // left as it was: sgw's, and listed
+        let (d, notes, _) =
+            compose_notes(&read(base), &read(new), &read(base), true, |_| false, &[]);
+        assert!(d.is_none(), "{d:?}");
+        let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
+        assert_eq!(kinds, [("services.dev.volumes./old", Kind::Dropped)]);
+        // changed by the project, as sgw changed /workspace: conflicts, never sgw's own
+        let cur = base
+            .replace("old:/old", "./mine:/old")
+            .replace("..:/workspace:cached", "..:/workspace:ro");
+        let shipped = |k: &[String]| shipped_by_sgw(".devcontainer/docker-compose.yml", k);
+        let (_, notes, resolutions) =
+            compose_notes(&read(base), &read(new), &read(&cur), true, shipped, &[]);
+        let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("services.dev.volumes./old", Kind::Conflict),
+                ("services.dev.volumes./workspace", Kind::Conflict)
+            ]
+        );
+        assert_eq!(resolutions.len(), 2);
+        // a target real releases ship is not sgw's own variable
+        let keys = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let compose = ".devcontainer/docker-compose.yml";
+        assert!(!shipped_by_sgw(
+            compose,
+            &keys(&["services", "dev", "volumes", "/pnpm-store"])
+        ));
+        assert!(shipped_by_sgw(
+            compose,
+            &keys(&["services", "dev", "environment", "PNPM_HOME"])
+        ));
+        // taken: the project's mounts as plain entries, by target
+        let take = [
+            "services.dev.volumes./old".to_string(),
+            "services.dev.volumes./workspace".to_string(),
+        ];
+        let (d, notes, _) =
+            compose_notes(&read(base), &read(new), &read(&cur), true, shipped, &take);
+        assert!(notes.iter().all(|n| n.kind == Kind::Taken), "{notes:?}");
+        let mut d = d.unwrap();
+        keyed_as_lists(&mut d, &[]);
+        let text = serde_yaml_ng::to_string(&d).unwrap();
+        assert_eq!(
+            text,
+            "services:\n  dev:\n    volumes:\n    - ./mine:/old\n    - ..:/workspace:ro\n"
+        );
+    }
+
+    /// #878: the volume of the stack a mount listed as NOT moved names is left out of the
+    /// baseline only where the project's config has no such volume, and only for a volume
+    /// mount at a target listed.
+    #[test]
+    fn only_the_volume_of_a_mount_listed_is_left_out() {
+        let a = serde_json::json!({
+            "services": {"dev": {"volumes": [
+                {"type": "volume", "source": "docker-store", "target": "/var/lib/docker"},
+                {"type": "volume", "source": "kept", "target": "/kept"},
+                {"type": "bind", "source": "/host/bound", "target": "/bound"},
+                {"type": "volume", "source": "other", "target": "/other"}
+            ]}},
+            "volumes": {"docker-store": {"name": "d"}, "kept": {"name": "k"}, "bound": {"name": "b"}, "other": {"name": "o"}}
+        });
+        let b = serde_json::json!({"volumes": {"kept": {"name": "k2"}}});
+        let listed = |t: &[&str]| {
+            t.iter()
+                .map(|t| ("dev".to_string(), t.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let mut out = a.clone();
+        without_volumes_of(
+            &mut out,
+            &b,
+            &listed(&["/var/lib/docker", "/kept", "/bound"]),
+        );
+        let names: Vec<&String> = out["volumes"].as_object().unwrap().keys().collect();
+        // docker-store goes; kept (the project's has it, and it differs) stays to be compared;
+        // a bind names no volume; other is named by a mount not listed
+        assert_eq!(names, ["bound", "kept", "other"]);
+        assert!(differences(&b, &out).contains(&"volumes.kept.name".to_string()));
+        // the last volume gone, and the project's has none: no empty map left to differ
+        let mut out = serde_json::json!({
+            "services": {"dev": {"volumes": [{"type": "volume", "source": "x", "target": "/x"}]}},
+            "volumes": {"x": {}}
+        });
+        without_volumes_of(&mut out, &serde_json::json!({}), &listed(&["/x"]));
+        assert!(out.get("volumes").is_none(), "{out}");
     }
 
     /// #878: the comparison reads each mount at its target, as one leaf: what is listed as NOT
