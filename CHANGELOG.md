@@ -12,11 +12,15 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
-## Unreleased
+## 0.3.2-beta.17 (2026-12-14)
+
+A prerelease of the 0.3 line. `sgw update --migrate` moves a service's `volumes` mount by mount. Nothing to change when you upgrade.
 
 ### Fix
 
-- `sgw update --migrate`: a service's `volumes` move mount by mount, by target as Compose merges them: a mount added or changed is a plain entry in `compose.local.yml`, never `volumes: !override`, which dropped the relay file's mounts and stopped `--apply`; a mount removed is listed as not moved. A missing `.devcontainer/.env` is said in one line, and a file left an edit says where its `--take-mine` is (#878)
+- `sgw update --migrate`: a service's `volumes` move mount by mount, by target as Compose merges them; a mount added or changed is a plain entry in `compose.local.yml`, never `volumes: !override`, which stopped `--apply` (#878)
+- `sgw update --migrate`: a mount you removed is listed as not moved (#878)
+- `sgw update --migrate`: a missing `.devcontainer/.env` is said in one line, and a file left an edit says where its `--take-mine` is (#878)
 
 ## 0.3.2-beta.16 (2026-12-14)
 
