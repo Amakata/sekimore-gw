@@ -783,6 +783,45 @@ impl Docker {
         self.picked(service, &rows)
     }
 
+    /// #873: every container of `service` in this project's stack, running or not, as
+    /// `(id, state)`. Never another project's.
+    pub fn all_of(&self, service: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let svc = format!("label=com.docker.compose.service={service}");
+        let rows = self.out(&[
+            "ps",
+            "-a",
+            "--filter",
+            &svc,
+            "--format",
+            "{{.ID}}\t{{.State}}\t{{.Label \"com.docker.compose.project.working_dir\"}}\t{{.Names}}\t{{.Status}}",
+        ])?;
+        Ok(self.ours_in(&rows))
+    }
+
+    /// #873: [`Docker::all_of`], out of [`Docker::containers`].
+    pub fn all_in(&self, all: &Containers, service: &str) -> Vec<(String, String)> {
+        let rows: String = all
+            .rows
+            .lines()
+            .filter(|l| l.split('\t').nth(5).map(str::trim) == Some(service))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        self.ours_in(&rows)
+    }
+
+    /// The `(id, state)` of the rows whose working directory is this stack's.
+    fn ours_in(&self, rows: &str) -> Vec<(String, String)> {
+        rows.lines()
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .filter(|f| {
+                f.len() >= 5
+                    && !f[0].trim().is_empty()
+                    && same_dir(Path::new(f[2]), &self.compose_dir)
+            })
+            .map(|f| (f[0].trim().to_string(), f[1].trim().to_string()))
+            .collect()
+    }
+
     /// `find_container`'s answer from its `docker ps -a` rows.
     fn picked(&self, service: &str, rows: &str) -> anyhow::Result<String> {
         let ours = |wd: &str| same_dir(Path::new(wd), &self.compose_dir);

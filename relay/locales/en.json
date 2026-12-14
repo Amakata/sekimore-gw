@@ -714,6 +714,7 @@
   "sgw.exposure.file_sharing_unreadable": "WARNING: sgw cannot read Docker Desktop's File sharing list from {file} ({why}); its default has /Users and with it your home {home} (#814).",
   "sgw.exposure.file_sharing_nofile": "WARNING: Docker Desktop is installed, but there is no settings file at {file}; its default File sharing has /Users and with it your home {home} (#814).",
   "sgw.exposure.file_sharing_fix": "In Docker Desktop, Settings → Resources → File sharing: remove /Users (and any entry that is your home or above it), add only your projects' folders (/private, /tmp and /var/folders may stay), then Apply & restart. The settings file is in your home, which the dev container can write: check the list in Docker Desktop itself",
+  "sgw.exposure.host_disks": "WARNING: dev runs privileged on Docker Engine, so it can read and write this host's disks. The host-side protections (the store's passphrase, the approvals, sgw's records, the signing key) hold only against a dev that does not attack the host. Run only a dev you trust on this host; the fix is tracked in #768 (#873).",
   "sgw.update.self_updating": "sgw {version} first (this sgw is {sgw}): installing it, then running this command again as it",
   "sgw.update.self_update_failed": "the self-update did not go through ({error}); continuing with this sgw",
   "sgw.update.unpinned": "{image} in {file} is not pinned to an X.Y.Z tag (latest, or a digest). Write a version there first",

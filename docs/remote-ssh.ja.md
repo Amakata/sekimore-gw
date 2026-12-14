@@ -10,6 +10,18 @@ Mac の VS Code → Remote-SSH で Linux VM → VM の上で Dev Containers。�
   VS Code サーバが持つ `SSH_AUTH_SOCK` をそのまま dev に渡し、サーバは最初に起動したときの
   環境を接続をまたいで持ち続ける
 
+## dev は VM の root
+
+dev は `privileged` で動く（Docker in Docker）。Mac の Docker Desktop では dev が root なのはその VM の中で、
+Mac には File sharing に並ぶフォルダでしか届かない。Linux の Docker Engine では dev は VM そのものの root で、
+VM のディスクを読み書きできる（#873）。
+
+- ストアのパスフレーズ（`/etc/sekimore` の systemd-creds のファイル）、承認の鍵、sgw の記録は VM のディスクにある
+- 転送された agent のソケットも VM の上にある。dev が VM であとで動くファイルを書けば、署名鍵にも届く
+- だからこれらは、VM を攻撃しない dev に対してしか守りにならない。信頼できる dev だけをこの VM で
+  動かす。直すのは #768
+- dev が privileged のあいだ、VM の上の `sgw check` と `sgw verify` が警告する
+
 ## Mac
 
 `~/.ssh/config`: ターミナル用と VS Code 用で Host を分ける。

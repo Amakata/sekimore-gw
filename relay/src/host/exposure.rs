@@ -224,7 +224,7 @@ pub fn covering(shares: &[String], homes: &[PathBuf]) -> Vec<String> {
 /// Whether this host is a Mac, where Docker Desktop's File sharing is read. The tests choose
 /// (`SGW_TEST_DESKTOP_MAC`: 1 a Mac, anything else not), so a Mac running them never reads its
 /// own settings.
-fn desktop_mac() -> bool {
+pub fn desktop_mac() -> bool {
     #[cfg(feature = "test-hooks")]
     if let Some(v) = std::env::var_os("SGW_TEST_DESKTOP_MAC") {
         return v == "1";
@@ -403,10 +403,134 @@ pub fn file_sharing_warning() -> Option<String> {
     }
 }
 
+/// #873: whether the compose JSON (`docker compose config --format json`) runs dev
+/// privileged. Err when it has no dev service or is not JSON.
+pub fn compose_dev_privileged(json: &str) -> Result<bool, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("not JSON ({e})"))?;
+    let dev = v
+        .pointer(&format!("/services/{}", super::docker::DEV))
+        .ok_or("the compose declares no dev service")?;
+    Ok(dev.get("privileged").and_then(|p| p.as_bool()) == Some(true))
+}
+
+/// #873: whether dev runs privileged: every dev container of this stack, running or exited,
+/// by its `HostConfig.Privileged` (privileged when any is). Only when there is no dev container
+/// at all, the running stack's compose: dev can edit the compose files, so they never speak for
+/// a container that exists. `devs`: the stack's dev containers as `(id, state)`. Err: what could
+/// not be read, every lookup tried, said as a skip, never as a warning.
+pub fn dev_privileged(
+    docker: &super::docker::Docker,
+    devs: anyhow::Result<Vec<(String, String)>>,
+    gateway: Option<&str>,
+) -> Result<bool, String> {
+    let listed = match devs {
+        Ok(d) if d.is_empty() => "no dev container in this stack".to_string(),
+        Ok(d) => return containers_privileged(docker, &d),
+        Err(e) => format!("the dev containers could not be listed: {e:#}"),
+    };
+    let compose = || -> anyhow::Result<String> {
+        let sf = docker.stack_files(gateway)?;
+        docker.compose_config_as(&sf.proj, &sf.dir, &sf.files, sf.env_file.as_deref())
+    };
+    match compose() {
+        Ok(json) => {
+            compose_dev_privileged(&json).map_err(|e| format!("{listed}; the compose: {e}"))
+        }
+        Err(e) => Err(format!("{listed}; the compose could not be read: {e:#}")),
+    }
+}
+
+/// #873: whether any of `devs` runs privileged, by `docker inspect`. One that says so is enough;
+/// otherwise one that could not be read makes the answer unknown.
+fn containers_privileged(
+    docker: &super::docker::Docker,
+    devs: &[(String, String)],
+) -> Result<bool, String> {
+    let mut unread = Vec::new();
+    for (id, state) in devs {
+        match docker.inspect(id, "{{.HostConfig.Privileged}}") {
+            Ok(s) if s == "true" => return Ok(true),
+            Ok(s) if s == "false" => {}
+            Ok(s) => unread.push(format!("{id} ({state}): docker inspect said {s:?}")),
+            Err(e) => unread.push(format!("{id} ({state}): {e:#}")),
+        }
+    }
+    if unread.is_empty() {
+        return Ok(false);
+    }
+    let several = if devs.len() > 1 {
+        format!("several dev containers ({}); ", devs.len())
+    } else {
+        String::new()
+    };
+    Err(format!("{several}{}", unread.join("; ")))
+}
+
+/// #873: what `sgw verify` says of the host's disks. On macOS dev's root is inside a VM, not
+/// on the Mac: nothing is asked of docker. Elsewhere (Docker Engine) a privileged dev is root on this host. Docker
+/// Desktop for Linux is not told apart: sgw takes its socket in the home only through
+/// `SGW_DOCKER_HOST`, and a warning there errs on the side of saying too much.
+pub fn host_disks_said(
+    mac: bool,
+    privileged: impl FnOnce() -> Result<bool, String>,
+) -> (Level, String) {
+    if mac {
+        return (
+            Level::Skip,
+            "macOS: dev's root is inside a VM, not this Mac".into(),
+        );
+    }
+    match privileged() {
+        Ok(true) => (Level::Warn, t("sgw.exposure.host_disks")),
+        Ok(false) => (Level::Ok, "dev does not run privileged".into()),
+        Err(why) => (
+            Level::Skip,
+            format!("whether dev runs privileged could not be read: {why}"),
+        ),
+    }
+}
+
+/// #873: the warning for `sgw check`, or None when dev is not privileged, this is a Mac, or
+/// docker did not say.
+pub fn host_disks_warning(docker: &super::docker::Docker) -> Option<String> {
+    let dev = || dev_privileged(docker, docker.all_of(super::docker::DEV), None);
+    match host_disks_said(desktop_mac(), dev) {
+        (Level::Warn, w) => Some(w),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// #873: dev's `privileged` in the compose JSON: only `true` is privileged; no dev, or not
+    /// JSON, is not known.
+    #[test]
+    fn the_compose_says_whether_dev_is_privileged() {
+        let p = |j: &str| compose_dev_privileged(j);
+        assert_eq!(p(r#"{"services":{"dev":{"privileged":true}}}"#), Ok(true));
+        assert_eq!(p(r#"{"services":{"dev":{"privileged":false}}}"#), Ok(false));
+        assert_eq!(p(r#"{"services":{"dev":{}}}"#), Ok(false));
+        assert!(p(r#"{"services":{"sekimore-gw":{"privileged":true}}}"#).is_err());
+        assert!(p("Cannot connect").is_err());
+    }
+
+    /// #873: a Mac is skipped without asking docker; elsewhere only a privileged dev warns.
+    #[test]
+    fn only_a_privileged_dev_off_a_mac_warns() {
+        let asked = std::cell::Cell::new(false);
+        let (l, _) = host_disks_said(true, || {
+            asked.set(true);
+            Ok(true)
+        });
+        assert_eq!(l, Level::Skip);
+        assert!(!asked.get());
+        assert_eq!(host_disks_said(false, || Ok(true)).0, Level::Warn);
+        assert_eq!(host_disks_said(false, || Ok(false)).0, Level::Ok);
+        assert_eq!(host_disks_said(false, || Err("down".into())).0, Level::Skip);
+    }
 
     fn me() -> (u32, Vec<u32>) {
         // SAFETY: no preconditions

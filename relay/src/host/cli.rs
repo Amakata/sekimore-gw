@@ -413,6 +413,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             if let Some(w) = super::exposure::file_sharing_warning() {
                 eprintln!("{w}");
             }
+            // #873: a privileged dev on Docker Engine is root on this host
+            if let Some(w) = super::exposure::host_disks_warning(&docker) {
+                eprintln!("{w}");
+            }
             super::update::warn_on_pins(&proj);
             // #793: the configuration the gateway runs, and what config.yml would change
             super::config_gate::check_lines(&docker, &proj);

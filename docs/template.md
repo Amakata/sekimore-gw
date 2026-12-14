@@ -303,8 +303,19 @@ so dev can reach the host's files whatever the compose files say:
   `/Users` share. dev can mount that share (`mount -t virtiofs virtiofs0`) and read your whole
   home: `~/.ssh`, `~/.config`, shell rc files, and anything else under `/Users`. Reading was
   tried from a dev (#800); writing was not, and is expected to work as well
-- Docker Engine (Linux): dev is root on the host. It can mount the host's disk and read or
-  write any file, `~/.config/sgw/approvals.key` included
+- Docker Engine (Linux): dev is root on the host. The host's block devices are in dev, so it
+  can read and write any file on the host's disks: `~/.config/sgw/approvals.key`, the records,
+  and the store's sealed passphrase under `/etc/sekimore` with the systemd-creds host key on
+  the same disk. A file it writes that the host runs later reaches the rest, the operator's ssh-agent (the
+  signing key) included. Reading was tried on a Linux VM (#873)
+
+The difference is where root is. On a Mac, dev is root in Docker Desktop's VM and reaches only
+what File sharing lists; on Linux, dev is root on the host itself. So on Docker Engine the
+host-side protections (the store's passphrase, the approvals, sgw's records, the signing key)
+hold only against a dev that does not attack the host. Run only a dev you trust on a Linux host;
+the fix is tracked in #768. `sgw check` and `sgw verify` warn there while dev
+runs privileged (read off every dev container, an exited one too; off the compose only when there is none); on Docker
+Desktop they say nothing new.
 
 What the Keychain protects on macOS: the approvals key is not a file, so dev cannot read it
 from the `/Users` share, and cannot sign an approval or a record with it.

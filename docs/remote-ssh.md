@@ -10,6 +10,20 @@ on the Mac: the operator's ssh-agent reaches the gateway, and does not reach the
   extension forwards whatever `SSH_AUTH_SOCK` the VS Code server holds, and the server keeps the
   environment of its first start across reconnects.
 
+## dev is root on the VM
+
+dev runs `privileged` (Docker in Docker). On a Mac with Docker Desktop, dev is root in Docker
+Desktop's VM and reaches the Mac only through the folders File sharing lists. On Linux with
+Docker Engine, dev is root on the VM itself and can read and write the VM's disks (#873).
+
+- The store's passphrase (a systemd-creds file under `/etc/sekimore`), the approvals key and
+  sgw's records are on the VM's disk.
+- The forwarded agent's socket is on the VM too. A file dev writes that the VM runs later
+  reaches it, and with it the signing key.
+- So these hold only against a dev that does not attack the VM. Run only a dev you trust on
+  this VM; the fix is tracked in #768.
+- `sgw check` and `sgw verify` on the VM warn while dev runs privileged.
+
 ## Mac
 
 `~/.ssh/config`: one Host for the terminal, one for VS Code.
