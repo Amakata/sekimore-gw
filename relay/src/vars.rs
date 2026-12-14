@@ -190,6 +190,8 @@ pub struct Vars {
     changed: Arc<tokio::sync::Notify>,
     /// #881: told after each read of the store, so a caller that woke the refresher can wait for it
     read: Arc<tokio::sync::Notify>,
+    /// #881: whether a refresher keeps these current; without one, nothing would answer `reread`
+    refreshed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Vars {
@@ -233,8 +235,11 @@ impl Vars {
     /// #881: read the store again now and wait for that read, at most `within`. An unlock does not
     /// tell the values, so one read as locked stays so until the next tick; dev's setup, run right
     /// after `sgw restart` unlocks, would be told the store is locked. Without a refresher (a
-    /// one-shot subcommand) this waits `within` and changes nothing.
+    /// one-shot subcommand, which has just read the store) this returns at once.
     pub async fn reread(&self, within: Duration) {
+        if !self.refreshed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let read = self.read.notified();
         tokio::pin!(read);
         read.as_mut().enable();
@@ -337,6 +342,8 @@ pub fn spawn_refresher(vars: Vars, keys: Vec<String>, source: SecretSource) {
     if keys.is_empty() {
         return;
     }
+    vars.refreshed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     tokio::spawn(async move {
         loop {
             let now = read(&keys, &source).await;

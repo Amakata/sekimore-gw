@@ -163,7 +163,7 @@ pub fn signing_var(project: &super::project::Project) -> Option<String> {
 pub fn signing_fix(project: &super::project::Project) -> String {
     match signing_var(project) {
         Some(k) => format!(
-            "on the host, sgw var set {k} (the SHA256:… of your signing key) and ssh-add that key, then Rebuild Container"
+            "on the host, sgw var set {k} (the SHA256:… of your signing key) and ssh-add that key, then sgw refresh"
         ),
         None => "on the host, set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container".to_string(),
     }

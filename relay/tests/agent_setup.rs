@@ -1818,6 +1818,69 @@ async fn a_setup_that_keeps_its_token_says_why_a_per_person_key_does_not_sign() 
     assert!(commit_is_signed(&b));
 }
 
+/// #881: the store itself, as `serve` keeps the values: `{signing_key}` in a locked store, then
+/// the store unlocked and nothing else — no lock, set or delete to tell the values. The setup run
+/// right after (as `sgw restart` runs it) signs, inside the refresher's 5 s tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setup_right_after_the_store_is_unlocked_signs() {
+    use sekimore_relay::store::crypto::{Kdf, KdfParams, Secret};
+    let Some(host) = host_agent() else { return };
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    let fp = host_fingerprint(&host);
+    let pass = Secret::new(b"test".to_vec());
+    let mut s = sekimore_relay::store::SecretStore::open_in_memory().unwrap();
+    s.initialise(
+        &pass,
+        Kdf::Argon2id,
+        KdfParams {
+            memory_kib: 8,
+            iterations: 1,
+            parallelism: 1,
+        },
+    )
+    .unwrap();
+    s.set(
+        sekimore_relay::vars::NAMESPACE,
+        "signing_key",
+        fp.as_bytes(),
+    )
+    .unwrap();
+    s.lock();
+    let store = Arc::new(tokio::sync::Mutex::new(s));
+    let vars = sekimore_relay::vars::Vars::new();
+    sekimore_relay::vars::spawn_refresher(
+        vars.clone(),
+        vec!["signing_key".into()],
+        sekimore_relay::github::upstream_token::SecretSource::InProcess(store.clone()),
+    );
+    let f = gateway_from_config(&host, "{signing_key}", "", &vars).await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(false))).await;
+    let b = bench();
+
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains("{signing_key} is in the secret store, which is locked"),
+        "{out}"
+    );
+    assert!(!commit_is_signed(&b));
+
+    store.lock().await.unlock(&pass).unwrap();
+    let started = std::time::Instant::now();
+    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+    assert!(
+        out.contains("[agent] relay: commits are signed through the gateway's filtered agent"),
+        "{out}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(commit_is_signed(&b));
+}
+
 /// #859, #858: `fingerprint: "{signing_key}"`. With a value, whoami says the key is ok on a project
 /// that does not require signing, and dev signs; unset or malformed, whoami and setup say which
 /// value to set and how, never the value, and dev does not sign.

@@ -328,11 +328,6 @@ impl SigningAgent {
         self
     }
 
-    /// #881: whether the socket follows the uid dev reports; false when `socket_uid` fixes it.
-    pub fn follows_dev_uid(&self) -> bool {
-        self.follows_dev_uid
-    }
-
     pub fn socket_uid(&self) -> u32 {
         self.socket_uid.load(std::sync::atomic::Ordering::Relaxed)
     }

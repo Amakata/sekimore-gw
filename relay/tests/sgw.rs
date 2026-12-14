@@ -9101,7 +9101,7 @@ fn verify_says_commit_signing_is_not_configured_without_a_host_key() {
     let (stdout, _) = text(&out);
     assert!(
         stdout.lines().any(|l| l.starts_with("note dev: git signs with the key it is meant to")
-            && l.ends_with(": commit signing: not configured — on the host, sgw var set signing_key (the SHA256:… of your signing key) and ssh-add that key, then Rebuild Container")),
+            && l.ends_with(": commit signing: not configured — on the host, sgw var set signing_key (the SHA256:… of your signing key) and ssh-add that key, then sgw refresh")),
         "{stdout}"
     );
     let out = sgw(&f, &["verify"])
@@ -9110,7 +9110,7 @@ fn verify_says_commit_signing_is_not_configured_without_a_host_key() {
         .unwrap();
     let (stdout, _) = text(&out);
     assert!(
-        stdout.contains("and the gateway offers dev no signing socket. On the host: sgw var set signing_key and ssh-add that key, then Rebuild Container, or sgw refresh to turn signing off"),
+        stdout.contains("and the gateway offers dev no signing socket. On the host: sgw var set signing_key and ssh-add that key, then sgw refresh (until then, sgw refresh turns signing off)"),
         "{stdout}"
     );
     assert!(
@@ -9162,7 +9162,7 @@ fn signing_key_prints_the_key_in_use_or_says_signing_is_not_configured() {
     let (stdout, stderr) = text(&out);
     assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
     assert!(
-        stderr.contains("commit signing: not configured — on the host, sgw var set signing_key (the SHA256:… of your signing key) and ssh-add that key, then Rebuild Container"),
+        stderr.contains("commit signing: not configured — on the host, sgw var set signing_key (the SHA256:… of your signing key) and ssh-add that key, then sgw refresh"),
         "{stderr}"
     );
     assert!(
