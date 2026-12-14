@@ -714,7 +714,7 @@
   "sgw.exposure.file_sharing_unreadable": "警告: Docker Desktop の File sharing の一覧を {file} から読めません（{why}）。既定の一覧には /Users、つまりあなたのホーム {home} が含まれます（#814）。",
   "sgw.exposure.file_sharing_nofile": "警告: Docker Desktop は入っていますが、設定ファイル {file} がありません。既定の File sharing には /Users、つまりあなたのホーム {home} が含まれます（#814）。",
   "sgw.exposure.file_sharing_fix": "Docker Desktop の Settings → Resources → File sharing で /Users（とホームそのもの・その上のディレクトリの項目）を外し、プロジェクトのフォルダだけを足して（/private、/tmp、/var/folders は残してよい）Apply & restart してください。設定ファイルは dev コンテナが書けるホームの中にあるので、一覧は Docker Desktop 自身で確かめてください",
-  "sgw.exposure.host_disks": "警告: dev は Docker Engine の上で privileged で動いているので、このホストのディスクを読み書きできます。ホスト側の守り（ストアのパスフレーズ、承認、sgw の記録、署名鍵）は、ホストを攻撃しない dev に対してしか効きません。dev が privileged なしで動くようになる（#768）までは、信頼できる dev だけをこのホストで動かしてください（#873）。",
+  "sgw.exposure.host_disks": "警告: dev は Docker Engine の上で privileged で動いているので、このホストのディスクを読み書きできます。ホスト側の守り（ストアのパスフレーズ、承認、sgw の記録、署名鍵）は、ホストを攻撃しない dev に対してしか効きません。信頼できる dev だけをこのホストで動かしてください。直すのは #768 です（#873）。",
   "sgw.update.self_updating": "先に sgw {version} を入れます（この sgw は {sgw}）。入れたら、このコマンドを新しい sgw で実行し直します",
   "sgw.update.self_update_failed": "sgw の入れ替えができませんでした（{error}）。この sgw のまま続けます",
   "sgw.update.unpinned": "{file} の {image} が X.Y.Z のタグで固定されていません（latest やダイジェスト）。版を書いてから実行してください",

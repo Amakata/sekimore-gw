@@ -21,7 +21,7 @@ Docker Engine, dev is root on the VM itself and can read and write the VM's disk
 - The forwarded agent's socket is on the VM too. A file dev writes that the VM runs later
   reaches it, and with it the signing key.
 - So these hold only against a dev that does not attack the VM. Run only a dev you trust on
-  this VM until dev runs without `privileged` (#768).
+  this VM; the fix is tracked in #768.
 - `sgw check` and `sgw verify` on the VM warn while dev runs privileged.
 
 ## Mac

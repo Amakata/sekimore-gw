@@ -3034,7 +3034,7 @@ fn verify_and_check_warn_when_a_privileged_dev_reaches_a_linux_host_s_disks() {
     assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
     assert!(
         stderr.contains("the store's passphrase, the approvals, sgw's records, the signing key")
-            && stderr.contains("(#768)"),
+            && stderr.contains("the fix is tracked in #768"),
         "{stderr}"
     );
     assert!(!stdout.contains(warning), "{stdout}");

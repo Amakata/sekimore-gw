@@ -49,8 +49,8 @@ The dev container runs `privileged` (Docker in Docker), and the host is in its r
   folders File sharing lists, so narrow that list (step 2 below)
 - Docker Engine (Linux): dev is root on the host and can read and write its disks. The store's
   passphrase, the approvals, sgw's records and the signing key hold only against a dev that
-  does not attack the host. Run only a dev you trust there until dev runs without `privileged`
-  (Issue #768). `sgw check` and `sgw verify` warn on such a host
+  does not attack the host. Run only a dev you trust there; the fix is tracked in Issue #768.
+  `sgw check` and `sgw verify` warn on such a host
 
 ## Get started
 

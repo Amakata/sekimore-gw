@@ -307,13 +307,13 @@ so dev can reach the host's files whatever the compose files say:
   can read and write any file on the host's disks: `~/.config/sgw/approvals.key`, the records,
   and the store's sealed passphrase under `/etc/sekimore` with the systemd-creds host key on
   the same disk. A file it writes that the host runs later reaches the rest, the operator's ssh-agent (the
-  signing key) included. Reading was tried on a Linux VM (#873); writing was not
+  signing key) included. Reading was tried on a Linux VM (#873)
 
 The difference is where root is. On a Mac, dev is root in Docker Desktop's VM and reaches only
 what File sharing lists; on Linux, dev is root on the host itself. So on Docker Engine the
 host-side protections (the store's passphrase, the approvals, sgw's records, the signing key)
-hold only against a dev that does not attack the host. Run only a dev you trust on a Linux host
-until dev runs without `privileged` (#768). `sgw check` and `sgw verify` warn there while dev
+hold only against a dev that does not attack the host. Run only a dev you trust on a Linux host;
+the fix is tracked in #768. `sgw check` and `sgw verify` warn there while dev
 runs privileged (read off dev's container, or the compose when dev is not running); on Docker
 Desktop they say nothing new.
 

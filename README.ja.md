@@ -47,9 +47,8 @@ dev コンテナは `privileged`（Docker in Docker）で動き、ホストに�
 - Docker Desktop（macOS）: dev が root なのは Docker Desktop の VM の中で、Mac ではない。File sharing に
   並ぶフォルダには届くので、その一覧を絞る（下の手順 2）
 - Docker Engine（Linux）: dev はホストの root で、ホストのディスクを読み書きできる。ストアのパスフレーズ、
-  承認、sgw の記録、署名鍵は、ホストを攻撃しない dev に対してしか守りにならない。dev が `privileged` なしで
-  動くようになる（Issue #768）までは、信頼できる dev だけをそこで動かす。`sgw check` と `sgw verify` が
-  そのホストで警告する
+  承認、sgw の記録、署名鍵は、ホストを攻撃しない dev に対してしか守りにならない。信頼できる dev だけを
+  そこで動かす。直すのは Issue #768。`sgw check` と `sgw verify` がそのホストで警告する
 
 ## はじめかた
 
