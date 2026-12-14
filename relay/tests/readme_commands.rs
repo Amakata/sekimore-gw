@@ -1,11 +1,11 @@
-//! #870: every `sgw …` command line quoted in a code block of the READMEs parses.
+//! #870: every `sgw …` command line quoted in a code block of the READMEs (the root pair and relay's) parses.
 //!
 //! The READMEs once said `sgw init --devcontainer` after the option had become `--target`. This
-//! feeds each quoted line to the sgw clap parser (`try_get_matches_from`) and runs nothing.
+//! feeds each quoted line to the sgw clap parser (`try_parse_from`) and runs nothing.
 
 #![cfg(feature = "host")]
 
-use clap::{CommandFactory, FromArgMatches};
+use clap::Parser;
 use sekimore_relay::host::cli::Cli;
 use sekimore_relay::host::groups::{rewrite, Rewritten};
 
@@ -48,10 +48,7 @@ fn parses(argv: Vec<String>) -> Result<(), String> {
         Rewritten::GroupHelp(_) => return Ok(()),
         Rewritten::Unknown { group, leaf } => return Err(format!("unknown: {group} {leaf}")),
     };
-    let matches = Cli::command()
-        .try_get_matches_from(argv)
-        .map_err(|e| e.to_string())?;
-    Cli::from_arg_matches(&matches)
+    Cli::try_parse_from(argv)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -74,7 +71,12 @@ fn the_removed_option_is_rejected() {
 #[test]
 fn every_sgw_line_in_the_readmes_parses() {
     let mut total = 0;
-    for file in ["README.md", "README.ja.md"] {
+    for file in [
+        "README.md",
+        "README.ja.md",
+        "relay/README.md",
+        "relay/README.ja.md",
+    ] {
         let path = format!("{}/../{file}", env!("CARGO_MANIFEST_DIR"));
         let md = std::fs::read_to_string(&path).unwrap();
         let lines = sgw_lines(&md);
