@@ -11107,6 +11107,89 @@ fn migrate_moves_mounts_beside_the_local_file_s_own() {
     );
 }
 
+/// #878: a mount of compose.local.yml's own at the target of a moved one would be replaced by
+/// it: `--apply` stops and writes nothing.
+#[test]
+fn migrate_stops_on_a_local_mount_at_a_moved_target() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    edit_compose(
+        &f,
+        "      - ..:/workspace:cached\n",
+        "      - ..:/workspace:cached\n      - ../data:/data:ro\n",
+    );
+    let dc = f.project.join(".devcontainer");
+    let local = "services:\n  dev:\n    volumes:\n      - ./mine:/data/\n";
+    std::fs::write(dc.join("compose.local.yml"), local).unwrap();
+    let before = project_files(&f);
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            ".devcontainer/compose.local.yml: services.dev.volumes has a mount at /data already"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(project_files(&f), before);
+}
+
+/// #878: a volume of sgw's whose mount the project removed, and whose definition it changed
+/// (named as the gateway's data): the mount comes back with sgw's file, and with the moved
+/// name it would mount the gateway's data in dev. The comparison sees it: `--apply` stops.
+#[test]
+fn migrate_stops_on_a_changed_volume_of_a_mount_that_comes_back() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(
+        &f,
+        &COMPOSE_031
+            .replace("      - docker-store:/var/lib/docker\n", "")
+            .replace(
+                "    name: docker-store-${DEVCONTAINER_ID}\n",
+                "    name: gateway-data-${DEVCONTAINER_ID}\n",
+            ),
+    );
+    let before = project_files(&f);
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("Move these by hand:\n  volumes.docker-store"),
+        "{stderr}"
+    );
+    assert_eq!(project_files(&f), before);
+}
+
+/// #878: dev's mounts moved from both compose files, read by target in one and as a list in
+/// the other (a target only Compose reads), would not merge: `--apply` stops.
+#[test]
+fn migrate_stops_when_the_two_files_mounts_are_read_differently() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(
+        &f,
+        &COMPOSE_031.replace(
+            "      - ..:/workspace:cached\n",
+            "      - ..:/workspace:cached\n      - ../data:/data:ro\n",
+        ),
+    );
+    let dc = f.project.join(".devcontainer");
+    let relay = RELAY_031.replace(
+        "      - sekimore-signing:/run/sekimore\n    environment:\n      # Read by",
+        "      - sekimore-signing:/run/sekimore\n      - ../more:${MORE_AT:-/more}\n    environment:\n      # Read by",
+    );
+    assert_ne!(relay, RELAY_031);
+    std::fs::write(dc.join("docker-compose.relay.yml"), relay).unwrap();
+    let before = project_files(&f);
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("services.dev.volumes: the mounts moved from the two compose files are read differently"),
+        "{stdout}{stderr}"
+    );
+    assert_eq!(project_files(&f), before);
+}
+
 /// #878 (b): without .devcontainer/.env, `--apply` says so in one line, not Compose's warnings
 /// of DEVCONTAINER_ID unset, and writes nothing.
 #[test]

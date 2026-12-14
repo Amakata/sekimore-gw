@@ -540,7 +540,7 @@ sgw update --migrate --take-mine services.sekimore-gw.ports   # a key you and sg
   is not moved the Dockerfile waits, and the other files move: run `--migrate` again once it is
 - a file it cannot read, a `Dockerfile.local` already there, or an `environment`, `labels`,
   `annotations` or `volumes` that `compose.local.yml` has with a tag (`!override`) stops
-  `--apply` for every file; so does a missing `.devcontainer/.env`, which Compose needs to
+  `--apply` for every file, as does a mount there at the target of a moved one; so does a missing `.devcontainer/.env`, which Compose needs to
   read the files
 - post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed
 - the samples and the Squid template: listed, with where the change belongs

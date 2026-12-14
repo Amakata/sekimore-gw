@@ -472,7 +472,7 @@ sgw update --migrate --take-mine services.sekimore-gw.ports   # あなたも sgw
   この版の docker-compose.yml にあるので、そのファイルを移さないあいだ Dockerfile は待ち、ほかのファイルは移る。移せたら
   `--migrate` をもう一度実行する
 - 読めないファイル、すでにある `Dockerfile.local`、`compose.local.yml` にタグ（`!override`）付きで書かれた
-  `environment`・`labels`・`annotations`・`volumes` は、すべてのファイルの `--apply` を止める。Compose がファイルを
+  `environment`・`labels`・`annotations`・`volumes` と、移すマウントと同じターゲットへのマウントは、すべてのファイルの `--apply` を止める。Compose がファイルを
   読むのに要る `.devcontainer/.env` が無いときも止まる
 - post-create.sh: 末尾に足した手順は `post-create.local.sh` へ。ほかは示すだけ
 - 見本と Squid のテンプレート: 示すだけ。変更の置き場所も示す

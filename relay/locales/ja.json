@@ -986,6 +986,8 @@
   "sgw.migrate.kept_edited_waiting_by_hand": "{file} は sgw のファイルの編集のまま残る: 移さないものは手で移す。まだ sgw update --apply --force はしない: 待っているもの（下）も上書きする",
   "sgw.migrate.no_env": "{file} が無い: それ（DEVCONTAINER_ID）が無いと docker compose はプロジェクトのファイルを読めない。戻してから（sgw init が書く）、もう一度実行する",
   "sgw.migrate.local_volumes_form": "{file}: {key} がタグ（!override など）付き、またはターゲットを読めないマウントを含む形で書かれていて、移すマウントで置き換わってしまう。普通のリストで書くか、マウントを手で移す",
+  "sgw.migrate.local_volume_target": "{file}: {key} にはすでに {target} へのマウントがあり、移すマウントも同じターゲットなので置き換わってしまう。どちらかを手で残す",
+  "sgw.migrate.volumes_forms_clash": "{key}: 2 つの compose ファイルから移すマウントの読み方が違う（一方はターゲットごと、もう一方はリスト）ので、一方がもう一方を置き換えてしまう。手で移す",
   "sgw.migrate.take_mine_partial": "--take-mine {path}: {file} には、あなたも sgw も変えた値がほかにもあり、すべて取らないと移らない。{others} を足すか、どれも取らない",
   "sgw.migrate.next_apply_take": "--apply にも同じものを渡す: sgw update --migrate {args} --apply",
   "sgw.migrate.dockerfile_waits": "{file}: 今回は移さない — Dockerfile.local は {compose} の SGW_BASE からベースを取り、{compose} は編集のまま残る。先に {compose} を片付けてから sgw update --migrate をもう一度実行する（sgw update --apply --force は {file} の変更を上書きする）",
