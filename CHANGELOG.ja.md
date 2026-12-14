@@ -11,6 +11,12 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## Unreleased
+
+### Fix
+
+- `sgw update --migrate`: あなたも sgw も変えたキーに、あなたの値を残す `compose.local.yml` の行を示す。`--take-mine <パス>` でその行を書いてファイルを移し、`--apply` は書くものにあなたの値があることを `docker compose config` で確かめる。ゲートウェイのポートを、どちらもこのホストのループバックのまま変えたものは ⚠ を付けない。docker-compose.yml が編集のまま残るあいだ、Dockerfile はそれを待ち、ほかのファイル（devcontainer.local.json、post-create.local.sh）は書く。すべてのファイルを止めるものはそう示す (#874)
+
 ## 0.3.2-beta.15（2026-12-11）
 
 0.3 系列のプレリリース。`relay.signing_key` に人ごとの鍵のフィンガープリントを書けるようになり、`sgw-agent whoami` が署名の状態を表示する。更新で変えるものはない。

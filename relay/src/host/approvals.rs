@@ -783,9 +783,17 @@ const LOOPBACK: &[&str] = &["127.0.0.1", "::1"];
 /// A ports entry of the gateway's with neither its host address nor its host port: what stays
 /// when it is published on the loopback, `None` when it is not (no `host_ip` is every address).
 fn loopback_port(value: &str) -> Option<serde_json::Map<String, Value>> {
-    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(value) else {
+    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(value) else {
         return None;
     };
+    loopback_part(m)
+}
+
+/// `loopback_port` of an entry in the long form `docker compose config` gives, as a map: what
+/// `update --migrate` reads its entries into too (#874).
+pub(super) fn loopback_part(
+    mut m: serde_json::Map<String, Value>,
+) -> Option<serde_json::Map<String, Value>> {
     let ip = m.remove("host_ip")?;
     if !LOOPBACK.contains(&ip.as_str()?) {
         return None;

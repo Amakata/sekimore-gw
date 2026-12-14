@@ -17,22 +17,27 @@
 //!   `!override` or `!reset`. A variable removed (or the whole key) is listed, not moved
 //!   (`!reset` does not remove one entry of sgw's list form), and one of sgw's own that this
 //!   version dropped goes with sgw's file. What the project changed as sgw did since is listed
-//!   as this version's. Changes to the gateway, to networking and to privileges are marked. A
-//!   file with a change listed and not moved (but those) is not moved at all. `--apply` then
-//!   checks with `docker compose config` that the project's files and the baseline under the
-//!   new compose.local.yml give the same settings, but for those listed (`Kind::expected`),
-//!   and that what it writes loads, before it writes anything.
+//!   as this version's. Changes to the gateway, to networking and to privileges are marked,
+//!   but the gateway's port moved within this host's loopback on both sides (#785, #874). A
+//!   file with a change listed and not moved (but those) is not moved at all. A conflict is
+//!   listed with the lines that keep the project's value over sgw's (`mine_at`), which
+//!   `--take-mine <path>` writes (#874). `--apply` then checks with `docker compose config`
+//!   that the project's files and the baseline under the new compose.local.yml give the same
+//!   settings, but for those listed (`Kind::expected`), that what it writes loads and has each
+//!   conflict taken as the project's files do, before it writes anything.
 //! - devcontainer.json: the JSON difference goes to `devcontainer.local.json` (merged in by
 //!   `local::generate`, which adds to lists and has no removal): additions and changes move,
 //!   removals and what the file may not set (`local::allowed_part`) are listed.
 //! - Dockerfile: any difference moves the whole file to `Dockerfile.local`, its base `FROM`
-//!   becoming `ARG SGW_BASE` / `FROM ${SGW_BASE}`, selected in `compose.local.yml`.
+//!   becoming `ARG SGW_BASE` / `FROM ${SGW_BASE}`, selected in `compose.local.yml`. While
+//!   docker-compose.yml, which sets SGW_BASE, is not moved, it waits, and the rest moves (#874).
 //! - scripts/post-create.sh: lines the project added at the end go to `post-create.local.sh`.
 //! - anything else (the samples, the Squid template): listed, with where it belongs.
 //!
 //! `--apply` writes the project's files, then each of sgw's files it moved out of as this version
 //! has it at the project's pins (a Rebuild before the next update builds what was compared,
-//! and `FROM ${SGW_BASE}` has its value), and records those in sgw.toml.
+//! and `FROM ${SGW_BASE}` has its value), and records those in sgw.toml. What stops it (a file
+//! it cannot read, a Dockerfile.local already there) stops every file.
 
 use std::path::Path;
 
@@ -86,6 +91,8 @@ pub struct Note {
     pub kind: Kind,
     /// it touches the gateway, networking or privileges
     pub marked: bool,
+    /// #874: the gateway's ports, on this host's loopback on both sides (#785): not marked
+    pub loopback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +126,9 @@ pub enum Kind {
     /// what the project changed as sgw did since (a key both removed, a port both narrowed):
     /// this version's file has it, nothing to move
     Same,
+    /// #874: a conflict the operator named with `--take-mine`: the project's value moves, and
+    /// replaces sgw's (`!override`, or `!reset` for a key the project removed)
+    Taken,
 }
 
 impl Kind {
@@ -185,6 +195,7 @@ fn reset_but_new_in_741(
                 keys: path.to_vec(),
                 kind: Kind::Reset,
                 marked: marked(path),
+                loopback: false,
             });
             Some(tagged("reset", Value::Null))
         }
@@ -345,6 +356,7 @@ fn compose_diff(
             keys: path.to_vec(),
             kind,
             marked: marked(path),
+            loopback: false,
         })
     };
     match (base, cur) {
@@ -469,6 +481,7 @@ fn json_diff(
             keys: path.to_vec(),
             kind,
             marked: false,
+            loopback: false,
         })
     };
     if base == cur {
@@ -654,6 +667,14 @@ pub struct Plan {
     /// covers what Compose reports beneath it (a variable is a leaf: a label `a` does not
     /// cover a label `a.b`)
     pub expected: Vec<(String, bool)>,
+    /// #874: each conflict, with the lines of compose.local.yml that keep the project's value
+    pub resolutions: Vec<(String, String)>,
+    /// #874: the conflicts taken as the project's (`--take-mine`): `--apply` checks that what
+    /// it writes has them as the project's files do
+    pub taken: Vec<String>,
+    /// #874: sgw's files whose change waits for another one left edited: not moved this time,
+    /// with the line that says so
+    pub waiting: Vec<(&'static str, String)>,
 }
 
 impl Plan {
@@ -667,6 +688,9 @@ impl Plan {
         })
     }
 }
+
+/// Where compose.local.yml selects Dockerfile.local.
+const DOCKERFILE_KEYS: [&str; 4] = ["services", "dev", "build", "dockerfile"];
 
 /// The first lines of a compose.local.yml `--migrate` wrote from a comment-only one.
 const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw update --migrate` (#741). sgw never writes\n# this file again. docs/template.md: what goes here.\n";
@@ -705,17 +729,145 @@ fn at_keys<'a>(v: &'a Value, keys: &[String]) -> Option<&'a Value> {
     })
 }
 
-/// The fragment of a compose file `c` for compose.local.yml, and what was found: read against
-/// `base` (the template the project was given when `given`, else this version's `new`), with
-/// `new` telling sgw's changes since. `shipped` says a variable is one a release of sgw shipped
-/// (`shipped_by_sgw`). Keyed lists are maps here (`keyed_as_maps`).
+/// `value` put at `keys` in `v`, with the maps on the way.
+fn insert_at(v: &mut Value, keys: &[String], value: Value) {
+    let Some((first, rest)) = keys.split_first() else {
+        *v = value;
+        return;
+    };
+    if !v.is_mapping() {
+        *v = Value::Mapping(Mapping::new());
+    }
+    let Value::Mapping(m) = v else { return };
+    let key = Value::String(first.clone());
+    if rest.is_empty() {
+        m.insert(key, value);
+        return;
+    }
+    let child = m
+        .entry(key)
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    insert_at(child, rest, value);
+}
+
+/// #874: what compose.local.yml says to have the project's value at `keys` over sgw's file,
+/// whatever sgw's is: a list or a map replaced whole (`!override`), a key the project removed
+/// removed (`!reset`), a value as it is. A variable of a keyed list, or the whole of one, is
+/// merged by key all the same: `!override` would drop what sgw's other files add to it.
+fn mine_at(c: &Value, keys: &[String]) -> Value {
+    match at_keys(c, keys) {
+        None => tagged("reset", Value::Null),
+        Some(v @ (Value::Mapping(_) | Value::Sequence(_))) if !in_keyed(keys) => {
+            tagged("override", v.clone())
+        }
+        Some(v) => v.clone(),
+    }
+}
+
+/// The gateway's `ports` at `keys`.
+fn gateway_ports(keys: &[String]) -> bool {
+    keys.len() == 3
+        && keys[0] == "services"
+        && keys[1] == super::docker::GATEWAY
+        && keys[2] == "ports"
+}
+
+/// A ports entry as `docker compose config` gives it in the long form, from the short syntax
+/// (`[HOST:]PUBLISHED:TARGET[/PROTOCOL]`, `[::1]:8090:8080`) or the long. None for anything not
+/// read exactly: a variable, a range, an address without brackets that holds a colon.
+fn port_long(v: &Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use serde_json::Value as J;
+    fn port(s: &str) -> Option<&str> {
+        (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then_some(s)
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("mode".into(), J::from("ingress"));
+    match v {
+        Value::String(s) => {
+            let (spec, protocol) = match s.rsplit_once('/') {
+                Some((spec, p)) => (spec, p),
+                None => (s.as_str(), "tcp"),
+            };
+            let (ip, rest) = match spec.strip_prefix('[') {
+                Some(r) => {
+                    let (ip, rest) = r.split_once("]:")?;
+                    (Some(ip), rest)
+                }
+                None => match spec.split(':').count() {
+                    3 => {
+                        let (ip, rest) = spec.split_once(':')?;
+                        (Some(ip), rest)
+                    }
+                    1 | 2 => (None, spec),
+                    _ => return None,
+                },
+            };
+            let (published, target) = match rest.split_once(':') {
+                Some((p, t)) => (Some(port(p)?), port(t)?),
+                None => (None, port(rest)?),
+            };
+            if let Some(ip) = ip {
+                m.insert("host_ip".into(), J::from(ip));
+            }
+            m.insert("target".into(), J::from(target.parse::<u16>().ok()?));
+            if let Some(p) = published {
+                m.insert("published".into(), J::from(p));
+            }
+            m.insert("protocol".into(), J::from(protocol));
+        }
+        Value::Mapping(long) => {
+            m.insert("protocol".into(), J::from("tcp"));
+            for (k, v) in long {
+                let k = k.as_str()?;
+                let v = match v {
+                    Value::String(s) if !s.contains('$') => J::from(s.as_str()),
+                    Value::Number(n) if k == "published" => J::from(n.to_string()),
+                    Value::Number(n) => J::from(n.as_u64()?),
+                    _ => return None,
+                };
+                m.insert(k.to_string(), v);
+            }
+            m.get("target")?.as_u64()?;
+        }
+        _ => return None,
+    }
+    Some(m)
+}
+
+/// #874: the gateway's ports, the project's `mine` and sgw's `theirs`, are each on this host's
+/// loopback, and each of the project's is one of sgw's in all but its host address and host
+/// port: as #785 reads it, no isolation change. Anything not read exactly is one.
+fn loopback_ports(mine: Option<&Value>, theirs: Option<&Value>) -> bool {
+    type Entry = serde_json::Map<String, serde_json::Value>;
+    let entries = |v: Option<&Value>| -> Option<Vec<Entry>> {
+        let list = v?.as_sequence()?;
+        if list.is_empty() {
+            return None;
+        }
+        list.iter()
+            .map(|e| super::approvals::loopback_part(port_long(e)?))
+            .collect()
+    };
+    match (entries(mine), entries(theirs)) {
+        (Some(mine), Some(theirs)) => mine.iter().all(|m| theirs.contains(m)),
+        _ => false,
+    }
+}
+
+/// The fragment of a compose file `c` for compose.local.yml, what was found, and for each
+/// conflict the fragment that keeps the project's value (`mine_at`): read against `base` (the
+/// template the project was given when `given`, else this version's `new`), with `new` telling
+/// sgw's changes since. `shipped` says a variable is one a release of sgw shipped
+/// (`shipped_by_sgw`). A conflict whose path is in `take` is taken as the project's (#874).
+/// Keyed lists are maps here (`keyed_as_maps`).
 fn compose_notes(
     base: &Value,
     new: &Value,
     c: &Value,
     given: bool,
     shipped: impl Fn(&[String]) -> bool,
-) -> (Option<Value>, Vec<Note>) {
+    take: &[String],
+) -> (Option<Value>, Vec<Note>, Vec<(String, Value)>) {
     let mut notes = Vec::new();
     let mut d = compose_diff(base, c, &mut Vec::new(), &mut notes);
     // what the project changed as sgw did since (a port it had narrowed already, a key both
@@ -773,6 +925,30 @@ fn compose_notes(
             }
         }
     }
+    // #874: a conflict, with what keeps the project's value; taken when the operator said so
+    let mut resolutions = Vec::new();
+    for n in &mut notes {
+        if n.kind != Kind::Conflict {
+            continue;
+        }
+        let mut one = Value::Mapping(Mapping::new());
+        insert_at(&mut one, &n.keys, mine_at(c, &n.keys));
+        if take.contains(&n.path) {
+            n.kind = Kind::Taken;
+            let d = d.get_or_insert_with(|| Value::Mapping(Mapping::new()));
+            remove_at(d, &n.keys);
+            merge_yaml(d, &one);
+        }
+        resolutions.push((n.path.clone(), one));
+    }
+    // #874: the gateway's port moved within the loopback, on both sides, is no isolation
+    // change (#785)
+    for n in &mut notes {
+        if gateway_ports(&n.keys) && loopback_ports(at_keys(c, &n.keys), at_keys(new, &n.keys)) {
+            n.marked = false;
+            n.loopback = true;
+        }
+    }
     // and the ones the project left as they were, which go with sgw's file: said
     if given {
         for keys in keyed_paths(c) {
@@ -782,6 +958,7 @@ fn compose_notes(
                     keys,
                     kind: Kind::Dropped,
                     marked: false,
+                    loopback: false,
                 });
             }
         }
@@ -791,16 +968,17 @@ fn compose_notes(
     {
         d = None;
     }
-    (d, notes)
+    (d, notes, resolutions)
 }
 
 /// The plan for the project at `root`, whose files `edited` are, and whose sgw.toml is
-/// `recorded`.
+/// `recorded`. The conflicts at the paths `take` are taken as the project's (#874).
 pub fn plan(
     root: &Path,
     edited: &[&'static str],
     recorded: Option<&super::sgwtoml::SgwToml>,
     local_text: Option<&str>,
+    take: &[String],
 ) -> anyhow::Result<Plan> {
     use super::templates::template_of;
     let read = |p: &str| std::fs::read_to_string(root.join(p)).ok();
@@ -829,9 +1007,18 @@ pub fn plan(
                 for v in [&mut new, &mut base, &mut c] {
                     keyed_as_maps(v);
                 }
-                let (d, notes) = compose_notes(&base, &new, &c, old.is_some(), |keys| {
-                    shipped_by_sgw(path, keys)
-                });
+                let (d, mut notes, resolutions) = compose_notes(
+                    &base,
+                    &new,
+                    &c,
+                    old.is_some(),
+                    |keys| shipped_by_sgw(path, keys),
+                    take,
+                );
+                for (p, mut one) in resolutions {
+                    keyed_as_lists(&mut one, &[]);
+                    plan.resolutions.push((p, serde_yaml_ng::to_string(&one)?));
+                }
                 // a file is moved whole or not at all: half of it in compose.local.yml and the
                 // rest in sgw's file would be merged twice
                 let whole = !notes
@@ -842,6 +1029,12 @@ pub fn plan(
                         merge_yaml(&mut fragment, &d);
                     }
                     plan.settled.push(path);
+                    plan.taken.extend(
+                        notes
+                            .iter()
+                            .filter(|n| n.kind == Kind::Taken)
+                            .map(|n| n.path.clone()),
+                    );
                     plan.baselines
                         .push((path, old.unwrap_or_else(|| tpl.to_string())));
                     plan.expected
@@ -851,6 +1044,12 @@ pub fn plan(
                                 .any(|v| at_keys(v, &n.keys).is_some_and(Value::is_mapping));
                             (n.path.clone(), map)
                         }));
+                }
+                // #874: one taken in a file that does not move is not moved either
+                if !whole {
+                    for n in notes.iter_mut().filter(|n| n.kind == Kind::Taken) {
+                        n.kind = Kind::Conflict;
+                    }
                 }
                 plan.moves.push((path, local::COMPOSE_LOCAL, notes));
             }
@@ -892,6 +1091,7 @@ pub fn plan(
                             keys: Vec::new(),
                             kind: Kind::Protected,
                             marked: false,
+                            loopback: false,
                         }),
                     }
                 }
@@ -942,11 +1142,10 @@ pub fn plan(
                     local::DOCKERFILE_LOCAL,
                     vec![Note {
                         path: "services.dev.build.dockerfile".into(),
-                        keys: ["services", "dev", "build", "dockerfile"]
-                            .map(String::from)
-                            .to_vec(),
+                        keys: DOCKERFILE_KEYS.map(String::from).to_vec(),
                         kind: Kind::Changed,
                         marked: false,
+                        loopback: false,
                     }],
                 ));
                 plan.settled.push(path);
@@ -982,15 +1181,27 @@ pub fn plan(
         }
     }
     // Dockerfile.local takes its base from SGW_BASE, which only this version's
-    // docker-compose.yml sets: that file is written too, so it cannot be one left edited
+    // docker-compose.yml sets: that file is written too, so it cannot be one left edited. #874:
+    // when it is, the Dockerfile waits for it, and the rest moves
     const COMPOSE: &str = ".devcontainer/docker-compose.yml";
     if plan.dockerfile_local.is_some()
         && edited.contains(&COMPOSE)
         && !plan.settled.contains(&COMPOSE)
     {
-        plan.blocked.push(crate::i18n::tf(
-            "sgw.migrate.dockerfile_needs_compose",
-            &[("file", COMPOSE)],
+        const DOCKERFILE: &str = ".devcontainer/Dockerfile";
+        plan.dockerfile_local = None;
+        plan.settled.retain(|p| *p != DOCKERFILE);
+        plan.moves.retain(|(p, ..)| *p != DOCKERFILE);
+        remove_at(&mut fragment, &DOCKERFILE_KEYS.map(String::from));
+        if fragment.as_mapping().is_some_and(Mapping::is_empty) {
+            fragment = Value::Null;
+        }
+        plan.waiting.push((
+            DOCKERFILE,
+            crate::i18n::tf(
+                "sgw.migrate.dockerfile_waits",
+                &[("file", DOCKERFILE), ("compose", COMPOSE)],
+            ),
         ));
     }
     if !fragment.is_null() {
@@ -1154,9 +1365,19 @@ fn note_line(n: &Note) -> String {
         Kind::DroppedChanged => "sgw.migrate.k_dropped_changed",
         Kind::Absent => "sgw.migrate.k_absent",
         Kind::Same => "sgw.migrate.k_same",
+        Kind::Taken => "sgw.migrate.k_taken",
     };
     let mark = if n.marked { "⚠ " } else { "" };
-    format!("{mark}{}: {}", shown(&n.path), crate::i18n::t(word))
+    let loopback = if n.loopback {
+        format!(" {}", crate::i18n::t("sgw.migrate.loopback"))
+    } else {
+        String::new()
+    };
+    format!(
+        "{mark}{}: {}{loopback}",
+        shown(&n.path),
+        crate::i18n::t(word)
+    )
 }
 
 /// Text of the project's as the terminal shows it: a control character (an escape sequence
@@ -1247,12 +1468,27 @@ fn summary(path: &str, content: &str, plan: &Plan) -> String {
     }
 }
 
-/// `sgw update --migrate [--apply] [--show]`.
+/// `text` as one word of a shell command: as it is when it holds nothing a shell reads, else
+/// in single quotes.
+fn shell_word(text: &str) -> String {
+    if !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/:@+=,".contains(c))
+    {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// `sgw update --migrate [--apply] [--show] [--take-mine <path>…]`.
 pub fn run(
     docker: &super::docker::Docker,
     project: &super::project::Project,
     apply: bool,
     show: bool,
+    take: &[String],
 ) -> anyhow::Result<i32> {
     use super::sgwtoml::sha256_hex;
     use super::update::{pinned_base_tag, pinned_gateway, render, sgw_files, FileState, SgwToml};
@@ -1301,24 +1537,62 @@ pub fn run(
         println!("{}", t("sgw.migrate.none"));
         return Ok(0);
     }
-    let plan = plan(root, &edited, recorded.as_ref(), local_text.as_deref())?;
+    let plan = plan(
+        root,
+        &edited,
+        recorded.as_ref(),
+        local_text.as_deref(),
+        take,
+    )?;
+    // #874: what --take-mine names has to be a conflict it found, or nothing is taken
+    let notes = || plan.moves.iter().flat_map(|(_, _, n)| n);
+    if let Some(p) = take
+        .iter()
+        .find(|p| !notes().any(|n| matches!(n.kind, Kind::Taken | Kind::Conflict) && &n.path == *p))
+    {
+        return refuse(shown(&tf("sgw.migrate.take_mine_unknown", &[("path", p)])));
+    }
 
     println!("{}", t("sgw.migrate.hdr"));
     for (from, to, notes) in &plan.moves {
         println!("  {from} → {to}");
         for n in notes {
             println!("      {}", note_line(n));
+            // #874: the lines that keep the project's value, and how to have them written
+            if n.kind != Kind::Conflict {
+                continue;
+            }
+            if let Some((_, lines)) = plan.resolutions.iter().find(|(p, _)| *p == n.path) {
+                println!(
+                    "        {}",
+                    shown(&tf(
+                        "sgw.migrate.take_mine_hint",
+                        &[
+                            ("file", local::COMPOSE_LOCAL),
+                            ("path", &shell_word(&n.path)),
+                            ("from", from),
+                        ],
+                    ))
+                );
+                for l in lines.lines() {
+                    println!("          {}", shown(l));
+                }
+            }
         }
         if !plan.settled.contains(from) {
             println!("      {}", tf("sgw.migrate.kept_edited", &[("file", from)]));
         }
     }
-    for (_, line) in &plan.not_moved {
+    for (_, line) in plan.not_moved.iter().chain(&plan.waiting) {
         println!("  {line}");
     }
     if plan.moves.iter().any(|(_, _, n)| {
-        n.iter()
-            .any(|n| matches!(n.kind, Kind::Reset | Kind::Changed | Kind::Replaced))
+        n.iter().any(|n| {
+            matches!(
+                n.kind,
+                Kind::Reset | Kind::Changed | Kind::Replaced | Kind::Taken
+            )
+        })
     }) {
         println!("{}", t("sgw.migrate.reset_note"));
     }
@@ -1329,8 +1603,24 @@ pub fn run(
     {
         println!("{}", t("sgw.migrate.marked_note"));
     }
+    // #874: devcontainer.json written lists compose.local.yml, and Dev Containers stops on a
+    // listed file that is not there (a project from 0.3.1 has none): the template's, when no
+    // other is written
+    let local_template: Option<String> = (plan.compose_local.is_none()
+        && plan.settled.contains(&local::DEVCONTAINER_JSON)
+        && std::fs::symlink_metadata(root.join(local::COMPOSE_LOCAL)).is_err())
+    .then(|| {
+        super::templates::PROJECT
+            .iter()
+            .find(|t| t.path == local::COMPOSE_LOCAL)
+            .map(|t| t.content.to_string())
+    })
+    .flatten();
     let writes: Vec<(&str, &String)> = [
-        (local::COMPOSE_LOCAL, plan.compose_local.as_ref()),
+        (
+            local::COMPOSE_LOCAL,
+            plan.compose_local.as_ref().or(local_template.as_ref()),
+        ),
         (local::DEVCONTAINER_LOCAL, plan.devcontainer_local.as_ref()),
         (local::DOCKERFILE_LOCAL, plan.dockerfile_local.as_ref()),
         (local::POST_CREATE_LOCAL, plan.post_create_local.as_ref()),
@@ -1359,6 +1649,8 @@ pub fn run(
         for b in &plan.blocked {
             eprintln!("{b}");
         }
+        // #874: one of these stops every file, not only the one it names
+        eprintln!("{}", t("sgw.migrate.all_or_nothing"));
         if apply {
             eprintln!("{}", t("sgw.update.unchanged"));
             return Ok(1);
@@ -1433,17 +1725,28 @@ pub fn run(
         .filter(|f| dir.join(f).is_file())
         .map(str::to_string)
         .collect();
-        let compared = (|| -> anyhow::Result<Vec<String>> {
+        let compared = (|| -> anyhow::Result<(Vec<String>, Vec<String>)> {
             for (path, content) in &trial {
                 std::fs::write(path, content)?;
             }
-            let b = docker.compose_config(dir, &before)?;
+            let b = effective(&docker.compose_config(dir, &before)?, dockerfile_moved)?;
             let a = docker.compose_config(dir, &baseline)?;
-            docker.compose_config(dir, &written)?;
-            Ok(differences(
-                &effective(&b, dockerfile_moved)?,
-                &effective(&a, dockerfile_moved)?,
-            ))
+            let w = effective(&docker.compose_config(dir, &written)?, dockerfile_moved)?;
+            // #874: a conflict taken as the project's differs between the baseline and sgw's
+            // file written by definition, so the comparison with the baseline cannot vouch for
+            // what is written there: that has it as the project's files do, or nothing is
+            // written. None of these is a difference meant
+            let taken: Vec<String> = differences(&b, &w)
+                .into_iter()
+                .filter(|d| {
+                    let under =
+                        |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('.'));
+                    plan.taken
+                        .iter()
+                        .any(|p| d == p || under(d, p) || under(p, d))
+                })
+                .collect();
+            Ok((differences(&b, &effective(&a, dockerfile_moved)?), taken))
         })();
         let _ = std::fs::remove_dir_all(&scratch);
         match compared {
@@ -1453,10 +1756,15 @@ pub fn run(
                     &[("error", &format!("{e:#}"))],
                 ))
             }
-            Ok(diffs) => {
+            Ok((diffs, taken)) => {
                 // #840: the variables listed as not moved are the differences meant
-                let (meant, other): (Vec<String>, Vec<String>) =
+                let (meant, mut other): (Vec<String>, Vec<String>) =
                     diffs.into_iter().partition(|d| plan.meant(d));
+                for d in taken {
+                    if !other.contains(&d) {
+                        other.push(d);
+                    }
+                }
                 if !other.is_empty() {
                     eprintln!("{}", t("sgw.migrate.differs"));
                     for d in &other {
@@ -1545,7 +1853,16 @@ pub fn run(
         tf("sgw.update.wrote", &[("file", super::sgwtoml::NAME)])
     );
     println!();
-    println!("{}", t("sgw.migrate.next"));
+    // #874: a file that waits moves on the next run, and `sgw update --apply --force` before it
+    // would drop its change
+    println!(
+        "{}",
+        t(if plan.waiting.is_empty() {
+            "sgw.migrate.next"
+        } else {
+            "sgw.migrate.next_waiting"
+        })
+    );
     Ok(0)
 }
 
@@ -1873,7 +2190,7 @@ mod tests {
         for v in [&mut old, &mut cur, &mut new] {
             keyed_as_maps(v);
         }
-        let (d, notes) = compose_notes(&old, &new, &cur, true, |_| false);
+        let (d, notes, _) = compose_notes(&old, &new, &cur, true, |_| false, &[]);
         assert!(
             notes
                 .iter()
@@ -1905,7 +2222,8 @@ mod tests {
         };
         // the project added one, and kept sgw's as they were
         let cur = base.replace("      - A=1\n", "      - A=1\n      - MINE=1\n");
-        let (d, notes) = compose_notes(&read(base), &read(new), &read(&cur), true, |_| false);
+        let (d, notes, _) =
+            compose_notes(&read(base), &read(new), &read(&cur), true, |_| false, &[]);
         let d = serde_yaml_ng::to_string(&d.unwrap()).unwrap();
         assert_eq!(d, "services:\n  dev:\n    environment:\n      MINE: '1'\n");
         let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
@@ -1919,9 +2237,14 @@ mod tests {
         );
         // the project set one sgw has dropped since: sgw's, not moved, not a conflict
         let cur = base.replace("SEKIMORE_X=0", "SEKIMORE_X=1");
-        let (d, notes) = compose_notes(&read(base), &read(new), &read(&cur), true, |k| {
-            k.last().is_some_and(|k| k.starts_with("SEKIMORE_"))
-        });
+        let (d, notes, _) = compose_notes(
+            &read(base),
+            &read(new),
+            &read(&cur),
+            true,
+            |k| k.last().is_some_and(|k| k.starts_with("SEKIMORE_")),
+            &[],
+        );
         assert!(d.is_none(), "{d:?}");
         assert!(notes
             .iter()
@@ -1931,7 +2254,7 @@ mod tests {
         // anything else of the project's still unsure
         let cur = format!("{new}      - SEKIMORE_OLD=\n      - MINE=1\n");
         let shipped = |k: &[String]| k.last().is_some_and(|k| k == "SEKIMORE_OLD");
-        let (_, notes) = compose_notes(&read(new), &read(new), &read(&cur), false, shipped);
+        let (_, notes, _) = compose_notes(&read(new), &read(new), &read(&cur), false, shipped, &[]);
         let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
         assert_eq!(
             kinds,
@@ -1983,7 +2306,8 @@ mod tests {
             v
         };
         let cur = BASE.replace("      - A=1\n", "");
-        let (_, notes) = compose_notes(&read(BASE), &read(BASE), &read(&cur), false, |_| false);
+        let (_, notes, _) =
+            compose_notes(&read(BASE), &read(BASE), &read(&cur), false, |_| false, &[]);
         let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
         assert_eq!(kinds, [("services.dev.environment.A", Kind::Absent)]);
         assert!(Kind::Absent.expected());
@@ -2003,7 +2327,8 @@ mod tests {
             .replace("    dns:\n      - 127.0.0.1\n", "")
             .replace("command: sleep infinity", "command: sleep 1");
         let cur = new.replace("      - A=1\n", "      - A=1\n      - C=3\n");
-        let (d, notes) = compose_notes(&read(BASE), &read(&new), &read(&cur), true, |_| false);
+        let (d, notes, _) =
+            compose_notes(&read(BASE), &read(&new), &read(&cur), true, |_| false, &[]);
         let d = serde_yaml_ng::to_string(&d.unwrap()).unwrap();
         assert_eq!(d, "services:\n  dev:\n    environment:\n      C: '3'\n");
         let mut kinds: Vec<(&str, Kind)> =
@@ -2214,6 +2539,80 @@ mod tests {
                 &effective(&other, true).unwrap()
             ),
             ["services.dev.environment.A"]
+        );
+    }
+
+    /// #874: the gateway's ports read as #785 reads them: on the loopback on both sides, and
+    /// one of sgw's but for the host address and port. Anything else, or not read exactly, is
+    /// a change that is marked.
+    #[test]
+    fn a_port_moved_within_the_loopback_is_no_isolation_change() {
+        let sgws = yaml("[\"127.0.0.1:8080:8080\"]");
+        let mine = |s: &str| loopback_ports(Some(&yaml(s)), Some(&sgws));
+        for same in [
+            "[\"127.0.0.1:8090:8080\"]",
+            "[\"[::1]:8090:8080\"]",
+            "[\"127.0.0.1:8090:8080/tcp\"]",
+            "[\"127.0.0.1:8080:8080\", \"127.0.0.1:8090:8080\"]",
+            "[{target: 8080, published: 8090, host_ip: 127.0.0.1}]",
+            "[{target: 8080, published: \"8090\", host_ip: \"::1\", protocol: tcp, mode: ingress}]",
+        ] {
+            assert!(mine(same), "{same}");
+        }
+        for wider in [
+            "[\"8090:8080\"]",
+            "[\"8080\"]",
+            "[\"0.0.0.0:8090:8080\"]",
+            "[\"192.168.1.10:8090:8080\"]",
+            "[\"::1:8090:8080\"]",
+            "[\"127.0.0.1:8090:8081\"]",
+            "[\"127.0.0.1:8090:8080/udp\"]",
+            "[\"127.0.0.1:8090-8091:8080\"]",
+            "[\"127.0.0.1:${PORT}:8080\"]",
+            "[\"${HOST}:8090:8080\"]",
+            "[\"127.0.0.1:8090:8080\", \"8091:8080\"]",
+            "[{target: 8080, published: 8090, host_ip: 127.0.0.1, mode: host}]",
+            "[{target: 8080, published: 8090}]",
+            "[]",
+            "\"127.0.0.1:8090:8080\"",
+        ] {
+            assert!(!mine(wider), "{wider}");
+        }
+        // sgw's own published wider: both sides have to be on the loopback
+        assert!(!loopback_ports(
+            Some(&yaml("[\"127.0.0.1:8090:8080\"]")),
+            Some(&yaml("[\"8080:8080\"]"))
+        ));
+        assert!(!loopback_ports(None, Some(&sgws)));
+    }
+
+    /// #874: what keeps the project's value over sgw's: a list replaced whole, a key removed
+    /// reset, a variable by key, a value as it is.
+    #[test]
+    fn mine_at_replaces_sgw_s_value_whatever_it_is() {
+        let c = yaml("services:\n  sekimore-gw:\n    ports: [\"127.0.0.1:8090:8080\"]\n  dev:\n    environment:\n      A: \"1\"\n    stop_grace_period: 5s\n");
+        let keys = |p: &str| p.split('.').map(String::from).collect::<Vec<_>>();
+        let one = |p: &str| {
+            let mut v = Value::Mapping(Mapping::new());
+            insert_at(&mut v, &keys(p), mine_at(&c, &keys(p)));
+            keyed_as_lists(&mut v, &[]);
+            serde_yaml_ng::to_string(&v).unwrap()
+        };
+        assert_eq!(
+            one("services.sekimore-gw.ports"),
+            "services:\n  sekimore-gw:\n    ports: !override\n    - 127.0.0.1:8090:8080\n"
+        );
+        assert_eq!(
+            one("services.dev.dns"),
+            "services:\n  dev:\n    dns: !reset null\n"
+        );
+        assert_eq!(
+            one("services.dev.environment.A"),
+            "services:\n  dev:\n    environment:\n    - A=1\n"
+        );
+        assert_eq!(
+            one("services.dev.stop_grace_period"),
+            "services:\n  dev:\n    stop_grace_period: 5s\n"
         );
     }
 }
