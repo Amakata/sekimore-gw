@@ -43,6 +43,15 @@ The dev container's only route out is the gateway.
 
 The agent sees one ssh host and one API endpoint, and holds no credential for either.
 
+The dev container runs `privileged` (Docker in Docker), and the host is in its reach:
+
+- Docker Desktop (macOS): dev is root in Docker Desktop's VM, not on the Mac. It reaches the
+  folders File sharing lists, so narrow that list (step 2 below)
+- Docker Engine (Linux): dev is root on the host and can read and write its disks. The store's
+  passphrase, the approvals, sgw's records and the signing key hold only against a dev that
+  does not attack the host. Run only a dev you trust there until dev runs without `privileged`
+  (Issue #768). `sgw check` and `sgw verify` warn on such a host
+
 ## Get started
 
 The supported setup is VS Code Dev Containers on macOS or Linux. Windows is not tested.

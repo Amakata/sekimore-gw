@@ -42,6 +42,15 @@ dev コンテナから外に出る道はゲートウェイだけです。
 
 エージェントに見えるのは ssh のホスト 1 つと API のエンドポイント 1 つで、どちらの資格情報も持ちません。
 
+dev コンテナは `privileged`（Docker in Docker）で動き、ホストに手が届きます:
+
+- Docker Desktop（macOS）: dev が root なのは Docker Desktop の VM の中で、Mac ではない。File sharing に
+  並ぶフォルダには届くので、その一覧を絞る（下の手順 2）
+- Docker Engine（Linux）: dev はホストの root で、ホストのディスクを読み書きできる。ストアのパスフレーズ、
+  承認、sgw の記録、署名鍵は、ホストを攻撃しない dev に対してしか守りにならない。dev が `privileged` なしで
+  動くようになる（Issue #768）までは、信頼できる dev だけをそこで動かす。`sgw check` と `sgw verify` が
+  そのホストで警告する
+
 ## はじめかた
 
 対応しているのは macOS と Linux の VS Code Dev Containers です。Windows は試していません。

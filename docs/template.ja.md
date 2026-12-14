@@ -262,8 +262,18 @@ compose のファイルに何が書いてあっても dev はホストのファ�
   dev はその共有をマウントでき（`mount -t virtiofs virtiofs0`）、ホーム全体（`~/.ssh`、`~/.config`、
   シェルの rc ファイルなど `/Users` の下のすべて）を読める。読むことは dev から試した（#800）。書くことは
   試していないが、できると見込まれる
-- Docker Engine（Linux）: dev はホストの root。ホストのディスクをマウントして、どのファイルも読み書き
-  できる。`~/.config/sgw/approvals.key` も
+- Docker Engine（Linux）: dev はホストの root。ホストのブロックデバイスが dev の中にあるので、ホストの
+  ディスク上のどのファイルも読み書きできる。`~/.config/sgw/approvals.key`、記録、`/etc/sekimore` にある
+  ストアの封をしたパスフレーズと、同じディスクにある systemd-creds のホスト鍵も。ホストがあとで動かすファイルを書けば、
+  残り（運用者の ssh-agent、つまり署名鍵も）に届く。読めることは Linux の VM で試した（#873）。書くことは
+  試していない
+
+違いは root がどこにあるか。Mac では dev が root なのは Docker Desktop の VM の中で、届くのは File sharing に
+並ぶものだけ。Linux では dev はホストそのものの root。だから Docker Engine では、ホスト側の守り（ストアの
+パスフレーズ、承認、sgw の記録、署名鍵）は、ホストを攻撃しない dev に対してしか効かない。dev が `privileged`
+なしで動くようになる（#768）までは、Linux のホストでは信頼できる dev だけを動かす。dev が privileged で
+動くあいだ、`sgw check` と `sgw verify` がそこで警告する（dev のコンテナから、dev が動いていなければ compose
+から読む）。Docker Desktop では新しく何も言わない。
 
 macOS で Keychain が守るもの: 承認の鍵はファイルではないので、dev は `/Users` の共有から読めず、承認や
 記録に署名できない。

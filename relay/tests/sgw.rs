@@ -36,6 +36,8 @@ l=$*; printf '%s\n' "${{l//$'\n'/\\n}}" >> "{log}"
 printf 'HINTS=%s\n' "${{DOCKER_CLI_HINTS:-unset}}" >> "{log}"
 # #741: docker is never run from the project (a `provider:` would run ./compose from there)
 [ "$PWD" = / ] || printf 'CWD=%s\n' "$PWD" >> "{log}"
+# #873: a daemon that answers nothing (FAKE_DOCKER_DOWN)
+[ -n "${{FAKE_DOCKER_DOWN:-}}" ] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; }}
 # #842: the gateway's restart failing (FAKE_FAIL_GW_RESTART), dev's setup failing (FAKE_FAIL_SETUP)
 [ -n "${{FAKE_FAIL_GW_RESTART:-}}" ] && [ "$*" = "restart cid123" ] && exit 1
 [ -n "${{FAKE_FAIL_SETUP:-}}" ] && [ "$1" = exec ] && case "$*" in *"sgw-agent setup"*) exit 1 ;; esac
@@ -361,11 +363,14 @@ case "$1 $2" in
     elif [ "$3" = "--format" ]; then
       # #739: every container at once, the service in the sixth column (verify)
       printf 'other9\trunning\t/elsewhere/.devcontainer\tother-sekimore-gw-1\tUp 3 days\tsekimore-gw\n'
+      # #873: dev not running (FAKE_NO_DEV)
       for svc in sekimore-gw dev sekimore-github; do
+        [ "$svc" = dev ] && [ -n "${{FAKE_NO_DEV:-}}" ] && continue
         printf 'cid123\trunning\t%s\tproj-%s-1\tUp 2 hours\t%s\n' "${{FAKE_WD:-{wd}}}" "$svc" "$svc"
       done
     elif [ "$5" = "--format" ]; then
       printf 'other9\trunning\t/elsewhere/.devcontainer\tother-sekimore-gw-1\tUp 3 days\n'
+      [ "$svc" = dev ] && [ -n "${{FAKE_NO_DEV:-}}" ] && exit 0
       printf 'cid123\trunning\t%s\tproj-sekimore-gw-1\tUp 2 hours\n' "${{FAKE_WD:-{wd}}}"
     elif [ "$3" = "-q" ]; then [ -n "${{FAKE_EMPTY_STACK:-}}" ] || echo cid123
     else echo "  proj-sekimore-gw-1  Up 2 hours  (ghcr.io/amakata/sekimore-gw:0.2.46)"; fi ;;
@@ -379,6 +384,8 @@ case "$1 $2" in
       "{{{{.Image}}}}") echo "sha256:abc" ;;
       "{{{{.Name}}}}") case "$4" in sc-*|sn-*) echo "/proj-${{4#s?-}}-1" ;; rs?-*) echo "/proj-${{4#rs?-}}-2" ;; *) echo "/proj-sekimore-gw-1" ;; esac ;;
       "{{{{.State.Status}}}}") echo running ;;
+      # #873: dev's privileged (FAKE_PRIVILEGED; a daemon always answers)
+      "{{{{.HostConfig.Privileged}}}}") echo "${{FAKE_PRIVILEGED:-false}}" ;;
       # #776: a container's mounts, as Docker 29 prints them: FAKE_MOUNTS (gateway and dev alike)
       "{{{{json .Mounts}}}}") printf '%b' "${{FAKE_MOUNTS:-}}" ;;
       # #741: the volume at the gateway's /data
@@ -2983,6 +2990,116 @@ fn verify_and_check_warn_when_docker_desktop_shares_the_home() {
         s.contains("Docker Desktop is installed, but there is no settings file"),
         "{s}"
     );
+}
+
+/// #873: on Docker Engine (not a Mac) a privileged dev reaches this host's disks: `sgw check`
+/// and `sgw verify` warn once, pointing at #768, and do not fail for it. A dev that is not
+/// privileged passes; Docker Desktop is skipped whatever dev runs; a docker that does not answer
+/// says nothing of it. With dev not running, the running stack's compose says.
+#[test]
+fn verify_and_check_warn_when_a_privileged_dev_reaches_a_linux_host_s_disks() {
+    let title = "host: dev does not run privileged on Docker Engine, where it would reach this host's disks (#873)";
+    let warning =
+        "WARNING: dev runs privileged on Docker Engine, so it can read and write this host's disks";
+    let f = fixture();
+    let home = f._tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |cmd: &str, env: &[(&str, &str)]| {
+        let mut c = sgw(&f, &[cmd]);
+        c.env("HOME", &home);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        c.output().unwrap()
+    };
+    let section = |stdout: &str| -> String {
+        if let Some(l) = stdout
+            .lines()
+            .find(|l| l.contains(title) && !l.starts_with("=="))
+        {
+            return l.to_string();
+        }
+        let at = stdout
+            .find(&format!("== {title}"))
+            .unwrap_or_else(|| panic!("{stdout}"));
+        let s = &stdout[at..];
+        s[..s.find("\n\n").unwrap_or(s.len())].to_string()
+    };
+
+    // Docker Engine, dev privileged: a warning, once, naming what it reaches and #768
+    let priv_ = [("FAKE_PRIVILEGED", "true")];
+    let out = run("check", &priv_);
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "a warning, not a failure: {stderr}");
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("the store's passphrase, the approvals, sgw's records, the signing key")
+            && stderr.contains("(#768)"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains(warning), "{stdout}");
+    assert!(log(&f).contains("inspect -f {{.HostConfig.Privileged}} cid123"));
+    let (stdout, _) = text(&run("verify", &priv_));
+    let s = section(&stdout);
+    assert!(s.contains(&format!("WARN: {warning}")), "{s}");
+    assert!(!s.contains("FAIL"), "{s}");
+    assert_eq!(stdout.matches(warning).count(), 1, "{stdout}");
+    // in Japanese, through the same key
+    let (_, stderr) = text(&run(
+        "check",
+        &[("FAKE_PRIVILEGED", "true"), ("SEKIMORE_LANG", "ja")],
+    ));
+    assert!(
+        stderr.contains("警告: dev は Docker Engine の上で privileged で動いている")
+            && stderr.contains("#768"),
+        "{stderr}"
+    );
+
+    // Docker Engine, dev not privileged: nothing said, the item passes
+    let (_, stderr) = text(&run("check", &[("FAKE_PRIVILEGED", "false")]));
+    assert!(!stderr.contains(warning), "{stderr}");
+    let (stdout, _) = text(&run("verify", &[("FAKE_PRIVILEGED", "false")]));
+    assert!(
+        stdout.lines().any(|l| l == format!("OK   {title}")),
+        "{stdout}"
+    );
+
+    // Docker Desktop (a Mac), dev privileged: no new warning; the item is skipped
+    let mac = [("FAKE_PRIVILEGED", "true"), ("SGW_TEST_DESKTOP_MAC", "1")];
+    let (_, stderr) = text(&run("check", &mac));
+    assert!(!stderr.contains(warning), "{stderr}");
+    let (stdout, _) = text(&run("verify", &mac));
+    let s = section(&stdout);
+    assert!(s.contains("not this Mac's disks"), "{s}");
+    assert!(!s.contains("WARN") && !s.contains("OK"), "{s}");
+
+    // a docker that does not answer: no warning made up of it
+    let down = [("FAKE_PRIVILEGED", "true"), ("FAKE_DOCKER_DOWN", "1")];
+    let (stdout, stderr) = text(&run("check", &down));
+    assert!(
+        !stderr.contains(warning) && !stdout.contains(warning),
+        "{stderr}"
+    );
+    let (stdout, stderr) = text(&run("verify", &down));
+    assert!(
+        !stderr.contains(warning) && !stdout.contains(warning),
+        "{stdout}\n{stderr}"
+    );
+
+    // dev not running: the stack's compose, privileged or not
+    let compose =
+        r#"{"services":{"dev":{"image":"d","privileged":true},"sekimore-gw":{"image":"g"}}}"#;
+    let stopped = [("FAKE_NO_DEV", "1"), ("FAKE_COMPOSE_JSON", compose)];
+    let (_, stderr) = text(&run("check", &stopped));
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    let s = section(&text(&run("verify", &stopped)).0);
+    assert!(s.contains(&format!("WARN: {warning}")), "{s}");
+    let plain = r#"{"services":{"dev":{"image":"d"},"sekimore-gw":{"image":"g"}}}"#;
+    let (_, stderr) = text(&run(
+        "check",
+        &[("FAKE_NO_DEV", "1"), ("FAKE_COMPOSE_JSON", plain)],
+    ));
+    assert!(!stderr.contains(warning), "{stderr}");
 }
 
 /// #800: `sgw verify` has an item for it: OK when sgw is root's, a warning (not a failure)

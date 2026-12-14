@@ -114,6 +114,13 @@ pub const ITEMS: &[Item] = &[
         run: desktop_file_sharing,
     },
     Item {
+        name: "host_disks",
+        title: "host: dev does not run privileged on Docker Engine, where it would reach this host's disks (#873)",
+        edges: &[],
+        applies: always,
+        run: host_disks,
+    },
+    Item {
         name: "webui_loopback",
         title: "host: the gateway's Web UI is published on loopback only",
         edges: &["operator.webui"],
@@ -276,6 +283,25 @@ fn desktop_file_sharing(ctx: &mut Ctx) -> anyhow::Result<()> {
     use super::exposure::{file_sharing, file_sharing_said, Level};
     let homes = super::docker_bin::Judge::here().homes;
     match file_sharing_said(&file_sharing(&homes), &homes) {
+        (Level::Ok, s) => ctx.ok(&s),
+        (Level::Warn, s) => ctx.warn(&s),
+        (Level::Skip, s) => ctx.skip(&s),
+    }
+    Ok(())
+}
+
+/// #873: on Docker Engine a privileged dev is root on this host, and reads and writes its
+/// disks: a warning, pointing at #768. Read off dev's container, else the running stack's
+/// compose; what docker does not say is a skip.
+fn host_disks(ctx: &mut Ctx) -> anyhow::Result<()> {
+    use super::exposure::{desktop_mac, dev_privileged, host_disks_said, Level};
+    let docker = ctx.docker;
+    let shared = ctx.shared;
+    let said = host_disks_said(desktop_mac(), || {
+        let gateway = shared.find(GATEWAY).ok();
+        dev_privileged(docker, shared.find(DEV), gateway.as_deref())
+    });
+    match said {
         (Level::Ok, s) => ctx.ok(&s),
         (Level::Warn, s) => ctx.warn(&s),
         (Level::Skip, s) => ctx.skip(&s),
