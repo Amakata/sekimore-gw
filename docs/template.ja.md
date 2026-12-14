@@ -2,7 +2,7 @@
 
 *[English](template.md)*
 
-`sgw init --devcontainer` が書くファイル。`sekimore-gw` の内側に `sgw-devcontainer-base` で作る dev コンテナ。
+`sgw init` が書くファイル。`sekimore-gw` の内側に `sgw-devcontainer-base` で作る dev コンテナ。
 実体は [relay/templates/devcontainer/](../relay/templates/devcontainer/) にあり、これは読むための写し。
 `sgw` が同じファイルをそのまま持っている。手でコピーしない。
 
