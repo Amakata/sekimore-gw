@@ -167,6 +167,19 @@ impl fmt::Display for VarError {
     }
 }
 
+impl VarError {
+    /// #881: one word for which case this is, so dev's setup can say the right thing: `locked`,
+    /// `unset`, `malformed`, or `unreadable` (the store answered with something else)
+    pub fn word(&self) -> &'static str {
+        match self {
+            VarError::Missing(_) => "unset",
+            VarError::Locked(_) => "locked",
+            VarError::Unavailable(..) => "unreadable",
+            VarError::Unfit(_) | VarError::Invalid(..) | VarError::NotFingerprint(_) => "malformed",
+        }
+    }
+}
+
 impl std::error::Error for VarError {}
 
 /// The values the config refers to, as last read. Shared by every clone.
@@ -175,6 +188,8 @@ pub struct Vars {
     cell: Arc<RwLock<HashMap<String, State>>>,
     /// Wakes the refresher: the store changed (a set, a delete, a lock), read it now
     changed: Arc<tokio::sync::Notify>,
+    /// #881: told after each read of the store, so a caller that woke the refresher can wait for it
+    read: Arc<tokio::sync::Notify>,
 }
 
 impl Vars {
@@ -213,6 +228,18 @@ impl Vars {
             }
         }
         self.changed.notify_one();
+    }
+
+    /// #881: read the store again now and wait for that read, at most `within`. An unlock does not
+    /// tell the values, so one read as locked stays so until the next tick; dev's setup, run right
+    /// after `sgw restart` unlocks, would be told the store is locked. Without a refresher (a
+    /// one-shot subcommand) this waits `within` and changes nothing.
+    pub async fn reread(&self, within: Duration) {
+        let read = self.read.notified();
+        tokio::pin!(read);
+        read.as_mut().enable();
+        self.changed.notify_one();
+        let _ = tokio::time::timeout(within, read).await;
     }
 
     /// An ssh option with its references filled in, checked as the value fits an ssh option and
@@ -325,6 +352,7 @@ pub fn spawn_refresher(vars: Vars, keys: Vec<String>, source: SecretSource) {
             if vars.replace_all(now) {
                 log::info!("per-person values: {}", summary.join(", "));
             }
+            vars.read.notify_waiters();
             tokio::select! {
                 _ = tokio::time::sleep(REFRESH) => {}
                 _ = vars.changed.notified() => {}
@@ -451,6 +479,50 @@ mod tests {
         let e = Vars::new().ssh_option("ProxyJump={bastion}").unwrap_err();
         assert_eq!(e, VarError::Missing("bastion".into()));
         assert!(e.to_string().contains("sgw var set bastion"));
+    }
+
+    /// #881: an unlock does not tell the values. `reread` has the refresher read the store now and
+    /// waits for it, so a value read as locked is back well inside the refresher's tick — the
+    /// moment `sgw restart` runs dev's setup after unlocking.
+    #[tokio::test]
+    async fn reread_sees_a_store_just_unlocked_without_waiting_for_the_tick() {
+        use crate::store::crypto::{Kdf, KdfParams, Secret};
+        let fp = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let pass = Secret::new(b"test".to_vec());
+        let mut s = crate::store::SecretStore::open_in_memory().unwrap();
+        s.initialise(
+            &pass,
+            Kdf::Argon2id,
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        s.set(NAMESPACE, "signing_key", fp.as_bytes()).unwrap();
+        s.lock();
+        let store = Arc::new(tokio::sync::Mutex::new(s));
+        let vars = Vars::new();
+        spawn_refresher(
+            vars.clone(),
+            vec!["signing_key".into()],
+            SecretSource::InProcess(store.clone()),
+        );
+        vars.reread(Duration::from_secs(2)).await;
+        assert_eq!(
+            vars.fingerprint("signing_key"),
+            Err(VarError::Locked("signing_key".into()))
+        );
+        store.lock().await.unlock(&pass).unwrap();
+        let started = std::time::Instant::now();
+        vars.reread(Duration::from_secs(4)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(vars.fingerprint("signing_key"), Ok(fp.to_string()));
     }
 
     #[test]

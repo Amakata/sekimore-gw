@@ -13,7 +13,7 @@ use super::files::{
     write_atomic, MarkedBlock, Owner,
 };
 use super::Settings;
-use crate::api::types::{ApiRequest, BootstrapRequest, BootstrapResponse};
+use crate::api::types::{ApiRequest, BootstrapRequest, BootstrapResponse, SigningReport};
 use crate::cli::agent::standalone::parse_env;
 
 pub const SSH_CONFIG_MARK: MarkedBlock = MarkedBlock {
@@ -288,8 +288,18 @@ async fn bootstrap(endpoint: &str, public_key: &str) -> Option<BootstrapResponse
         .ok()
 }
 
-async fn signing_owner(endpoint: &str, token: &str, uid: u32) {
-    let Ok(c) = http(5) else { return };
+/// #339: tell the gateway dev's uid, for the signing socket's owner, and say what it answers.
+/// #881: and the signing key as it is now, which a gateway before #881 does not send (None).
+/// Its line is said only when a key is configured — or, from a gateway before #881, when the last
+/// start was given a socket, as before: without one, the setup says so itself.
+async fn signing_owner(
+    endpoint: &str,
+    token: &str,
+    uid: u32,
+    had_socket: bool,
+) -> Option<SigningReport> {
+    // the gateway asks the host's agent for the key, which may wait on a hardware key's touch
+    let c = http(20).ok()?;
     let req = ApiRequest {
         uid: Some(uid),
         ..ApiRequest::default()
@@ -302,14 +312,24 @@ async fn signing_owner(endpoint: &str, token: &str, uid: u32) {
         .await
     {
         Ok(r) if r.status().is_success() => {
-            if let Ok(resp) = r.json::<crate::api::types::ApiResponse>().await {
-                if let Some(m) = resp.message {
-                    println!("[agent] relay: {m}");
-                }
+            let resp = r.json::<crate::api::types::ApiResponse>().await.ok()?;
+            let say = match &resp.signing {
+                Some(s) => s.state != "off",
+                None => had_socket,
+            };
+            if let Some(m) = resp.message.filter(|_| say) {
+                println!("[agent] relay: {m}");
             }
+            resp.signing
         }
-        Ok(r) => log::debug!("signing/owner: HTTP {}", r.status()),
-        Err(e) => log::debug!("signing/owner: {e}"),
+        Ok(r) => {
+            log::debug!("signing/owner: HTTP {}", r.status());
+            None
+        }
+        Err(e) => {
+            log::debug!("signing/owner: {e}");
+            None
+        }
     }
 }
 
@@ -582,8 +602,26 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
     // #339: tell the gateway which uid the dev user has, every start, so the signing socket can
     // belong to it — Dev Containers gives the user the host's uid on Linux, and a socket made for
     // 1000 would shut a 501 out. A gateway that predates this answers 404, and nothing changes.
-    if let (Some(t), Some(_)) = (&token, &sig_sock) {
-        signing_owner(&endpoint, t, owner.uid).await;
+    // #881: asked whatever the last start was told, and answered with the signing key as it is
+    // now — a start that kept its token would otherwise go on with the socket and fingerprint an
+    // earlier one saved, and blame ssh-add for a key the gateway cannot read (a store locked, a
+    // `{name}` unset). What it says replaces what `/bootstrap` or the env file said.
+    let mut sig_state: Option<String> = None;
+    if let Some(t) = &token {
+        if let Some(r) = signing_owner(&endpoint, t, owner.uid, sig_sock.is_some()).await {
+            let block = r.signing.as_ref();
+            sig_sock = block
+                .map(|b| b.socket.clone())
+                .or(r.socket.clone())
+                .filter(|v| !v.is_empty());
+            sig_fp = block
+                .map(|b| b.fingerprint.clone())
+                .or(r.fingerprint.clone())
+                .filter(|v| !v.is_empty());
+            sig_mode = Some(r.mode.clone()).filter(|v| !v.is_empty()).or(sig_mode);
+            sig_problem = r.problem.clone();
+            sig_state = Some(r.state);
+        }
     }
     // ---- the signing key (#59) ----
     let signing = match &sig_sock {
@@ -623,10 +661,17 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
             // container never makes a key of its own
             println!("[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.");
             match &sig_problem {
-                // #859: the key is configured as a per-person value that has none yet
+                // #859: the key is configured as a per-person value that has none yet. #881:
+                // locked, unset or malformed, each in its own words; this setup asks again on
+                // every run, so sgw refresh picks the key up. One before #881 learns it only from
+                // /bootstrap, which a start that keeps its token does not ask
                 Some(why) => {
                     println!("[agent] relay:   {why}.");
-                    println!("[agent] relay:   Then Rebuild Container.");
+                    if sig_state.is_some() {
+                        println!("[agent] relay:   Then, on the host: sgw refresh.");
+                    } else {
+                        println!("[agent] relay:   Then Rebuild Container.");
+                    }
                 }
                 None => println!("[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container."),
             }

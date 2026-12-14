@@ -569,6 +569,7 @@
   "sgw.restart.dev_setup_failed": "dev の setup が最後まで動きませんでした。dev の sgw-agent は古いサイドカーを並べたままかもしれません: sgw refresh",
   "sgw.recreate.dev_setup_failed": "dev の setup が最後まで動きませんでした。dev が古いゲートウェイを向いたままかもしれません。sgw refresh（または dev コンテナの再起動）を実行してください",
   "sgw.recreate.left_locked": "ストアは施錠したままです。解錠は: sgw unlock",
+  "sgw.signing.waits_for_unlock": "ストアは施錠したままです。dev の setup はこのまま動きますが、署名鍵の {key} を読めないため、dev のコミットは署名されません。sgw unlock のあと sgw refresh を実行してください",
   "sgw.recreate.unlock_failed": "ゲートウェイは作り直しましたが、自動の解錠に失敗しました。解錠は: sgw unlock",
   "sgw.recreate.sidecar_no_service": "relay.sidecars.{name}: compose にサービス {service} がないため、何も起動していません",
   "sgw.recreate.sidecars_failed": "サイドカーのサービス（{services}）を起動できませんでした。ゲートウェイの作り直しは済んでいます。上の出力を見てください",

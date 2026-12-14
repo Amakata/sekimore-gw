@@ -480,7 +480,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 println!("{}", crate::i18n::t("sgw.config.gateway_too"));
                 sides.gateway = true;
             }
-            let rc = ops::recreate(&docker, &proj.name(), no_unlock, no_tty, sides)?;
+            let rc = ops::recreate(&docker, &proj, no_unlock, no_tty, sides)?;
             let rc = rc.max(gate.after(&hash, "sgw recreate"));
             // #841: a removed plugin's socket volume, once no container mounts it
             if sides.sidecars {
@@ -514,13 +514,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
                 sides.gateway = true;
             }
             // #842: a new configuration can change the sidecars dev's sgw-agent saved at setup
-            let rc = ops::restart(
-                &docker,
-                &proj.name(),
-                no_tty,
-                sides,
-                gate.config_changed.get(),
-            )?;
+            let rc = ops::restart(&docker, &proj, no_tty, sides, gate.config_changed.get())?;
             Ok(rc.max(gate.after(&hash, "sgw restart")))
         }
         Logs { tail } => ops::logs(&docker, tail),

@@ -1554,7 +1554,7 @@ fn recreate_names_every_compose_file_the_container_was_created_with() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("the store was left locked"), "{stdout}");
     // #274: the running dev container (the fake docker lists one) is pointed at the new
-    // gateway by the setup, before the unlock and whatever --no-unlock says
+    // gateway by the setup, whatever --no-unlock says (#881: after the unlock, when there is one)
     let setup = log
         .lines()
         .position(|l| l.starts_with("exec -i -u vscode cid123 sh -c set -e"))
@@ -13174,6 +13174,91 @@ fn restart_with_a_new_configuration_runs_dev_s_setup_again() {
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert!(!stdout.contains("== dev:"), "{stdout}");
     assert!(!setup(&log(&f)), "{}", log(&f));
+}
+
+const CFG_SIGNING: &str = "allow_domains:\n  - a.example.com\nrelay:\n  signing_key:\n    fingerprint: \"{signing_key}\"\n  project:\n    name: proj\n    repos: [{ name: Org/App, mode: read-write }]\n";
+const SIGNING_WAITS: &str = "the store is still locked: dev's setup runs now, and cannot read the signing key's {signing_key}, so dev's commits are not signed until you run sgw unlock, then sgw refresh";
+
+/// `restart --approve-config` on a new configuration with a per-person signing key, the store
+/// locked as a restarted gateway's is: the output and the fake's log.
+fn restart_signing_on_a_locked_store(
+    passphrase_dir: &dyn Fn(&Fixture) -> PathBuf,
+) -> (String, String) {
+    let f = fixture();
+    let out = config_cmd(&f, &["restart"], CFG_SIGNING).output().unwrap();
+    let sha = approve_config_arg(&text(&out).1);
+    fresh_log(&f);
+    let out = config_cmd(&f, &["restart", "--approve-config", &sha], CFG_SIGNING)
+        // dev's setup is a `docker exec -i`: the fake reads stdin until it closes
+        .stdin(std::process::Stdio::null())
+        .env("FAKE_STORE", "locked")
+        .env("SGW_PASSPHRASE_DIR", passphrase_dir(&f))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    (stdout, log(&f))
+}
+
+/// #881: `restart` on a new configuration whose signing key is `{signing_key}`, with the store
+/// locked: the store is unlocked before dev's setup runs, so the setup can read the key; with
+/// no passphrase to unlock it, the setup still runs, after a line saying signing waits for
+/// `sgw unlock`.
+#[test]
+fn restart_unlocks_the_store_before_dev_s_setup() {
+    let (stdout, log) = restart_signing_on_a_locked_store(&|f| stored_passphrase(f));
+    let unlocked = position(&log, " sekimore-relay unlock --stdin\n");
+    let setup = position(&log, "sgw-agent setup");
+    assert!(unlocked < setup, "the unlock comes first: {log}");
+    assert!(!stdout.contains(SIGNING_WAITS), "{stdout}");
+    let unlocking = position(&stdout, "unlocking from ");
+    let heading = position(&stdout, "== dev: running dev's setup again");
+    assert!(unlocking < heading, "{stdout}");
+
+    let (stdout, log) = restart_signing_on_a_locked_store(&|f| f.project.join("nowhere"));
+    assert!(!log.contains(" sekimore-relay unlock"), "{log}");
+    assert!(
+        log.contains("sgw-agent setup"),
+        "the setup still runs: {log}"
+    );
+    let waits = position(&stdout, SIGNING_WAITS);
+    let heading = position(&stdout, "== dev: running dev's setup again");
+    assert!(waits < heading, "{stdout}");
+}
+
+/// #881: `recreate` opens the store before dev's setup too; `--no-unlock` still runs the setup
+/// (#274: it points dev at the new gateway), after saying signing waits for the unlock.
+#[test]
+fn recreate_unlocks_the_store_before_dev_s_setup() {
+    let f = fixture();
+    let dir = f.project.join(".devcontainer/config");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yml"), CFG_SIGNING).unwrap();
+    let out = sgw(&f, &["recreate"])
+        .stdin(std::process::Stdio::null())
+        .env("FAKE_STORE", "locked")
+        .env("SGW_PASSPHRASE_DIR", stored_passphrase(&f))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    let first = log(&f);
+    let unlocked = position(&first, " sekimore-relay unlock --stdin\n");
+    let setup = position(&first, "sgw-agent setup");
+    assert!(unlocked < setup, "{first}");
+    assert!(!stdout.contains(SIGNING_WAITS), "{stdout}");
+
+    fresh_log(&f);
+    let out = sgw(&f, &["recreate", "--no-unlock"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(log(&f).contains("sgw-agent setup"), "{}", log(&f));
+    let waits = position(&stdout, SIGNING_WAITS);
+    let heading = position(&stdout, "== dev: pointing the running dev container");
+    assert!(waits < heading, "{stdout}");
 }
 
 /// #842: `restart` on a new configuration waits for the gateway to answer before dev's setup

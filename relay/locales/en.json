@@ -569,6 +569,7 @@
   "sgw.restart.dev_setup_failed": "the setup in dev did not finish; dev's sgw-agent may still list the old sidecars: sgw refresh",
   "sgw.recreate.dev_setup_failed": "the setup in dev did not finish; dev may still name the old gateway. Run: sgw refresh (or restart the dev container)",
   "sgw.recreate.left_locked": "the store was left locked. Unlock it with: sgw unlock",
+  "sgw.signing.waits_for_unlock": "the store is still locked: dev's setup runs now, and cannot read the signing key's {key}, so dev's commits are not signed until you run sgw unlock, then sgw refresh",
   "sgw.recreate.unlock_failed": "the gateway was recreated, but the automatic unlock failed. Unlock it with: sgw unlock",
   "sgw.recreate.sidecar_no_service": "relay.sidecars.{name}: the compose declares no service {service}, so nothing was started for it",
   "sgw.recreate.sidecars_failed": "starting the sidecars' services ({services}) failed; the gateway itself was recreated. See the lines above",

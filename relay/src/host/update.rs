@@ -2265,7 +2265,7 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 remain.push(t("sgw.update.r_recreate"));
             } else if let Some(hash) = held {
                 let both = super::docker::Sides::from_flags(false, false);
-                let done = super::ops::recreate(docker, &project.name(), false, false, both);
+                let done = super::ops::recreate(docker, project, false, false, both);
                 if gate.after(&hash, "sgw recreate") != 0 {
                     remain.push(t("sgw.update.r_verify"));
                 }

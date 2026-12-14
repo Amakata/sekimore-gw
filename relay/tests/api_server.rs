@@ -5209,6 +5209,8 @@ async fn signing_owner_takes_the_dev_users_uid() {
     };
     let (code, resp) = post(f.addr, "/signing/owner", Some(&f.token), &dev).await;
     assert_eq!(code, 200, "{resp:?}");
+    // #881: and the state, which dev's setup reads to say nothing of an owner
+    assert_eq!(resp.signing.as_ref().map(|s| s.state.as_str()), Some("off"));
     assert!(resp.message.unwrap_or_default().contains("no signing key"));
     let (code, _) = post(f.addr, "/signing/owner", None, &dev).await;
     assert_eq!(code, 401, "a project token is still required");

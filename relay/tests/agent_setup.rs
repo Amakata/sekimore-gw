@@ -1509,7 +1509,8 @@ async fn dev_signs_with_the_hosts_key_through_the_socket_and_with_nothing_else()
 }
 
 /// The host agent does not hold the configured key when dev asks: `/bootstrap` names no socket,
-/// which reads the same as a gateway without `relay.signing_key`.
+/// but `/signing/owner` does (#881), so setup says the key is missing from the host's agent —
+/// not that config.yml lacks one — and a setup that keeps its token signs once it is added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_configured_key_the_host_has_not_added_is_no_signing_key() {
     let Some(host) = host_agent() else { return };
@@ -1531,15 +1532,21 @@ async fn a_configured_key_the_host_has_not_added_is_no_signing_key() {
     let b = bench();
     let (code, out, err) = setup(&b, f.addr.port(), webui).await;
     assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
-    assert!(out.contains(NO_KEY_WARNING), "{out}");
+    assert!(
+        out.contains(&format!(
+            "[agent] relay: WARNING: the gateway's signing socket holds no key ({}).\n[agent] relay:   The operator has to ssh-add it on the host. Commits will NOT be signed.\n",
+            host_fingerprint(&host)
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(NO_KEY_WARNING), "{out}");
     assert!(!b.home.join(".ssh/sekimore/signing_ed25519").exists());
     assert_eq!(git_get(&b.home, "user.signingkey"), "");
     assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
     assert!(!commit_is_signed(&b));
 
     // The operator adds the key on the host. A start that keeps its token does not ask
-    // /bootstrap again, so it does not learn of the socket: the hint names Rebuild Container,
-    // which starts dev without the env file
+    // /bootstrap again; #881: it asks /signing/owner, which names the socket now
     host.ssh_add(&[host.key.to_str().unwrap()]);
     let (code, out, err) = setup(&b, f.addr.port(), webui).await;
     assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
@@ -1547,16 +1554,76 @@ async fn a_configured_key_the_host_has_not_added_is_no_signing_key() {
         out.contains("existing project token is still valid"),
         "{out}"
     );
-    assert!(out.contains(NO_KEY_WARNING), "{out}");
-    std::fs::remove_file(&b.env_file).unwrap();
-    let (code, out, err) = setup(&b, f.addr.port(), webui).await;
-    assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
     assert!(
         out.contains("[agent] relay: commits are signed through the gateway's filtered agent"),
         "{out}"
     );
     assert_eq!(git_get(&b.home, "commit.gpgsign"), "true");
     assert!(commit_is_signed(&b));
+}
+
+/// #881: `/signing/owner` says whose the socket is against the uid dev reported: dev's user when
+/// it follows (or is fixed to the same uid), and a warning naming both uids and socket_uid when
+/// config.yml fixes it to another — git in dev, not root, cannot open it then. The state comes
+/// with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_owner_says_whose_the_socket_is_against_dev_s_uid() {
+    let Some(host) = host_agent() else { return };
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    // fixed (socket_uid) to the uid the test runs as
+    let signing = filtered_socket(&host);
+    let me = signing.socket_uid();
+    let listener = signing.bind().unwrap();
+    tokio::spawn(signing.clone().run(listener));
+    let f = start_api_signing(
+        project_case_a(&["pr:create"]),
+        BootstrapMode::Auto,
+        true,
+        vec![board(TEST_BOARD_NUMBER, TEST_BOARD)],
+        None,
+        Forge::BuiltIn,
+        |_| Default::default(),
+        Some(signing),
+    )
+    .await;
+    let owner = |uid: u32| {
+        let addr = f.addr;
+        let token = f.token.clone();
+        async move {
+            let req = sekimore_relay::api::types::ApiRequest {
+                uid: Some(uid),
+                ..Default::default()
+            };
+            let (code, resp) = post(addr, "/signing/owner", Some(&token), &req).await;
+            assert_eq!(code, 200, "{resp:?}");
+            resp
+        }
+    };
+    let resp = owner(me).await;
+    assert_eq!(
+        resp.message.as_deref(),
+        Some(format!("the signing socket belongs to dev's user (uid {me})").as_str())
+    );
+    let report = resp.signing.unwrap();
+    assert_eq!(report.state, "ready");
+    assert_eq!(report.signing.unwrap().fingerprint, host_fingerprint(&host));
+
+    let resp = owner(me + 1).await;
+    assert_eq!(
+        resp.message.as_deref(),
+        Some(format!(
+            "WARNING: the signing socket belongs to uid {me}, as relay.signing_key.socket_uid in config.yml sets it, and dev's user is uid {}: git in dev cannot open it, and commits will not sign. On the host, take socket_uid out of config.yml (the socket then follows dev's user) and sgw restart",
+            me + 1
+        ).as_str())
+    );
+
+    // the host's agent loses the key: the socket and the fingerprint, and why
+    host.ssh_add(&["-D"]);
+    let report = owner(me).await.signing.unwrap();
+    assert_eq!(report.state, "not_in_agent");
+    assert_eq!(report.fingerprint, Some(host_fingerprint(&host)));
+    assert!(report.socket.is_some() && report.signing.is_none());
+    assert!(report.problem.unwrap().contains("ssh-add"));
 }
 
 /// `ssh-keygen -lf` of the host's signing key.
@@ -1641,6 +1708,116 @@ fn set_var(vars: &sekimore_relay::vars::Vars, state: sekimore_relay::vars::State
     )]));
 }
 
+/// #881: `fingerprint: "{signing_key}"`, and dev's setup run again with the token it kept — as
+/// `sgw restart` and `sgw refresh` run it — on a gateway whose store is locked, then unlocked,
+/// then holds no value, a malformed one, and a good one whose key the host's agent lacks. Each
+/// is said in its own words; only the last asks for ssh-add. The setup after the unlock signs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setup_that_keeps_its_token_says_why_a_per_person_key_does_not_sign() {
+    use sekimore_relay::vars::State;
+    let Some(host) = host_agent() else { return };
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    let fp = host_fingerprint(&host);
+    let vars = sekimore_relay::vars::Vars::new();
+    let f = gateway_from_config(&host, "{signing_key}", "", &vars).await;
+    let webui = fake_webui(Arc::new(AtomicBool::new(false))).await;
+    let b = bench();
+    let ssh_add = "ssh-add";
+    let refresh = "[agent] relay:   Then, on the host: sgw refresh.\n";
+    let no_key =
+        "[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.\n";
+    let run = || async {
+        let (code, out, err) = setup(&b, f.addr.port(), webui).await;
+        assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
+        out
+    };
+
+    // ---- signing, as before the restart ----
+    set_var(&vars, State::Set(fp.clone()));
+    let out = run().await;
+    assert!(
+        out.contains("[agent] relay: commits are signed through the gateway's filtered agent"),
+        "{out}"
+    );
+
+    // ---- the gateway restarted: the store is locked. The token is kept ----
+    set_var(&vars, State::Locked);
+    let out = run().await;
+    assert!(
+        out.contains("existing project token is still valid"),
+        "{out}"
+    );
+    let locked = "{signing_key} is in the secret store, which is locked; the operator unlocks it on the host running docker: sgw unlock";
+    assert!(
+        out.contains(&format!("{no_key}[agent] relay:   {locked}.\n{refresh}")),
+        "{out}"
+    );
+    assert!(!out.contains(ssh_add), "{out}");
+    assert!(!out.contains("holds no key"), "{out}");
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "false");
+    assert!(!text(&b.env_file).contains("SSH_AUTH_SOCK="));
+    assert!(!commit_is_signed(&b));
+
+    // ---- unlocked: the next setup, keeping its token, signs again ----
+    set_var(&vars, State::Set(fp.clone()));
+    let out = run().await;
+    assert!(
+        out.contains("existing project token is still valid"),
+        "{out}"
+    );
+    assert!(
+        out.contains("[agent] relay: commits are signed through the gateway's filtered agent"),
+        "{out}"
+    );
+    assert!(!out.contains("WARNING"), "{out}");
+    assert_eq!(git_get(&b.home, "commit.gpgsign"), "true");
+    assert!(commit_is_signed(&b));
+
+    // ---- unset ----
+    set_var(&vars, State::Missing);
+    let out = run().await;
+    let unset = "{signing_key} has no value in the secret store; the operator sets it on the host running docker: sgw var set signing_key (or sgw login, which asks for every missing one)";
+    assert!(
+        out.contains(&format!("{no_key}[agent] relay:   {unset}.\n{refresh}")),
+        "{out}"
+    );
+    assert!(!out.contains(ssh_add), "{out}");
+    assert!(!commit_is_signed(&b));
+
+    // ---- malformed: the value is not said back ----
+    set_var(&vars, State::Set(format!("{fp} trailing words")));
+    let out = run().await;
+    let malformed = "the value of {signing_key} is not a key fingerprint: it must be the SHA256:… that `ssh-keygen -lf <key>.pub` prints, and nothing else; fix it on the host running docker: sgw var set signing_key";
+    assert!(
+        out.contains(&format!("{no_key}[agent] relay:   {malformed}.\n{refresh}")),
+        "{out}"
+    );
+    assert!(!out.contains("trailing words"), "{out}");
+    assert!(!out.contains(ssh_add), "{out}");
+    assert!(!commit_is_signed(&b));
+
+    // ---- the value is good, and the host's agent lacks the key: only now ssh-add ----
+    set_var(&vars, State::Set(fp.clone()));
+    host.ssh_add(&["-D"]);
+    let out = run().await;
+    assert!(
+        out.contains(&format!(
+            "[agent] relay: WARNING: the gateway's signing socket holds no key ({fp}).\n[agent] relay:   The operator has to ssh-add it on the host. Commits will NOT be signed.\n"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(no_key), "{out}");
+    assert!(!commit_is_signed(&b));
+    // and added back, the next setup signs without a new token
+    host.ssh_add(&[host.key.to_str().unwrap()]);
+    let out = run().await;
+    assert!(
+        out.contains("[agent] relay: commits are signed through the gateway's filtered agent"),
+        "{out}"
+    );
+    assert!(commit_is_signed(&b));
+}
+
 /// #859, #858: `fingerprint: "{signing_key}"`. With a value, whoami says the key is ok on a project
 /// that does not require signing, and dev signs; unset or malformed, whoami and setup say which
 /// value to set and how, never the value, and dev does not sign.
@@ -1685,7 +1862,7 @@ async fn a_per_person_signing_key_is_reported_set_unset_or_malformed_at_whoami_a
     assert_eq!(code, 0, "stdout: {out}\nstderr: {err}");
     assert!(
         out.contains(&format!(
-            "[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.\n[agent] relay:   {unset}.\n[agent] relay:   Then Rebuild Container.\n"
+            "[agent] relay: WARNING: the gateway offers no signing key. Commits will NOT be signed.\n[agent] relay:   {unset}.\n[agent] relay:   Then, on the host: sgw refresh.\n"
         )),
         "{out}"
     );
