@@ -11,6 +11,22 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2（2026-12-14）
+
+0.3.1 と 0.2.x 以後の 0.3 系列のリリース。0.3.2-beta.18 の版番号を正式なものにしたもので、各段階の変更は下のベータの節にある。0.3.1 または 0.2.x から上げるときは UPGRADING の 0.3.2 に従う: `sgw update --migrate`、`--migrate --apply`、`sgw update --apply --force`、Rebuild Container の順。
+
+### Security
+
+- `config.yml` は要求になった: ゲートウェイはホストで `sgw restart` により承認された設定だけを動かし、それまでドメインを一つも許さない (#797)
+- ホスト側の保護: 隔離を弱める compose の設定はホストの承認が要り、ホストの記録は署名付きの件数を持つ (#820)
+
+### Enhancement
+
+- プラグイン: `sgw plugin install` が組み込みの Jira・Confluence・Redmine サイドカーを `sgw` が持つ compose ファイルから動かす。同じ種類を複数置くこともできる (#817)
+- 人ごとの署名鍵: `relay.signing_key.fingerprint` が `"{signing_key}"` を取り、`sgw var set signing_key` で設定する。`sgw-agent whoami` が署名の状態を示す (#859)
+- `sgw github <command>`: GitHub のコマンドは種類の名前の下に置かれ、`sgw-agent` も同じ。トップレベルの形は非推奨で 0.4.0 で消える (#837)
+- `sgw update --migrate` は 0.3.1 や 0.2 のプロジェクト自身の変更を `compose.local.yml` に移し、`--migrate --apply` が書く。衝突には `--take-mine` で自分の値を残せる (#874)
+
 ## 0.3.2-beta.18（2026-12-14）
 
 0.3 系列のプレリリース。`sgw restart` と `sgw recreate` が dev のセットアップの前に store を開け、セットアップは署名鍵が署名しない理由を示す。更新で変えるものはない。

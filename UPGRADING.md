@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.18 -->
+<!-- reviewed-up-to: 0.3.2 -->
 # Upgrading: the changes each release requires
 
 *[日本語版](UPGRADING.ja.md)*
@@ -75,6 +75,9 @@ For what changed in each release, see the [changelog](CHANGELOG.md).
 | 0.3.2-beta.11 | [0.3.2-beta.12](#032-beta12-the-host-record-carries-a-count-and-plugins-carry-their-own-rules-prerelease), **everyone: reinstall `sgw`, update, Rebuild; a first start refused for an unrecorded name: `sgw init --reuse-volumes`** |
 | 0.3.2-beta.12 | [0.3.2-beta.13](#032-beta13-lists-page-to-the-end-and-sub-issues-prerelease), **everyone: reinstall `sgw`, update, Rebuild; new CLI flags need the beta.13 gateway** |
 | 0.3.2-beta.13 | [0.3.2-beta.14](#032-beta14-an-unknown-action-in-a-project-wide-sidecar-key-is-refused-prerelease), **only if `relay.project.permissions` names a sidecar action that does not exist: run `sgw check` first** |
+| 0.3.2-beta.14 – 0.3.2-beta.17 | Nothing: `sgw update --apply` (they are in the 0.3.2 section below) |
+| 0.3.2-beta.18 | Nothing: 0.3.2 is 0.3.2-beta.18 with its final version number. `sgw update --apply` |
+| 0.3.1, or 0.2.x moving to 0.3.2 | [0.3.2](#032-from-031-or-02x), **everyone: `sgw update --migrate`, then `--migrate --apply` (`--take-mine` when asked), then `sgw update --apply --force`, then Rebuild Container** |
 
 Independently of the gateway version, a project created before base 0.2.20 must move to
 `.devcontainer/sgw/` once, by hand. See
@@ -1650,3 +1653,25 @@ Also from this version:
 ## 0.3.2-beta.14 an unknown action in a project-wide sidecar key is refused (prerelease)
 
 Before you upgrade, run `sgw check`. A key in `relay.project.permissions` `allow` or `deny` that names a sidecar's resource with an action its kind does not have (`jira:raed`, `jira:attachments`) is now refused when the configuration loads, with the list of valid actions. Until now it was accepted and denied nothing. `sgw restart` refuses such a request before it is approved. Correct the spelling in `config.yml`.
+
+## 0.3.2 from 0.3.1 or 0.2.x
+
+**Everyone coming from 0.3.1 or 0.2.x.** 0.3.2 is 0.3.2-beta.18 with its final version number; the sections 0.3.2-beta.7 to 0.3.2-beta.14 above hold the details of each change. What they add up to for a project:
+
+- sgw owns the template's files (`docker-compose.yml`, `docker-compose.relay.yml`, `Dockerfile`, `devcontainer.json`, `scripts/post-create.sh`); a project's own changes live in `compose.local.yml`, `Dockerfile.local`, `devcontainer.local.json` and `scripts/post-create.local.sh`
+- `config.yml` is a request: approve it once on the host (`sgw restart` on a terminal)
+- the host protects itself: `sgw` lives in `/usr/local/bin`, the host's records carry a count, and compose settings that weaken isolation are approved on the host
+- plugins (Jira, Confluence, Redmine) run from `docker-compose.plugins.yml`: `sgw plugin install`
+- `relay.signing_key.fingerprint` may be a per-person `"{signing_key}"`, set with `sgw var set signing_key`
+- the agent's GitHub commands are `sgw-agent github <command>`; the top-level form still works until 0.4.0
+
+In order. A 0.2.x project moves to 0.3 first ([From 0.2 to 0.3](#from-02-to-03): from 0.2.88, `sgw update --apply --to 0.3` installs the 0.3 `sgw`); then:
+
+1. Install the 0.3.2 `sgw` outside your home (`sgw self-update`, or the install line in the [README](README.md)) and check `sgw --version`
+2. `sgw update --migrate`: what moves into your own files, and what does not. Read the lines marked ⚠ (the gateway, networking, privileges)
+3. `sgw update --migrate --apply`: writes your files (`compose.local.yml` and the others) and takes your changes out of sgw's. A key you and sgw both changed is shown with the lines that keep yours: add `--take-mine <path>` to have them written. Run `--migrate` again while a file stays an edit
+4. `sgw update --apply --force`: sgw's files are 0.3.2's, and the pins move (`--force` because you moved your changes by hand or with `--migrate`)
+5. `sgw restart` on a terminal: approve `config.yml` and the compose settings; `sgw unlock` if the store is closed
+6. Rebuild Container, then `sgw verify`; commit the new files (`git add -A`)
+
+Use `sgw update --notes --since <your version>` to read the sections the move crosses. A 0.3.2-beta.N project needs none of this: `sgw update --apply`, then Rebuild Container.

@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.18 -->
+<!-- reviewed-up-to: 0.3.2 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
@@ -74,6 +74,9 @@
 | 0.3.2-beta.11 | 下の 0.3.2-beta.12。**全員: `sgw` を入れ直し、update して Rebuild する。名前の記録がなく最初の起動を断られたとき: `sgw init --reuse-volumes`** |
 | 0.3.2-beta.12 | 下の 0.3.2-beta.13。**全員: `sgw` を入れ直し、update して Rebuild する。新しい CLI のフラグは beta.13 のゲートウェイが要る** |
 | 0.3.2-beta.13 | 下の 0.3.2-beta.14。**`relay.project.permissions` に無いサイドカーの操作を書いているときだけ: 先に `sgw check` を実行する** |
+| 0.3.2-beta.14 – 0.3.2-beta.17 | なし。`sgw update --apply`（変更は下の 0.3.2 の節にある） |
+| 0.3.2-beta.18 | なし。0.3.2 は 0.3.2-beta.18 の版番号を正式なものにしただけ。`sgw update --apply` |
+| 0.3.1、または 0.2.x から 0.3.2 へ | 下の 0.3.2。**全員: `sgw update --migrate`、次に `--migrate --apply`（求められたら `--take-mine`）、次に `sgw update --apply --force`、最後に Rebuild Container** |
 
 ゲートウェイの版とは別に、base 0.2.20 より前に作ったプロジェクトは、一度だけ手作業で
 `.devcontainer/sgw/` に移行する必要があります。
@@ -1516,3 +1519,25 @@ sgw のサイドカーの変更すべて、ほかのサービスではプロジ�
 ## 0.3.2-beta.14 プロジェクト全体のサイドカーのキーに、無い操作を書くと断る（プレリリース）
 
 更新する前に `sgw check` を実行する。`relay.project.permissions` の `allow` / `deny` に、サイドカーの resource と、その種類に無い操作を組にしたキー（`jira:raed`、`jira:attachments`）を書くと、設定を読み込むときに断り、有効な操作の一覧を示す。これまでは受け付けて、何も拒否しなかった。`sgw restart` は、そうした要求を承認の前に断る。`config.yml` の綴りを直す。
+
+## 0.3.2 0.3.1 または 0.2.x から
+
+**0.3.1 または 0.2.x から上げる全員。** 0.3.2 は 0.3.2-beta.18 の版番号を正式なものにしたもの。各変更の詳細は上の 0.3.2-beta.7 から 0.3.2-beta.14 の節にある。プロジェクトにとってまとめると次のとおり。
+
+- 雛形のファイル（`docker-compose.yml`、`docker-compose.relay.yml`、`Dockerfile`、`devcontainer.json`、`scripts/post-create.sh`）は sgw のもの。プロジェクト自身の変更は `compose.local.yml`、`Dockerfile.local`、`devcontainer.local.json`、`scripts/post-create.local.sh` に置く
+- `config.yml` は要求: ホストで一度承認する（端末で `sgw restart`）
+- ホストが自分を守る: `sgw` は `/usr/local/bin` に置き、ホストの記録は件数を持ち、隔離を弱める compose の設定はホストで承認する
+- プラグイン（Jira・Confluence・Redmine）は `docker-compose.plugins.yml` から動く: `sgw plugin install`
+- `relay.signing_key.fingerprint` は人ごとの `"{signing_key}"` にでき、`sgw var set signing_key` で設定する
+- エージェントの GitHub コマンドは `sgw-agent github <command>`。トップレベルの形は 0.4.0 まで使える
+
+手順。0.2.x のプロジェクトは先に 0.3 へ移す（上の「0.2 から 0.3 へ」。0.2.88 からは `sgw update --apply --to 0.3` が 0.3 の `sgw` を入れる）。そのあと:
+
+1. 0.3.2 の `sgw` をホームの外に入れ（`sgw self-update`、または [README](README.ja.md) の install の行）、`sgw --version` で確かめる
+2. `sgw update --migrate`: 自分のファイルに何が移り、何が移らないか。⚠（ゲートウェイ、ネットワーク、権限）の行を読む
+3. `sgw update --migrate --apply`: 自分のファイル（`compose.local.yml` など）を書き、変更を sgw のファイルから外す。あなたと sgw の両方が変えたキーは、あなたの値を残す行つきで示される。書くには `--take-mine <path>` を足す。ファイルが編集のまま残るあいだは `--migrate` をもう一度実行する
+4. `sgw update --apply --force`: sgw のファイルが 0.3.2 のものになり、pin が動く（変更を手や `--migrate` で移したので `--force`）
+5. 端末で `sgw restart`: `config.yml` と compose の設定を承認する。store が閉じていれば `sgw unlock`
+6. Rebuild Container、そして `sgw verify`。新しいファイルをコミットする（`git add -A`）
+
+移行が通る節は `sgw update --notes --since <今の版>` で読める。0.3.2-beta.N のプロジェクトはどれも要らない: `sgw update --apply`、そして Rebuild Container。
