@@ -65,10 +65,10 @@ dev コンテナから外に出る道はゲートウェイだけです。
    privileged の dev コンテナは共有されたフォルダをどれでもマウントできるので、`/Users` があるとホーム全体を
    読み書きできる（[理由](docs/template.ja.md#docker-desktop-の-file-sharing-を絞る)）。設定は Docker Desktop の
    もので、すべてのコンテナに効く。ホームを含むあいだ `sgw verify` が警告する
-3. 自分のリポジトリに雛形を書く（新しいディレクトリなら `sgw init --devcontainer my-project`）:
+3. 自分のリポジトリに雛形を書く（新しいディレクトリなら `sgw init my-project`）:
    ```bash
    cd your-project
-   sgw init --devcontainer
+   sgw init
    ```
 4. 最小限を埋める。`.devcontainer/.env`: `GIT_AUTHOR_NAME`、`GIT_AUTHOR_EMAIL`（COMMITTER も同じ）、
    プロジェクトの名前 `DEVCONTAINER_ID` は `sgw init` がディレクトリ名（または `--name`）から書く。このホストで一意にする。

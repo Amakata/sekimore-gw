@@ -2,7 +2,7 @@
 
 *[日本語版](template.ja.md)*
 
-The files `sgw init --devcontainer` writes: a dev container built on `sgw-devcontainer-base`,
+The files `sgw init` writes: a dev container built on `sgw-devcontainer-base`,
 behind `sekimore-gw`. They live in
 [relay/templates/devcontainer/](../relay/templates/devcontainer/), the readable copy; `sgw`
 carries the same files, byte for byte. Do not copy them by hand.

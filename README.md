@@ -68,10 +68,10 @@ You need:
    restart. A privileged dev container can mount any shared folder, so with `/Users` there it
    reads and writes your whole home ([why](docs/template.md#narrow-docker-desktops-file-sharing)).
    The setting is Docker Desktop's, for every container; `sgw verify` warns while it holds your home
-3. Write the template into your repository (a new directory: `sgw init --devcontainer my-project`):
+3. Write the template into your repository (a new directory: `sgw init my-project`):
    ```bash
    cd your-project
-   sgw init --devcontainer
+   sgw init
    ```
 4. Fill in the minimum. `.devcontainer/.env`: `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL` (and the
    committer pair). `DEVCONTAINER_ID`, the project's name, is set by `sgw init` from the directory's name
