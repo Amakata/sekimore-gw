@@ -66,8 +66,9 @@ dev コンテナは `privileged`（Docker in Docker）で動き、ホストに�
    ```bash
    curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2/install.sh | sh -s -- --version 0.3.2
    ```
-   リリースを名指しする。0.3 の安定版が出るまで、`releases/latest/` が配るのは 0.2 のスクリプトで、
-   `~/.local/bin` に入れてしまう。`~/.local/bin` に古い `sgw` があれば、入れたあとで消す（スクリプトが示す）。
+   上のようにリリースを名指しする。`releases/latest/` が配るのは最新の安定版（いまは 0.3.2）のスクリプトで、
+   名指しすれば版が勝手に動かない。`~/.local/bin` に古い `sgw`（0.2 のスクリプトはそこに入れた）があれば、
+   入れたあとで消す（スクリプトが示す）。
 2. Docker Desktop（macOS）: Settings → Resources → File sharing から `/Users` を外し、プロジェクトの
    あるフォルダだけを足して（`/private`、`/tmp`、`/var/folders` は残してよい）Apply & restart する。
    privileged の dev コンテナは共有されたフォルダをどれでもマウントできるので、`/Users` があるとホーム全体を
