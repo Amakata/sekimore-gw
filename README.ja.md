@@ -64,7 +64,7 @@ dev コンテナは `privileged`（Docker in Docker）で動き、ホストに�
    （[理由](docs/template.ja.md#sgw-はホームの外に置く)）。スクリプトはリリースが公開する sha256 を照合する。
    手で入れるなら [Releases](https://github.com/Amakata/sekimore-gw/releases) に同じアーカイブがある:
    ```bash
-   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.16/install.sh | sh -s -- --version 0.3.2-beta.16
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2-beta.17/install.sh | sh -s -- --version 0.3.2-beta.17
    ```
    リリースを名指しする。0.3 の安定版が出るまで、`releases/latest/` が配るのは 0.2 のスクリプトで、
    `~/.local/bin` に入れてしまう。`~/.local/bin` に古い `sgw` があれば、入れたあとで消す（スクリプトが示す）。
