@@ -211,6 +211,8 @@ macro_rules! passthrough {
                 migrate: bool,
                 #[arg(long, requires = "migrate", help = t("sgw.cmd.update.show"))]
                 show: bool,
+                #[arg(long = "take-mine", value_name = "PATH", requires = "migrate", help = t("sgw.cmd.update.take_mine"))]
+                take_mine: Vec<String>,
                 #[arg(long, help = t("sgw.cmd.update.yes"))]
                 yes: bool,
                 #[arg(long, help = t("sgw.cmd.update.force"))]
@@ -604,6 +606,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             owned,
             migrate,
             show,
+            take_mine,
             yes,
             force,
             accept_local,
@@ -616,7 +619,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             use super::update::{Mode, Options, To};
             // #741: the project's edits to sgw's files, into its own files
             if migrate {
-                return super::migrate::run(&docker, &proj, apply, show);
+                return super::migrate::run(&docker, &proj, apply, show, &take_mine);
             }
             let since = since.map(|s| s.strip_prefix('v').unwrap_or(&s).to_string());
             if let Some(s) = since

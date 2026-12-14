@@ -1362,7 +1362,9 @@ sgw はそれを書かない（[docs/template.ja.md](docs/template.ja.md#自分�
 1. `sgw update --migrate`: 何がどこへ移るかと、移したあとのファイル。プロジェクトが受け取った雛形と比べる。
    ⚠ の行（ゲートウェイ・ネットワーク・権限）と「移さない」ものを読む
 2. `sgw update --migrate --apply`: `docker compose config` で設定が同じことを確かめてから、それらと移し元の sgw の
-   ファイルを書く。移さないと示したものは手で移す（または残さない）。イメージのタグや Debian だけの違いは編集とみなさない
+   ファイルを書く。あなたも sgw も変えたキーは、あなたの値を残す行と一緒に示す。`--take-mine <パス>` を足すとその行を書く。
+   docker-compose.yml が編集のまま残るあいだ、Dockerfile は待ち、ほかのファイルは移る。移せたら `--migrate` をもう一度
+   実行する（`sgw update --apply --force` は Dockerfile の変更を消す）。移さないと示したものは手で移す（または残さない）。イメージのタグや Debian だけの違いは編集とみなさない
 3. `sgw update --apply`（手で移したものがあれば `--force`）: sgw のファイルがこの版のものになり、
    `compose.local.yml` があり、devcontainer.json がそれを挙げる
 4. Rebuild Container、そのあと `sgw verify`。新しいファイルをコミットする

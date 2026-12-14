@@ -504,6 +504,7 @@ written without `--apply`.
 sgw update --migrate            # what moves, and a line for each file
 sgw update --migrate --show     # the same, and the files in full
 sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild Container, commit
+sgw update --migrate --take-mine services.sekimore-gw.ports   # a key you and sgw both changed: keep yours
 ```
 
 - compose: what you added or changed goes to `compose.local.yml`; a list you changed otherwise
@@ -515,8 +516,11 @@ sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild C
   own (`SEKIMORE_*`) that this version's file no longer has goes with sgw's file. An
   existing `compose.local.yml` keeps its own; one of these written there with a tag
   (`!override`) stops `--apply`. ⚠ marks the gateway, networking and privileges. What sgw changed since your
-  template is not yours and is not moved; a change you made as sgw did is listed as this version's. A key you and sgw both changed is listed, and that file
-  is not moved: move it by hand. Without a record that matches, nothing of the file is moved
+  template is not yours and is not moved; a change you made as sgw did is listed as this version's. A key you and sgw both changed is listed with the lines
+  of `compose.local.yml` that keep yours, and that file is not moved; `--take-mine <path>` (the
+  path as listed, repeated for more) writes those lines and moves the file. The gateway's port
+  moved within this host's loopback, on both sides, is not marked ⚠ (#785). Without a record
+  that matches, nothing of the file is moved
 - `--apply` first runs `docker compose config` on your files and on the template you were given
   under the new `compose.local.yml`, and writes nothing unless the settings are the same (the
   Dockerfile dev is built from aside, when it moves, and what is listed as not moved). It then writes your files, and sgw's files
@@ -528,7 +532,11 @@ sgw update --migrate --apply    # write them; then sgw update --apply, Rebuild C
   `sgw update --apply --force` writes devcontainer.json without it, so its services are gone from
   the stack: move them into `compose.local.yml` first
 - Dockerfile: the whole file goes to `Dockerfile.local` on `FROM ${SGW_BASE}`, selected in
-  `compose.local.yml`
+  `compose.local.yml`. `SGW_BASE` is in this version's docker-compose.yml, so while that file
+  is not moved the Dockerfile waits, and the other files move: run `--migrate` again once it is
+- a file it cannot read, a `Dockerfile.local` already there, or an `environment`, `labels` or
+  `annotations` that `compose.local.yml` has with a tag (`!override`) stops `--apply` for every
+  file
 - post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed
 - the samples and the Squid template: listed, with where the change belongs
 

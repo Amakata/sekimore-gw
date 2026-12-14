@@ -12,6 +12,12 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## Unreleased
+
+### Fix
+
+- `sgw update --migrate`: a key you and sgw both changed is shown with the lines of `compose.local.yml` that keep yours, and `--take-mine <path>` writes them and moves the file; `--apply` checks with `docker compose config` that what it writes has your value. The gateway's port moved within this host's loopback on both sides is not marked ⚠. While docker-compose.yml is left an edit, the Dockerfile waits for it and the other files (devcontainer.local.json, post-create.local.sh) are written; what stops every file says so (#874)
+
 ## 0.3.2-beta.15 (2026-12-11)
 
 A prerelease of the 0.3 line. `relay.signing_key` takes a per-person fingerprint, and `sgw-agent whoami` shows the signing state. Nothing to change when you upgrade.

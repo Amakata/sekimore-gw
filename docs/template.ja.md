@@ -447,6 +447,7 @@ sgw update --apply    # 更新する
 sgw update --migrate            # 何が移るか、ファイルごとに 1 行
 sgw update --migrate --show     # それに加えて、ファイルの中身をすべて
 sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Rebuild Container、コミット
+sgw update --migrate --take-mine services.sekimore-gw.ports   # あなたも sgw も変えたキー: あなたの値を残す
 ```
 
 - compose: 足したもの・変えたものは `compose.local.yml` へ。足す以外の形で変えたリストはそこでまるごと置き換え
@@ -455,7 +456,7 @@ sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Reb
   （キーごと消したときも）は示すだけで移さない（sgw のファイルとともに戻る。`compose.local.yml` では sgw のリストの 1 項目を
   消せない）。この版のファイルにもう無い sgw 自身の変数（`SEKIMORE_*`）は sgw のファイルとともに消える。すでにある
   `compose.local.yml` の変数はそのまま残し、そこにタグ（`!override`）付きで書かれていれば `--apply` は止まる。⚠ はゲートウェイ・ネットワーク・権限。受け取った雛形のあとで sgw が
-  変えたものはあなたの変更ではないので移さない。あなたが sgw と同じに変えたものはこの版のものとして示す。あなたも sgw も変えたキーは示し、そのファイルは移さない（手で移す）。
+  変えたものはあなたの変更ではないので移さない。あなたが sgw と同じに変えたものはこの版のものとして示す。あなたも sgw も変えたキーは、あなたの値を残す `compose.local.yml` の行と一緒に示し、そのファイルは移さない。`--take-mine <パス>`（示したとおりのパス。複数あれば繰り返す）でその行を書き、ファイルを移す。ゲートウェイのポートを、どちらもこのホストのループバックのまま変えたものは ⚠ を付けない（#785）。
   記録が合わないときはそのファイルを移さない
 - `--apply` は先にあなたのファイルと、受け取った雛形に新しい `compose.local.yml` を重ねたもので `docker compose config`
   を実行し、設定が同じでなければ何も書かない（Dockerfile を移すときの dev の Dockerfile と、移さないと示したものは除く）。そのあとあなたの
@@ -464,7 +465,11 @@ sgw update --migrate --apply    # 書く。そのあと sgw update --apply、Reb
 - devcontainer.json: 足したもの・変えたものは `devcontainer.local.json` へ。削除と、そのファイルに書けない設定は示すだけで移さない
 - `dockerComposeFile` に足した自分の compose ファイルは示すだけで移さない。`sgw update --apply --force` はそれを含まない
   devcontainer.json を書くので、そのサービスはスタックから消える。先に `compose.local.yml` へ移す
-- Dockerfile: ファイル全体を `FROM ${SGW_BASE}` にして `Dockerfile.local` へ。`compose.local.yml` で選ぶ
+- Dockerfile: ファイル全体を `FROM ${SGW_BASE}` にして `Dockerfile.local` へ。`compose.local.yml` で選ぶ。`SGW_BASE` は
+  この版の docker-compose.yml にあるので、そのファイルを移さないあいだ Dockerfile は待ち、ほかのファイルは移る。移せたら
+  `--migrate` をもう一度実行する
+- 読めないファイル、すでにある `Dockerfile.local`、`compose.local.yml` にタグ（`!override`）付きで書かれた
+  `environment`・`labels`・`annotations` は、すべてのファイルの `--apply` を止める
 - post-create.sh: 末尾に足した手順は `post-create.local.sh` へ。ほかは示すだけ
 - 見本と Squid のテンプレート: 示すだけ。変更の置き場所も示す
 
