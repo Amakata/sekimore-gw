@@ -167,19 +167,57 @@ impl fmt::Display for VarError {
     }
 }
 
+impl VarError {
+    /// #881: one word for which case this is, so dev's setup can say the right thing: `locked`,
+    /// `unset`, `malformed`, or `unreadable` (the store answered with something else)
+    pub fn word(&self) -> &'static str {
+        match self {
+            VarError::Missing(_) => "unset",
+            VarError::Locked(_) => "locked",
+            VarError::Unavailable(..) => "unreadable",
+            VarError::Unfit(_) | VarError::Invalid(..) | VarError::NotFingerprint(_) => "malformed",
+        }
+    }
+}
+
 impl std::error::Error for VarError {}
 
 /// The values the config refers to, as last read. Shared by every clone.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Vars {
     cell: Arc<RwLock<HashMap<String, State>>>,
-    /// Wakes the refresher: the store changed (a set, a delete, a lock), read it now
+    /// Wakes the refresher: the store changed (a set, a delete, a lock, an unlock), read it now
     changed: Arc<tokio::sync::Notify>,
+    /// #881: the number of the refresher's reads that have started, and of the last one that
+    /// finished. `reread` waits for a read numbered after the ones under way when it asked: one
+    /// that started before the unlock would answer "locked" again
+    started: Arc<std::sync::atomic::AtomicU64>,
+    finished: Arc<tokio::sync::watch::Sender<u64>>,
+    /// #881: whether a refresher keeps these current; without one, nothing would answer `reread`
+    refreshed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for Vars {
+    fn default() -> Self {
+        Vars {
+            cell: Arc::default(),
+            changed: Arc::default(),
+            started: Arc::default(),
+            finished: Arc::new(tokio::sync::watch::channel(0).0),
+            refreshed: Arc::default(),
+        }
+    }
 }
 
 impl Vars {
     pub fn new() -> Self {
         Vars::default()
+    }
+
+    /// #881: the store was unlocked (or anything else changed it without a lock): read it now.
+    /// The values stand as they are until that read replaces them.
+    pub fn wake(&self) {
+        self.changed.notify_one();
     }
 
     /// What is known about `key`. One never read counts as missing.
@@ -213,6 +251,22 @@ impl Vars {
             }
         }
         self.changed.notify_one();
+    }
+
+    /// #881: read the store again now and wait for a read that starts after this call, at most
+    /// `within`. An unlock wakes the refresher itself (`wake`); this is the safety net for a
+    /// caller that must not be told "locked" by a read older than the unlock. Without a refresher
+    /// (a one-shot subcommand, which has just read the store) this returns at once.
+    pub async fn reread(&self, within: Duration) {
+        use std::sync::atomic::Ordering;
+        if !self.refreshed.load(Ordering::SeqCst) {
+            return;
+        }
+        // reads numbered up to `started` may have begun before the caller's moment
+        let want = self.started.load(Ordering::SeqCst) + 1;
+        let mut rx = self.finished.subscribe();
+        self.changed.notify_one();
+        let _ = tokio::time::timeout(within, rx.wait_for(|n| *n >= want)).await;
     }
 
     /// An ssh option with its references filled in, checked as the value fits an ssh option and
@@ -310,8 +364,14 @@ pub fn spawn_refresher(vars: Vars, keys: Vec<String>, source: SecretSource) {
     if keys.is_empty() {
         return;
     }
+    vars.refreshed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     tokio::spawn(async move {
         loop {
+            let n = vars
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
             let now = read(&keys, &source).await;
             let summary: Vec<String> = keys
                 .iter()
@@ -325,6 +385,7 @@ pub fn spawn_refresher(vars: Vars, keys: Vec<String>, source: SecretSource) {
             if vars.replace_all(now) {
                 log::info!("per-person values: {}", summary.join(", "));
             }
+            vars.finished.send_replace(n);
             tokio::select! {
                 _ = tokio::time::sleep(REFRESH) => {}
                 _ = vars.changed.notified() => {}
@@ -451,6 +512,50 @@ mod tests {
         let e = Vars::new().ssh_option("ProxyJump={bastion}").unwrap_err();
         assert_eq!(e, VarError::Missing("bastion".into()));
         assert!(e.to_string().contains("sgw var set bastion"));
+    }
+
+    /// #881: an unlock does not tell the values. `reread` has the refresher read the store now and
+    /// waits for it, so a value read as locked is back well inside the refresher's tick — the
+    /// moment `sgw restart` runs dev's setup after unlocking.
+    #[tokio::test]
+    async fn reread_sees_a_store_just_unlocked_without_waiting_for_the_tick() {
+        use crate::store::crypto::{Kdf, KdfParams, Secret};
+        let fp = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let pass = Secret::new(b"test".to_vec());
+        let mut s = crate::store::SecretStore::open_in_memory().unwrap();
+        s.initialise(
+            &pass,
+            Kdf::Argon2id,
+            KdfParams {
+                memory_kib: 8,
+                iterations: 1,
+                parallelism: 1,
+            },
+        )
+        .unwrap();
+        s.set(NAMESPACE, "signing_key", fp.as_bytes()).unwrap();
+        s.lock();
+        let store = Arc::new(tokio::sync::Mutex::new(s));
+        let vars = Vars::new();
+        spawn_refresher(
+            vars.clone(),
+            vec!["signing_key".into()],
+            SecretSource::InProcess(store.clone()),
+        );
+        vars.reread(Duration::from_secs(2)).await;
+        assert_eq!(
+            vars.fingerprint("signing_key"),
+            Err(VarError::Locked("signing_key".into()))
+        );
+        store.lock().await.unlock(&pass).unwrap();
+        let started = std::time::Instant::now();
+        vars.reread(Duration::from_secs(4)).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(vars.fingerprint("signing_key"), Ok(fp.to_string()));
     }
 
     #[test]

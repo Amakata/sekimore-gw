@@ -249,6 +249,9 @@ pub struct SigningAgent {
     last_missing_audit: Mutex<Option<Instant>>,
 }
 
+/// #881: how long `state` waits for the store to be read again when a `{name}` reads as locked.
+const STORE_REREAD: Duration = Duration::from_secs(2);
+
 /// How often the missing-key refusal is worth an audit line.
 const MISSING_KEY_AUDIT_EVERY: Duration = Duration::from_secs(60);
 
@@ -434,6 +437,15 @@ impl SigningAgent {
     pub async fn state(&self) -> KeyState {
         let fp = match self.key() {
             Ok(fp) => fp,
+            // #881: the store may have been unlocked a moment ago (`sgw restart` unlocks, then
+            // runs dev's setup, which asks this): read it again before saying it is locked
+            Err(VarError::Locked(_)) => {
+                self.vars.reread(STORE_REREAD).await;
+                match self.key() {
+                    Ok(fp) => fp,
+                    Err(e) => return KeyState::Unresolved(e),
+                }
+            }
             Err(e) => return KeyState::Unresolved(e),
         };
         let Some((blob, comment)) = self.upstream_identity(&fp).await.ok().flatten() else {

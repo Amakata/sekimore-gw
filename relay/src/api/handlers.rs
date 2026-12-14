@@ -9,7 +9,9 @@ use hyper::body::Incoming;
 use hyper::{Request, StatusCode};
 use serde_json::Value;
 
-use super::types::{ApiRequest, ApiResponse, BootstrapRequest, BootstrapResponse, SigningBlock};
+use super::types::{
+    ApiRequest, ApiResponse, BootstrapRequest, BootstrapResponse, SigningBlock, SigningReport,
+};
 use super::{read_body, ApiContext, ApiError};
 use crate::audit::Actor;
 use crate::config::{BootstrapMode, OnExists};
@@ -807,34 +809,103 @@ async fn signing_line(ctx: &ApiContext, mode: SigningMode) -> String {
 /// Any project token will do and no permission is asked: the only thing this changes is which uid
 /// on the shared volume may open the socket, and root in the dev container can open it whatever the
 /// owner is. What it fixes is a dev user Dev Containers gave the host's uid on Linux (501, say),
-/// shut out of a socket made for 1000. Root is refused: that would shut the dev user out instead.
+/// shut out of a socket made for 1000. Root is not followed: that would shut the dev user out
+/// instead.
+///
+/// #881: the answer also carries the signing key's state (`signing`), since dev's setup asks
+/// this on every start and `/bootstrap` only when its token has gone; and the line says whose
+/// the socket is against dev's uid, since a `socket_uid` in config.yml keeps it from following.
 async fn signing_owner(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse, ApiError> {
     let uid = req
         .uid
         .ok_or_else(|| ApiError::bad_request("uid is required"))?;
-    need(
-        uid != 0,
-        "uid 0 is root; the socket is for the dev container's user",
-    )?;
     let Some(sig) = &ctx.signing else {
         return Ok(ApiResponse {
             message: Some("no signing key is offered by the gateway".into()),
+            signing: Some(signing_report(ctx).await),
             ..ApiResponse::ok()
         });
     };
-    let changed = sig.follow_dev_uid(uid).map_err(|e| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("cannot hand the signing socket to uid {uid}: {e}"),
-    })?;
-    let now = sig.socket_uid();
+    // #881: the socket is left as it is when dev's user is root, or the owner cannot be changed,
+    // but the state still comes back: setup would otherwise go on with what an earlier start saved
+    let message = if uid == 0 {
+        format!(
+            "the signing socket stays with uid {}: dev's user is root, which opens it whatever its owner",
+            sig.socket_uid()
+        )
+    } else {
+        match sig.follow_dev_uid(uid) {
+            Ok(changed) => owner_line(uid, sig.socket_uid(), changed),
+            Err(e) => {
+                log::warn!("cannot hand the signing socket to uid {uid}: {e}");
+                format!(
+                    "WARNING: the gateway cannot hand the signing socket to dev's user (uid {uid}): {e}. It stays with uid {}, and git commit fails to sign",
+                    sig.socket_uid()
+                )
+            }
+        }
+    };
     Ok(ApiResponse {
-        message: Some(if changed {
-            format!("the signing socket now belongs to uid {now}")
-        } else {
-            format!("the signing socket belongs to uid {now}")
-        }),
+        message: Some(message),
+        signing: Some(signing_report(ctx).await),
         ..ApiResponse::ok()
     })
+}
+
+/// #881: whose the signing socket is, said against dev's uid. Only a `socket_uid` set in
+/// config.yml can leave the two apart, and then git in dev cannot open the socket (0600): setup
+/// runs as root, which can, so nothing else would show it.
+fn owner_line(dev: u32, now: u32, changed: bool) -> String {
+    if now == dev {
+        let verb = if changed { "now belongs" } else { "belongs" };
+        format!("the signing socket {verb} to dev's user (uid {dev})")
+    } else {
+        format!(
+            "WARNING: the signing socket belongs to uid {now}, as relay.signing_key.socket_uid in config.yml sets it, and dev's user is uid {dev}: git in dev cannot open it, and git commit fails to sign. On the host, take socket_uid out of config.yml (the socket then follows dev's user) and sgw restart"
+        )
+    }
+}
+
+/// #881: the signing key as it is now, in the words dev's setup chooses its message by.
+async fn signing_report(ctx: &ApiContext) -> SigningReport {
+    let mode = strictest_signing(&ctx.project).as_str().to_string();
+    let Some(agent) = ctx.signing.as_ref() else {
+        return SigningReport {
+            state: "off".into(),
+            mode,
+            ..Default::default()
+        };
+    };
+    match agent.state().await {
+        KeyState::Ready(id) => SigningReport {
+            state: "ready".into(),
+            signing: Some(SigningBlock {
+                socket: id.socket.display().to_string(),
+                fingerprint: id.fingerprint,
+                namespace: id.namespace,
+                public_key: id.public_key,
+                mode: mode.clone(),
+            }),
+            mode,
+            ..Default::default()
+        },
+        KeyState::NotInAgent(fp) => SigningReport {
+            state: "not_in_agent".into(),
+            socket: Some(agent.socket().display().to_string()),
+            problem: Some(format!(
+                "{fp} is not in the ssh-agent on the host running docker; the operator adds it there with ssh-add"
+            )),
+            fingerprint: Some(fp),
+            mode,
+        ..Default::default()
+        },
+        KeyState::Unresolved(e) => SigningReport {
+            state: e.word().into(),
+            problem: Some(e.to_string()),
+            mode,
+            ..Default::default()
+        },
+    }
 }
 
 // ---- PR ----

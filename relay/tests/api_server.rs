@@ -5184,8 +5184,8 @@ async fn a_board_on_another_upstream_is_asked_there_whatever_repo_names() {
     );
 }
 
-/// #339: the dev container reports its user's uid for the signing socket. Root and a missing uid
-/// are refused; a gateway that offers no signing key says so and changes nothing.
+/// #339: the dev container reports its user's uid for the signing socket. A missing uid is refused;
+/// a gateway that offers no signing key says so and changes nothing, for root too (#881).
 #[tokio::test]
 async fn signing_owner_takes_the_dev_users_uid() {
     let f = start_api(project_case_a(&[]), BootstrapMode::Auto, true).await;
@@ -5202,13 +5202,17 @@ async fn signing_owner_takes_the_dev_users_uid() {
         ..Default::default()
     };
     let (code, resp) = post(f.addr, "/signing/owner", Some(&f.token), &root).await;
-    assert_eq!(code, 400, "{resp:?}");
+    // #881: root is not refused: the state still comes back (the owner is left alone)
+    assert_eq!(code, 200, "{resp:?}");
+    assert_eq!(resp.signing.as_ref().map(|s| s.state.as_str()), Some("off"));
     let dev = ApiRequest {
         uid: Some(501),
         ..Default::default()
     };
     let (code, resp) = post(f.addr, "/signing/owner", Some(&f.token), &dev).await;
     assert_eq!(code, 200, "{resp:?}");
+    // #881: and the state, which dev's setup reads to say nothing of an owner
+    assert_eq!(resp.signing.as_ref().map(|s| s.state.as_str()), Some("off"));
     assert!(resp.message.unwrap_or_default().contains("no signing key"));
     let (code, _) = post(f.addr, "/signing/owner", None, &dev).await;
     assert_eq!(code, 401, "a project token is still required");

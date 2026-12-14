@@ -236,6 +236,35 @@ pub struct ApiResponse {
     /// ignores the cursor and answers with the first page again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<ListPage>,
+    /// #881: `/signing/owner`'s answer on the signing key as it is now, for dev's setup. Asked on
+    /// every start, with the token: a setup that keeps its token never asks `/bootstrap` again,
+    /// and would otherwise go on with what an earlier start was told
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningReport>,
+}
+
+/// #881: the gateway's signing key as it is now, and why it is not offered when it is not.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SigningReport {
+    /// `ready` (offered), `not_in_agent` (the host's ssh-agent lacks the key), `locked` /
+    /// `unset` / `malformed` / `unreadable` (a per-person `{name}` with no usable value), or
+    /// `off` (no `relay.signing_key`)
+    pub state: String,
+    /// The strictest `signing` the project asks for, as `/bootstrap`'s `signing_mode`
+    pub mode: String,
+    /// `ready`: what `/bootstrap` would offer
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing: Option<SigningBlock>,
+    /// `not_in_agent`: the socket, which lists nothing until the operator adds the key
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+    /// `not_in_agent`: the fingerprint the host's agent lacks
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// Anything but `ready` and `off`: what is wrong, with the command that fixes it. Never the
+    /// value of a `{name}`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 /// #827: where a listing continues.
