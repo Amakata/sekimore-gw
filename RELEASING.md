@@ -63,7 +63,8 @@ because there the same failure would move `latest`.
   a 0.2.N is an older line's release: it takes `0.2` alone ([below](#latest-never-goes-back-325)).
 - `next` carries the 0.3 line and releases `v0.3.N` the same way, from its merge commit. 0.3.0 was
   its first release, after the prereleases `v0.3.0-alpha.1` to `v0.3.0-beta.2`; it takes `0.3`, `0`
-  and `latest`, and becomes GitHub's latest Release. `main` stays the default branch.
+  and `latest`, and becomes GitHub's latest Release. `next` is the default branch; `main` carries
+  the 0.2 line only.
 - A prerelease (`vX.Y.Z-pre`, on either branch) publishes its own version tag on GHCR and nothing
   else (`X.Y`, `X`, `latest` stay where they were), and its Release is marked prerelease, so
   `releases/latest/download/` keeps handing out the newest release, and `sgw update` never offers a

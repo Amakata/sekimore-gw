@@ -69,9 +69,9 @@ You need:
    ```bash
    curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2/install.sh | sh -s -- --version 0.3.2
    ```
-   Name the release: until a stable 0.3 is out, `releases/latest/` serves 0.2's script, which
-   installs into `~/.local/bin`. An older `sgw` in `~/.local/bin`: remove it afterwards (the
-   script names it).
+   Name the release, as above: `releases/latest/` serves the newest stable release's script (0.3.2
+   now), and a pinned version does not move under you. An older `sgw` in `~/.local/bin` (0.2's
+   script installed there): remove it afterwards (the script names it).
 2. On Docker Desktop (macOS): Settings → Resources → File sharing, remove `/Users` and add only
    the folders your projects are in (`/private`, `/tmp` and `/var/folders` may stay), then Apply &
    restart. A privileged dev container can mount any shared folder, so with `/Users` there it
