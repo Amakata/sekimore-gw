@@ -11,6 +11,19 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.2-beta.18（2026-12-14）
+
+0.3 系列のプレリリース。`sgw restart` と `sgw recreate` が dev のセットアップの前に store を開け、セットアップは署名鍵が署名しない理由を示す。更新で変えるものはない。
+
+### Fix
+
+- `sgw restart` / `sgw recreate`: dev のセットアップの前に store を開け、人ごとの `{signing_key}` をセットアップが読めるようにした。まだ閉じているときは、署名は `sgw unlock` と `sgw refresh` まで待つと 1 行で示す (#881)
+- `recreate` は保存済みのパスフレーズを先に試し、端末での入力は dev のセットアップの後に求める。人ごとの署名鍵があるときの端末での unlock は、セットアップをもう一度動かす (#881)
+- `sgw-agent setup` は `/signing/owner` から署名鍵の状態（使える・ホストの agent に無い・閉じている・未設定・形が不正・読めない・無効）を示す。`ssh-add` を求めるのは鍵がホストの agent に無いときだけ (#881)
+- 閉じていると読めた人ごとの値は報告の前にもう一度読み、unlock は refresher を起こす。`sgw refresh` で Rebuild Container なしに署名できる (#881)
+- 署名ソケットの行は dev の uid と照らして誰のものかを示し、`relay.signing_key.socket_uid` のために dev の git が開けないときは警告する (#881)
+- `sgw check` / `sgw verify`: 人ごとの署名鍵のヒントは Rebuild Container ではなく `sgw refresh` (#881)
+
 ## 0.3.2-beta.17（2026-12-14）
 
 0.3 系列のプレリリース。`sgw update --migrate` が、サービスの `volumes` をマウント単位で移す。更新で変えるものはない。

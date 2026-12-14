@@ -1,4 +1,4 @@
-<!-- reviewed-up-to: 0.3.2-beta.17 -->
+<!-- reviewed-up-to: 0.3.2-beta.18 -->
 # 更新のしかた：版ごとに必要な変更
 
 *[English](UPGRADING.md)*
