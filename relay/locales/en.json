@@ -980,6 +980,8 @@
   "sgw.migrate.loopback": "(the gateway's port stays on this host's loopback on both sides: not an isolation change, #785)",
   "sgw.migrate.take_mine_hint": "To keep yours: sgw update --migrate --take-mine {path} --apply writes these lines in {file}, and {from} as this version has it:",
   "sgw.migrate.take_mine_unknown": "--take-mine {path}: nothing you and sgw both changed is at this path. Name a path sgw update --migrate prints as \"changed by you and by sgw since\"",
+  "sgw.migrate.take_mine_partial": "--take-mine {path}: {file} has other values you and sgw both changed, and it moves only with each of them taken. Add {others}, or take none",
+  "sgw.migrate.next_apply_take": "Pass the same to --apply: sgw update --migrate {args} --apply",
   "sgw.migrate.dockerfile_waits": "{file}: NOT moved this time — Dockerfile.local takes its base from SGW_BASE in {compose}, which stays an edit. Resolve {compose} first, then run sgw update --migrate again (sgw update --apply --force would overwrite the change in {file})",
   "sgw.migrate.all_or_nothing": "Because of the lines above, --apply writes none of the files: it writes all of them or none",
   "sgw.migrate.next_waiting": "Next: resolve what stays an edit above, then sgw update --migrate again: it moves what waits. Not sgw update --apply --force before that: it would overwrite the change that waits."

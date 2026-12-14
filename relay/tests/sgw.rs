@@ -315,6 +315,9 @@ case "$*" in *"/.sgw-next."*"config --format json"*)
 # #741: `sgw update --migrate --apply` compares the files it would write (in a directory
 # sgw-migrate-* of the host's) with the project's own; FAKE_COMPOSE_JSON_AFTER is what compose
 # says of the first
+# #874: FAKE_COMPOSE_JSON_WRITTEN is what it says of the files it would write
+case "$*" in *"/sgw-migrate-"*"/written-"*"config --format json"*)
+  if [ -n "${{FAKE_COMPOSE_JSON_WRITTEN:-}}" ]; then printf '%b' "$FAKE_COMPOSE_JSON_WRITTEN"; exit 0; fi ;; esac
 case "$*" in *"/sgw-migrate-"*"config --format json"*)
   printf '%b' "${{FAKE_COMPOSE_JSON_AFTER:-${{FAKE_COMPOSE_JSON:-}}}}"; exit 0 ;; esac
 # #731: the compose as JSON; a sidecar's restart that fails
@@ -7119,6 +7122,48 @@ fn migrate_reads_an_edit_against_the_template_the_project_was_given() {
         !stdout.contains("--- .devcontainer/compose.local.yml"),
         "{stdout}"
     );
+    // #874: taken as the project's, --apply checks that what it writes has the project's port:
+    // a compose that says otherwise of the files written stops it before anything is written
+    let take = [
+        "update",
+        "--migrate",
+        "--take-mine",
+        "services.sekimore-gw.ports",
+        "--apply",
+    ];
+    let dir = project("mig-3way-take", &both, &sha(&old));
+    let dc = dir.join(".devcontainer");
+    let compose_before = std::fs::read_to_string(dc.join("docker-compose.yml")).unwrap();
+    let local_before = std::fs::read_to_string(dc.join("compose.local.yml")).ok();
+    let sgws_port = COMPOSE_JSON.replace(
+        r#""published":"8080""#,
+        r#""host_ip":"127.0.0.1","published":"8080""#,
+    );
+    assert_ne!(sgws_port, COMPOSE_JSON);
+    let mut with_sgws = env.to_vec();
+    with_sgws.push(("FAKE_COMPOSE_JSON_WRITTEN", &sgws_port));
+    let (code, stdout, stderr) = migrate(&f, &dir, &take, &with_sgws);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("Move these by hand:\n  services.sekimore-gw.ports\n"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dc.join("docker-compose.yml")).unwrap(),
+        compose_before
+    );
+    assert_eq!(
+        std::fs::read_to_string(dc.join("compose.local.yml")).ok(),
+        local_before
+    );
+    // the same answer for the files written: it moves, the project's port as !override
+    let (code, stdout, stderr) = migrate(&f, &dir, &take, &env);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
+    assert!(
+        local.contains("    ports: !override\n    - 0.0.0.0:8080:8080\n"),
+        "{local}"
+    );
 
     // a record that is not 0.3.1's template (sgw.toml is in the workspace): no baseline, so
     // sgw's port reads as a change that may be sgw's, and nothing of the file moves
@@ -10427,8 +10472,8 @@ fn migrate_take_mine_moves_a_conflict_as_the_project_s() {
     );
 }
 
-/// #874: one conflict taken where another is not: the file does not move, and neither does the
-/// one taken; with both taken it moves.
+/// #874: one conflict taken where another is left is refused, naming the other, and nothing is
+/// written; with both taken the file moves.
 #[test]
 fn migrate_take_mine_moves_a_file_only_with_each_conflict_taken() {
     let Some(docker) = real_docker() else { return };
@@ -10445,11 +10490,7 @@ fn migrate_take_mine_moves_a_file_only_with_each_conflict_taken() {
     let dc = f.project.join(".devcontainer");
     let before = project_files(&f);
     let ports = "services.sekimore-gw.ports";
-    let (code, stdout, stderr) = real_cmd(
-        &f,
-        &docker,
-        &["update", "--migrate", "--take-mine", ports, "--apply"],
-    );
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
     assert_eq!(code, Some(0), "{stdout}{stderr}");
     for want in [
         "      services.sekimore-gw.ports: changed by you and by sgw since — NOT moved",
@@ -10459,15 +10500,41 @@ fn migrate_take_mine_moves_a_file_only_with_each_conflict_taken() {
     ] {
         assert!(stdout.contains(want), "missing {want:?} in {stdout}");
     }
-    assert!(!stdout.contains("yours moved"), "{stdout}");
-    // nothing of the project's .devcontainer is written (sgw.toml is, as it always was)
-    let dc_files = |files: Vec<(PathBuf, String)>| -> Vec<(PathBuf, String)> {
-        files
-            .into_iter()
-            .filter(|(p, _)| p.starts_with(&dc))
-            .collect()
-    };
-    assert_eq!(dc_files(project_files(&f)), dc_files(before), "written");
+    for apply in [false, true] {
+        let mut args = vec!["update", "--migrate", "--take-mine", ports];
+        if apply {
+            args.push("--apply");
+        }
+        let (code, stdout, stderr) = real_cmd(&f, &docker, &args);
+        assert_eq!(code, Some(1), "{args:?}: {stdout}{stderr}");
+        assert!(
+            stderr.contains(
+                "--take-mine services.sekimore-gw.ports: .devcontainer/docker-compose.yml has \
+                 other values you and sgw both changed, and it moves only with each of them \
+                 taken. Add --take-mine volumes.gateway-data.name, or take none"
+            ),
+            "{args:?}: {stderr}"
+        );
+        assert_eq!(project_files(&f), before, "{args:?}: written");
+    }
+    // the dry run with both says how to apply them
+    let both = [
+        "update",
+        "--migrate",
+        "--take-mine",
+        ports,
+        "--take-mine",
+        "volumes.gateway-data.name",
+    ];
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &both);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "Pass the same to --apply: sgw update --migrate --take-mine \
+             services.sekimore-gw.ports --take-mine volumes.gateway-data.name --apply"
+        ),
+        "{stdout}"
+    );
     let (code, stdout, stderr) = real_cmd(
         &f,
         &docker,

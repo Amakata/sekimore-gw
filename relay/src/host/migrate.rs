@@ -1544,13 +1544,28 @@ pub fn run(
         local_text.as_deref(),
         take,
     )?;
-    // #874: what --take-mine names has to be a conflict it found, or nothing is taken
-    let notes = || plan.moves.iter().flat_map(|(_, _, n)| n);
-    if let Some(p) = take
-        .iter()
-        .find(|p| !notes().any(|n| matches!(n.kind, Kind::Taken | Kind::Conflict) && &n.path == *p))
-    {
-        return refuse(shown(&tf("sgw.migrate.take_mine_unknown", &[("path", p)])));
+    // #874: what --take-mine names has to be a conflict it found, and one it takes: a file with
+    // another conflict left does not move, nor the one named in it
+    for p in take {
+        let found = plan.moves.iter().find(|(_, _, notes)| {
+            notes
+                .iter()
+                .any(|n| matches!(n.kind, Kind::Taken | Kind::Conflict) && &n.path == p)
+        });
+        let Some((from, _, notes)) = found else {
+            return refuse(shown(&tf("sgw.migrate.take_mine_unknown", &[("path", p)])));
+        };
+        let left: Vec<String> = notes
+            .iter()
+            .filter(|n| n.kind == Kind::Conflict && !take.contains(&n.path))
+            .map(|n| format!("--take-mine {}", shell_word(&n.path)))
+            .collect();
+        if !left.is_empty() {
+            return refuse(shown(&tf(
+                "sgw.migrate.take_mine_partial",
+                &[("path", p), ("file", from), ("others", &left.join(" "))],
+            )));
+        }
     }
 
     println!("{}", t("sgw.migrate.hdr"));
@@ -1659,6 +1674,20 @@ pub fn run(
     if !apply {
         println!();
         println!("{}", t("sgw.migrate.next_apply"));
+        // #874: --apply without them would not take them
+        if !take.is_empty() {
+            let args: Vec<String> = take
+                .iter()
+                .map(|p| format!("--take-mine {}", shell_word(p)))
+                .collect();
+            println!(
+                "{}",
+                shown(&tf(
+                    "sgw.migrate.next_apply_take",
+                    &[("args", &args.join(" "))]
+                ))
+            );
+        }
         return Ok(0);
     }
 

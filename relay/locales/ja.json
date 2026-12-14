@@ -980,6 +980,8 @@
   "sgw.migrate.loopback": "（ゲートウェイのポートはどちらもこのホストのループバックのまま: 隔離の変更ではない、#785）",
   "sgw.migrate.take_mine_hint": "あなたの値を残すには: sgw update --migrate --take-mine {path} --apply が次の行を {file} に書き、{from} をこの版のものにする:",
   "sgw.migrate.take_mine_unknown": "--take-mine {path}: このパスに、あなたと sgw の両方が変えた値はない。sgw update --migrate が「あなたも sgw もその後変えた」と表示するパスを指定する",
+  "sgw.migrate.take_mine_partial": "--take-mine {path}: {file} には、あなたも sgw も変えた値がほかにもあり、すべて取らないと移らない。{others} を足すか、どれも取らない",
+  "sgw.migrate.next_apply_take": "--apply にも同じものを渡す: sgw update --migrate {args} --apply",
   "sgw.migrate.dockerfile_waits": "{file}: 今回は移さない — Dockerfile.local は {compose} の SGW_BASE からベースを取り、{compose} は編集のまま残る。先に {compose} を片付けてから sgw update --migrate をもう一度実行する（sgw update --apply --force は {file} の変更を上書きする）",
   "sgw.migrate.all_or_nothing": "上の行があるため、--apply はどのファイルも書かない: すべて書くか、何も書かないか",
   "sgw.migrate.next_waiting": "次: 上で編集のまま残るものを片付けてから、もう一度 sgw update --migrate を実行する（待っているものが移る）。その前に sgw update --apply --force はしない: 待っている変更を上書きする。"
