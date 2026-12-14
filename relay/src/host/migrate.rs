@@ -37,7 +37,8 @@
 //! `--apply` writes the project's files, then each of sgw's files it moved out of as this version
 //! has it at the project's pins (a Rebuild before the next update builds what was compared,
 //! and `FROM ${SGW_BASE}` has its value), and records those in sgw.toml. What stops it (a file
-//! it cannot read, a Dockerfile.local already there) stops every file.
+//! it cannot read, a Dockerfile.local already there, a keyed list compose.local.yml has with a
+//! tag) stops every file.
 
 use std::path::Path;
 
@@ -667,8 +668,9 @@ pub struct Plan {
     /// covers what Compose reports beneath it (a variable is a leaf: a label `a` does not
     /// cover a label `a.b`)
     pub expected: Vec<(String, bool)>,
-    /// #874: each conflict, with the lines of compose.local.yml that keep the project's value
-    pub resolutions: Vec<(String, String)>,
+    /// #874: each conflict, by file and path, with the lines of compose.local.yml that keep the
+    /// project's value
+    pub resolutions: Vec<(&'static str, String, String)>,
     /// #874: the conflicts taken as the project's (`--take-mine`): `--apply` checks that what
     /// it writes has them as the project's files do
     pub taken: Vec<String>,
@@ -828,6 +830,8 @@ fn port_long(v: &Value) -> Option<serde_json::Map<String, serde_json::Value>> {
                 m.insert(k.to_string(), v);
             }
             m.get("target")?.as_u64()?;
+            // a range or no host port at all is not read as one port of sgw's
+            port(m.get("published")?.as_str()?)?;
         }
         _ => return None,
     }
@@ -1017,7 +1021,8 @@ pub fn plan(
                 );
                 for (p, mut one) in resolutions {
                     keyed_as_lists(&mut one, &[]);
-                    plan.resolutions.push((p, serde_yaml_ng::to_string(&one)?));
+                    plan.resolutions
+                        .push((path, p, serde_yaml_ng::to_string(&one)?));
                 }
                 // a file is moved whole or not at all: half of it in compose.local.yml and the
                 // rest in sgw's file would be merged twice
@@ -1534,6 +1539,10 @@ pub fn run(
         .map(|(tpl, ..)| tpl.path)
         .collect();
     if edited.is_empty() {
+        // #874: nothing is a conflict, so nothing --take-mine names is
+        if let Some(p) = take.first() {
+            return refuse(shown(&tf("sgw.migrate.take_mine_unknown", &[("path", p)])));
+        }
         println!("{}", t("sgw.migrate.none"));
         return Ok(0);
     }
@@ -1546,56 +1555,83 @@ pub fn run(
     )?;
     // #874: what --take-mine names has to be a conflict it found, and one it takes: a file with
     // another conflict left does not move, nor the one named in it
+    // (a path both compose files have is taken in each, and each is checked)
+    let conflict =
+        |n: &Note, p: &str| matches!(n.kind, Kind::Taken | Kind::Conflict) && n.path == p;
     for p in take {
-        let found = plan.moves.iter().find(|(_, _, notes)| {
-            notes
-                .iter()
-                .any(|n| matches!(n.kind, Kind::Taken | Kind::Conflict) && &n.path == p)
-        });
-        let Some((from, _, notes)) = found else {
-            return refuse(shown(&tf("sgw.migrate.take_mine_unknown", &[("path", p)])));
-        };
-        let left: Vec<String> = notes
+        let found: Vec<_> = plan
+            .moves
             .iter()
-            .filter(|n| n.kind == Kind::Conflict && !take.contains(&n.path))
-            .map(|n| format!("--take-mine {}", shell_word(&n.path)))
+            .filter(|(_, _, notes)| notes.iter().any(|n| conflict(n, p)))
             .collect();
-        if !left.is_empty() {
-            return refuse(shown(&tf(
-                "sgw.migrate.take_mine_partial",
-                &[("path", p), ("file", from), ("others", &left.join(" "))],
-            )));
+        if found.is_empty() {
+            return refuse(shown(&tf("sgw.migrate.take_mine_unknown", &[("path", p)])));
+        }
+        for (from, _, notes) in found {
+            let left: Vec<String> = notes
+                .iter()
+                .filter(|n| n.kind == Kind::Conflict && !take.contains(&n.path))
+                .map(|n| format!("--take-mine {}", shell_word(&n.path)))
+                .collect();
+            if !left.is_empty() {
+                return refuse(shown(&tf(
+                    "sgw.migrate.take_mine_partial",
+                    &[("path", p), ("file", from), ("others", &left.join(" "))],
+                )));
+            }
         }
     }
 
     println!("{}", t("sgw.migrate.hdr"));
     for (from, to, notes) in &plan.moves {
         println!("  {from} → {to}");
+        let mut conflicts = Vec::new();
         for n in notes {
             println!("      {}", note_line(n));
-            // #874: the lines that keep the project's value, and how to have them written
+            // #874: the lines that keep the project's value
             if n.kind != Kind::Conflict {
                 continue;
             }
-            if let Some((_, lines)) = plan.resolutions.iter().find(|(p, _)| *p == n.path) {
+            conflicts.push(format!("--take-mine {}", shell_word(&n.path)));
+            if let Some((.., lines)) = plan
+                .resolutions
+                .iter()
+                .find(|(f, p, _)| f == from && *p == n.path)
+            {
                 println!(
                     "        {}",
-                    shown(&tf(
-                        "sgw.migrate.take_mine_hint",
-                        &[
-                            ("file", local::COMPOSE_LOCAL),
-                            ("path", &shell_word(&n.path)),
-                            ("from", from),
-                        ],
-                    ))
+                    tf(
+                        "sgw.migrate.take_mine_lines",
+                        &[("file", local::COMPOSE_LOCAL)]
+                    )
                 );
                 for l in lines.lines() {
                     println!("          {}", shown(l));
                 }
             }
         }
+        // #874: one command that takes every conflict of the file, which moves only with all
+        if !conflicts.is_empty() {
+            println!(
+                "      {}",
+                shown(&tf(
+                    "sgw.migrate.take_mine_hint",
+                    &[
+                        ("args", &conflicts.join(" ")),
+                        ("file", local::COMPOSE_LOCAL),
+                        ("from", from),
+                    ],
+                ))
+            );
+        }
         if !plan.settled.contains(from) {
-            println!("      {}", tf("sgw.migrate.kept_edited", &[("file", from)]));
+            // #874: --apply --force would also overwrite what waits for this file
+            let key = if plan.waiting.is_empty() {
+                "sgw.migrate.kept_edited"
+            } else {
+                "sgw.migrate.kept_edited_waiting"
+            };
+            println!("      {}", tf(key, &[("file", from)]));
         }
     }
     for (_, line) in plan.not_moved.iter().chain(&plan.waiting) {
@@ -1838,13 +1874,19 @@ pub fn run(
         ..SgwToml::default()
     });
     let mut settled: Vec<(String, String)> = Vec::new();
-    for (tpl, ..) in &files {
+    let dcj_written =
+        plan.devcontainer_json.is_some() && plan.settled.contains(&local::DEVCONTAINER_JSON);
+    for (tpl, st, plugins, _) in &files {
         let rel = tpl.path;
         let want = if rel == local::DEVCONTAINER_JSON {
             match (&plan.devcontainer_json, plan.settled.contains(&rel)) {
                 (Some(g), true) => g.clone(),
                 _ => continue,
             }
+        } else if rel == super::plugins::FILE && dcj_written && *st == FileState::Missing {
+            // #874: devcontainer.json written lists it, and Dev Containers stops on a listed
+            // file that is not there (a project from 0.3.1 has none): as `sgw update` writes it
+            plugins.clone()
         } else if rewritten(rel) {
             tpl.content.to_string()
         } else {
@@ -1862,7 +1904,7 @@ pub fn run(
             sha256_hex(without_debian(&content).as_bytes()),
         );
     }
-    if plan.devcontainer_json.is_some() && plan.settled.contains(&local::DEVCONTAINER_JSON) {
+    if dcj_written {
         let text = plan.devcontainer_local.as_deref().or(local_text.as_deref());
         toml.local = Some(std::collections::BTreeMap::from([(
             local::DEVCONTAINER_LOCAL.to_string(),
@@ -2602,6 +2644,10 @@ mod tests {
             "[\"127.0.0.1:8090:8080\", \"8091:8080\"]",
             "[{target: 8080, published: 8090, host_ip: 127.0.0.1, mode: host}]",
             "[{target: 8080, published: 8090}]",
+            "[{target: 8080, published: \"8090-8091\", host_ip: 127.0.0.1}]",
+            "[{target: 8080, published: \"\", host_ip: 127.0.0.1}]",
+            "[{target: 8080, host_ip: 127.0.0.1}]",
+            "[\"127.0.0.1::8080\"]",
             "[]",
             "\"127.0.0.1:8090:8080\"",
         ] {

@@ -523,7 +523,9 @@ sgw update --migrate --take-mine services.sekimore-gw.ports   # a key you and sg
 - Dockerfile: the whole file goes to `Dockerfile.local` on `FROM ${SGW_BASE}`, selected in
   `compose.local.yml`. `SGW_BASE` is in this version's docker-compose.yml, so while that file
   is not moved the Dockerfile waits, and the other files move: run `--migrate` again once it is
-- a file it cannot read, or a `Dockerfile.local` already there, stops `--apply` for every file
+- a file it cannot read, a `Dockerfile.local` already there, or an `environment`, `labels` or
+  `annotations` that `compose.local.yml` has with a tag (`!override`) stops `--apply` for every
+  file
 - post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed
 - the samples and the Squid template: listed, with where the change belongs
 
