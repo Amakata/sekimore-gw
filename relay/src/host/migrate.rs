@@ -16,8 +16,11 @@
 //!   Compose merges them by key, and the relay file adds to dev's, so they are never
 //!   `!override` or `!reset`. A variable removed (or the whole key) is listed, not moved
 //!   (`!reset` does not remove one entry of sgw's list form), and one of sgw's own that this
-//!   version dropped goes with sgw's file. What the project changed as sgw did since is listed
-//!   as this version's. Changes to the gateway, to networking and to privileges are marked,
+//!   version dropped goes with sgw's file. A service's `volumes` go the same way mount by
+//!   mount, keyed by target as Compose merges them (#878): a mount added or changed is a plain
+//!   entry, one removed (and a volume of sgw's removed) is listed and comes back; a list whose
+//!   targets are not read exactly in each file stays a list. What the project changed as sgw
+//!   did since is listed as this version's. Changes to the gateway, to networking and to privileges are marked,
 //!   but the gateway's port moved within this host's loopback on both sides (#785, #874). A
 //!   file with a change listed and not moved (but those) is not moved at all. A conflict is
 //!   listed with the lines that keep the project's value over sgw's (`mine_at`), which
@@ -218,20 +221,99 @@ fn marked(path: &[String]) -> bool {
             .is_some_and(|k| path[0] == "services" && MARKED.contains(&k.as_str()))
 }
 
-/// The lists of a service Compose merges entry by entry, by the key before `=` (#840): they are
-/// read as maps, so that each entry is a key of its own.
-const KEYED: &[&str] = &["environment", "labels", "annotations"];
+/// The lists of a service Compose merges entry by entry: by the key before `=` (#840), and
+/// `volumes` by mount target (#878). They are read as maps, so that each entry is a key of its
+/// own.
+const KEYED: &[&str] = &["environment", "labels", "annotations", VOLUMES];
+
+/// The keyed list whose entries are mounts, keyed by their target (#878).
+const VOLUMES: &str = "volumes";
 
 /// `path` is a keyed list of a service (`services.<name>.environment`).
 fn in_keyed(path: &[String]) -> bool {
     path.len() == 3 && path[0] == "services" && KEYED.contains(&path[2].as_str())
 }
 
+/// `path` is a volume of the stack (`volumes.pnpm-store`), which a mount names.
+fn top_level_volume(path: &[String]) -> bool {
+    path.len() == 2 && path[0] == VOLUMES
+}
+
+/// `path` is one entry of a keyed list (`services.<name>.volumes./data`): compared, moved and
+/// kept whole, never key by key within it (a long-syntax mount without its `target` is none).
+fn keyed_entry(path: &[String]) -> bool {
+    path.len() == 4 && in_keyed(&path[..3])
+}
+
+/// The mount target of a service's `volumes` entry, as Compose merges by it: the long syntax's
+/// `target`, or the short syntax's (`[SOURCE:]TARGET[:MODE]`). A colon inside `${…}`
+/// (`${SRC:-/x}:/y`) is the variable's. None for what is not read exactly.
+fn volume_target(entry: &Value) -> Option<String> {
+    let s = match entry {
+        Value::Mapping(m) => return m.get("target")?.as_str().map(str::to_string),
+        Value::String(s) => s,
+        _ => return None,
+    };
+    let mut parts = vec![String::new()];
+    let mut depth = 0usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '$' if chars.peek() == Some(&'{') => {
+                depth += 1;
+                parts.last_mut()?.push(c);
+                parts.last_mut()?.push(chars.next()?);
+                continue;
+            }
+            '}' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        parts.last_mut()?.push(c);
+    }
+    if depth > 0 {
+        return None;
+    }
+    let target = match parts.as_slice() {
+        [t] => t,
+        [_, t] | [_, t, _] => t,
+        _ => return None,
+    };
+    (!target.is_empty()).then(|| target.clone())
+}
+
+/// A service's `volumes` as a map by mount target, or None when an entry's target is not read
+/// exactly or two entries share one: such a list is left a list.
+fn volumes_by_target(items: &[Value]) -> Option<Mapping> {
+    let mut m = Mapping::new();
+    for item in items {
+        let target = Value::String(volume_target(item)?);
+        if m.insert(target, item.clone()).is_some() {
+            return None;
+        }
+    }
+    Some(m)
+}
+
 /// Each keyed list of each service in `v` as a map (`KEY=value` → `KEY: value`, `KEY` →
-/// `KEY: null`), as Compose reads it. A list with an entry that is not a string stays a list.
-fn keyed_as_maps(v: &mut Value) {
-    for_each_keyed(v, |_, list| {
+/// `KEY: null`; a mount → `TARGET: <the entry>`), as Compose reads it. A list with an entry that
+/// is not a string (a mount whose target is not read) stays a list, as does one at a path in
+/// `skip`.
+fn keyed_as_maps_but(v: &mut Value, skip: &[Vec<String>]) {
+    for_each_keyed(v, |path, list| {
+        if skip.iter().any(|k| path_is(k, &path)) {
+            return;
+        }
         let Value::Sequence(items) = list else { return };
+        if path[2] == VOLUMES {
+            if let Some(m) = volumes_by_target(items) {
+                *list = Value::Mapping(m);
+            }
+            return;
+        }
         let mut m = Mapping::new();
         for item in items.iter() {
             let Some(s) = item.as_str() else { return };
@@ -245,15 +327,44 @@ fn keyed_as_maps(v: &mut Value) {
     });
 }
 
-/// Each keyed map of each service in `v` back as a list of `KEY=value`, the form sgw's files
-/// write: Compose merges it over theirs key by key all the same. One at a path in `keep` (a map
-/// in the project's own file) stays a map.
+fn keyed_as_maps(v: &mut Value) {
+    keyed_as_maps_but(v, &[]);
+}
+
+/// #878: the services' `volumes` that one of `files` has as a list not read by target: in each
+/// of them it stays a list, so that the files are compared alike (a map on one side and a list
+/// on the other would read as a change of the whole).
+fn volumes_not_keyed(files: &[&Value]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for v in files {
+        for (path, list) in keyed_entries(v) {
+            if path[2] != VOLUMES || out.contains(&path) {
+                continue;
+            }
+            if list
+                .as_sequence()
+                .is_some_and(|items| volumes_by_target(items).is_none())
+            {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Each keyed map of each service in `v` back as a list of `KEY=value` (a mount as its entry),
+/// the form sgw's files write: Compose merges it over theirs key by key (target by target) all
+/// the same. One at a path in `keep` (a map in the project's own file) stays a map.
 fn keyed_as_lists(v: &mut Value, keep: &[Vec<String>]) {
     for_each_keyed(v, |path, map| {
         if keep.iter().any(|k| path_is(k, &path)) {
             return;
         }
         let Value::Mapping(m) = map else { return };
+        if path[2] == VOLUMES {
+            *map = Value::Sequence(m.values().cloned().collect());
+            return;
+        }
         let mut items = Vec::with_capacity(m.len());
         for (k, val) in m.iter() {
             let k = key_str(k);
@@ -360,6 +471,15 @@ fn compose_diff(
             loopback: false,
         })
     };
+    // #878: one entry of a keyed list goes whole: a mount Compose replaces by its target, and a
+    // part of one (`read_only` alone) would be a mount without one
+    if keyed_entry(path) {
+        if base == cur {
+            return None;
+        }
+        note(path, Kind::Changed, notes);
+        return Some(cur.clone());
+    }
     match (base, cur) {
         (Value::Mapping(b), Value::Mapping(c)) => {
             let mut out = Mapping::new();
@@ -378,16 +498,18 @@ fn compose_diff(
                 }
                 path.pop();
             }
-            // #840: one entry of a keyed list (`environment`, `labels`) is not removed by
-            // `!reset` over sgw's list form, and `!override` would drop what sgw's other files
-            // add to it: listed, not moved
+            // #840: one entry of a keyed list (`environment`, `labels`, #878: a mount of
+            // `volumes`) is not removed by `!reset` over sgw's list form, and `!override` would
+            // drop what sgw's other files add to it: listed, not moved
             let keyed = in_keyed(path);
             for (k, bv) in b {
                 if c.contains_key(k) {
                     continue;
                 }
                 path.push(key_str(k));
-                if keyed {
+                if keyed || top_level_volume(path) {
+                    // #878: and a volume of sgw's (`volumes.pnpm-store`) goes with the mount that
+                    // comes back: `!reset` would leave the mount on a volume not defined
                     note(path, Kind::Removed, notes);
                 } else if in_keyed(path) {
                     // a whole keyed list removed: `!reset` would drop what sgw's other files add
@@ -677,6 +799,9 @@ pub struct Plan {
     /// #874: sgw's files whose change waits for another one left edited: not moved this time,
     /// with the line that says so
     pub waiting: Vec<(&'static str, String)>,
+    /// #878: the mounts listed and not moved (`Kind::expected`), by service and target: the
+    /// baseline has them, and so the volume of the stack each names (`without_volumes_of`)
+    pub mounts_back: Vec<(String, String)>,
 }
 
 impl Plan {
@@ -755,11 +880,14 @@ fn insert_at(v: &mut Value, keys: &[String], value: Value) {
 /// #874: what compose.local.yml says to have the project's value at `keys` over sgw's file,
 /// whatever sgw's is: a list or a map replaced whole (`!override`), a key the project removed
 /// removed (`!reset`), a value as it is. A variable of a keyed list, or the whole of one, is
-/// merged by key all the same: `!override` would drop what sgw's other files add to it.
+/// merged by key all the same: `!override` would drop what sgw's other files add to it. #878: a
+/// mount, by its target, is written as it is: Compose replaces sgw's at that target with it.
 fn mine_at(c: &Value, keys: &[String]) -> Value {
     match at_keys(c, keys) {
         None => tagged("reset", Value::Null),
-        Some(v @ (Value::Mapping(_) | Value::Sequence(_))) if !in_keyed(keys) => {
+        Some(v @ (Value::Mapping(_) | Value::Sequence(_)))
+            if !in_keyed(keys) && !keyed_entry(keys) =>
+        {
             tagged("override", v.clone())
         }
         Some(v) => v.clone(),
@@ -1007,9 +1135,11 @@ pub fn plan(
                         continue;
                     }
                 };
-                // #840: environment and labels variable by variable, as Compose merges them
+                // #840: environment and labels variable by variable, as Compose merges them;
+                // #878: volumes mount by mount, where each of the three is read by target
+                let skip = volumes_not_keyed(&[&new, &base, &c]);
                 for v in [&mut new, &mut base, &mut c] {
-                    keyed_as_maps(v);
+                    keyed_as_maps_but(v, &skip);
                 }
                 let (d, mut notes, resolutions) = compose_notes(
                     &base,
@@ -1040,13 +1170,24 @@ pub fn plan(
                             .filter(|n| n.kind == Kind::Taken)
                             .map(|n| n.path.clone()),
                     );
+                    plan.mounts_back.extend(
+                        notes
+                            .iter()
+                            .filter(|n| {
+                                n.kind.expected() && keyed_entry(&n.keys) && n.keys[2] == VOLUMES
+                            })
+                            .map(|n| (n.keys[1].clone(), n.keys[3].clone())),
+                    );
                     plan.baselines
                         .push((path, old.unwrap_or_else(|| tpl.to_string())));
                     plan.expected
                         .extend(notes.iter().filter(|n| n.kind.expected()).map(|n| {
-                            let map = [&base, &new, &c]
-                                .iter()
-                                .any(|v| at_keys(v, &n.keys).is_some_and(Value::is_mapping));
+                            // #878: a mount is one leaf in the comparison (`effective`), even
+                            // in the long syntax: `/data` covers nothing at `/data.d`
+                            let map = !keyed_entry(&n.keys)
+                                && [&base, &new, &c]
+                                    .iter()
+                                    .any(|v| at_keys(v, &n.keys).is_some_and(Value::is_mapping));
                             (n.path.clone(), map)
                         }));
                 }
@@ -1238,11 +1379,27 @@ pub fn plan(
             .collect();
         keyed_as_maps(&mut merged);
         // one the file has tagged (`environment: !override [...]`) or in a form not read as
-        // variables would be replaced by the moved ones, not merged with them
+        // variables would be replaced by the moved ones, not merged with them. #878: mounts
+        // merge by target, or as a plain list onto a plain list (their targets not read in one
+        // of sgw's files), which adds to it
         for (p, v) in keyed_entries(&merged) {
-            if !v.is_mapping() && !v.is_null() && at_keys(&fragment, &p).is_some() {
+            let Some(f) = at_keys(&fragment, &p) else {
+                continue;
+            };
+            let merges = if p[2] == VOLUMES {
+                (v.is_mapping() || v.is_sequence())
+                    && (f.is_mapping() || f.is_sequence())
+                    && !(v.is_sequence() && f.is_mapping())
+            } else {
+                v.is_mapping()
+            };
+            if !merges && !v.is_null() {
                 plan.blocked.push(crate::i18n::tf(
-                    "sgw.migrate.local_keyed_form",
+                    if p[2] == VOLUMES {
+                        "sgw.migrate.local_volumes_form"
+                    } else {
+                        "sgw.migrate.local_keyed_form"
+                    },
                     &[
                         ("file", local::COMPOSE_LOCAL),
                         ("key", &shown(&p.join("."))),
@@ -1250,6 +1407,17 @@ pub fn plan(
                 ));
             }
         }
+        // the mounts moved as a list go onto the file's own as a list
+        let listed: Vec<Vec<String>> = keyed_entries(&fragment)
+            .into_iter()
+            .filter(|(p, v)| p[2] == VOLUMES && v.is_sequence())
+            .map(|(p, _)| p)
+            .collect();
+        for_each_keyed(&mut merged, |path, v| {
+            if let (true, Value::Mapping(m)) = (listed.iter().any(|k| path_is(k, &path)), &*v) {
+                *v = Value::Sequence(m.values().cloned().collect());
+            }
+        });
         merge_yaml(&mut merged, &fragment);
         keyed_as_lists(&mut merged, &maps);
         let body = serde_yaml_ng::to_string(&merged)?;
@@ -1282,7 +1450,9 @@ pub fn effective(json: &str, dockerfile_moved: bool) -> anyhow::Result<serde_jso
         }
     }
     // lists whose order means nothing to Compose: a project's line in the middle of one comes
-    // out of compose.local.yml at its end
+    // out of compose.local.yml at its end. #878: `volumes` by target, each mount one leaf, so
+    // that a mount listed as NOT moved is the difference at its own path; with a target read
+    // twice or not at all, a list
     const UNORDERED: &[&str] = &[
         "volumes",
         "ports",
@@ -1304,9 +1474,68 @@ pub fn effective(json: &str, dockerfile_moved: bool) -> anyhow::Result<serde_jso
                     list.sort_by_key(|item| item.to_string());
                 }
             }
+            if let Some(list) = svc.get_mut(VOLUMES) {
+                let by_target = list.as_array().and_then(|items| {
+                    let mut m = serde_json::Map::new();
+                    for item in items {
+                        let target = item.get("target")?.as_str()?.to_string();
+                        if m.insert(target, serde_json::Value::String(item.to_string()))
+                            .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                    Some(m)
+                });
+                if let Some(m) = by_target {
+                    *list = serde_json::Value::Object(m);
+                }
+            }
         }
     }
     Ok(v)
+}
+
+/// #878: `a`, the baseline's `docker compose config`, without the volume of the stack that
+/// each of `mounts` (service, target) names, when `b`, the project's, has no such volume:
+/// Compose lists a volume only while a mount names it, so the mount listed as NOT moved brings
+/// its volume back with it. A volume `b` has stays, and is compared.
+fn without_volumes_of(
+    a: &mut serde_json::Value,
+    b: &serde_json::Value,
+    mounts: &[(String, String)],
+) {
+    let mut names = Vec::new();
+    for (service, target) in mounts {
+        let mount = a
+            .get("services")
+            .and_then(|s| s.get(service))
+            .and_then(|s| s.get(VOLUMES))
+            .and_then(|v| v.as_array())
+            .and_then(|list| {
+                list.iter()
+                    .find(|m| m.get("target").and_then(|t| t.as_str()) == Some(target.as_str()))
+            });
+        let Some(m) = mount else { continue };
+        if m.get("type").and_then(|t| t.as_str()) != Some("volume") {
+            continue;
+        }
+        if let Some(name) = m.get("source").and_then(|s| s.as_str()) {
+            if b.get(VOLUMES).and_then(|v| v.get(name)).is_none() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    if let Some(volumes) = a.get_mut(VOLUMES).and_then(|v| v.as_object_mut()) {
+        for name in names {
+            volumes.remove(&name);
+        }
+        if volumes.is_empty() && b.get(VOLUMES).is_none() {
+            if let Some(a) = a.as_object_mut() {
+                a.remove(VOLUMES);
+            }
+        }
+    }
 }
 
 /// The dotted paths where two `docker compose config` values differ.
@@ -1625,11 +1854,13 @@ pub fn run(
             );
         }
         if !plan.settled.contains(from) {
-            // #874: --apply --force would also overwrite what waits for this file
-            let key = if plan.waiting.is_empty() {
-                "sgw.migrate.kept_edited"
-            } else {
-                "sgw.migrate.kept_edited_waiting"
+            // #874: --apply --force would also overwrite what waits for this file. #878: the
+            // --take-mine line is the one above, of this file; a file without one (the
+            // devcontainer.json) is moved by hand
+            let key = match (plan.waiting.is_empty(), conflicts.is_empty()) {
+                (true, _) => "sgw.migrate.kept_edited",
+                (false, false) => "sgw.migrate.kept_edited_waiting",
+                (false, true) => "sgw.migrate.kept_edited_waiting_by_hand",
             };
             println!("      {}", tf(key, &[("file", from)]));
         }
@@ -1748,6 +1979,11 @@ pub fn run(
             || (dockerfile_moved && rel == ".devcontainer/docker-compose.yml")
     };
     if let Some(new_local) = &plan.compose_local {
+        // #878: without .env, Compose warns of DEVCONTAINER_ID unset at each use and then fails
+        // on the env_file: that is said in one line, in place of its warnings
+        if !dir.join(".env").is_file() {
+            return refuse(tf("sgw.migrate.no_env", &[("file", ".devcontainer/.env")]));
+        }
         let scratch = trial_dir()?;
         let names = ["docker-compose.yml", "docker-compose.relay.yml"];
         let mut trial: Vec<(std::path::PathBuf, String)> =
@@ -1795,7 +2031,9 @@ pub fn run(
                 std::fs::write(path, content)?;
             }
             let b = effective(&docker.compose_config(dir, &before)?, dockerfile_moved)?;
-            let a = docker.compose_config(dir, &baseline)?;
+            let mut a: serde_json::Value =
+                serde_json::from_str(&docker.compose_config(dir, &baseline)?)?;
+            without_volumes_of(&mut a, &b, &plan.mounts_back);
             let w = effective(&docker.compose_config(dir, &written)?, dockerfile_moved)?;
             // #874: a conflict taken as the project's differs between the baseline and sgw's
             // file written by definition, so the comparison with the baseline cannot vouch for
@@ -1811,7 +2049,10 @@ pub fn run(
                         .any(|p| d == p || under(d, p) || under(p, d))
                 })
                 .collect();
-            Ok((differences(&b, &effective(&a, dockerfile_moved)?), taken))
+            Ok((
+                differences(&b, &effective(&a.to_string(), dockerfile_moved)?),
+                taken,
+            ))
         })();
         let _ = std::fs::remove_dir_all(&scratch);
         match compared {
@@ -2047,13 +2288,14 @@ mod tests {
             d,
             "services:\n  dev:\n    volumes:\n    - ../data:/data:ro\n"
         );
-        // a volume removed: the list replaced whole
+        // #878: a volume removed: listed, never an !override of the list (the relay file adds
+        // to it), and marked
         let (d, notes) = diff(BASE, &BASE.replace("      - x:/x\n", ""));
+        assert_eq!(d, "");
         assert_eq!(
-            d,
-            "services:\n  dev:\n    volumes: !override\n    - ..:/workspace:cached\n"
+            (notes[0].path.as_str(), notes[0].kind, notes[0].marked),
+            ("services.dev.volumes./x", Kind::Removed, true)
         );
-        assert_eq!((notes[0].kind, notes[0].marked), (Kind::Replaced, true));
         // a key removed: reset
         let (d, notes) = diff(BASE, &BASE.replace("    dns:\n      - 127.0.0.1\n", ""));
         assert_eq!(d, "services:\n  dev:\n    dns: !reset null\n");
@@ -2096,9 +2338,6 @@ mod tests {
                 Value::Sequence(s) => Value::Sequence(s.iter().map(untag).collect()),
                 v => v.clone(),
             }
-        }
-        fn volume_target(v: &Value) -> Option<String> {
-            v.as_str()?.split(':').nth(1).map(str::to_string)
         }
         match (base, over) {
             (Value::Mapping(b), Value::Mapping(o)) => {
@@ -2198,10 +2437,10 @@ mod tests {
             ),
             // dns removed
             ("    dns:\n      - 127.0.0.1\n", ""),
-            // a volume of sgw's removed, one added
+            // #878: a volume of sgw's changed (to the long syntax), one added
             (
                 "      - pnpm-store:/pnpm-store\n",
-                "      - ../data:/data:ro\n",
+                "      - type: bind\n        source: ../pnpm\n        target: /pnpm-store\n      - ../data:/data:ro\n",
             ),
             // the command changed
             (
@@ -2224,19 +2463,38 @@ mod tests {
         keyed_as_maps(&mut base);
         keyed_as_maps(&mut project);
         let mut notes = Vec::new();
-        let d = compose_diff(&base, &project, &mut Vec::new(), &mut notes).unwrap();
-        // through the YAML text, as compose.local.yml is written and read
-        let d = yaml(&serde_yaml_ng::to_string(&d).unwrap());
-        let mut merged = base.clone();
+        let mut d = compose_diff(&base, &project, &mut Vec::new(), &mut notes).unwrap();
+        // through the YAML text, lists as compose.local.yml is written, merged over sgw's file as
+        // it is written
+        keyed_as_lists(&mut d, &[]);
+        let text = serde_yaml_ng::to_string(&d).unwrap();
+        assert!(!text.contains("!override\n    - claude"), "{text}");
+        let d = yaml(&text);
+        let mut merged = yaml(&tpl);
         compose_merge(&mut merged, &d, "");
+        keyed_as_maps(&mut merged);
         assert_eq!(
             as_compose_reads(&merged),
             as_compose_reads(&project),
-            "{d:?}"
+            "{text}"
         );
         assert!(notes
             .iter()
             .all(|n| !matches!(n.kind, Kind::Conflict | Kind::Unsure)));
+        // #878: the mounts go as plain entries, by target
+        let kinds: Vec<(&str, Kind)> = notes
+            .iter()
+            .filter(|n| n.path.contains(".volumes"))
+            .map(|n| (n.path.as_str(), n.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("services.dev.volumes./pnpm-store", Kind::Changed),
+                ("services.dev.volumes./data", Kind::Added)
+            ]
+        );
+        assert!(!text.contains("volumes: !override"), "{text}");
     }
 
     /// Read against 0.3.1's template and merged over this version's, a project's edit keeps
@@ -2659,6 +2917,155 @@ mod tests {
             Some(&yaml("[\"8080:8080\"]"))
         ));
         assert!(!loopback_ports(None, Some(&sgws)));
+    }
+
+    /// #878: a mount's target, as Compose merges by it: the short syntax with or without a
+    /// source or mode, a colon inside a variable, the long syntax. Anything else is not read.
+    #[test]
+    fn a_mount_is_read_by_its_target() {
+        for (entry, want) in [
+            ("..:/workspace:cached", Some("/workspace")),
+            ("gateway-data:/data", Some("/data")),
+            ("/anon", Some("/anon")),
+            (
+                "${SEKIMORE_AGENT_SOCK:-/run/host-services/ssh-auth.sock}:/ssh-agent/agent.sock:ro",
+                Some("/ssh-agent/agent.sock"),
+            ),
+            ("${A:-x}:${B:-/y}", Some("${B:-/y}")),
+            ("{type: bind, source: ., target: /t}", Some("/t")),
+            ("a:b:c:d", None),
+            ("a::ro", None),
+            ("${A:-x", None),
+            ("{type: bind, source: .}", None),
+            ("[x]", None),
+        ] {
+            assert_eq!(volume_target(&yaml(entry)).as_deref(), want, "{entry}");
+        }
+    }
+
+    /// #878: volumes go mount by mount: a change and an addition as plain entries, a removal
+    /// (one, all of them, or the volume it names) listed; a list not read by target in any of
+    /// the files stays a list in each.
+    #[test]
+    fn volumes_go_mount_by_mount() {
+        let read = |s: &str| {
+            let mut v = yaml(s);
+            keyed_as_maps(&mut v);
+            v
+        };
+        let base = "services:\n  sekimore-gw:\n    volumes:\n      - ./config:/etc/sekimore:ro\n      - gateway-data:/data\n  dev:\n    init: true\n    volumes:\n      - x-store:/x\n      - ..:/workspace:cached\nvolumes:\n  x-store:\n    name: x\n  gateway-data:\n    name: g\n";
+        // the gateway's mount added, dev's changed to the long syntax, one removed with its volume
+        let cur = base
+            .replace(
+                "      - gateway-data:/data\n",
+                "      - gateway-data:/data\n      - ./extra:/extra:ro\n",
+            )
+            .replace(
+                "      - ..:/workspace:cached\n",
+                "      - type: bind\n        source: ..\n        target: /workspace\n",
+            )
+            .replace("      - x-store:/x\n", "")
+            .replace("  x-store:\n    name: x\n", "");
+        let (d, notes, _) =
+            compose_notes(&read(base), &read(base), &read(&cur), true, |_| false, &[]);
+        let mut d = d.unwrap();
+        keyed_as_lists(&mut d, &[]);
+        assert_eq!(
+            serde_yaml_ng::to_string(&d).unwrap(),
+            "services:\n  sekimore-gw:\n    volumes:\n    - ./extra:/extra:ro\n  dev:\n    volumes:\n    - type: bind\n      source: ..\n      target: /workspace\n"
+        );
+        let kinds: Vec<(&str, Kind, bool)> = notes
+            .iter()
+            .map(|n| (n.path.as_str(), n.kind, n.marked))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("services.sekimore-gw.volumes./extra", Kind::Added, true),
+                ("services.dev.volumes./workspace", Kind::Changed, true),
+                ("services.dev.volumes./x", Kind::Removed, true),
+                ("volumes.x-store", Kind::Removed, true),
+            ]
+        );
+        // the whole list removed: each mount listed, never !reset (the relay file adds to it)
+        let (d, notes) = diff(
+            base,
+            &base.replace(
+                "    volumes:\n      - x-store:/x\n      - ..:/workspace:cached\n",
+                "",
+            ),
+        );
+        assert_eq!(d, "");
+        let kinds: Vec<(&str, Kind)> = notes.iter().map(|n| (n.path.as_str(), n.kind)).collect();
+        assert_eq!(
+            kinds,
+            [
+                ("services.dev.volumes./x", Kind::Removed),
+                ("services.dev.volumes./workspace", Kind::Removed)
+            ]
+        );
+        // a target read twice (or not at all) in any file: that service's list stays a list in
+        // each, and is compared as before
+        let twice = base.replace(
+            "      - x-store:/x\n",
+            "      - x-store:/x\n      - ./y:/x\n",
+        );
+        let (mut b, mut c) = (yaml(base), yaml(&twice));
+        let skip = volumes_not_keyed(&[&b, &c]);
+        assert_eq!(skip, [["services", "dev", "volumes"].map(String::from)]);
+        keyed_as_maps_but(&mut b, &skip);
+        keyed_as_maps_but(&mut c, &skip);
+        assert!(b["services"]["dev"]["volumes"].is_sequence());
+        assert!(c["services"]["sekimore-gw"]["volumes"].is_mapping());
+        let mut notes = Vec::new();
+        compose_diff(&b, &c, &mut Vec::new(), &mut notes);
+        assert_eq!(notes[0].path, "services.dev.volumes");
+        // a conflict on a mount keeps the project's as a plain entry, which Compose puts at its
+        // target in place of sgw's
+        let c = read(&cur);
+        let keys = ["services", "dev", "volumes", "/workspace"].map(String::from);
+        let mut one = Value::Mapping(Mapping::new());
+        insert_at(&mut one, &keys, mine_at(&c, &keys));
+        keyed_as_lists(&mut one, &[]);
+        assert_eq!(
+            serde_yaml_ng::to_string(&one).unwrap(),
+            "services:\n  dev:\n    volumes:\n    - type: bind\n      source: ..\n      target: /workspace\n"
+        );
+    }
+
+    /// #878: the comparison reads each mount at its target, as one leaf: what is listed as NOT
+    /// moved is that mount, and covers no other (a target with a dot in it included).
+    #[test]
+    fn the_comparison_reads_mounts_by_target() {
+        let a = r#"{"services":{"dev":{"volumes":[{"type":"volume","source":"x","target":"/x"},{"type":"bind","source":"/p","target":"/workspace"}]}}}"#;
+        let b = r#"{"services":{"dev":{"volumes":[{"type":"bind","source":"/p","target":"/workspace"}]}}}"#;
+        let c = r#"{"services":{"dev":{"volumes":[{"type":"bind","source":"/p","target":"/workspace"},{"type":"bind","source":"/q","target":"/x.d"},{"type":"volume","source":"x","target":"/x"}]}}}"#;
+        let (a, b, c) = (
+            effective(a, true).unwrap(),
+            effective(b, true).unwrap(),
+            effective(c, true).unwrap(),
+        );
+        assert_eq!(differences(&a, &b), ["services.dev.volumes./x"]);
+        let plan = Plan {
+            expected: vec![("services.dev.volumes./x".into(), false)],
+            ..Plan::default()
+        };
+        assert!(plan.meant("services.dev.volumes./x"));
+        let d = differences(&a, &c);
+        assert_eq!(d, ["services.dev.volumes./x.d"]);
+        assert!(!plan.meant(&d[0]));
+        // a field of one mount changed: the mount, not the field
+        let ro = r#"{"services":{"dev":{"volumes":[{"type":"volume","source":"x","target":"/x","read_only":true},{"type":"bind","source":"/p","target":"/workspace"}]}}}"#;
+        assert_eq!(
+            differences(&a, &effective(ro, true).unwrap()),
+            ["services.dev.volumes./x"]
+        );
+        // a target twice: a list, the whole of it a difference
+        let twice = r#"{"services":{"dev":{"volumes":[{"target":"/x","source":"a"},{"target":"/x","source":"b"}]}}}"#;
+        assert_eq!(
+            differences(&a, &effective(twice, true).unwrap()),
+            ["services.dev.volumes"]
+        );
     }
 
     /// #874: what keeps the project's value over sgw's: a list replaced whole, a key removed

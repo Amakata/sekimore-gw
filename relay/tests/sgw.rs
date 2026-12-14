@@ -10837,6 +10837,282 @@ fn migrate_marks_a_port_off_the_loopback() {
     );
 }
 
+/// The mount targets of `service` in a `docker compose config --format json`, each with its
+/// source.
+fn mounts(v: &serde_json::Value, service: &str) -> Vec<(String, String)> {
+    v["services"][service]["volumes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{service}: {v}"))
+        .iter()
+        .map(|m| {
+            (
+                m["target"].as_str().unwrap().to_string(),
+                m["source"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The mounts sgw's relay file adds, by service: they survive what compose.local.yml says.
+const RELAY_MOUNTS: &[(&str, &str)] = &[
+    ("sekimore-gw", "/ssh-agent/agent.sock"),
+    ("sekimore-gw", "/run/sekimore"),
+    ("sekimore-gw", "/run/sekimore-sidecars"),
+    ("dev", "/home/vscode/.ssh/sekimore"),
+    ("dev", "/run/sekimore"),
+];
+
+/// #878: a 0.3.1 project's mounts move mount by mount: the gateway's extra mount and dev's
+/// changed one as plain entries (never `volumes: !override`, which would drop the relay file's),
+/// dev's removed one listed and back with sgw's file. The real Compose agrees, and the stack has
+/// every mount the relay file adds.
+#[test]
+fn migrate_moves_volumes_by_target_and_keeps_the_relay_file_s() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    let compose = COMPOSE_031
+        .replace(
+            "      - gateway-data:/data\n",
+            "      - gateway-data:/data\n      - ./extra:/extra:ro\n",
+        )
+        .replace(
+            "      - pnpm-store:/pnpm-store\n",
+            "      - ../.pnpm:/pnpm-store\n",
+        )
+        .replace("      - docker-store:/var/lib/docker\n", "");
+    assert_ne!(compose, COMPOSE_031);
+    written_by_031(&f, &compose);
+    let dc = f.project.join(".devcontainer");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for want in [
+        "      ⚠ services.sekimore-gw.volumes./extra: added — moved\n",
+        "      ⚠ services.dev.volumes./pnpm-store: changed — moved\n",
+        "      ⚠ services.dev.volumes./var/lib/docker: removed — NOT moved: the local file can only add; it comes back with sgw's file\n",
+    ] {
+        assert!(stdout.contains(want), "missing {want:?} in {stdout}");
+    }
+    assert!(!stdout.contains("stays an edit"), "{stdout}");
+    assert!(!stdout.contains("!override"), "{stdout}");
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(
+            "docker compose config: the settings are the same with the moved files, but for \
+             services.dev.volumes./var/lib/docker, listed above as NOT moved"
+        ),
+        "{stdout}"
+    );
+    let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
+    assert!(!local.contains("!override"), "{local}");
+    assert!(
+        local.contains("  sekimore-gw:\n    volumes:\n    - ./extra:/extra:ro\n"),
+        "{local}"
+    );
+    assert!(
+        local.contains("    volumes:\n    - ../.pnpm:/pnpm-store\n"),
+        "{local}"
+    );
+    assert!(!local.contains("docker-store"), "{local}");
+    // the stack as Compose reads it now: the project's mounts, sgw's back, the relay file's
+    let v = real_config(&docker, &dc);
+    let (gw, dev) = (mounts(&v, "sekimore-gw"), mounts(&v, "dev"));
+    for (svc, target) in RELAY_MOUNTS {
+        let list = if *svc == "dev" { &dev } else { &gw };
+        assert!(list.iter().any(|(t, _)| t == target), "{svc} {target}: {v}");
+    }
+    assert!(
+        gw.iter()
+            .any(|(t, s)| t == "/extra" && s.ends_with("/extra")),
+        "{gw:?}"
+    );
+    assert!(gw.iter().any(|(t, _)| t == "/data"), "{gw:?}");
+    assert!(dev.iter().any(|(t, _)| t == "/var/lib/docker"), "{dev:?}");
+    let pnpm: Vec<_> = dev.iter().filter(|(t, _)| t == "/pnpm-store").collect();
+    assert_eq!(pnpm.len(), 1, "{dev:?}");
+    assert!(pnpm[0].1.ends_with("/.pnpm"), "{dev:?}");
+}
+
+/// #878, the run it was found on: a 0.3.1 project with the Web UI on `8090:8080`, an extra
+/// gateway mount and its own Dockerfile. `--take-mine` of the port, then `--apply`, moves it all:
+/// the port as the project's, the mount beside the relay file's, Dockerfile.local.
+#[test]
+fn migrate_take_mine_of_the_port_moves_a_project_with_its_own_gateway_mount() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(
+        &f,
+        &COMPOSE_031
+            .replace("\"8080:8080\"", "\"8090:8080\"")
+            .replace(
+                "      - gateway-data:/data\n",
+                "      - gateway-data:/data\n      - ./extra:/extra:ro\n",
+            ),
+    );
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(
+        dc.join("Dockerfile"),
+        "FROM ghcr.io/amakata/sgw-devcontainer-base:0.3.1\nRUN echo mine\n",
+    )
+    .unwrap();
+    // and an extension taken out of devcontainer.json, which stays an edit to move by hand
+    let dcj = dc.join("devcontainer.json");
+    let text = std::fs::read_to_string(&dcj).unwrap();
+    assert!(text.contains("\"esbenp.prettier-vscode\""));
+    std::fs::write(
+        &dcj,
+        text.replace("\"esbenp.prettier-vscode\"", "\"rust-lang.rust-analyzer\""),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    for want in [
+        "      ⚠ services.sekimore-gw.ports: changed by you and by sgw since — NOT moved",
+        "      ⚠ services.sekimore-gw.volumes./extra: added — moved\n",
+        // #878 (a): the --take-mine line is the compose file's; devcontainer.json's change is
+        // moved by hand, and --force would overwrite the Dockerfile that waits
+        "      .devcontainer/devcontainer.json stays an edit of sgw's file: move what is NOT moved by hand. Not sgw update --apply --force yet: it would also overwrite what waits (below)\n",
+        "      .devcontainer/docker-compose.yml stays an edit of sgw's file, and what waits for it stays too: take what is NOT moved (--take-mine above)",
+    ] {
+        assert!(stdout.contains(want), "missing {want:?} in {stdout}");
+    }
+    assert!(
+        stdout.find("To keep yours: sgw update --migrate --take-mine services.sekimore-gw.ports")
+            < stdout.find(".devcontainer/docker-compose.yml stays an edit"),
+        "{stdout}"
+    );
+    let take = [
+        "update",
+        "--migrate",
+        "--take-mine",
+        "services.sekimore-gw.ports",
+        "--apply",
+    ];
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &take);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("docker compose config: the settings are the same"),
+        "{stdout}"
+    );
+    assert!(dc.join("Dockerfile.local").is_file(), "{stdout}");
+    let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
+    assert!(
+        local.contains("    ports: !override\n    - 8090:8080\n"),
+        "{local}"
+    );
+    assert!(!local.contains("volumes: !override"), "{local}");
+    assert!(local.contains("    - ./extra:/extra:ro\n"), "{local}");
+    let v = real_config(&docker, &dc);
+    let gw = mounts(&v, "sekimore-gw");
+    for (svc, target) in RELAY_MOUNTS {
+        let list = if *svc == "dev" {
+            mounts(&v, "dev")
+        } else {
+            gw.clone()
+        };
+        assert!(list.iter().any(|(t, _)| t == target), "{svc} {target}: {v}");
+    }
+    assert!(gw.iter().any(|(t, _)| t == "/extra"), "{gw:?}");
+    assert_eq!(
+        v["services"]["sekimore-gw"]["ports"],
+        serde_json::json!([{"mode":"ingress","target":8080,"published":"8090","protocol":"tcp"}])
+    );
+    assert_eq!(
+        v["services"]["dev"]["build"]["dockerfile"],
+        "Dockerfile.local"
+    );
+}
+
+/// #878: a compose.local.yml with mounts of its own keeps them beside the moved ones; one with
+/// its mounts tagged (`!override`) would lose them, and stops `--apply`.
+#[test]
+fn migrate_moves_mounts_beside_the_local_file_s_own() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    init_here(&f);
+    edit_compose(
+        &f,
+        "      - ..:/workspace:cached\n",
+        "      - ..:/workspace:cached\n      - ../data:/data:ro\n",
+    );
+    let dc = f.project.join(".devcontainer");
+    std::fs::write(
+        dc.join("compose.local.yml"),
+        "services:\n  dev:\n    volumes:\n      - ./mine:/mine\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("docker compose config: the settings are the same with the moved files"),
+        "{stdout}"
+    );
+    let local = std::fs::read_to_string(dc.join("compose.local.yml")).unwrap();
+    assert!(
+        local.contains("    volumes:\n    - ./mine:/mine\n    - ../data:/data:ro\n"),
+        "{local}"
+    );
+    let dev = mounts(&real_config(&docker, &dc), "dev");
+    for target in ["/mine", "/data", "/workspace", "/home/vscode/.ssh/sekimore"] {
+        assert!(dev.iter().any(|(t, _)| t == target), "{target}: {dev:?}");
+    }
+
+    // the same with the local file's mounts tagged: nothing is written
+    let f = fixture();
+    init_here(&f);
+    edit_compose(
+        &f,
+        "      - ..:/workspace:cached\n",
+        "      - ..:/workspace:cached\n      - ../data:/data:ro\n",
+    );
+    let dc = f.project.join(".devcontainer");
+    let tagged = "services:\n  dev:\n    volumes: !override\n      - ./mine:/mine\n";
+    std::fs::write(dc.join("compose.local.yml"), tagged).unwrap();
+    let compose = std::fs::read_to_string(dc.join("docker-compose.yml")).unwrap();
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.contains(
+            ".devcontainer/compose.local.yml: services.dev.volumes is written there with a tag"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dc.join("compose.local.yml")).unwrap(),
+        tagged
+    );
+    assert_eq!(
+        std::fs::read_to_string(dc.join("docker-compose.yml")).unwrap(),
+        compose
+    );
+}
+
+/// #878 (b): without .devcontainer/.env, `--apply` says so in one line, not Compose's warnings
+/// of DEVCONTAINER_ID unset, and writes nothing.
+#[test]
+fn migrate_apply_without_the_env_file_says_so_first() {
+    let Some(docker) = real_docker() else { return };
+    let f = fixture();
+    written_by_031(
+        &f,
+        &COMPOSE_031.replace("    dns:\n      - 127.0.0.1\n", ""),
+    );
+    let dc = f.project.join(".devcontainer");
+    std::fs::remove_file(dc.join(".env")).unwrap();
+    let before = project_files(&f);
+    let (code, stdout, stderr) = real_cmd(&f, &docker, &["update", "--migrate", "--apply"]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    assert!(
+        stderr.starts_with(
+            ".devcontainer/.env is missing: docker compose cannot read the project's files \
+             without it (DEVCONTAINER_ID). Put it back (sgw init writes it), then run this again\n"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("variable is not set"), "{stderr}");
+    assert_eq!(project_files(&f), before);
+}
+
 /// #776: `init` names each project after its directory, made into what a volume name may end in,
 /// or as `--name` says; never the samples' old name, which every project shared with its volumes.
 #[test]

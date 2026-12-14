@@ -454,7 +454,10 @@ sgw update --migrate --take-mine services.sekimore-gw.ports   # あなたも sgw
   （`!override`）、消したキーは改めて消す（`!reset`）。サービスの `environment`・`labels`・`annotations` は変数ごとに移し、
   `!override` や `!reset` にはしない（relay のファイルも dev のものに足している）。足した・変えた変数は書き、消した変数
   （キーごと消したときも）は示すだけで移さない（sgw のファイルとともに戻る。`compose.local.yml` では sgw のリストの 1 項目を
-  消せない）。この版のファイルにもう無い sgw 自身の変数（`SEKIMORE_*`）は sgw のファイルとともに消える。すでにある
+  消せない）。この版のファイルにもう無い sgw 自身の変数（`SEKIMORE_*`）は sgw のファイルとともに消える。サービスの
+  `volumes` は、Compose が重ねるとおりターゲットごとにマウント単位で移す（#878）。足した・変えたマウントは普通の項目として書き
+  （relay のファイルのものを消す `volumes: !override` にはしない）、消したマウントは示すだけで移さない（ボリュームとともに
+  sgw のファイルで戻る）。すでにある
   `compose.local.yml` の変数はそのまま残し、そこにタグ（`!override`）付きで書かれていれば `--apply` は止まる。⚠ はゲートウェイ・ネットワーク・権限。受け取った雛形のあとで sgw が
   変えたものはあなたの変更ではないので移さない。あなたが sgw と同じに変えたものはこの版のものとして示す。あなたも sgw も変えたキーは、あなたの値を残す `compose.local.yml` の行と一緒に示し、そのファイルは移さない。`--take-mine <パス>`（示したとおりのパス。複数あれば繰り返す）でその行を書き、ファイルを移す。ゲートウェイのポートを、どちらもこのホストのループバックのまま変えたものは ⚠ を付けない（#785）。
   記録が合わないときはそのファイルを移さない
@@ -469,7 +472,8 @@ sgw update --migrate --take-mine services.sekimore-gw.ports   # あなたも sgw
   この版の docker-compose.yml にあるので、そのファイルを移さないあいだ Dockerfile は待ち、ほかのファイルは移る。移せたら
   `--migrate` をもう一度実行する
 - 読めないファイル、すでにある `Dockerfile.local`、`compose.local.yml` にタグ（`!override`）付きで書かれた
-  `environment`・`labels`・`annotations` は、すべてのファイルの `--apply` を止める
+  `environment`・`labels`・`annotations`・`volumes` は、すべてのファイルの `--apply` を止める。Compose がファイルを
+  読むのに要る `.devcontainer/.env` が無いときも止まる
 - post-create.sh: 末尾に足した手順は `post-create.local.sh` へ。ほかは示すだけ
 - 見本と Squid のテンプレート: 示すだけ。変更の置き場所も示す
 
