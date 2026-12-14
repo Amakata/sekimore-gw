@@ -513,7 +513,11 @@ sgw update --migrate --take-mine services.sekimore-gw.ports   # a key you and sg
   never as `!override` or `!reset` (the relay file adds to dev's): a variable you added or
   changed is written, one you removed (or the whole key) is listed and not moved (it comes back
   with sgw's file; `compose.local.yml` cannot remove one entry of sgw's list), and one of sgw's
-  own (`SEKIMORE_*`) that this version's file no longer has goes with sgw's file. An
+  own (`SEKIMORE_*`) that this version's file no longer has goes with sgw's file. A
+  service's `volumes` go mount by mount, by target as Compose merges them (#878): a mount you
+  added or changed is written as a plain entry (never `volumes: !override`, which would drop
+  the relay file's), and one you removed is listed and not moved (it comes back with sgw's
+  file, with its volume). An
   existing `compose.local.yml` keeps its own; one of these written there with a tag
   (`!override`) stops `--apply`. ⚠ marks the gateway, networking and privileges. What sgw changed since your
   template is not yours and is not moved; a change you made as sgw did is listed as this version's. A key you and sgw both changed is listed with the lines
@@ -534,9 +538,10 @@ sgw update --migrate --take-mine services.sekimore-gw.ports   # a key you and sg
 - Dockerfile: the whole file goes to `Dockerfile.local` on `FROM ${SGW_BASE}`, selected in
   `compose.local.yml`. `SGW_BASE` is in this version's docker-compose.yml, so while that file
   is not moved the Dockerfile waits, and the other files move: run `--migrate` again once it is
-- a file it cannot read, a `Dockerfile.local` already there, or an `environment`, `labels` or
-  `annotations` that `compose.local.yml` has with a tag (`!override`) stops `--apply` for every
-  file
+- a file it cannot read, a `Dockerfile.local` already there, or an `environment`, `labels`,
+  `annotations` or `volumes` that `compose.local.yml` has with a tag (`!override`) stops
+  `--apply` for every file, as does a mount there at the target of a moved one; so does a missing `.devcontainer/.env`, which Compose needs to
+  read the files
 - post-create.sh: steps added at its end go to `post-create.local.sh`; anything else is listed
 - the samples and the Squid template: listed, with where the change belongs
 

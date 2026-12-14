@@ -11,6 +11,12 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## Unreleased
+
+### Fix
+
+- `sgw update --migrate`: サービスの `volumes` を、Compose が重ねるとおりターゲットごとにマウント単位で移す。足した・変えたマウントは `compose.local.yml` の普通の項目になり、relay のファイルのマウントを消して `--apply` を止めていた `volumes: !override` にはしない。消したマウントは移さないものとして示す。`.devcontainer/.env` が無いことを 1 行で示し、編集のまま残るファイルは `--take-mine` がどこにあるかを示す (#878)
+
 ## 0.3.2-beta.16（2026-12-14）
 
 0.3 系列のプレリリース。`sgw update --migrate` が、衝突したキーにあなたの値を残す行を示し、`--take-mine` でそれを書く。更新で変えるものはない。
