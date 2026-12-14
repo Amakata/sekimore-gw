@@ -12,11 +12,15 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
-## Unreleased
+## 0.3.2-beta.16 (2026-12-14)
+
+A prerelease of the 0.3 line. `sgw update --migrate` shows the lines that keep your value for a conflict, and `--take-mine` writes them. Nothing to change when you upgrade.
 
 ### Fix
 
-- `sgw update --migrate`: a key you and sgw both changed is shown with the lines of `compose.local.yml` that keep yours, and `--take-mine <path>` writes them and moves the file; `--apply` checks with `docker compose config` that what it writes has your value. The gateway's port moved within this host's loopback on both sides is not marked ⚠. While docker-compose.yml is left an edit, the Dockerfile waits for it and the other files (devcontainer.local.json, post-create.local.sh) are written; what stops every file says so (#874)
+- `sgw update --migrate`: a key you and sgw both changed is shown with the `compose.local.yml` lines that keep yours; `--take-mine <path>` writes them, and `--apply` checks with `docker compose config` that your value holds (#874)
+- `sgw update --migrate`: a gateway port moved within this host's loopback on both sides is not marked ⚠ (#874)
+- `sgw update --migrate`: while docker-compose.yml is left an edit, the Dockerfile waits for it and the other files are written; what stops every file says so (#874)
 
 ## 0.3.2-beta.15 (2026-12-11)
 
