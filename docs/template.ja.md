@@ -271,7 +271,7 @@ compose のファイルに何が書いてあっても dev はホストのファ�
 並ぶものだけ。Linux では dev はホストそのものの root。だから Docker Engine では、ホスト側の守り（ストアの
 パスフレーズ、承認、sgw の記録、署名鍵）は、ホストを攻撃しない dev に対してしか効かない。Linux のホストでは
 信頼できる dev だけを動かす。直すのは #768。dev が privileged で
-動くあいだ、`sgw check` と `sgw verify` がそこで警告する（dev のコンテナから、dev が動いていなければ compose
+動くあいだ、`sgw check` と `sgw verify` がそこで警告する（止まったものも含めて dev のコンテナから読み、dev のコンテナが 1 つもないときだけ compose
 から読む）。Docker Desktop では新しく何も言わない。
 
 macOS で Keychain が守るもの: 承認の鍵はファイルではないので、dev は `/Users` の共有から読めず、承認や

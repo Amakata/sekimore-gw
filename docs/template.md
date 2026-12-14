@@ -314,7 +314,7 @@ what File sharing lists; on Linux, dev is root on the host itself. So on Docker 
 host-side protections (the store's passphrase, the approvals, sgw's records, the signing key)
 hold only against a dev that does not attack the host. Run only a dev you trust on a Linux host;
 the fix is tracked in #768. `sgw check` and `sgw verify` warn there while dev
-runs privileged (read off dev's container, or the compose when dev is not running); on Docker
+runs privileged (read off every dev container, an exited one too; off the compose only when there is none); on Docker
 Desktop they say nothing new.
 
 What the Keychain protects on macOS: the approvals key is not a file, so dev cannot read it

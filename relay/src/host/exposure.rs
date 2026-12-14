@@ -413,40 +413,61 @@ pub fn compose_dev_privileged(json: &str) -> Result<bool, String> {
     Ok(dev.get("privileged").and_then(|p| p.as_bool()) == Some(true))
 }
 
-/// #873: whether dev runs privileged: its container's `HostConfig.Privileged` when `dev` found
-/// one, else the running stack's compose (dev not running). Err: what could not be read, said
-/// as a skip, never as a warning.
+/// #873: whether dev runs privileged: every dev container of this stack, running or exited,
+/// by its `HostConfig.Privileged` (privileged when any is). Only when there is no dev container
+/// at all, the running stack's compose: dev can edit the compose files, so they never speak for
+/// a container that exists. `devs`: the stack's dev containers as `(id, state)`. Err: what could
+/// not be read, every lookup tried, said as a skip, never as a warning.
 pub fn dev_privileged(
     docker: &super::docker::Docker,
-    dev: anyhow::Result<String>,
+    devs: anyhow::Result<Vec<(String, String)>>,
     gateway: Option<&str>,
 ) -> Result<bool, String> {
-    let e = |e: anyhow::Error| format!("{e:#}");
-    match dev {
-        Ok(cid) => match docker
-            .inspect(&cid, "{{.HostConfig.Privileged}}")
-            .map_err(e)?
-            .as_str()
-        {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            other => Err(format!(
-                "docker inspect said {other:?} of dev's HostConfig.Privileged"
-            )),
-        },
-        Err(_) => {
-            let sf = docker.stack_files(gateway).map_err(e)?;
-            let json = docker
-                .compose_config_as(&sf.proj, &sf.dir, &sf.files, sf.env_file.as_deref())
-                .map_err(e)?;
-            compose_dev_privileged(&json)
+    let listed = match devs {
+        Ok(d) if d.is_empty() => "no dev container in this stack".to_string(),
+        Ok(d) => return containers_privileged(docker, &d),
+        Err(e) => format!("the dev containers could not be listed: {e:#}"),
+    };
+    let compose = || -> anyhow::Result<String> {
+        let sf = docker.stack_files(gateway)?;
+        docker.compose_config_as(&sf.proj, &sf.dir, &sf.files, sf.env_file.as_deref())
+    };
+    match compose() {
+        Ok(json) => {
+            compose_dev_privileged(&json).map_err(|e| format!("{listed}; the compose: {e}"))
         }
+        Err(e) => Err(format!("{listed}; the compose could not be read: {e:#}")),
     }
 }
 
-/// #873: what `sgw verify` says of the host's disks. On a Mac (Docker Desktop) dev reaches
-/// Docker Desktop's VM and what File sharing lists (#814), not the Mac's disks: nothing is
-/// asked of docker. Elsewhere (Docker Engine) a privileged dev is root on this host. Docker
+/// #873: whether any of `devs` runs privileged, by `docker inspect`. One that says so is enough;
+/// otherwise one that could not be read makes the answer unknown.
+fn containers_privileged(
+    docker: &super::docker::Docker,
+    devs: &[(String, String)],
+) -> Result<bool, String> {
+    let mut unread = Vec::new();
+    for (id, state) in devs {
+        match docker.inspect(id, "{{.HostConfig.Privileged}}") {
+            Ok(s) if s == "true" => return Ok(true),
+            Ok(s) if s == "false" => {}
+            Ok(s) => unread.push(format!("{id} ({state}): docker inspect said {s:?}")),
+            Err(e) => unread.push(format!("{id} ({state}): {e:#}")),
+        }
+    }
+    if unread.is_empty() {
+        return Ok(false);
+    }
+    let several = if devs.len() > 1 {
+        format!("several dev containers ({}); ", devs.len())
+    } else {
+        String::new()
+    };
+    Err(format!("{several}{}", unread.join("; ")))
+}
+
+/// #873: what `sgw verify` says of the host's disks. On macOS dev's root is inside a VM, not
+/// on the Mac: nothing is asked of docker. Elsewhere (Docker Engine) a privileged dev is root on this host. Docker
 /// Desktop for Linux is not told apart: sgw takes its socket in the home only through
 /// `SGW_DOCKER_HOST`, and a warning there errs on the side of saying too much.
 pub fn host_disks_said(
@@ -456,17 +477,12 @@ pub fn host_disks_said(
     if mac {
         return (
             Level::Skip,
-            "Docker Desktop: dev reaches Docker Desktop's VM and what File sharing lists (#814), \
-             not this Mac's disks"
-                .into(),
+            "macOS: dev's root is inside a VM, not this Mac".into(),
         );
     }
     match privileged() {
         Ok(true) => (Level::Warn, t("sgw.exposure.host_disks")),
-        Ok(false) => (
-            Level::Ok,
-            "dev does not run privileged: it does not reach this host's disks".into(),
-        ),
+        Ok(false) => (Level::Ok, "dev does not run privileged".into()),
         Err(why) => (
             Level::Skip,
             format!("whether dev runs privileged could not be read: {why}"),
@@ -477,7 +493,7 @@ pub fn host_disks_said(
 /// #873: the warning for `sgw check`, or None when dev is not privileged, this is a Mac, or
 /// docker did not say.
 pub fn host_disks_warning(docker: &super::docker::Docker) -> Option<String> {
-    let dev = || dev_privileged(docker, docker.find_container(super::docker::DEV), None);
+    let dev = || dev_privileged(docker, docker.all_of(super::docker::DEV), None);
     match host_disks_said(desktop_mac(), dev) {
         (Level::Warn, w) => Some(w),
         _ => None,
