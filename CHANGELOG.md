@@ -12,6 +12,19 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2-beta.18 (2026-12-14)
+
+A prerelease of the 0.3 line. `sgw restart` and `sgw recreate` unlock the store before dev's setup, and setup says why a signing key does not sign. Nothing to change when you upgrade.
+
+### Fix
+
+- `sgw restart` / `sgw recreate`: the store is unlocked before dev's setup, so a per-person `{signing_key}` is readable by the setup; when it is still locked, one line says signing waits for `sgw unlock`, then `sgw refresh` (#881)
+- `recreate` tries the stored passphrase first and asks on the terminal only after dev's setup; a terminal unlock with a per-person signing key runs the setup again (#881)
+- `sgw-agent setup` reports the signing key's state (ready, not in the host agent, locked, unset, malformed, unreadable, off) from `/signing/owner`; only a key missing from the host agent asks for `ssh-add` (#881)
+- A per-person value read as locked is read again before it is reported, and an unlock wakes the refresher, so `sgw refresh` signs without Rebuild Container (#881)
+- The signing socket line says whose it is against dev's uid, and warns when `relay.signing_key.socket_uid` keeps git in dev from opening it (#881)
+- `sgw check` / `sgw verify`: the hint for a per-person signing key is `sgw refresh`, not Rebuild Container (#881)
+
 ## 0.3.2-beta.17 (2026-12-14)
 
 A prerelease of the 0.3 line. `sgw update --migrate` moves a service's `volumes` mount by mount. Nothing to change when you upgrade.
