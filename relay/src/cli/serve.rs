@@ -591,8 +591,13 @@ async fn relay(
             // #334: and the per-person values, so a lock takes them at once rather than within a tick
             lock_vars.forget();
         });
+        // #881: and an unlock has them read at once, rather than within a tick
+        let unlock_vars = vars.clone();
+        let on_unlock: store::control::OnUnlock = Arc::new(move || unlock_vars.wake());
         tokio::spawn(async move {
-            if let Err(e) = store::control::serve(sock, store, forget_caches).await {
+            if let Err(e) =
+                store::control::serve_with_unlock(sock, store, forget_caches, on_unlock).await
+            {
                 log::error!("control socket: {e}");
             }
         });

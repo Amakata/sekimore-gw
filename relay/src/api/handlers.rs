@@ -809,7 +809,8 @@ async fn signing_line(ctx: &ApiContext, mode: SigningMode) -> String {
 /// Any project token will do and no permission is asked: the only thing this changes is which uid
 /// on the shared volume may open the socket, and root in the dev container can open it whatever the
 /// owner is. What it fixes is a dev user Dev Containers gave the host's uid on Linux (501, say),
-/// shut out of a socket made for 1000. Root is refused: that would shut the dev user out instead.
+/// shut out of a socket made for 1000. Root is not followed: that would shut the dev user out
+/// instead.
 ///
 /// #881: the answer also carries the signing key's state (`signing`), since dev's setup asks
 /// this on every start and `/bootstrap` only when its token has gone; and the line says whose
@@ -818,10 +819,6 @@ async fn signing_owner(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse
     let uid = req
         .uid
         .ok_or_else(|| ApiError::bad_request("uid is required"))?;
-    need(
-        uid != 0,
-        "uid 0 is root; the socket is for the dev container's user",
-    )?;
     let Some(sig) = &ctx.signing else {
         return Ok(ApiResponse {
             message: Some("no signing key is offered by the gateway".into()),
@@ -829,12 +826,27 @@ async fn signing_owner(ctx: &ApiContext, req: &ApiRequest) -> Result<ApiResponse
             ..ApiResponse::ok()
         });
     };
-    let changed = sig.follow_dev_uid(uid).map_err(|e| ApiError {
-        status: StatusCode::INTERNAL_SERVER_ERROR,
-        message: format!("cannot hand the signing socket to uid {uid}: {e}"),
-    })?;
+    // #881: the socket is left as it is when dev's user is root, or the owner cannot be changed,
+    // but the state still comes back: setup would otherwise go on with what an earlier start saved
+    let message = if uid == 0 {
+        format!(
+            "the signing socket stays with uid {}: dev's user is root, which opens it whatever its owner",
+            sig.socket_uid()
+        )
+    } else {
+        match sig.follow_dev_uid(uid) {
+            Ok(changed) => owner_line(uid, sig.socket_uid(), changed),
+            Err(e) => {
+                log::warn!("cannot hand the signing socket to uid {uid}: {e}");
+                format!(
+                    "WARNING: the gateway cannot hand the signing socket to dev's user (uid {uid}): {e}. It stays with uid {}, and git commit fails to sign",
+                    sig.socket_uid()
+                )
+            }
+        }
+    };
     Ok(ApiResponse {
-        message: Some(owner_line(uid, sig.socket_uid(), changed)),
+        message: Some(message),
         signing: Some(signing_report(ctx).await),
         ..ApiResponse::ok()
     })
@@ -849,7 +861,7 @@ fn owner_line(dev: u32, now: u32, changed: bool) -> String {
         format!("the signing socket {verb} to dev's user (uid {dev})")
     } else {
         format!(
-            "WARNING: the signing socket belongs to uid {now}, as relay.signing_key.socket_uid in config.yml sets it, and dev's user is uid {dev}: git in dev cannot open it, and commits will not sign. On the host, take socket_uid out of config.yml (the socket then follows dev's user) and sgw restart"
+            "WARNING: the signing socket belongs to uid {now}, as relay.signing_key.socket_uid in config.yml sets it, and dev's user is uid {dev}: git in dev cannot open it, and git commit fails to sign. On the host, take socket_uid out of config.yml (the socket then follows dev's user) and sgw restart"
         )
     }
 }

@@ -9110,7 +9110,7 @@ fn verify_says_commit_signing_is_not_configured_without_a_host_key() {
         .unwrap();
     let (stdout, _) = text(&out);
     assert!(
-        stdout.contains("and the gateway offers dev no signing socket. On the host: sgw var set signing_key and ssh-add that key, then sgw refresh (until then, sgw refresh turns signing off)"),
+        stdout.contains("and the gateway offers dev no signing socket. On the host: sgw var set signing_key and ssh-add that key, then sgw refresh. Until the key is there, sgw refresh turns signing off"),
         "{stdout}"
     );
     assert!(
@@ -13249,13 +13249,17 @@ fn recreate_unlocks_the_store_before_dev_s_setup() {
     assert!(!stdout.contains(SIGNING_WAITS), "{stdout}");
 
     fresh_log(&f);
+    // a locked store and a stored passphrase: --no-unlock still leaves it alone
     let out = sgw(&f, &["recreate", "--no-unlock"])
         .stdin(std::process::Stdio::null())
+        .env("FAKE_STORE", "locked")
+        .env("SGW_PASSPHRASE_DIR", stored_passphrase(&f))
         .output()
         .unwrap();
     let (stdout, stderr) = text(&out);
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
     assert!(log(&f).contains("sgw-agent setup"), "{}", log(&f));
+    assert!(!log(&f).contains("sekimore-relay unlock"), "{}", log(&f));
     let waits = position(&stdout, SIGNING_WAITS);
     let heading = position(&stdout, "== dev: pointing the running dev container");
     assert!(waits < heading, "{stdout}");

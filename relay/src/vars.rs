@@ -183,20 +183,41 @@ impl VarError {
 impl std::error::Error for VarError {}
 
 /// The values the config refers to, as last read. Shared by every clone.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Vars {
     cell: Arc<RwLock<HashMap<String, State>>>,
-    /// Wakes the refresher: the store changed (a set, a delete, a lock), read it now
+    /// Wakes the refresher: the store changed (a set, a delete, a lock, an unlock), read it now
     changed: Arc<tokio::sync::Notify>,
-    /// #881: told after each read of the store, so a caller that woke the refresher can wait for it
-    read: Arc<tokio::sync::Notify>,
+    /// #881: the number of the refresher's reads that have started, and of the last one that
+    /// finished. `reread` waits for a read numbered after the ones under way when it asked: one
+    /// that started before the unlock would answer "locked" again
+    started: Arc<std::sync::atomic::AtomicU64>,
+    finished: Arc<tokio::sync::watch::Sender<u64>>,
     /// #881: whether a refresher keeps these current; without one, nothing would answer `reread`
     refreshed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for Vars {
+    fn default() -> Self {
+        Vars {
+            cell: Arc::default(),
+            changed: Arc::default(),
+            started: Arc::default(),
+            finished: Arc::new(tokio::sync::watch::channel(0).0),
+            refreshed: Arc::default(),
+        }
+    }
 }
 
 impl Vars {
     pub fn new() -> Self {
         Vars::default()
+    }
+
+    /// #881: the store was unlocked (or anything else changed it without a lock): read it now.
+    /// The values stand as they are until that read replaces them.
+    pub fn wake(&self) {
+        self.changed.notify_one();
     }
 
     /// What is known about `key`. One never read counts as missing.
@@ -232,19 +253,20 @@ impl Vars {
         self.changed.notify_one();
     }
 
-    /// #881: read the store again now and wait for that read, at most `within`. An unlock does not
-    /// tell the values, so one read as locked stays so until the next tick; dev's setup, run right
-    /// after `sgw restart` unlocks, would be told the store is locked. Without a refresher (a
-    /// one-shot subcommand, which has just read the store) this returns at once.
+    /// #881: read the store again now and wait for a read that starts after this call, at most
+    /// `within`. An unlock wakes the refresher itself (`wake`); this is the safety net for a
+    /// caller that must not be told "locked" by a read older than the unlock. Without a refresher
+    /// (a one-shot subcommand, which has just read the store) this returns at once.
     pub async fn reread(&self, within: Duration) {
-        if !self.refreshed.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::sync::atomic::Ordering;
+        if !self.refreshed.load(Ordering::SeqCst) {
             return;
         }
-        let read = self.read.notified();
-        tokio::pin!(read);
-        read.as_mut().enable();
+        // reads numbered up to `started` may have begun before the caller's moment
+        let want = self.started.load(Ordering::SeqCst) + 1;
+        let mut rx = self.finished.subscribe();
         self.changed.notify_one();
-        let _ = tokio::time::timeout(within, read).await;
+        let _ = tokio::time::timeout(within, rx.wait_for(|n| *n >= want)).await;
     }
 
     /// An ssh option with its references filled in, checked as the value fits an ssh option and
@@ -343,9 +365,13 @@ pub fn spawn_refresher(vars: Vars, keys: Vec<String>, source: SecretSource) {
         return;
     }
     vars.refreshed
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     tokio::spawn(async move {
         loop {
+            let n = vars
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
             let now = read(&keys, &source).await;
             let summary: Vec<String> = keys
                 .iter()
@@ -359,7 +385,7 @@ pub fn spawn_refresher(vars: Vars, keys: Vec<String>, source: SecretSource) {
             if vars.replace_all(now) {
                 log::info!("per-person values: {}", summary.join(", "));
             }
-            vars.read.notify_waiters();
+            vars.finished.send_replace(n);
             tokio::select! {
                 _ = tokio::time::sleep(REFRESH) => {}
                 _ = vars.changed.notified() => {}

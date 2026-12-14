@@ -667,10 +667,13 @@ pub async fn setup(s: &Settings, gw: Ipv4Addr) -> anyhow::Result<Option<Outcome>
                 // /bootstrap, which a start that keeps its token does not ask
                 Some(why) => {
                     println!("[agent] relay:   {why}.");
-                    if sig_state.is_some() {
-                        println!("[agent] relay:   Then, on the host: sgw refresh.");
-                    } else {
-                        println!("[agent] relay:   Then Rebuild Container.");
+                    match sig_state.as_deref() {
+                        // the store answered with something no command here fixes
+                        Some("unreadable") => println!(
+                            "[agent] relay:   The gateway's log says why, on the host: sgw logs."
+                        ),
+                        Some(_) => println!("[agent] relay:   Then, on the host: sgw refresh."),
+                        None => println!("[agent] relay:   Then Rebuild Container."),
                     }
                 }
                 None => println!("[agent] relay:   On the host: set relay.signing_key in config.yml, ssh-add that key, sgw recreate, then Rebuild Container."),

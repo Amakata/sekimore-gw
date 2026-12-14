@@ -1880,7 +1880,7 @@ fn git_signs(ctx: &mut Ctx) -> anyhow::Result<()> {
         s if s.starts_with("nohost ") => {
             // #881: dev's setup asks for the key on every run, so sgw refresh picks it up
             let fix = match super::ops::signing_var(ctx.project) {
-                Some(k) => format!("sgw var set {k} and ssh-add that key, then sgw refresh (until then, sgw refresh turns signing off)"),
+                Some(k) => format!("sgw var set {k} and ssh-add that key, then sgw refresh. Until the key is there, sgw refresh turns signing off"),
                 None => "set relay.signing_key in config.yml and ssh-add that key, or sgw refresh to turn signing off".to_string(),
             };
             ctx.warn(&format!(

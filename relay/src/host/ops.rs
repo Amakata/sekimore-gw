@@ -331,14 +331,40 @@ fn store_state(docker: &Docker) -> String {
 /// this terminal, else the operator is told the command. Never fails the command it runs for:
 /// a command that needs the store says so itself. #881: false when the store is left locked, so
 /// what runs next can say what waits for `sgw unlock`; true when it is open, or was not locked.
+/// False too when the gateway never answered: nothing says the store is open.
 pub fn unlock_if_locked(docker: &Docker, project: &str, no_tty: bool) -> bool {
-    use std::io::IsTerminal;
-    if store_state(docker) != "locked" {
-        return true;
+    match unlock_from_stored(docker, project) {
+        Stored::Open => true,
+        Stored::Unanswered => false,
+        Stored::Locked if can_ask(no_tty) => unlock_on_terminal(docker, no_tty),
+        Stored::Locked => {
+            println!("{}", t("sgw.recreate.left_locked"));
+            false
+        }
+    }
+}
+
+/// #881: where the unlock step left the store before anyone is asked anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// Open, or not locked (no passphrase yet)
+    Open,
+    /// Locked, and no stored passphrase opened it
+    Locked,
+    /// The gateway did not say
+    Unanswered,
+}
+
+/// The unlock step without the terminal: the store's state, and a passphrase stored on this
+/// host (the Keychain, the cred file) if it is locked. `SGW_NO_AUTO_UNLOCK` leaves it locked.
+fn unlock_from_stored(docker: &Docker, project: &str) -> Stored {
+    match store_state(docker).as_str() {
+        "locked" => {}
+        "" => return Stored::Unanswered,
+        _ => return Stored::Open,
     }
     if std::env::var_os("SGW_NO_AUTO_UNLOCK").is_some() {
-        println!("{}", t("sgw.recreate.left_locked"));
-        return false;
+        return Stored::Locked;
     }
     // a Keychain that did not answer is said, then the terminal is asked as with none stored
     let found = super::passphrase::lookup_here(project)
@@ -350,15 +376,27 @@ pub fn unlock_if_locked(docker: &Docker, project: &str, no_tty: bool) -> bool {
         let (argv, input) = super::passphrase::unlock_invocation(&found);
         if let Ok(cid) = docker.find_container(GATEWAY) {
             if matches!(docker.exec_with_stdin(&cid, &argv, &input), Ok(0)) {
-                return true;
+                return Stored::Open;
             }
         }
     }
-    if !no_tty && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        println!("{}", t("sgw.unlock.asking"));
-        if matches!(relay(docker, &["unlock".to_string()], no_tty), Ok(0)) {
-            return true;
-        }
+    Stored::Locked
+}
+
+/// Whether the unlock step may ask on this terminal.
+fn can_ask(no_tty: bool) -> bool {
+    use std::io::IsTerminal;
+    !no_tty
+        && std::env::var_os("SGW_NO_AUTO_UNLOCK").is_none()
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+}
+
+/// The unlock step's last resort: the passphrase typed here. True when it opened the store.
+fn unlock_on_terminal(docker: &Docker, no_tty: bool) -> bool {
+    println!("{}", t("sgw.unlock.asking"));
+    if matches!(relay(docker, &["unlock".to_string()], no_tty), Ok(0)) {
+        return true;
     }
     println!("{}", t("sgw.recreate.left_locked"));
     false
@@ -390,24 +428,44 @@ pub fn recreate(
         return Ok(sidecars_outcome(&report, sides));
     }
     // `docker.recreate` has waited for the new gateway to answer
-    let open = if no_unlock || std::env::var_os("SGW_NO_AUTO_UNLOCK").is_some() {
-        println!("{}", t("sgw.recreate.left_locked"));
-        false
+    let auto = !no_unlock && std::env::var_os("SGW_NO_AUTO_UNLOCK").is_none();
+    // #362: the keychain or the cred file first — nobody is asked anything yet
+    let stored = if auto {
+        unlock_from_stored(docker, &project.name())
     } else {
-        // #362: the keychain, else this terminal, else the command to run
-        unlock_if_locked(docker, &project.name(), no_tty)
+        Stored::Locked
     };
+    // #881: the terminal is asked only after dev's setup: an answer that comes late, or a Ctrl-C,
+    // must not leave dev on the old gateway's address
+    let ask = auto && stored == Stored::Locked && can_ask(no_tty);
+    if stored == Stored::Locked && !ask {
+        println!("{}", t("sgw.recreate.left_locked"));
+    }
+    if stored != Stored::Open && !ask {
+        signing_waits_for_unlock(project);
+    }
     // #274: a dev container already up keeps the old gateway's address in /etc/resolv.conf and
     // its default route; Docker may hand the new container another one. The setup points dev
     // at whatever answers on port 53 now, whether or not the store was opened
-    if !open {
-        signing_waits_for_unlock(project);
-    }
     dev_setup(
         docker,
         "sgw.recreate.dev_setup",
         "sgw.recreate.dev_setup_failed",
     );
+    if ask {
+        if unlock_on_terminal(docker, no_tty) {
+            // the setup above could not read a per-person signing key; now it can
+            if signing_var(project).is_some() {
+                dev_setup(
+                    docker,
+                    "sgw.recreate.dev_setup_signing",
+                    "sgw.recreate.dev_setup_failed",
+                );
+            }
+        } else {
+            signing_waits_for_unlock(project);
+        }
+    }
     Ok(sidecars_outcome(&report, sides))
 }
 

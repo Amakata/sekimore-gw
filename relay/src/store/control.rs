@@ -154,11 +154,37 @@ impl Response {
 /// the relay's cache behind the old one (#322).
 pub type ForgetCaches = Arc<dyn Fn() + Send + Sync>;
 
+/// #881: whatever reads the store on its own clock and should read it now that it opened. The
+/// per-person values are read every 5 s; without this, a `{name}` stays "locked" that long after
+/// `sgw unlock`, and dev's setup run right after it is told so.
+pub type OnUnlock = Arc<dyn Fn() + Send + Sync>;
+
+/// What the requests that change the store tell the rest of the relay.
+#[derive(Clone)]
+struct Hooks {
+    forget_caches: ForgetCaches,
+    on_unlock: OnUnlock,
+}
+
 pub async fn serve(
     path: PathBuf,
     store: Arc<Mutex<SecretStore>>,
     forget_caches: ForgetCaches,
 ) -> io::Result<()> {
+    serve_with_unlock(path, store, forget_caches, Arc::new(|| {})).await
+}
+
+/// `serve`, and `on_unlock` after the store is opened (`unlock`, or `init`, which leaves it open).
+pub async fn serve_with_unlock(
+    path: PathBuf,
+    store: Arc<Mutex<SecretStore>>,
+    forget_caches: ForgetCaches,
+    on_unlock: OnUnlock,
+) -> io::Result<()> {
+    let hooks = Hooks {
+        forget_caches,
+        on_unlock,
+    };
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
@@ -170,9 +196,9 @@ pub async fn serve(
     loop {
         let (stream, _) = listener.accept().await?;
         let store = store.clone();
-        let forget_caches = forget_caches.clone();
+        let hooks = hooks.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle(stream, store, forget_caches).await {
+            if let Err(e) = handle(stream, store, hooks).await {
                 log::warn!("control connection: {e}");
             }
         });
@@ -187,7 +213,7 @@ const MAX_REQUEST: u64 = 8 * 1024 * 1024;
 async fn handle(
     stream: UnixStream,
     store: Arc<Mutex<SecretStore>>,
-    forget_caches: ForgetCaches,
+    hooks: Hooks,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -196,7 +222,7 @@ async fn handle(
         Response::err(format!("request is longer than {MAX_REQUEST} bytes"))
     } else {
         match serde_json::from_str::<Request>(&line) {
-            Ok(req) => apply(req, &store, &forget_caches).await,
+            Ok(req) => apply(req, &store, &hooks).await,
             Err(e) => Response::err(format!("bad request: {e}")),
         }
     };
@@ -219,11 +245,8 @@ fn parse_kdf(name: Option<&str>) -> Result<super::crypto::Kdf, Response> {
     }
 }
 
-async fn apply(
-    req: Request,
-    store: &Arc<Mutex<SecretStore>>,
-    forget_caches: &ForgetCaches,
-) -> Response {
+async fn apply(req: Request, store: &Arc<Mutex<SecretStore>>, hooks: &Hooks) -> Response {
+    let forget_caches = &hooks.forget_caches;
     let mut store = store.lock().await;
     match req {
         Request::Status => {
@@ -241,6 +264,7 @@ async fn apply(
             match store.unlock(&secret) {
                 Ok(()) => {
                     log::info!("secret store unlocked");
+                    (hooks.on_unlock)();
                     Response::ok("unlocked")
                 }
                 // `Locked` here is the AEAD tag failing to open the wrapped DEK, which is what a
@@ -262,6 +286,7 @@ async fn apply(
             match store.initialise(&secret, kdf, super::crypto::KdfParams::default()) {
                 Ok(()) => {
                     log::info!("secret store initialised (kdf {})", kdf.as_str());
+                    (hooks.on_unlock)();
                     Response::ok("initialised and unlocked")
                 }
                 Err(e) => Response::err(e.to_string()),
@@ -634,6 +659,58 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         (sock, dir)
+    }
+
+    /// #881: an unlock that opens the store tells `on_unlock` (the per-person values read it at
+    /// once); a wrong passphrase, a status or a lock does not.
+    #[tokio::test]
+    async fn an_unlock_that_opens_the_store_tells_on_unlock_and_nothing_else_does() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("control.sock");
+        let mut store = SecretStore::open(&dir.path().join("secrets.db")).unwrap();
+        store
+            .initialise(
+                &Secret::new(b"correct horse".to_vec()),
+                Kdf::Argon2id,
+                fast(),
+            )
+            .unwrap();
+        store.lock();
+        let store = Arc::new(Mutex::new(store));
+        let told = Arc::new(AtomicUsize::new(0));
+        let t = told.clone();
+        let s = sock.clone();
+        tokio::spawn(async move {
+            serve_with_unlock(
+                s,
+                store,
+                Arc::new(|| {}),
+                Arc::new(move || {
+                    t.fetch_add(1, Ordering::SeqCst);
+                }),
+            )
+            .await
+        });
+        for _ in 0..50 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (ok, _) = call(&sock, r#"{"op":"unlock","passphrase":"wrong"}"#)
+            .await
+            .unwrap();
+        assert!(!ok);
+        call(&sock, r#"{"op":"status"}"#).await.unwrap();
+        assert_eq!(told.load(Ordering::SeqCst), 0);
+        let (ok, _) = call(&sock, r#"{"op":"unlock","passphrase":"correct horse"}"#)
+            .await
+            .unwrap();
+        assert!(ok);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+        call(&sock, r#"{"op":"lock"}"#).await.unwrap();
+        assert_eq!(told.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

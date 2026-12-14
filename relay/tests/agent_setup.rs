@@ -1612,10 +1612,18 @@ async fn signing_owner_says_whose_the_socket_is_against_dev_s_uid() {
     assert_eq!(
         resp.message.as_deref(),
         Some(format!(
-            "WARNING: the signing socket belongs to uid {me}, as relay.signing_key.socket_uid in config.yml sets it, and dev's user is uid {}: git in dev cannot open it, and commits will not sign. On the host, take socket_uid out of config.yml (the socket then follows dev's user) and sgw restart",
+            "WARNING: the signing socket belongs to uid {me}, as relay.signing_key.socket_uid in config.yml sets it, and dev's user is uid {}: git in dev cannot open it, and git commit fails to sign. On the host, take socket_uid out of config.yml (the socket then follows dev's user) and sgw restart",
             me + 1
         ).as_str())
     );
+
+    // #881: dev's user is root: not refused, the owner left alone, and the state still said
+    let resp = owner(0).await;
+    assert_eq!(
+        resp.message.as_deref(),
+        Some(format!("the signing socket stays with uid {me}: dev's user is root, which opens it whatever its owner").as_str())
+    );
+    assert_eq!(resp.signing.unwrap().state, "ready");
 
     // the host's agent loses the key: the socket and the fingerprint, and why
     host.ssh_add(&["-D"]);
@@ -1795,6 +1803,21 @@ async fn a_setup_that_keeps_its_token_says_why_a_per_person_key_does_not_sign() 
     assert!(!out.contains("trailing words"), "{out}");
     assert!(!out.contains(ssh_add), "{out}");
     assert!(!commit_is_signed(&b));
+
+    // ---- unreadable: the store answered otherwise; the gateway's log, not a refresh ----
+    set_var(
+        &vars,
+        State::Unavailable("database disk image is malformed".into()),
+    );
+    let out = run().await;
+    assert!(
+        out.contains(&format!(
+            "{no_key}[agent] relay:   {{signing_key}} cannot be read from the secret store: database disk image is malformed.\n[agent] relay:   The gateway's log says why, on the host: sgw logs.\n"
+        )),
+        "{out}"
+    );
+    assert!(!out.contains(refresh), "{out}");
+    assert!(!out.contains(ssh_add), "{out}");
 
     // ---- the value is good, and the host's agent lacks the key: only now ssh-add ----
     set_var(&vars, State::Set(fp.clone()));

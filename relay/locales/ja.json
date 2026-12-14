@@ -565,6 +565,7 @@
   "sgw.pin_unreadable": "sgw.toml の [sekimore] version が X.Y.Z ではない（\"{version}\"）ので、ファイルを照合していない: 版を書いてください",
   "sgw.recreated": "完了。Web UI の Relay タブを再読み込みしてください（または sgw check）",
   "sgw.recreate.dev_setup": "== dev: 起動中の dev コンテナを新しいゲートウェイに向け直す（sgw-agent setup）",
+  "sgw.recreate.dev_setup_signing": "== dev: ストアを解錠したので、署名鍵を読めるよう dev の setup をもう一度実行する（sgw-agent setup）",
   "sgw.restart.dev_setup": "== dev: 新しい設定に合わせて dev の setup をもう一度実行し、sgw-agent にいまのサイドカーを見せる（sgw-agent setup）",
   "sgw.restart.dev_setup_failed": "dev の setup が最後まで動きませんでした。dev の sgw-agent は古いサイドカーを並べたままかもしれません: sgw refresh",
   "sgw.recreate.dev_setup_failed": "dev の setup が最後まで動きませんでした。dev が古いゲートウェイを向いたままかもしれません。sgw refresh（または dev コンテナの再起動）を実行してください",
