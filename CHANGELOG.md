@@ -12,6 +12,22 @@ the pull request.
 The base image was a repository of its own until 0.2.45, numbered on its own; those releases
 are in [base/CHANGELOG.md](base/CHANGELOG.md).
 
+## 0.3.2 (2026-12-14)
+
+The release of the 0.3 line since 0.3.1 and 0.2.x: it is 0.3.2-beta.18 with its final version number, and the beta sections below say what each step changed. Coming from 0.3.1 or 0.2.x, follow UPGRADING (0.3.2): `sgw update --migrate`, then `--migrate --apply`, then `sgw update --apply --force`, then Rebuild Container.
+
+### Security
+
+- `config.yml` is a request: the gateway runs only the configuration approved on the host with `sgw restart`, and allows no domain until then (#797)
+- Host-side protections: compose settings that weaken isolation need the host's approval, and the host's records carry a signed count (#820)
+
+### Enhancement
+
+- Plugins: `sgw plugin install` runs the built-in Jira, Confluence and Redmine sidecars from a compose file `sgw` owns, several instances of one kind included (#817)
+- Per-person signing key: `relay.signing_key.fingerprint` takes `"{signing_key}"`, set with `sgw var set signing_key`; `sgw-agent whoami` shows the signing state (#859)
+- `sgw github <command>`: the GitHub commands live under their kind's name, in `sgw-agent` too; the top-level form is deprecated and removed in 0.4.0 (#837)
+- `sgw update --migrate` moves a 0.3.1 or 0.2 project's own changes into `compose.local.yml`, and `--migrate --apply` writes them; `--take-mine` keeps your value for a conflict (#874)
+
 ## 0.3.2-beta.18 (2026-12-14)
 
 A prerelease of the 0.3 line. `sgw restart` and `sgw recreate` unlock the store before dev's setup, and setup says why a signing key does not sign. Nothing to change when you upgrade.
