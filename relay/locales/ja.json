@@ -975,6 +975,7 @@
   "sgw.migrate.dockerfile_no_base": "{file} は sgw-devcontainer-base から作っていない: 手で Dockerfile.local に移す（docs/template.ja.md）",
   "sgw.migrate.post_create_by_hand": "{file}: 末尾以外も変わっている — 移さない: 手順を {local} に手で書く",
   "sgw.migrate.by_hand": "{file}: 移さない — 変更を {local} に手で写す",
+  "sgw.migrate.unmerged_sgw_new": "{file}: sgw.toml が記録する雛形ではなく、この版の雛形と比べた: 0.2 の sgw update が残した {new} が未マージのまま隣にある。{file} にマージするか消してから、sgw update --migrate をもう一度実行する",
   "sgw.migrate.nowhere": "{file}: 移さない — 代わりになるプロジェクトのファイルは無い。変更が要るなら控えておく",
   "sgw.migrate.kept_edited": "{file} は sgw のファイルの編集のまま残る: 移さない行を読んだら、sgw update --apply --force で上書きする",
   "sgw.migrate.comments_lost": "{file} にはすでに設定があり、それと移すものとで書き直す。コメントは残らない",

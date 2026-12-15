@@ -3,6 +3,11 @@
 //! from this version's, or every key sgw added or changed since would read as the project's.
 //! Copied from the release tags, never edited. A release after these has this version's
 //! template (`templates`) or none, and `--migrate` then moves only what it can tell.
+//!
+//! #888: and the 0.2 releases' files, for a 0.2 project's `--migrate` only (`given_template`):
+//! never a template sgw writes, nor one this host's record is read against (no 0.2 sgw kept one).
+
+use std::borrow::Cow;
 
 macro_rules! release {
     ($v:literal) => {
@@ -59,6 +64,59 @@ const RELEASES: &[(&str, &str, &str)] = &[
     release!("0.3.2-beta.18"),
 ];
 
+macro_rules! v0_2 {
+    ($v:literal, $f:literal) => {
+        include_str!(concat!("../../templates/history/0.2/", $v, "/", $f))
+    };
+}
+
+/// #888: the 0.2 releases whose `sgw init` and `sgw update` wrote sgw.toml (`version` and each
+/// file's sha): 0.2.52, the first, to 0.2.89, the last of the line.
+const PATCHES_0_2: std::ops::RangeInclusive<u32> = 52..=89;
+
+/// #888: sgw's files as those releases shipped them, copied from the tags: each content once,
+/// under the release that first shipped it (`0.2/<release>/`) and at its pins, and the same in
+/// every release after it until the next entry. A release's file is that one with its pins moved
+/// to the release (`templates/history/0.2/tags.sha256` holds each tag's sha, and the tests hold
+/// them to it). The files a 0.2 project's `--migrate` reads against: the two compose files and
+/// devcontainer.json.
+const FILES_0_2: &[(&str, &[(u32, &str)])] = &[
+    (
+        ".devcontainer/docker-compose.yml",
+        &[(52, v0_2!("0.2.52", "docker-compose.yml"))],
+    ),
+    (
+        ".devcontainer/docker-compose.relay.yml",
+        &[
+            (52, v0_2!("0.2.52", "docker-compose.relay.yml")),
+            (54, v0_2!("0.2.54", "docker-compose.relay.yml")),
+            (58, v0_2!("0.2.58", "docker-compose.relay.yml")),
+            (59, v0_2!("0.2.59", "docker-compose.relay.yml")),
+            (62, v0_2!("0.2.62", "docker-compose.relay.yml")),
+        ],
+    ),
+    (
+        ".devcontainer/devcontainer.json",
+        &[
+            (52, v0_2!("0.2.52", "devcontainer.json")),
+            (69, v0_2!("0.2.69", "devcontainer.json")),
+        ],
+    ),
+];
+
+/// #888: the file at `path` as 0.2 release `version` shipped it; None for a version that is not
+/// one of `PATCHES_0_2`, or a file not in `FILES_0_2`.
+fn template_0_2(version: &str, path: &str) -> Option<String> {
+    let patch = version.strip_prefix("0.2.")?;
+    let n: u32 = patch.parse().ok()?;
+    if !PATCHES_0_2.contains(&n) || n.to_string() != patch {
+        return None;
+    }
+    let (_, files) = FILES_0_2.iter().find(|(p, _)| *p == path)?;
+    let (_, text) = files.iter().rev().find(|(first, _)| *first <= n)?;
+    Some(super::update::repin(text, version, version).0)
+}
+
 /// The compose file at `path` (`.devcontainer/docker-compose.yml` or
 /// `.devcontainer/docker-compose.relay.yml`) as release `version` shipped it.
 pub fn compose_template(version: &str, path: &str) -> Option<&'static str> {
@@ -80,27 +138,29 @@ pub fn shipped(path: &str) -> impl Iterator<Item = &'static str> + '_ {
     )
 }
 
-/// The compose file at `path` as the template the project was given had it: the release
-/// sgw.toml's `template` names (this version's template when it is this version), when the sha
-/// recorded for the file is that release's, as written or with the pins moved (as
-/// `update::file_state` reads it). None when sgw.toml records no sha for the file, or names a
-/// release this binary does not carry. The check is of consistency, not of who wrote it:
-/// sgw.toml is in the workspace.
+/// The file at `path` as the template the project was given had it: the release sgw.toml's
+/// `template` names (this version's template when it is this version; #888: a 0.2 release's
+/// files, `template_0_2`), when the sha recorded for the file is that release's, as written or
+/// with the pins moved (as `update::file_state` reads it). None when sgw.toml records no sha for
+/// the file, or names a release this binary does not carry the file of. The check is of
+/// consistency, not of who wrote it: sgw.toml is in the workspace.
 pub fn given_template(
     path: &str,
     recorded: Option<&super::sgwtoml::SgwToml>,
-) -> Option<&'static str> {
+) -> Option<Cow<'static, str>> {
     use super::sgwtoml::sha256_hex;
     let r = recorded?;
     let sha = r.files.get(path)?;
     let v = r.template.as_str();
-    let text = if v == super::update::VERSION {
-        super::templates::template_of(path)
+    let text: Cow<'static, str> = if v == super::update::VERSION {
+        Cow::Borrowed(super::templates::template_of(path))
+    } else if let Some(t) = compose_template(v, path) {
+        Cow::Borrowed(t)
     } else {
-        compose_template(v, path)?
+        Cow::Owned(template_0_2(v, path)?)
     };
     let matches = *sha == sha256_hex(text.as_bytes())
-        || *sha == sha256_hex(super::update::repin(text, v, v).0.as_bytes());
+        || *sha == sha256_hex(super::update::repin(&text, v, v).0.as_bytes());
     matches.then_some(text)
 }
 
@@ -141,6 +201,7 @@ mod tests {
             assert!(compose.contains(&format!("sekimore-gw:{v}")), "{v}");
         }
         assert!(compose_template("0.3.1", ".devcontainer/docker-compose.yml").is_some());
+        // #888: 0.2's files are a baseline only (`given_template`), never a release here
         assert!(compose_template("0.2.88", ".devcontainer/docker-compose.yml").is_none());
         assert!(compose_template("0.3.1", ".devcontainer/Dockerfile").is_none());
     }
@@ -156,7 +217,10 @@ mod tests {
             ..SgwToml::default()
         };
         let sha031 = sha256_hex(t031.as_bytes());
-        assert_eq!(given_template(P, Some(&rec("0.3.1", &sha031))), Some(t031));
+        assert_eq!(
+            given_template(P, Some(&rec("0.3.1", &sha031))).as_deref(),
+            Some(t031)
+        );
         // another release's sha, a release not here, no record of the file, no sgw.toml
         let other = sha256_hex(compose_template("0.3.0", P).unwrap().as_bytes());
         assert_eq!(given_template(P, Some(&rec("0.3.1", &other))), None);
@@ -167,9 +231,107 @@ mod tests {
         let own = crate::host::templates::template_of(P);
         let v = crate::host::update::VERSION;
         assert_eq!(
-            given_template(P, Some(&rec(v, &sha256_hex(own.as_bytes())))),
+            given_template(P, Some(&rec(v, &sha256_hex(own.as_bytes())))).as_deref(),
             Some(own)
         );
+    }
+
+    /// #888: each 0.2 release's files as its tag has them, by the sha `tags.sha256` holds (from
+    /// `git show v<release>:relay/templates/devcontainer/<path> | sha256sum`), for every release
+    /// from the first that wrote sgw.toml to the last of the line, and none outside it.
+    #[test]
+    fn each_0_2_release_s_files_are_its_tag_s() {
+        use crate::host::sgwtoml::sha256_hex;
+        let sums = include_str!("../../templates/history/0.2/tags.sha256");
+        let mut seen = std::collections::BTreeSet::new();
+        for line in sums.lines() {
+            let (sha, at) = line.split_once("  ").unwrap();
+            let (v, file) = at.split_once('/').unwrap();
+            let path = format!(".devcontainer/{file}");
+            let text = template_0_2(v, &path).unwrap_or_else(|| panic!("{at}"));
+            assert_eq!(sha256_hex(text.as_bytes()), sha, "{at}");
+            seen.insert(at);
+        }
+        assert_eq!(seen.len(), PATCHES_0_2.count() * FILES_0_2.len());
+        // a 0.2 release after these (RELEASING.md, step 3) is added too
+        let changelog =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../CHANGELOG.md"))
+                .unwrap();
+        let newest = changelog
+            .lines()
+            .filter_map(|l| l.strip_prefix("## 0.2."))
+            .filter_map(|l| l.split_whitespace().next()?.parse::<u32>().ok())
+            .max();
+        assert_eq!(
+            newest,
+            Some(*PATCHES_0_2.end()),
+            "add it to tags.sha256 and PATCHES_0_2"
+        );
+        for v in [
+            "0.2.51",
+            "0.2.90",
+            "0.2.052",
+            "0.2.86-trixie",
+            "0.3.1",
+            "0.2",
+        ] {
+            assert_eq!(
+                template_0_2(v, ".devcontainer/docker-compose.yml"),
+                None,
+                "{v}"
+            );
+        }
+        assert_eq!(template_0_2("0.2.86", ".devcontainer/Dockerfile"), None);
+    }
+
+    /// #888: a 0.2 project's file is read against its release's, when sgw.toml records that
+    /// release and its sha; and 0.2's files are that baseline only: not a release of
+    /// `compose_template`, not one whose variables are sgw's (`shipped`), nor a template the
+    /// host's record is read against (`written_template`).
+    #[test]
+    fn a_0_2_release_is_the_given_template_and_nothing_else() {
+        use crate::host::sgwtoml::{sha256_hex, SgwToml};
+        use crate::host::update::render;
+        let rec = |template: &str, path: &str, sha: &str| SgwToml {
+            template: template.into(),
+            files: [(path.to_string(), sha.to_string())].into(),
+            ..SgwToml::default()
+        };
+        for (path, _) in FILES_0_2 {
+            let t = template_0_2("0.2.86", path).unwrap();
+            let sha = sha256_hex(t.as_bytes());
+            assert_eq!(
+                given_template(path, Some(&rec("0.2.86", path, &sha))).as_deref(),
+                Some(t.as_str()),
+                "{path}"
+            );
+            // another 0.2 release's name with this sha (one whose file differs, if only in the
+            // pin), a release before sgw.toml
+            let other = if path.ends_with("docker-compose.yml") {
+                "0.2.85"
+            } else {
+                "0.2.60"
+            };
+            assert_eq!(
+                given_template(path, Some(&rec(other, path, &sha))),
+                None,
+                "{path}"
+            );
+            assert_eq!(
+                given_template(path, Some(&rec("0.2.51", path, &sha))),
+                None,
+                "{path}"
+            );
+            assert_eq!(compose_template("0.2.86", path), None, "{path}");
+            assert!(shipped(path).all(|s| s != t), "{path}");
+        }
+        // the relay file as 0.2.52 to 0.2.53 had it, which no 0.3 release shipped: not a
+        // template sgw wrote here
+        const RELAY: &str = ".devcontainer/docker-compose.relay.yml";
+        let t = template_0_2("0.2.52", RELAY).unwrap();
+        let written = sha256_hex(render(&t, "0.2.52", "0.2.52", None).as_bytes());
+        let pins = ("0.2.52", "0.2.52", None);
+        assert_eq!(written_template(RELAY, Some(&written), pins), None);
     }
 
     #[test]
