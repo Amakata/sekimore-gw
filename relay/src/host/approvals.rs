@@ -958,8 +958,12 @@ pub struct Checked {
     /// a data volume that is not there made, to record an approval in
     pub next: bool,
     /// #899: the gateway's data volume as the next start's files define it, for making it as
-    /// compose would
+    /// compose would. None when the next start mounts another volume at the gateway's /data
+    /// (the project's files renamed it): the approvals' volume is then not made
     pub volume_def: Option<VolumeDef>,
+    /// #899: the volume was found another's after it was made: nothing more of this run is
+    /// recorded in it (shared by the clones of this check)
+    pub volume_refused: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// #899: a named volume as compose defines it: what `docker volume create` is given for it.
@@ -1440,10 +1444,12 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             .map_err(|e| anyhow::Error::new(ComposeUnread(format!("{e:#}"))))?;
         let (volume, image) = approvals_home(&b);
         // #899: as the next start makes it: the project's files may define it (approved with
-        // the rest of the settings: a gateway volume is one of them), else sgw's
+        // the rest of the settings: a gateway volume is one of them). Only when the next start
+        // mounts it at the gateway's /data: one it would not mount is not made
         let volume_def = volume
             .as_deref()
-            .and_then(|v| volume_def(&m, v).or_else(|| volume_def(&b, v)));
+            .filter(|v| approvals_home(&m).0.as_deref() == Some(*v))
+            .and_then(|v| volume_def(&m, v));
         let sgw_images: BTreeMap<String, String> = b
             .get("services")
             .and_then(Value::as_object)
@@ -1482,6 +1488,7 @@ pub fn check(docker: &Docker, project: &Project, files: Files) -> anyhow::Result
             sgw_images,
             next,
             volume_def,
+            volume_refused: Default::default(),
         })
     })();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -1637,10 +1644,11 @@ fn volume_create_args(
 
 /// #899: before `update --apply` records an approval: the gateway's data volume, made when it
 /// is not there, with the name, driver and labels compose gives it at the first start, so the
-/// approval is in it then. Only for `Files::Next`, after the person said yes. A volume that is
-/// there is used as before, whoever made it (the first start's checks are #776's and #812's);
-/// one made by another between the probe and the create (`docker volume create` takes an
-/// existing one silently) is found by its labels and refused.
+/// approval is in it then. Only for `Files::Next`, after the person said yes, and only the
+/// volume the next start mounts at the gateway's /data. A volume that is there is used as
+/// before, whoever made it (the first start's checks are #776's and #812's); one made by another
+/// between the probe and the create (`docker volume create` takes an existing one silently) is
+/// found by its labels and refused, for the rest of the run too.
 pub(super) fn ensure_volume(c: &Checked, docker: &Docker) -> anyhow::Result<()> {
     if !c.next {
         return Ok(());
@@ -1648,13 +1656,21 @@ pub(super) fn ensure_volume(c: &Checked, docker: &Docker) -> anyhow::Result<()> 
     let Some(volume) = &c.volume else {
         return Ok(());
     };
+    let not_ours = || {
+        anyhow::anyhow!(tf(
+            "sgw.approvals.volume_not_ours",
+            &[("volume", volume), ("project", &c.proj)]
+        ))
+    };
+    if c.volume_refused.get() {
+        return Err(not_ours());
+    }
     if volume_there(docker, volume)? {
         return Ok(());
     }
-    let def = c.volume_def.clone().unwrap_or_else(|| VolumeDef {
-        key: volume.clone(),
-        ..Default::default()
-    });
+    let Some(def) = &c.volume_def else {
+        return Err(anyhow::Error::new(NoVolume(volume.clone())));
+    };
     let version = docker
         .run_capture(
             &["compose".into(), "version".into(), "--short".into()],
@@ -1664,7 +1680,7 @@ pub(super) fn ensure_volume(c: &Checked, docker: &Docker) -> anyhow::Result<()> 
         .filter(|o| o.code == 0)
         .map(|o| o.stdout.trim().to_string());
     let made = docker.run_capture(
-        &volume_create_args(volume, &def, &c.proj, version.as_deref()),
+        &volume_create_args(volume, def, &c.proj, version.as_deref()),
         None,
     )?;
     if made.code != 0 {
@@ -1674,10 +1690,8 @@ pub(super) fn ensure_volume(c: &Checked, docker: &Docker) -> anyhow::Result<()> 
         );
     }
     if super::volumes::owner(docker, volume).as_deref() != Some(c.proj.as_str()) {
-        bail!(tf(
-            "sgw.approvals.volume_not_ours",
-            &[("volume", volume), ("project", &c.proj)]
-        ));
+        c.volume_refused.set(true);
+        return Err(not_ours());
     }
     println!("{}", tf("sgw.approvals.volume_made", &[("volume", volume)]));
     Ok(())
