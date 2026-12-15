@@ -2092,7 +2092,10 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     // compose.local.yml — checked for settings that weaken isolation before anything is written
     // or recreated. Nothing written or recreated needs no check
     let mut approved_now: Option<String> = None;
-    if !up_to_date {
+    // #899: files current on a host where the gateway's data volume is not there yet (a new
+    // host): checked all the same, so what the first start runs is approved and recorded now
+    let first_start = up_to_date && super::approvals::no_data_volume(docker, project);
+    if !up_to_date || first_start {
         let gate = super::approvals::Gate {
             docker,
             project,

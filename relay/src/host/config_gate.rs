@@ -19,7 +19,7 @@ use serde_json::Value;
 use crate::config_diff;
 use crate::i18n::{t, tf};
 
-use super::approvals::{Checked, Files, Gate, TooOld, APPROVE_LEN};
+use super::approvals::{Checked, Files, Gate, NoVolume, TooOld, APPROVE_LEN};
 use super::docker::Docker;
 use super::hostkey;
 use super::project::Project;
@@ -183,6 +183,8 @@ fn print(lines: &[String], err: bool) {
 pub fn before(gate: &Gate, c: &Checked) -> anyhow::Result<Outcome> {
     let cur = match current(c, gate.docker) {
         Ok(cur) => cur,
+        // #899: no data volume before the first start: no configuration yet. `record` makes it
+        Err(e) if c.next && e.downcast_ref::<NoVolume>().is_some() => None,
         Err(e) if e.downcast_ref::<TooOld>().is_some() => {
             println!("{}", t("sgw.config.too_old"));
             return Ok(Outcome::Same);
@@ -354,6 +356,7 @@ fn record(
         })?,
     };
     let mac = hostkey::config_mac(&key, &c.root, version, sha);
+    super::approvals::ensure_volume(c, gate.docker)?;
     let by = super::approvals::who();
     let project = gate.project.name();
     super::approvals::oneshot_sub(
