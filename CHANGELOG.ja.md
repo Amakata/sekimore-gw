@@ -11,6 +11,15 @@ gateway のイメージ、その中の relay、dev コンテナの base イメ�
 base イメージは 0.2.45 まで独立したリポジトリで、版番号も別だった。その時期の履歴は
 [base/CHANGELOG.ja.md](base/CHANGELOG.ja.md) にある。
 
+## 0.3.4（2026-12-15）
+
+0.3 系列のパッチリリース。上げるときに変えるものはない: `sgw update --apply`。一部の人だけが使うサイドカーに `optional: true` を書けるようになった。
+
+### Enhancement
+
+- `relay.sidecars.<name>.optional: true`: そのサイドカーの資格情報がない人は、`sgw login` で飛ばせて（GitHub は使える）、`sgw check` は警告だけで exit 0、呼び出しは「未設定」と断られる (#895)
+- `project list --archived` / `--include-archived` と `project archive` / `unarchive`: アーカイブしたボードの項目を一覧し、出し入れできる (#891)
+
 ## 0.3.3（2026-12-15）
 
 0.3 系列のパッチリリース。上げるときに変えるものはない: `sgw update --apply`。0.2.x のプロジェクトを 0.3 へ移すときは、`--migrate` に 0.3.3 の `sgw` を使う。
