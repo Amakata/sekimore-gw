@@ -28,9 +28,11 @@
 //!   that the project's files and the baseline under the new compose.local.yml give the same
 //!   settings, but for those listed (`Kind::expected`), that what it writes loads and has each
 //!   conflict taken as the project's files do, before it writes anything.
-//! - devcontainer.json: the JSON difference goes to `devcontainer.local.json` (merged in by
-//!   `local::generate`, which adds to lists and has no removal): additions and changes move,
-//!   removals and what the file may not set (`local::allowed_part`) are listed.
+//! - devcontainer.json: the JSON difference from the template the project was given (a 0.2
+//!   release's, #888; this version's when sgw.toml does not say) goes to
+//!   `devcontainer.local.json` (merged in by `local::generate`, which adds to lists and has no
+//!   removal): additions and changes move, removals and what the file may not set
+//!   (`local::allowed_part`) are listed.
 //! - Dockerfile: any difference moves the whole file to `Dockerfile.local`, its base `FROM`
 //!   becoming `ARG SGW_BASE` / `FROM ${SGW_BASE}`, selected in `compose.local.yml`. While
 //!   docker-compose.yml, which sets SGW_BASE, is not moved, it waits, and the rest moves (#874).
@@ -843,13 +845,37 @@ const DOCKERFILE_KEYS: [&str; 4] = ["services", "dev", "build", "dockerfile"];
 /// The first lines of a compose.local.yml `--migrate` wrote from a comment-only one.
 const COMPOSE_HEADER: &str = "# Moved here from sgw's compose files by `sgw update --migrate` (#741). sgw never writes\n# this file again. docs/template.md: what goes here.\n";
 
-/// The compose file at `path` as the template the project was given had it
+/// The compose file or devcontainer.json at `path` as the template the project was given had it
 /// (`history::given_template`), its pins taken off (`normalized`). sgw.toml is in the
 /// workspace, and dev can name another release with its sha. That moves what is listed as the
-/// project's, which the operator reads before `--apply`; it reaches nothing compose.local.yml,
-/// which dev can write anyway, does not.
+/// project's, which the operator reads before `--apply`; it reaches nothing compose.local.yml
+/// and devcontainer.local.json, which dev can write anyway, do not.
 fn baseline(path: &str, recorded: Option<&super::sgwtoml::SgwToml>) -> Option<String> {
-    super::history::given_template(path, recorded).map(normalized)
+    super::history::given_template(path, recorded).map(|t| normalized(&t))
+}
+
+/// `baseline`, but none while an older sgw's `<path>.sgw-new` is beside the file (said in
+/// `plan`): 0.2's `update --apply` left it there for a file it did not overwrite, and recorded the
+/// new template's sha all the same, so the file is not that template plus the project's edits,
+/// and sgw's old lines would move as the project's (#888).
+fn given_baseline(
+    root: &Path,
+    path: &'static str,
+    recorded: Option<&super::sgwtoml::SgwToml>,
+    plan: &mut Plan,
+) -> Option<String> {
+    let beside = format!("{path}.sgw-new");
+    if std::fs::symlink_metadata(root.join(&beside)).is_ok() {
+        plan.not_moved.push((
+            path,
+            crate::i18n::tf(
+                "sgw.migrate.unmerged_sgw_new",
+                &[("file", path), ("new", &beside)],
+            ),
+        ));
+        return None;
+    }
+    baseline(path, recorded)
 }
 
 /// `keys` taken out of a compose fragment, and the maps left empty by it.
@@ -1143,7 +1169,7 @@ pub fn plan(
         let tpl = template_of(path);
         match path {
             ".devcontainer/docker-compose.yml" | ".devcontainer/docker-compose.relay.yml" => {
-                let old = baseline(path, recorded);
+                let old = given_baseline(root, path, recorded, &mut plan);
                 let parsed = |text: &str| serde_yaml_ng::from_str::<Value>(text);
                 let (mut new, mut base, mut c) = match (
                     parsed(tpl),
@@ -1237,15 +1263,22 @@ pub fn plan(
                 plan.moves.push((path, local::COMPOSE_LOCAL, notes));
             }
             local::DEVCONTAINER_JSON => {
-                let (b, c) = match (local::parse_jsonc(tpl), local::parse_jsonc(&cur)) {
-                    (Ok(b), Ok(c)) => (b, c),
-                    (_, Err(e)) | (Err(e), _) => {
+                // #888: the project's edit is the difference from the template it was given (a
+                // 0.2 release's), or from this version's when sgw.toml does not say
+                let old = given_baseline(root, path, recorded, &mut plan);
+                let (b, given, c) = match (
+                    local::parse_jsonc(tpl),
+                    local::parse_jsonc(old.as_deref().unwrap_or(tpl)),
+                    local::parse_jsonc(&cur),
+                ) {
+                    (Ok(b), Ok(g), Ok(c)) => (b, g, c),
+                    (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
                         plan.blocked.push(format!("{path}: {e}"));
                         continue;
                     }
                 };
                 let mut notes = Vec::new();
-                let d = json_diff(&b, &c, &mut Vec::new(), &mut notes);
+                let d = json_diff(&given, &c, &mut Vec::new(), &mut notes);
                 let mut merged = match local_text {
                     Some(text) => match local::parse_jsonc(text) {
                         Ok(v) => v,
@@ -2773,6 +2806,94 @@ mod tests {
         assert_eq!(
             d,
             "services:\n  dev:\n    build:\n      args:\n        OTHER: !reset null\n"
+        );
+    }
+
+    /// #888: a 0.2.60 project's devcontainer.json is read against 0.2.60's (sgw.toml records it,
+    /// with its sha): what sgw changed since (the comments, `dockerComposeFile`, the settings it
+    /// added) is not the project's; what the project added moves, or is refused where the local
+    /// file may not set it. With an unmerged `.sgw-new` beside it, this version's is read, and
+    /// that is said.
+    #[test]
+    fn a_0_2_devcontainer_json_is_read_against_its_release() {
+        use crate::host::sgwtoml::{sha256_hex, SgwToml};
+        const P: &str = local::DEVCONTAINER_JSON;
+        let given = include_str!("../../templates/history/0.2/0.2.52/devcontainer.json");
+        let rec = SgwToml {
+            template: "0.2.60".into(),
+            files: [(P.to_string(), sha256_hex(given.as_bytes()))].into(),
+            ..SgwToml::default()
+        };
+        let run = |cur: &str, sgw_new: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join(".devcontainer")).unwrap();
+            std::fs::write(dir.path().join(P), cur).unwrap();
+            if sgw_new {
+                std::fs::write(dir.path().join(format!("{P}.sgw-new")), "{}").unwrap();
+            }
+            plan(dir.path(), &[P], Some(&rec), None, &[]).unwrap()
+        };
+        let kinds = |plan: &Plan| -> Vec<(String, Kind)> {
+            let (.., notes) = plan.moves.iter().find(|(p, ..)| *p == P).unwrap();
+            notes.iter().map(|n| (n.path.clone(), n.kind)).collect()
+        };
+        // an extension added: moved, and nothing of sgw's with it
+        let ext = given.replace(
+            "\"esbenp.prettier-vscode\"]",
+            "\"esbenp.prettier-vscode\", \"rust-lang.rust-analyzer\"]",
+        );
+        let plan = run(&ext, false);
+        assert_eq!(
+            kinds(&plan),
+            [("customizations.vscode.extensions".into(), Kind::Added)]
+        );
+        assert!(plan.settled.contains(&P));
+        assert!(plan.not_moved.is_empty(), "{:?}", plan.not_moved);
+        let local = plan.devcontainer_local.unwrap();
+        assert!(local.contains("rust-lang.rust-analyzer"), "{local}");
+        assert!(!local.contains("dockerComposeFile"), "{local}");
+        let json = plan.devcontainer_json.unwrap();
+        assert!(json.contains("compose.local.yml"), "{json}");
+        assert!(
+            json.contains("dev.containers.dockerCredentialHelper"),
+            "{json}"
+        );
+        // a command run in dev on attach: the local file may set it (`local::ALLOWED`), so it
+        // moves; sgw's own start-up command may not, so a change to it is listed and stays
+        let attach = given.replace(
+            "\"waitFor\": \"postStartCommand\"",
+            "\"waitFor\": \"postStartCommand\",\n  \"postAttachCommand\": \"echo hi\"",
+        );
+        let plan = run(&attach, false);
+        assert_eq!(kinds(&plan), [("postAttachCommand".into(), Kind::Added)]);
+        assert!(plan.settled.contains(&P));
+        assert!(plan.devcontainer_local.unwrap().contains("echo hi"));
+        let start = given.replace("\"sgw-post-start\"", "\"sgw-post-start && echo hi\"");
+        let plan = run(&start, false);
+        assert_eq!(kinds(&plan), [("postStartCommand".into(), Kind::Protected)]);
+        assert!(!plan.settled.contains(&P));
+        // a compose file of the project's own in dockerComposeFile: refused, never moved
+        let compose = given.replace(
+            "\"docker-compose.relay.yml\"]",
+            "\"docker-compose.relay.yml\", \"docker-compose.db.yml\"]",
+        );
+        let plan = run(&compose, false);
+        assert_eq!(
+            kinds(&plan),
+            [("dockerComposeFile".into(), Kind::Protected)]
+        );
+        assert!(!plan.settled.contains(&P));
+        // the .sgw-new of 0.2's update beside it: this version's template, and why
+        let plan = run(&ext, true);
+        assert!(kinds(&plan).contains(&("dockerComposeFile".into(), Kind::Protected)));
+        assert!(!plan.settled.contains(&P));
+        assert_eq!(plan.not_moved.len(), 1, "{:?}", plan.not_moved);
+        assert!(
+            plan.not_moved[0]
+                .1
+                .contains(".devcontainer/devcontainer.json.sgw-new"),
+            "{:?}",
+            plan.not_moved
         );
     }
 

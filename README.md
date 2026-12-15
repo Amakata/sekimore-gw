@@ -67,7 +67,7 @@ You need:
    the release publishes; the [Releases page](https://github.com/Amakata/sekimore-gw/releases)
    has the same archives to install by hand:
    ```bash
-   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.2/install.sh | sh -s -- --version 0.3.2
+   curl -q -fsSL --proto '=https' https://github.com/Amakata/sekimore-gw/releases/download/v0.3.3/install.sh | sh -s -- --version 0.3.3
    ```
    Name the release, as above: `releases/latest/` serves the newest stable release's script (0.3.2
    now), and a pinned version does not move under you. An older `sgw` in `~/.local/bin` (0.2's
