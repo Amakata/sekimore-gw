@@ -162,7 +162,10 @@ case "$1 $2 $4" in "volume inspect {{{{json .Labels}}}}")
 # FAKE_VOLUME_UNANSWERED: a daemon that does not answer for the volume
 case "$1 $2" in "volume inspect")
   [ -n "${{FAKE_VOLUME_UNANSWERED:-}}" ] && {{ echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2; exit 1; }}
-  [ -n "${{FAKE_NO_VOLUME:-}}" ] && [ ! -e "{log}.vol-$5" ] && {{ echo "Error response from daemon: get $5: no such volume" >&2; exit 1; }}; echo "$5"; exit 0 ;; esac
+  # FAKE_VOLUME_APPEARS: not there at the first look, then there, made by another project
+  [ -n "${{FAKE_NO_VOLUME:-}}" ] && [ ! -e "{log}.vol-$5" ] && {{
+    [ -n "${{FAKE_VOLUME_APPEARS:-}}" ] && printf other_devcontainer > "{log}.vol-$5"
+    echo "Error response from daemon: get $5: no such volume" >&2; exit 1; }}; echo "$5"; exit 0 ;; esac
 if [ "$1" = run ]; then case "$*" in *" approvals "*)
   case "$*" in *" -i "*) {{ cat; echo; }} | sed 's/^/STDIN: /' >> "{log}" ;; esac
   [ -n "${{FAKE_NO_APPROVALS:-}}" ] && {{ echo "error: unrecognized subcommand 'approvals'" >&2; exit 2; }}
@@ -15949,39 +15952,23 @@ fn update_apply_with_current_files_on_a_new_host_still_records_the_approvals() {
     );
     assert_eq!(volume_creates(&f).len(), 1);
     assert_eq!(running_config(&f), Some((1, CFG_A.to_string())));
-    // done: the next run finds both, and the project current
+    // done: the project current, nothing checked or asked again
     fresh_log(&f);
     let out = run(&[]);
     let (stdout, stderr) = text(&out);
     assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    assert!(stdout.contains("approved ("), "{stdout}");
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+    assert!(!log(&f).contains("run --rm"), "{}", log(&f));
     assert!(volume_creates(&f).is_empty());
 }
 
-/// #899: with the data volume there (a host the project started on), files current: nothing is
-/// checked, as before; with something to write, the volume is used as it is, never made.
+/// #899: with the data volume there and config.yml approved on this host, files current:
+/// nothing is checked, as before. On a host that has the volume but approved nothing yet (a
+/// second host), config.yml is asked and recorded in the volume, which is used as it is.
 #[test]
 fn update_apply_with_the_data_volume_there_makes_none() {
     let f = fixture();
     let dir = new_host_project(&f, false);
-    let out = new_host_cmd(&f, &dir, &["update", "--apply", "--offline", "--yes"])
-        .env_remove("FAKE_NO_VOLUME")
-        .output()
-        .unwrap();
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    assert!(!log(&f).contains("run --rm"), "{}", log(&f));
-    // docker not answering for the volume: not taken for a new host, the files current as before
-    fresh_log(&f);
-    let out = new_host_cmd(&f, &dir, &["update", "--apply", "--offline", "--yes"])
-        .env("FAKE_VOLUME_UNANSWERED", "1")
-        .output()
-        .unwrap();
-    let (stdout, stderr) = text(&out);
-    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
-    assert!(!log(&f).contains("run --rm"), "{}", log(&f));
-    let f = fixture();
-    let dir = new_host_project(&f, true);
     let run = |extra: &[&str]| {
         let mut args = vec!["update", "--apply", "--offline", "--yes"];
         args.extend_from_slice(extra);
@@ -15989,7 +15976,10 @@ fn update_apply_with_the_data_volume_there_makes_none() {
         c.env_remove("FAKE_NO_VOLUME");
         c.output().unwrap()
     };
-    let h = approve_hash(&text(&run(&[])).1);
+    let out = run(&[]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1), "{stdout}{stderr}");
+    let h = approve_hash(&stderr);
     let sha = sha256_hex(CFG_A)[..24].to_string();
     let out = run(&["--approve", &h, "--approve-config", &sha]);
     let (stdout, stderr) = text(&out);
@@ -16003,15 +15993,31 @@ fn update_apply_with_the_data_volume_there_makes_none() {
         "{stdout}"
     );
     assert!(volume_creates(&f).is_empty(), "{}", log(&f));
+    // approved here: nothing checked, as before
+    fresh_log(&f);
+    let out = run(&[]);
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+    assert!(!log(&f).contains("run --rm"), "{}", log(&f));
+    // docker not answering for the volume: the files current as before
+    fresh_log(&f);
+    let out = new_host_cmd(&f, &dir, &["update", "--apply", "--offline", "--yes"])
+        .env("FAKE_VOLUME_UNANSWERED", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!log(&f).contains("run --rm"), "{}", log(&f));
 }
 
-/// #899: declined on the terminal: nothing is made or recorded. Compose's yes and the
-/// configuration's no: the volume holds the compose approval, and the next run asks only the
-/// configuration.
+/// #899: declined on the terminal: nothing is made or recorded, as the run says. Compose's yes
+/// and config.yml's no records nothing either: the next run (the files current) asks both again
+/// and ends with version 1 approved.
 #[test]
 fn update_apply_declined_on_a_new_host_makes_and_records_nothing() {
     let f = fixture();
-    let dir = new_host_project(&f, true);
+    let dir = new_host_project(&f, false);
     let cmd = || new_host_cmd(&f, &dir, &["update", "--apply", "--offline", "--yes"]);
     let (shown, stderr, code) = in_terminal(cmd(), "n\n");
     assert_eq!(code, Some(1), "{shown}{stderr}");
@@ -16025,28 +16031,90 @@ fn update_apply_declined_on_a_new_host_makes_and_records_nothing() {
 
     let (shown, stderr, code) = in_terminal(cmd(), "y\nn\n");
     assert_eq!(code, Some(1), "{shown}{stderr}");
-    assert!(shown.contains("Made the gateway's data volume"), "{shown}");
+    assert!(shown.contains("Run this configuration for upd?"), "{shown}");
     assert!(
         stderr.contains("Not approved: nothing was done."),
         "{stderr}"
     );
+    assert!(volume_creates(&f).is_empty(), "{}", log(&f));
+    assert!(oneshot_line(&log(&f), "add").is_none(), "{}", log(&f));
     assert_eq!(running_config(&f), None);
+
     fresh_log(&f);
-    let (shown, stderr, code) = in_terminal(cmd(), "y\n");
+    let (shown, stderr, code) = in_terminal(cmd(), "y\ny\n");
     assert_eq!(code, Some(0), "{shown}{stderr}");
-    assert!(!shown.contains("Approve these settings"), "{shown}");
-    assert!(
-        shown.contains("Compose settings that weaken isolation: approved ("),
-        "{shown}"
-    );
+    assert!(shown.contains("Approve these settings for upd?"), "{shown}");
+    assert!(shown.contains("Run this configuration for upd?"), "{shown}");
     assert!(
         shown.contains("Configuration approved as version 1"),
         "{shown}"
     );
-    assert!(volume_creates(&f).is_empty());
+    assert!(
+        shown.contains("recorded in the gateway's data volume."),
+        "{shown}"
+    );
+    assert_eq!(volume_creates(&f).len(), 1);
+    assert_eq!(running_config(&f), Some((1, CFG_A.to_string())));
+    // and then the project is current: nothing asked
+    fresh_log(&f);
+    let out = cmd().output().unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+    assert!(!log(&f).contains("run --rm"), "{}", log(&f));
 }
 
-/// #899: the volume cannot be made, docker does not answer for it, or another made it meanwhile:
+/// #899: `sgw update` (no --apply) on a new host: current files, and the approval --apply still
+/// asks for; once approved, current alone.
+#[test]
+fn update_dry_run_on_a_new_host_says_the_first_start_is_still_to_approve() {
+    let f = fixture();
+    let dir = new_host_project(&f, false);
+    let out = new_host_cmd(&f, &dir, &["update", "--offline"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("Everything is up to date.\nThis host has approved no configuration for the gateway yet (a new host, or one never asked): sgw update --apply"),
+        "{stdout}"
+    );
+    let h = approve_hash(
+        &text(
+            &new_host_cmd(&f, &dir, &["update", "--apply", "--offline", "--yes"])
+                .output()
+                .unwrap(),
+        )
+        .1,
+    );
+    let sha = sha256_hex(CFG_A)[..24].to_string();
+    let out = new_host_cmd(
+        &f,
+        &dir,
+        &[
+            "update",
+            "--apply",
+            "--offline",
+            "--yes",
+            "--approve",
+            &h,
+            "--approve-config",
+            &sha,
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{}", text(&out).1);
+    let out = new_host_cmd(&f, &dir, &["update", "--offline"])
+        .output()
+        .unwrap();
+    let (stdout, _) = text(&out);
+    assert!(stdout.contains("Everything is up to date."), "{stdout}");
+    assert!(!stdout.contains("approved no configuration"), "{stdout}");
+}
+
+/// #899: the volume cannot be made, docker does not answer for it, or another made it meanwhile
+/// (between the look and the create, or between the check and the record):
 /// said with what went wrong (the record's own message kept), and the run goes on unrecorded.
 #[test]
 fn update_apply_on_a_new_host_says_why_nothing_could_be_recorded() {
@@ -16061,7 +16129,11 @@ fn update_apply_on_a_new_host_says_why_nothing_could_be_recorded() {
         ),
         (
             "FAKE_CREATE_RACE",
-            "the volume gateway-data-sgw-sample made to record the approval in is not labelled as compose project upd_devcontainer's",
+            "the gateway's data volume gateway-data-sgw-sample was not there when checked, and the one there now is not labelled as compose project upd_devcontainer's",
+        ),
+        (
+            "FAKE_VOLUME_APPEARS",
+            "the gateway's data volume gateway-data-sgw-sample was not there when checked, and the one there now is not labelled as compose project upd_devcontainer's",
         ),
     ] {
         let f = fixture();
@@ -16074,6 +16146,8 @@ fn update_apply_on_a_new_host_says_why_nothing_could_be_recorded() {
             c.output().unwrap()
         };
         let h = approve_hash(&text(&run(&[])).1);
+        // a new host again (FAKE_VOLUME_APPEARS made it at the first look)
+        let _ = std::fs::remove_file(format!("{}.vol-gateway-data-sgw-sample", f.log.display()));
         let sha = sha256_hex(CFG_A)[..24].to_string();
         let out = run(&["--approve", &h, "--approve-config", &sha]);
         let (stdout, stderr) = text(&out);
@@ -16187,4 +16261,54 @@ fn update_apply_makes_no_volume_the_next_start_would_not_mount() {
     );
     assert!(volume_creates(&f).is_empty(), "{}", log(&f));
     assert_eq!(running_config(&f), None);
+}
+
+/// #899: gateway-data keeps its name, but the gateway's /data is another volume key of the
+/// project's: the approvals' volume, which the next start would not mount, is not made; nor is
+/// an external one (compose never makes it). With the files current, nothing is asked either
+/// (the check would make nothing).
+#[test]
+fn update_apply_makes_no_volume_for_another_data_source_or_an_external_one() {
+    let mut other: serde_json::Value =
+        serde_json::from_str(&compose_fixture("unsafe-a.json")).unwrap();
+    other["volumes"]["mine"] = serde_json::json!({"name": "mine-data"});
+    for m in other["services"]["sekimore-gw"]["volumes"]
+        .as_array_mut()
+        .unwrap()
+    {
+        if m["target"] == "/data" {
+            m["source"] = "mine".into();
+        }
+    }
+    let mut external: serde_json::Value =
+        serde_json::from_str(&compose_fixture("unsafe-a.json")).unwrap();
+    external["volumes"]["gateway-data"]["external"] = true.into();
+    for merged in [other.to_string(), external.to_string()] {
+        let f = fixture();
+        let dir = new_host_project(&f, true);
+        let run = |extra: &[&str]| {
+            let mut args = vec!["update", "--apply", "--offline", "--yes"];
+            args.extend_from_slice(extra);
+            let mut c = new_host_cmd(&f, &dir, &args);
+            c.env("FAKE_COMPOSE_JSON", &merged);
+            c.output().unwrap()
+        };
+        let h = approve_hash(&text(&run(&[])).1);
+        let sha = sha256_hex(CFG_A)[..24].to_string();
+        let out = run(&["--approve", &h, "--approve-config", &sha]);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+        assert!(
+            stderr.contains("The approval could not be recorded, so it will be asked again next time: the gateway's data volume gateway-data-sgw-sample is not there yet"),
+            "{stderr}"
+        );
+        assert!(volume_creates(&f).is_empty(), "{}", log(&f));
+        // now current: not asked at every run
+        fresh_log(&f);
+        let out = run(&[]);
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+        assert!(stdout.contains("Everything is up to date."), "{stdout}");
+        assert!(!log(&f).contains("run --rm"), "{}", log(&f));
+    }
 }

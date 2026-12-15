@@ -2047,6 +2047,12 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
                 "{}",
                 tf("sgw.update.next_apply_sgw", &[("cmd", &apply_cmd)])
             );
+        } else if up_to_date && super::approvals::config_unapproved(project) {
+            // #899: the files are current, but --apply still asks what the first start runs.
+            // Read off the host's record alone: a dry run makes no check (it would record the
+            // project's name)
+            println!("{}", t("sgw.update.all_current"));
+            println!("{}", tf("sgw.update.first_pending", &[("cmd", &apply_cmd)]));
         } else if up_to_date {
             println!("{}", t("sgw.update.all_current"));
         } else {
@@ -2092,18 +2098,21 @@ fn run_update(docker: &Docker, project: &Project, opts: Options) -> anyhow::Resu
     // compose.local.yml — checked for settings that weaken isolation before anything is written
     // or recreated. Nothing written or recreated needs no check
     let mut approved_now: Option<String> = None;
-    // #899: files current on a host where the gateway's data volume is not there yet (a new
-    // host): checked all the same, so what the first start runs is approved and recorded now
-    let first_start = up_to_date && super::approvals::no_data_volume(docker, project);
+    // #899: files current, but the data volume the next start mounts is not there yet, or this
+    // host approved none of config.yml (a new host): checked all the same, so what the first
+    // start runs is approved and recorded now
+    let next_files = super::approvals::Files::Next {
+        gw: &new_gw,
+        base: &new_base,
+        debian,
+    };
+    let first_start =
+        up_to_date && super::approvals::first_start_pending(docker, project, next_files);
     if !up_to_date || first_start {
         let gate = super::approvals::Gate {
             docker,
             project,
-            files: super::approvals::Files::Next {
-                gw: &new_gw,
-                base: &new_base,
-                debian,
-            },
+            files: next_files,
             approve: opts.approve.as_deref(),
             no_tty: opts.no_tty,
             cmd: super::approvals::command_line(),
