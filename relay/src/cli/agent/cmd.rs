@@ -188,6 +188,12 @@ pub struct BoardFlags {
     pub kind: Option<String>,
     #[arg(long, help = t("agent.board.since"))]
     pub since: Option<String>,
+    /// #890: archived items only
+    #[arg(long, help = t("agent.board.archived"), conflicts_with = "include_archived")]
+    pub archived: bool,
+    /// #890: archived items and the items on the board
+    #[arg(long, help = t("agent.board.include_archived"))]
+    pub include_archived: bool,
 }
 
 /// #652: `issue milestone` / `pr milestone`: a milestone by title, or `--clear`.
@@ -753,6 +759,22 @@ endpoints! {
             field_id: String,
             #[arg(long, help = t("agent.project.update_item.value"))]
             value: String,
+        },
+        Archive("/project/archive") = t("agent.project.archive") => {
+            #[arg(long, help = t("agent.project.board"))]
+            board: Option<u32>,
+            #[arg(long, help = t("agent.project.project_id"))]
+            project_id: Option<String>,
+            #[arg(long, help = t("agent.project.item_id"))]
+            item_id: String,
+        },
+        Unarchive("/project/unarchive") = t("agent.project.unarchive") => {
+            #[arg(long, help = t("agent.project.board"))]
+            board: Option<u32>,
+            #[arg(long, help = t("agent.project.project_id"))]
+            project_id: Option<String>,
+            #[arg(long, help = t("agent.project.item_id"))]
+            item_id: String,
         },
         List("/project/list") = t("agent.project.list") => {
             #[arg(long, help = t("agent.project.board"))]

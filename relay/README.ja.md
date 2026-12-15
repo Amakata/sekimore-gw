@@ -392,6 +392,7 @@ base を検査できません。そのため関所は、そのようなリポジ
 - `release:publish` は、draft の Release を公開する権限です。`release create --draft` は公開を人間に委ねるためにあるので、公開を `release:create` に含めると、その区別が失われます。draft のまま編集するだけなら `release:create` で足ります。
 - 閉じることと開き直すことは同じ権限です（`pr:close` / `issue:close`）。開き直すことは閉じたことの取り消しであり、新しい能力を与えるものではないためです。同様に、ラベルと担当者の追加と削除も、それぞれ 1 つの権限です（`issue:label` / `issue:assign`）。PR のタイトルや本文の編集には `pr:create` が必要です。ただし、新しい base は、そのリポジトリの `bases` に対して改めて検査されます。
 - `pr:merge`（#553）は、マージの前に上流から引いた pull request そのものに対して検査します。base は `bases` に一致する必要があり、head は同じリポジトリで `push` が許すブランチ（fork ではない）である必要があります。つまり、エージェントが自分で開けたはずの pull request です。`merge_any_head: true` はリポジトリごとに head の制限を外します。base の制限を外せるのは `bases` だけです。マージは検査した head のコミット（`sha`）に固定されるので、その間にブランチへ push されると上流が拒否します。base にはこの保護がありません。検査とマージの間の短い時間に、書き込み権限を持つ人が pull request の base を変えた場合は検出できません。
+- `project:update_item` は、ボードのアイテムのフィールドを設定する権限です（`project update-item`）。アイテムをアーカイブする・ボードに戻すこともこの権限です（`project archive` / `project unarchive`、#890）。アーカイブしてもアイテムとフィールド値は残り、1 つのコマンドで戻せるので、別の権限にはしていません。アーカイブしたアイテムの一覧（`project list --archived`）は `project:read` で足ります。
 - `repo:read` は `repo vocabulary`（そのリポジトリのラベル、担当者に指定できるユーザー、マイルストーンの一覧）に必要です。
 - 実効値は、`sekimore-relay config` と Web UI の Relay タブで確認できます。
 

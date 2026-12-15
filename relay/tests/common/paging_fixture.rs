@@ -28,7 +28,8 @@ pub const BIG_BOARD: &str = "PVT_n2500";
 ///
 /// - `pullRequests` of `Paged/n<n>`: pull requests #n down to #1 (newest first, by creation and
 ///   by update alike). Even numbers carry the label `even`; #1 alone carries `rare`.
-/// - the items of a board `PVT_n<N>` ([`BIG_BOARD`]).
+/// - the items of a board `PVT_n<N>` ([`BIG_BOARD`]), and #890 of `PVT_mix<N>`, whose every
+///   third item is archived.
 ///
 /// `Slow/…` serves what `Paged/…` does, each answer 300 ms late (see `mock_github`).
 pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
@@ -82,18 +83,49 @@ pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
                 "edges": edges, "nodes": nodes}}}}),
         ));
     }
-    let board_size = var("project")
-        .and_then(Value::as_str)
-        .and_then(|p| p.strip_prefix("PVT_n")?.parse::<usize>().ok());
-    if let Some(n) = board_size.filter(|_| query.contains("items(first:$first,after:$after)")) {
+    // `PVT_n<N>`: N items, none archived. #890: `PVT_mix<N>`: N items, every third archived.
+    let board = var("project").and_then(Value::as_str).and_then(|p| {
+        if let Some(n) = p.strip_prefix("PVT_mix") {
+            return Some((n.parse::<usize>().ok()?, 3));
+        }
+        Some((p.strip_prefix("PVT_n")?.parse::<usize>().ok()?, 0))
+    });
+    if let Some((n, every)) = board.filter(|_| query.contains("items(first:$first,after:$after")) {
+        // #890: as `ProjectV2.items` does: `archivedStates` picks the items, its default is
+        // [NOT_ARCHIVED], and the count and the cursors are of the items it picked
+        let states: Vec<String> = if query.contains("archivedStates:$archived") {
+            var("archived")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            vec!["NOT_ARCHIVED".into()]
+        };
+        let archived = |number: usize| every != 0 && number % every == 0;
+        let picked: Vec<usize> = (1..=n)
+            .filter(|&k| {
+                let state = if archived(k) {
+                    "ARCHIVED"
+                } else {
+                    "NOT_ARCHIVED"
+                };
+                states.iter().any(|s| s == state)
+            })
+            .collect();
+        let total = picked.len();
         let from = after("I_");
-        let to = (from + first.min(100)).min(n);
-        let nodes: Vec<Value> = (from..to)
-            .map(|k| {
-                let number = k as u64 + 1;
+        let to = (from + first.min(100)).min(total);
+        let nodes: Vec<Value> = picked[from.min(to)..to]
+            .iter()
+            .map(|&k| {
+                let number = k as u64;
                 let status = if number % 2 == 0 { "Done" } else { "Todo" };
                 json!({"id": format!("PVTI_big{number}"), "type": "ISSUE",
-                    "updatedAt": stamp(number),
+                    "updatedAt": stamp(number), "isArchived": archived(k),
                     "content": {"number": number, "title": format!("item {number}"),
                         "repository": {"nameWithOwner": "LibOrg/awesome-lib"},
                         "issueState": "OPEN", "updatedAt": stamp(number),
@@ -106,8 +138,8 @@ pub fn graphql(path: &str, body: &Value) -> Option<(StatusCode, Value)> {
         return Some((
             StatusCode::OK,
             json!({"data": {"node": {"title": "Big", "items": {
-                "totalCount": n,
-                "pageInfo": {"hasNextPage": to < n, "endCursor": format!("I_{to}")},
+                "totalCount": total,
+                "pageInfo": {"hasNextPage": to < total, "endCursor": format!("I_{to}")},
                 "nodes": nodes}}}}),
         ));
     }

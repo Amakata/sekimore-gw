@@ -2,9 +2,11 @@
 //! filters, and counted for `project summary`.
 //!
 //! All of it runs in the CLI over the items the gateway returns (`project list --all`), so the
-//! gateway and the forge relay decide nothing new. Projects v2 has no filter argument on `items`
-//! that this could hand the work to. A gateway before #652 does not ask for what the filters read
-//! ([`predates_652`]), and a filtered listing from one is refused rather than narrowed wrongly.
+//! gateway and the forge relay decide nothing new. The one thing GitHub narrows itself is the
+//! archived state (#890): `ProjectV2.items` lists the live items unless `archivedStates` asks
+//! for others, so `--archived` is a request of the gateway, not a filter here. A gateway before
+//! #652 does not ask for what the filters read ([`predates_652`]), and a filtered listing from
+//! one is refused rather than narrowed wrongly.
 
 use std::collections::BTreeMap;
 
@@ -27,6 +29,8 @@ pub struct BoardItem {
     pub assignees: Vec<String>,
     pub milestone: Option<String>,
     pub updated_at: String,
+    /// #890: archived on the board: listed by `--archived` / `--include-archived` only
+    pub archived: bool,
     /// Every field value the board has for it, by the field's name
     pub fields: Map<String, Value>,
     #[serde(skip)]
@@ -154,6 +158,7 @@ fn item(n: &Value) -> BoardItem {
             .and_then(Value::as_str)
             .map(str::to_string),
         updated_at: updated,
+        archived: n.get("isArchived").and_then(Value::as_bool) == Some(true),
         fields,
         iterations,
     }
@@ -165,6 +170,15 @@ pub fn predates_652(raw: &Value) -> bool {
     raw.pointer("/data/node/items/nodes")
         .and_then(Value::as_array)
         .is_some_and(|n| !n.is_empty() && n.iter().all(|i| i.get("updatedAt").is_none()))
+}
+
+/// #890: whether a `project list` answer comes from a gateway before #890: none of its items says
+/// whether it is archived (`isArchived`), which #890's query asks of every item. An empty board
+/// cannot tell.
+pub fn predates_890(raw: &Value) -> bool {
+    raw.pointer("/data/node/items/nodes")
+        .and_then(Value::as_array)
+        .is_some_and(|n| !n.is_empty() && n.iter().all(|i| i.get("isArchived").is_none()))
 }
 
 /// The note for a board read whole that still had items past the read: what the filters or the
@@ -368,10 +382,14 @@ pub fn sort_updated(items: &mut [BoardItem]) {
     items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 }
 
-/// What `project list` appends to an item's 0.3.1 line: who has it and its milestone, and when
-/// it was updated if that is what was asked about. Nothing for an item with none of these.
+/// What `project list` appends to an item's 0.3.1 line: whether it is archived (#890), who has it
+/// and its milestone, and when it was updated if that is what was asked about. Nothing for an
+/// item with none of these, so a line of the live board reads as it did.
 pub fn line_tail(i: &BoardItem, show_updated: bool) -> String {
     let mut parts = Vec::new();
+    if i.archived {
+        parts.push("archived".to_string());
+    }
     if !i.assignees.is_empty() {
         parts.push(format!("assignees: {}", i.assignees.join(", ")));
     }
@@ -536,6 +554,7 @@ mod tests {
             "assignees",
             "milestone",
             "updated_at",
+            "archived",
             "fields",
         ] {
             assert!(j.get(k).is_some(), "{k}: {j}");
@@ -732,6 +751,44 @@ mod tests {
             line_tail(&b[3], true),
             " (assignees: alice, bob, updated 2026-11-01)"
         );
+    }
+
+    #[test]
+    fn an_archived_item_is_marked_and_a_live_line_is_unchanged() {
+        let mut n = node(
+            3,
+            "ISSUE",
+            "Done",
+            None,
+            &[],
+            None,
+            "CLOSED",
+            "2026-11-25T00:00:00Z",
+        );
+        n["isArchived"] = json!(false);
+        let live = items(&json!({"data": {"node": {"items": {"nodes": [n.clone()]}}}}));
+        assert!(!live[0].archived);
+        assert_eq!(line_tail(&live[0], false), "");
+        n["isArchived"] = json!(true);
+        let gone = items(&json!({"data": {"node": {"items": {"nodes": [n]}}}}));
+        assert!(gone[0].archived);
+        assert_eq!(line_tail(&gone[0], false), " (archived)");
+        let mut b = board();
+        b[0].archived = true;
+        assert_eq!(
+            line_tail(&b[0], false),
+            " (archived, assignees: alice, milestone: 0.3.2)"
+        );
+    }
+
+    #[test]
+    fn a_board_from_a_gateway_before_890_is_told_apart() {
+        let raw = |nodes: Value| json!({"data": {"node": {"items": {"nodes": nodes}}}});
+        let old = json!([{"id": "PVTI_1", "type": "ISSUE", "updatedAt": "2026-12-01T00:00:00Z"}]);
+        let new = json!([{"id": "PVTI_1", "type": "ISSUE", "isArchived": false}]);
+        assert!(predates_890(&raw(old)));
+        assert!(!predates_890(&raw(new)));
+        assert!(!predates_890(&raw(json!([]))));
     }
 
     #[test]

@@ -1485,6 +1485,22 @@ fn canned(method: &str, path: &str, body: &serde_json::Value) -> (StatusCode, se
                 }}}}}),
             );
         }
+        // #890: archiving an item and bringing it back, as GitHub answers: the item
+        if query.contains("archiveProjectV2Item(input:") {
+            let field = if query.contains("unarchiveProjectV2Item(input:") {
+                "unarchiveProjectV2Item"
+            } else {
+                "archiveProjectV2Item"
+            };
+            let item = body
+                .pointer("/variables/item")
+                .and_then(|t| t.as_str())
+                .unwrap_or("PVTI_1");
+            return (
+                StatusCode::OK,
+                serde_json::json!({"data": {field: {"item": {"id": item}}}}),
+            );
+        }
         if query.contains("resolveReviewThread(input:") {
             // Both mutations match; the key the relay reads back is the one it asked for.
             let field = if query.contains("unresolveReviewThread(input:") {
